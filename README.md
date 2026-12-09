@@ -118,6 +118,26 @@ Enforce exact frontier models and minimum reasoning levels on **both** the live 
 
 ## Live Benchmarks (Real Endpoints, CNSA 2.0 `X25519MLKEM768` + `TLS_AES_256_GCM_SHA384`)
 
+### Head-to-Head vs Standard MPC-TLS (TLSNotary)
+
+Measured live on the same machine, same prompts, and same `rtt_pipe.py` harness (`0 ms` local and `40 ms` WAN RTT) while upgrading from classical TLS 1.2 to post-quantum CNSA 2.0 (`X25519MLKEM768` + `TLS_AES_256_GCM_SHA384` + `ML-DSA-87 + SLH-DSA-SHA2-256f`):
+
+| Workload | Metric | Standard MPC-TLS (`tlsn`, TLS 1.2) | **`noldor`** (PQ CNSA 2.0) | Speedup / Savings |
+|---|---|---:|---:|---:|
+| **Codex (`gpt-6.2-astra`)**<br>~138 KB response, steady WS turn | Pure crypto (`0 ms` RTT) | `13.83 s` | **`8.3 ms`** (`11.9 ms` on 91 KB req) | **`1,674×` faster** |
+| | Pure crypto (`40 ms` WAN RTT, ∞ bw) | `16.38 s` | **`58.3 ms`** | **`281×` faster** |
+| | Real turn overhead (`40 ms` RTT, 50 Mbps up) | `90.3 s` | **`82 ms`** | **`1,100×` faster** |
+| | Prover → Verifier upload / turn | `462 MB` | **`145 KB`** | **`3,110×` less upload** |
+| | Peak RAM | `2.25 GB` | **`156 MB`** | **`14.4×` less RAM** |
+| **Claude Code (`54.5 KB` prompt)**<br>full system prompt + tools | Pure crypto (`0 ms` RTT) | `5.49 s` | **`88 ms`** steady (`318 ms` turn 1) | **`62×` faster** |
+| | Real turn overhead (`40 ms` RTT, 50 Mbps up) | `103.3 s` | **`213 ms`** steady (`556 ms` turn 1) | **`485×` faster** |
+| | Prover → Verifier upload / turn | `617 MB` | **`10.8 KB`** steady (`181 KB` turn 1) | **`3,300×–55,500×` less** |
+| | Peak RAM | `1.37 GB` | **`178 MB`** | **`7.7×` less RAM** |
+
+*(Codex WS turn 1 connection open + one-time QS-2 JWT nullifier proof is ~`600 ms` @ 0 ms RTT / `970 ms` @ 40 ms RTT, amortized across the entire session: `0.96 s` total / `18.7 ms/turn` across 50 live turns.)*
+
+### Multi-Turn Live Sessions
+
 All runs below were executed end-to-end against live production lab endpoints with `0` secret leaks, `100%` Dual-PQ receipt + multi-turn chain verification, and `anti_body_tamper_ok = true`:
 
 | Benchmark | Transport | TLS Conns | Total Crypto Time | Avg Crypto / Turn | Steady Relay→Verifier Up | Offline Verify | Peak RSS |
@@ -238,7 +258,7 @@ Omit `--verifier` to automatically spin up an ephemeral pinned in-process Verifi
 
 | Axis | Current Value | Where | Compatibility Contract |
 |---|---|---|---|
-| **Crate & CLI SemVer** | `0.1.0` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
+| **Crate & CLI SemVer** | `0.1.1` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
 | **Receipt Schema** | `noldor-cnsa2-v1` | `NoldorReceipt.protocol` | Additive optional fields (`#[serde(default)]`) stay on `v1`; breaking receipt changes bump to `noldor-cnsa2-v2`. |
 | **Daemon Wire Protocol** | `1` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Checked during `DaemonHello`; incompatible Relay/Verifier wire versions fail fast with an explicit mismatch error. |
 

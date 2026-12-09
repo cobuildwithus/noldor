@@ -10,8 +10,13 @@
 use std::{fmt, str::FromStr};
 
 use anyhow::{Context as _, Result, bail};
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Maximum number of JSON values/nodes permitted in a single parsed JSON document to guard
+/// against unbounded flat-array / flat-object memory exhaustion DoS.
+pub const MAX_JSON_NODES: usize = 250_000;
 
 /// Latest frontier models across OpenAI (Astra, Sol), Anthropic (Fable, Opus),
 /// and Google (Neon) enforced by [`PolicyPreset::FrontierHigh`].
@@ -21,6 +26,15 @@ pub const FRONTIER_HIGH_MODELS: &[&str] = &[
     "claude-fable-5-2",
     "claude-opus-5-5",
     "gemini-4-neon",
+];
+
+/// Cloud Code PA (`daily-cloudcode-pa.googleapis.com`) JSON pointer locations where
+/// `thinkingConfig` is honored (nested under `/request` only).
+const GOOGLE_CLOUDCODE_THINKING_CONFIG_POINTERS: &[&str] = &[
+    "/request/generationConfig/thinkingConfig",
+    "/request/generation_config/thinking_config",
+    "/request/generationConfig/thinking_config",
+    "/request/generation_config/thinkingConfig",
 ];
 
 /// All JSON pointer locations where Google / Antigravity `thinkingConfig` may appear
@@ -49,8 +63,144 @@ const RESPONSE_MODEL_POINTERS: &[&str] = &[
 const RESPONSE_EFFORT_POINTERS: &[&str] = &[
     "/response/reasoning/effort",
     "/reasoning/effort",
+    "/response/reasoning_effort",
+    "/reasoning_effort",
+    "/message/output_config/effort",
     "/output_config/effort",
 ];
+
+/// JSON pointers where upstream responses may explicitly null/disable reasoning or thinking.
+const RESPONSE_DISABLED_OBJECT_POINTERS: &[&str] = &[
+    "/response/reasoning",
+    "/reasoning",
+    "/message/thinking",
+    "/thinking",
+];
+
+/// JSON pointers where upstream responses may echo Anthropic `thinking.type`.
+const RESPONSE_THINKING_TYPE_POINTERS: &[&str] = &["/message/thinking/type", "/thinking/type"];
+
+/// JSON pointers where upstream responses may echo Anthropic `thinking.budget_tokens`.
+const RESPONSE_THINKING_BUDGET_POINTERS: &[&str] =
+    &["/message/thinking/budget_tokens", "/thinking/budget_tokens"];
+
+struct StrictJsonValueSeed<'a> {
+    nodes: &'a mut usize,
+}
+
+struct StrictJsonValueVisitor<'a> {
+    nodes: &'a mut usize,
+}
+
+impl<'de> DeserializeSeed<'de> for StrictJsonValueSeed<'_> {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        *self.nodes = self.nodes.saturating_add(1);
+        if *self.nodes > MAX_JSON_NODES {
+            return Err(serde::de::Error::custom(format!(
+                "JSON document exceeds maximum node limit ({MAX_JSON_NODES})"
+            )));
+        }
+        deserializer.deserialize_any(StrictJsonValueVisitor { nodes: self.nodes })
+    }
+}
+
+impl<'de> Visitor<'de> for StrictJsonValueVisitor<'_> {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        serde_json::Number::from_f64(v)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("non-finite JSON floating-point value"))
+    }
+
+    fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut out = Vec::new();
+        while let Some(elem) = seq.next_element_seed(StrictJsonValueSeed { nodes: self.nodes })? {
+            out.push(elem);
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut out = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if out.contains_key(&key) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate JSON key {:?}",
+                    key
+                )));
+            }
+            let val = map.next_value_seed(StrictJsonValueSeed { nodes: self.nodes })?;
+            out.insert(key, val);
+        }
+        Ok(Value::Object(out))
+    }
+}
+
+/// Strictly parses a JSON byte slice into a [`serde_json::Value`], rejecting duplicate object
+/// keys at every nesting depth, trailing non-whitespace tokens, and documents exceeding
+/// [`MAX_JSON_NODES`] visited values.
+pub fn parse_json_value_no_duplicate_keys(bytes: &[u8]) -> Result<Value> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let mut nodes = 0usize;
+    let value = StrictJsonValueSeed { nodes: &mut nodes }
+        .deserialize(&mut de)
+        .map_err(|err| anyhow::anyhow!("strict JSON parse error: {err}"))?;
+    de.end()
+        .map_err(|err| anyhow::anyhow!("trailing tokens after JSON value: {err}"))?;
+    Ok(value)
+}
+
+/// Convenience wrapper around [`parse_json_value_no_duplicate_keys`] for `&str`.
+pub fn parse_json_str_no_duplicate_keys(s: &str) -> Result<Value> {
+    parse_json_value_no_duplicate_keys(s.as_bytes())
+}
 
 /// Ordered reasoning effort tiers across OpenAI, Anthropic, and Google providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -268,14 +418,26 @@ impl ModelPolicy {
 
     /// Validates a decoded JSON request body against this policy (pre-send and offline verify).
     pub fn validate_request(&self, decoded_req_body: &[u8]) -> Result<ExtractedRequestPolicyInfo> {
-        let info = extract_request_model_and_effort(decoded_req_body).map_err(|err| {
-            let msg = format!("{err:#}");
-            if msg.starts_with("POLICY_REJECTED:") {
-                err
-            } else {
-                anyhow::anyhow!("POLICY_REJECTED: {msg}")
-            }
-        })?;
+        self.validate_request_for_endpoint(None, None, decoded_req_body)
+    }
+
+    /// Validates a decoded JSON request body against this policy, scoped to the target upstream
+    /// `host` and request `target` path when provided.
+    pub fn validate_request_for_endpoint(
+        &self,
+        host: Option<&str>,
+        target: Option<&str>,
+        decoded_req_body: &[u8],
+    ) -> Result<ExtractedRequestPolicyInfo> {
+        let info = extract_request_model_and_effort_for_endpoint(host, target, decoded_req_body)
+            .map_err(|err| {
+                let msg = format!("{err:#}");
+                if msg.starts_with("POLICY_REJECTED:") {
+                    err
+                } else {
+                    anyhow::anyhow!("POLICY_REJECTED: {msg}")
+                }
+            })?;
 
         if !self.allowed_models.is_empty() {
             match info.canonical_model.as_deref() {
@@ -311,7 +473,25 @@ impl ModelPolicy {
         response_body: &[u8],
         response_model_hint: Option<&str>,
     ) -> Result<ExtractedResponsePolicyInfo> {
-        let mut scan = inspect_response_body(response_body);
+        self.validate_response_with_status(req_info, None, response_body, response_model_hint)
+    }
+
+    /// Validates an attested upstream response status and body against this policy and the
+    /// previously extracted request policy info.
+    pub fn validate_response_with_status(
+        &self,
+        req_info: &ExtractedRequestPolicyInfo,
+        response_status: Option<&str>,
+        response_body: &[u8],
+        response_model_hint: Option<&str>,
+    ) -> Result<ExtractedResponsePolicyInfo> {
+        if self.is_active()
+            && let Some(status) = response_status
+        {
+            validate_response_status(status)?;
+        }
+
+        let mut scan = inspect_response_body(response_body)?;
 
         if scan.info.raw_model.is_none()
             && let Some(hint) = response_model_hint.map(str::trim).filter(|s| !s.is_empty())
@@ -408,8 +588,8 @@ impl ModelPolicy {
 ///    or `"models/"` prefix.
 /// 3. Strip a single optional trailing context-window bracket tag such as `"[1m]"` or `"[200k]"`.
 /// 4. Strip a single optional trailing effort-tier suffix (`"-ultra"`, `"-max"`, `"-xhigh"`,
-///    `"-high"`, `"-medium"`, `"-low"`, `"-minimal"`) ONLY when preceded by a non-empty base,
-///    recording the stripped tier as `Some(ReasoningEffort)`.
+///    `"-high"`, `"-medium"`, `"-low"`, `"-minimal"`, `"-none"`) ONLY when preceded by a non-empty
+///    base, recording the stripped tier as `Some(ReasoningEffort)`.
 /// 5. Strip a single optional exact 8-digit snapshot date suffix `"-YYYYMMDD"` (starting with `20`,
 ///    optionally followed by `"-v1"` or `"-v2"`) ONLY when preceded by a non-empty base.
 ///
@@ -438,6 +618,7 @@ pub fn canonicalize_model_id(raw: &str) -> (String, Option<ReasoningEffort>) {
         ("-xhigh", ReasoningEffort::XHigh),
         ("-ultra", ReasoningEffort::Ultra),
         ("-high", ReasoningEffort::High),
+        ("-none", ReasoningEffort::None),
         ("-max", ReasoningEffort::Max),
         ("-low", ReasoningEffort::Low),
     ];
@@ -578,60 +759,108 @@ fn extract_optional_model_str<'a>(val: Option<&'a Value>, label: &str) -> Result
     }
 }
 
-/// Extracts model and ALL provider reasoning-effort signals from a decoded LLM API JSON request.
-///
-/// Uses a strict anti-conflict rule: `effective_effort` is the MINIMUM across all extracted
-/// `effort_signals`, so mixing a high effort in one field with a downgrade or disabled thinking
-/// in another field is always caught.
-pub fn extract_request_model_and_effort(
-    decoded_json_bytes: &[u8],
-) -> Result<ExtractedRequestPolicyInfo> {
-    let val: Value =
-        serde_json::from_slice(decoded_json_bytes).context("parse request body as JSON")?;
-    if !val.is_object() {
-        bail!("request JSON body must be a JSON object");
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestProviderScope {
+    Anthropic,
+    OpenAiResponses,
+    OpenAiChatCompletions,
+    OpenAiGeneric,
+    GoogleCloudCode,
+    GoogleGeneric,
+    Unknown,
+}
+
+fn normalize_host(host: &str) -> String {
+    let trimmed = host.trim().to_ascii_lowercase();
+    let without_port = if trimmed.starts_with('[') {
+        trimmed
+            .rsplit_once("]:")
+            .map(|(h, _)| h)
+            .unwrap_or(trimmed.as_str())
+    } else {
+        trimmed
+            .split_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(trimmed.as_str())
+    };
+    without_port.trim_end_matches('.').to_string()
+}
+
+fn normalize_target_path(target: &str) -> String {
+    let trimmed = target.trim();
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let lowered = without_query.to_ascii_lowercase();
+    lowered.trim_end_matches('/').to_string()
+}
+
+fn openai_scope_for_target(target: Option<&str>) -> RequestProviderScope {
+    let Some(raw_target) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+        return RequestProviderScope::OpenAiGeneric;
+    };
+    let path = normalize_target_path(raw_target);
+    if path == "/responses" || path.ends_with("/responses") || path.contains("/responses/") {
+        RequestProviderScope::OpenAiResponses
+    } else if path == "/chat/completions"
+        || path.ends_with("/chat/completions")
+        || path.contains("/chat/completions/")
+    {
+        RequestProviderScope::OpenAiChatCompletions
+    } else {
+        RequestProviderScope::OpenAiGeneric
+    }
+}
+
+fn resolve_request_provider_scope(
+    host: Option<&str>,
+    target: Option<&str>,
+    canonical_model: Option<&str>,
+) -> RequestProviderScope {
+    if let Some(raw_host) = host.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = normalize_host(raw_host);
+        if normalized == "api.anthropic.com" {
+            return RequestProviderScope::Anthropic;
+        }
+        if normalized == "chatgpt.com" || normalized == "api.openai.com" {
+            return openai_scope_for_target(target);
+        }
+        if normalized == "daily-cloudcode-pa.googleapis.com"
+            || normalized == "cloudcode-pa.googleapis.com"
+            || normalized.ends_with("-cloudcode-pa.googleapis.com")
+            || normalized.ends_with(".cloudcode-pa.googleapis.com")
+        {
+            return RequestProviderScope::GoogleCloudCode;
+        }
+        if normalized == "generativelanguage.googleapis.com"
+            || normalized.ends_with("-generativelanguage.googleapis.com")
+            || normalized.ends_with(".generativelanguage.googleapis.com")
+        {
+            return RequestProviderScope::GoogleGeneric;
+        }
     }
 
-    let mut effort_signals: Vec<(String, ReasoningEffort)> = Vec::new();
-
-    // 1. Model extraction (top-level `model` and/or `/request/model`, rejecting conflicts).
-    let top_model = extract_optional_model_str(val.get("model"), "model")?;
-    let nested_model = extract_optional_model_str(val.pointer("/request/model"), "/request/model")?;
-
-    let (raw_model, canonical_model) = match (top_model, nested_model) {
-        (Some(m1), Some(m2)) => {
-            let (c1, t1) = canonicalize_model_id(m1);
-            let (c2, t2) = canonicalize_model_id(m2);
-            if c1 != c2 {
-                bail!(
-                    "POLICY_REJECTED: conflicting request model fields: top-level {:?} (canonical {:?}) vs /request/model {:?} (canonical {:?})",
-                    m1,
-                    c1,
-                    m2,
-                    c2
-                );
-            }
-            if let Some(e1) = t1 {
-                effort_signals.push(("model_tier_suffix".to_string(), e1));
-            }
-            if let Some(e2) = t2
-                && t2 != t1
-            {
-                effort_signals.push(("request.model_tier_suffix".to_string(), e2));
-            }
-            (Some(m1.to_string()), (!c1.is_empty()).then_some(c1))
+    if let Some(model) = canonical_model {
+        if model.starts_with("claude-") {
+            return RequestProviderScope::Anthropic;
         }
-        (Some(m), None) | (None, Some(m)) => {
-            let (c, tier) = canonicalize_model_id(m);
-            if let Some(e) = tier {
-                effort_signals.push(("model_tier_suffix".to_string(), e));
-            }
-            (Some(m.to_string()), (!c.is_empty()).then_some(c))
+        if model.starts_with("gpt-")
+            || model.starts_with("o1")
+            || model.starts_with("o3")
+            || model.starts_with("o4")
+        {
+            return openai_scope_for_target(target);
         }
-        (None, None) => (None, None),
-    };
+        if model.starts_with("gemini-") {
+            return RequestProviderScope::GoogleGeneric;
+        }
+    }
 
-    // 2. OpenAI / Codex (HTTP `/v1/responses` & WebSocket `response.create`).
+    RequestProviderScope::Unknown
+}
+
+fn extract_openai_reasoning(
+    val: &Value,
+    effort_signals: &mut Vec<(String, ReasoningEffort)>,
+) -> Result<()> {
     if let Some(reasoning) = val.get("reasoning") {
         match reasoning {
             Value::Null | Value::Bool(false) => {
@@ -641,63 +870,108 @@ pub fn extract_request_model_and_effort(
                 if let Some(eff_val) = map.get("effort") {
                     let eff = parse_effort_field(eff_val, "reasoning.effort")?;
                     effort_signals.push(("reasoning.effort".to_string(), eff));
+                } else {
+                    effort_signals.push((
+                        "reasoning.missing_effort".to_string(),
+                        ReasoningEffort::None,
+                    ));
                 }
             }
             other => bail!("invalid reasoning field: {other}"),
         }
     }
+    Ok(())
+}
+
+fn extract_openai_reasoning_effort(
+    val: &Value,
+    effort_signals: &mut Vec<(String, ReasoningEffort)>,
+) -> Result<bool> {
     if let Some(re_val) = val.get("reasoning_effort") {
         let eff = parse_effort_field(re_val, "reasoning_effort")?;
         effort_signals.push(("reasoning_effort".to_string(), eff));
+        Ok(true)
+    } else {
+        Ok(false)
     }
+}
 
-    // 3. Anthropic / Claude (`/v1/messages`).
-    if let Some(oc_eff) = val.pointer("/output_config/effort") {
-        let eff = parse_effort_field(oc_eff, "output_config.effort")?;
-        effort_signals.push(("output_config.effort".to_string(), eff));
-    }
-    if let Some(top_eff) = val.get("effort") {
-        let eff = parse_effort_field(top_eff, "effort")?;
-        effort_signals.push(("effort".to_string(), eff));
-    }
+fn extract_anthropic_effort(
+    val: &Value,
+    effort_signals: &mut Vec<(String, ReasoningEffort)>,
+) -> Result<()> {
+    let mut thinking_active = false;
     if let Some(thinking) = val.get("thinking") {
         match thinking {
             Value::Null | Value::Bool(false) => {
                 effort_signals.push(("thinking".to_string(), ReasoningEffort::None));
             }
             Value::Object(map) => {
-                if let Some(type_val) = map.get("type") {
-                    let Some(type_str) = type_val.as_str() else {
-                        bail!("invalid non-string thinking.type: {type_val}");
-                    };
-                    match type_str.trim().to_ascii_lowercase().as_str() {
-                        "disabled" => {
-                            effort_signals.push((
-                                "thinking.type=disabled".to_string(),
-                                ReasoningEffort::None,
-                            ));
-                        }
-                        "enabled" => {
-                            if let Some(budget_val) = map.get("budget_tokens") {
-                                let tier =
-                                    parse_budget_value(budget_val, "thinking.budget_tokens")?;
-                                effort_signals.push(("thinking.budget_tokens".to_string(), tier));
-                            }
-                        }
-                        "adaptive" => {
-                            // Do NOT fabricate an effort level from `adaptive` alone;
-                            // callers must supply an explicit `output_config.effort` (or equivalent).
-                        }
-                        other => bail!("unknown thinking.type {:?}", other),
+                let Some(type_val) = map.get("type") else {
+                    bail!("thinking object missing required \"type\" field");
+                };
+                let Some(type_str) = type_val.as_str() else {
+                    bail!("invalid non-string thinking.type: {type_val}");
+                };
+                match type_str.trim().to_ascii_lowercase().as_str() {
+                    "disabled" => {
+                        effort_signals.push((
+                            "thinking.type=disabled".to_string(),
+                            ReasoningEffort::None,
+                        ));
                     }
+                    "enabled" => {
+                        if !map.contains_key("budget_tokens") {
+                            bail!("thinking.type=enabled missing required budget_tokens");
+                        }
+                        thinking_active = true;
+                    }
+                    "adaptive" => {
+                        // Do NOT fabricate an effort level from `adaptive` alone;
+                        // callers must supply an explicit `output_config.effort` (or equivalent).
+                        thinking_active = true;
+                    }
+                    other => bail!("unknown thinking.type {:?}", other),
+                }
+
+                // Always inspect `thinking.budget_tokens` whenever present regardless of `thinking.type`.
+                if let Some(budget_val) = map.get("budget_tokens") {
+                    let tier = parse_budget_value(budget_val, "thinking.budget_tokens")?;
+                    effort_signals.push(("thinking.budget_tokens".to_string(), tier));
                 }
             }
             other => bail!("invalid thinking field: {other}"),
         }
     }
 
-    // 4. Google / Antigravity (`streamGenerateContent` / `generateContent`).
-    for &ptr in GOOGLE_THINKING_CONFIG_POINTERS {
+    if let Some(output_config) = val.get("output_config") {
+        match output_config {
+            Value::Null => {}
+            Value::Object(oc_map) => {
+                if let Some(oc_eff) = oc_map.get("effort") {
+                    let eff = parse_effort_field(oc_eff, "output_config.effort")?;
+                    effort_signals.push(("output_config.effort".to_string(), eff));
+                    if !thinking_active && val.get("thinking").is_none() {
+                        // `output_config.effort` alone (without a `thinking` object of type
+                        // `"adaptive"` or `"enabled"`) MUST NOT satisfy `min_reasoning_effort >= Minimal`.
+                        effort_signals
+                            .push(("thinking.absent".to_string(), ReasoningEffort::None));
+                    }
+                }
+            }
+            other => bail!("invalid output_config field: {other}"),
+        }
+    }
+
+    Ok(())
+}
+
+fn extract_google_thinking_config(
+    val: &Value,
+    pointers: &[&str],
+    effort_signals: &mut Vec<(String, ReasoningEffort)>,
+) -> Result<()> {
+    for &ptr in pointers {
         let Some(tc) = val.pointer(ptr) else {
             continue;
         };
@@ -728,19 +1002,168 @@ pub fn extract_request_model_and_effort(
                     }
                 }
 
-                let include_thoughts = map
-                    .get("includeThoughts")
-                    .or_else(|| map.get("include_thoughts"))
-                    .and_then(Value::as_bool);
-                if !had_level_or_budget && include_thoughts == Some(false) {
+                let mut any_include_thoughts_false = false;
+                let mut any_include_thoughts_true = false;
+                for key in ["includeThoughts", "include_thoughts"] {
+                    if let Some(inc_val) = map.get(key) {
+                        match inc_val {
+                            Value::Bool(false) | Value::Null => {
+                                any_include_thoughts_false = true;
+                            }
+                            Value::Bool(true) => {
+                                any_include_thoughts_true = true;
+                            }
+                            other => {
+                                bail!("invalid non-boolean thinkingConfig.{key}: {other}");
+                            }
+                        }
+                    }
+                }
+
+                if any_include_thoughts_false
+                    && (!had_level_or_budget || any_include_thoughts_true)
+                {
                     effort_signals.push((
                         "thinkingConfig.includeThoughts=false".to_string(),
+                        ReasoningEffort::None,
+                    ));
+                } else if !had_level_or_budget && !any_include_thoughts_true {
+                    effort_signals.push((
+                        "thinkingConfig.empty".to_string(),
                         ReasoningEffort::None,
                     ));
                 }
             }
             other => bail!("invalid thinkingConfig at {ptr}: {other}"),
         }
+    }
+    Ok(())
+}
+
+/// Extracts model and provider-scoped reasoning-effort signals from a decoded LLM API JSON request.
+///
+/// Uses a strict anti-conflict rule: `effective_effort` is the MINIMUM across all extracted
+/// `effort_signals`, so mixing a high effort in one field with a downgrade or disabled thinking
+/// in another field is always caught.
+pub fn extract_request_model_and_effort(
+    decoded_json_bytes: &[u8],
+) -> Result<ExtractedRequestPolicyInfo> {
+    extract_request_model_and_effort_for_endpoint(None, None, decoded_json_bytes)
+}
+
+/// Extracts model and provider/endpoint-scoped reasoning-effort signals from a decoded LLM API
+/// JSON request.
+///
+/// Enforces strict no-duplicate-keys JSON parsing and scopes accepted reasoning-effort signals
+/// to the target `host` / `target` path (or inferred provider family from `canonical_model`
+/// when `host` is `None`), preventing cross-provider effort spoofing.
+pub fn extract_request_model_and_effort_for_endpoint(
+    host: Option<&str>,
+    target: Option<&str>,
+    decoded_json_bytes: &[u8],
+) -> Result<ExtractedRequestPolicyInfo> {
+    let val: Value =
+        parse_json_value_no_duplicate_keys(decoded_json_bytes).context("parse request body as JSON")?;
+    if !val.is_object() {
+        bail!("request JSON body must be a JSON object");
+    }
+
+    let mut model_tier_signals: Vec<(String, ReasoningEffort)> = Vec::new();
+    let mut effort_signals: Vec<(String, ReasoningEffort)> = Vec::new();
+
+    // 1. Model extraction (top-level `model` and/or `/request/model`, rejecting conflicts).
+    let top_model = extract_optional_model_str(val.get("model"), "model")?;
+    let nested_model = extract_optional_model_str(val.pointer("/request/model"), "/request/model")?;
+
+    let (raw_model, canonical_model) = match (top_model, nested_model) {
+        (Some(m1), Some(m2)) => {
+            let (c1, t1) = canonicalize_model_id(m1);
+            let (c2, t2) = canonicalize_model_id(m2);
+            if c1 != c2 {
+                bail!(
+                    "POLICY_REJECTED: conflicting request model fields: top-level {:?} (canonical {:?}) vs /request/model {:?} (canonical {:?})",
+                    m1,
+                    c1,
+                    m2,
+                    c2
+                );
+            }
+            if let Some(e1) = t1 {
+                model_tier_signals.push(("model_tier_suffix".to_string(), e1));
+            }
+            if let Some(e2) = t2
+                && t2 != t1
+            {
+                model_tier_signals.push(("request.model_tier_suffix".to_string(), e2));
+            }
+            (Some(m1.to_string()), (!c1.is_empty()).then_some(c1))
+        }
+        (Some(m), None) | (None, Some(m)) => {
+            let (c, tier) = canonicalize_model_id(m);
+            if let Some(e) = tier {
+                model_tier_signals.push(("model_tier_suffix".to_string(), e));
+            }
+            (Some(m.to_string()), (!c.is_empty()).then_some(c))
+        }
+        (None, None) => (None, None),
+    };
+
+    // 2. Provider/endpoint-scoped effort extraction.
+    let scope = resolve_request_provider_scope(host, target, canonical_model.as_deref());
+    match scope {
+        RequestProviderScope::Anthropic => {
+            extract_anthropic_effort(&val, &mut effort_signals)?;
+        }
+        RequestProviderScope::OpenAiResponses => {
+            extract_openai_reasoning(&val, &mut effort_signals)?;
+        }
+        RequestProviderScope::OpenAiChatCompletions => {
+            let has_re = extract_openai_reasoning_effort(&val, &mut effort_signals)?;
+            if has_re {
+                extract_openai_reasoning(&val, &mut effort_signals)?;
+            }
+        }
+        RequestProviderScope::OpenAiGeneric => {
+            extract_openai_reasoning(&val, &mut effort_signals)?;
+            extract_openai_reasoning_effort(&val, &mut effort_signals)?;
+        }
+        RequestProviderScope::GoogleCloudCode => {
+            extract_google_thinking_config(
+                &val,
+                GOOGLE_CLOUDCODE_THINKING_CONFIG_POINTERS,
+                &mut effort_signals,
+            )?;
+        }
+        RequestProviderScope::GoogleGeneric => {
+            extract_google_thinking_config(
+                &val,
+                GOOGLE_THINKING_CONFIG_POINTERS,
+                &mut effort_signals,
+            )?;
+        }
+        RequestProviderScope::Unknown => {
+            extract_openai_reasoning(&val, &mut effort_signals)?;
+            extract_openai_reasoning_effort(&val, &mut effort_signals)?;
+            extract_anthropic_effort(&val, &mut effort_signals)?;
+            extract_google_thinking_config(
+                &val,
+                GOOGLE_THINKING_CONFIG_POINTERS,
+                &mut effort_signals,
+            )?;
+        }
+    }
+
+    // Only Google and Unknown scopes accept model tier suffixes as standalone effort proofs.
+    // On OpenAI / Anthropic, tier suffixes can never fabricate effort on their own, but if a
+    // provider-native signal is present, we still include any suffix so downgrades are caught.
+    let tier_suffix_can_prove_effort = matches!(
+        scope,
+        RequestProviderScope::GoogleCloudCode
+            | RequestProviderScope::GoogleGeneric
+            | RequestProviderScope::Unknown
+    );
+    if tier_suffix_can_prove_effort || !effort_signals.is_empty() {
+        effort_signals.extend(model_tier_signals);
     }
 
     // Anti-conflict rule: the minimum across all present signals wins.
@@ -754,10 +1177,76 @@ pub fn extract_request_model_and_effort(
     })
 }
 
+fn validate_response_status(status: &str) -> Result<()> {
+    let trimmed = status.trim();
+    if trimmed.starts_with("HTTP/") {
+        let mut parts = trimmed.split_ascii_whitespace();
+        let _version = parts.next();
+        let Some(code_str) = parts.next() else {
+            bail!(
+                "POLICY_REJECTED: malformed upstream HTTP response status {:?}",
+                status
+            );
+        };
+        if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+            bail!(
+                "POLICY_REJECTED: malformed upstream HTTP response status {:?}",
+                status
+            );
+        }
+        let code: u16 = code_str.parse().map_err(|_| {
+            anyhow::anyhow!(
+                "POLICY_REJECTED: malformed upstream HTTP response status {:?}",
+                status
+            )
+        })?;
+        if !(200..300).contains(&code) {
+            bail!(
+                "POLICY_REJECTED: non-2xx upstream response status {:?} (code {})",
+                status,
+                code
+            );
+        }
+        return Ok(());
+    }
+
+    if trimmed.starts_with("WS ") {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("(error)")
+            || lower.contains("(response.failed)")
+            || lower.contains("(response.incomplete)")
+        {
+            bail!(
+                "POLICY_REJECTED: unsuccessful upstream WebSocket response status {:?}",
+                status
+            );
+        }
+        if lower.ends_with("(response.completed)") || lower.ends_with("(response.done)") {
+            return Ok(());
+        }
+        bail!(
+            "POLICY_REJECTED: incomplete or unrecognized upstream WebSocket response status {:?}",
+            status
+        );
+    }
+
+    bail!(
+        "POLICY_REJECTED: unrecognized upstream response status {:?}",
+        status
+    );
+}
+
 struct ResponseScan {
     info: ExtractedResponsePolicyInfo,
     observed_raw_models: Vec<String>,
     observed_tier_efforts: Vec<ReasoningEffort>,
+}
+
+fn record_echoed_effort(echoed_effort: &mut Option<ReasoningEffort>, eff: ReasoningEffort) {
+    *echoed_effort = Some(match *echoed_effort {
+        Some(prev) => prev.min(eff),
+        None => eff,
+    });
 }
 
 fn inspect_response_value(
@@ -766,7 +1255,7 @@ fn inspect_response_value(
     echoed_effort: &mut Option<ReasoningEffort>,
     observed_raw_models: &mut Vec<String>,
     observed_tier_efforts: &mut Vec<ReasoningEffort>,
-) {
+) -> Result<()> {
     let mut picked_primary = false;
     for &ptr in RESPONSE_MODEL_POINTERS {
         if let Some(s) = val
@@ -788,88 +1277,168 @@ fn inspect_response_value(
         }
     }
 
+    for &ptr in RESPONSE_DISABLED_OBJECT_POINTERS {
+        if matches!(val.pointer(ptr), Some(Value::Null | Value::Bool(false))) {
+            record_echoed_effort(echoed_effort, ReasoningEffort::None);
+        }
+    }
+
+    for &ptr in RESPONSE_THINKING_TYPE_POINTERS {
+        let Some(type_val) = val.pointer(ptr) else {
+            continue;
+        };
+        match type_val {
+            Value::Null => record_echoed_effort(echoed_effort, ReasoningEffort::None),
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "disabled" => record_echoed_effort(echoed_effort, ReasoningEffort::None),
+                "enabled" | "adaptive" => {}
+                other => bail!(
+                    "POLICY_REJECTED: unrecognized echoed thinking.type {:?} at {}",
+                    other,
+                    ptr
+                ),
+            },
+            other => bail!(
+                "POLICY_REJECTED: unrecognized echoed thinking.type {:?} at {}",
+                other,
+                ptr
+            ),
+        }
+    }
+
+    for &ptr in RESPONSE_THINKING_BUDGET_POINTERS {
+        let Some(budget_val) = val.pointer(ptr) else {
+            continue;
+        };
+        let eff = parse_budget_value(budget_val, ptr).map_err(|err| {
+            anyhow::anyhow!("POLICY_REJECTED: unrecognized echoed reasoning effort {err:#}")
+        })?;
+        record_echoed_effort(echoed_effort, eff);
+    }
+
     for &ptr in RESPONSE_EFFORT_POINTERS {
         let Some(eff_val) = val.pointer(ptr) else {
             continue;
         };
-        let parsed = match eff_val {
-            Value::Null => Some(ReasoningEffort::None),
-            Value::String(s) => ReasoningEffort::from_str(s).ok(),
-            _ => None,
+        let eff = match eff_val {
+            Value::Null => ReasoningEffort::None,
+            Value::String(s) => ReasoningEffort::from_str(s).map_err(|_| {
+                anyhow::anyhow!(
+                    "POLICY_REJECTED: unrecognized echoed reasoning effort {:?} at {}",
+                    s,
+                    ptr
+                )
+            })?,
+            other => bail!(
+                "POLICY_REJECTED: unrecognized echoed reasoning effort {:?} at {}",
+                other,
+                ptr
+            ),
         };
-        if let Some(eff) = parsed {
-            *echoed_effort = Some(match *echoed_effort {
-                Some(prev) => prev.min(eff),
-                None => eff,
-            });
-        }
+        record_echoed_effort(echoed_effort, eff);
     }
+
+    Ok(())
 }
 
-fn inspect_response_body(response_body: &[u8]) -> ResponseScan {
+fn inspect_response_value_or_array(
+    val: &Value,
+    raw_model: &mut Option<String>,
+    echoed_effort: &mut Option<ReasoningEffort>,
+    observed_raw_models: &mut Vec<String>,
+    observed_tier_efforts: &mut Vec<ReasoningEffort>,
+) -> Result<()> {
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                inspect_response_value_or_array(
+                    item,
+                    raw_model,
+                    echoed_effort,
+                    observed_raw_models,
+                    observed_tier_efforts,
+                )?;
+            }
+        }
+        _ => {
+            inspect_response_value(
+                val,
+                raw_model,
+                echoed_effort,
+                observed_raw_models,
+                observed_tier_efforts,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn is_strict_json_security_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("duplicate JSON key") || msg.contains("maximum node limit")
+}
+
+fn inspect_response_body(response_body: &[u8]) -> Result<ResponseScan> {
     let mut raw_model: Option<String> = None;
     let mut echoed_effort: Option<ReasoningEffort> = None;
     let mut observed_raw_models: Vec<String> = Vec::new();
     let mut observed_tier_efforts: Vec<ReasoningEffort> = Vec::new();
 
     if response_body.is_empty() {
-        return ResponseScan {
+        return Ok(ResponseScan {
             info: ExtractedResponsePolicyInfo::default(),
             observed_raw_models,
             observed_tier_efforts,
-        };
+        });
     }
 
     let text = String::from_utf8_lossy(response_body);
     let trimmed = text.trim_start_matches('\u{feff}').trim();
 
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        match &val {
-            Value::Array(items) => {
-                for item in items {
-                    inspect_response_value(
-                        item,
-                        &mut raw_model,
-                        &mut echoed_effort,
-                        &mut observed_raw_models,
-                        &mut observed_tier_efforts,
-                    );
-                }
-            }
-            _ => {
-                inspect_response_value(
-                    &val,
-                    &mut raw_model,
-                    &mut echoed_effort,
-                    &mut observed_raw_models,
-                    &mut observed_tier_efforts,
-                );
-            }
+    match parse_json_str_no_duplicate_keys(trimmed) {
+        Ok(val) => {
+            inspect_response_value_or_array(
+                &val,
+                &mut raw_model,
+                &mut echoed_effort,
+                &mut observed_raw_models,
+                &mut observed_tier_efforts,
+            )?;
         }
-    } else {
-        // Parse SSE (`data: {...}`) and NDJSON (lines starting with `{`).
-        for line in trimmed.lines() {
-            let line = line.trim();
-            let json_candidate = if let Some(rest) = line.strip_prefix("data:") {
-                let payload = rest.trim();
-                if payload.is_empty() || payload == "[DONE]" {
+        Err(err) if is_strict_json_security_error(&err) => {
+            bail!("POLICY_REJECTED: {err:#}");
+        }
+        Err(_) => {
+            // Parse SSE (`data: {...}` / `data: [{...}]`) and NDJSON (lines starting with `{` or `[`).
+            for line in trimmed.lines() {
+                let line = line.trim();
+                let json_candidate = if let Some(rest) = line.strip_prefix("data:") {
+                    let payload = rest.trim();
+                    if payload.is_empty() || payload == "[DONE]" {
+                        continue;
+                    }
+                    payload
+                } else if line.starts_with('{') || line.starts_with('[') {
+                    line
+                } else {
                     continue;
-                }
-                payload
-            } else if line.starts_with('{') {
-                line
-            } else {
-                continue;
-            };
+                };
 
-            if let Ok(val) = serde_json::from_str::<Value>(json_candidate) {
-                inspect_response_value(
-                    &val,
-                    &mut raw_model,
-                    &mut echoed_effort,
-                    &mut observed_raw_models,
-                    &mut observed_tier_efforts,
-                );
+                match parse_json_str_no_duplicate_keys(json_candidate) {
+                    Ok(val) => {
+                        inspect_response_value_or_array(
+                            &val,
+                            &mut raw_model,
+                            &mut echoed_effort,
+                            &mut observed_raw_models,
+                            &mut observed_tier_efforts,
+                        )?;
+                    }
+                    Err(err) if is_strict_json_security_error(&err) => {
+                        bail!("POLICY_REJECTED: {err:#}");
+                    }
+                    Err(_) => {}
+                }
             }
         }
     }
@@ -879,7 +1448,7 @@ fn inspect_response_body(response_body: &[u8]) -> ResponseScan {
         .map(|m| canonicalize_model_id(m).0)
         .filter(|c| !c.is_empty());
 
-    ResponseScan {
+    Ok(ResponseScan {
         info: ExtractedResponsePolicyInfo {
             raw_model,
             canonical_model,
@@ -887,13 +1456,15 @@ fn inspect_response_body(response_body: &[u8]) -> ResponseScan {
         },
         observed_raw_models,
         observed_tier_efforts,
-    }
+    })
 }
 
 /// Best-effort extraction of served model and echoed reasoning effort from an attested upstream
 /// response body (single JSON object/array, SSE `data: {...}`, or NDJSON `{...}` lines).
 pub fn extract_response_model_and_effort(response_body: &[u8]) -> ExtractedResponsePolicyInfo {
-    inspect_response_body(response_body).info
+    inspect_response_body(response_body)
+        .map(|scan| scan.info)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1482,5 +2053,474 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("POLICY_REJECTED"));
+    }
+
+    #[test]
+    fn test_strict_json_rejects_duplicate_keys_trailing_tokens_and_node_limit() {
+        // Valid JSON with all value types parses identically to serde_json::Value.
+        let valid = r#"{"n":null,"b":true,"f":false,"i":-42,"u":18446744073709551615,"fl":3.5,"s":"hi","a":[1,{"k":"v"}]}"#;
+        let parsed = parse_json_str_no_duplicate_keys(valid).unwrap();
+        assert_eq!(parsed["n"], Value::Null);
+        assert_eq!(parsed["b"], Value::Bool(true));
+        assert_eq!(parsed["f"], Value::Bool(false));
+        assert_eq!(parsed["i"].as_i64(), Some(-42));
+        assert_eq!(parsed["u"].as_u64(), Some(u64::MAX));
+        assert_eq!(parsed["fl"].as_f64(), Some(3.5));
+        assert_eq!(parsed["s"].as_str(), Some("hi"));
+        assert_eq!(parsed["a"][1]["k"].as_str(), Some("v"));
+
+        // Trailing whitespace is allowed.
+        assert!(parse_json_str_no_duplicate_keys("{\"a\":1}  \n\t ").is_ok());
+
+        // Trailing non-whitespace tokens are rejected.
+        assert!(parse_json_str_no_duplicate_keys("{\"a\":1} {\"b\":2}").is_err());
+
+        // Duplicate keys at top level, nested objects, Unicode-escaped keys, and objects inside arrays.
+        let duplicate_cases = [
+            r#"{"model":"gpt-5-mini","model":"gpt-6.2-astra"}"#,
+            r#"{"model":"gpt-5-mini","\u006dodel":"gpt-6.2-astra"}"#,
+            r#"{"reasoning":{"effort":"low","effort":"high"}}"#,
+            r#"{"a":{"b":1,"b":2}}"#,
+            r#"{"items":[{"k":1,"k":2}]}"#,
+        ];
+        for case in duplicate_cases {
+            let err = parse_json_str_no_duplicate_keys(case)
+                .expect_err(&format!("expected duplicate key rejection for {case}"));
+            assert!(
+                err.to_string().contains("duplicate JSON key"),
+                "unexpected error for {case}: {err:#}"
+            );
+        }
+
+        // Duplicate keys in requests are rejected by validate_request with POLICY_REJECTED.
+        let policy = PolicyPreset::FrontierHigh.to_policy();
+        for case in [
+            r#"{"model":"gpt-5-mini","model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#,
+            r#"{"model":"gpt-6.2-astra","reasoning":{"effort":"low","effort":"high"}}"#,
+            r#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"meta":{"x":1,"x":2}}"#,
+        ] {
+            let err = policy.validate_request(case.as_bytes()).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("POLICY_REJECTED"), "unexpected error: {msg}");
+            assert!(msg.contains("duplicate JSON key"), "unexpected error: {msg}");
+        }
+
+        // Node-count DoS cap rejects huge flat JSON arrays exceeding MAX_JSON_NODES.
+        let mut huge_array = String::with_capacity((MAX_JSON_NODES + 2) * 2 + 2);
+        huge_array.push('[');
+        for i in 0..=MAX_JSON_NODES {
+            if i > 0 {
+                huge_array.push(',');
+            }
+            huge_array.push('0');
+        }
+        huge_array.push(']');
+        let err = parse_json_value_no_duplicate_keys(huge_array.as_bytes()).unwrap_err();
+        assert!(
+            err.to_string().contains("maximum node limit"),
+            "unexpected node-limit error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn test_anthropic_thinking_and_output_config_hardening() {
+        let policy = PolicyPreset::FrontierHigh.to_policy();
+        let minimal_policy = ModelPolicy {
+            allowed_models: vec!["claude-opus-5-5".to_string()],
+            min_reasoning_effort: Some(ReasoningEffort::Minimal),
+        };
+
+        // `output_config.effort: "high"` WITHOUT `thinking` MUST yield None and fail >= Minimal / FrontierHigh!
+        let oc_without_thinking = br#"{"model":"claude-opus-5-5","output_config":{"effort":"high"},"messages":[]}"#;
+        let info = extract_request_model_and_effort(oc_without_thinking).unwrap();
+        assert_eq!(info.effective_effort, Some(ReasoningEffort::None));
+        assert!(
+            info.effort_signals
+                .iter()
+                .any(|(k, e)| k == "thinking.absent" && *e == ReasoningEffort::None)
+        );
+        assert!(policy.validate_request(oc_without_thinking).is_err());
+        assert!(minimal_policy.validate_request(oc_without_thinking).is_err());
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("api.anthropic.com"),
+                    Some("/v1/messages"),
+                    oc_without_thinking,
+                )
+                .is_err()
+        );
+
+        // `output_config.effort: "high"` WITH `thinking: {"type":"adaptive"}` (or with display) IS accepted!
+        for valid_req in [
+            br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#.as_slice(),
+            br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive","display":"omitted"},"output_config":{"effort":"high"}}"#.as_slice(),
+        ] {
+            let ok = policy
+                .validate_request_for_endpoint(
+                    Some("api.anthropic.com"),
+                    Some("/v1/messages"),
+                    valid_req,
+                )
+                .unwrap();
+            assert_eq!(ok.effective_effort, Some(ReasoningEffort::High));
+        }
+
+        // `thinking: null`, `thinking: false`, `thinking: {"type":"disabled"}` with `output_config.effort: "high"` -> None -> REJECTED.
+        for disabled_req in [
+            br#"{"model":"claude-opus-5-5","thinking":null,"output_config":{"effort":"high"}}"#.as_slice(),
+            br#"{"model":"claude-opus-5-5","thinking":false,"output_config":{"effort":"high"}}"#.as_slice(),
+            br#"{"model":"claude-opus-5-5","thinking":{"type":"disabled"},"output_config":{"effort":"high"}}"#.as_slice(),
+        ] {
+            let info = extract_request_model_and_effort(disabled_req).unwrap();
+            assert_eq!(info.effective_effort, Some(ReasoningEffort::None));
+            assert!(policy.validate_request(disabled_req).is_err());
+        }
+
+        // `thinking: {}` (missing required `"type"`) MUST fail closed.
+        let empty_thinking = br#"{"model":"claude-opus-5-5","thinking":{},"output_config":{"effort":"high"}}"#;
+        let err = policy.validate_request(empty_thinking).unwrap_err();
+        assert!(err.to_string().contains("POLICY_REJECTED"));
+        assert!(err.to_string().contains("missing required \"type\" field"));
+
+        // `thinking: {"type":"enabled"}` (missing required `budget_tokens`) MUST fail closed.
+        let enabled_no_budget = br#"{"model":"claude-opus-5-5","thinking":{"type":"enabled"},"output_config":{"effort":"high"}}"#;
+        let err = policy.validate_request(enabled_no_budget).unwrap_err();
+        assert!(err.to_string().contains("POLICY_REJECTED"));
+        assert!(err.to_string().contains("missing required budget_tokens"));
+
+        // `thinking.budget_tokens` is inspected regardless of `thinking.type` (e.g., adaptive + low budget -> Low -> REJECTED).
+        let adaptive_low_budget = br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive","budget_tokens":1024},"output_config":{"effort":"high"}}"#;
+        let info = extract_request_model_and_effort(adaptive_low_budget).unwrap();
+        assert_eq!(info.effective_effort, Some(ReasoningEffort::Low));
+        assert!(policy.validate_request(adaptive_low_budget).is_err());
+    }
+
+    #[test]
+    fn test_rejects_phantom_effort_cross_provider_spoofing_and_empty_configs() {
+        let policy = PolicyPreset::FrontierHigh.to_policy();
+        let custom_high = ModelPolicy {
+            allowed_models: vec!["custom-frontier-1".to_string()],
+            min_reasoning_effort: Some(ReasoningEffort::High),
+        };
+
+        // 1. Phantom top-level `"effort": "high"` MUST be rejected on every provider and unknown models.
+        for req in [
+            br#"{"model":"gpt-6.2-astra","effort":"high"}"#.as_slice(),
+            br#"{"model":"claude-opus-5-5","effort":"high"}"#.as_slice(),
+            br#"{"model":"gemini-4-neon","effort":"high"}"#.as_slice(),
+        ] {
+            let info = extract_request_model_and_effort(req).unwrap();
+            assert_eq!(info.effective_effort, None);
+            assert!(policy.validate_request(req).is_err());
+        }
+        let custom_phantom = br#"{"model":"custom-frontier-1","effort":"high"}"#;
+        assert_eq!(
+            extract_request_model_and_effort(custom_phantom)
+                .unwrap()
+                .effective_effort,
+            None
+        );
+        assert!(custom_high.validate_request(custom_phantom).is_err());
+
+        // 2. Cross-provider spoofing blocked even with host=None (inferred from model prefix).
+        for spoof in [
+            br#"{"model":"gpt-6.2-astra","output_config":{"effort":"high"},"thinking":{"type":"adaptive"}}"#.as_slice(),
+            br#"{"model":"gpt-6.2-astra","thinking":{"type":"enabled","budget_tokens":16000}}"#.as_slice(),
+            br#"{"model":"gpt-6.2-astra","request":{"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}"#.as_slice(),
+            br#"{"model":"claude-opus-5-5","reasoning":{"effort":"high"}}"#.as_slice(),
+            br#"{"model":"claude-opus-5-5","reasoning_effort":"high"}"#.as_slice(),
+            br#"{"model":"claude-opus-5-5","request":{"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}"#.as_slice(),
+            br#"{"model":"gemini-4-neon","reasoning":{"effort":"high"}}"#.as_slice(),
+            br#"{"model":"gemini-4-neon","thinking":{"type":"enabled","budget_tokens":32000}}"#.as_slice(),
+            // Model tier suffix alone must NOT satisfy OpenAI or Anthropic!
+            br#"{"model":"gpt-6.2-astra-high"}"#.as_slice(),
+            br#"{"model":"claude-opus-5-5-high"}"#.as_slice(),
+        ] {
+            let info = extract_request_model_and_effort(spoof).unwrap();
+            assert_eq!(
+                info.effective_effort,
+                None,
+                "cross-provider spoof unexpectedly produced effort for {}",
+                String::from_utf8_lossy(spoof)
+            );
+            assert!(policy.validate_request(spoof).is_err());
+        }
+
+        // 3. Endpoint-scoped checks for OpenAI `/responses` vs `/chat/completions`.
+        let re_only = br#"{"model":"gpt-6.2-astra","reasoning_effort":"high"}"#;
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("chatgpt.com"),
+                    Some("/backend-api/codex/responses"),
+                    re_only,
+                )
+                .is_err()
+        );
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("api.openai.com"),
+                    Some("/v1/responses"),
+                    re_only,
+                )
+                .is_err()
+        );
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("api.openai.com"),
+                    Some("/v1/chat/completions"),
+                    re_only,
+                )
+                .is_ok()
+        );
+
+        let responses_only = br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#;
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("api.openai.com"),
+                    Some("/v1/responses"),
+                    responses_only,
+                )
+                .is_ok()
+        );
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("api.openai.com"),
+                    Some("/v1/chat/completions"),
+                    responses_only,
+                )
+                .is_err()
+        );
+        // On `/chat/completions`, `reasoning_effort: "high"` + `reasoning: {"effort":"low"}` -> min wins (`Low`) -> REJECTED.
+        let chat_conflict =
+            br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","reasoning":{"effort":"low"}}"#;
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("api.openai.com"),
+                    Some("/v1/chat/completions"),
+                    chat_conflict,
+                )
+                .is_err()
+        );
+
+        // 4. Empty `reasoning: {}` yields `None` instead of being silently skipped.
+        let empty_reasoning = br#"{"model":"gpt-6.2-astra","reasoning":{}}"#;
+        let er_info = extract_request_model_and_effort(empty_reasoning).unwrap();
+        assert_eq!(er_info.effective_effort, Some(ReasoningEffort::None));
+        assert!(policy.validate_request(empty_reasoning).is_err());
+
+        // 5. `daily-cloudcode-pa.googleapis.com` rejects top-level `/generationConfig/thinkingConfig`,
+        //    and accepts `/request/generationConfig/thinkingConfig` (and snake_case).
+        let top_level_gc = br#"{"model":"gemini-4-neon","generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}},"request":{"contents":[]}}"#;
+        let cc_info = extract_request_model_and_effort_for_endpoint(
+            Some("daily-cloudcode-pa.googleapis.com"),
+            Some("/v1internal:streamGenerateContent"),
+            top_level_gc,
+        )
+        .unwrap();
+        assert_eq!(cc_info.effective_effort, None);
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("daily-cloudcode-pa.googleapis.com"),
+                    Some("/v1internal:streamGenerateContent"),
+                    top_level_gc,
+                )
+                .is_err()
+        );
+
+        let nested_gc = br#"{"model":"gemini-4-neon","request":{"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}"#;
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("daily-cloudcode-pa.googleapis.com"),
+                    Some("/v1internal:streamGenerateContent"),
+                    nested_gc,
+                )
+                .is_ok()
+        );
+
+        // 6. `-none` tier suffix yields ReasoningEffort::None.
+        assert_eq!(
+            canonicalize_model_id("gemini-4-neon-none"),
+            ("gemini-4-neon".to_string(), Some(ReasoningEffort::None))
+        );
+        assert_eq!(canonicalize_model_id("-none"), ("-none".to_string(), None));
+        let neon_none = br#"{"model":"gemini-4-neon-none","request":{"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}"#;
+        let none_info = extract_request_model_and_effort(neon_none).unwrap();
+        assert_eq!(none_info.effective_effort, Some(ReasoningEffort::None));
+        assert!(policy.validate_request(neon_none).is_err());
+
+        // 7. Google `thinkingConfig` checks BOTH `includeThoughts` and `include_thoughts` independently,
+        //    and treats empty `thinkingConfig: {}` as `None`.
+        let dual_include = br#"{"model":"gemini-4-neon-high","request":{"generationConfig":{"thinkingConfig":{"includeThoughts":true,"include_thoughts":false}}}}"#;
+        let dual_info = extract_request_model_and_effort(dual_include).unwrap();
+        assert_eq!(dual_info.effective_effort, Some(ReasoningEffort::None));
+        assert!(policy.validate_request(dual_include).is_err());
+
+        let empty_tc = br#"{"model":"gemini-4-neon-high","request":{"generationConfig":{"thinkingConfig":{}}}}"#;
+        let empty_tc_info = extract_request_model_and_effort(empty_tc).unwrap();
+        assert_eq!(empty_tc_info.effective_effort, Some(ReasoningEffort::None));
+        assert!(policy.validate_request(empty_tc).is_err());
+    }
+
+    #[test]
+    fn test_response_validation_hardening_and_status_checks() {
+        let policy = PolicyPreset::FrontierHigh.to_policy();
+        let codex_req = br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#;
+        let codex_req_info = policy.validate_request(codex_req).unwrap();
+        let claude_req = br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#;
+        let claude_req_info = policy.validate_request(claude_req).unwrap();
+
+        // 1. `"reasoning": null` / `"reasoning": false` MUST record None and fail >= Minimal/High!
+        for resp in [
+            br#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","reasoning":null}}"#.as_slice(),
+            br#"{"model":"gpt-6.2-astra","reasoning":null}"#.as_slice(),
+            br#"{"model":"gpt-6.2-astra","reasoning":false}"#.as_slice(),
+        ] {
+            let err = policy.validate_response(&codex_req_info, resp, None).unwrap_err();
+            assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+        }
+
+        // 2. Echoed `"thinking": null`, `"thinking": false`, and `"thinking": {"type":"disabled"}` MUST fail closed!
+        for resp in [
+            br#"{"type":"message_start","message":{"model":"claude-opus-5-5","thinking":null}}"#.as_slice(),
+            br#"{"type":"message_start","message":{"model":"claude-opus-5-5","thinking":false}}"#.as_slice(),
+            br#"{"type":"message_start","message":{"model":"claude-opus-5-5","thinking":{"type":"disabled"}}}"#.as_slice(),
+            br#"{"model":"claude-opus-5-5","thinking":{"type":"disabled"}}"#.as_slice(),
+        ] {
+            let err = policy.validate_response(&claude_req_info, resp, None).unwrap_err();
+            assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+        }
+
+        // 3. Unrecognized or non-string echoed effort values MUST fail closed!
+        for resp in [
+            br#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","reasoning":{"effort":"auto"}}}"#.as_slice(),
+            br#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","reasoning":{"effort":123}}}"#.as_slice(),
+            br#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","reasoning":{"effort":true}}}"#.as_slice(),
+        ] {
+            let err = policy.validate_response(&codex_req_info, resp, None).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("POLICY_REJECTED: unrecognized echoed reasoning effort"),
+                "unexpected error: {msg}"
+            );
+        }
+
+        // 4. Newly added response effort pointers: `/message/output_config/effort`,
+        //    `/response/reasoning_effort`, `/reasoning_effort`.
+        let msg_oc_low = br#"{"type":"message_start","message":{"model":"claude-opus-5-5","output_config":{"effort":"low"}}}"#;
+        assert!(policy.validate_response(&claude_req_info, msg_oc_low, None).is_err());
+
+        let resp_re_low = br#"{"response":{"model":"gpt-6.2-astra","reasoning_effort":"medium"}}"#;
+        assert!(policy.validate_response(&codex_req_info, resp_re_low, None).is_err());
+
+        let top_re_low = br#"{"model":"gpt-6.2-astra","reasoning_effort":"low"}"#;
+        assert!(policy.validate_response(&codex_req_info, top_re_low, None).is_err());
+
+        // 5. SSE `data: [{...}]` array unwrapping catches both effort downgrades and model swaps!
+        let sse_array_downgrade =
+            "data: [{\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"low\"}}}]\n\n";
+        let err = policy
+            .validate_response(&codex_req_info, sse_array_downgrade.as_bytes(), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("POLICY_REJECTED"));
+
+        let sse_array_model_swap =
+            "data: [{\"response\":{\"model\":\"gpt-6-astra\",\"reasoning\":{\"effort\":\"high\"}}}]\n\n";
+        let err = policy
+            .validate_response(&codex_req_info, sse_array_model_swap.as_bytes(), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("POLICY_REJECTED"));
+
+        let sse_array_ok =
+            "data: [{\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}]\n\n";
+        let ok = policy
+            .validate_response(&codex_req_info, sse_array_ok.as_bytes(), None)
+            .unwrap();
+        assert_eq!(ok.canonical_model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(ok.echoed_effort, Some(ReasoningEffort::High));
+
+        // 5b. Duplicate JSON keys in response bodies (single JSON or SSE) MUST fail closed!
+        let dup_resp = br#"{"model":"gpt-5-mini","model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#;
+        let err = policy.validate_response(&codex_req_info, dup_resp, None).unwrap_err();
+        assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+        assert!(err.to_string().contains("duplicate JSON key"), "got: {err:#}");
+
+        let dup_sse_resp =
+            "data: {\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"low\",\"effort\":\"high\"}}}\n\n";
+        let err = policy
+            .validate_response(&codex_req_info, dup_sse_resp.as_bytes(), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+        assert!(err.to_string().contains("duplicate JSON key"), "got: {err:#}");
+
+        // 6. `validate_response_with_status`: HTTP non-2xx and WS failed/incomplete/error rejected!
+        let valid_resp = br#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}}"#;
+        assert!(
+            policy
+                .validate_response_with_status(
+                    &codex_req_info,
+                    Some("HTTP/1.1 200 OK"),
+                    valid_resp,
+                    None,
+                )
+                .is_ok()
+        );
+        assert!(
+            policy
+                .validate_response_with_status(
+                    &codex_req_info,
+                    Some("HTTP/1.1 201 Created"),
+                    valid_resp,
+                    None,
+                )
+                .is_ok()
+        );
+        for bad_http in [
+            "HTTP/1.1 400 Bad Request",
+            "HTTP/1.1 429 Too Many Requests",
+            "HTTP/1.1 500 Internal Server Error",
+            "HTTP/1.1 302 Found",
+            "HTTP/1.1 101 Switching Protocols",
+            "HTTP/1.1",
+            "HTTP/1.1 2000 Weird",
+        ] {
+            let err = policy
+                .validate_response_with_status(&codex_req_info, Some(bad_http), valid_resp, None)
+                .expect_err(&format!("expected HTTP status {bad_http:?} to be rejected"));
+            assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+        }
+
+        for good_ws in [
+            "WS 101 Switching Protocols (response.completed)",
+            "WS 101 Switching Protocols (response.done)",
+        ] {
+            assert!(
+                policy
+                    .validate_response_with_status(&codex_req_info, Some(good_ws), valid_resp, None)
+                    .is_ok(),
+                "expected WS status {good_ws:?} to pass"
+            );
+        }
+        for bad_ws in [
+            "WS 101 Switching Protocols (response.failed)",
+            "WS 101 Switching Protocols (response.incomplete)",
+            "WS 101 Switching Protocols (error)",
+            "WS 101 Switching Protocols (unknown)",
+            "WS 101 Switching Protocols",
+            "WS 101 Switching Protocols (error) (response.completed)",
+        ] {
+            let err = policy
+                .validate_response_with_status(&codex_req_info, Some(bad_ws), valid_resp, None)
+                .expect_err(&format!("expected WS status {bad_ws:?} to be rejected"));
+            assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+        }
     }
 }

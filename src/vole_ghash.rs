@@ -25,7 +25,7 @@ use mpz_core::Block;
 use mpz_vm_core::memory::correlated::{Key, Mac};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
+use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::Zeroize;
 
 /// MASCOT multiplication repetition parameter ($\tau = 3$) providing 128-bit statistical
@@ -135,9 +135,7 @@ pub fn pack_rcot_block_sender(keys: &[Block; 128]) -> Block {
 pub fn pack_rcot_block_receiver(choices: &[bool; 128], msgs: &[Block; 128]) -> (Block, Block) {
     let mut bytes = [0u8; 16];
     for (i, &choice) in choices.iter().enumerate() {
-        if choice {
-            bytes[i / 8] |= 1u8 << (i % 8);
-        }
+        bytes[i / 8] |= u8::from(choice) << (i % 8);
     }
     let val = Block::new(bytes);
     let mac = Block::inn_prdt_red(msgs, &Block::MONOMIAL);
@@ -656,31 +654,37 @@ pub fn mascot_ole_prover_round1(
             let msgs_slice: &[Block; 128] = rcot_msgs[base..base + 128]
                 .try_into()
                 .expect("slice length is 128");
+            let corr_p_slice: &[[u8; 16]; 128] = v1.corr_p[base..base + 128]
+                .try_into()
+                .expect("slice length is 128");
+            let corr_m_slice: &[[u8; 16]; 128] = v1.corr_m[base..base + 128]
+                .try_into()
+                .expect("slice length is 128");
 
             let (b_raw, m_b_raw) = pack_rcot_block_receiver(choices_slice, msgs_slice);
 
             let mut v_p = Block::ZERO;
             let mut v_m = Block::ZERO;
             for i in 0..128 {
-                let idx = base + i;
-                let choice = choices_slice[i];
+                let choice_ct = Choice::from(u8::from(choices_slice[i]));
                 let msg = msgs_slice[i];
 
                 let pad_b_p = tcr_hash(&effective_sid, t as u32, j as u8, i as u8, 0, msg);
                 let pad_b_m = tcr_hash(&effective_sid, t as u32, j as u8, i as u8, 1, msg);
 
-                v_p ^= pad_b_p
-                    ^ if choice {
-                        Block::new(v1.corr_p[idx])
-                    } else {
-                        Block::ZERO
-                    };
-                v_m ^= pad_b_m
-                    ^ if choice {
-                        Block::new(v1.corr_m[idx])
-                    } else {
-                        Block::ZERO
-                    };
+                let corr_p_raw = corr_p_slice[i];
+                let corr_m_raw = corr_m_slice[i];
+                let mut masked_p = [0u8; 16];
+                let mut masked_m = [0u8; 16];
+                for byte_idx in 0..16 {
+                    masked_p[byte_idx] =
+                        u8::conditional_select(&0u8, &corr_p_raw[byte_idx], choice_ct);
+                    masked_m[byte_idx] =
+                        u8::conditional_select(&0u8, &corr_m_raw[byte_idx], choice_ct);
+                }
+
+                v_p ^= pad_b_p ^ Block::new(masked_p);
+                v_m ^= pad_b_m ^ Block::new(masked_m);
             }
 
             let r_tj = r_weights[t][j];
@@ -821,7 +825,7 @@ mod tests {
     use aes::cipher::{
         BlockEncrypt as _, KeyInit as _, generic_array::GenericArray as AesGenericArray,
     };
-    use aes_gcm::{AeadInPlace as _, Aes128Gcm, Key as GcmKey, NewAead as _, Nonce as GcmNonce};
+    use aes_gcm::{AeadInPlace as _, Aes128Gcm, Key as GcmKey, Nonce as GcmNonce};
     use async_trait::async_trait;
     use mpz_circuits::AES128;
     use mpz_common::{
@@ -1097,7 +1101,7 @@ mod tests {
 
             let (aad, aad_block, len_block) = build_tls13_aad_and_len(pt_len);
 
-            let cipher = Aes128Gcm::new(GcmKey::from_slice(&key));
+            let cipher = Aes128Gcm::new(GcmKey::<Aes128Gcm>::from_slice(&key));
             let mut ct = plaintext.clone();
             let expected_tag_ga = cipher
                 .encrypt_in_place_detached(GcmNonce::from_slice(&nonce), &aad, &mut ct)
@@ -1386,7 +1390,7 @@ mod tests {
         }
         let (aad, aad_block, len_block) = build_tls13_aad_and_len(pt_len);
 
-        let cipher = Aes128Gcm::new(GcmKey::from_slice(&key));
+        let cipher = Aes128Gcm::new(GcmKey::<Aes128Gcm>::from_slice(&key));
         let mut ct = plaintext.clone();
         let expected_tag_ga = cipher
             .encrypt_in_place_detached(GcmNonce::from_slice(&nonce), &aad, &mut ct)
@@ -1633,5 +1637,36 @@ mod tests {
         let v2_0 = mascot_ole_verifier_round2(vs0, &[], &p1_0).unwrap();
         let tag_0 = mascot_ole_prover_finish(ps0, k_t_pub_all_p, &[], delta_p, &v2_0).unwrap();
         assert_eq!(tag_0, expected_tag);
+    }
+
+    #[test]
+    fn test_constant_time_pack_rcot_block_roundtrip() {
+        let mut rng = StdRng::seed_from_u64(0x5eed_c700);
+        let delta = Delta::random(&mut rng).into_inner();
+
+        let cases: [[bool; 128]; 4] = [
+            [false; 128],
+            [true; 128],
+            std::array::from_fn(|i| i % 2 == 1),
+            std::array::from_fn(|_| rng.random()),
+        ];
+        for choices in cases {
+            let keys: [Block; 128] = std::array::from_fn(|_| Block::new(rng.random()));
+            let msgs: [Block; 128] = std::array::from_fn(|i| {
+                if choices[i] {
+                    keys[i] ^ delta
+                } else {
+                    keys[i]
+                }
+            });
+            let packed_key = pack_rcot_block_sender(&keys);
+            let (val, mac) = pack_rcot_block_receiver(&choices, &msgs);
+            assert_eq!(mac, packed_key ^ val.gfmul(delta));
+
+            let val_bytes = val.to_bytes();
+            for (i, &c) in choices.iter().enumerate() {
+                assert_eq!(((val_bytes[i / 8] >> (i % 8)) & 1) != 0, c);
+            }
+        }
     }
 }

@@ -72,7 +72,7 @@ use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use serio::{SinkExt, stream::IoStreamExt};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     cnsa2_circuits::{
@@ -121,6 +121,86 @@ fn zeroize_delta(d: &mut Delta) {
         std::ptr::write_volatile(d, Delta::new(Block::ZERO));
     }
     std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+struct ZeroizeAuthProver(AuthElemProver);
+
+impl Drop for ZeroizeAuthProver {
+    fn drop(&mut self) {
+        zeroize_block(&mut self.0.val);
+        zeroize_block(&mut self.0.mac);
+    }
+}
+
+struct ZeroizeAuthVerifier(AuthElemVerifier);
+
+impl Drop for ZeroizeAuthVerifier {
+    fn drop(&mut self) {
+        zeroize_block(&mut self.0.key);
+    }
+}
+
+struct ZeroizeAuthProverVec(Vec<AuthElemProver>);
+
+impl Drop for ZeroizeAuthProverVec {
+    fn drop(&mut self) {
+        for elem in &mut self.0 {
+            zeroize_block(&mut elem.val);
+            zeroize_block(&mut elem.mac);
+        }
+        self.0.clear();
+    }
+}
+
+struct ZeroizeAuthVerifierVec(Vec<AuthElemVerifier>);
+
+impl Drop for ZeroizeAuthVerifierVec {
+    fn drop(&mut self) {
+        for elem in &mut self.0 {
+            zeroize_block(&mut elem.key);
+        }
+        self.0.clear();
+    }
+}
+
+struct ZeroizeQuadProverVec(Vec<(AuthElemProver, AuthElemProver, AuthElemProver)>);
+
+impl Drop for ZeroizeQuadProverVec {
+    fn drop(&mut self) {
+        for (x, y, z) in &mut self.0 {
+            zeroize_block(&mut x.val);
+            zeroize_block(&mut x.mac);
+            zeroize_block(&mut y.val);
+            zeroize_block(&mut y.mac);
+            zeroize_block(&mut z.val);
+            zeroize_block(&mut z.mac);
+        }
+        self.0.clear();
+    }
+}
+
+struct ZeroizeQuadVerifierVec(Vec<(AuthElemVerifier, AuthElemVerifier, AuthElemVerifier)>);
+
+impl Drop for ZeroizeQuadVerifierVec {
+    fn drop(&mut self) {
+        for (x, y, z) in &mut self.0 {
+            zeroize_block(&mut x.key);
+            zeroize_block(&mut y.key);
+            zeroize_block(&mut z.key);
+        }
+        self.0.clear();
+    }
+}
+
+struct ZeroizeBlockVec(Vec<Block>);
+
+impl Drop for ZeroizeBlockVec {
+    fn drop(&mut self) {
+        for blk in &mut self.0 {
+            zeroize_block(blk);
+        }
+        self.0.clear();
+    }
 }
 
 /// Derives the post-commitment degree-2 QuickSilver transcript seed binding the TLS 1.3
@@ -1725,7 +1805,7 @@ impl Qs1ServerState {
         )?;
 
         // Native H^1, H^2, ..., H^{m+2}
-        let mut h_pow_bytes: Vec<[u8; 16]> = Vec::with_capacity(m + 2);
+        let mut h_pow_bytes: Zeroizing<Vec<[u8; 16]>> = Zeroizing::new(Vec::with_capacity(m + 2));
         h_pow_bytes.push(self.h_bytes);
         for _ in 1..(m + 2) {
             let prev = *h_pow_bytes.last().unwrap();
@@ -1743,10 +1823,10 @@ impl Qs1ServerState {
         }
 
         // Commit 1 random private mask `r_mask` for GF(2^128) QuickSilver quadratic check
-        let mut r_mask_bytes: [u8; 16] = rand::rng().random();
+        let r_mask_bytes: Zeroizing<[u8; 16]> = Zeroizing::new(rand::rng().random());
         let r_mask_ref: Array<U8, 16> = self.vm.alloc()?;
         self.vm.mark_private(r_mask_ref)?;
-        self.vm.assign(r_mask_ref, r_mask_bytes)?;
+        self.vm.assign(r_mask_ref, *r_mask_bytes)?;
         self.vm.commit(r_mask_ref)?;
 
         self.vm
@@ -1769,51 +1849,54 @@ impl Qs1ServerState {
 
         // Extract AuthElemProver for E_K(J_0), H^1..H^{m+2}, and r_mask
         let nonce = gcm_nonce(&self.client_iv_0, record_seq);
-        let mut e_k_j0_bytes = self.native_aes_ecb_block(&gcm_j0(&nonce));
+        let e_k_j0_bytes = Zeroizing::new(self.native_aes_ecb_block(&gcm_j0(&nonce)));
         let e_k_j0_macs = self
             .vm
             .get_macs(rec_handles.e_k_j0_ref)
             .map_err(|e| anyhow!("QS-1 server get_macs(E_K(J_0)): {e}"))?;
-        debug_assert_eq!(macs_to_bytes_16(e_k_j0_macs), e_k_j0_bytes);
-        let e_k_j0_auth = AuthElemProver {
+        debug_assert_eq!(macs_to_bytes_16(e_k_j0_macs), *e_k_j0_bytes);
+        let e_k_j0_auth = ZeroizeAuthProver(AuthElemProver {
             val: bytes_to_ghash_block(&e_k_j0_bytes),
             mac: macs_to_ghash_vole(e_k_j0_macs),
-        };
-        e_k_j0_bytes.zeroize();
+        });
+        drop(e_k_j0_bytes);
 
-        let mut h_powers: Vec<AuthElemProver> = Vec::with_capacity(m + 2);
-        h_powers.push(self.h_auth);
+        let mut h_powers = ZeroizeAuthProverVec(Vec::with_capacity(m + 2));
+        h_powers.0.push(self.h_auth);
         for (&hp_ref, &hp_bytes) in h_pow_refs.iter().zip(h_pow_bytes[1..].iter()) {
             let macs = self
                 .vm
                 .get_macs(hp_ref)
                 .map_err(|e| anyhow!("QS-1 server get_macs(H^j): {e}"))?;
             debug_assert_eq!(macs_to_bytes_16(macs), hp_bytes);
-            h_powers.push(AuthElemProver {
+            h_powers.0.push(AuthElemProver {
                 val: bytes_to_ghash_block(&hp_bytes),
                 mac: macs_to_ghash_vole(macs),
             });
         }
-        for hp in &mut h_pow_bytes {
-            hp.zeroize();
-        }
+        drop(h_pow_bytes);
 
         let r_mask_macs = self
             .vm
             .get_macs(r_mask_ref)
             .map_err(|e| anyhow!("QS-1 server get_macs(r_mask): {e}"))?;
-        debug_assert_eq!(macs_to_bytes_16(r_mask_macs), r_mask_bytes);
-        let r_mask_auth = AuthElemProver {
+        debug_assert_eq!(macs_to_bytes_16(r_mask_macs), *r_mask_bytes);
+        let r_mask_auth = ZeroizeAuthProver(AuthElemProver {
             val: bytes_to_ghash_block(&r_mask_bytes),
             mac: macs_to_ghash_vole(r_mask_macs),
-        };
-        r_mask_bytes.zeroize();
+        });
+        drop(r_mask_bytes);
 
         // Prove H^2 = H*H, H^3 = H^2*H, ..., H^{m+2} = H^{m+1}*H under post-commitment quad_seed
-        let quad_triples: Vec<(AuthElemProver, AuthElemProver, AuthElemProver)> = (0..(m + 1))
-            .map(|j| (h_powers[j], h_powers[0], h_powers[j + 1]))
-            .collect();
-        let quad_proof: Gf128QuadProof = gf128_quad_prove(&quad_triples, r_mask_auth, &quad_seed);
+        let quad_triples = ZeroizeQuadProverVec(
+            (0..(m + 1))
+                .map(|j| (h_powers.0[j], h_powers.0[0], h_powers.0[j + 1]))
+                .collect(),
+        );
+        let quad_proof: Gf128QuadProof =
+            gf128_quad_prove(&quad_triples.0, r_mask_auth.0, &quad_seed);
+        drop(quad_triples);
+        drop(r_mask_auth);
         ctx.io_mut()
             .send(quad_proof)
             .await
@@ -1821,14 +1904,15 @@ impl Qs1ServerState {
 
         let aad_block = tls13_record_aad_block(inner_len + 16);
         let len_block = tls13_gcm_len_block(inner_len);
-        let t_pub = compute_t_pub_prover(
-            &h_powers,
-            e_k_j0_auth,
+        let t_pub = ZeroizeAuthProver(compute_t_pub_prover(
+            &h_powers.0,
+            e_k_j0_auth.0,
             &aad_block,
             &len_block,
             &pub_ct_blocks,
             m,
-        )?;
+        )?);
+        drop(e_k_j0_auth);
 
         // If k == 0 (no secret blocks): skip QS-2 and MASCOT OLE; open t_pub directly!
         if k == 0 {
@@ -1837,8 +1921,8 @@ impl Qs1ServerState {
             }
             ctx.io_mut()
                 .send(TpubOpenMsg {
-                    val: t_pub.val,
-                    mac: t_pub.mac,
+                    val: t_pub.0.val,
+                    mac: t_pub.0.mac,
                 })
                 .await
                 .context("send TpubOpenMsg (k=0)")?;
@@ -1891,34 +1975,41 @@ impl Qs1ServerState {
             None => None,
         };
 
-        let mut k_c_elems: Vec<AuthElemVerifier> = Vec::with_capacity(k);
+        let mut k_c_elems = ZeroizeAuthVerifierVec(Vec::with_capacity(k));
         for c_ref in &qs2_handles.c_block_refs {
             let keys = qs2
                 .get_keys(*c_ref)
                 .map_err(|e| anyhow!("QS-2 server get_keys(C_sec): {e}"))?;
-            k_c_elems.push(AuthElemVerifier {
+            k_c_elems.0.push(AuthElemVerifier {
                 key: keys_to_ghash_vole(keys),
             });
         }
 
         // --- Step C: MASCOT tau=3 Authenticated OLE-GHASH ---
         // For secret block `blk`, its GHASH power is H^{m + 1 - blk} = h_powers[m - blk].
-        let h_sec_powers: Vec<AuthElemProver> =
-            secret_blocks.iter().map(|&blk| h_powers[m - blk]).collect();
+        let h_sec_powers = ZeroizeAuthProverVec(
+            secret_blocks.iter().map(|&blk| h_powers.0[m - blk]).collect(),
+        );
+        drop(h_powers);
 
         let ole_rcot_count = MASCOT_TAU * 128 * k;
         let RCOTSenderOutput {
-            keys: rcot_keys, ..
+            keys: rcot_keys_raw,
+            ..
         } = take_sender_rcots(&mut self.qs2_sender, ctx, ole_rcot_count).await?;
+        let rcot_keys = ZeroizeBlockVec(rcot_keys_raw);
 
         let ole_sid = derive_mascot_ole_sid(&self.h_ch_sf, &sid, record_seq);
         let (ole_v_state, v1_msg): (_, MascotOleV1Msg) = mascot_ole_verifier_round1(
             &ole_sid,
             self.delta_v.into_inner(),
-            &rcot_keys,
-            t_pub,
-            &h_sec_powers,
+            &rcot_keys.0,
+            t_pub.0,
+            &h_sec_powers.0,
         )?;
+        drop(rcot_keys);
+        drop(h_sec_powers);
+        drop(t_pub);
         ctx.io_mut()
             .send(v1_msg)
             .await
@@ -1930,7 +2021,8 @@ impl Qs1ServerState {
             .await
             .context("recv MascotOleP1Msg")?;
 
-        let v2_msg: MascotOleV2Msg = mascot_ole_verifier_round2(ole_v_state, &k_c_elems, &p1_msg)?;
+        let v2_msg: MascotOleV2Msg = mascot_ole_verifier_round2(ole_v_state, &k_c_elems.0, &p1_msg)?;
+        drop(k_c_elems);
         ctx.io_mut()
             .send(v2_msg)
             .await
@@ -2023,7 +2115,7 @@ impl Qs1ServerState {
             &[],
         )?;
 
-        let mut h_pow_bytes: Vec<[u8; 16]> = Vec::with_capacity(m + 2);
+        let mut h_pow_bytes: Zeroizing<Vec<[u8; 16]>> = Zeroizing::new(Vec::with_capacity(m + 2));
         h_pow_bytes.push(self.h_bytes);
         for _ in 1..(m + 2) {
             let prev = *h_pow_bytes.last().unwrap();
@@ -2039,10 +2131,10 @@ impl Qs1ServerState {
             h_pow_refs.push(r);
         }
 
-        let mut r_mask_bytes: [u8; 16] = rand::rng().random();
+        let r_mask_bytes: Zeroizing<[u8; 16]> = Zeroizing::new(rand::rng().random());
         let r_mask_ref: Array<U8, 16> = self.vm.alloc()?;
         self.vm.mark_private(r_mask_ref)?;
-        self.vm.assign(r_mask_ref, r_mask_bytes)?;
+        self.vm.assign(r_mask_ref, *r_mask_bytes)?;
         self.vm.commit(r_mask_ref)?;
 
         self.vm
@@ -2064,49 +2156,51 @@ impl Qs1ServerState {
             collect_padded_blocks(rec_handles.pub_ct_futs, "QS-1 server body C_pub")?;
 
         let nonce = gcm_nonce(&self.client_iv_0, record_seq);
-        let mut e_k_j0_bytes = self.native_aes_ecb_block(&gcm_j0(&nonce));
+        let e_k_j0_bytes = Zeroizing::new(self.native_aes_ecb_block(&gcm_j0(&nonce)));
         let e_k_j0_macs = self
             .vm
             .get_macs(rec_handles.e_k_j0_ref)
             .map_err(|e| anyhow!("QS-1 server body get_macs(E_K(J_0)): {e}"))?;
-        debug_assert_eq!(macs_to_bytes_16(e_k_j0_macs), e_k_j0_bytes);
-        let e_k_j0_auth = AuthElemProver {
+        debug_assert_eq!(macs_to_bytes_16(e_k_j0_macs), *e_k_j0_bytes);
+        let e_k_j0_auth = ZeroizeAuthProver(AuthElemProver {
             val: bytes_to_ghash_block(&e_k_j0_bytes),
             mac: macs_to_ghash_vole(e_k_j0_macs),
-        };
-        e_k_j0_bytes.zeroize();
+        });
+        drop(e_k_j0_bytes);
 
-        let mut h_powers: Vec<AuthElemProver> = Vec::with_capacity(m + 2);
-        h_powers.push(self.h_auth);
+        let mut h_powers = ZeroizeAuthProverVec(Vec::with_capacity(m + 2));
+        h_powers.0.push(self.h_auth);
         for (&hp_ref, &hp_bytes) in h_pow_refs.iter().zip(h_pow_bytes[1..].iter()) {
             let macs = self
                 .vm
                 .get_macs(hp_ref)
                 .map_err(|e| anyhow!("QS-1 server body get_macs(H^j): {e}"))?;
             debug_assert_eq!(macs_to_bytes_16(macs), hp_bytes);
-            h_powers.push(AuthElemProver {
+            h_powers.0.push(AuthElemProver {
                 val: bytes_to_ghash_block(&hp_bytes),
                 mac: macs_to_ghash_vole(macs),
             });
         }
-        for hp in &mut h_pow_bytes {
-            hp.zeroize();
-        }
+        drop(h_pow_bytes);
 
         let r_mask_macs = self
             .vm
             .get_macs(r_mask_ref)
             .map_err(|e| anyhow!("QS-1 server body get_macs(r_mask): {e}"))?;
-        let r_mask_auth = AuthElemProver {
+        let r_mask_auth = ZeroizeAuthProver(AuthElemProver {
             val: bytes_to_ghash_block(&r_mask_bytes),
             mac: macs_to_ghash_vole(r_mask_macs),
-        };
-        r_mask_bytes.zeroize();
+        });
+        drop(r_mask_bytes);
 
-        let quad_triples: Vec<(AuthElemProver, AuthElemProver, AuthElemProver)> = (0..(m + 1))
-            .map(|j| (h_powers[j], h_powers[0], h_powers[j + 1]))
-            .collect();
-        let quad_proof = gf128_quad_prove(&quad_triples, r_mask_auth, &quad_seed);
+        let quad_triples = ZeroizeQuadProverVec(
+            (0..(m + 1))
+                .map(|j| (h_powers.0[j], h_powers.0[0], h_powers.0[j + 1]))
+                .collect(),
+        );
+        let quad_proof = gf128_quad_prove(&quad_triples.0, r_mask_auth.0, &quad_seed);
+        drop(quad_triples);
+        drop(r_mask_auth);
         ctx.io_mut()
             .send(quad_proof)
             .await
@@ -2114,24 +2208,27 @@ impl Qs1ServerState {
 
         let aad_block = tls13_record_aad_block(inner_len + 16);
         let len_block = tls13_gcm_len_block(inner_len);
-        let t_pub = compute_t_pub_prover(
-            &h_powers,
-            e_k_j0_auth,
+        let t_pub = ZeroizeAuthProver(compute_t_pub_prover(
+            &h_powers.0,
+            e_k_j0_auth.0,
             &aad_block,
             &len_block,
             &pub_ct_blocks,
             m,
-        )?;
+        )?);
+        drop(e_k_j0_auth);
+        drop(h_powers);
 
         ctx.io_mut()
             .send(TpubOpenMsg {
-                val: t_pub.val,
-                mac: t_pub.mac,
+                val: t_pub.0.val,
+                mac: t_pub.0.mac,
             })
             .await
             .context("send body TpubOpenMsg")?;
 
-        let tag_bytes = ghash_block_to_bytes(t_pub.val);
+        let tag_bytes = ghash_block_to_bytes(t_pub.0.val);
+        drop(t_pub);
         Ok(assemble_plaintext_record(inner_len, &pub_ct_blocks, tag_bytes))
     }
 }
@@ -2466,18 +2563,18 @@ impl Qs1ClientState {
             .vm
             .get_keys(rec_handles.e_k_j0_ref)
             .map_err(|e| anyhow!("QS-1 client get_keys(E_K(J_0)): {e}"))?;
-        let e_k_j0_auth = AuthElemVerifier {
+        let e_k_j0_auth = ZeroizeAuthVerifier(AuthElemVerifier {
             key: keys_to_ghash_vole(e_k_j0_keys),
-        };
+        });
 
-        let mut k_h_powers: Vec<AuthElemVerifier> = Vec::with_capacity(m + 2);
-        k_h_powers.push(self.h_auth);
+        let mut k_h_powers = ZeroizeAuthVerifierVec(Vec::with_capacity(m + 2));
+        k_h_powers.0.push(self.h_auth);
         for &hp_ref in &h_pow_refs {
             let keys = self
                 .vm
                 .get_keys(hp_ref)
                 .map_err(|e| anyhow!("QS-1 client get_keys(H^j): {e}"))?;
-            k_h_powers.push(AuthElemVerifier {
+            k_h_powers.0.push(AuthElemVerifier {
                 key: keys_to_ghash_vole(keys),
             });
         }
@@ -2486,9 +2583,9 @@ impl Qs1ClientState {
             .vm
             .get_keys(r_mask_ref)
             .map_err(|e| anyhow!("QS-1 client get_keys(r_mask): {e}"))?;
-        let r_mask_auth = AuthElemVerifier {
+        let r_mask_auth = ZeroizeAuthVerifier(AuthElemVerifier {
             key: keys_to_ghash_vole(r_mask_keys),
-        };
+        });
 
         // Verify H^2 = H*H, ..., H^{m+2} = H^{m+1}*H under post-commitment quad_seed
         let quad_proof: Gf128QuadProof = ctx
@@ -2496,28 +2593,33 @@ impl Qs1ClientState {
             .expect_next()
             .await
             .context("recv Gf128QuadProof")?;
-        let quad_triples: Vec<(AuthElemVerifier, AuthElemVerifier, AuthElemVerifier)> = (0..(m + 1))
-            .map(|j| (k_h_powers[j], k_h_powers[0], k_h_powers[j + 1]))
-            .collect();
+        let quad_triples = ZeroizeQuadVerifierVec(
+            (0..(m + 1))
+                .map(|j| (k_h_powers.0[j], k_h_powers.0[0], k_h_powers.0[j + 1]))
+                .collect(),
+        );
         gf128_quad_verify(
-            &quad_triples,
-            r_mask_auth,
+            &quad_triples.0,
+            r_mask_auth.0,
             self.delta_p.into_inner(),
             &quad_proof,
             &quad_seed,
         )
         .context("verify Gf128QuadProof for H^2..H^{m+2}")?;
+        drop(quad_triples);
+        drop(r_mask_auth);
 
         let aad_block = tls13_record_aad_block(inner_len + 16);
         let len_block = tls13_gcm_len_block(inner_len);
-        let k_t_pub = compute_t_pub_verifier(
-            &k_h_powers,
-            e_k_j0_auth,
+        let k_t_pub = ZeroizeAuthVerifier(compute_t_pub_verifier(
+            &k_h_powers.0,
+            e_k_j0_auth.0,
             &aad_block,
             &len_block,
             &pub_ct_blocks,
             m,
-        )?;
+        )?);
+        drop(e_k_j0_auth);
 
         // If k == 0 (no secret blocks): verify opened t_pub MAC directly and assemble Record 0!
         if k == 0 {
@@ -2529,7 +2631,7 @@ impl Qs1ClientState {
                 .expect_next()
                 .await
                 .context("recv TpubOpenMsg (k=0)")?;
-            let expected_mac = k_t_pub.key ^ open_msg.val.gfmul(*self.delta_p.as_block());
+            let expected_mac = k_t_pub.0.key ^ open_msg.val.gfmul(*self.delta_p.as_block());
             if !bool::from(open_msg.mac.to_bytes().ct_eq(&expected_mac.to_bytes())) {
                 bail!("QS-1 client: t_pub MAC verification failed (k=0)");
             }
@@ -2583,9 +2685,9 @@ impl Qs1ClientState {
         };
 
         // Compute native secret ciphertext blocks `C_secret_t = M_secret_t ^ KS_t` (zeroed past inner_len)
-        let mut plain_sec_blocks = layout.build_secret_plaintext_blocks(secret_bytes)?;
+        let plain_sec_blocks = Zeroizing::new(layout.build_secret_plaintext_blocks(secret_bytes)?);
         let mut c_secret_bytes: Vec<(usize, [u8; 16])> = Vec::with_capacity(k);
-        let mut c_elems: Vec<AuthElemProver> = Vec::with_capacity(k);
+        let mut c_elems = ZeroizeAuthProverVec(Vec::with_capacity(k));
         for ((&(blk, ks_padded), pt_blk), &c_ref) in sec_ks_blocks
             .iter()
             .zip(plain_sec_blocks.iter())
@@ -2599,26 +2701,28 @@ impl Qs1ClientState {
                 .get_macs(c_ref)
                 .map_err(|e| anyhow!("QS-2 client get_macs(C_sec): {e}"))?;
             debug_assert_eq!(macs_to_bytes_16(macs), ct_blk);
-            c_elems.push(AuthElemProver {
+            c_elems.0.push(AuthElemProver {
                 val: bytes_to_ghash_block(&ct_blk),
                 mac: macs_to_ghash_vole(macs),
             });
             c_secret_bytes.push((blk, ct_blk));
         }
-        for blk in &mut plain_sec_blocks {
-            blk.zeroize();
-        }
+        drop(plain_sec_blocks);
 
         // --- Step C: MASCOT tau=3 Authenticated OLE-GHASH ---
-        let k_h_sec_powers: Vec<AuthElemVerifier> =
-            secret_blocks.iter().map(|&blk| k_h_powers[m - blk]).collect();
+        let k_h_sec_powers = ZeroizeAuthVerifierVec(
+            secret_blocks.iter().map(|&blk| k_h_powers.0[m - blk]).collect(),
+        );
+        drop(k_h_powers);
 
         let ole_rcot_count = MASCOT_TAU * 128 * k;
         let RCOTReceiverOutput {
-            choices: rcot_choices,
-            msgs: rcot_macs,
+            choices: rcot_choices_raw,
+            msgs: rcot_macs_raw,
             ..
         } = take_receiver_rcots(&mut self.qs2_receiver, ctx, ole_rcot_count).await?;
+        let rcot_choices = Zeroizing::new(rcot_choices_raw);
+        let rcot_macs = ZeroizeBlockVec(rcot_macs_raw);
 
         let v1_msg: MascotOleV1Msg = ctx
             .io_mut()
@@ -2631,11 +2735,14 @@ impl Qs1ClientState {
         let (ole_p_state, p1_msg): (_, MascotOleP1Msg) = mascot_ole_prover_round1(
             &ole_sid,
             &rcot_choices,
-            &rcot_macs,
-            &c_elems,
+            &rcot_macs.0,
+            &c_elems.0,
             &v1_msg,
             r_seed,
         )?;
+        drop(rcot_choices);
+        drop(rcot_macs);
+        drop(c_elems);
         ctx.io_mut()
             .send(p1_msg)
             .await
@@ -2649,12 +2756,14 @@ impl Qs1ClientState {
 
         let tag_bytes: [u8; 16] = mascot_ole_prover_finish(
             ole_p_state,
-            k_t_pub,
-            &k_h_sec_powers,
+            k_t_pub.0,
+            &k_h_sec_powers.0,
             self.delta_p.into_inner(),
             &v2_msg,
         )
         .context("mascot_ole_prover_finish tag verification")?;
+        drop(k_t_pub);
+        drop(k_h_sec_powers);
 
         Ok((
             assemble_record0(
@@ -2781,18 +2890,18 @@ impl Qs1ClientState {
             .vm
             .get_keys(rec_handles.e_k_j0_ref)
             .map_err(|e| anyhow!("QS-1 client body get_keys(E_K(J_0)): {e}"))?;
-        let e_k_j0_auth = AuthElemVerifier {
+        let e_k_j0_auth = ZeroizeAuthVerifier(AuthElemVerifier {
             key: keys_to_ghash_vole(e_k_j0_keys),
-        };
+        });
 
-        let mut k_h_powers: Vec<AuthElemVerifier> = Vec::with_capacity(m + 2);
-        k_h_powers.push(self.h_auth);
+        let mut k_h_powers = ZeroizeAuthVerifierVec(Vec::with_capacity(m + 2));
+        k_h_powers.0.push(self.h_auth);
         for &hp_ref in &h_pow_refs {
             let keys = self
                 .vm
                 .get_keys(hp_ref)
                 .map_err(|e| anyhow!("QS-1 client body get_keys(H^j): {e}"))?;
-            k_h_powers.push(AuthElemVerifier {
+            k_h_powers.0.push(AuthElemVerifier {
                 key: keys_to_ghash_vole(keys),
             });
         }
@@ -2801,44 +2910,51 @@ impl Qs1ClientState {
             .vm
             .get_keys(r_mask_ref)
             .map_err(|e| anyhow!("QS-1 client body get_keys(r_mask): {e}"))?;
-        let r_mask_auth = AuthElemVerifier {
+        let r_mask_auth = ZeroizeAuthVerifier(AuthElemVerifier {
             key: keys_to_ghash_vole(r_mask_keys),
-        };
+        });
 
         let quad_proof: Gf128QuadProof = ctx
             .io_mut()
             .expect_next()
             .await
             .context("recv body Gf128QuadProof")?;
-        let quad_triples: Vec<(AuthElemVerifier, AuthElemVerifier, AuthElemVerifier)> = (0..(m + 1))
-            .map(|j| (k_h_powers[j], k_h_powers[0], k_h_powers[j + 1]))
-            .collect();
+        let quad_triples = ZeroizeQuadVerifierVec(
+            (0..(m + 1))
+                .map(|j| (k_h_powers.0[j], k_h_powers.0[0], k_h_powers.0[j + 1]))
+                .collect(),
+        );
         gf128_quad_verify(
-            &quad_triples,
-            r_mask_auth,
+            &quad_triples.0,
+            r_mask_auth.0,
             self.delta_p.into_inner(),
             &quad_proof,
             &quad_seed,
         )
         .context("verify body Gf128QuadProof")?;
+        drop(quad_triples);
+        drop(r_mask_auth);
 
         let aad_block = tls13_record_aad_block(inner_len + 16);
         let len_block = tls13_gcm_len_block(inner_len);
-        let k_t_pub = compute_t_pub_verifier(
-            &k_h_powers,
-            e_k_j0_auth,
+        let k_t_pub = ZeroizeAuthVerifier(compute_t_pub_verifier(
+            &k_h_powers.0,
+            e_k_j0_auth.0,
             &aad_block,
             &len_block,
             &pub_ct_blocks,
             m,
-        )?;
+        )?);
+        drop(e_k_j0_auth);
+        drop(k_h_powers);
 
         let open_msg: TpubOpenMsg = ctx
             .io_mut()
             .expect_next()
             .await
             .context("recv body TpubOpenMsg")?;
-        let expected_mac = k_t_pub.key ^ open_msg.val.gfmul(*self.delta_p.as_block());
+        let expected_mac = k_t_pub.0.key ^ open_msg.val.gfmul(*self.delta_p.as_block());
+        drop(k_t_pub);
         if !bool::from(open_msg.mac.to_bytes().ct_eq(&expected_mac.to_bytes())) {
             bail!("QS-1 client: body t_pub MAC verification failed");
         }

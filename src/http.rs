@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::types::{BodyPayload, Record0Layout, SecretSpan};
 
@@ -971,6 +971,14 @@ pub fn verifier_validate_record0_layout(
         bail!("Record 0 must contain exactly one Host header (found {host_count})");
     }
 
+    if matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS")
+        && (expected_body_len > 0 || content_length.is_some_and(|cl| cl > 0))
+    {
+        bail!(
+            "Record 0 {method} request must not carry a non-empty body (expected_body_len={expected_body_len}, content_length={content_length:?})"
+        );
+    }
+
     if expected_body_len > 0 {
         match content_length {
             Some(cl) if cl == expected_body_len => {}
@@ -1212,7 +1220,7 @@ pub fn parse_and_split_http_request(
 pub async fn read_http_request<R: AsyncRead + Unpin>(
     r: &mut R,
 ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-    let mut raw_head = Vec::with_capacity(2048);
+    let mut raw_head = Zeroizing::new(Vec::with_capacity(2048));
     let mut byte = [0u8; 1];
 
     loop {
@@ -1236,7 +1244,7 @@ pub async fn read_http_request<R: AsyncRead + Unpin>(
 
     if parsed.is_chunked {
         let body = read_chunked_body_exact(r).await?;
-        return Ok(Some((raw_head, body)));
+        return Ok(Some((std::mem::take(&mut *raw_head), body)));
     }
 
     let cl = parsed.content_length.unwrap_or(0);
@@ -1249,7 +1257,7 @@ pub async fn read_http_request<R: AsyncRead + Unpin>(
             .await
             .with_context(|| format!("EOF reading {cl}-byte HTTP request body"))?;
     }
-    Ok(Some((raw_head, body)))
+    Ok(Some((std::mem::take(&mut *raw_head), body)))
 }
 
 async fn read_exact_incremental<R: AsyncRead + Unpin>(
@@ -2813,9 +2821,8 @@ fn decode_content_encoding(body: &[u8], content_encoding: Option<&str>) -> Resul
             "gzip" | "x-gzip" => {
                 current = gunzip(&current).context("gzip decode body")?;
             }
-            _ => {
-                // Stop peeling at unsupported inner encoding (e.g. `br`).
-                break;
+            other => {
+                bail!("unsupported Content-Encoding {other:?}; only identity, gzip/x-gzip, and zstd are supported");
             }
         }
     }
@@ -2825,7 +2832,7 @@ fn decode_content_encoding(body: &[u8], content_encoding: Option<&str>) -> Resul
 /// Pure-Rust RFC 1952 (gzip) + RFC 1951 (DEFLATE) decompressor (handles stored, fixed,
 /// dynamic Huffman blocks, multi-member streams with isolated member windows, FHCRC,
 /// and IEEE CRC-32 + ISIZE verification).
-fn gunzip(data: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn gunzip(data: &[u8]) -> Result<Vec<u8>> {
     let mut pos = 0usize;
     let mut all_out = Vec::new();
     let mut member_count = 0usize;
@@ -4441,5 +4448,72 @@ mod tests {
         );
         assert!(!poisoned.headers_complete());
         assert!(poisoned.raw_response_headers().is_none());
+    }
+
+    #[test]
+    fn verifier_rejects_get_head_options_with_non_empty_body() {
+        for method in ["GET", "OPTIONS"] {
+            let head = format!(
+                "{method} /v1/responses HTTP/1.1\r\n\
+                 Host: api.openai.com\r\n\
+                 Authorization: Bearer sk-test-secret-1234567890\r\n\
+                 Content-Length: 2\r\n\r\n"
+            );
+            let split_err =
+                parse_and_split_http_request(head.as_bytes(), b"{}".to_vec(), "api.openai.com")
+                    .expect_err("parse_and_split_http_request must reject non-empty GET/OPTIONS body");
+            assert!(
+                format!("{split_err:#}").contains("must not carry a non-empty body"),
+                "unexpected split error for {method}: {split_err:#}"
+            );
+
+            // Also verify direct verifier_validate_record0_layout rejects a forged Record0Layout.
+            let mut masked = head.as_bytes().to_vec();
+            let tok = b"sk-test-secret-1234567890";
+            let start = masked.windows(tok.len()).position(|w| w == tok).unwrap();
+            let end = start + tok.len();
+            masked[start..end].fill(0);
+            masked.push(CONTENT_APPLICATION_DATA);
+            let layout = Record0Layout {
+                masked_inner_plaintext: masked,
+                header_len: head.len(),
+                secret_spans: vec![SecretSpan {
+                    start,
+                    end,
+                    header_name: "authorization".to_string(),
+                }],
+            };
+            let err = verifier_validate_record0_layout(&layout, "api.openai.com", 2)
+                .expect_err("verifier_validate_record0_layout must reject non-empty GET/OPTIONS body");
+            assert!(
+                format!("{err:#}").contains("must not carry a non-empty body"),
+                "unexpected verifier error for {method}: {err:#}"
+            );
+        }
+
+        // HEAD is disallowed at the HTTP method allowlist itself.
+        let head_req = "HEAD /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: 2\r\n\r\n";
+        let head_err =
+            parse_and_split_http_request(head_req.as_bytes(), b"{}".to_vec(), "api.openai.com")
+                .expect_err("HEAD must be rejected");
+        assert!(format!("{head_err:#}").contains("disallowed HTTP request method"));
+    }
+
+    #[test]
+    fn decode_content_encoding_fails_closed_on_unsupported_br() {
+        let mut tracker = HttpResponseStreamTracker::new();
+        tracker
+            .feed(
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 4\r\n\r\n\x01\x02\x03\x04",
+            )
+            .unwrap();
+        assert!(tracker.is_complete());
+        let err = tracker
+            .parsed_summary()
+            .expect_err("unsupported Content-Encoding: br must fail closed");
+        assert!(
+            format!("{err:#}").contains("unsupported Content-Encoding"),
+            "unexpected error: {err:#}"
+        );
     }
 }

@@ -2,7 +2,7 @@
 //! AES-128-GCM / CTR / GHASH primitives, and Mozilla WebPKI handshake verification
 //! for `noldor` (Approach A: Wire-Identical Verifier-Owned ECDHE).
 
-use aes_gcm::{Aes128Gcm, Aes256Gcm, NewAead, aead::AeadMutInPlace};
+use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit, aead::AeadInPlace};
 use anyhow::{Context, Result, anyhow, bail};
 use hmac::{Hmac, Mac};
 use ring::agreement::{self, EphemeralPrivateKey, UnparsedPublicKey, X25519};
@@ -59,6 +59,8 @@ pub const GROUP_SECP256R1: u16 = 0x0017;
 pub const MAX_TLS_PLAINTEXT: usize = 16384;
 /// Maximum RFC 8446 §5.2 `TLSCiphertext.encrypted_record` length (`2^14 + 256 = 16640`).
 pub const MAX_TLS_CIPHERTEXT: usize = MAX_TLS_PLAINTEXT + 256;
+/// Conservative RFC 8446 §5.5 / NIST SP 800-38D per-key AES-GCM record sequence limit (`2^24`).
+pub const MAX_TLS13_RECORDS_PER_KEY: u64 = 1u64 << 24;
 
 /// Signature schemes offered in `ClientHello` (`signature_algorithms`, `0x000d`).
 const OFFERED_SIGNATURE_ALGORITHMS: &[u16] = &[
@@ -361,23 +363,29 @@ pub fn hkdf_label_msg(length: u16, label: &[u8], context: &[u8]) -> Vec<u8> {
     out
 }
 
-/// RFC 8446 §7.1 `HKDF-Expand-Label(Secret, Label, Context, Length)`.
-pub fn hkdf_expand_label(secret: &[u8; 32], label: &[u8], context: &[u8], len: usize) -> Vec<u8> {
+/// Internal zeroizing variant of [`hkdf_expand_label`] returning `Zeroizing<Vec<u8>>`
+/// so intermediate TLS 1.3 key/IV/Finished buffers are wiped on drop.
+pub fn hkdf_expand_label_zeroizing(
+    secret: &[u8; 32],
+    label: &[u8],
+    context: &[u8],
+    len: usize,
+) -> Zeroizing<Vec<u8>> {
     if len == 0 {
-        return Vec::new();
+        return Zeroizing::new(Vec::new());
     }
     let length_u16 = u16::try_from(len).expect("HKDF-Expand-Label length exceeds u16::MAX");
     if len <= 32 {
         let info = hkdf_label_msg(length_u16, label, context);
         let full = Zeroizing::new(hmac_sha256_native(secret, &info));
-        return full[..len].to_vec();
+        return Zeroizing::new(full[..len].to_vec());
     }
     // General multi-block HKDF-Expand (RFC 5869 §2.3) for len > 32.
     let n_blocks = len.div_ceil(32);
     assert!(n_blocks <= 255, "HKDF-Expand length exceeds 255 * HashLen");
     let info_with_one = hkdf_label_msg(length_u16, label, context);
     let hkdf_label = &info_with_one[..info_with_one.len() - 1];
-    let mut okm = Vec::with_capacity(n_blocks * 32);
+    let mut okm = Zeroizing::new(Vec::with_capacity(n_blocks * 32));
     let mut prev = Zeroizing::new([0u8; 32]);
     for counter in 1..=(n_blocks as u8) {
         let mut mac =
@@ -394,6 +402,12 @@ pub fn hkdf_expand_label(secret: &[u8; 32], label: &[u8], context: &[u8], len: u
     okm
 }
 
+/// RFC 8446 §7.1 `HKDF-Expand-Label(Secret, Label, Context, Length)`.
+pub fn hkdf_expand_label(secret: &[u8; 32], label: &[u8], context: &[u8], len: usize) -> Vec<u8> {
+    let okm = hkdf_expand_label_zeroizing(secret, label, context, len);
+    okm.to_vec()
+}
+
 /// Single-block raw SHA-256 compression function `Compress(state, block)`.
 pub fn sha256_compress_one_block(mut state: [u32; 8], block: &[u8; 64]) -> [u32; 8] {
     use sha2::digest::generic_array::{GenericArray, typenum::U64};
@@ -405,8 +419,9 @@ pub fn sha256_compress_one_block(mut state: [u32; 8], block: &[u8; 64]) -> [u32;
 
 /// Computes RFC 8446 §7.1 `derived_early = Derive-Secret(HKDF-Extract(0, 0), "derived", "")`.
 pub fn derived_early_secret() -> [u8; 32] {
-    let early = hkdf_extract(&[0u8; 32], &[0u8; 32]);
-    hkdf_expand_label(&early, b"derived", &EMPTY_SHA256, 32)
+    let early = Zeroizing::new(hkdf_extract(&[0u8; 32], &[0u8; 32]));
+    hkdf_expand_label_zeroizing(&early, b"derived", &EMPTY_SHA256, 32)
+        .as_slice()
         .try_into()
         .unwrap()
 }
@@ -429,10 +444,12 @@ pub fn precompute_derived_early_hmac_states() -> ([u32; 8], [u32; 8]) {
 
 /// Derives AES-128-GCM `(key, iv)` from a 32-byte TLS 1.3 traffic secret.
 pub fn derive_key_iv(secret: &[u8; 32]) -> ([u8; 16], [u8; 12]) {
-    let key: [u8; 16] = hkdf_expand_label(secret, b"key", b"", 16)
+    let key: [u8; 16] = hkdf_expand_label_zeroizing(secret, b"key", b"", 16)
+        .as_slice()
         .try_into()
         .unwrap();
-    let iv: [u8; 12] = hkdf_expand_label(secret, b"iv", b"", 12)
+    let iv: [u8; 12] = hkdf_expand_label_zeroizing(secret, b"iv", b"", 12)
+        .as_slice()
         .try_into()
         .unwrap();
     (key, iv)
@@ -440,7 +457,8 @@ pub fn derive_key_iv(secret: &[u8; 32]) -> ([u8; 16], [u8; 12]) {
 
 /// Advances an application traffic secret per RFC 8446 §7.2 (`"traffic upd"`, for `KeyUpdate`).
 pub fn derive_next_app_secret(secret: &[u8; 32]) -> [u8; 32] {
-    hkdf_expand_label(secret, b"traffic upd", b"", 32)
+    hkdf_expand_label_zeroizing(secret, b"traffic upd", b"", 32)
+        .as_slice()
         .try_into()
         .unwrap()
 }
@@ -451,14 +469,18 @@ pub fn derive_handshake_secrets_z(
     z: &[u8],
     h_ch_sh: &[u8; 32],
 ) -> ([u8; 32], [u8; 32], [u8; 32]) {
-    let derived_early = derived_early_secret();
-    let handshake_secret = hkdf_extract(&derived_early, z);
-    let c_hs_traffic: [u8; 32] = hkdf_expand_label(&handshake_secret, b"c hs traffic", h_ch_sh, 32)
-        .try_into()
-        .unwrap();
-    let s_hs_traffic: [u8; 32] = hkdf_expand_label(&handshake_secret, b"s hs traffic", h_ch_sh, 32)
-        .try_into()
-        .unwrap();
+    let derived_early = Zeroizing::new(derived_early_secret());
+    let handshake_secret = hkdf_extract(&*derived_early, z);
+    let c_hs_traffic: [u8; 32] =
+        hkdf_expand_label_zeroizing(&handshake_secret, b"c hs traffic", h_ch_sh, 32)
+            .as_slice()
+            .try_into()
+            .unwrap();
+    let s_hs_traffic: [u8; 32] =
+        hkdf_expand_label_zeroizing(&handshake_secret, b"s hs traffic", h_ch_sh, 32)
+            .as_slice()
+            .try_into()
+            .unwrap();
     (handshake_secret, c_hs_traffic, s_hs_traffic)
 }
 
@@ -479,16 +501,23 @@ pub fn derive_all_native_secrets_z(
 ) -> NativeAppSecrets {
     let (handshake_secret, c_hs_traffic, s_hs_traffic) = derive_handshake_secrets_z(z, h_ch_sh);
     let derived_hs = Zeroizing::new(
-        <[u8; 32]>::try_from(hkdf_expand_label(&handshake_secret, b"derived", &EMPTY_SHA256, 32))
-            .unwrap(),
+        <[u8; 32]>::try_from(
+            hkdf_expand_label_zeroizing(&handshake_secret, b"derived", &EMPTY_SHA256, 32)
+                .as_slice(),
+        )
+        .unwrap(),
     );
     let master_secret = hkdf_extract(&*derived_hs, &[0u8; 32]);
-    let client_app_0: [u8; 32] = hkdf_expand_label(&master_secret, b"c ap traffic", h_ch_sf, 32)
-        .try_into()
-        .unwrap();
-    let server_app_0: [u8; 32] = hkdf_expand_label(&master_secret, b"s ap traffic", h_ch_sf, 32)
-        .try_into()
-        .unwrap();
+    let client_app_0: [u8; 32] =
+        hkdf_expand_label_zeroizing(&master_secret, b"c ap traffic", h_ch_sf, 32)
+            .as_slice()
+            .try_into()
+            .unwrap();
+    let server_app_0: [u8; 32] =
+        hkdf_expand_label_zeroizing(&master_secret, b"s ap traffic", h_ch_sf, 32)
+            .as_slice()
+            .try_into()
+            .unwrap();
     let (client_key_0, client_iv_0) = derive_key_iv(&client_app_0);
     let (server_key_0, server_iv_0) = derive_key_iv(&server_app_0);
     NativeAppSecrets {
@@ -545,28 +574,29 @@ pub fn hkdf_extract_384(salt: &[u8], ikm: &[u8]) -> [u8; 48] {
     }
 }
 
-/// RFC 8446 §7.1 `HKDF-Expand-Label(Secret, Label, Context, Length)` using HMAC-SHA384.
-pub fn hkdf_expand_label_384(
+/// Internal zeroizing variant of [`hkdf_expand_label_384`] returning `Zeroizing<Vec<u8>>`
+/// so intermediate TLS 1.3 SHA-384 key/IV/Finished buffers are wiped on drop.
+pub fn hkdf_expand_label_384_zeroizing(
     secret: &[u8; 48],
     label: &[u8],
     context: &[u8],
     len: usize,
-) -> Vec<u8> {
+) -> Zeroizing<Vec<u8>> {
     if len == 0 {
-        return Vec::new();
+        return Zeroizing::new(Vec::new());
     }
     let length_u16 = u16::try_from(len).expect("HKDF-Expand-Label length exceeds u16::MAX");
     if len <= 48 {
         let info = hkdf_label_msg(length_u16, label, context);
         let full = Zeroizing::new(hmac_sha384_native(secret, &info));
-        return full[..len].to_vec();
+        return Zeroizing::new(full[..len].to_vec());
     }
     // General multi-block HKDF-Expand (RFC 5869 §2.3) for len > 48.
     let n_blocks = len.div_ceil(48);
     assert!(n_blocks <= 255, "HKDF-Expand length exceeds 255 * HashLen");
     let info_with_one = hkdf_label_msg(length_u16, label, context);
     let hkdf_label = &info_with_one[..info_with_one.len() - 1];
-    let mut okm = Vec::with_capacity(n_blocks * 48);
+    let mut okm = Zeroizing::new(Vec::with_capacity(n_blocks * 48));
     let mut prev = Zeroizing::new([0u8; 48]);
     for counter in 1..=(n_blocks as u8) {
         let mut mac =
@@ -584,20 +614,34 @@ pub fn hkdf_expand_label_384(
     okm
 }
 
+/// RFC 8446 §7.1 `HKDF-Expand-Label(Secret, Label, Context, Length)` using HMAC-SHA384.
+pub fn hkdf_expand_label_384(
+    secret: &[u8; 48],
+    label: &[u8],
+    context: &[u8],
+    len: usize,
+) -> Vec<u8> {
+    let okm = hkdf_expand_label_384_zeroizing(secret, label, context, len);
+    okm.to_vec()
+}
+
 /// Computes RFC 8446 §7.1 `derived_early = Derive-Secret(HKDF-Extract(0, 0), "derived", "")` for SHA-384.
 pub fn derived_early_secret_384() -> [u8; 48] {
-    let early = hkdf_extract_384(&[0u8; 48], &[0u8; 48]);
-    hkdf_expand_label_384(&early, b"derived", &EMPTY_SHA384, 48)
+    let early = Zeroizing::new(hkdf_extract_384(&[0u8; 48], &[0u8; 48]));
+    hkdf_expand_label_384_zeroizing(&early, b"derived", &EMPTY_SHA384, 48)
+        .as_slice()
         .try_into()
         .unwrap()
 }
 
 /// Derives AES-256-GCM `(key, iv)` from a 48-byte TLS 1.3 SHA-384 traffic secret.
 pub fn derive_key_iv_256(secret: &[u8; 48]) -> ([u8; 32], [u8; 12]) {
-    let key: [u8; 32] = hkdf_expand_label_384(secret, b"key", b"", 32)
+    let key: [u8; 32] = hkdf_expand_label_384_zeroizing(secret, b"key", b"", 32)
+        .as_slice()
         .try_into()
         .unwrap();
-    let iv: [u8; 12] = hkdf_expand_label_384(secret, b"iv", b"", 12)
+    let iv: [u8; 12] = hkdf_expand_label_384_zeroizing(secret, b"iv", b"", 12)
+        .as_slice()
         .try_into()
         .unwrap();
     (key, iv)
@@ -605,7 +649,8 @@ pub fn derive_key_iv_256(secret: &[u8; 48]) -> ([u8; 32], [u8; 12]) {
 
 /// Advances a SHA-384 application traffic secret per RFC 8446 §7.2 (`"traffic upd"`).
 pub fn derive_next_app_secret_384(secret: &[u8; 48]) -> [u8; 48] {
-    hkdf_expand_label_384(secret, b"traffic upd", b"", 48)
+    hkdf_expand_label_384_zeroizing(secret, b"traffic upd", b"", 48)
+        .as_slice()
         .try_into()
         .unwrap()
 }
@@ -616,14 +661,16 @@ pub fn derive_handshake_secrets_384(
     z: &[u8],
     h_ch_sh: &[u8; 48],
 ) -> ([u8; 48], [u8; 48], [u8; 48]) {
-    let derived_early = derived_early_secret_384();
-    let handshake_secret = hkdf_extract_384(&derived_early, z);
+    let derived_early = Zeroizing::new(derived_early_secret_384());
+    let handshake_secret = hkdf_extract_384(&*derived_early, z);
     let c_hs_traffic: [u8; 48] =
-        hkdf_expand_label_384(&handshake_secret, b"c hs traffic", h_ch_sh, 48)
+        hkdf_expand_label_384_zeroizing(&handshake_secret, b"c hs traffic", h_ch_sh, 48)
+            .as_slice()
             .try_into()
             .unwrap();
     let s_hs_traffic: [u8; 48] =
-        hkdf_expand_label_384(&handshake_secret, b"s hs traffic", h_ch_sh, 48)
+        hkdf_expand_label_384_zeroizing(&handshake_secret, b"s hs traffic", h_ch_sh, 48)
+            .as_slice()
             .try_into()
             .unwrap();
     (handshake_secret, c_hs_traffic, s_hs_traffic)
@@ -638,21 +685,21 @@ pub fn derive_all_native_secrets_384(
 ) -> NativeAppSecrets384 {
     let (handshake_secret, c_hs_traffic, s_hs_traffic) = derive_handshake_secrets_384(z, h_ch_sh);
     let derived_hs = Zeroizing::new(
-        <[u8; 48]>::try_from(hkdf_expand_label_384(
-            &handshake_secret,
-            b"derived",
-            &EMPTY_SHA384,
-            48,
-        ))
+        <[u8; 48]>::try_from(
+            hkdf_expand_label_384_zeroizing(&handshake_secret, b"derived", &EMPTY_SHA384, 48)
+                .as_slice(),
+        )
         .unwrap(),
     );
     let master_secret = hkdf_extract_384(&*derived_hs, &[0u8; 48]);
     let client_app_0: [u8; 48] =
-        hkdf_expand_label_384(&master_secret, b"c ap traffic", h_ch_sf, 48)
+        hkdf_expand_label_384_zeroizing(&master_secret, b"c ap traffic", h_ch_sf, 48)
+            .as_slice()
             .try_into()
             .unwrap();
     let server_app_0: [u8; 48] =
-        hkdf_expand_label_384(&master_secret, b"s ap traffic", h_ch_sf, 48)
+        hkdf_expand_label_384_zeroizing(&master_secret, b"s ap traffic", h_ch_sf, 48)
+            .as_slice()
             .try_into()
             .unwrap();
     let (client_key_0, client_iv_0) = derive_key_iv_256(&client_app_0);
@@ -1169,16 +1216,19 @@ pub fn parse_server_hello_checked(
 }
 
 /// Extracts the `signature_algorithms` (`0x000d`) list offered in a TLS 1.3 `ClientHello`,
-/// falling back to `OFFERED_SIGNATURE_ALGORITHMS` only if `ch_hs` is not a full ClientHello
-/// (never permitting unoffered schemes such as Ed25519 `0x0807`).
+/// failing closed on malformed `ClientHello` messages or duplicate extensions per RFC 8446 §4.2.
 fn extract_offered_signature_algorithms(ch_hs: &[u8]) -> Result<Vec<u16>> {
     if ch_hs.len() < 4 || ch_hs[0] != HS_CLIENT_HELLO {
-        return Ok(OFFERED_SIGNATURE_ALGORITHMS.to_vec());
+        bail!("not a ClientHello handshake message");
     }
     let hs_len =
         ((ch_hs[1] as usize) << 16) | ((ch_hs[2] as usize) << 8) | (ch_hs[3] as usize);
     if ch_hs.len() != 4 + hs_len {
-        return Ok(OFFERED_SIGNATURE_ALGORITHMS.to_vec());
+        bail!(
+            "ClientHello length mismatch: {} bytes vs header {}",
+            ch_hs.len(),
+            4 + hs_len
+        );
     }
     let b = &ch_hs[4..];
     if b.len() < 35 {
@@ -1186,16 +1236,25 @@ fn extract_offered_signature_algorithms(ch_hs: &[u8]) -> Result<Vec<u16>> {
     }
     let mut pos = 34; // legacy_version(2) + client_random(32)
     let sid_len = b[pos] as usize;
+    if sid_len > 32 {
+        bail!("ClientHello legacy_session_id too long: {sid_len}");
+    }
     pos += 1 + sid_len;
     if pos + 2 > b.len() {
         bail!("ClientHello truncated before cipher_suites");
     }
     let cs_len = u16::from_be_bytes([b[pos], b[pos + 1]]) as usize;
+    if cs_len == 0 || cs_len % 2 != 0 {
+        bail!("ClientHello cipher_suites length invalid: {cs_len}");
+    }
     pos += 2 + cs_len;
     if pos + 1 > b.len() {
         bail!("ClientHello truncated before compression_methods");
     }
     let comp_len = b[pos] as usize;
+    if comp_len == 0 {
+        bail!("ClientHello compression_methods empty");
+    }
     pos += 1 + comp_len;
     if pos + 2 > b.len() {
         bail!("ClientHello truncated before extensions");
@@ -1206,6 +1265,8 @@ fn extract_offered_signature_algorithms(ch_hs: &[u8]) -> Result<Vec<u16>> {
     if end != b.len() {
         bail!("ClientHello extensions length mismatch");
     }
+    let mut seen_exts = HashSet::<u16>::new();
+    let mut offered_algs: Option<Vec<u16>> = None;
     while pos < end {
         if pos + 4 > end {
             bail!("ClientHello extension header truncated");
@@ -1215,6 +1276,9 @@ fn extract_offered_signature_algorithms(ch_hs: &[u8]) -> Result<Vec<u16>> {
         pos += 4;
         if pos + elen > end {
             bail!("ClientHello extension 0x{etyp:04x} truncated");
+        }
+        if !seen_exts.insert(etyp) {
+            bail!("ClientHello contained duplicate extension 0x{etyp:04x}");
         }
         let edata = &b[pos..pos + elen];
         pos += elen;
@@ -1230,10 +1294,11 @@ fn extract_offered_signature_algorithms(ch_hs: &[u8]) -> Result<Vec<u16>> {
             for pair in edata[2..].chunks_exact(2) {
                 algs.push(u16::from_be_bytes([pair[0], pair[1]]));
             }
-            return Ok(algs);
+            offered_algs = Some(algs);
         }
     }
-    bail!("ClientHello missing required signature_algorithms (0x000d) extension")
+    offered_algs
+        .ok_or_else(|| anyhow!("ClientHello missing required signature_algorithms (0x000d) extension"))
 }
 
 /// Parses one or more TLS 1.3 handshake messages from a concatenated handshake byte buffer.
@@ -1560,8 +1625,10 @@ pub fn decrypt_and_verify_server_handshake(
                 }
                 let th_cv = sha256_bytes(&transcript);
                 let sf_key = Zeroizing::new(
-                    <[u8; 32]>::try_from(hkdf_expand_label(s_hs_traffic, b"finished", b"", 32))
-                        .unwrap(),
+                    <[u8; 32]>::try_from(
+                        hkdf_expand_label_zeroizing(s_hs_traffic, b"finished", b"", 32).as_slice(),
+                    )
+                    .unwrap(),
                 );
                 let expected = hmac_sha256_native(&*sf_key, &th_cv);
                 if !bool::from(raw_msg[4..].ct_eq(&expected)) {
@@ -1598,7 +1665,10 @@ pub fn build_client_finished_record(c_hs_traffic: &[u8; 32], h_ch_sf: &[u8; 32])
         (Zeroizing::new(k), Zeroizing::new(iv))
     };
     let cf_key = Zeroizing::new(
-        <[u8; 32]>::try_from(hkdf_expand_label(c_hs_traffic, b"finished", b"", 32)).unwrap(),
+        <[u8; 32]>::try_from(
+            hkdf_expand_label_zeroizing(c_hs_traffic, b"finished", b"", 32).as_slice(),
+        )
+        .unwrap(),
     );
     let verify_data = hmac_sha256_native(&*cf_key, h_ch_sf);
     let mut msg = Vec::with_capacity(36);
@@ -1767,8 +1837,11 @@ pub fn decrypt_and_verify_server_handshake_384(
                 }
                 let th_cv = sha384_bytes(&transcript);
                 let sf_key = Zeroizing::new(
-                    <[u8; 48]>::try_from(hkdf_expand_label_384(s_hs_traffic, b"finished", b"", 48))
-                        .unwrap(),
+                    <[u8; 48]>::try_from(
+                        hkdf_expand_label_384_zeroizing(s_hs_traffic, b"finished", b"", 48)
+                            .as_slice(),
+                    )
+                    .unwrap(),
                 );
                 let expected = hmac_sha384_native(&*sf_key, &th_cv);
                 if !bool::from(raw_msg[4..].ct_eq(&expected)) {
@@ -1808,7 +1881,10 @@ pub fn build_client_finished_record_384(
         (Zeroizing::new(k), Zeroizing::new(iv))
     };
     let cf_key = Zeroizing::new(
-        <[u8; 48]>::try_from(hkdf_expand_label_384(c_hs_traffic, b"finished", b"", 48)).unwrap(),
+        <[u8; 48]>::try_from(
+            hkdf_expand_label_384_zeroizing(c_hs_traffic, b"finished", b"", 48).as_slice(),
+        )
+        .unwrap(),
     );
     let verify_data = hmac_sha384_native(&*cf_key, h_ch_sf);
     let mut msg = Vec::with_capacity(52);
@@ -1913,8 +1989,10 @@ pub fn encrypt_tls13_record(
     inner_type: u8,
     plaintext: &[u8],
 ) -> Result<RawRecord> {
-    if seq == u64::MAX {
-        bail!("TLS 1.3 sequence number exhausted (seq == u64::MAX)");
+    if seq >= MAX_TLS13_RECORDS_PER_KEY {
+        bail!(
+            "TLS 1.3 per-key record sequence limit reached (seq={seq} >= {MAX_TLS13_RECORDS_PER_KEY})"
+        );
     }
     if plaintext.len() > MAX_TLS_PLAINTEXT {
         bail!(
@@ -1928,7 +2006,7 @@ pub fn encrypt_tls13_record(
     let mut buf = Vec::with_capacity(total_len);
     buf.extend_from_slice(plaintext);
     buf.push(inner_type);
-    let mut cipher = Aes128Gcm::new(key.into());
+    let cipher = Aes128Gcm::new(key.into());
     let tag = cipher
         .encrypt_in_place_detached((&nonce).into(), &aad, &mut buf)
         .map_err(|_| anyhow!("AES-128-GCM encrypt failed"))?;
@@ -1948,8 +2026,10 @@ pub fn decrypt_tls13_record(
     seq: u64,
     rec: &RawRecord,
 ) -> Result<(u8, Vec<u8>)> {
-    if seq == u64::MAX {
-        bail!("TLS 1.3 sequence number exhausted (seq == u64::MAX)");
+    if seq >= MAX_TLS13_RECORDS_PER_KEY {
+        bail!(
+            "TLS 1.3 per-key record sequence limit reached (seq={seq} >= {MAX_TLS13_RECORDS_PER_KEY})"
+        );
     }
     if rec.typ != CONTENT_APPLICATION_DATA {
         bail!("expected ApplicationData (23), got {}", rec.typ);
@@ -1968,7 +2048,7 @@ pub fn decrypt_tls13_record(
     let ct_len = rec.payload.len() - 16;
     let mut pt = rec.payload[..ct_len].to_vec();
     let tag = &rec.payload[ct_len..];
-    let mut cipher = Aes128Gcm::new(key.into());
+    let cipher = Aes128Gcm::new(key.into());
     cipher
         .decrypt_in_place_detached((&nonce).into(), &aad, &mut pt, tag.into())
         .map_err(|_| anyhow!("TLS 1.3 AES-128-GCM tag verification failed at seq={seq}"))?;
@@ -2006,8 +2086,10 @@ pub fn encrypt_tls13_record_256(
     inner_type: u8,
     plaintext: &[u8],
 ) -> Result<RawRecord> {
-    if seq == u64::MAX {
-        bail!("TLS 1.3 sequence number exhausted (seq == u64::MAX)");
+    if seq >= MAX_TLS13_RECORDS_PER_KEY {
+        bail!(
+            "TLS 1.3 per-key record sequence limit reached (seq={seq} >= {MAX_TLS13_RECORDS_PER_KEY})"
+        );
     }
     if plaintext.len() > MAX_TLS_PLAINTEXT {
         bail!(
@@ -2021,7 +2103,7 @@ pub fn encrypt_tls13_record_256(
     let mut buf = Vec::with_capacity(total_len);
     buf.extend_from_slice(plaintext);
     buf.push(inner_type);
-    let mut cipher = Aes256Gcm::new(key.into());
+    let cipher = Aes256Gcm::new(key.into());
     let tag = cipher
         .encrypt_in_place_detached((&nonce).into(), &aad, &mut buf)
         .map_err(|_| anyhow!("AES-256-GCM encrypt failed"))?;
@@ -2041,8 +2123,10 @@ pub fn decrypt_tls13_record_256(
     seq: u64,
     rec: &RawRecord,
 ) -> Result<(u8, Vec<u8>)> {
-    if seq == u64::MAX {
-        bail!("TLS 1.3 sequence number exhausted (seq == u64::MAX)");
+    if seq >= MAX_TLS13_RECORDS_PER_KEY {
+        bail!(
+            "TLS 1.3 per-key record sequence limit reached (seq={seq} >= {MAX_TLS13_RECORDS_PER_KEY})"
+        );
     }
     if rec.typ != CONTENT_APPLICATION_DATA {
         bail!("expected ApplicationData (23), got {}", rec.typ);
@@ -2061,7 +2145,7 @@ pub fn decrypt_tls13_record_256(
     let ct_len = rec.payload.len() - 16;
     let mut pt = rec.payload[..ct_len].to_vec();
     let tag = &rec.payload[ct_len..];
-    let mut cipher = Aes256Gcm::new(key.into());
+    let cipher = Aes256Gcm::new(key.into());
     cipher
         .decrypt_in_place_detached((&nonce).into(), &aad, &mut pt, tag.into())
         .map_err(|_| anyhow!("TLS 1.3 AES-256-GCM tag verification failed at seq={seq}"))?;
@@ -2852,6 +2936,13 @@ mod tests {
         let (k256, iv256) = derive_key_iv(&s_hs_256);
         let s_hs_384 = [0x22u8; 48];
         let (k384, iv384) = derive_key_iv_256(&s_hs_384);
+        let (ch_hs, _) = build_client_hello_x25519(
+            "example.com",
+            &[0x01u8; 32],
+            &[0x02u8; 32],
+            &[0x03u8; 32],
+            &[b"http/1.1"],
+        );
 
         let ccs_valid = RawRecord {
             typ: CONTENT_CHANGE_CIPHER_SPEC,
@@ -2872,7 +2963,7 @@ mod tests {
         // 1. CCS with payload != [0x01] MUST be rejected (SHA-256 and SHA-384).
         let err = decrypt_and_verify_server_handshake(
             "example.com",
-            b"",
+            &ch_hs,
             b"",
             &[ccs_bad_payload.clone()],
             &s_hs_256,
@@ -2882,7 +2973,7 @@ mod tests {
 
         let err_empty = decrypt_and_verify_server_handshake(
             "example.com",
-            b"",
+            &ch_hs,
             b"",
             &[ccs_empty.clone()],
             &s_hs_256,
@@ -2892,7 +2983,7 @@ mod tests {
 
         let err_384 = decrypt_and_verify_server_handshake_384(
             "example.com",
-            b"",
+            &ch_hs,
             b"",
             &[ccs_bad_payload],
             &s_hs_384,
@@ -2903,7 +2994,7 @@ mod tests {
         // 2. More than 1 CCS record MUST be rejected (SHA-256 and SHA-384).
         let err_dup = decrypt_and_verify_server_handshake(
             "example.com",
-            b"",
+            &ch_hs,
             b"",
             &[ccs_valid.clone(), ccs_valid.clone()],
             &s_hs_256,
@@ -2913,7 +3004,7 @@ mod tests {
 
         let err_dup_384 = decrypt_and_verify_server_handshake_384(
             "example.com",
-            b"",
+            &ch_hs,
             b"",
             &[ccs_valid.clone(), ccs_valid.clone()],
             &s_hs_384,
@@ -2928,7 +3019,7 @@ mod tests {
             encrypt_tls13_record(&k256, &iv256, 0, CONTENT_HANDSHAKE, &fake_fin_256).unwrap();
         let err_after = decrypt_and_verify_server_handshake(
             "example.com",
-            b"",
+            &ch_hs,
             b"",
             &[enc_fin_256, ccs_valid.clone()],
             &s_hs_256,
@@ -2942,7 +3033,7 @@ mod tests {
             encrypt_tls13_record_256(&k384, &iv384, 0, CONTENT_HANDSHAKE, &fake_fin_384).unwrap();
         let err_after_384 = decrypt_and_verify_server_handshake_384(
             "example.com",
-            b"",
+            &ch_hs,
             b"",
             &[enc_fin_384, ccs_valid],
             &s_hs_384,
@@ -3012,5 +3103,124 @@ mod tests {
         bad_ee.extend_from_slice(&(dup_ee_exts.len() as u16).to_be_bytes());
         bad_ee.extend_from_slice(&dup_ee_exts);
         assert!(parse_encrypted_extensions_alpn(&bad_ee).is_err());
+    }
+
+    #[test]
+    fn record_seq_limit_and_strict_client_hello_signature_algorithms() {
+        let key16 = [0x11u8; 16];
+        let key32 = [0x22u8; 32];
+        let iv = [0x33u8; 12];
+
+        // 1. MAX_TLS13_RECORDS_PER_KEY - 1 MUST succeed, while MAX_TLS13_RECORDS_PER_KEY MUST fail.
+        let last_seq = MAX_TLS13_RECORDS_PER_KEY - 1;
+        let rec16 = encrypt_tls13_record(&key16, &iv, last_seq, CONTENT_APPLICATION_DATA, b"ok")
+            .unwrap();
+        let (ty16, pt16) = decrypt_tls13_record(&key16, &iv, last_seq, &rec16).unwrap();
+        assert_eq!((ty16, pt16.as_slice()), (CONTENT_APPLICATION_DATA, &b"ok"[..]));
+
+        let rec32 =
+            encrypt_tls13_record_256(&key32, &iv, last_seq, CONTENT_APPLICATION_DATA, b"ok")
+                .unwrap();
+        let (ty32, pt32) = decrypt_tls13_record_256(&key32, &iv, last_seq, &rec32).unwrap();
+        assert_eq!((ty32, pt32.as_slice()), (CONTENT_APPLICATION_DATA, &b"ok"[..]));
+
+        assert!(
+            encrypt_tls13_record(
+                &key16,
+                &iv,
+                MAX_TLS13_RECORDS_PER_KEY,
+                CONTENT_APPLICATION_DATA,
+                b"hi",
+            )
+            .is_err()
+        );
+        assert!(
+            decrypt_tls13_record(&key16, &iv, MAX_TLS13_RECORDS_PER_KEY, &rec16).is_err()
+        );
+        assert!(
+            encrypt_tls13_record_256(
+                &key32,
+                &iv,
+                MAX_TLS13_RECORDS_PER_KEY,
+                CONTENT_APPLICATION_DATA,
+                b"hi",
+            )
+            .is_err()
+        );
+        assert!(
+            decrypt_tls13_record_256(&key32, &iv, MAX_TLS13_RECORDS_PER_KEY, &rec32).is_err()
+        );
+
+        // 2. extract_offered_signature_algorithms MUST fail closed on malformed ClientHello inputs.
+        assert!(extract_offered_signature_algorithms(b"").is_err());
+        assert!(extract_offered_signature_algorithms(&[HS_SERVER_HELLO, 0, 0, 0]).is_err());
+        let (valid_ch, _) = build_client_hello_x25519(
+            "api.openai.com",
+            &[0x11u8; 32],
+            &[0x22u8; 32],
+            &[0x33u8; 32],
+            &[b"http/1.1"],
+        );
+        assert_eq!(
+            extract_offered_signature_algorithms(&valid_ch).unwrap(),
+            OFFERED_SIGNATURE_ALGORITHMS
+        );
+
+        // Trailing garbage byte (4 + hs_len != ch_hs.len()) MUST be rejected.
+        let mut extra_byte_ch = valid_ch.clone();
+        extra_byte_ch.push(0x00);
+        assert!(extract_offered_signature_algorithms(&extra_byte_ch).is_err());
+
+        // Truncated ClientHello MUST be rejected.
+        assert!(extract_offered_signature_algorithms(&valid_ch[..valid_ch.len() - 1]).is_err());
+
+        // decrypt_and_verify_server_handshake* MUST reject malformed ch_hs immediately.
+        assert!(
+            decrypt_and_verify_server_handshake("example.com", b"", b"", &[], &[0x11u8; 32])
+                .is_err()
+        );
+        assert!(
+            decrypt_and_verify_server_handshake_384("example.com", b"", b"", &[], &[0x22u8; 48])
+                .is_err()
+        );
+
+        // 3. Duplicate extensions in ClientHello (including AFTER 0x000d!) MUST be rejected.
+        let build_ch_with_exts = |exts: &[u8]| -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&[0x03, 0x03]);
+            body.extend_from_slice(&[0x11u8; 32]);
+            body.push(32);
+            body.extend_from_slice(&[0x22u8; 32]);
+            body.extend_from_slice(&2u16.to_be_bytes());
+            body.extend_from_slice(&CIPHER_TLS_AES_128_GCM_SHA256.to_be_bytes());
+            body.extend_from_slice(&[0x01, 0x00]);
+            body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+            body.extend_from_slice(exts);
+            let mut hs = vec![
+                HS_CLIENT_HELLO,
+                ((body.len() >> 16) & 0xff) as u8,
+                ((body.len() >> 8) & 0xff) as u8,
+                (body.len() & 0xff) as u8,
+            ];
+            hs.extend_from_slice(&body);
+            hs
+        };
+
+        // Duplicate extension 0x002b appearing AFTER 0x000d (must NOT return early on 0x000d!).
+        let mut exts_dup_after = Vec::new();
+        push_ext(&mut exts_dup_after, 0x000d, &[0x00, 0x02, 0x04, 0x03]);
+        push_ext(&mut exts_dup_after, 0x002b, &[0x02, 0x03, 0x04]);
+        push_ext(&mut exts_dup_after, 0x002b, &[0x02, 0x03, 0x04]);
+        let ch_dup_after = build_ch_with_exts(&exts_dup_after);
+        let err_dup_after = extract_offered_signature_algorithms(&ch_dup_after).unwrap_err();
+        assert!(err_dup_after.to_string().contains("duplicate extension"));
+
+        // Duplicate 0x000d signature_algorithms extension itself MUST be rejected.
+        let mut exts_dup_sa = Vec::new();
+        push_ext(&mut exts_dup_sa, 0x000d, &[0x00, 0x02, 0x04, 0x03]);
+        push_ext(&mut exts_dup_sa, 0x000d, &[0x00, 0x02, 0x08, 0x04]);
+        let ch_dup_sa = build_ch_with_exts(&exts_dup_sa);
+        let err_dup_sa = extract_offered_signature_algorithms(&ch_dup_sa).unwrap_err();
+        assert!(err_dup_sa.to_string().contains("duplicate extension"));
     }
 }

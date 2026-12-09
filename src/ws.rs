@@ -1525,6 +1525,12 @@ impl WsStreamDecoder {
         }
     }
 
+    /// Returns `true` if unconsumed partial frame bytes or an in-progress fragmented message
+    /// remain buffered in the decoder.
+    pub fn has_buffered_incomplete(&self) -> bool {
+        self.cursor < self.buf.len() || self.frag_opcode.is_some() || !self.pending.is_empty()
+    }
+
     /// Reads from an async byte stream until one complete [`WsMessage`] is decoded,
     /// returning `Ok(None)` on clean EOF at a message boundary.
     pub async fn read_next_message<R: AsyncRead + Unpin>(
@@ -1783,7 +1789,7 @@ impl WsStreamDecoder {
 /// Returns `true` if `json_text` is a client Codex WebSocket turn-initiating JSON event
 /// (`"type"` is `"response.create"` or `"response.append"`).
 pub fn is_codex_ws_turn_request(json_text: &str) -> bool {
-    let Ok(val) = serde_json::from_str::<Value>(json_text) else {
+    let Ok(val) = crate::policy::parse_json_str_no_duplicate_keys(json_text) else {
         return false;
     };
     matches!(

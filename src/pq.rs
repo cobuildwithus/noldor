@@ -22,7 +22,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll, ready};
 
-use aes_gcm::aead::{Aead, NewAead, Payload};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -422,10 +422,10 @@ struct ZeroizingCoPads(Vec<[Block; 2]>);
 impl Drop for ZeroizingCoPads {
     fn drop(&mut self) {
         for pair in &mut self.0 {
-            pair[0] = Block::new([0u8; 16]);
-            pair[1] = Block::new([0u8; 16]);
+            pair[0].as_mut().zeroize();
+            pair[1].as_mut().zeroize();
         }
-        std::hint::black_box(&mut self.0);
+        self.0.clear();
     }
 }
 
@@ -434,9 +434,9 @@ struct ZeroizingBlocks(Vec<Block>);
 impl Drop for ZeroizingBlocks {
     fn drop(&mut self) {
         for blk in &mut self.0 {
-            *blk = Block::new([0u8; 16]);
+            blk.as_mut().zeroize();
         }
-        std::hint::black_box(&mut self.0);
+        self.0.clear();
     }
 }
 
@@ -448,6 +448,19 @@ struct HybridPqBaseOtSenderInner {
     ot_counter: u32,
     pending_msgs: Vec<[Block; 2]>,
     pending_queue: VecDeque<OutputSender<OTSenderOutput>>,
+}
+
+impl Drop for HybridPqBaseOtSenderInner {
+    fn drop(&mut self) {
+        for pair in &mut self.pending_msgs {
+            pair[0].as_mut().zeroize();
+            pair[1].as_mut().zeroize();
+        }
+        self.pending_msgs.clear();
+        if let Some(seed) = &mut self.seed {
+            seed.zeroize();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -542,9 +555,9 @@ impl HybridPqBaseOtSenderInner {
             return Ok(());
         }
 
-        let msgs = mem::take(&mut self.pending_msgs);
+        let msgs = ZeroizingCoPads(mem::take(&mut self.pending_msgs));
         let queue = mem::take(&mut self.pending_queue);
-        let count = msgs.len();
+        let count = msgs.0.len();
 
         if count == 0 {
             if self.co.wants_flush() {
@@ -674,11 +687,13 @@ impl HybridPqBaseOtSenderInner {
 
             let ss0_bytes = Zeroizing::new(KemSerDes::into_bytes(ss0));
             let ss1_bytes = Zeroizing::new(KemSerDes::into_bytes(ss1));
-            let mask0 = derive_hybrid_ot_mask(&seed, ot_idx, 0, &ss0_bytes, &co_pads.0[i][0]);
-            let mask1 = derive_hybrid_ot_mask(&seed, ot_idx, 1, &ss1_bytes, &co_pads.0[i][1]);
+            let mut mask0 = derive_hybrid_ot_mask(&seed, ot_idx, 0, &ss0_bytes, &co_pads.0[i][0]);
+            let mut mask1 = derive_hybrid_ot_mask(&seed, ot_idx, 1, &ss1_bytes, &co_pads.0[i][1]);
 
-            let c0 = msgs[i][0] ^ mask0;
-            let c1 = msgs[i][1] ^ mask1;
+            let c0 = msgs.0[i][0] ^ mask0;
+            let c1 = msgs.0[i][1] ^ mask1;
+            mask0.as_mut().zeroize();
+            mask1.as_mut().zeroize();
 
             cts.extend_from_slice(&KemSerDes::into_bytes(ct0));
             cts.extend_from_slice(&KemSerDes::into_bytes(ct1));
@@ -743,6 +758,15 @@ struct HybridPqBaseOtReceiverInner {
     ot_counter: u32,
     pending_choices: Vec<bool>,
     pending_queue: VecDeque<QueuedRecv>,
+}
+
+impl Drop for HybridPqBaseOtReceiverInner {
+    fn drop(&mut self) {
+        self.pending_choices.zeroize();
+        if let Some(seed) = &mut self.seed {
+            seed.zeroize();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -836,7 +860,7 @@ impl HybridPqBaseOtReceiverInner {
             return Ok(());
         }
 
-        let choices = mem::take(&mut self.pending_choices);
+        let choices = Zeroizing::new(mem::take(&mut self.pending_choices));
         let queue = mem::take(&mut self.pending_queue);
         let count = choices.len();
 
@@ -956,7 +980,7 @@ impl HybridPqBaseOtReceiverInner {
             )));
         }
 
-        let mut recovered = Vec::with_capacity(count);
+        let mut recovered = ZeroizingBlocks(Vec::with_capacity(count));
         for i in 0..count {
             let ot_idx = base_idx + i as u32;
             let choice = choices[i];
@@ -978,7 +1002,7 @@ impl HybridPqBaseOtReceiverInner {
                 .map_err(|e| HybridPqBaseOtError::MlKem(format!("decaps ct_b failed: {e}")))?;
             let ss_b_bytes = Zeroizing::new(KemSerDes::into_bytes(ss_b));
 
-            let mask_b =
+            let mut mask_b =
                 derive_hybrid_ot_mask(&seed, ot_idx, u8::from(choice), &ss_b_bytes, &co_pads.0[i]);
 
             let c0_bytes = sender_msg.ciphertexts[i][0].as_bytes();
@@ -988,13 +1012,15 @@ impl HybridPqBaseOtReceiverInner {
                 cb_bytes[j] = u8::conditional_select(&c0_bytes[j], &c1_bytes[j], choice_ct);
             }
             let m_b = Block::new(cb_bytes) ^ mask_b;
-            recovered.push(m_b);
+            mask_b.as_mut().zeroize();
+            recovered.0.push(m_b);
         }
 
         self.ot_counter = next_counter;
-        let mut iter = recovered.into_iter();
+        let mut offset = 0usize;
         for QueuedRecv { count, sender } in queue {
-            let msgs: Vec<Block> = iter.by_ref().take(count).collect();
+            let msgs: Vec<Block> = recovered.0[offset..offset + count].to_vec();
+            offset += count;
             sender.send(OTReceiverOutput {
                 id: self.transfer_id.next(),
                 msgs,
@@ -1757,7 +1783,7 @@ impl<S> PqTransportStream<S> {
             poisoned: false,
             read_eof: false,
             close_notify_queued: false,
-            read_cipher: Aes256Gcm::new(Key::from_slice(&*read_key)),
+            read_cipher: Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&*read_key)),
             read_iv,
             read_seq: 0,
             read_dir,
@@ -1768,7 +1794,7 @@ impl<S> PqTransportStream<S> {
             read_ct_expected: 0,
             read_plain: Vec::new(),
             read_plain_pos: 0,
-            write_cipher: Aes256Gcm::new(Key::from_slice(&*write_key)),
+            write_cipher: Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&*write_key)),
             write_iv,
             write_seq: 0,
             write_dir,
@@ -3186,5 +3212,18 @@ mod tests {
         assert!(sender.alloc(1).is_err());
         assert!(sender.queue_send_ot(&msgs).is_err());
         assert!(sender.flush(&mut sender_ctx).await.is_err());
+    }
+
+    #[test]
+    fn hybrid_pq_base_ot_drop_zeroizes_pending_buffers() {
+        let mut sender = HybridPqBaseOtSender::default();
+        let _sfut = sender
+            .queue_send_ot(&[[Block::new([0xaau8; 16]), Block::new([0xbbu8; 16])]])
+            .unwrap();
+        drop(sender);
+
+        let mut receiver = HybridPqBaseOtReceiver::default();
+        let _rfut = receiver.queue_recv_ot(&[true, false, true, true]).unwrap();
+        drop(receiver);
     }
 }

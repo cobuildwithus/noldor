@@ -5,10 +5,13 @@
 //!   `daily-cloudcode-pa.googleapis.com:443`), this shim terminates **only** the local `127.0.0.1`
 //!   TLS hop using an ephemeral in-memory ECDSA P-256 CA + leaf certificate (pinning ALPN to
 //!   `http/1.1`) and forwards the plaintext HTTP/1.1 byte stream to `noldor relay`.
-//! - For non-model Google endpoints (`*.googleapis.com:443` and `*.google.com:443`, such as
-//!   `www.googleapis.com`, `play.googleapis.com`, `oauth2.googleapis.com`), this shim resolves DNS,
-//!   rejects any non-globally-routable IP (SSRF / DNS-rebinding defense), and transparently tunnels
-//!   the untouched raw TLS stream directly upstream.
+//! - For explicitly allowlisted non-model Google auth/OAuth/account endpoints (port 443 only,
+//!   such as `oauth2.googleapis.com`, `accounts.google.com`, `www.googleapis.com`,
+//!   `openidconnect.googleapis.com`, `play.googleapis.com`, `sts.googleapis.com`,
+//!   `iamcredentials.googleapis.com`, `clientservices.googleapis.com`,
+//!   `firebaseinstallations.googleapis.com`), this shim resolves DNS, rejects any
+//!   non-globally-routable IP (SSRF / DNS-rebinding defense), and transparently tunnels the
+//!   untouched raw TLS stream directly upstream.
 //! - All non-`CONNECT` methods, oversized headers (> 16 KiB), non-443 ports, IP literals, and
 //!   non-allowlisted hosts are strictly rejected.
 
@@ -18,13 +21,18 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context as TaskContext, Poll},
     time::Duration,
 };
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 
 use anyhow::{Context as _, Result, bail};
 use chrono::{Datelike as _, Duration as ChronoDuration, Utc};
@@ -64,6 +72,9 @@ const MAX_CONNECT_HEADER_BYTES: usize = 16 * 1024;
 /// Maximum concurrent client connections served by a single loopback proxy instance.
 const MAX_CONCURRENT_CONNS: usize = 128;
 
+/// Maximum concurrent non-blocking 503 overflow rejection tasks.
+const MAX_CONCURRENT_REJECTS: usize = 64;
+
 /// Deadline for receiving the initial HTTP `CONNECT` request headers.
 const CONNECT_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -72,6 +83,27 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Deadline for establishing the TCP connection to the local relay or passthrough upstream.
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Deadline for writing HTTP error responses (e.g., 503 overflow) so stalled clients cannot
+/// block the accept loop or pin rejection tasks.
+const ERROR_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Idle timeout for passthrough CONNECT tunnels so idle sockets cannot pin all 128 slots forever.
+const PASSTHROUGH_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Explicit allowlist of non-inference Google auth/OAuth/account endpoints permitted for
+/// direct port-443 TLS passthrough.
+const ALLOWED_PASSTHROUGH_HOSTS: &[&str] = &[
+    "oauth2.googleapis.com",
+    "accounts.google.com",
+    "www.googleapis.com",
+    "openidconnect.googleapis.com",
+    "play.googleapis.com",
+    "sts.googleapis.com",
+    "iamcredentials.googleapis.com",
+    "clientservices.googleapis.com",
+    "firebaseinstallations.googleapis.com",
+];
 
 /// Candidate host OS system root CA bundle paths.
 #[cfg(target_os = "macos")]
@@ -90,8 +122,8 @@ const SYSTEM_CA_BUNDLE_PATHS: &[&str] = &[
 /// Pure-Rust ephemeral loopback HTTPS `CONNECT` shim for `noldor run --provider agy`.
 ///
 /// Terminates only the local `127.0.0.1` TLS hop for `target_host:443` and forwards decrypted
-/// HTTP/1.1 traffic to `noldor relay`, while transparently tunneling allowlisted Google
-/// endpoints (`*.googleapis.com:443`, `*.google.com:443`) untouched.
+/// HTTP/1.1 traffic to `noldor relay`, while transparently tunneling explicitly allowlisted
+/// Google auth/OAuth/account endpoints on port 443 untouched.
 ///
 /// Dropping or calling [`AgyLoopbackProxy::shutdown`] signals shutdown to active connections and
 /// aborts the accept task.
@@ -137,6 +169,7 @@ impl AgyLoopbackProxy {
             relay_addr,
             tls_acceptor,
             conn_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
+            reject_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_REJECTS)),
         });
 
         let accept_task = tokio::spawn(run_accept_loop(listener, state, shutdown_rx));
@@ -354,6 +387,39 @@ fn write_ca_bundle(cert_dir: &Path, ephemeral_ca_pem: &str) -> Result<PathBuf> {
     Ok(ca_bundle_path)
 }
 
+fn verify_cert_dir_metadata(cert_dir: &Path, meta: &fs::Metadata) -> Result<()> {
+    if meta.file_type().is_symlink() {
+        bail!("refusing to use symlinked cert_dir {}", cert_dir.display());
+    }
+    if !meta.file_type().is_dir() {
+        bail!(
+            "cert_dir {} exists but is not a directory",
+            cert_dir.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        let expected_uid = unsafe { libc::geteuid() };
+        if meta.uid() != expected_uid {
+            bail!(
+                "refusing to use cert_dir {} owned by uid {} (expected euid {})",
+                cert_dir.display(),
+                meta.uid(),
+                expected_uid
+            );
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            bail!(
+                "refusing to use cert_dir {} with insecure permissions {:04o} (group/world access prohibited)",
+                cert_dir.display(),
+                mode
+            );
+        }
+    }
+    Ok(())
+}
+
 fn ensure_cert_dir(cert_dir: &Path) -> Result<()> {
     // Strip any trailing path separator so POSIX lstat inspects the final component itself
     // rather than following a symlinked directory.
@@ -366,15 +432,7 @@ fn ensure_cert_dir(cert_dir: &Path) -> Result<()> {
 
     match fs::symlink_metadata(target) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!("refusing to use symlinked cert_dir {}", cert_dir.display());
-            }
-            if !meta.file_type().is_dir() {
-                bail!(
-                    "cert_dir {} exists but is not a directory",
-                    cert_dir.display()
-                );
-            }
+            verify_cert_dir_metadata(cert_dir, &meta)?;
             return Ok(());
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -391,6 +449,8 @@ fn ensure_cert_dir(cert_dir: &Path) -> Result<()> {
             .mode(0o700)
             .create(target)
             .with_context(|| format!("create cert_dir {}", cert_dir.display()))?;
+        fs::set_permissions(target, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod 0700 cert_dir {}", cert_dir.display()))?;
     }
 
     #[cfg(not(unix))]
@@ -401,12 +461,7 @@ fn ensure_cert_dir(cert_dir: &Path) -> Result<()> {
 
     let meta = fs::symlink_metadata(target)
         .with_context(|| format!("re-inspect created cert_dir {}", cert_dir.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        bail!(
-            "cert_dir {} is not a regular directory after creation",
-            cert_dir.display()
-        );
-    }
+    verify_cert_dir_metadata(cert_dir, &meta)?;
 
     Ok(())
 }
@@ -477,6 +532,7 @@ struct ProxyState {
     relay_addr: SocketAddr,
     tls_acceptor: TlsAcceptor,
     conn_limit: Arc<Semaphore>,
+    reject_limit: Arc<Semaphore>,
 }
 
 async fn run_accept_loop(
@@ -497,7 +553,20 @@ async fn run_accept_loop(
                             Ok(permit) => permit,
                             Err(_) => {
                                 warn!(%peer_addr, "AGY loopback proxy reached max concurrent connections");
-                                write_error_and_close(&mut stream, HttpError::ServiceUnavailable).await;
+                                // Never block the accept loop on a slow peer during 503 overflow.
+                                if let Ok(reject_permit) = state.reject_limit.clone().try_acquire_owned() {
+                                    tokio::spawn(async move {
+                                        let _reject_permit = reject_permit;
+                                        let _ = timeout(
+                                            ERROR_WRITE_TIMEOUT,
+                                            write_error_and_close(
+                                                &mut stream,
+                                                HttpError::ServiceUnavailable,
+                                            ),
+                                        )
+                                        .await;
+                                    });
+                                }
                                 continue;
                             }
                         };
@@ -580,13 +649,18 @@ async fn handle_client(
         };
         let _ = relay_tcp.set_nodelay(true);
 
-        copy_bidirectional_until_shutdown(&mut tls_client, &mut relay_tcp, &mut shutdown_rx)
-            .await?;
+        copy_bidirectional_until_shutdown(
+            &mut tls_client,
+            &mut relay_tcp,
+            &mut shutdown_rx,
+            None,
+        )
+        .await?;
         return Ok(());
     }
 
-    // Route 2: Passthrough ONLY for port 443 + `*.googleapis.com` / `*.google.com` resolving
-    // exclusively to globally routable public IP addresses.
+    // Route 2: Passthrough ONLY for port 443 + explicitly allowlisted non-inference Google
+    // auth/OAuth/account hosts resolving exclusively to globally routable public IP addresses.
     if !req.is_ip_literal && req.port == 443 && is_allowed_passthrough_host(&req.host) {
         let mut upstream_tcp =
             match connect_validated_passthrough(&req.host, req.port, &mut shutdown_rx).await {
@@ -610,8 +684,13 @@ async fn handle_client(
             .context("write 200 Connection Established for passthrough upstream")?;
 
         let mut client_stream = PrefixedStream::new(leftover, client_tcp);
-        copy_bidirectional_until_shutdown(&mut client_stream, &mut upstream_tcp, &mut shutdown_rx)
-            .await?;
+        copy_bidirectional_until_shutdown(
+            &mut client_stream,
+            &mut upstream_tcp,
+            &mut shutdown_rx,
+            Some(PASSTHROUGH_IDLE_TIMEOUT),
+        )
+        .await?;
         return Ok(());
     }
 
@@ -631,8 +710,12 @@ async fn write_http_response(stream: &mut TcpStream, bytes: &[u8]) -> io::Result
 }
 
 async fn write_error_and_close(stream: &mut TcpStream, err: HttpError) {
-    let _ = write_http_response(stream, err.response_bytes()).await;
-    let _ = stream.shutdown().await;
+    let _ = timeout(
+        ERROR_WRITE_TIMEOUT,
+        write_http_response(stream, err.response_bytes()),
+    )
+    .await;
+    let _ = timeout(ERROR_WRITE_TIMEOUT, stream.shutdown()).await;
     // Drain any already-buffered unread request bytes (e.g. tail of an oversized >16 KiB header)
     // so closing the socket does not emit a TCP RST that truncates the HTTP error response.
     let mut discard = [0u8; 4096];
@@ -766,27 +849,168 @@ async fn connect_validated_passthrough(
     Err(PassthroughError::BadGateway(err))
 }
 
+struct ActivityTracker {
+    started: Instant,
+    last_activity_ms: AtomicU64,
+}
+
+impl ActivityTracker {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            last_activity_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let elapsed_ms = self
+            .started
+            .elapsed()
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        self.last_activity_ms.store(elapsed_ms, Ordering::Relaxed);
+    }
+
+    fn idle_duration(&self) -> Duration {
+        let last = Duration::from_millis(self.last_activity_ms.load(Ordering::Relaxed));
+        self.started.elapsed().saturating_sub(last)
+    }
+}
+
+struct ActivityStream<'a, S> {
+    inner: &'a mut S,
+    tracker: Arc<ActivityTracker>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ActivityStream<'_, S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut *this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll {
+            if buf.filled().len() > before {
+                this.tracker.touch();
+            }
+        }
+        poll
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityStream<'_, S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut *this.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &poll {
+            if *n > 0 {
+                this.tracker.touch();
+            }
+        }
+        poll
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut *this.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = &poll {
+            if *n > 0 {
+                this.tracker.touch();
+            }
+        }
+        poll
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+async fn wait_for_idle_timeout(tracker: Arc<ActivityTracker>, idle_timeout: Duration) {
+    loop {
+        let idle = tracker.idle_duration();
+        if idle >= idle_timeout {
+            return;
+        }
+        tokio::time::sleep(idle_timeout - idle).await;
+    }
+}
+
 async fn copy_bidirectional_until_shutdown<A, B>(
     a: &mut A,
     b: &mut B,
     shutdown_rx: &mut watch::Receiver<bool>,
+    idle_timeout: Option<Duration>,
 ) -> Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    tokio::select! {
-        biased;
-        () = wait_for_shutdown(shutdown_rx) => {
-            let _ = a.shutdown().await;
-            let _ = b.shutdown().await;
+    match idle_timeout {
+        Some(limit) => {
+            let tracker = Arc::new(ActivityTracker::new());
+            let mut tracked_a = ActivityStream {
+                inner: a,
+                tracker: Arc::clone(&tracker),
+            };
+            let mut tracked_b = ActivityStream {
+                inner: b,
+                tracker: Arc::clone(&tracker),
+            };
+            let timed_out = tokio::select! {
+                biased;
+                () = wait_for_shutdown(shutdown_rx) => true,
+                () = wait_for_idle_timeout(tracker, limit) => {
+                    debug!(?limit, "AGY loopback proxy passthrough tunnel closed after idle timeout");
+                    true
+                }
+                res = tokio::io::copy_bidirectional(&mut tracked_a, &mut tracked_b) => {
+                    return match res {
+                        Ok(_) => Ok(()),
+                        Err(err) if is_benign_disconnect(&err) => Ok(()),
+                        Err(err) => Err(err.into()),
+                    };
+                }
+            };
+            if timed_out {
+                let _ = timeout(ERROR_WRITE_TIMEOUT, tracked_a.shutdown()).await;
+                let _ = timeout(ERROR_WRITE_TIMEOUT, tracked_b.shutdown()).await;
+            }
             Ok(())
         }
-        res = tokio::io::copy_bidirectional(a, b) => {
-            match res {
-                Ok(_) => Ok(()),
-                Err(err) if is_benign_disconnect(&err) => Ok(()),
-                Err(err) => Err(err.into()),
+        None => {
+            tokio::select! {
+                biased;
+                () = wait_for_shutdown(shutdown_rx) => {
+                    let _ = timeout(ERROR_WRITE_TIMEOUT, a.shutdown()).await;
+                    let _ = timeout(ERROR_WRITE_TIMEOUT, b.shutdown()).await;
+                    Ok(())
+                }
+                res = tokio::io::copy_bidirectional(a, b) => {
+                    match res {
+                        Ok(_) => Ok(()),
+                        Err(err) if is_benign_disconnect(&err) => Ok(()),
+                        Err(err) => Err(err.into()),
+                    }
+                }
             }
         }
     }
@@ -1090,17 +1314,19 @@ fn is_valid_dns_hostname(host: &str) -> bool {
 }
 
 fn is_denied_inference_passthrough_host(lower: &str) -> bool {
-    matches!(
-        lower,
-        "cloudcode-pa.googleapis.com"
-            | "generativelanguage.googleapis.com"
-            | "aiplatform.googleapis.com"
-    ) || lower.ends_with("-cloudcode-pa.googleapis.com")
-        || lower.ends_with(".cloudcode-pa.googleapis.com")
-        || lower.ends_with("-generativelanguage.googleapis.com")
-        || lower.ends_with(".generativelanguage.googleapis.com")
-        || lower.ends_with("-aiplatform.googleapis.com")
-        || lower.ends_with(".aiplatform.googleapis.com")
+    const DENIED_SUBSTRINGS: &[&str] = &[
+        "cloudcode-pa",
+        "generativelanguage",
+        "aiplatform",
+        "cloudaicompanion",
+        "gemini",
+        "aistudio",
+        "clients6",
+        ".rep.",
+        ".mtls.",
+        ".sandbox.",
+    ];
+    DENIED_SUBSTRINGS.iter().any(|needle| lower.contains(needle))
 }
 
 fn is_allowed_passthrough_host(host: &str) -> bool {
@@ -1111,7 +1337,7 @@ fn is_allowed_passthrough_host(host: &str) -> bool {
     if is_denied_inference_passthrough_host(&lower) {
         return false;
     }
-    lower.ends_with(".googleapis.com") || lower.ends_with(".google.com")
+    ALLOWED_PASSTHROUGH_HOSTS.contains(&lower.as_str())
 }
 
 fn is_globally_routable_ip(ip: IpAddr) -> bool {
@@ -1151,6 +1377,10 @@ fn is_globally_routable_v4(v4: Ipv4Addr) -> bool {
     if o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2) {
         return false;
     }
+    // 192.88.99.0/24 (RFC 7526 deprecated 6to4 relay anycast)
+    if o[0] == 192 && o[1] == 88 && o[2] == 99 {
+        return false;
+    }
     // 192.168.0.0/16 (RFC 1918 private)
     if o[0] == 192 && o[1] == 168 {
         return false;
@@ -1178,8 +1408,21 @@ fn is_globally_routable_v6(v6: Ipv6Addr) -> bool {
     if (segs[0] & 0xe000) != 0x2000 {
         return false;
     }
-    // Exclude 2001:db8::/32 (documentation) and 2001:2::/48 (benchmarking).
-    if segs[0] == 0x2001 && (segs[1] == 0x0db8 || (segs[1] == 0x0002 && segs[2] == 0x0000)) {
+    // Exclude 2002::/16 (RFC 3056 / RFC 6890 6to4 embedded IPv4 addresses).
+    if segs[0] == 0x2002 {
+        return false;
+    }
+    // Exclude 2001::/23 (IETF protocol assignments: Teredo 2001::/32, benchmarking 2001:2::/48,
+    // ORCHID 2001:10::/28, ORCHIDv2 2001:20::/28, etc.).
+    if segs[0] == 0x2001 && segs[1] <= 0x01ff {
+        return false;
+    }
+    // Exclude 2001:db8::/32 (RFC 3849 documentation).
+    if segs[0] == 0x2001 && segs[1] == 0x0db8 {
+        return false;
+    }
+    // Exclude 3fff::/20 (RFC 9637 documentation).
+    if segs[0] == 0x3fff && (segs[1] & 0xf000) == 0 {
         return false;
     }
     true
@@ -1293,6 +1536,8 @@ mod tests {
                 std::process::id()
             ));
             fs::create_dir_all(&path)?;
+            #[cfg(unix)]
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
             Ok(Self { path })
         }
 
@@ -1505,7 +1750,8 @@ mod tests {
             "expected 405 for GET /, got: {status:?}"
         );
 
-        // Loopback IPv4 & IPv6 literals on port 443, plus sibling Google inference endpoints -> 403 Forbidden.
+        // Loopback IPv4 & IPv6 literals on port 443, plus non-allowlisted / sibling Google
+        // inference endpoints -> 403 Forbidden.
         for bad_target in [
             "127.0.0.1:443",
             "[::1]:443",
@@ -1516,6 +1762,9 @@ mod tests {
             "cloudcode-pa.googleapis.com:443",
             "generativelanguage.googleapis.com:443",
             "us-central1-aiplatform.googleapis.com:443",
+            "aiplatform.us-central1.rep.googleapis.com:443",
+            "generativelanguage.mtls.googleapis.com:443",
+            "drive.googleapis.com:443",
             "autopush-cloudcode-pa.googleapis.com:443",
         ] {
             let req = format!("CONNECT {bad_target} HTTP/1.1\r\nHost: {bad_target}\r\n\r\n");
@@ -1554,24 +1803,52 @@ mod tests {
 
     #[test]
     fn test_passthrough_allowlist_and_ip_ssrf_guards() {
-        assert!(is_allowed_passthrough_host("www.googleapis.com"));
-        assert!(is_allowed_passthrough_host("play.googleapis.com"));
-        assert!(is_allowed_passthrough_host("oauth2.googleapis.com"));
-        assert!(is_allowed_passthrough_host("accounts.google.com"));
-        assert!(is_allowed_passthrough_host("API.GOOGLEAPIS.COM"));
+        for allowed in [
+            "oauth2.googleapis.com",
+            "OAUTH2.GOOGLEAPIS.COM",
+            "accounts.google.com",
+            "www.googleapis.com",
+            "openidconnect.googleapis.com",
+            "play.googleapis.com",
+            "sts.googleapis.com",
+            "iamcredentials.googleapis.com",
+            "clientservices.googleapis.com",
+            "firebaseinstallations.googleapis.com",
+        ] {
+            assert!(
+                is_allowed_passthrough_host(allowed),
+                "expected allowlisted host {allowed} to be allowed"
+            );
+        }
 
-        assert!(!is_allowed_passthrough_host("evilgoogle.com"));
-        assert!(!is_allowed_passthrough_host("evil-googleapis.com"));
-        assert!(!is_allowed_passthrough_host(".googleapis.com"));
-        assert!(!is_allowed_passthrough_host("www.googleapis.com."));
-        assert!(!is_allowed_passthrough_host("169.254.169.254"));
-        assert!(!is_allowed_passthrough_host("127.0.0.1"));
-        assert!(!is_allowed_passthrough_host("localhost"));
+        for blocked_host in [
+            "api.googleapis.com",
+            "drive.googleapis.com",
+            "storage.googleapis.com",
+            "mail.google.com",
+            "evilgoogle.com",
+            "evil-googleapis.com",
+            ".googleapis.com",
+            "www.googleapis.com.",
+            "169.254.169.254",
+            "127.0.0.1",
+            "localhost",
+        ] {
+            assert!(
+                !is_allowed_passthrough_host(blocked_host),
+                "expected non-allowlisted host {blocked_host} to be rejected"
+            );
+        }
 
         assert!(is_globally_routable_ip("142.250.190.78".parse().unwrap()));
         assert!(is_globally_routable_ip(
             "2607:f8b0:4005:80b::200e".parse().unwrap()
         ));
+        assert!(is_globally_routable_ip(
+            "2001:4860:4860::8888".parse().unwrap()
+        ));
+        assert!(is_globally_routable_ip("2001:200::1".parse().unwrap()));
+        assert!(is_globally_routable_ip("3fff:1000::1".parse().unwrap()));
 
         for blocked in [
             "0.0.0.0",
@@ -1580,18 +1857,40 @@ mod tests {
             "127.0.0.1",
             "169.254.169.254",
             "172.16.0.1",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.88.99.1",
+            "192.88.99.254",
             "192.168.1.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
             "224.0.0.1",
             "255.255.255.255",
             "::",
             "::1",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
+            "64:ff9b::127.0.0.1",
             "fc00::1",
             "fd12:3456::1",
             "fe80::1",
             "ff02::1",
+            // 2002::/16 (6to4)
+            "2002::1",
+            "2002:7f00:1::1",
+            "2002:a9fe:a9fe::1",
+            // 2001::/23 (Teredo, benchmarking, ORCHID/ORCHIDv2)
+            "2001::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2001:1ff:ffff::1",
+            // 2001:db8::/32 & 3fff::/20 (documentation)
             "2001:db8::1",
+            "3fff::1",
+            "3fff:fff::1",
         ] {
             assert!(
                 !is_globally_routable_ip(blocked.parse().unwrap()),
@@ -1602,12 +1901,17 @@ mod tests {
 
     #[test]
     fn test_passthrough_denies_sibling_inference_endpoints() {
-        // Non-inference Google auth/telemetry hosts remain allowed.
+        // Non-inference Google auth/account hosts remain allowed.
         for allowed in [
             "oauth2.googleapis.com",
             "play.googleapis.com",
             "www.googleapis.com",
             "accounts.google.com",
+            "openidconnect.googleapis.com",
+            "sts.googleapis.com",
+            "iamcredentials.googleapis.com",
+            "clientservices.googleapis.com",
+            "firebaseinstallations.googleapis.com",
         ] {
             assert!(
                 is_allowed_passthrough_host(allowed),
@@ -1615,8 +1919,8 @@ mod tests {
             );
         }
 
-        // Sibling Google model-inference endpoints MUST be denied in passthrough so `agy`
-        // cannot silently bypass attestation onto an unattested inference host.
+        // Sibling Google model-inference, regional/rep/mtls/sandbox, and unrelated Google APIs
+        // MUST be denied in passthrough so `agy` cannot silently bypass attestation.
         for denied in [
             "cloudcode-pa.googleapis.com",
             "CLOUDCODE-PA.GOOGLEAPIS.COM",
@@ -1631,10 +1935,35 @@ mod tests {
             "us-central1-aiplatform.googleapis.com",
             "europe-west4-aiplatform.googleapis.com",
             "global.aiplatform.googleapis.com",
+            "aiplatform.us-central1.rep.googleapis.com",
+            "aiplatform.googleapis.com.mtls.googleapis.com",
+            "oauth2.mtls.googleapis.com",
+            "foo.sandbox.googleapis.com",
+            "cloudaicompanion.googleapis.com",
+            "gemini.google.com",
+            "aistudio.google.com",
+            "clients6.google.com",
+            "drive.googleapis.com",
         ] {
             assert!(
                 !is_allowed_passthrough_host(denied),
-                "expected sibling inference host {denied} to be rejected by passthrough"
+                "expected host {denied} to be rejected by passthrough"
+            );
+        }
+
+        // Verify defense-in-depth substring denylist independently.
+        for denied_sub in [
+            "aiplatform.us-central1.rep.googleapis.com",
+            "oauth2.mtls.googleapis.com",
+            "foo.sandbox.googleapis.com",
+            "cloudaicompanion.googleapis.com",
+            "gemini.google.com",
+            "aistudio.google.com",
+            "clients6.google.com",
+        ] {
+            assert!(
+                is_denied_inference_passthrough_host(&denied_sub.to_ascii_lowercase()),
+                "expected {denied_sub} to match defense-in-depth denylist"
             );
         }
     }
@@ -1647,6 +1976,7 @@ mod tests {
         let root = TestTempDir::new("agy-proxy-symlink")?;
         let real_dir = root.path().join("real-certs");
         fs::create_dir_all(&real_dir)?;
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o700))?;
 
         // 1. Symlinked cert_dir (both to existing dir and trailing-slash form) MUST be rejected.
         let dir_link = root.path().join("cert-dir-link");
@@ -1676,6 +2006,7 @@ mod tests {
         fs::write(&sentinel, b"DO_NOT_OVERWRITE")?;
         let bundle_dir = root.path().join("bundle-dir");
         fs::create_dir_all(&bundle_dir)?;
+        fs::set_permissions(&bundle_dir, fs::Permissions::from_mode(0o700))?;
         let bundle_link = bundle_dir.join(CA_BUNDLE_FILENAME);
         symlink(&sentinel, &bundle_link)?;
 
@@ -1719,6 +2050,64 @@ mod tests {
         let mode = fs::symlink_metadata(&regular_file)?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ensure_cert_dir_rejects_insecure_permissions() -> Result<()> {
+        let root = TestTempDir::new("agy-proxy-perms")?;
+
+        for bad_mode in [0o777, 0o770, 0o755, 0o750, 0o707, 0o705] {
+            let dir = root.path().join(format!("dir-{bad_mode:o}"));
+            fs::create_dir(&dir)?;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(bad_mode))?;
+            let err = ensure_cert_dir(&dir).expect_err("insecure cert_dir mode must be rejected");
+            assert!(
+                err.to_string().contains("insecure permissions"),
+                "unexpected error for mode {bad_mode:04o}: {err}"
+            );
+        }
+
+        // Strict 0o700 owned by current user succeeds.
+        let ok_dir = root.path().join("dir-0700");
+        fs::create_dir(&ok_dir)?;
+        fs::set_permissions(&ok_dir, fs::Permissions::from_mode(0o700))?;
+        ensure_cert_dir(&ok_dir)?;
+
+        // Freshly created cert_dir receives strict 0o700 and passes verification.
+        let created_dir = root.path().join("fresh-cert-dir");
+        ensure_cert_dir(&created_dir)?;
+        let mode = fs::symlink_metadata(&created_dir)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_passthrough_idle_timeout_closes_stalled_tunnel() -> Result<()> {
+        let (mut a_local, _a_remote) = tokio::io::duplex(1024);
+        let (mut b_local, _b_remote) = tokio::io::duplex(1024);
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        // Neither peer sends bytes: idle timeout MUST terminate the tunnel promptly.
+        let start = Instant::now();
+        timeout(
+            Duration::from_secs(2),
+            copy_bidirectional_until_shutdown(
+                &mut a_local,
+                &mut b_local,
+                &mut shutdown_rx,
+                Some(Duration::from_millis(80)),
+            ),
+        )
+        .await
+        .context("idle tunnel must close before outer test deadline")??;
+        assert!(
+            start.elapsed() >= Duration::from_millis(60),
+            "idle tunnel closed too early: {:?}",
+            start.elapsed()
+        );
         Ok(())
     }
 }

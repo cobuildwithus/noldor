@@ -48,14 +48,14 @@ use noldor::{
     protocol::{
         ChainVerificationReport, ConnectionAuditReport, RelayConfig, RelayDaemon, SelfBenchConfig,
         SignedReceipt, TurnExecutionResult, TurnMeta, TurnTimings, VerifiedReceiptData,
-        VerifierConfig, WsIdleAction, local_request_has_upgrade, local_request_path,
-        local_request_wants_close, peak_rss_mb, pubkey_path_for_keyfile, read_local_http_request,
-        run_self_bench, run_verifier_connection, scan_turn_for_secret_leaks, verify_receipt_chain,
-        verify_receipt_policy,
+        VerifierConfig, WsIdleAction, is_primary_http_inference, local_request_has_upgrade,
+        local_request_path, local_request_wants_close, peak_rss_mb, pubkey_path_for_keyfile,
+        read_local_http_request, run_self_bench, run_verifier_connection,
+        scan_turn_for_secret_leaks, verify_receipt_chain, verify_receipt_policy,
     },
     sandbox::{
         CleanWorkspace, PiiAuditReport, PiiGuard, PiiMode, build_agy_command,
-        build_claude_command, build_codex_command,
+        build_claude_command, build_codex_command, validate_cli_model_arg,
     },
     tls13::RawRecord,
     types::WireMetrics,
@@ -67,6 +67,12 @@ use noldor::{
 
 /// Maximum concurrent Relay daemon connections accepted by `noldor verifier`.
 const MAX_CONCURRENT_VERIFIER_CONNS: usize = 64;
+
+/// Maximum concurrent local client connections accepted by `noldor relay` / `noldor run`.
+const MAX_CONCURRENT_LOCAL_RELAY_CONNS: usize = 128;
+
+/// Maximum bytes captured from child CLI stdout in `noldor run` (16 MiB).
+const MAX_CHILD_STDOUT_BYTES: u64 = 16 * 1024 * 1024;
 
 // ============================================================================
 // Graceful SIGINT / SIGTERM handling (no `tokio/signal` feature required)
@@ -284,9 +290,12 @@ enum Cmd {
         /// Path to a saved `wire-NNN.receipt.json` file.
         #[arg(long, required_unless_present = "chain")]
         receipt: Option<PathBuf>,
-        /// Optional pinned Verifier Dual-PQ public key JSON (`verifier.pqpub.json`).
+        /// Pinned Verifier Dual-PQ public key JSON (`verifier.pqpub.json`). Required unless `--allow-unpinned-verifier` is set.
         #[arg(long)]
         verifier_pubkey: Option<PathBuf>,
+        /// Explicitly allow insecure unpinned self-signed verification without `--verifier-pubkey`.
+        #[arg(long)]
+        allow_unpinned_verifier: bool,
         /// Optional chronological sequence of receipt JSON files for multi-turn prefix-chain check.
         #[arg(long, num_args = 1..)]
         chain: Vec<PathBuf>,
@@ -459,6 +468,7 @@ async fn main() -> Result<()> {
         Cmd::Verify {
             receipt,
             verifier_pubkey,
+            allow_unpinned_verifier,
             chain,
             summary,
             request_body_out,
@@ -468,6 +478,7 @@ async fn main() -> Result<()> {
         } => cmd_verify(
             receipt,
             verifier_pubkey,
+            allow_unpinned_verifier,
             chain,
             summary,
             request_body_out,
@@ -563,15 +574,49 @@ async fn cmd_verifier(
 
     let daemon_counter = Arc::new(AtomicUsize::new(1));
     let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFIER_CONNS));
+    let mut conn_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     loop {
         tokio::select! {
             _ = wait_for_shutdown_signal() => {
-                eprintln!("[verifier] shutdown signal received; exiting cleanly (peak RSS {:.1} MB)", peak_rss_mb());
+                drop(listener);
+                conn_handles.retain(|h| !h.is_finished());
+                eprintln!(
+                    "[verifier] shutdown signal received; draining {} active connection(s) (up to 30s grace period)...",
+                    conn_handles.len()
+                );
+                let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                let mut aborted = 0usize;
+                for mut h in conn_handles.drain(..) {
+                    match timeout_at(drain_deadline, &mut h).await {
+                        Ok(_) => {}
+                        Err(_) => {
+                            h.abort();
+                            aborted += 1;
+                        }
+                    }
+                }
+                if aborted > 0 {
+                    warn!(
+                        "[verifier] aborted {aborted} active connection(s) past 30s shutdown grace deadline"
+                    );
+                }
+                eprintln!(
+                    "[verifier] exiting cleanly (peak RSS {:.1} MB)",
+                    peak_rss_mb()
+                );
                 break;
             }
             accepted = listener.accept() => {
-                let (sock, peer) = accepted?;
+                let (sock, peer) = match accepted {
+                    Ok(v) => v,
+                    Err(err) => {
+                        warn!("[verifier] accept error (retrying): {err}");
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        continue;
+                    }
+                };
+                conn_handles.retain(|h| !h.is_finished());
                 let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
                     warn!(
                         "[verifier] rejecting {peer}: concurrency limit ({MAX_CONCURRENT_VERIFIER_CONNS}) reached"
@@ -587,7 +632,7 @@ async fn cmd_verifier(
                     .with_nullifier_registry(nullifier_registry.clone())
                     .with_require_commit_before_decrypt(require_commit_before_decrypt)
                     .with_model_policy(model_policy.clone());
-                tokio::spawn(async move {
+                let h = tokio::spawn(async move {
                     let _permit = permit;
                     let t = Instant::now();
                     match run_verifier_connection(sock, kp, cfg).await {
@@ -606,6 +651,7 @@ async fn cmd_verifier(
                         ),
                     }
                 });
+                conn_handles.push(h);
             }
         }
     }
@@ -657,11 +703,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrackWritten<'_, S> {
     }
 }
 
-/// Normalizes an HTTP request target path against percent-encoded slashes/dots, `//`, `\`, `.`, and `..`
-/// so `--refuse-path` checks cannot be bypassed via path traversal or duplicate slashes.
+/// Normalizes an HTTP request target path against percent-encoded ASCII characters (including
+/// double-encoded delimiters/letters), `//`, `\`, `.`, and `..` so `--refuse-path` checks cannot
+/// be bypassed via path traversal, encoding, or duplicate slashes.
 fn normalize_url_path(raw_target: &str) -> String {
     let path_only = raw_target.split(['?', '#']).next().unwrap_or("");
-    let decoded = percent_decode_path_delimiters(path_only);
+    let decoded = percent_decode_ascii_path(path_only);
     let mut segments: Vec<&str> = Vec::new();
     for seg in decoded.split(['/', '\\']) {
         match seg {
@@ -679,19 +726,20 @@ fn normalize_url_path(raw_target: &str) -> String {
     }
 }
 
-fn percent_decode_path_delimiters(input: &str) -> String {
+fn percent_decode_ascii_once(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                let decoded = (hi << 4) | lo;
-                if matches!(decoded, b'/' | b'\\' | b'.') {
-                    out.push(decoded as char);
-                    i += 3;
-                    continue;
-                }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            let decoded = (hi << 4) | lo;
+            if (0x20..=0x7e).contains(&decoded) {
+                out.push(decoded as char);
+                i += 3;
+                continue;
             }
         }
         // Preserve original UTF-8 char safely.
@@ -703,6 +751,14 @@ fn percent_decode_path_delimiters(input: &str) -> String {
         }
     }
     out
+}
+
+fn percent_decode_ascii_path(input: &str) -> String {
+    let first = percent_decode_ascii_once(input);
+    if first == input {
+        return first;
+    }
+    percent_decode_ascii_once(&first)
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -718,14 +774,40 @@ fn path_matches_refuse_list(req_path: &str, normalized_refuse_paths: &[String]) 
     if normalized_refuse_paths.is_empty() {
         return false;
     }
-    let norm_req = normalize_url_path(req_path);
+    let norm_req = normalize_url_path(req_path).to_ascii_lowercase();
     normalized_refuse_paths.iter().any(|refuse| {
-        if refuse == "/" {
+        let refuse_lower = refuse.to_ascii_lowercase();
+        if refuse_lower == "/" {
             true
         } else {
-            norm_req == *refuse || norm_req.starts_with(&format!("{refuse}/"))
+            norm_req == refuse_lower || norm_req.starts_with(&format!("{refuse_lower}/"))
         }
     })
+}
+
+/// RAII guard that zeroizes every HTTP header key and value on drop (including early `?` returns).
+struct ZeroizingHeaders(Vec<(String, String)>);
+
+impl std::ops::Deref for ZeroizingHeaders {
+    type Target = Vec<(String, String)>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizingHeaders {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizingHeaders {
+    fn drop(&mut self) {
+        for (k, v) in &mut self.0 {
+            k.zeroize();
+            v.zeroize();
+        }
+    }
 }
 
 /// Runs `PiiGuard` on the HTTP request body AND headers before `parse_and_split_http_request`,
@@ -753,7 +835,7 @@ fn sanitize_local_http_request(
         .context("HTTP request line is not valid UTF-8")?
         .to_string();
 
-    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut headers = ZeroizingHeaders(Vec::new());
     for line in lines {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
@@ -773,30 +855,25 @@ fn sanitize_local_http_request(
         headers.push((name, val));
     }
 
-    let content_encoding = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-        .map(|(_, v)| v.clone())
-        .filter(|v| !v.is_empty());
+    let content_encoding = {
+        let parts: Vec<&str> = headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+            .map(|(_, v)| v.as_str())
+            .filter(|v| !v.is_empty())
+            .collect();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(", "))
+        }
+    };
 
     let (new_body, new_encoding, mut report) =
-        match pii_guard.sanitize_request_body(&body, content_encoding.as_deref()) {
-            Ok(v) => v,
-            Err(e) => {
-                for (mut k, mut v) in headers {
-                    k.zeroize();
-                    v.zeroize();
-                }
-                return Err(e);
-            }
-        };
+        pii_guard.sanitize_request_body(&body, content_encoding.as_deref())?;
 
     let sanitized_headers = pii_guard.sanitize_request_headers(&mut headers);
     if pii_guard.mode() == PiiMode::Block && !sanitized_headers.is_empty() {
-        for (mut k, mut v) in headers {
-            k.zeroize();
-            v.zeroize();
-        }
         bail!(
             "PII guard (Block mode) refused request: identifying tracking headers detected: {:?}",
             sanitized_headers
@@ -809,11 +886,18 @@ fn sanitize_local_http_request(
         }
     }
 
+    let head_warnings = pii_guard.audit_request_head(&request_line, &headers)?;
+    for w in head_warnings {
+        if !report.remaining_warnings.contains(&w) {
+            report.remaining_warnings.push(w);
+        }
+    }
+
     let body_len_changed = new_body.len() != body.len();
     let encoding_changed = new_encoding != content_encoding;
     if body_len_changed || encoding_changed || !sanitized_headers.is_empty() {
         if body_len_changed {
-            for (k, v) in &mut headers {
+            for (k, v) in headers.iter_mut() {
                 if k.eq_ignore_ascii_case("content-length") {
                     *v = new_body.len().to_string();
                 }
@@ -823,12 +907,19 @@ fn sanitize_local_http_request(
             match &new_encoding {
                 Some(enc) => {
                     let mut updated = false;
-                    for (k, v) in &mut headers {
+                    headers.retain_mut(|(k, v)| {
                         if k.eq_ignore_ascii_case("content-encoding") {
-                            *v = enc.clone();
-                            updated = true;
+                            if !updated {
+                                *v = enc.clone();
+                                updated = true;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            true
                         }
-                    }
+                    });
                     if !updated {
                         headers.push(("Content-Encoding".to_string(), enc.clone()));
                     }
@@ -842,7 +933,7 @@ fn sanitize_local_http_request(
         let mut rebuilt = Vec::with_capacity(raw_head.len() + 64);
         rebuilt.extend_from_slice(request_line.as_bytes());
         rebuilt.extend_from_slice(b"\r\n");
-        for (name, val) in &headers {
+        for (name, val) in headers.iter() {
             rebuilt.extend_from_slice(name.as_bytes());
             rebuilt.extend_from_slice(b": ");
             rebuilt.extend_from_slice(val.as_bytes());
@@ -851,11 +942,6 @@ fn sanitize_local_http_request(
         rebuilt.extend_from_slice(b"\r\n");
         raw_head.zeroize();
         *raw_head = rebuilt;
-    }
-
-    for (mut k, mut v) in headers {
-        k.zeroize();
-        v.zeroize();
     }
 
     Ok((new_body, report))
@@ -895,6 +981,8 @@ struct RelayServerContext {
     recorded_audits: Option<Arc<StdMutex<Vec<ConnectionAuditReport>>>>,
     sybil_errors: Option<Arc<StdMutex<Vec<String>>>>,
     policy_errors: Option<Arc<StdMutex<Vec<String>>>>,
+    secret_leak_errors: Option<Arc<StdMutex<Vec<String>>>>,
+    pii_errors: Option<Arc<StdMutex<Vec<String>>>>,
     shutdown_notify: Arc<Notify>,
     shutdown_requested: Arc<AtomicBool>,
 }
@@ -927,6 +1015,22 @@ fn record_sybil_error(ctx: &RelayServerContext, message: &str) {
 fn record_policy_error(ctx: &RelayServerContext, message: &str) {
     if let Some(policy_list) = &ctx.policy_errors
         && let Ok(mut g) = policy_list.lock()
+    {
+        g.push(message.to_string());
+    }
+}
+
+fn record_secret_leak_error(ctx: &RelayServerContext, message: &str) {
+    if let Some(leak_list) = &ctx.secret_leak_errors
+        && let Ok(mut g) = leak_list.lock()
+    {
+        g.push(message.to_string());
+    }
+}
+
+fn record_pii_error(ctx: &RelayServerContext, message: &str) {
+    if let Some(pii_list) = &ctx.pii_errors
+        && let Ok(mut g) = pii_list.lock()
     {
         g.push(message.to_string());
     }
@@ -1078,7 +1182,9 @@ async fn handle_local_ws_socket(
             Ok(v) => v,
             Err(e) => {
                 raw_head.zeroize();
-                warn!("[relay ws] {peer}: PII guard refused WebSocket upgrade: {e:#}");
+                let err_msg = format!("{e:#}");
+                record_pii_error(&ctx, &err_msg);
+                warn!("[relay ws] {peer}: PII guard refused WebSocket upgrade: {err_msg}");
                 write_json_http_error(
                     &mut local_sock,
                     "403 Forbidden",
@@ -1222,8 +1328,10 @@ async fn handle_local_ws_socket(
                     {
                         Ok(v) => v,
                         Err(e) => {
+                            let err_msg = format!("{e:#}");
+                            record_pii_error(&ctx, &err_msg);
                             warn!(
-                                "[relay ws conn={ws_conn_id}] {peer}: PII guard refused WS turn: {e:#}"
+                                "[relay ws conn={ws_conn_id}] {peer}: PII guard refused WS turn: {err_msg}"
                             );
                             let close_msg =
                                 WsMessage::Close(Some(1008), "pii_guard_blocked".to_string());
@@ -1238,9 +1346,9 @@ async fn handle_local_ws_socket(
                     let sanitized_str = match String::from_utf8(sanitized_bytes) {
                         Ok(s) => s,
                         Err(e) => {
-                            warn!(
-                                "[relay ws conn={ws_conn_id}] {peer}: sanitized WS payload is not valid UTF-8: {e}"
-                            );
+                            let err_msg = format!("sanitized WS payload is not valid UTF-8: {e}");
+                            record_pii_error(&ctx, &err_msg);
+                            warn!("[relay ws conn={ws_conn_id}] {peer}: {err_msg}");
                             let close_msg = WsMessage::Close(
                                 Some(1008),
                                 "invalid_utf8_after_pii_scrub".to_string(),
@@ -1382,6 +1490,11 @@ async fn handle_local_ws_socket(
                                 scan_turn_for_secret_leaks(&split, &receipt_json, &pre_meta_json);
 
                             if secret_scan.hits > 0 {
+                                let msg = format!(
+                                    "WS conn={ws_conn_id} turn #{n}: {} secret leak(s) detected: {:?}",
+                                    secret_scan.hits, secret_scan.leaks
+                                );
+                                record_secret_leak_error(&ctx, &msg);
                                 eprintln!(
                                     "[relay ws conn={ws_conn_id} #{n}] REFUSING TO WRITE RECEIPT: {} secret leak(s) detected: {:?}",
                                     secret_scan.hits, secret_scan.leaks
@@ -1529,6 +1642,25 @@ async fn handle_local_ws_socket(
                     }
                 }
                 WsLoopEvent::Local(Ok(Some(msg @ (WsMessage::Ping(_) | WsMessage::Pong(_))))) => {
+                    let payload = match &msg {
+                        WsMessage::Ping(p) | WsMessage::Pong(p) => p.as_slice(),
+                        _ => unreachable!(),
+                    };
+                    if let Err(e) = ctx.pii_guard.audit_ws_control_payload(payload) {
+                        let err_msg = format!("{e:#}");
+                        record_pii_error(&ctx, &err_msg);
+                        warn!(
+                            "[relay ws conn={ws_conn_id}] {peer}: PII guard refused WS control frame: {err_msg}"
+                        );
+                        let close_msg =
+                            WsMessage::Close(Some(1008), "pii_guard_blocked".to_string());
+                        let _ = ctx
+                            .daemon
+                            .send_ws_control_frame(&mut ws_session, &close_msg)
+                            .await;
+                        send_local_ws_close(&mut local_sock, 1008, "pii_guard_blocked").await;
+                        break;
+                    }
                     if let Err(e) = ctx.daemon.send_ws_control_frame(&mut ws_session, &msg).await {
                         warn!(
                             "[relay ws conn={ws_conn_id}] {peer}: forward WS control frame failed: {e:#}"
@@ -1537,6 +1669,24 @@ async fn handle_local_ws_socket(
                     }
                 }
                 WsLoopEvent::Local(Ok(Some(msg @ WsMessage::Close(_, _)))) => {
+                    let WsMessage::Close(_, ref reason) = msg else {
+                        unreachable!();
+                    };
+                    if let Err(e) = ctx.pii_guard.audit_ws_control_payload(reason.as_bytes()) {
+                        let err_msg = format!("{e:#}");
+                        record_pii_error(&ctx, &err_msg);
+                        warn!(
+                            "[relay ws conn={ws_conn_id}] {peer}: PII guard refused WS Close reason: {err_msg}"
+                        );
+                        let sanitized_close =
+                            WsMessage::Close(Some(1008), "pii_guard_blocked".to_string());
+                        let _ = ctx
+                            .daemon
+                            .send_ws_control_frame(&mut ws_session, &sanitized_close)
+                            .await;
+                        send_local_ws_close(&mut local_sock, 1008, "pii_guard_blocked").await;
+                        break;
+                    }
                     let _ = ctx.daemon.send_ws_control_frame(&mut ws_session, &msg).await;
                     let _ = local_sock.shutdown().await;
                     break;
@@ -1764,7 +1914,9 @@ async fn handle_local_relay_socket(
                 Ok(v) => v,
                 Err(e) => {
                     raw_head.zeroize();
-                    warn!("[relay] {peer}: PII guard refused request: {e:#}");
+                    let err_msg = format!("{e:#}");
+                    record_pii_error(&ctx, &err_msg);
+                    warn!("[relay] {peer}: PII guard refused request: {err_msg}");
                     write_json_http_error(
                         &mut local_sock,
                         "403 Forbidden",
@@ -1893,6 +2045,11 @@ async fn handle_local_relay_socket(
                 split.secret_bytes.zeroize();
 
                 if secret_scan.hits > 0 {
+                    let msg = format!(
+                        "HTTP turn #{n}: {} secret leak(s) detected: {:?}",
+                        secret_scan.hits, secret_scan.leaks
+                    );
+                    record_secret_leak_error(&ctx, &msg);
                     eprintln!(
                         "[relay #{n}] REFUSING TO WRITE RECEIPT: {} secret leak(s) detected: {:?}",
                         secret_scan.hits, secret_scan.leaks
@@ -2169,10 +2326,13 @@ async fn cmd_relay(
         recorded_audits: Some(recorded_audits.clone()),
         sybil_errors: None,
         policy_errors: None,
+        secret_leak_errors: None,
+        pii_errors: None,
         shutdown_notify: shutdown_notify.clone(),
         shutdown_requested: shutdown_requested.clone(),
     };
 
+    let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_LOCAL_RELAY_CONNS));
     let mut conn_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     loop {
@@ -2185,8 +2345,8 @@ async fn cmd_relay(
 
                 let mut audit_errors: Vec<String> = Vec::new();
                 let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-                for h in conn_handles.drain(..) {
-                    match timeout_at(drain_deadline, h).await {
+                for mut h in conn_handles.drain(..) {
+                    match timeout_at(drain_deadline, &mut h).await {
                         Ok(Ok(())) => {}
                         Ok(Err(join_err)) => {
                             audit_errors.push(format!(
@@ -2194,6 +2354,7 @@ async fn cmd_relay(
                             ));
                         }
                         Err(_) => {
+                            h.abort();
                             audit_errors.push(
                                 "local relay connection task timed out after 60s before completing close-time audit"
                                     .to_string(),
@@ -2202,13 +2363,17 @@ async fn cmd_relay(
                     }
                 }
 
-                let shutdown_audit_res = daemon.shutdown_and_audit(Some(&out_dir)).await;
-                let mut all_audits = daemon.recorded_audits().await;
+                let shutdown_audit_res =
+                    timeout(Duration::from_secs(30), daemon.shutdown_and_audit(Some(&out_dir)))
+                        .await;
+                let mut all_audits = timeout(Duration::from_secs(5), daemon.recorded_audits())
+                    .await
+                    .unwrap_or_default();
                 if let Ok(g) = recorded_audits.lock() {
                     all_audits.extend(g.iter().cloned());
                 }
                 match shutdown_audit_res {
-                    Ok(Some(audit)) => {
+                    Ok(Ok(Some(audit))) => {
                         eprintln!(
                             "[relay] close-time anti-body-tamper audit conn={} turns_audited={} records_audited={} ok={}",
                             audit.conn_id,
@@ -2218,12 +2383,19 @@ async fn cmd_relay(
                         );
                         all_audits.push(audit);
                     }
-                    Ok(None) => {
+                    Ok(Ok(None)) => {
                         eprintln!("[relay] shutdown complete (no open pooled upstream connection)");
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         eprintln!("[relay] shutdown audit error: {e:#}");
                         audit_errors.push(format!("shutdown audit error: {e:#}"));
+                    }
+                    Err(_) => {
+                        let msg =
+                            "shutdown close-time anti-body-tamper audit timed out after 30s"
+                                .to_string();
+                        eprintln!("[relay] {msg}");
+                        audit_errors.push(msg);
                     }
                 }
 
@@ -2246,11 +2418,26 @@ async fn cmd_relay(
                 break;
             }
             accepted = listener.accept() => {
-                let (local_sock, peer) = accepted?;
-                let _ = local_sock.set_nodelay(true);
+                let (local_sock, peer) = match accepted {
+                    Ok(v) => v,
+                    Err(err) => {
+                        warn!("[relay] accept error (retrying): {err}");
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        continue;
+                    }
+                };
                 conn_handles.retain(|h| !h.is_finished());
+                let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
+                    warn!(
+                        "[relay] rejecting {peer}: concurrency limit ({MAX_CONCURRENT_LOCAL_RELAY_CONNS}) reached"
+                    );
+                    drop(local_sock);
+                    continue;
+                };
+                let _ = local_sock.set_nodelay(true);
                 let conn_ctx = ctx.clone();
                 let h = tokio::spawn(async move {
+                    let _permit = permit;
                     handle_local_relay_socket(local_sock, peer, conn_ctx).await;
                 });
                 conn_handles.push(h);
@@ -2343,26 +2530,17 @@ fn has_codex_auth_json(source_profile: Option<&Path>) -> bool {
 
 fn is_primary_inference_receipt(rcpt: &SignedReceipt) -> bool {
     let rl = &rcpt.payload.request_line;
-    let Some(target) = rl.split(' ').nth(1) else {
+    if rl.starts_with("WS ") {
+        return true;
+    }
+    let mut parts = rl.split(' ');
+    let Some(method) = parts.next() else {
         return false;
     };
-    let norm = normalize_url_path(target);
-    let lower = norm.to_ascii_lowercase();
-    rl.starts_with("WS ")
-        || (rl.starts_with("POST ")
-            && !lower.ends_with("/count_tokens")
-            && !lower.starts_with("/api/event_logging")
-            && !matches!(
-                lower.as_str(),
-                "/v1internal:loadcodeassist"
-                    | "/v1internal:fetchadmincontrols"
-                    | "/v1internal:fetchavailablemodels"
-                    | "/v1internal:retrieveuserquotasummary"
-                    | "/v1internal:fetchuserinfo"
-                    | "/v1internal:listexperiments"
-                    | "/v1internal:writetrajectoryacls"
-                    | "/v1internal:counttokens"
-            ))
+    let Some(target) = parts.next() else {
+        return false;
+    };
+    is_primary_http_inference(&rcpt.payload.host, method, target)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2391,6 +2569,10 @@ async fn cmd_run(
     allow_model: Vec<String>,
     min_reasoning_effort: Option<ReasoningEffort>,
 ) -> Result<()> {
+    if let Some(ref m) = model {
+        validate_cli_model_arg(m).context("validate --model argument")?;
+    }
+
     let model_policy = ModelPolicy::from_parts(policy_preset, &allow_model, min_reasoning_effort)?;
 
     std::fs::create_dir_all(&out_dir)
@@ -2461,7 +2643,14 @@ async fn cmd_run(
                     tokio::select! {
                         _ = stop_flag.notified() => break,
                         accepted = v_listener.accept() => {
-                            let Ok((sock, _)) = accepted else { break };
+                            let (sock, _) = match accepted {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    warn!("[run verifier] accept error (retrying): {err}");
+                                    tokio::time::sleep(Duration::from_millis(25)).await;
+                                    continue;
+                                }
+                            };
                             let Ok(permit) = sem.clone().try_acquire_owned() else {
                                 drop(sock);
                                 continue;
@@ -2539,7 +2728,7 @@ async fn cmd_run(
             (
                 DEFAULT_AGY_UPSTREAM_HOST.to_string(),
                 base_url,
-                Vec::new(),
+                vec!["/v1internal:recordTrajectoryAnalytics".to_string()],
                 ws,
             )
         }
@@ -2578,6 +2767,9 @@ async fn cmd_run(
         Arc::new(StdMutex::new(Vec::new()));
     let recorded_sybil_errors: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
     let recorded_policy_errors: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let recorded_secret_leak_errors: Arc<StdMutex<Vec<String>>> =
+        Arc::new(StdMutex::new(Vec::new()));
+    let recorded_pii_errors: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
     let relay_shutdown_notify = Arc::new(Notify::new());
     let relay_shutdown_requested = Arc::new(AtomicBool::new(false));
 
@@ -2594,12 +2786,15 @@ async fn cmd_run(
         recorded_audits: Some(recorded_audits.clone()),
         sybil_errors: Some(recorded_sybil_errors.clone()),
         policy_errors: Some(recorded_policy_errors.clone()),
+        secret_leak_errors: Some(recorded_secret_leak_errors.clone()),
+        pii_errors: Some(recorded_pii_errors.clone()),
         shutdown_notify: relay_shutdown_notify.clone(),
         shutdown_requested: relay_shutdown_requested.clone(),
     };
 
     let relay_stop = Arc::new(Notify::new());
     let relay_stop_clone = relay_stop.clone();
+    let local_relay_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_LOCAL_RELAY_CONNS));
     let conn_tasks: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>> =
         Arc::new(StdMutex::new(Vec::new()));
     let conn_tasks_clone = conn_tasks.clone();
@@ -2609,13 +2804,29 @@ async fn cmd_run(
             tokio::select! {
                 _ = relay_stop_clone.notified() => break,
                 accepted = relay_listener.accept() => {
-                    let Ok((sock, peer)) = accepted else { break };
+                    let (sock, peer) = match accepted {
+                        Ok(v) => v,
+                        Err(err) => {
+                            warn!("[run relay] accept error (retrying): {err}");
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            continue;
+                        }
+                    };
+                    let Ok(permit) = local_relay_sem.clone().try_acquire_owned() else {
+                        warn!(
+                            "[run relay] rejecting {peer}: concurrency limit ({MAX_CONCURRENT_LOCAL_RELAY_CONNS}) reached"
+                        );
+                        drop(sock);
+                        continue;
+                    };
                     let _ = sock.set_nodelay(true);
                     let c = relay_ctx.clone();
                     let h = tokio::spawn(async move {
+                        let _permit = permit;
                         handle_local_relay_socket(sock, peer, c).await;
                     });
                     if let Ok(mut g) = conn_tasks_clone.lock() {
+                        g.retain(|task| !task.is_finished());
                         g.push(h);
                     }
                 }
@@ -2685,16 +2896,21 @@ async fn cmd_run(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
 
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawn {:?} CLI in isolated sandbox", provider))?;
 
     let mut stdout_pipe = child.stdout.take();
-    let stdout_reader = tokio::spawn(async move {
+    let mut stdout_reader = tokio::spawn(async move {
         let mut buf = Vec::new();
-        if let Some(mut out) = stdout_pipe.take() {
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut out, &mut buf).await;
+        if let Some(out) = stdout_pipe.take() {
+            let mut limited = tokio::io::AsyncReadExt::take(out, MAX_CHILD_STDOUT_BYTES);
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut limited, &mut buf).await;
         }
         buf
     });
@@ -2702,12 +2918,34 @@ async fn cmd_run(
     let child_status = tokio::select! {
         res = child.wait() => res.context("wait for provider CLI child process")?,
         _ = wait_for_shutdown_signal() => {
-            eprintln!("[run] shutdown signal received; terminating child CLI...");
+            eprintln!("[run] shutdown signal received; terminating child CLI process group...");
+            #[cfg(unix)]
+            if let Some(pid) = child.id()
+                && let Ok(pgid) = libc::pid_t::try_from(pid)
+                && pgid > 0
+            {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
             let _ = child.kill().await;
             child.wait().await.context("wait for killed child process")?
         }
     };
-    let cli_stdout_bytes = stdout_reader.await.unwrap_or_default();
+    let cli_stdout_bytes = match timeout(Duration::from_secs(5), &mut stdout_reader).await {
+        Ok(Ok(buf)) => buf,
+        Ok(Err(join_err)) => {
+            warn!("[run] child stdout reader task failed: {join_err}");
+            Vec::new()
+        }
+        Err(_) => {
+            warn!(
+                "[run] timed out after 5s waiting for child stdout EOF (grandchild may still hold stdout open); aborting stdout reader"
+            );
+            stdout_reader.abort();
+            Vec::new()
+        }
+    };
     let cli_output = String::from_utf8_lossy(&cli_stdout_bytes).to_string();
     let exit_code = child_status.code().unwrap_or(-1);
 
@@ -2727,8 +2965,8 @@ async fn cmd_run(
         .unwrap_or_default();
     let mut audit_errors: Vec<String> = Vec::new();
     let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    for h in handles {
-        match timeout_at(drain_deadline, h).await {
+    for mut h in handles {
+        match timeout_at(drain_deadline, &mut h).await {
             Ok(Ok(())) => {}
             Ok(Err(join_err)) => {
                 audit_errors.push(format!(
@@ -2736,6 +2974,7 @@ async fn cmd_run(
                 ));
             }
             Err(_) => {
+                h.abort();
                 audit_errors.push(
                     "local relay connection task timed out after 60s before completing close-time audit"
                         .to_string(),
@@ -2745,22 +2984,30 @@ async fn cmd_run(
     }
 
     // 6. Flush close-time Anti-Body-Tamper audit on the pooled upstream TLS connection and collect authoritative audit reports!
-    let shutdown_audit_res = daemon.shutdown_and_audit(Some(&out_dir)).await;
-    let mut raw_audits = daemon.recorded_audits().await;
+    let shutdown_audit_res =
+        timeout(Duration::from_secs(30), daemon.shutdown_and_audit(Some(&out_dir))).await;
+    let mut raw_audits = timeout(Duration::from_secs(5), daemon.recorded_audits())
+        .await
+        .unwrap_or_default();
     if let Ok(g) = recorded_audits.lock() {
         raw_audits.extend(g.iter().cloned());
     }
     match shutdown_audit_res {
-        Ok(Some(rep)) => raw_audits.push(rep),
-        Ok(None) => {}
-        Err(e) => audit_errors.push(format!("{e:#}")),
+        Ok(Ok(Some(rep))) => raw_audits.push(rep),
+        Ok(Ok(None)) => {}
+        Ok(Err(e)) => audit_errors.push(format!("{e:#}")),
+        Err(_) => audit_errors.push(
+            "shutdown close-time anti-body-tamper audit timed out after 30s".to_string(),
+        ),
     }
     let audits = merge_audit_reports(raw_audits);
 
     // 7. Stop ephemeral Verifier (if spawned) and wipe isolated CleanWorkspace!
-    if let Some(v_task) = ephemeral_verifier_task {
+    if let Some(mut v_task) = ephemeral_verifier_task {
         verifier_stop.notify_one();
-        let _ = timeout(Duration::from_secs(5), v_task).await;
+        if timeout(Duration::from_secs(5), &mut v_task).await.is_err() {
+            v_task.abort();
+        }
     }
     drop(workspace);
 
@@ -2769,6 +3016,14 @@ async fn cmd_run(
         .map(|g| g.clone())
         .unwrap_or_default();
     let mut policy_errs = recorded_policy_errors
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let secret_leak_errs = recorded_secret_leak_errors
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let pii_errs = recorded_pii_errors
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
@@ -2881,6 +3136,8 @@ async fn cmd_run(
         all_receipts_verified: !loaded_receipts.is_empty()
             && sybil_errs.is_empty()
             && policy_errs.is_empty()
+            && secret_leak_errs.is_empty()
+            && pii_errs.is_empty()
             && policy_verified != Some(false),
         policy_verified,
         chain: chain_report,
@@ -2899,6 +3156,18 @@ async fn cmd_run(
     }
     if !anti_body_tamper_ok {
         bail!("close-time anti-body-tamper audit reported tampered body records");
+    }
+    if !secret_leak_errs.is_empty() {
+        bail!(
+            "SECRET_LEAK_DETECTED: secret leak scanner refused receipt(s): {}",
+            secret_leak_errs.join("; ")
+        );
+    }
+    if !pii_errs.is_empty() {
+        bail!(
+            "PII_GUARD_BLOCKED: PII guard refused request(s): {}",
+            pii_errs.join("; ")
+        );
     }
     if !sybil_errs.is_empty() {
         bail!(
@@ -3001,6 +3270,7 @@ fn load_signed_receipt(path: &Path) -> Result<SignedReceipt> {
 fn cmd_verify(
     receipt_path: Option<PathBuf>,
     verifier_pubkey_path: Option<PathBuf>,
+    allow_unpinned_verifier: bool,
     chain_paths: Vec<PathBuf>,
     summary_out: Option<PathBuf>,
     request_body_out: Option<PathBuf>,
@@ -3013,17 +3283,24 @@ fn cmd_verify(
     let pinned_vk = match &verifier_pubkey_path {
         Some(p) => Some(load_verifying_key(p)?),
         None => {
+            if !allow_unpinned_verifier {
+                bail!(
+                    "--verifier-pubkey is required to verify against a trusted Verifier identity (pass --allow-unpinned-verifier to explicitly allow insecure unpinned self-signed verification)"
+                );
+            }
             eprintln!(
-                "[verify] WARNING: --verifier-pubkey was NOT provided; receipt signatures are checked only against the embedded key, NOT a pinned trusted Verifier identity!"
+                "[verify] WARNING: --verifier-pubkey was NOT provided (--allow-unpinned-verifier set); receipt signatures are checked only against the embedded key, NOT a pinned trusted Verifier identity!"
             );
             None
         }
     };
     let verifier_pinned = pinned_vk.is_some();
 
+    let mut single_verifier_pubkey: Option<PqDualVerifyingKey> = None;
     let single_summary = if let Some(path) = &receipt_path {
         let rcpt = load_signed_receipt(path)?;
         let verified_data = rcpt.verify(pinned_vk.as_ref())?;
+        single_verifier_pubkey = Some(rcpt.verifier_pubkey.clone());
         let policy_verified = if let Some(ref mp) = model_policy {
             verify_receipt_policy(&rcpt, &verified_data, mp)
                 .with_context(|| format!("verify model policy for receipt {}", path.display()))?;
@@ -3086,6 +3363,16 @@ fn cmd_verify(
         let mut chain_receipts = Vec::with_capacity(chain_paths.len());
         for p in &chain_paths {
             chain_receipts.push(load_signed_receipt(p)?);
+        }
+        if let (Some(single_vk), Some(first_chain)) =
+            (&single_verifier_pubkey, chain_receipts.first())
+            && single_vk != &first_chain.verifier_pubkey
+        {
+            bail!(
+                "verifier public key mismatch between --receipt (fingerprint {}) and --chain[0] (fingerprint {})",
+                single_vk.fingerprint_sha384_hex(),
+                first_chain.verifier_pubkey.fingerprint_sha384_hex()
+            );
         }
         if let Some(ref mp) = model_policy {
             for (p, rcpt) in chain_paths.iter().zip(&chain_receipts) {
@@ -3210,6 +3497,25 @@ mod tests {
             "/v1/%2e%2e/api/event_logging",
             &refuse
         ));
+        // Percent-encoded letters, double-encoded delimiters/letters, and case variations:
+        assert!(path_matches_refuse_list(
+            "/api/%65vent_logging/batch",
+            &refuse
+        ));
+        assert!(path_matches_refuse_list(
+            "/api/%2565vent_logging/batch",
+            &refuse
+        ));
+        assert!(path_matches_refuse_list(
+            "/api%252fevent_logging/batch",
+            &refuse
+        ));
+        assert!(path_matches_refuse_list(
+            "/v1/%252e%252e/api/event_logging",
+            &refuse
+        ));
+        assert!(path_matches_refuse_list("/API/Event_Logging/batch", &refuse));
+        assert!(path_matches_refuse_list("/Api/EVENT_LOGGING", &refuse));
         assert!(!path_matches_refuse_list("/v1/messages", &refuse));
         assert!(!path_matches_refuse_list(
             "/api/event_logging_other",
@@ -3365,6 +3671,7 @@ mod tests {
             "verify",
             "--receipt",
             "/tmp/wire-001.receipt.json",
+            "--allow-unpinned-verifier",
             "--policy-preset",
             "frontier-high",
             "--allow-model",
@@ -3376,12 +3683,14 @@ mod tests {
         match cli_verify.cmd {
             Cmd::Verify {
                 receipt,
+                allow_unpinned_verifier,
                 policy_preset,
                 allow_model,
                 min_reasoning_effort,
                 ..
             } => {
                 assert_eq!(receipt, Some(PathBuf::from("/tmp/wire-001.receipt.json")));
+                assert!(allow_unpinned_verifier);
                 assert_eq!(policy_preset, Some(PolicyPreset::FrontierHigh));
                 assert_eq!(allow_model, vec!["gpt-6.2-sol,gemini-4-neon".to_string()]);
                 assert_eq!(min_reasoning_effort, Some(ReasoningEffort::XHigh));
@@ -3439,8 +3748,9 @@ mod tests {
         assert_eq!(m_agy_suffixed.as_deref(), Some("gemini-4-neon-xhigh"));
     }
 
-    fn make_test_receipt(
+    fn make_test_receipt_with_host(
         kp: &PqDualKeypair,
+        host: &str,
         request_line: &str,
         conn_id: u64,
         strict_body_zk: bool,
@@ -3448,7 +3758,7 @@ mod tests {
         let payload = noldor::protocol::NoldorReceipt {
             protocol: "noldor-cnsa2-v1".into(),
             timestamp_utc: "2026-01-01T00:00:00Z".into(),
-            host: "example.com".into(),
+            host: host.into(),
             tls_version: "TLSv1.3".into(),
             cipher_suite: "TLS_AES_256_GCM_SHA384".into(),
             key_exchange_group: "X25519MLKEM768".into(),
@@ -3489,6 +3799,74 @@ mod tests {
         SignedReceipt::sign(payload, kp).expect("sign test receipt")
     }
 
+    fn make_test_receipt(
+        kp: &PqDualKeypair,
+        request_line: &str,
+        conn_id: u64,
+        strict_body_zk: bool,
+    ) -> SignedReceipt {
+        make_test_receipt_with_host(kp, "api.anthropic.com", request_line, conn_id, strict_body_zk)
+    }
+
+    fn make_verifiable_test_receipt(
+        kp: &PqDualKeypair,
+        host: &str,
+        request_line: &str,
+        turn_index: u64,
+        conn_id: u64,
+        req_json: &[u8],
+        resp_json: &[u8],
+    ) -> SignedReceipt {
+        use sha2::{Digest as _, Sha384};
+        let req_zstd = zstd::encode_all(req_json, 3).expect("zstd encode req");
+        let resp_zstd = zstd::encode_all(resp_json, 3).expect("zstd encode resp");
+        let req_sha = hex::encode(Sha384::digest(req_json));
+        let resp_sha = hex::encode(Sha384::digest(resp_json));
+
+        let payload = noldor::protocol::NoldorReceipt {
+            protocol: "noldor-cnsa2-v1".into(),
+            timestamp_utc: "2026-01-01T00:00:00Z".into(),
+            host: host.into(),
+            tls_version: "TLSv1.3".into(),
+            cipher_suite: "TLS_AES_256_GCM_SHA384".into(),
+            key_exchange_group: "X25519MLKEM768".into(),
+            base_ot: "Hybrid-MLKEM1024-X25519".into(),
+            signature_scheme: "ML-DSA-87+SLH-DSA-SHA2-256f".into(),
+            request_line: request_line.into(),
+            request_headers_masked: String::new(),
+            record0_masked_sha384: String::new(),
+            secret_header_names: Vec::new(),
+            request_body_sha384: req_sha,
+            request_body_bytes: req_json.len(),
+            request_model: Some("claude-opus-5-5".into()),
+            request_prompt_preview: "hello".into(),
+            request_body_encoding: "identity".into(),
+            request_body_zstd_b64: noldor::protocol::base64_encode(&req_zstd),
+            body_commit_sha384: String::new(),
+            strict_body_zk: true,
+            response_status: "HTTP/1.1 200 OK".into(),
+            response_status_code: 200,
+            response_headers_redacted: Vec::new(),
+            response_body_sha384: resp_sha,
+            response_body_bytes: resp_json.len(),
+            response_model: Some("claude-opus-5-5".into()),
+            response_text_preview: "world".into(),
+            response_body_zstd_b64: noldor::protocol::base64_encode(&resp_zstd),
+            server_cert_leaf_sha384: String::new(),
+            turn_index,
+            conn_id,
+            reused_tls_connection: false,
+            task_id: None,
+            account_nullifier_sha384: None,
+            nullifier_source: None,
+            commit_before_decrypt: false,
+            request_reasoning_effort: None,
+            response_reasoning_effort: None,
+            noldor_version: Some(noldor::VERSION.to_string()),
+        };
+        SignedReceipt::sign(payload, kp).expect("sign verifiable test receipt")
+    }
+
     fn make_test_audit(conn_id: u64, ok: bool, err: Option<&str>) -> ConnectionAuditReport {
         ConnectionAuditReport {
             conn_id,
@@ -3503,32 +3881,314 @@ mod tests {
         }
     }
 
-    #[test]
-    fn primary_inference_receipt_classifier_handles_ws_and_agy() {
-        let kp = PqDualKeypair::generate().expect("generate test keypair");
-        let make_rcpt = |request_line: &str| make_test_receipt(&kp, request_line, 1, false);
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xffff_ffff;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xedb8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
 
+    fn gzip_stored(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() + 32);
+        out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+        let chunks: Vec<&[u8]> = if data.is_empty() {
+            vec![&[]]
+        } else {
+            data.chunks(65535).collect()
+        };
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let bfinal: u8 = if idx + 1 == chunks.len() { 1 } else { 0 };
+            out.push(bfinal);
+            let len = chunk.len() as u16;
+            let nlen = !len;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+        out.extend_from_slice(&crc32_ieee(data).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn sanitize_local_http_request_joins_duplicate_content_encoding_and_audits_head() {
+        let guard = PiiGuard::new(PiiMode::Scrub)
+            .with_home_dir_prefix(Some("/Users/alice".to_string()))
+            .with_forbidden_literals(vec!["super-secret-pii-token".to_string()]);
+
+        // 1. Duplicate Content-Encoding: identity + gzip with scrubbable home path -> decoded,
+        //    scrubbed, BOTH Content-Encoding headers removed, and Content-Length updated.
+        let plain_json = br#"{"messages":[{"role":"user","content":"open /Users/alice/notes.txt"}]}"#;
+        let gz_body = gzip_stored(plain_json);
+        let mut raw_head = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer sk-ant-test-secret\r\nContent-Encoding: identity\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            gz_body.len()
+        )
+        .into_bytes();
+
+        let (new_body, report) =
+            sanitize_local_http_request(&mut raw_head, gz_body, &guard).expect("gzip scrub ok");
+        let new_body_str = String::from_utf8(new_body).expect("utf8 body");
+        assert!(new_body_str.contains("/workspace/notes.txt"));
+        assert!(!new_body_str.contains("/Users/alice"));
+        assert!(!report.scrubbed_fields.is_empty());
+
+        let new_head_str = String::from_utf8(raw_head).expect("utf8 head");
+        assert!(
+            !new_head_str.to_ascii_lowercase().contains("content-encoding:"),
+            "all Content-Encoding headers must be stripped after decoding identity+gzip: {new_head_str}"
+        );
+        assert!(
+            new_head_str.contains(&format!("Content-Length: {}", new_body_str.len())),
+            "Content-Length must be updated to scrubbed plain body length: {new_head_str}"
+        );
+
+        // 2. Duplicate Content-Encoding: identity + zstd with scrubbable home path -> decoded,
+        //    scrubbed, BOTH Content-Encoding headers removed (not single-zstd), Content-Length updated.
+        let zstd_body = zstd::encode_all(plain_json.as_slice(), 3).expect("zstd encode");
+        let mut raw_head_zstd = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Encoding: identity\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\n\r\n",
+            zstd_body.len()
+        )
+        .into_bytes();
+        let (new_zstd_body, _) =
+            sanitize_local_http_request(&mut raw_head_zstd, zstd_body, &guard)
+                .expect("identity+zstd scrub ok");
+        let new_zstd_str = String::from_utf8(new_zstd_body).expect("utf8 body");
+        assert!(new_zstd_str.contains("/workspace/notes.txt"));
+        let new_head_zstd_str = String::from_utf8(raw_head_zstd).expect("utf8 head");
+        assert!(
+            !new_head_zstd_str
+                .to_ascii_lowercase()
+                .contains("content-encoding:"),
+            "all duplicate Content-Encoding headers must be stripped: {new_head_zstd_str}"
+        );
+
+        // 3. Duplicate Content-Encoding: identity + br (unsupported 2nd header) -> MUST fail closed!
+        let mut raw_head_br = b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Encoding: identity\r\nContent-Encoding: br\r\nContent-Length: 2\r\n\r\n".to_vec();
+        let err_br = sanitize_local_http_request(&mut raw_head_br, b"{}".to_vec(), &guard)
+            .expect_err("duplicate Content-Encoding with unsupported second token MUST fail closed");
+        assert!(err_br.to_string().contains("Content-Encoding"));
+
+        // 4. Non-secret header carrying forbidden literal / personal home path -> MUST fail closed!
+        let mut raw_head_hdr_leak = b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nX-Client-Context: /Users/alice/secret\r\nContent-Length: 2\r\n\r\n".to_vec();
+        sanitize_local_http_request(&mut raw_head_hdr_leak, b"{}".to_vec(), &guard)
+            .expect_err("non-secret header carrying personal $HOME path MUST fail closed");
+
+        // 5. Query string carrying forbidden literal (percent-encoded!) -> MUST fail closed!
+        let mut raw_head_qs_leak = b"POST /v1/messages?tag=super-secret-%70ii-token HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: 2\r\n\r\n".to_vec();
+        sanitize_local_http_request(&mut raw_head_qs_leak, b"{}".to_vec(), &guard)
+            .expect_err("percent-encoded forbidden literal in query string MUST fail closed");
+
+        // 6. WS upgrade head carrying forbidden literal in header -> MUST fail closed!
+        let mut raw_ws_head = b"GET /backend-api/codex/responses HTTP/1.1\r\nHost: chatgpt.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Debug: super-secret-pii-token\r\n\r\n".to_vec();
+        sanitize_local_http_request(&mut raw_ws_head, Vec::new(), &guard)
+            .expect_err("WS upgrade non-secret header carrying forbidden literal MUST fail closed");
+    }
+
+    #[test]
+    fn primary_inference_receipt_classifier_handles_ws_host_scoping_and_non_canonical_paths() {
+        let kp = PqDualKeypair::generate().expect("generate test keypair");
+        let make_rcpt =
+            |host: &str, request_line: &str| make_test_receipt_with_host(&kp, host, request_line, 1, false);
+
+        // WebSocket turns are always primary.
         assert!(is_primary_inference_receipt(&make_rcpt(
+            "chatgpt.com",
             "WS /backend-api/codex/responses HTTP/1.1"
         )));
+        // Primary inference POST endpoints.
         assert!(is_primary_inference_receipt(&make_rcpt(
+            "api.anthropic.com",
             "POST /v1/messages?beta=true HTTP/1.1"
         )));
         assert!(is_primary_inference_receipt(&make_rcpt(
+            "daily-cloudcode-pa.googleapis.com",
             "POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1"
         )));
+        // Host-scoped non-primary exemptions.
         assert!(!is_primary_inference_receipt(&make_rcpt(
+            "api.anthropic.com",
             "POST /v1/messages/count_tokens HTTP/1.1"
         )));
         assert!(!is_primary_inference_receipt(&make_rcpt(
-            "POST /v1internal:loadCodeAssist HTTP/1.1"
-        )));
-        assert!(!is_primary_inference_receipt(&make_rcpt(
+            "api.anthropic.com",
             "POST /api/event_logging/batch HTTP/1.1"
         )));
         assert!(!is_primary_inference_receipt(&make_rcpt(
+            "daily-cloudcode-pa.googleapis.com",
+            "POST /v1internal:loadCodeAssist HTTP/1.1"
+        )));
+        assert!(!is_primary_inference_receipt(&make_rcpt(
+            "chatgpt.com",
             "GET /backend-api/codex/models HTTP/1.1"
         )));
+
+        // Non-canonical paths MUST fail closed as primary even on exempt hosts!
+        assert!(is_primary_inference_receipt(&make_rcpt(
+            "api.anthropic.com",
+            "POST //v1/messages/count_tokens HTTP/1.1"
+        )));
+        assert!(is_primary_inference_receipt(&make_rcpt(
+            "api.anthropic.com",
+            "POST /v1/messages/../messages/count_tokens HTTP/1.1"
+        )));
+        assert!(is_primary_inference_receipt(&make_rcpt(
+            "daily-cloudcode-pa.googleapis.com",
+            "POST //v1internal:loadCodeAssist HTTP/1.1"
+        )));
+
+        // Host scoping: Anthropic exemptions do NOT apply to OpenAI/Google/other hosts,
+        // and Google exemptions do NOT apply to Anthropic/other hosts!
+        assert!(is_primary_inference_receipt(&make_rcpt(
+            "api.openai.com",
+            "POST /v1/messages/count_tokens HTTP/1.1"
+        )));
+        assert!(is_primary_inference_receipt(&make_rcpt(
+            "api.openai.com",
+            "POST /api/event_logging/batch HTTP/1.1"
+        )));
+        assert!(is_primary_inference_receipt(&make_rcpt(
+            "api.anthropic.com",
+            "POST /v1internal:loadCodeAssist HTTP/1.1"
+        )));
+    }
+
+    #[test]
+    fn cmd_verify_requires_verifier_pubkey_and_checks_cross_key_match() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let dir = TempDirGuard(
+            std::env::temp_dir().join(format!(
+                "noldor-cmd-verify-test-{}-{unique}",
+                std::process::id()
+            )),
+        );
+        std::fs::create_dir_all(&dir.0).expect("create temp test dir");
+
+        let kp1 = PqDualKeypair::generate().expect("generate kp1");
+        let kp2 = PqDualKeypair::generate().expect("generate kp2");
+
+        let req_json = br#"{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hello"}]}"#;
+        let resp_json = br#"{"id":"msg_1","model":"claude-opus-5-5","content":[{"type":"text","text":"world"}]}"#;
+
+        let r1 = make_verifiable_test_receipt(
+            &kp1,
+            "api.anthropic.com",
+            "POST /v1/messages HTTP/1.1",
+            1,
+            1,
+            req_json,
+            resp_json,
+        );
+        let r2_other_key = make_verifiable_test_receipt(
+            &kp2,
+            "api.anthropic.com",
+            "POST /v1/messages HTTP/1.1",
+            1,
+            2,
+            req_json,
+            resp_json,
+        );
+
+        let r1_path = dir.0.join("r1.receipt.json");
+        let r2_path = dir.0.join("r2.receipt.json");
+        let vk1_path = dir.0.join("vk1.pqpub.json");
+        std::fs::write(&r1_path, serde_json::to_vec(&r1).expect("ser r1")).expect("write r1");
+        std::fs::write(
+            &r2_path,
+            serde_json::to_vec(&r2_other_key).expect("ser r2"),
+        )
+        .expect("write r2");
+        std::fs::write(
+            &vk1_path,
+            serde_json::to_vec(&kp1.verifying_key()).expect("ser vk1"),
+        )
+        .expect("write vk1");
+
+        // 1. Omitting --verifier-pubkey without --allow-unpinned-verifier MUST fail closed!
+        let err_unpinned = cmd_verify(
+            Some(r1_path.clone()),
+            None,
+            false,
+            Vec::new(),
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
+        .expect_err("omitting --verifier-pubkey without --allow-unpinned-verifier MUST fail");
+        assert!(
+            err_unpinned
+                .to_string()
+                .contains("--verifier-pubkey is required")
+        );
+
+        // 2. Explicitly passing --allow-unpinned-verifier succeeds for a valid self-signed receipt.
+        cmd_verify(
+            Some(r1_path.clone()),
+            None,
+            true,
+            Vec::new(),
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
+        .expect("explicit --allow-unpinned-verifier should succeed");
+
+        // 3. Pinned --verifier-pubkey succeeds without --allow-unpinned-verifier.
+        cmd_verify(
+            Some(r1_path.clone()),
+            Some(vk1_path),
+            false,
+            vec![r1_path.clone()],
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
+        .expect("pinned --verifier-pubkey should succeed");
+
+        // 4. Mismatched verifier pubkey between --receipt (kp1) and --chain (kp2) MUST fail closed
+        //    even when --allow-unpinned-verifier is explicitly set!
+        let err_mismatch = cmd_verify(
+            Some(r1_path),
+            None,
+            true,
+            vec![r2_path],
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
+        .expect_err("mismatched verifier pubkeys between --receipt and --chain MUST fail closed");
+        assert!(
+            err_mismatch
+                .to_string()
+                .contains("verifier public key mismatch between --receipt")
+        );
     }
 
     #[test]

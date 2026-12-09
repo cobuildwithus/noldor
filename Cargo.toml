@@ -1,6 +1,6 @@
 [package]
 name = "noldor"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Post-quantum CNSA 2.0 TLS 1.3 attestation relay, verifier, clean-sandbox runner, and offline receipt checker for LLM APIs"
@@ -26,8 +26,8 @@ mpz-ot = { git = "https://github.com/tlsnotary/mpz2", rev = "23e2cc08ed11ae86d71
 mpz-vm-core = { git = "https://github.com/tlsnotary/mpz2", rev = "23e2cc08ed11ae86d71f72fb968f1273d70c9e88" }
 mpz-zk = { git = "https://github.com/tlsnotary/mpz2", rev = "23e2cc08ed11ae86d71f72fb968f1273d70c9e88" }
 
-aes = "0.8"
-aes-gcm = "0.9"
+aes = { version = "0.8", features = ["zeroize"] }
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 anyhow = "1.0"
 async-trait = "0.1"
 bincode = "1.3"

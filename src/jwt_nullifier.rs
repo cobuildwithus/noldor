@@ -222,11 +222,59 @@ fn is_valid_uid_byte_native(b: u8) -> bool {
     (0x21..=0x7e).contains(&b) && b != b'"' && b != b'\\'
 }
 
+/// RFC 9110 §5.6.2 `tchar` token byte predicate for HTTP header field names.
+#[inline]
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Splits an HTTP header section strictly on `b"\r\n"`, rejecting any bare `b'\r'` or bare `b'\n'`.
+fn split_strict_crlf_lines(bytes: &[u8]) -> Result<Vec<(usize, usize)>> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                lines.push((start, i));
+                i += 2;
+                start = i;
+            } else {
+                bail!("JwtNullifierSpec: HTTP header block contains bare CR at offset {i}");
+            }
+        } else if bytes[i] == b'\n' {
+            bail!("JwtNullifierSpec: HTTP header block contains bare LF at offset {i}");
+        } else {
+            i += 1;
+        }
+    }
+    lines.push((start, bytes.len()));
+    Ok(lines)
+}
+
 /// Verifies that `layout.secret_spans` contains **exactly one** `"authorization"` span,
-/// that `layout.masked_inner_plaintext` contains **exactly one** `Authorization:` header line
-/// within the HTTP header block, and that the span sits immediately after a strict
-/// case-insensitive `"Bearer "` prefix (preceded only by optional HTTP OWS after `:`) with
-/// only optional HTTP OWS after the span before the line ending.
+/// that `layout.masked_inner_plaintext` contains a strictly CRLF-framed HTTP header block with
+/// **exactly one** `Authorization:` header line (no bare CR/LF, no obs-fold, strict RFC 9110
+/// `tchar` header names, no `SecretSpan` overlapping line 0 or any header name / `:`), and that
+/// the span sits immediately after an **exact case-sensitive** `"Bearer "` prefix (preceded only
+/// by optional HTTP OWS after `:`) with only optional HTTP OWS after the span before `\r\n`.
 fn validate_unique_authorization_bearer_span(layout: &Record0Layout) -> Result<(usize, &SecretSpan)> {
     let mut found: Option<(usize, &SecretSpan)> = None;
     let mut auth_count = 0usize;
@@ -246,62 +294,87 @@ fn validate_unique_authorization_bearer_span(layout: &Record0Layout) -> Result<(
     let (auth_idx, span) = found.expect("auth_count == 1 guarantees Some");
 
     let head = &layout.masked_inner_plaintext[..layout.header_len];
-
-    // Defense in depth: reject duplicate (including unmasked/cleartext) `Authorization:`
-    // header lines anywhere in the HTTP header block before the terminating empty line,
-    // and ensure the secret span lies strictly inside the HTTP header block.
-    let mut auth_header_lines = 0usize;
-    let mut header_block_end = head.len();
-    let mut cursor = 0usize;
-    for raw_line in head.split(|&b| b == b'\n') {
-        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        if line.is_empty() {
-            header_block_end = cursor;
-            break;
-        }
-        if let Some(c) = line.iter().position(|&b| b == b':')
-            && line[..c].eq_ignore_ascii_case(b"authorization")
-        {
-            auth_header_lines += 1;
-        }
-        cursor = cursor.saturating_add(raw_line.len()).saturating_add(1);
+    if !head.ends_with(b"\r\n\r\n") {
+        bail!("JwtNullifierSpec: HTTP header block must terminate with \\r\\n\\r\\n");
     }
+    let header_block_end = head.len() - 4;
+    let head_body = &head[..header_block_end];
+    if head_body.windows(4).any(|w| w == b"\r\n\r\n") {
+        bail!("JwtNullifierSpec: HTTP header block contains premature \\r\\n\\r\\n");
+    }
+    if layout.secret_spans.iter().any(|s| s.end > header_block_end) {
+        bail!("JwtNullifierSpec: secret span lies past HTTP header terminator");
+    }
+
+    let lines = split_strict_crlf_lines(head_body)?;
+    let (line0_start, line0_end) = lines[0];
+    if line0_start == line0_end {
+        bail!("JwtNullifierSpec: HTTP header block has empty request line");
+    }
+    // Reject ANY SecretSpan overlapping line 0 (`0..line0_end + 2`), and skip line 0 for header matching.
+    let line0_excl = line0_end + 2;
+    if layout.secret_spans.iter().any(|s| s.start < line0_excl) {
+        bail!("JwtNullifierSpec: SecretSpan may not overlap HTTP request line (line 0)");
+    }
+
+    let mut auth_header_lines = 0usize;
+    let mut auth_line: Option<(usize, usize, usize)> = None;
+    for &(line_start, line_end) in &lines[1..] {
+        if line_start == line_end {
+            bail!("JwtNullifierSpec: unexpected empty line inside HTTP header block");
+        }
+        let line = &head[line_start..line_end];
+        if line[0] == b' ' || line[0] == b'\t' {
+            bail!("JwtNullifierSpec: obs-fold continuation line is forbidden");
+        }
+        let Some(colon_rel) = line.iter().position(|&b| b == b':') else {
+            bail!("JwtNullifierSpec: malformed HTTP header line missing ':'");
+        };
+        let colon_abs = line_start + colon_rel;
+        if layout
+            .secret_spans
+            .iter()
+            .any(|s| s.start <= colon_abs && s.end > line_start)
+        {
+            bail!("JwtNullifierSpec: SecretSpan may not overlap HTTP header name or ':'");
+        }
+        let header_name = &head[line_start..colon_abs];
+        if header_name.is_empty() || !header_name.iter().all(|&b| is_http_tchar(b)) {
+            bail!(
+                "JwtNullifierSpec: invalid HTTP header name (must be non-empty RFC 9110 tchar): {:?}",
+                String::from_utf8_lossy(header_name)
+            );
+        }
+        if header_name.eq_ignore_ascii_case(b"authorization") {
+            auth_header_lines += 1;
+            auth_line = Some((line_start, colon_abs, line_end));
+        }
+    }
+
     if auth_header_lines != 1 {
         bail!(
             "JwtNullifierSpec: expected exactly 1 Authorization header line, found {auth_header_lines}"
         );
     }
-    if span.end > header_block_end {
-        bail!("JwtNullifierSpec: authorization secret span lies past HTTP header terminator");
-    }
+    let (auth_line_start, colon_pos, line_end) =
+        auth_line.expect("auth_header_lines == 1 guarantees Some");
 
-    // Find start of the header line containing `span.start`.
-    let line_start = head[..span.start]
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(0, |pos| pos + 1);
-
-    // Find first ':' on that line before `span.start`.
-    let colon_rel = head[line_start..span.start]
-        .iter()
-        .position(|&b| b == b':')
-        .ok_or_else(|| {
-            anyhow!(
-                "JwtNullifierSpec: authorization header line missing ':' before secret span at offset {}",
-                span.start
-            )
-        })?;
-    let colon_pos = line_start + colon_rel;
-
-    let header_name = &head[line_start..colon_pos];
-    if !header_name.eq_ignore_ascii_case(b"authorization") {
+    if span.start <= colon_pos || span.end > line_end {
         bail!(
-            "JwtNullifierSpec: authorization secret span lies on non-Authorization header line {:?}",
-            String::from_utf8_lossy(header_name)
+            "JwtNullifierSpec: authorization secret span {:?} does not lie inside unique Authorization header value",
+            span
         );
     }
+    if layout
+        .secret_spans
+        .iter()
+        .enumerate()
+        .any(|(idx, s)| idx != auth_idx && s.start < line_end && s.end > auth_line_start)
+    {
+        bail!("JwtNullifierSpec: unexpected extra SecretSpan on Authorization header line");
+    }
 
-    // Require strict case-insensitive `"Bearer "` (7 bytes) immediately before `span.start`,
+    // Require exact case-sensitive `"Bearer "` (7 bytes) immediately before `span.start`,
     // with ONLY HTTP OWS (' ' / '\t') permitted between ':' and `"Bearer "`.
     const BEARER_PREFIX: &[u8] = b"Bearer ";
     let val_start = colon_pos + 1;
@@ -322,24 +395,15 @@ fn validate_unique_authorization_bearer_span(layout: &Record0Layout) -> Result<(
             "JwtNullifierSpec: unexpected non-OWS bytes before \"Bearer \" prefix on Authorization header"
         );
     }
-    if !head[prefix_start..span.start].eq_ignore_ascii_case(BEARER_PREFIX) {
+    if &head[prefix_start..span.start] != BEARER_PREFIX {
         bail!(
-            "JwtNullifierSpec: Authorization header must have strict \"Bearer \" prefix immediately before secret span (found {:?})",
+            "JwtNullifierSpec: Authorization header must have exact case-sensitive \"Bearer \" prefix immediately before secret span (found {:?})",
             String::from_utf8_lossy(&head[prefix_start..span.start])
         );
     }
 
     // Defense in depth: reject any non-OWS public suffix after `span.end` on the same header line
     // (blocks cleartext suffix smuggling like `Authorization: Bearer <fake>, Bearer <real>`).
-    let line_end_lf = head[span.end..]
-        .iter()
-        .position(|&b| b == b'\n')
-        .map_or(head.len(), |pos| span.end + pos);
-    let line_end = if line_end_lf > span.end && head[line_end_lf - 1] == b'\r' {
-        line_end_lf - 1
-    } else {
-        line_end_lf
-    };
     if !head[span.end..line_end]
         .iter()
         .all(|&b| b == b' ' || b == b'\t')
@@ -2524,15 +2588,33 @@ mod tests {
             "validate_jwt_nullifier_spec MUST reject cleartext suffix after Authorization span"
         );
 
-        // 6. Case-insensitive `"bearer "` with valid HTTP OWS after `:` MUST be accepted.
+        // 6. Exact case-sensitive `"Bearer "` with lowercase header name and valid HTTP OWS
+        //    after `:` MUST be accepted, while lowercase `"bearer "` and mixed-case `"bEaReR "`
+        //    MUST be rejected (blocks auth-header differential smuggling).
         let (ows_bearer_layout, ows_bearer_secret) = build_layout(&[(
-            "authorization:\t  bearer ",
+            "authorization:\t  Bearer ",
             Some(("authorization", jwt.as_bytes())),
             "",
         )]);
         let located = locate_jwt_nullifier_spec(&ows_bearer_layout, &ows_bearer_secret)?
-            .expect("case-insensitive bearer with OWS must succeed");
+            .expect("exact Bearer with lowercase header name and OWS must succeed");
         validate_jwt_nullifier_spec(&ows_bearer_layout, &located)?;
+
+        for bad_prefix in ["authorization:\t  bearer ", "Authorization: bEaReR ", "Authorization: BEARER "] {
+            let (bad_case_layout, bad_case_secret) = build_layout(&[(
+                bad_prefix,
+                Some(("authorization", jwt.as_bytes())),
+                "",
+            )]);
+            assert!(
+                validate_jwt_nullifier_spec(&bad_case_layout, &spec_idx0).is_err(),
+                "validate_jwt_nullifier_spec MUST reject non-exact Bearer prefix {bad_prefix:?}"
+            );
+            assert!(
+                locate_jwt_nullifier_spec(&bad_case_layout, &bad_case_secret).is_err(),
+                "locate_jwt_nullifier_spec MUST reject non-exact Bearer prefix {bad_prefix:?}"
+            );
+        }
 
         // 7. Oversized JWT span (`MAX_JWT_SPAN_LEN + 1`) MUST be rejected.
         let oversized_sig = "A".repeat(MAX_JWT_SPAN_LEN + 1 - header_b64.len() - payload_b64.len() - 2);
@@ -2597,6 +2679,231 @@ mod tests {
             locate_jwt_nullifier_spec_with_key(&sub_layout, &sub_secret, JwtClaimKey::Sub)?;
         assert_eq!(pinned_sub_only.claim_key, JwtClaimKey::Sub);
         assert_eq!(pinned_sub_only.val_len, "auth0|only-sub-user-42".len());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_validate_unique_authorization_bearer_span_strict_framing_hardening() -> Result<()> {
+        let header_b64 = encode_b64url_no_pad(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let payload_b64 = encode_b64url_no_pad(
+            br#"{"https://api.openai.com/auth":{"chatgpt_user_id":"user-hardening-01"},"exp":1770864000}"#,
+        );
+        let sig_b64 = encode_b64url_no_pad(&[0x44u8; 32]);
+        let jwt = format!("{header_b64}.{payload_b64}.{sig_b64}");
+
+        let make_raw_layout =
+            |raw: &[u8], spans: Vec<SecretSpan>| -> Record0Layout {
+                let mut masked = raw.to_vec();
+                for s in &spans {
+                    for b in &mut masked[s.start..s.end] {
+                        *b = 0;
+                    }
+                }
+                let header_len = masked.len();
+                masked.push(0x17);
+                let layout = Record0Layout {
+                    header_len,
+                    secret_spans: spans,
+                    masked_inner_plaintext: masked,
+                };
+                layout.validate().expect("synthetic layout must satisfy base invariants");
+                layout
+            };
+
+        let find_jwt_span = |raw: &[u8]| -> SecretSpan {
+            let start = raw
+                .windows(jwt.len())
+                .position(|w| w == jwt.as_bytes())
+                .expect("jwt present");
+            SecretSpan {
+                header_name: "authorization".to_string(),
+                start,
+                end: start + jwt.len(),
+            }
+        };
+
+        // 1. Bare CR inside header block MUST be rejected.
+        let bare_cr = format!(
+            "POST /v1 HTTP/1.1\r\nHost: chatgpt.com\rAuthorization: Bearer {jwt}\r\n\r\n"
+        );
+        let l_bare_cr = make_raw_layout(bare_cr.as_bytes(), vec![find_jwt_span(bare_cr.as_bytes())]);
+        assert!(
+            validate_unique_authorization_bearer_span(&l_bare_cr).is_err(),
+            "bare CR in header block MUST be rejected"
+        );
+
+        // 2. Bare LF / bare `\n\n` smuggling MUST be rejected.
+        let bare_lf_lf = format!(
+            "POST /v1 HTTP/1.1\r\nHost: chatgpt.com\n\nAuthorization: Bearer {jwt}\r\n\r\n"
+        );
+        let l_bare_lf_lf = make_raw_layout(
+            bare_lf_lf.as_bytes(),
+            vec![find_jwt_span(bare_lf_lf.as_bytes())],
+        );
+        assert!(
+            validate_unique_authorization_bearer_span(&l_bare_lf_lf).is_err(),
+            "bare \\n\\n in header block MUST be rejected"
+        );
+
+        let bare_lf = format!(
+            "POST /v1 HTTP/1.1\nHost: chatgpt.com\r\nAuthorization: Bearer {jwt}\r\n\r\n"
+        );
+        let l_bare_lf = make_raw_layout(bare_lf.as_bytes(), vec![find_jwt_span(bare_lf.as_bytes())]);
+        assert!(
+            validate_unique_authorization_bearer_span(&l_bare_lf).is_err(),
+            "bare LF on request line MUST be rejected"
+        );
+
+        // 3. Premature `\r\n\r\n` or missing trailing `\r\n\r\n` MUST be rejected.
+        let premature = format!(
+            "POST /v1 HTTP/1.1\r\nHost: chatgpt.com\r\n\r\nAuthorization: Bearer {jwt}\r\n\r\n"
+        );
+        let l_premature =
+            make_raw_layout(premature.as_bytes(), vec![find_jwt_span(premature.as_bytes())]);
+        assert!(
+            validate_unique_authorization_bearer_span(&l_premature).is_err(),
+            "premature CRLFCRLF inside head MUST be rejected"
+        );
+
+        let no_term = format!(
+            "POST /v1 HTTP/1.1\r\nHost: chatgpt.com\r\nAuthorization: Bearer {jwt}\r\n"
+        );
+        let l_no_term = make_raw_layout(no_term.as_bytes(), vec![find_jwt_span(no_term.as_bytes())]);
+        assert!(
+            validate_unique_authorization_bearer_span(&l_no_term).is_err(),
+            "missing trailing CRLFCRLF MUST be rejected"
+        );
+
+        // 4. Second SecretSpan masking header name `"Authorization"` (or overlapping `:`) MUST be rejected.
+        let masked_name = format!(
+            "POST /v1 HTTP/1.1\r\nHost: chatgpt.com\r\nAuthorization: Bearer real_hidden_tok\r\nAuthorization: Bearer {jwt}\r\n\r\n"
+        );
+        let first_auth_off = masked_name.find("Authorization: Bearer real_hidden_tok").unwrap();
+        let jwt_span_4 = find_jwt_span(masked_name.as_bytes());
+        let l_masked_name = make_raw_layout(
+            masked_name.as_bytes(),
+            vec![
+                SecretSpan {
+                    header_name: "x-decoy".to_string(),
+                    start: first_auth_off,
+                    end: first_auth_off + "Authorization".len(),
+                },
+                jwt_span_4,
+            ],
+        );
+        assert!(
+            validate_unique_authorization_bearer_span(&l_masked_name).is_err(),
+            "second SecretSpan masking header name \"Authorization\" MUST be rejected"
+        );
+
+        let colon_overlap = format!(
+            "POST /v1 HTTP/1.1\r\nX-Tag: abc\r\nAuthorization: Bearer {jwt}\r\n\r\n"
+        );
+        let colon_pos = colon_overlap.find("X-Tag:").unwrap() + "X-Tag".len();
+        let jwt_span_colon = find_jwt_span(colon_overlap.as_bytes());
+        let l_colon_overlap = make_raw_layout(
+            colon_overlap.as_bytes(),
+            vec![
+                SecretSpan {
+                    header_name: "x-tag".to_string(),
+                    start: colon_pos,
+                    end: colon_pos + 2,
+                },
+                jwt_span_colon,
+            ],
+        );
+        assert!(
+            validate_unique_authorization_bearer_span(&l_colon_overlap).is_err(),
+            "SecretSpan overlapping ':' byte MUST be rejected"
+        );
+
+        // 5. obs-fold continuation lines (leading ' ' or '\t') MUST be rejected.
+        for fold in [" continuation", "\tcontinuation"] {
+            let obs_fold = format!(
+                "POST /v1 HTTP/1.1\r\nHost: chatgpt.com\r\n{fold}\r\nAuthorization: Bearer {jwt}\r\n\r\n"
+            );
+            let l_obs = make_raw_layout(
+                obs_fold.as_bytes(),
+                vec![find_jwt_span(obs_fold.as_bytes())],
+            );
+            assert!(
+                validate_unique_authorization_bearer_span(&l_obs).is_err(),
+                "obs-fold line {fold:?} MUST be rejected"
+            );
+        }
+
+        // 6. OWS before ':' MUST be rejected (both on Authorization and on other headers).
+        for bad_hdr in [
+            format!("POST /v1 HTTP/1.1\r\nHost: chatgpt.com\r\nAuthorization : Bearer {jwt}\r\n\r\n"),
+            format!("POST /v1 HTTP/1.1\r\nX-Foo : bar\r\nAuthorization: Bearer {jwt}\r\n\r\n"),
+        ] {
+            let l_ows_colon = make_raw_layout(
+                bad_hdr.as_bytes(),
+                vec![find_jwt_span(bad_hdr.as_bytes())],
+            );
+            assert!(
+                validate_unique_authorization_bearer_span(&l_ows_colon).is_err(),
+                "OWS before ':' MUST be rejected"
+            );
+        }
+
+        // 7. Line-0 Authorization (and ANY SecretSpan overlapping line 0) MUST be rejected.
+        let line0_auth = format!("Authorization: Bearer {jwt}\r\nHost: chatgpt.com\r\n\r\n");
+        let l_line0_auth = make_raw_layout(
+            line0_auth.as_bytes(),
+            vec![find_jwt_span(line0_auth.as_bytes())],
+        );
+        assert!(
+            validate_unique_authorization_bearer_span(&l_line0_auth).is_err(),
+            "Authorization placed on line 0 MUST be rejected"
+        );
+
+        let line0_other_span = format!(
+            "POST /secret HTTP/1.1\r\nHost: chatgpt.com\r\nAuthorization: Bearer {jwt}\r\n\r\n"
+        );
+        let secret_off = line0_other_span.find("secret").unwrap();
+        let jwt_span_l0 = find_jwt_span(line0_other_span.as_bytes());
+        let l_line0_span = make_raw_layout(
+            line0_other_span.as_bytes(),
+            vec![
+                SecretSpan {
+                    header_name: "x-line0".to_string(),
+                    start: secret_off,
+                    end: secret_off + 6,
+                },
+                jwt_span_l0,
+            ],
+        );
+        assert!(
+            validate_unique_authorization_bearer_span(&l_line0_span).is_err(),
+            "ANY SecretSpan overlapping line 0 MUST be rejected"
+        );
+
+        // 8. Mixed-case `bEaReR ` MUST be rejected; exact `Bearer ` succeeds.
+        let mixed_bearer = format!(
+            "POST /v1 HTTP/1.1\r\nHost: chatgpt.com\r\nAuthorization: bEaReR {jwt}\r\n\r\n"
+        );
+        let l_mixed = make_raw_layout(
+            mixed_bearer.as_bytes(),
+            vec![find_jwt_span(mixed_bearer.as_bytes())],
+        );
+        assert!(
+            validate_unique_authorization_bearer_span(&l_mixed).is_err(),
+            "mixed-case `bEaReR ` prefix MUST be rejected"
+        );
+
+        let exact_bearer = format!(
+            "POST /v1 HTTP/1.1\r\nHost: chatgpt.com\r\nAuthorization: Bearer {jwt}\r\n\r\n"
+        );
+        let l_exact = make_raw_layout(
+            exact_bearer.as_bytes(),
+            vec![find_jwt_span(exact_bearer.as_bytes())],
+        );
+        assert!(
+            validate_unique_authorization_bearer_span(&l_exact).is_ok(),
+            "strictly framed CRLF headers with exact `Bearer ` MUST succeed"
+        );
 
         Ok(())
     }
