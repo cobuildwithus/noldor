@@ -232,6 +232,20 @@ Omit `--verifier` to automatically spin up an ephemeral pinned in-process Verifi
 
 ---
 
+## Versioning & Compatibility
+
+`noldor` tracks three explicit, independent version axes so relays, verifiers, and downstream receipt consumers can upgrade safely:
+
+| Axis | Current Value | Where | Compatibility Contract |
+|---|---|---|---|
+| **Crate & CLI SemVer** | `0.1.0` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
+| **Receipt Schema** | `noldor-cnsa2-v1` | `NoldorReceipt.protocol` | Additive optional fields (`#[serde(default)]`) stay on `v1`; breaking receipt changes bump to `noldor-cnsa2-v2`. |
+| **Daemon Wire Protocol** | `1` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Checked during `DaemonHello`; incompatible Relay/Verifier wire versions fail fast with an explicit mismatch error. |
+
+Releases are tagged as `vX.Y.Z` on `main` and published under [GitHub Releases](https://github.com/cobuildwithus/noldor/releases).
+
+---
+
 ## License
 
 MIT — see [LICENSE](./LICENSE).

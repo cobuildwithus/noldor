@@ -110,6 +110,7 @@ enum RunProvider {
 #[derive(Parser)]
 #[command(
     name = "noldor",
+    version,
     about = "Post-Quantum CNSA 2.0 TLS 1.3 attestation relay, verifier, clean-sandbox runner, and receipt checker"
 )]
 struct Cli {
@@ -539,7 +540,8 @@ async fn cmd_verifier(
         .with_context(|| format!("bind verifier listener on {listen}"))?;
 
     eprintln!(
-        "noldor verifier listening on {listen} | max_conns={MAX_CONCURRENT_VERIFIER_CONNS} | prewarm={prewarm} | dual-PQ fingerprint (SHA-384): {}",
+        "noldor v{} verifier listening on {listen} | max_conns={MAX_CONCURRENT_VERIFIER_CONNS} | prewarm={prewarm} | dual-PQ fingerprint (SHA-384): {}",
+        noldor::VERSION,
         vk.fingerprint_sha384_hex()
     );
     eprintln!(
@@ -1366,6 +1368,11 @@ async fn handle_local_ws_socket(
                                     .payload
                                     .response_reasoning_effort
                                     .clone(),
+                                noldor_version: res
+                                    .signed_receipt
+                                    .payload
+                                    .noldor_version
+                                    .clone(),
                                 receipt: receipt_path.display().to_string(),
                             };
 
@@ -1877,6 +1884,7 @@ async fn handle_local_relay_socket(
                         .payload
                         .response_reasoning_effort
                         .clone(),
+                    noldor_version: res.signed_receipt.payload.noldor_version.clone(),
                     receipt: receipt_path.display().to_string(),
                 };
 
@@ -2128,7 +2136,8 @@ async fn cmd_relay(
     let pii_guard = Arc::new(PiiGuard::new(pii_mode).with_forbidden_literals(forbid_pii));
 
     eprintln!(
-        "noldor relay http://{listen} -> https://{upstream_host}:{upstream_port} via PQ verifier {verifier} (pinned={}) | cnsa2={} strict_body_zk={} keep_alive={} pii_mode={pii_mode} commit_before_decrypt={commit_before_decrypt}{} | receipts={}",
+        "noldor v{} relay http://{listen} -> https://{upstream_host}:{upstream_port} via PQ verifier {verifier} (pinned={}) | cnsa2={} strict_body_zk={} keep_alive={} pii_mode={pii_mode} commit_before_decrypt={commit_before_decrypt}{} | receipts={}",
+        noldor::VERSION,
         verifier_pubkey_path.is_some(),
         !prefer_aes128,
         strict_body_zk,
@@ -3475,6 +3484,7 @@ mod tests {
             commit_before_decrypt: false,
             request_reasoning_effort: None,
             response_reasoning_effort: None,
+            noldor_version: Some(noldor::VERSION.to_string()),
         };
         SignedReceipt::sign(payload, kp).expect("sign test receipt")
     }

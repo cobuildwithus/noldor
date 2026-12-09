@@ -573,6 +573,8 @@ pub struct NoldorReceipt {
     pub request_reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noldor_version: Option<String>,
 }
 
 /// Receipt signed with BOTH `ML-DSA-87` (FIPS 204) AND `SLH-DSA-SHA2-256f` (FIPS 205).
@@ -1655,6 +1657,8 @@ pub struct TurnMeta {
     pub request_reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noldor_version: Option<String>,
     pub receipt: String,
 }
 
@@ -5196,6 +5200,7 @@ pub async fn run_verifier_connection(
                     commit_before_decrypt,
                     request_reasoning_effort,
                     response_reasoning_effort,
+                    noldor_version: Some(crate::VERSION.to_string()),
                 };
 
                 let signed_receipt = SignedReceipt::sign(receipt_payload, &keypair)?;
@@ -6645,6 +6650,7 @@ pub async fn run_verifier_connection(
                     commit_before_decrypt,
                     request_reasoning_effort,
                     response_reasoning_effort,
+                    noldor_version: Some(crate::VERSION.to_string()),
                 };
 
                 let signed_receipt = SignedReceipt::sign(receipt_payload, &keypair)?;
@@ -12867,6 +12873,7 @@ mod tests {
             commit_before_decrypt: false,
             request_reasoning_effort: None,
             response_reasoning_effort: None,
+            noldor_version: Some(crate::VERSION.to_string()),
         };
         SignedReceipt::sign(payload, keypair)
     }
@@ -15302,6 +15309,7 @@ mod tests {
                 commit_before_decrypt: true,
                 request_reasoning_effort: Some("high".to_string()),
                 response_reasoning_effort: Some("high".to_string()),
+                noldor_version: Some(crate::VERSION.to_string()),
             };
             SignedReceipt::sign(payload, &kp)
         };

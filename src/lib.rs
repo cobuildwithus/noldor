@@ -1,3 +1,6 @@
+/// Crate & CLI SemVer version sourced directly from `Cargo.toml`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod agy_proxy;
 pub mod cnsa2_circuits;
 pub mod http;
