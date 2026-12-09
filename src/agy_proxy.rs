@@ -4,14 +4,24 @@
 //! - For the configured model-inference `target_host:443` (default:
 //!   `daily-cloudcode-pa.googleapis.com:443`), this shim terminates **only** the local `127.0.0.1`
 //!   TLS hop using an ephemeral in-memory ECDSA P-256 CA + leaf certificate (pinning ALPN to
-//!   `http/1.1`) and forwards the plaintext HTTP/1.1 byte stream to `noldor relay`.
-//! - For explicitly allowlisted non-model Google auth/OAuth/account endpoints (port 443 only,
-//!   such as `oauth2.googleapis.com`, `accounts.google.com`, `www.googleapis.com`,
-//!   `openidconnect.googleapis.com`, `play.googleapis.com`, `sts.googleapis.com`,
-//!   `iamcredentials.googleapis.com`, `clientservices.googleapis.com`,
-//!   `firebaseinstallations.googleapis.com`), this shim resolves DNS, rejects any
-//!   non-globally-routable IP (SSRF / DNS-rebinding defense), and transparently tunnels the
-//!   untouched raw TLS stream directly upstream.
+//!   `http/1.1`) and routes HTTP/1.1 requests on the terminated stream as follows:
+//!   - **Telemetry RPCs** (`:recordTrajectoryAnalytics`, `:recordCodeAssistMetrics`): refused
+//!     locally with `HTTP/1.1 404 Not Found` (zero bytes leave the machine).
+//!   - **Non-inference control-plane RPCs** (`:fetchUserInfo`, `:retrieveUserQuotaSummary`,
+//!     `:fetchAvailableModels`, `:fetchAdminControls`, `:listExperiments`, `:writeTrajectoryAcls`,
+//!     `:countTokens`): forwarded directly over a validated `tokio-rustls` client TLS connection
+//!     to `target_host:443` (using host OS system root CAs + DNS/SSRF validation), bypassing
+//!     `noldor relay` and the Verifier so Mendel experiment IDs, quota reset timestamps, and
+//!     account metadata never reach the Verifier or receipts.
+//!   - **Inference RPCs & fail-closed default** (`:streamGenerateContent`, `:generateContent`,
+//!     `:loadCodeAssist`, and any other/unknown/non-canonical path): forwarded over local TCP to
+//!     `noldor relay` for full zkTLS attestation with live SSE streaming and HTTP/1.1 keep-alive.
+//! - For strictly allowlisted Google OAuth/Account auth endpoints on port 443 ONLY
+//!   (`oauth2.googleapis.com`, `accounts.google.com`), this shim inspects the client's initial
+//!   TLS `ClientHello` SNI (`server_name` extension `0x0000`) and fails closed unless the SNI
+//!   matches the `CONNECT` host (blocking Google Front End shared-Anycast IP coalescing bypasses),
+//!   then resolves DNS, rejects any non-globally-routable IP (SSRF / DNS-rebinding defense), and
+//!   transparently tunnels the untouched raw TLS stream directly upstream.
 //! - All non-`CONNECT` methods, oversized headers (> 16 KiB), non-443 ports, IP literals, and
 //!   non-allowlisted hosts are strictly rejected.
 
@@ -49,13 +59,16 @@ use tokio::{
     time::{Instant, timeout},
 };
 use tokio_rustls::{
-    TlsAcceptor,
+    TlsAcceptor, TlsConnector,
     rustls::{
-        ServerConfig,
-        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+        ClientConfig, RootCertStore, ServerConfig,
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, pem::PemObject as _},
     },
 };
 use tracing::{debug, warn};
+use zeroize::Zeroizing;
+
+use crate::http::{HttpResponseStreamTracker, read_http_request};
 
 /// Default Antigravity (`agy`) Cloud Code API upstream hostname intercepted on loopback.
 pub const DEFAULT_AGY_UPSTREAM_HOST: &str = "daily-cloudcode-pa.googleapis.com";
@@ -91,18 +104,28 @@ const ERROR_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Idle timeout for passthrough CONNECT tunnels so idle sockets cannot pin all 128 slots forever.
 const PASSTHROUGH_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Explicit allowlist of non-inference Google auth/OAuth/account endpoints permitted for
-/// direct port-443 TLS passthrough.
+/// Deadline for receiving the initial TLS `ClientHello` record(s) on Route 2 passthrough tunnels.
+const PASSTHROUGH_CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum total raw wire bytes buffered while reading the initial Route 2 TLS `ClientHello` (16 KiB).
+const MAX_PASSTHROUGH_CLIENT_HELLO_BYTES: usize = 16 * 1024;
+
+/// Maximum TLS Handshake records accepted while reassembling a Route 2 `ClientHello`.
+const MAX_PASSTHROUGH_CLIENT_HELLO_RECORDS: usize = 16;
+
+/// Maximum idle lifetime for a per-connection pooled direct upstream TLS connection (Case B).
+const DIRECT_UPSTREAM_POOL_MAX_IDLE: Duration = Duration::from_secs(30);
+
+/// Per-read timeout for direct upstream non-inference control-plane RPC responses (Case B).
+const DIRECT_UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Strict allowlist of Google OAuth/Account auth endpoints permitted for direct port-443 TLS
+/// passthrough (subject to TLS `ClientHello` SNI == `CONNECT` host verification).
+/// `www.googleapis.com` is required for `agy`'s OAuth eligibility check (`/oauth2/v2/userinfo`).
 const ALLOWED_PASSTHROUGH_HOSTS: &[&str] = &[
     "oauth2.googleapis.com",
     "accounts.google.com",
     "www.googleapis.com",
-    "openidconnect.googleapis.com",
-    "play.googleapis.com",
-    "sts.googleapis.com",
-    "iamcredentials.googleapis.com",
-    "clientservices.googleapis.com",
-    "firebaseinstallations.googleapis.com",
 ];
 
 /// Candidate host OS system root CA bundle paths.
@@ -121,9 +144,11 @@ const SYSTEM_CA_BUNDLE_PATHS: &[&str] = &[
 
 /// Pure-Rust ephemeral loopback HTTPS `CONNECT` shim for `noldor run --provider agy`.
 ///
-/// Terminates only the local `127.0.0.1` TLS hop for `target_host:443` and forwards decrypted
-/// HTTP/1.1 traffic to `noldor relay`, while transparently tunneling explicitly allowlisted
-/// Google auth/OAuth/account endpoints on port 443 untouched.
+/// Terminates only the local `127.0.0.1` TLS hop for `target_host:443` — locally refusing
+/// telemetry RPCs (404), bypassing `noldor relay` for non-inference control-plane RPCs over
+/// direct validated TLS, and forwarding inference RPCs (and all unknown/non-canonical paths,
+/// fail-closed) to `noldor relay` — while transparently tunneling strictly allowlisted Google
+/// OAuth/Account endpoints on port 443 after enforcing TLS `ClientHello` SNI == `CONNECT` host.
 ///
 /// Dropping or calling [`AgyLoopbackProxy::shutdown`] signals shutdown to active connections and
 /// aborts the accept task.
@@ -144,7 +169,9 @@ impl AgyLoopbackProxy {
     ///   (`SAN = DNS:<target_host>`, `ExtendedKeyUsagePurpose::ServerAuth`).
     /// - Writes `ca-bundle.pem` (`0o600`) inside `cert_dir` concatenating the host OS system root
     ///   CAs with the ephemeral loopback CA PEM. Private keys are never written to disk.
-    /// - Configures `tokio_rustls::TlsAcceptor` with ALPN pinned to `["http/1.1"]`.
+    /// - Configures `tokio_rustls::TlsAcceptor` with ALPN pinned to `["http/1.1"]`, and a
+    ///   `tokio_rustls::TlsConnector` trusting ONLY the host OS system root CAs for direct
+    ///   non-inference control-plane RPC forwarding.
     /// - Binds `127.0.0.1:0` and spawns the connection accept loop.
     pub async fn start(
         target_host: &str,
@@ -152,10 +179,38 @@ impl AgyLoopbackProxy {
         cert_dir: &Path,
     ) -> Result<Self> {
         let normalized_target = validate_target_host(target_host)?;
+        let _ = ServerName::try_from(normalized_target.clone()).map_err(|_| {
+            anyhow::anyhow!("invalid TLS ServerName for target_host '{normalized_target}'")
+        })?;
         let pki = generate_ephemeral_pki(&normalized_target)?;
-        let ca_bundle_path = write_ca_bundle(cert_dir, &pki.ca_pem)?;
+        let (ca_bundle_path, system_ca_pem) = write_ca_bundle(cert_dir, &pki.ca_pem)?;
         let tls_acceptor = build_tls_acceptor(pki.leaf_cert_der, pki.leaf_key_der)?;
+        let upstream_tls_connector = build_upstream_tls_connector(&system_ca_pem)?;
 
+        Self::start_with_state(
+            normalized_target,
+            ca_bundle_path,
+            ProxyState {
+                target_host: target_host.to_ascii_lowercase(),
+                relay_addr,
+                tls_acceptor,
+                upstream_tls_connector,
+                conn_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
+                reject_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_REJECTS)),
+                #[cfg(test)]
+                test_direct_upstream_addr: None,
+                #[cfg(test)]
+                test_passthrough_addr: None,
+            },
+        )
+        .await
+    }
+
+    async fn start_with_state(
+        normalized_target: String,
+        ca_bundle_path: PathBuf,
+        state: ProxyState,
+    ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .context("bind AGY loopback proxy listener on 127.0.0.1:0")?;
@@ -164,14 +219,7 @@ impl AgyLoopbackProxy {
             .context("read local address of AGY loopback proxy listener")?;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let state = Arc::new(ProxyState {
-            target_host: normalized_target.clone(),
-            relay_addr,
-            tls_acceptor,
-            conn_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
-            reject_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_REJECTS)),
-        });
-
+        let state = Arc::new(state);
         let accept_task = tokio::spawn(run_accept_loop(listener, state, shutdown_rx));
 
         Ok(Self {
@@ -181,6 +229,44 @@ impl AgyLoopbackProxy {
             shutdown_tx,
             accept_task: Some(accept_task),
         })
+    }
+
+    #[cfg(test)]
+    async fn start_with_test_overrides(
+        target_host: &str,
+        relay_addr: SocketAddr,
+        cert_dir: &Path,
+        upstream_tls_connector: Option<TlsConnector>,
+        test_direct_upstream_addr: Option<SocketAddr>,
+        test_passthrough_addr: Option<SocketAddr>,
+    ) -> Result<Self> {
+        let normalized_target = validate_target_host(target_host)?;
+        let _ = ServerName::try_from(normalized_target.clone()).map_err(|_| {
+            anyhow::anyhow!("invalid TLS ServerName for target_host '{normalized_target}'")
+        })?;
+        let pki = generate_ephemeral_pki(&normalized_target)?;
+        let (ca_bundle_path, system_ca_pem) = write_ca_bundle(cert_dir, &pki.ca_pem)?;
+        let tls_acceptor = build_tls_acceptor(pki.leaf_cert_der, pki.leaf_key_der)?;
+        let upstream_tls_connector = match upstream_tls_connector {
+            Some(c) => c,
+            None => build_upstream_tls_connector(&system_ca_pem)?,
+        };
+
+        Self::start_with_state(
+            normalized_target.clone(),
+            ca_bundle_path,
+            ProxyState {
+                target_host: normalized_target,
+                relay_addr,
+                tls_acceptor,
+                upstream_tls_connector,
+                conn_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
+                reject_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_REJECTS)),
+                test_direct_upstream_addr,
+                test_passthrough_addr,
+            },
+        )
+        .await
     }
 
     /// Returns the local `127.0.0.1:<port>` address the proxy is listening on.
@@ -340,7 +426,7 @@ fn read_system_ca_bundle(output_path: &Path) -> Result<String> {
     );
 }
 
-fn write_ca_bundle(cert_dir: &Path, ephemeral_ca_pem: &str) -> Result<PathBuf> {
+fn write_ca_bundle(cert_dir: &Path, ephemeral_ca_pem: &str) -> Result<(PathBuf, String)> {
     ensure_cert_dir(cert_dir)?;
     let ca_bundle_path = cert_dir.join(CA_BUNDLE_FILENAME);
     match fs::symlink_metadata(&ca_bundle_path) {
@@ -384,7 +470,7 @@ fn write_ca_bundle(cert_dir: &Path, ephemeral_ca_pem: &str) -> Result<PathBuf> {
         )
     })?;
 
-    Ok(ca_bundle_path)
+    Ok((ca_bundle_path, system_ca_pem))
 }
 
 fn verify_cert_dir_metadata(cert_dir: &Path, meta: &fs::Metadata) -> Result<()> {
@@ -523,6 +609,32 @@ fn build_tls_acceptor(
     Ok(TlsAcceptor::from(Arc::new(server_config)))
 }
 
+fn build_upstream_tls_connector(system_ca_pem: &str) -> Result<TlsConnector> {
+    let mut root_store = RootCertStore::empty();
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(system_ca_pem.as_bytes())
+            .filter_map(|item| item.ok())
+            .collect();
+    let (added, _ignored) = root_store.add_parsable_certificates(certs);
+    if added == 0 {
+        bail!("host OS system CA bundle contained no parsable root certificates");
+    }
+
+    #[allow(deprecated)]
+    let crypto_provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+
+    let mut client_config = ClientConfig::builder_with_provider(crypto_provider)
+        .with_safe_default_protocol_versions()
+        .context("configure rustls protocol versions for AGY direct upstream client")?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+
+    // Pin ALPN to HTTP/1.1 so direct control-plane upstream responses stream cleanly back to `agy`.
+    client_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+    Ok(TlsConnector::from(Arc::new(client_config)))
+}
+
 // ============================================================================
 // Accept Loop & Per-Connection CONNECT State Machine
 // ============================================================================
@@ -531,8 +643,13 @@ struct ProxyState {
     target_host: String,
     relay_addr: SocketAddr,
     tls_acceptor: TlsAcceptor,
+    upstream_tls_connector: TlsConnector,
     conn_limit: Arc<Semaphore>,
     reject_limit: Arc<Semaphore>,
+    #[cfg(test)]
+    test_direct_upstream_addr: Option<SocketAddr>,
+    #[cfg(test)]
+    test_passthrough_addr: Option<SocketAddr>,
 }
 
 async fn run_accept_loop(
@@ -628,62 +745,93 @@ async fn handle_client(
     };
 
     // Route 1: Target model host on port 443 -> terminate ONLY local 127.0.0.1 TLS hop and
-    // forward plaintext HTTP/1.1 to `noldor relay`.
+    // route HTTP/1.1 requests per RPC path:
+    //   - Case A (telemetry): local 404 (zero bytes leave the machine)
+    //   - Case B (non-inference control plane): direct validated upstream TLS (bypassing relay/Verifier)
+    //   - Case C (inference & fail-closed default): attested forwarding to `noldor relay`
     if !req.is_ip_literal && req.port == 443 && req.host.eq_ignore_ascii_case(&state.target_host) {
         write_http_response(&mut client_tcp, b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await
             .context("write 200 Connection Established for intercepted target")?;
 
         let client_stream = PrefixedStream::new(leftover, client_tcp);
-        let Some(mut tls_client) =
+        let Some(tls_client) =
             accept_tls_with_shutdown(&state.tls_acceptor, client_stream, &mut shutdown_rx).await?
         else {
             return Ok(());
         };
 
-        let Some(mut relay_tcp) =
-            connect_addr_with_shutdown(state.relay_addr, UPSTREAM_CONNECT_TIMEOUT, &mut shutdown_rx)
-                .await?
-        else {
-            return Ok(());
-        };
-        let _ = relay_tcp.set_nodelay(true);
-
-        copy_bidirectional_until_shutdown(
-            &mut tls_client,
-            &mut relay_tcp,
-            &mut shutdown_rx,
-            None,
-        )
-        .await?;
+        handle_target_tls_connection(tls_client, peer_addr, state, &mut shutdown_rx).await?;
         return Ok(());
     }
 
-    // Route 2: Passthrough ONLY for port 443 + explicitly allowlisted non-inference Google
-    // auth/OAuth/account hosts resolving exclusively to globally routable public IP addresses.
+    // Route 2: Passthrough ONLY for port 443 + strictly allowlisted Google OAuth/Account auth
+    // hosts (`oauth2.googleapis.com`, `accounts.google.com`). Before dialing upstream, inspect
+    // the initial TLS ClientHello and require SNI == `req.host` (closing GFE IP-coalescing bypass).
     if !req.is_ip_literal && req.port == 443 && is_allowed_passthrough_host(&req.host) {
-        let mut upstream_tcp =
-            match connect_validated_passthrough(&req.host, req.port, &mut shutdown_rx).await {
-                Ok(Some(stream)) => stream,
-                Ok(None) => return Ok(()),
-                Err(PassthroughError::Forbidden(reason)) => {
-                    warn!(%peer_addr, host = %req.host, port = req.port, reason, "blocked passthrough CONNECT");
-                    write_error_and_close(&mut client_tcp, HttpError::Forbidden).await;
-                    return Ok(());
-                }
-                Err(PassthroughError::BadGateway(err)) => {
-                    debug!(%peer_addr, host = %req.host, port = req.port, error = %err, "passthrough CONNECT upstream failed");
-                    write_error_and_close(&mut client_tcp, HttpError::BadGateway).await;
-                    return Ok(());
-                }
-            };
-        let _ = upstream_tcp.set_nodelay(true);
-
         write_http_response(&mut client_tcp, b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await
             .context("write 200 Connection Established for passthrough upstream")?;
 
         let mut client_stream = PrefixedStream::new(leftover, client_tcp);
+        let peeked_client_hello = match read_and_validate_passthrough_client_hello(
+            &mut client_stream,
+            &req.host,
+            &mut shutdown_rx,
+        )
+        .await
+        {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                warn!(
+                    %peer_addr,
+                    host = %req.host,
+                    port = req.port,
+                    error = %err,
+                    "blocked passthrough CONNECT: TLS ClientHello SNI validation failed"
+                );
+                let _ = timeout(ERROR_WRITE_TIMEOUT, client_stream.shutdown()).await;
+                return Ok(());
+            }
+        };
+
+        let mut upstream_tcp = match dial_passthrough_upstream(
+            &state,
+            &req.host,
+            req.port,
+            &mut shutdown_rx,
+        )
+        .await
+        {
+            Ok(Some(stream)) => stream,
+            Ok(None) => return Ok(()),
+            Err(PassthroughError::Forbidden(reason)) => {
+                warn!(%peer_addr, host = %req.host, port = req.port, reason, "blocked passthrough CONNECT");
+                let _ = timeout(ERROR_WRITE_TIMEOUT, client_stream.shutdown()).await;
+                return Ok(());
+            }
+            Err(PassthroughError::BadGateway(err)) => {
+                debug!(%peer_addr, host = %req.host, port = req.port, error = %err, "passthrough CONNECT upstream failed");
+                let _ = timeout(ERROR_WRITE_TIMEOUT, client_stream.shutdown()).await;
+                return Ok(());
+            }
+        };
+        let _ = upstream_tcp.set_nodelay(true);
+
+        if !write_all_with_shutdown(
+            &mut upstream_tcp,
+            &peeked_client_hello,
+            UPSTREAM_CONNECT_TIMEOUT,
+            &mut shutdown_rx,
+        )
+        .await?
+        {
+            let _ = timeout(ERROR_WRITE_TIMEOUT, client_stream.shutdown()).await;
+            let _ = timeout(ERROR_WRITE_TIMEOUT, upstream_tcp.shutdown()).await;
+            return Ok(());
+        }
+
         copy_bidirectional_until_shutdown(
             &mut client_stream,
             &mut upstream_tcp,
@@ -727,6 +875,1049 @@ async fn write_error_and_close(stream: &mut TcpStream, err: HttpError) {
             Err(_) => break,
         }
     }
+}
+
+async fn write_tls_error_and_close<S: AsyncWrite + Unpin>(stream: &mut S, err: HttpError) {
+    let _ = timeout(ERROR_WRITE_TIMEOUT, async {
+        stream.write_all(err.response_bytes()).await?;
+        stream.flush().await
+    })
+    .await;
+    let _ = timeout(ERROR_WRITE_TIMEOUT, stream.shutdown()).await;
+}
+
+async fn write_all_with_shutdown<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+    write_timeout: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<bool> {
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_rx) => Ok(false),
+        res = timeout(write_timeout, async {
+            stream.write_all(bytes).await?;
+            stream.flush().await
+        }) => {
+            match res {
+                Ok(Ok(())) => Ok(true),
+                Ok(Err(err)) => Err(err).context("write bytes to stream"),
+                Err(_) => bail!("timed out writing bytes to stream"),
+            }
+        }
+    }
+}
+
+async fn write_request_with_shutdown<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    head: &[u8],
+    body: &[u8],
+    write_timeout: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<bool> {
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_rx) => Ok(false),
+        res = timeout(write_timeout, async {
+            stream.write_all(head).await?;
+            if !body.is_empty() {
+                stream.write_all(body).await?;
+            }
+            stream.flush().await
+        }) => {
+            match res {
+                Ok(Ok(())) => Ok(true),
+                Ok(Err(err)) => Err(err).context("write HTTP/1.1 request to upstream"),
+                Err(_) => bail!("timed out writing HTTP/1.1 request to upstream"),
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Route 1: Target HTTP/1.1 Request Router (Telemetry 404 / Direct Control Plane / Attested Relay)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetRoute {
+    /// Antigravity telemetry RPC: refuse locally with HTTP 404 (zero bytes leave the machine).
+    RefuseTelemetry,
+    /// Non-inference Antigravity control-plane RPC: forward directly over validated upstream TLS,
+    /// bypassing `noldor relay` and the Verifier.
+    DirectControlPlane,
+    /// Inference RPC or any unknown/non-canonical path (fail-closed): forward to `noldor relay`.
+    AttestedRelay,
+}
+
+fn classify_target_request_path(target: &str) -> TargetRoute {
+    // Strip optional `#fragment` and `?query` components before canonicality checks.
+    let without_frag = target.split_once('#').map_or(target, |(p, _)| p);
+    let path = without_frag
+        .split_once('?')
+        .map_or(without_frag, |(p, _)| p);
+
+    // Fail closed to `AttestedRelay` on any non-canonical, traversal, or encoded path.
+    if !path.starts_with('/')
+        || !path.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        || path.contains("//")
+        || path.contains('\\')
+        || path.contains(';')
+        || path.contains('%')
+        || path.split('/').any(|seg| seg == "." || seg == "..")
+    {
+        return TargetRoute::AttestedRelay;
+    }
+
+    let lower = path.to_ascii_lowercase();
+    match lower.as_str() {
+        // Case A: Telemetry RPCs -> refuse locally with 404 (zero bytes leave the laptop).
+        "/v1internal:recordtrajectoryanalytics" | "/v1internal:recordcodeassistmetrics" => {
+            TargetRoute::RefuseTelemetry
+        }
+        // Case B: Non-inference control-plane RPCs -> direct validated upstream TLS (bypass relay/Verifier).
+        "/v1internal:fetchuserinfo"
+        | "/v1internal:retrieveuserquotasummary"
+        | "/v1internal:fetchavailablemodels"
+        | "/v1internal:fetchadmincontrols"
+        | "/v1internal:listexperiments"
+        | "/v1internal:writetrajectoryacls"
+        | "/v1internal:counttokens" => TargetRoute::DirectControlPlane,
+        // Case C: Inference RPCs (`:streamGenerateContent`, `:generateContent`, `:loadCodeAssist`)
+        // and any other/unknown path -> fail closed to attested `noldor relay`.
+        _ => TargetRoute::AttestedRelay,
+    }
+}
+
+fn trim_http_ows(s: &str) -> &str {
+    s.trim_matches(|c| c == ' ' || c == '\t')
+}
+
+fn extract_request_method_and_target(raw_head: &[u8]) -> Option<(&str, &str)> {
+    let head = std::str::from_utf8(raw_head).ok()?;
+    let first_line = head.split("\r\n").next()?;
+    let mut parts = first_line.split(' ');
+    let method = parts.next()?;
+    let target = parts.next()?;
+    let version = parts.next()?;
+    if parts.next().is_some() || method.is_empty() || target.is_empty() || version != "HTTP/1.1" {
+        return None;
+    }
+    Some((method, target))
+}
+
+fn request_wants_close(raw_head: &[u8]) -> bool {
+    let Ok(head) = std::str::from_utf8(raw_head) else {
+        return true;
+    };
+    for line in head.split("\r\n").skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, val)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("connection")
+            && val
+                .split(',')
+                .any(|tok| trim_http_ows(tok).eq_ignore_ascii_case("close"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn request_has_upgrade(raw_head: &[u8]) -> bool {
+    let Ok(head) = std::str::from_utf8(raw_head) else {
+        return false;
+    };
+    for line in head.split("\r\n").skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, _)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("upgrade")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn request_host_matches_target(raw_head: &[u8], target_host: &str) -> bool {
+    let Ok(head) = std::str::from_utf8(raw_head) else {
+        return false;
+    };
+    let mut matched = false;
+    let mut host_count = 0usize;
+    for line in head.split("\r\n").skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, val)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("host")
+        {
+            host_count += 1;
+            let trimmed = trim_http_ows(val);
+            let host_only = match trimmed.rsplit_once(':') {
+                Some((h, "443")) => h,
+                _ => trimmed,
+            };
+            if host_only.eq_ignore_ascii_case(target_host) {
+                matched = true;
+            }
+        }
+    }
+    host_count == 1 && matched
+}
+
+/// Prepares the HTTP/1.1 request header block for forwarding alongside the dechunked `body`
+/// returned by [`crate::http::read_http_request`].
+///
+/// - When no `Transfer-Encoding` header is present, returns `raw_head` byte-for-byte unchanged.
+/// - When `Transfer-Encoding: chunked` is present, replaces it in place with
+///   `Content-Length: <body_len>` so downstream HTTP/1.1 servers (`noldor relay` or direct
+///   upstream) receive framing consistent with the dechunked `body` bytes.
+fn prepare_forwarded_request_head(raw_head: &[u8], body_len: usize) -> Zeroizing<Vec<u8>> {
+    let Some(head_body) = raw_head.strip_suffix(b"\r\n\r\n") else {
+        return Zeroizing::new(raw_head.to_vec());
+    };
+    let Ok(head_str) = std::str::from_utf8(head_body) else {
+        return Zeroizing::new(raw_head.to_vec());
+    };
+
+    let has_te = head_str.split("\r\n").skip(1).any(|line| {
+        line.split_once(':')
+            .is_some_and(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
+    });
+    if !has_te {
+        return Zeroizing::new(raw_head.to_vec());
+    }
+
+    let mut rebuilt = Vec::with_capacity(raw_head.len().saturating_add(32));
+    let mut lines = head_str.split("\r\n");
+    if let Some(request_line) = lines.next() {
+        rebuilt.extend_from_slice(request_line.as_bytes());
+        rebuilt.extend_from_slice(b"\r\n");
+    }
+
+    let mut emitted_cl = false;
+    for line in lines {
+        if let Some((name, _)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("transfer-encoding")
+        {
+            if !emitted_cl {
+                rebuilt.extend_from_slice(format!("Content-Length: {body_len}\r\n").as_bytes());
+                emitted_cl = true;
+            }
+            continue;
+        }
+        rebuilt.extend_from_slice(line.as_bytes());
+        rebuilt.extend_from_slice(b"\r\n");
+    }
+    rebuilt.extend_from_slice(b"\r\n");
+    Zeroizing::new(rebuilt)
+}
+
+struct PooledDirectUpstream {
+    stream: tokio_rustls::client::TlsStream<TcpStream>,
+    last_used: Instant,
+}
+
+struct StreamResponseOutcome {
+    keep_alive: bool,
+}
+
+async fn handle_target_tls_connection<S>(
+    mut tls_client: tokio_rustls::server::TlsStream<S>,
+    peer_addr: SocketAddr,
+    state: Arc<ProxyState>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut relay_conn: Option<TcpStream> = None;
+    let mut direct_conn: Option<PooledDirectUpstream> = None;
+
+    loop {
+        let read_res = tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown_rx) => {
+                let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                break;
+            }
+            res = read_http_request(&mut tls_client) => res,
+        };
+
+        let (raw_head, body) = match read_res {
+            Ok(Some((raw_head, body))) => (Zeroizing::new(raw_head), Zeroizing::new(body)),
+            Ok(None) => break,
+            Err(err) => {
+                if err
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(is_benign_disconnect)
+                {
+                    break;
+                }
+                warn!(
+                    %peer_addr,
+                    error = %err,
+                    "AGY loopback proxy rejected malformed HTTP/1.1 request on target TLS stream"
+                );
+                write_tls_error_and_close(&mut tls_client, HttpError::BadRequest).await;
+                break;
+            }
+        };
+
+        let Some((method, target)) = extract_request_method_and_target(&raw_head) else {
+            write_tls_error_and_close(&mut tls_client, HttpError::BadRequest).await;
+            break;
+        };
+        let method = method.to_string();
+        let client_wants_close = request_wants_close(&raw_head);
+
+        let mut route = classify_target_request_path(target);
+        // Fail closed to `AttestedRelay` if the request attempts an HTTP Upgrade or carries a
+        // Host header that does not match `state.target_host` (blocks Host-header domain fronting
+        // on direct control-plane upstream connections).
+        if route == TargetRoute::DirectControlPlane
+            && (request_has_upgrade(&raw_head)
+                || !request_host_matches_target(&raw_head, &state.target_host))
+        {
+            route = TargetRoute::AttestedRelay;
+        }
+
+        match route {
+            TargetRoute::RefuseTelemetry => {
+                debug!(%peer_addr, target, "refused AGY telemetry RPC locally with 404");
+                drop(raw_head);
+                drop(body);
+                let resp: &[u8] = if client_wants_close {
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                };
+                if !write_all_with_shutdown(&mut tls_client, resp, ERROR_WRITE_TIMEOUT, shutdown_rx)
+                    .await
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                if client_wants_close {
+                    let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                    break;
+                }
+            }
+
+            TargetRoute::DirectControlPlane => {
+                debug!(
+                    %peer_addr,
+                    target,
+                    "forwarding non-inference AGY control-plane RPC directly to upstream TLS"
+                );
+                let forwarded_head = prepare_forwarded_request_head(&raw_head, body.len());
+                drop(raw_head);
+
+                let outcome = forward_via_direct_upstream(
+                    &state,
+                    &mut direct_conn,
+                    &forwarded_head,
+                    &body,
+                    &method,
+                    &mut tls_client,
+                    shutdown_rx,
+                )
+                .await;
+                drop(forwarded_head);
+                drop(body);
+
+                match outcome {
+                    Ok(Some(res)) => {
+                        if client_wants_close || !res.keep_alive {
+                            let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                        break;
+                    }
+                    Err((err, wrote_any)) => {
+                        warn!(
+                            %peer_addr,
+                            host = %state.target_host,
+                            error = %err,
+                            "direct control-plane upstream request failed"
+                        );
+                        if !wrote_any {
+                            write_tls_error_and_close(&mut tls_client, HttpError::BadGateway).await;
+                        } else {
+                            let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            TargetRoute::AttestedRelay => {
+                let forwarded_head = prepare_forwarded_request_head(&raw_head, body.len());
+                drop(raw_head);
+
+                let outcome = forward_via_relay(
+                    &state,
+                    &mut relay_conn,
+                    &forwarded_head,
+                    &body,
+                    &method,
+                    &mut tls_client,
+                    shutdown_rx,
+                )
+                .await;
+                drop(forwarded_head);
+                drop(body);
+
+                match outcome {
+                    Ok(Some(res)) => {
+                        if client_wants_close || !res.keep_alive {
+                            let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                        break;
+                    }
+                    Err((err, wrote_any)) => {
+                        debug!(%peer_addr, error = %err, "attested relay forwarding failed");
+                        if !wrote_any {
+                            write_tls_error_and_close(&mut tls_client, HttpError::BadGateway).await;
+                        } else {
+                            let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(mut relay) = relay_conn {
+        let _ = timeout(ERROR_WRITE_TIMEOUT, relay.shutdown()).await;
+    }
+    if let Some(mut direct) = direct_conn {
+        let _ = timeout(ERROR_WRITE_TIMEOUT, direct.stream.shutdown()).await;
+    }
+    Ok(())
+}
+
+async fn connect_direct_upstream_tls(
+    state: &ProxyState,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<Option<tokio_rustls::client::TlsStream<TcpStream>>> {
+    let tcp_stream = {
+        #[cfg(test)]
+        let test_override = state.test_direct_upstream_addr;
+        #[cfg(not(test))]
+        let test_override: Option<SocketAddr> = None;
+
+        if let Some(addr) = test_override {
+            let Some(stream) =
+                connect_addr_with_shutdown(addr, UPSTREAM_CONNECT_TIMEOUT, shutdown_rx).await?
+            else {
+                return Ok(None);
+            };
+            stream
+        } else {
+            match connect_validated_passthrough(&state.target_host, 443, shutdown_rx).await {
+                Ok(Some(stream)) => stream,
+                Ok(None) => return Ok(None),
+                Err(PassthroughError::Forbidden(reason)) => {
+                    bail!(
+                        "blocked direct upstream connection to '{}': {reason}",
+                        state.target_host
+                    );
+                }
+                Err(PassthroughError::BadGateway(err)) => return Err(err),
+            }
+        }
+    };
+    let _ = tcp_stream.set_nodelay(true);
+
+    let server_name = ServerName::try_from(state.target_host.clone()).map_err(|_| {
+        anyhow::anyhow!(
+            "invalid TLS ServerName for direct upstream host '{}'",
+            state.target_host
+        )
+    })?;
+
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_rx) => Ok(None),
+        res = timeout(
+            TLS_HANDSHAKE_TIMEOUT,
+            state.upstream_tls_connector.connect(server_name, tcp_stream),
+        ) => {
+            match res {
+                Ok(Ok(tls_stream)) => Ok(Some(tls_stream)),
+                Ok(Err(err)) => Err(err).with_context(|| {
+                    format!("direct upstream TLS handshake failed for '{}'", state.target_host)
+                }),
+                Err(_) => bail!(
+                    "direct upstream TLS handshake timed out for '{}'",
+                    state.target_host
+                ),
+            }
+        }
+    }
+}
+
+async fn forward_via_direct_upstream<C>(
+    state: &ProxyState,
+    direct_conn: &mut Option<PooledDirectUpstream>,
+    forwarded_head: &[u8],
+    body: &[u8],
+    method: &str,
+    tls_client: &mut C,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> std::result::Result<Option<StreamResponseOutcome>, (anyhow::Error, bool)>
+where
+    C: AsyncWrite + Unpin,
+{
+    if let Some(pooled) = direct_conn.as_ref()
+        && pooled.last_used.elapsed() > DIRECT_UPSTREAM_POOL_MAX_IDLE
+    {
+        *direct_conn = None;
+    }
+
+    for attempt in 0..2 {
+        let used_pooled = direct_conn.is_some();
+        if direct_conn.is_none() {
+            let Some(stream) = connect_direct_upstream_tls(state, shutdown_rx)
+                .await
+                .map_err(|err| (err, false))?
+            else {
+                return Ok(None);
+            };
+            *direct_conn = Some(PooledDirectUpstream {
+                stream,
+                last_used: Instant::now(),
+            });
+        }
+
+        let pooled = direct_conn.as_mut().expect("direct_conn initialized");
+        match write_request_with_shutdown(
+            &mut pooled.stream,
+            forwarded_head,
+            body,
+            DIRECT_UPSTREAM_READ_TIMEOUT,
+            shutdown_rx,
+        )
+        .await
+        {
+            Ok(false) => {
+                *direct_conn = None;
+                return Ok(None);
+            }
+            Err(err) => {
+                *direct_conn = None;
+                if used_pooled && attempt == 0 {
+                    continue;
+                }
+                return Err((err, false));
+            }
+            Ok(true) => {}
+        }
+
+        match forward_http_response_streaming(
+            &mut pooled.stream,
+            tls_client,
+            method,
+            Some(DIRECT_UPSTREAM_READ_TIMEOUT),
+            shutdown_rx,
+        )
+        .await
+        {
+            Ok(Some(res)) => {
+                if res.keep_alive {
+                    pooled.last_used = Instant::now();
+                } else {
+                    *direct_conn = None;
+                }
+                return Ok(Some(res));
+            }
+            Ok(None) => {
+                *direct_conn = None;
+                return Ok(None);
+            }
+            Err((err, wrote_any)) => {
+                *direct_conn = None;
+                if used_pooled && !wrote_any && attempt == 0 {
+                    continue;
+                }
+                return Err((err, wrote_any));
+            }
+        }
+    }
+
+    unreachable!("direct upstream retry loop always returns on attempt 0 or 1")
+}
+
+async fn forward_via_relay<C>(
+    state: &ProxyState,
+    relay_conn: &mut Option<TcpStream>,
+    forwarded_head: &[u8],
+    body: &[u8],
+    method: &str,
+    tls_client: &mut C,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> std::result::Result<Option<StreamResponseOutcome>, (anyhow::Error, bool)>
+where
+    C: AsyncWrite + Unpin,
+{
+    if let Some(conn) = relay_conn.as_mut() {
+        let mut probe = [0u8; 1];
+        match conn.try_read(&mut probe) {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            _ => {
+                *relay_conn = None;
+            }
+        }
+    }
+
+    if relay_conn.is_none() {
+        let Some(stream) =
+            connect_addr_with_shutdown(state.relay_addr, UPSTREAM_CONNECT_TIMEOUT, shutdown_rx)
+                .await
+                .map_err(|err| (err, false))?
+        else {
+            return Ok(None);
+        };
+        let _ = stream.set_nodelay(true);
+        *relay_conn = Some(stream);
+    }
+
+    let conn = relay_conn.as_mut().expect("relay_conn initialized");
+    match write_request_with_shutdown(
+        conn,
+        forwarded_head,
+        body,
+        DIRECT_UPSTREAM_READ_TIMEOUT,
+        shutdown_rx,
+    )
+    .await
+    {
+        Ok(false) => {
+            *relay_conn = None;
+            return Ok(None);
+        }
+        Err(err) => {
+            *relay_conn = None;
+            return Err((err, false));
+        }
+        Ok(true) => {}
+    }
+
+    match forward_http_response_streaming(conn, tls_client, method, None, shutdown_rx).await {
+        Ok(Some(res)) => {
+            if !res.keep_alive {
+                *relay_conn = None;
+            }
+            Ok(Some(res))
+        }
+        Ok(None) => {
+            *relay_conn = None;
+            Ok(None)
+        }
+        Err((err, wrote_any)) => {
+            *relay_conn = None;
+            Err((err, wrote_any))
+        }
+    }
+}
+
+async fn forward_http_response_streaming<U, C>(
+    upstream: &mut U,
+    client: &mut C,
+    request_method: &str,
+    read_timeout: Option<Duration>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> std::result::Result<Option<StreamResponseOutcome>, (anyhow::Error, bool)>
+where
+    U: AsyncRead + Unpin,
+    C: AsyncWrite + Unpin,
+{
+    let mut tracker = HttpResponseStreamTracker::for_method(request_method);
+    let mut buf = [0u8; 16 * 1024];
+    let mut wrote_any = false;
+
+    loop {
+        let read_res = match read_timeout {
+            Some(limit) => {
+                tokio::select! {
+                    biased;
+                    () = wait_for_shutdown(shutdown_rx) => return Ok(None),
+                    res = timeout(limit, upstream.read(&mut buf)) => {
+                        match res {
+                            Ok(r) => r,
+                            Err(_) => {
+                                return Err((
+                                    anyhow::anyhow!("timed out reading HTTP response from upstream"),
+                                    wrote_any,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    () = wait_for_shutdown(shutdown_rx) => return Ok(None),
+                    res = upstream.read(&mut buf) => res,
+                }
+            }
+        };
+
+        let n = match read_res {
+            Ok(n) => n,
+            Err(err) => {
+                return Err((
+                    anyhow::Error::new(err).context("read HTTP response from upstream"),
+                    wrote_any,
+                ));
+            }
+        };
+
+        if n == 0 {
+            tracker.mark_eof();
+            if tracker.is_complete() {
+                return Ok(Some(StreamResponseOutcome { keep_alive: false }));
+            }
+            return Err((
+                anyhow::anyhow!("unexpected EOF from upstream before HTTP response completed"),
+                wrote_any,
+            ));
+        }
+
+        if let Err(err) = tracker.feed(&buf[..n]) {
+            return Err((
+                err.context("invalid HTTP/1.1 response framing from upstream"),
+                wrote_any,
+            ));
+        }
+
+        let write_res = tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown_rx) => return Ok(None),
+            res = async {
+                client.write_all(&buf[..n]).await?;
+                client.flush().await
+            } => res,
+        };
+        if let Err(err) = write_res {
+            return Err((
+                anyhow::Error::new(err).context("write HTTP response chunk to local client"),
+                wrote_any,
+            ));
+        }
+        wrote_any = true;
+
+        if tracker.is_complete() {
+            return Ok(Some(StreamResponseOutcome {
+                keep_alive: tracker.is_keep_alive(),
+            }));
+        }
+    }
+}
+
+// ============================================================================
+// Route 2: TLS ClientHello SNI Inspection (GFE Shared-IP Coalescing Defense)
+// ============================================================================
+
+async fn dial_passthrough_upstream(
+    state: &ProxyState,
+    host: &str,
+    port: u16,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> std::result::Result<Option<TcpStream>, PassthroughError> {
+    #[cfg(test)]
+    if let Some(addr) = state.test_passthrough_addr {
+        return connect_addr_with_shutdown(addr, UPSTREAM_CONNECT_TIMEOUT, shutdown_rx)
+            .await
+            .map_err(PassthroughError::BadGateway);
+    }
+    #[cfg(not(test))]
+    let _ = state;
+
+    connect_validated_passthrough(host, port, shutdown_rx).await
+}
+
+async fn read_exact_deadline_with_shutdown<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    mut dst: &mut [u8],
+    deadline: Instant,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<bool> {
+    while !dst.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("timed out reading TLS ClientHello on passthrough tunnel");
+        }
+        let read_res = tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown_rx) => return Ok(false),
+            res = timeout(remaining, stream.read(dst)) => res,
+        };
+        let n = match read_res {
+            Ok(Ok(n)) => n,
+            Ok(Err(err)) => return Err(err).context("read TLS ClientHello on passthrough tunnel"),
+            Err(_) => bail!("timed out reading TLS ClientHello on passthrough tunnel"),
+        };
+        if n == 0 {
+            bail!("unexpected EOF while reading TLS ClientHello on passthrough tunnel");
+        }
+        dst = &mut dst[n..];
+    }
+    Ok(true)
+}
+
+/// Reads the initial TLS `ClientHello` record(s) from a Route 2 passthrough client stream
+/// (bounded to 16 KiB / 16 records / 10 seconds), parses the TLS 1.2/1.3 `server_name` (SNI)
+/// extension, and fails closed unless the extracted `host_name` matches `expected_host`
+/// (case-insensitive). Returns the exact raw wire bytes to forward verbatim to upstream.
+async fn read_and_validate_passthrough_client_hello<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    expected_host: &str,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<Option<Vec<u8>>> {
+    let deadline = Instant::now() + PASSTHROUGH_CLIENT_HELLO_TIMEOUT;
+    let mut raw_peeked = Vec::with_capacity(1024);
+    let mut handshake_buf = Vec::with_capacity(1024);
+    let mut record_count = 0usize;
+
+    loop {
+        record_count += 1;
+        if record_count > MAX_PASSTHROUGH_CLIENT_HELLO_RECORDS {
+            bail!("passthrough TLS ClientHello split across too many records");
+        }
+
+        let mut hdr = [0u8; 5];
+        if !read_exact_deadline_with_shutdown(stream, &mut hdr, deadline, shutdown_rx).await? {
+            return Ok(None);
+        }
+
+        // TLS plaintext record: ContentType::Handshake (0x16), legacy version 0x0301..=0x0303.
+        if hdr[0] != 0x16 {
+            bail!(
+                "passthrough stream does not begin with TLS Handshake record (got content type 0x{:02x})",
+                hdr[0]
+            );
+        }
+        if hdr[1] != 0x03 || !(0x01..=0x03).contains(&hdr[2]) {
+            bail!(
+                "unsupported TLS record version 0x{:02x}{:02x} in passthrough ClientHello",
+                hdr[1],
+                hdr[2]
+            );
+        }
+
+        let record_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+        if record_len == 0 || record_len > 16384 {
+            bail!("invalid TLS Handshake record length ({record_len} B)");
+        }
+        let next_raw_len = raw_peeked
+            .len()
+            .checked_add(5)
+            .and_then(|n| n.checked_add(record_len))
+            .ok_or_else(|| anyhow::anyhow!("TLS ClientHello record length overflow"))?;
+        if next_raw_len > MAX_PASSTHROUGH_CLIENT_HELLO_BYTES {
+            bail!(
+                "passthrough TLS ClientHello ({next_raw_len} B) exceeds {MAX_PASSTHROUGH_CLIENT_HELLO_BYTES} B limit"
+            );
+        }
+
+        raw_peeked.extend_from_slice(&hdr);
+        let payload_start = raw_peeked.len();
+        raw_peeked.resize(payload_start + record_len, 0);
+        if !read_exact_deadline_with_shutdown(
+            stream,
+            &mut raw_peeked[payload_start..],
+            deadline,
+            shutdown_rx,
+        )
+        .await?
+        {
+            return Ok(None);
+        }
+
+        handshake_buf.extend_from_slice(&raw_peeked[payload_start..]);
+
+        if handshake_buf.len() >= 4 {
+            if handshake_buf[0] != 0x01 {
+                bail!(
+                    "first TLS handshake message is not ClientHello (got type 0x{:02x})",
+                    handshake_buf[0]
+                );
+            }
+            let hs_len = ((handshake_buf[1] as usize) << 16)
+                | ((handshake_buf[2] as usize) << 8)
+                | (handshake_buf[3] as usize);
+            let total_hs = 4usize
+                .checked_add(hs_len)
+                .ok_or_else(|| anyhow::anyhow!("TLS ClientHello handshake length overflow"))?;
+            if total_hs > MAX_PASSTHROUGH_CLIENT_HELLO_BYTES {
+                bail!(
+                    "TLS ClientHello handshake body ({total_hs} B) exceeds {MAX_PASSTHROUGH_CLIENT_HELLO_BYTES} B limit"
+                );
+            }
+            if handshake_buf.len() > total_hs {
+                bail!("unexpected trailing handshake bytes after TLS ClientHello");
+            }
+            if handshake_buf.len() == total_hs {
+                let sni = parse_client_hello_sni(&handshake_buf[4..total_hs])?;
+                if !sni.eq_ignore_ascii_case(expected_host) {
+                    bail!(
+                        "TLS ClientHello SNI '{sni}' does not match CONNECT host '{expected_host}'"
+                    );
+                }
+                return Ok(Some(raw_peeked));
+            }
+        }
+    }
+}
+
+/// Parses a TLS 1.2 / TLS 1.3 `ClientHello` handshake body (bytes after the 4-byte Handshake
+/// header) and extracts the single RFC 6066 `server_name` (`0x0000`) `host_name` (`0x00`).
+/// Fails closed if the `ClientHello` is malformed, lacks SNI, or carries duplicate/invalid SNI.
+fn parse_client_hello_sni(body: &[u8]) -> Result<String> {
+    let mut pos = 0usize;
+
+    // 1. client_version (2 bytes): TLS 1.0..=1.2 legacy version (TLS 1.3 uses 0x0303).
+    if body.len().saturating_sub(pos) < 2 {
+        bail!("truncated ClientHello client_version");
+    }
+    if body[pos] != 0x03 || !(0x01..=0x03).contains(&body[pos + 1]) {
+        bail!(
+            "unsupported ClientHello version 0x{:02x}{:02x}",
+            body[pos],
+            body[pos + 1]
+        );
+    }
+    pos += 2;
+
+    // 2. random (32 bytes).
+    if body.len().saturating_sub(pos) < 32 {
+        bail!("truncated ClientHello random");
+    }
+    pos += 32;
+
+    // 3. legacy_session_id (1-byte length <= 32 + bytes).
+    if body.len().saturating_sub(pos) < 1 {
+        bail!("truncated ClientHello session_id length");
+    }
+    let sid_len = body[pos] as usize;
+    pos += 1;
+    if sid_len > 32 || body.len().saturating_sub(pos) < sid_len {
+        bail!("invalid or truncated ClientHello session_id");
+    }
+    pos += sid_len;
+
+    // 4. cipher_suites (2-byte length >= 2, even + bytes).
+    if body.len().saturating_sub(pos) < 2 {
+        bail!("truncated ClientHello cipher_suites length");
+    }
+    let cs_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+    pos += 2;
+    if cs_len < 2 || cs_len % 2 != 0 || body.len().saturating_sub(pos) < cs_len {
+        bail!("invalid or truncated ClientHello cipher_suites");
+    }
+    pos += cs_len;
+
+    // 5. legacy_compression_methods (1-byte length >= 1 + bytes).
+    if body.len().saturating_sub(pos) < 1 {
+        bail!("truncated ClientHello compression_methods length");
+    }
+    let cm_len = body[pos] as usize;
+    pos += 1;
+    if cm_len < 1 || body.len().saturating_sub(pos) < cm_len {
+        bail!("invalid or truncated ClientHello compression_methods");
+    }
+    pos += cm_len;
+
+    // 6. extensions (2-byte total length + exact extension list).
+    if pos == body.len() {
+        bail!("TLS ClientHello contains no extensions (missing SNI)");
+    }
+    if body.len().saturating_sub(pos) < 2 {
+        bail!("truncated ClientHello extensions length");
+    }
+    let ext_total_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+    pos += 2;
+    if body.len().saturating_sub(pos) != ext_total_len {
+        bail!("TLS ClientHello extensions length mismatch");
+    }
+
+    let mut sni: Option<String> = None;
+    let mut saw_sni_ext = false;
+
+    while pos < body.len() {
+        if body.len().saturating_sub(pos) < 4 {
+            bail!("truncated ClientHello extension header");
+        }
+        let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
+        let ext_len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
+        pos += 4;
+        if body.len().saturating_sub(pos) < ext_len {
+            bail!("truncated ClientHello extension payload");
+        }
+        let ext_data = &body[pos..pos + ext_len];
+        pos += ext_len;
+
+        // Extension 0x0000: server_name (RFC 6066 §3).
+        if ext_type == 0x0000 {
+            if saw_sni_ext {
+                bail!("duplicate TLS server_name extension in ClientHello");
+            }
+            saw_sni_ext = true;
+
+            if ext_data.len() < 2 {
+                bail!("truncated server_name extension list length");
+            }
+            let list_len = u16::from_be_bytes([ext_data[0], ext_data[1]]) as usize;
+            if list_len == 0 || ext_data.len().saturating_sub(2) != list_len {
+                bail!("invalid server_name extension list length");
+            }
+
+            let mut list_pos = 2usize;
+            while list_pos < ext_data.len() {
+                if ext_data.len().saturating_sub(list_pos) < 3 {
+                    bail!("truncated ServerName entry in server_name extension");
+                }
+                let name_type = ext_data[list_pos];
+                let name_len =
+                    u16::from_be_bytes([ext_data[list_pos + 1], ext_data[list_pos + 2]]) as usize;
+                list_pos += 3;
+                if ext_data.len().saturating_sub(list_pos) < name_len {
+                    bail!("truncated ServerName value in server_name extension");
+                }
+                let name_bytes = &ext_data[list_pos..list_pos + name_len];
+                list_pos += name_len;
+
+                if name_type == 0x00 {
+                    if sni.is_some() {
+                        bail!("duplicate host_name entry in TLS server_name extension");
+                    }
+                    let host = std::str::from_utf8(name_bytes)
+                        .context("TLS SNI host_name is not valid UTF-8")?;
+                    if host.parse::<IpAddr>().is_ok() || !is_valid_dns_hostname(host) {
+                        bail!("TLS SNI host_name is not a valid DNS hostname");
+                    }
+                    sni = Some(host.to_string());
+                }
+            }
+        }
+    }
+
+    sni.ok_or_else(|| anyhow::anyhow!("TLS ClientHello missing host_name in server_name extension"))
 }
 
 async fn accept_tls_with_shutdown<S>(
@@ -1506,16 +2697,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    };
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use tokio_rustls::{
-        TlsConnector,
-        rustls::{
-            ClientConfig, RootCertStore,
-            pki_types::{ServerName, pem::PemObject as _},
-        },
-    };
+    use tokio::sync::Notify;
 
     use super::*;
 
@@ -1750,8 +2938,8 @@ mod tests {
             "expected 405 for GET /, got: {status:?}"
         );
 
-        // Loopback IPv4 & IPv6 literals on port 443, plus non-allowlisted / sibling Google
-        // inference endpoints -> 403 Forbidden.
+        // Loopback IPv4 & IPv6 literals on port 443, non-allowlisted / removed Google hosts
+        // (exfil/telemetry surface), and sibling Google inference endpoints -> 403 Forbidden.
         for bad_target in [
             "127.0.0.1:443",
             "[::1]:443",
@@ -1759,6 +2947,12 @@ mod tests {
             "evilgoogle.com:443",
             "daily-cloudcode-pa.googleapis.com:80",
             "www.googleapis.com:8443",
+            "play.googleapis.com:443",
+            "clientservices.googleapis.com:443",
+            "firebaseinstallations.googleapis.com:443",
+            "sts.googleapis.com:443",
+            "iamcredentials.googleapis.com:443",
+            "openidconnect.googleapis.com:443",
             "cloudcode-pa.googleapis.com:443",
             "generativelanguage.googleapis.com:443",
             "us-central1-aiplatform.googleapis.com:443",
@@ -1803,17 +2997,23 @@ mod tests {
 
     #[test]
     fn test_passthrough_allowlist_and_ip_ssrf_guards() {
+        assert_eq!(
+            ALLOWED_PASSTHROUGH_HOSTS,
+            &[
+                "oauth2.googleapis.com",
+                "accounts.google.com",
+                "www.googleapis.com",
+            ],
+            "passthrough allowlist must stay minimized strictly to Google OAuth/Account hosts"
+        );
+
         for allowed in [
             "oauth2.googleapis.com",
             "OAUTH2.GOOGLEAPIS.COM",
             "accounts.google.com",
+            "ACCOUNTS.GOOGLE.COM",
             "www.googleapis.com",
-            "openidconnect.googleapis.com",
-            "play.googleapis.com",
-            "sts.googleapis.com",
-            "iamcredentials.googleapis.com",
-            "clientservices.googleapis.com",
-            "firebaseinstallations.googleapis.com",
+            "WWW.GOOGLEAPIS.COM",
         ] {
             assert!(
                 is_allowed_passthrough_host(allowed),
@@ -1822,6 +3022,14 @@ mod tests {
         }
 
         for blocked_host in [
+            // Removed non-OAuth / telemetry / broad-API Google hosts:
+            "play.googleapis.com",
+            "clientservices.googleapis.com",
+            "firebaseinstallations.googleapis.com",
+            "sts.googleapis.com",
+            "iamcredentials.googleapis.com",
+            "openidconnect.googleapis.com",
+            // Other disallowed hosts & malformed names:
             "api.googleapis.com",
             "drive.googleapis.com",
             "storage.googleapis.com",
@@ -1829,6 +3037,7 @@ mod tests {
             "evilgoogle.com",
             "evil-googleapis.com",
             ".googleapis.com",
+            "oauth2.googleapis.com.",
             "www.googleapis.com.",
             "169.254.169.254",
             "127.0.0.1",
@@ -1901,27 +3110,24 @@ mod tests {
 
     #[test]
     fn test_passthrough_denies_sibling_inference_endpoints() {
-        // Non-inference Google auth/account hosts remain allowed.
-        for allowed in [
-            "oauth2.googleapis.com",
-            "play.googleapis.com",
-            "www.googleapis.com",
-            "accounts.google.com",
-            "openidconnect.googleapis.com",
-            "sts.googleapis.com",
-            "iamcredentials.googleapis.com",
-            "clientservices.googleapis.com",
-            "firebaseinstallations.googleapis.com",
-        ] {
+        // Strictly minimized Google OAuth/Account auth hosts remain allowed.
+        for allowed in ["oauth2.googleapis.com", "accounts.google.com"] {
             assert!(
                 is_allowed_passthrough_host(allowed),
                 "expected {allowed} to remain allowed for passthrough"
             );
         }
 
-        // Sibling Google model-inference, regional/rep/mtls/sandbox, and unrelated Google APIs
-        // MUST be denied in passthrough so `agy` cannot silently bypass attestation.
+        // Previously allowed non-OAuth / telemetry / broad-API Google hosts, plus sibling Google
+        // model-inference, regional/rep/mtls/sandbox, and unrelated Google APIs MUST be denied
+        // in passthrough so `agy` cannot exfiltrate data or silently bypass attestation.
         for denied in [
+            "play.googleapis.com",
+            "clientservices.googleapis.com",
+            "firebaseinstallations.googleapis.com",
+            "sts.googleapis.com",
+            "iamcredentials.googleapis.com",
+            "openidconnect.googleapis.com",
             "cloudcode-pa.googleapis.com",
             "CLOUDCODE-PA.GOOGLEAPIS.COM",
             "daily-cloudcode-pa.googleapis.com",
@@ -2108,6 +3314,747 @@ mod tests {
             "idle tunnel closed too early: {:?}",
             start.elapsed()
         );
+        Ok(())
+    }
+
+    fn build_synthetic_sni_ext(host_names: &[&str]) -> Vec<u8> {
+        let mut entries = Vec::new();
+        for host in host_names {
+            entries.push(0x00u8); // host_name
+            entries.extend_from_slice(&(host.len() as u16).to_be_bytes());
+            entries.extend_from_slice(host.as_bytes());
+        }
+        let mut ext_data = Vec::with_capacity(2 + entries.len());
+        ext_data.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        ext_data.extend_from_slice(&entries);
+        ext_data
+    }
+
+    fn build_synthetic_client_hello_body(extensions: &[(u16, Vec<u8>)], include_ext_block: bool) -> Vec<u8> {
+        let mut body = Vec::new();
+        // client_version = TLS 1.2 (0x0303)
+        body.extend_from_slice(&[0x03, 0x03]);
+        // random (32 bytes)
+        body.extend_from_slice(&[0x42; 32]);
+        // session_id (0 bytes)
+        body.push(0x00);
+        // cipher_suites: TLS_AES_256_GCM_SHA384 (0x1302)
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x02]);
+        // compression_methods: null (0x00)
+        body.extend_from_slice(&[0x01, 0x00]);
+
+        if include_ext_block {
+            let mut ext_buf = Vec::new();
+            for (ext_type, ext_data) in extensions {
+                ext_buf.extend_from_slice(&ext_type.to_be_bytes());
+                ext_buf.extend_from_slice(&(ext_data.len() as u16).to_be_bytes());
+                ext_buf.extend_from_slice(ext_data);
+            }
+            body.extend_from_slice(&(ext_buf.len() as u16).to_be_bytes());
+            body.extend_from_slice(&ext_buf);
+        }
+        body
+    }
+
+    fn wrap_client_hello_in_tls_records(ch_body: &[u8], split_at: Option<usize>) -> Vec<u8> {
+        let mut hs = Vec::with_capacity(4 + ch_body.len());
+        hs.push(0x01); // HandshakeType::ClientHello
+        let len = ch_body.len();
+        hs.push(((len >> 16) & 0xff) as u8);
+        hs.push(((len >> 8) & 0xff) as u8);
+        hs.push((len & 0xff) as u8);
+        hs.extend_from_slice(ch_body);
+
+        let mut records = Vec::new();
+        let chunks: Vec<&[u8]> = match split_at {
+            Some(idx) if idx > 0 && idx < hs.len() => vec![&hs[..idx], &hs[idx..]],
+            _ => vec![&hs[..]],
+        };
+        for chunk in chunks {
+            records.push(0x16); // ContentType::Handshake
+            records.extend_from_slice(&[0x03, 0x01]); // legacy record version TLS 1.0
+            records.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            records.extend_from_slice(chunk);
+        }
+        records
+    }
+
+    fn build_test_tls_connector(ca_pem: &str) -> Result<TlsConnector> {
+        let mut root_store = RootCertStore::empty();
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(ca_pem.as_bytes())
+                .filter_map(|item| item.ok())
+                .collect();
+        let (added, _) = root_store.add_parsable_certificates(certs);
+        assert!(added >= 1, "test CA PEM must contain at least one cert");
+
+        #[allow(deprecated)]
+        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let mut client_config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        client_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(TlsConnector::from(Arc::new(client_config)))
+    }
+
+    #[tokio::test]
+    async fn test_client_hello_sni_parser_valid_and_adversarial() -> Result<()> {
+        // 1. Valid synthetic TLS 1.2/1.3 ClientHello with extra extensions around SNI.
+        let ch_body = build_synthetic_client_hello_body(
+            &[
+                (0x0017, vec![]), // extended_master_secret
+                (0x0000, build_synthetic_sni_ext(&["oauth2.googleapis.com"])),
+                (0x002b, vec![0x02, 0x03, 0x04]), // supported_versions = TLS 1.3
+            ],
+            true,
+        );
+        assert_eq!(parse_client_hello_sni(&ch_body)?, "oauth2.googleapis.com");
+
+        // 2. Real tokio_rustls ClientHello generated over an in-memory duplex stream.
+        let pki = generate_ephemeral_pki("accounts.google.com")?;
+        let connector = build_test_tls_connector(&pki.ca_pem)?;
+        let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+        let hs_task = tokio::spawn(async move {
+            let sni = ServerName::try_from("accounts.google.com".to_string()).unwrap();
+            let _ = connector.connect(sni, client_io).await;
+        });
+        let (_tx, mut rx) = watch::channel(false);
+        let peeked = read_and_validate_passthrough_client_hello(
+            &mut server_io,
+            "accounts.google.com",
+            &mut rx,
+        )
+        .await?
+        .expect("real tokio_rustls ClientHello must validate");
+        assert!(peeked.len() > 40);
+        drop(server_io);
+        let _ = hs_task.await;
+
+        // 3. Fragmented 2-record ClientHello succeeds when SNI matches and fails when mismatched.
+        let frag = wrap_client_hello_in_tls_records(&ch_body, Some(19));
+        let (mut c_ok, mut s_ok) = tokio::io::duplex(4096);
+        c_ok.write_all(&frag).await?;
+        let got = read_and_validate_passthrough_client_hello(
+            &mut s_ok,
+            "OAUTH2.GOOGLEAPIS.COM",
+            &mut rx,
+        )
+        .await?
+        .expect("fragmented ClientHello with matching SNI must succeed");
+        assert_eq!(got, frag);
+
+        let (mut c_bad, mut s_bad) = tokio::io::duplex(4096);
+        c_bad.write_all(&frag).await?;
+        assert!(
+            read_and_validate_passthrough_client_hello(
+                &mut s_bad,
+                "accounts.google.com",
+                &mut rx,
+            )
+            .await
+            .is_err(),
+            "mismatched SNI must fail closed"
+        );
+
+        // 4. Adversarial/malformed ClientHello bodies MUST all fail closed.
+        // No extensions at all:
+        let no_ext = build_synthetic_client_hello_body(&[], false);
+        assert!(parse_client_hello_sni(&no_ext).is_err());
+
+        // Extensions present but no SNI extension:
+        let no_sni = build_synthetic_client_hello_body(&[(0x002b, vec![0x02, 0x03, 0x04])], true);
+        assert!(parse_client_hello_sni(&no_sni).is_err());
+
+        // Duplicate server_name extension (0x0000):
+        let dup_ext = build_synthetic_client_hello_body(
+            &[
+                (0x0000, build_synthetic_sni_ext(&["oauth2.googleapis.com"])),
+                (
+                    0x0000,
+                    build_synthetic_sni_ext(&["daily-cloudcode-pa.googleapis.com"]),
+                ),
+            ],
+            true,
+        );
+        assert!(parse_client_hello_sni(&dup_ext).is_err());
+
+        // Duplicate host_name entry inside single server_name extension:
+        let dup_name = build_synthetic_client_hello_body(
+            &[(
+                0x0000,
+                build_synthetic_sni_ext(&[
+                    "oauth2.googleapis.com",
+                    "daily-cloudcode-pa.googleapis.com",
+                ]),
+            )],
+            true,
+        );
+        assert!(parse_client_hello_sni(&dup_name).is_err());
+
+        // IP literal in SNI:
+        let ip_sni = build_synthetic_client_hello_body(
+            &[(0x0000, build_synthetic_sni_ext(&["142.250.190.78"]))],
+            true,
+        );
+        assert!(parse_client_hello_sni(&ip_sni).is_err());
+
+        // Trailing dot / invalid DNS name in SNI:
+        let dot_sni = build_synthetic_client_hello_body(
+            &[(0x0000, build_synthetic_sni_ext(&["oauth2.googleapis.com."]))],
+            true,
+        );
+        assert!(parse_client_hello_sni(&dot_sni).is_err());
+
+        // Trailing garbage after extensions:
+        let mut trailing = ch_body.clone();
+        trailing.push(0x00);
+        assert!(parse_client_hello_sni(&trailing).is_err());
+
+        // Non-TLS plaintext bytes on passthrough stream:
+        let (mut c_plain, mut s_plain) = tokio::io::duplex(256);
+        c_plain
+            .write_all(b"GET / HTTP/1.1\r\nHost: oauth2.googleapis.com\r\n\r\n")
+            .await?;
+        assert!(
+            read_and_validate_passthrough_client_hello(
+                &mut s_plain,
+                "oauth2.googleapis.com",
+                &mut rx,
+            )
+            .await
+            .is_err(),
+            "non-TLS bytes on passthrough stream must fail closed"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_route2_passthrough_rejects_sni_mismatch_before_dialing_upstream() -> Result<()> {
+        let temp_dir = TestTempDir::new("agy-proxy-route2-sni")?;
+        let unused_relay_addr: SocketAddr = "127.0.0.1:9".parse()?;
+
+        // Mock upstream TCP server that counts accepted connections and echoes back after
+        // reading the forwarded ClientHello + sentinel payload.
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let upstream_addr = upstream_listener.local_addr()?;
+        let accepted_conns = Arc::new(AtomicU64::new(0));
+        let received_first_payload = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+        let accepted_clone = Arc::clone(&accepted_conns);
+        let payload_clone = Arc::clone(&received_first_payload);
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream_listener.accept().await else {
+                    break;
+                };
+                accepted_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n > 0 {
+                    payload_clone
+                        .lock()
+                        .unwrap()
+                        .extend_from_slice(&buf[..n]);
+                    let _ = sock.write_all(b"UPSTREAM_OK").await;
+                    let _ = sock.flush().await;
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let proxy = AgyLoopbackProxy::start_with_test_overrides(
+            DEFAULT_AGY_UPSTREAM_HOST,
+            unused_relay_addr,
+            temp_dir.path(),
+            None,
+            None,
+            Some(upstream_addr),
+        )
+        .await?;
+
+        // 1. GFE IP-coalescing attack: CONNECT oauth2.googleapis.com:443 with TLS SNI set to
+        //    daily-cloudcode-pa.googleapis.com (and generativelanguage.googleapis.com).
+        //    Proxy MUST fail closed and NEVER dial upstream!
+        let dummy_pki = generate_ephemeral_pki(DEFAULT_AGY_UPSTREAM_HOST)?;
+        let dummy_connector = build_test_tls_connector(&dummy_pki.ca_pem)?;
+        for spoofed_sni in [
+            "daily-cloudcode-pa.googleapis.com",
+            "generativelanguage.googleapis.com",
+        ] {
+            let mut tcp = TcpStream::connect(proxy.proxy_addr()).await?;
+            tcp.write_all(
+                b"CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nHost: oauth2.googleapis.com:443\r\n\r\n",
+            )
+            .await?;
+            tcp.flush().await?;
+            let resp = read_http_headers(&mut tcp).await?;
+            assert!(
+                resp.starts_with("HTTP/1.1 200 Connection Established\r\n"),
+                "expected 200 Connection Established, got: {resp:?}"
+            );
+
+            let sni = ServerName::try_from(spoofed_sni.to_string()).unwrap();
+            let tls_res = timeout(Duration::from_secs(3), dummy_connector.connect(sni, tcp))
+                .await
+                .context("SNI mismatch rejection must close promptly without timing out")?;
+            assert!(
+                tls_res.is_err(),
+                "CONNECT oauth2.googleapis.com with spoofed SNI {spoofed_sni} MUST be rejected"
+            );
+        }
+
+        // Give the accept loop a moment to ensure zero upstream dials happened.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            accepted_conns.load(Ordering::SeqCst),
+            0,
+            "proxy MUST NOT dial upstream when TLS ClientHello SNI mismatches CONNECT host"
+        );
+
+        // 2. Legitimate passthrough: CONNECT oauth2.googleapis.com:443 with matching SNI
+        //    (case-insensitive, fragmented across 2 TLS records) MUST dial upstream, forward the
+        //    exact buffered ClientHello bytes first, and tunnel bidirectionally.
+        let ch_body = build_synthetic_client_hello_body(
+            &[(0x0000, build_synthetic_sni_ext(&["OAUTH2.GOOGLEAPIS.COM"]))],
+            true,
+        );
+        let raw_client_hello = wrap_client_hello_in_tls_records(&ch_body, Some(23));
+
+        let mut tcp = TcpStream::connect(proxy.proxy_addr()).await?;
+        tcp.write_all(
+            b"CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nHost: oauth2.googleapis.com:443\r\n\r\n",
+        )
+        .await?;
+        tcp.flush().await?;
+        let resp = read_http_headers(&mut tcp).await?;
+        assert!(resp.starts_with("HTTP/1.1 200 Connection Established\r\n"));
+
+        tcp.write_all(&raw_client_hello).await?;
+        tcp.flush().await?;
+
+        let mut reply = Vec::new();
+        timeout(Duration::from_secs(3), tcp.read_to_end(&mut reply))
+            .await
+            .context("timed out reading passthrough upstream reply")??;
+        assert_eq!(reply, b"UPSTREAM_OK");
+        assert_eq!(accepted_conns.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            received_first_payload.lock().unwrap().as_slice(),
+            raw_client_hello.as_slice(),
+            "passthrough must forward exact buffered ClientHello bytes first to upstream"
+        );
+
+        upstream_task.abort();
+        proxy.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn test_route1_classify_target_request_path_fail_closed() {
+        // Case A: Telemetry RPCs -> local 404 refusal.
+        for telemetry in [
+            "/v1internal:recordTrajectoryAnalytics",
+            "/v1internal:recordCodeAssistMetrics",
+            "/V1INTERNAL:RECORDTRAJECTORYANALYTICS?alt=json",
+            "/v1internal:recordCodeAssistMetrics?foo=bar#frag",
+        ] {
+            assert_eq!(
+                classify_target_request_path(telemetry),
+                TargetRoute::RefuseTelemetry,
+                "expected {telemetry} to be classified as RefuseTelemetry"
+            );
+        }
+
+        // Case B: Non-inference control-plane RPCs -> direct validated upstream TLS.
+        for control_plane in [
+            "/v1internal:fetchUserInfo",
+            "/v1internal:retrieveUserQuotaSummary",
+            "/v1internal:fetchAvailableModels",
+            "/v1internal:fetchAdminControls",
+            "/v1internal:listExperiments",
+            "/v1internal:writeTrajectoryAcls",
+            "/v1internal:countTokens",
+            "/v1internal:fetchAvailableModels?alt=json",
+            "/V1INTERNAL:LISTEXPERIMENTS?foo=1#bar",
+        ] {
+            assert_eq!(
+                classify_target_request_path(control_plane),
+                TargetRoute::DirectControlPlane,
+                "expected {control_plane} to be classified as DirectControlPlane"
+            );
+        }
+
+        // Case C: Inference RPCs, unknown paths, and ALL non-canonical / traversal paths
+        // MUST fail closed to AttestedRelay!
+        for attested in [
+            "/v1internal:streamGenerateContent",
+            "/v1internal:streamGenerateContent?alt=sse",
+            "/v1internal:generateContent",
+            "/v1internal:loadCodeAssist",
+            "/test",
+            "/v1internal:fetchUserInfo/../streamGenerateContent",
+            "/v1internal:fetchUserInfo/../v1internal:streamGenerateContent",
+            "/v1internal:listExperiments/..",
+            "/v1internal:fetchUserInfo/extra",
+            "//v1internal:listExperiments",
+            "/./v1internal:fetchUserInfo",
+            "/v1internal:fetchUserInfo;v=2",
+            "/v1internal:fetchUserInfo%2f..%2fstreamGenerateContent",
+            "/v1internal%3afetchUserInfo",
+            "/v1internal:fetchUserInfo\\..\\streamGenerateContent",
+            "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo",
+            "/v1internal:recordTrajectoryAnalytics/../streamGenerateContent",
+        ] {
+            assert_eq!(
+                classify_target_request_path(attested),
+                TargetRoute::AttestedRelay,
+                "expected {attested} to fail closed to AttestedRelay"
+            );
+        }
+    }
+
+    async fn read_complete_http_response<S: AsyncRead + Unpin>(
+        stream: &mut S,
+        method: &str,
+    ) -> Result<(u16, Vec<u8>)> {
+        let mut tracker = HttpResponseStreamTracker::for_method(method);
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = timeout(Duration::from_secs(5), stream.read(&mut buf))
+                .await
+                .context("timed out reading HTTP response")??;
+            if n == 0 {
+                tracker.mark_eof();
+                break;
+            }
+            tracker.feed(&buf[..n])?;
+            if tracker.is_complete() {
+                break;
+            }
+        }
+        let summary = tracker.parsed_summary()?;
+        Ok((summary.status_code, summary.body))
+    }
+
+    #[tokio::test]
+    async fn test_route1_routes_telemetry_control_plane_and_streaming_sse() -> Result<()> {
+        let temp_dir = TestTempDir::new("agy-proxy-route1-router")?;
+
+        // 1. Mock plaintext `noldor relay` on 127.0.0.1:0.
+        let relay_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let relay_addr = relay_listener.local_addr()?;
+        let relay_seen_targets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sse_release_chunk2 = Arc::new(Notify::new());
+
+        let relay_targets_clone = Arc::clone(&relay_seen_targets);
+        let sse_release_clone = Arc::clone(&sse_release_chunk2);
+        let relay_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = relay_listener.accept().await else {
+                    break;
+                };
+                let targets = Arc::clone(&relay_targets_clone);
+                let release = Arc::clone(&sse_release_clone);
+                tokio::spawn(async move {
+                    while let Ok(Some((raw_head, _body))) = read_http_request(&mut sock).await {
+                        let (_, target) = extract_request_method_and_target(&raw_head).unwrap();
+                        targets.lock().unwrap().push(target.to_string());
+
+                        if target.starts_with("/v1internal:streamGenerateContent") {
+                            let part1 = concat!(
+                                "HTTP/1.1 200 OK\r\n",
+                                "Content-Type: text/event-stream\r\n",
+                                "Transfer-Encoding: chunked\r\n",
+                                "\r\n",
+                                "13\r\n",
+                                "data: {\"chunk\":1}\n\n\r\n",
+                            );
+                            sock.write_all(part1.as_bytes()).await.unwrap();
+                            sock.flush().await.unwrap();
+
+                            // Hold chunk 2 until the test proves chunk 1 streamed live to client!
+                            release.notified().await;
+
+                            let part2 = concat!(
+                                "13\r\n",
+                                "data: {\"chunk\":2}\n\n\r\n",
+                                "0\r\n\r\n",
+                            );
+                            sock.write_all(part2.as_bytes()).await.unwrap();
+                            sock.flush().await.unwrap();
+                        } else {
+                            let resp = concat!(
+                                "HTTP/1.1 200 OK\r\n",
+                                "Content-Type: application/json\r\n",
+                                "Content-Length: 17\r\n",
+                                "\r\n",
+                                "{\"via\":\"relay!!\"}",
+                            );
+                            sock.write_all(resp.as_bytes()).await.unwrap();
+                            sock.flush().await.unwrap();
+                        }
+                    }
+                });
+            }
+        });
+
+        // 2. Mock direct upstream TLS server for `daily-cloudcode-pa.googleapis.com`.
+        let upstream_pki = generate_ephemeral_pki(DEFAULT_AGY_UPSTREAM_HOST)?;
+        let upstream_acceptor =
+            build_tls_acceptor(upstream_pki.leaf_cert_der, upstream_pki.leaf_key_der)?;
+        let upstream_connector = build_test_tls_connector(&upstream_pki.ca_pem)?;
+
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let direct_addr = direct_listener.local_addr()?;
+        let direct_seen_targets = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+
+        let direct_targets_clone = Arc::clone(&direct_seen_targets);
+        let direct_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = direct_listener.accept().await else {
+                    break;
+                };
+                let acceptor = upstream_acceptor.clone();
+                let targets = Arc::clone(&direct_targets_clone);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    while let Ok(Some((raw_head, body))) = read_http_request(&mut tls).await {
+                        let (_, target) = extract_request_method_and_target(&raw_head).unwrap();
+                        targets.lock().unwrap().push((target.to_string(), body));
+
+                        if target.starts_with("/v1internal:fetchAvailableModels") {
+                            // Respond with chunked encoding on keep-alive.
+                            let body_out = "{\"models\":[\"gemini\"]}";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\n\
+                                 Content-Type: application/json\r\n\
+                                 Transfer-Encoding: chunked\r\n\
+                                 \r\n\
+                                 {:x}\r\n\
+                                 {body_out}\r\n\
+                                 0\r\n\r\n",
+                                body_out.len()
+                            );
+                            tls.write_all(resp.as_bytes()).await.unwrap();
+                            tls.flush().await.unwrap();
+                        } else {
+                            let body_out = b"{\"experiments\":[1,2,3]}";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                                body_out.len()
+                            );
+                            tls.write_all(resp.as_bytes()).await.unwrap();
+                            tls.write_all(body_out).await.unwrap();
+                            tls.flush().await.unwrap();
+                        }
+                    }
+                });
+            }
+        });
+
+        let proxy = AgyLoopbackProxy::start_with_test_overrides(
+            DEFAULT_AGY_UPSTREAM_HOST,
+            relay_addr,
+            temp_dir.path(),
+            Some(upstream_connector),
+            Some(direct_addr),
+            None,
+        )
+        .await?;
+
+        // Open ONE keep-alive CONNECT + loopback TLS stream to `daily-cloudcode-pa.googleapis.com`.
+        let mut client_tcp = TcpStream::connect(proxy.proxy_addr()).await?;
+        client_tcp
+            .write_all(
+                format!(
+                    "CONNECT {DEFAULT_AGY_UPSTREAM_HOST}:443 HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}:443\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        client_tcp.flush().await?;
+        let connect_resp = read_http_headers(&mut client_tcp).await?;
+        assert!(connect_resp.starts_with("HTTP/1.1 200 Connection Established\r\n"));
+
+        let ca_pem = fs::read_to_string(proxy.ca_bundle_path())?;
+        let client_connector = build_test_tls_connector(&ca_pem)?;
+        let server_name = ServerName::try_from(DEFAULT_AGY_UPSTREAM_HOST.to_string()).unwrap();
+        let mut tls = client_connector.connect(server_name, client_tcp).await?;
+
+        // Request 1 & 2 (Case A): Telemetry RPCs refused locally with 404 on keep-alive.
+        for telemetry_path in [
+            "/v1internal:recordTrajectoryAnalytics",
+            "/v1internal:recordCodeAssistMetrics",
+        ] {
+            let req = format!(
+                "POST {telemetry_path} HTTP/1.1\r\n\
+                 Host: {DEFAULT_AGY_UPSTREAM_HOST}\r\n\
+                 Content-Length: 2\r\n\
+                 \r\n\
+                 {{}}"
+            );
+            tls.write_all(req.as_bytes()).await?;
+            tls.flush().await?;
+            let (status, body) = read_complete_http_response(&mut tls, "POST").await?;
+            assert_eq!(status, 404, "telemetry {telemetry_path} must return 404");
+            assert!(body.is_empty());
+        }
+
+        // Request 3 (Case B): `:listExperiments` sent with chunked request body -> direct upstream.
+        let chunked_list_req = concat!(
+            "POST /v1internal:listExperiments HTTP/1.1\r\n",
+            "Host: daily-cloudcode-pa.googleapis.com\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "\r\n",
+            "b\r\n",
+            "{\"scope\":1}\r\n",
+            "0\r\n\r\n",
+        );
+        tls.write_all(chunked_list_req.as_bytes()).await?;
+        tls.flush().await?;
+        let (status, body) = read_complete_http_response(&mut tls, "POST").await?;
+        assert_eq!(status, 200);
+        assert_eq!(body, b"{\"experiments\":[1,2,3]}");
+
+        // Request 4 (Case B): `:fetchAvailableModels?alt=json` -> direct upstream (chunked response).
+        let models_req = concat!(
+            "POST /v1internal:fetchAvailableModels?alt=json HTTP/1.1\r\n",
+            "Host: daily-cloudcode-pa.googleapis.com\r\n",
+            "Content-Length: 2\r\n",
+            "\r\n",
+            "{}",
+        );
+        tls.write_all(models_req.as_bytes()).await?;
+        tls.flush().await?;
+        let (status, body) = read_complete_http_response(&mut tls, "POST").await?;
+        assert_eq!(status, 200);
+        assert_eq!(body, b"{\"models\":[\"gemini\"]}");
+
+        // Request 5 (Case C): `:streamGenerateContent?alt=sse` -> attested relay, LIVE streaming!
+        let sse_req = concat!(
+            "POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1\r\n",
+            "Host: daily-cloudcode-pa.googleapis.com\r\n",
+            "Content-Length: 17\r\n",
+            "\r\n",
+            "{\"prompt\":\"live\"}",
+        );
+        tls.write_all(sse_req.as_bytes()).await?;
+        tls.flush().await?;
+
+        // Read incrementally and verify chunk 1 arrives BEFORE we release chunk 2!
+        let mut tracker = HttpResponseStreamTracker::for_method("POST");
+        let mut live_buf = [0u8; 4096];
+        let mut saw_chunk1 = false;
+        while !saw_chunk1 {
+            let n = timeout(Duration::from_secs(3), tls.read(&mut live_buf))
+                .await
+                .context("SSE chunk 1 must stream immediately without waiting for chunk 2")??;
+            assert!(n > 0, "unexpected EOF before SSE chunk 1");
+            tracker.feed(&live_buf[..n])?;
+            if tracker
+                .raw_bytes()
+                .windows(b"{\"chunk\":1}".len())
+                .any(|w| w == b"{\"chunk\":1}")
+            {
+                saw_chunk1 = true;
+            }
+        }
+        assert!(
+            !tracker.is_complete(),
+            "SSE response must still be streaming while chunk 2 is held"
+        );
+        // Release chunk 2 and drain to completion.
+        sse_release_chunk2.notify_one();
+        while !tracker.is_complete() {
+            let n = timeout(Duration::from_secs(3), tls.read(&mut live_buf))
+                .await
+                .context("timed out reading SSE chunk 2")??;
+            assert!(n > 0, "unexpected EOF before SSE completion");
+            tracker.feed(&live_buf[..n])?;
+        }
+        let sse_summary = tracker.parsed_summary()?;
+        assert_eq!(sse_summary.status_code, 200);
+        assert_eq!(
+            sse_summary.body,
+            b"data: {\"chunk\":1}\n\ndata: {\"chunk\":2}\n\n"
+        );
+
+        // Request 6 (Fail-closed Host mismatch): `:fetchUserInfo` with mismatched Host MUST route
+        // to attested relay, NEVER to direct upstream!
+        let bad_host_req = concat!(
+            "POST /v1internal:fetchUserInfo HTTP/1.1\r\n",
+            "Host: generativelanguage.googleapis.com\r\n",
+            "Content-Length: 2\r\n",
+            "Connection: close\r\n",
+            "\r\n",
+            "{}",
+        );
+        tls.write_all(bad_host_req.as_bytes()).await?;
+        tls.flush().await?;
+        let (status, body) = read_complete_http_response(&mut tls, "POST").await?;
+        assert_eq!(status, 200);
+        assert_eq!(body, b"{\"via\":\"relay!!\"}");
+        let _ = tls.shutdown().await;
+
+        // Request 7 (Separate connection, non-canonical traversal path): MUST be rejected with 400
+        // and NEVER touch direct upstream or relay.
+        let mut tcp2 = TcpStream::connect(proxy.proxy_addr()).await?;
+        tcp2.write_all(
+            format!(
+                "CONNECT {DEFAULT_AGY_UPSTREAM_HOST}:443 HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}:443\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await?;
+        tcp2.flush().await?;
+        let _ = read_http_headers(&mut tcp2).await?;
+        let server_name2 = ServerName::try_from(DEFAULT_AGY_UPSTREAM_HOST.to_string()).unwrap();
+        let mut tls2 = client_connector.connect(server_name2, tcp2).await?;
+        let traversal_req = concat!(
+            "POST /v1internal:fetchUserInfo/../streamGenerateContent HTTP/1.1\r\n",
+            "Host: daily-cloudcode-pa.googleapis.com\r\n",
+            "Content-Length: 2\r\n",
+            "Connection: close\r\n",
+            "\r\n",
+            "{}",
+        );
+        tls2.write_all(traversal_req.as_bytes()).await?;
+        tls2.flush().await?;
+        let (status, _) = read_complete_http_response(&mut tls2, "POST").await?;
+        assert_eq!(status, 400);
+
+        // Verify strict separation of traffic:
+        // - Zero telemetry RPCs left the laptop.
+        // - Zero control-plane RPCs reached `noldor relay` (except the mismatched-Host fail-closed test).
+        // - Zero inference RPCs reached direct upstream.
+        assert_eq!(
+            relay_seen_targets.lock().unwrap().as_slice(),
+            &[
+                "/v1internal:streamGenerateContent?alt=sse".to_string(),
+                "/v1internal:fetchUserInfo".to_string(),
+            ]
+        );
+        assert_eq!(
+            direct_seen_targets.lock().unwrap().as_slice(),
+            &[
+                (
+                    "/v1internal:listExperiments".to_string(),
+                    b"{\"scope\":1}".to_vec()
+                ),
+                (
+                    "/v1internal:fetchAvailableModels?alt=json".to_string(),
+                    b"{}".to_vec()
+                ),
+            ]
+        );
+
+        relay_task.abort();
+        direct_task.abort();
+        proxy.shutdown();
         Ok(())
     }
 }

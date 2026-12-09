@@ -27,7 +27,7 @@ use pin_project_lite::pin_project;
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest as _, Sha384};
+use sha2::{Digest as _, Sha256, Sha384};
 use tlsn_mux::{Connection as MuxConnection, Handle as MuxHandleInner, Stream as MuxStream};
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf},
@@ -148,6 +148,16 @@ const FAST_BODY_COMMIT_SIG_CTX: &[u8] = b"noldor/fast-body-commit/v1";
 
 /// ML-DSA-87 domain separation context for close-time `Z` audit disclosure signatures.
 const CLOSE_AUDIT_SIG_CTX: &[u8] = b"noldor/close-audit/v1";
+
+/// Coarse static reason codes sent by Relay in `AbortOpen` / `AbortTurn` so local OS/DNS/socket
+/// diagnostics never leak to an untrusted Verifier.
+const ABORT_REASON_UPSTREAM_CONNECT_FAILED: &str = "upstream_connect_failed";
+const ABORT_REASON_UPSTREAM_TIMEOUT: &str = "upstream_timeout";
+const ABORT_REASON_UPSTREAM_IO_ERROR: &str = "upstream_io_error";
+const ABORT_REASON_RESPONSE_PARSE_FAILED: &str = "response_parse_failed";
+#[allow(dead_code)]
+const ABORT_REASON_CLIENT_ABORTED: &str = "client_aborted";
+const ABORT_REASON_LOCAL_PROTOCOL_ERROR: &str = "local_protocol_error";
 
 // ============================================================================
 // 1. CountingStream & WireCounter (exact TCP-level P->V / V->P byte accounting)
@@ -2653,6 +2663,20 @@ fn derive_joint_turn_sid(
     *h.finalize().as_bytes()
 }
 
+/// Mixes canonical lowercase `(host, task_id)` into the Verifier-supplied QS-2 `nullifier_salt`
+/// before entering `MpcSha256`, making it impossible for a curious Verifier to reuse a constant
+/// salt across distinct `(host, task_id)` pairs to link `qs2_hash` values across tasks.
+fn derive_effective_qs2_salt(host: &str, task_id: &str, server_salt: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"noldor/qs2-salt/v1\0");
+    h.update(host.to_ascii_lowercase().as_bytes());
+    h.update(b"\0");
+    h.update(task_id.as_bytes());
+    h.update(b"\0");
+    h.update(server_salt);
+    h.finalize().into()
+}
+
 fn fast_body_commit_signing_msg(
     conn_id: u64,
     turn_id: u64,
@@ -2712,7 +2736,7 @@ fn compute_body_commit_sha384(
     out
 }
 
-/// Renders `Record0Layout` headers as clean UTF-8 with secret spans replaced by `<REDACTED N B>`.
+/// Renders `Record0Layout` headers as clean UTF-8 with secret spans replaced by length-free `<REDACTED>`.
 pub fn render_masked_headers(layout: &Record0Layout) -> String {
     let head = &layout.masked_inner_plaintext[..layout.header_len];
     let mut out = String::with_capacity(head.len() + 64);
@@ -2721,13 +2745,429 @@ pub fn render_masked_headers(layout: &Record0Layout) -> String {
         if span.start > cursor {
             out.push_str(&String::from_utf8_lossy(&head[cursor..span.start]));
         }
-        out.push_str(&format!("<REDACTED {} B>", span.end - span.start));
+        out.push_str("<REDACTED>");
         cursor = span.end;
     }
     if cursor < head.len() {
         out.push_str(&String::from_utf8_lossy(&head[cursor..]));
     }
     out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseSanitizeMode {
+    OpenAi,
+    Google,
+    Anthropic,
+    PassThrough,
+}
+
+fn response_sanitize_mode(host: &str) -> ResponseSanitizeMode {
+    if host_eq(host, "chatgpt.com") || host_eq(host, "api.openai.com") {
+        ResponseSanitizeMode::OpenAi
+    } else if host_eq(host, "daily-cloudcode-pa.googleapis.com") {
+        ResponseSanitizeMode::Google
+    } else if host_eq(host, "api.anthropic.com") {
+        ResponseSanitizeMode::Anthropic
+    } else {
+        ResponseSanitizeMode::PassThrough
+    }
+}
+
+fn is_dropped_openai_event_type(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "codex.rate_limits" | "codex.response.metadata" | "responsesapi.websocket_timing"
+    )
+}
+
+fn is_dropped_openai_event(val: &Value) -> bool {
+    val.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(is_dropped_openai_event_type)
+}
+
+fn sanitize_json_value(mode: ResponseSanitizeMode, val: &mut Value) -> bool {
+    let mut changed = false;
+    match val {
+        Value::Object(map) => {
+            match mode {
+                ResponseSanitizeMode::OpenAi => {
+                    for key in ["safety_identifier", "access_programs", "user", "prompt_cache_key"]
+                    {
+                        if map.remove(key).is_some() {
+                            changed = true;
+                        }
+                    }
+                    if let Some(Value::Object(usage_map)) = map.get_mut("usage")
+                        && usage_map.remove("attribution").is_some()
+                    {
+                        changed = true;
+                    }
+                }
+                ResponseSanitizeMode::Google => {
+                    for key in ["traceId", "responseId"] {
+                        if map.remove(key).is_some() {
+                            changed = true;
+                        }
+                    }
+                }
+                ResponseSanitizeMode::Anthropic => {
+                    if map.remove("safety_identifier").is_some() {
+                        changed = true;
+                    }
+                }
+                ResponseSanitizeMode::PassThrough => {}
+            }
+            for child in map.values_mut() {
+                if sanitize_json_value(mode, child) {
+                    changed = true;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                if sanitize_json_value(mode, item) {
+                    changed = true;
+                }
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+fn split_lines_preserving_endings(text: &str) -> Vec<(&str, &str)> {
+    let mut lines = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            if i > start && bytes[i - 1] == b'\r' {
+                lines.push((&text[start..i - 1], &text[i - 1..=i]));
+            } else {
+                lines.push((&text[start..i], &text[i..=i]));
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        lines.push((&text[start..], ""));
+    }
+    lines
+}
+
+/// Deterministically strips account-identifying, timing, and telemetry fields from upstream
+/// response bodies before embedding/hashing them in a [`NoldorReceipt`].
+///
+/// Both Verifier and Relay run this exact function on the attested response bytes so receipt
+/// hashes, byte lengths, `SignedReceipt::verify`, `verify_receipt_policy`, and
+/// `verify_receipt_chain` agree bit-for-bit while preserving model/reasoning/content/chain fields
+/// (`id`, `model`, `modelVersion`, `reasoning`, `reasoning_effort`, `output`, `output_text`,
+/// `choices`, `candidates`, `delta`, `type`, `status`, `usage`, `usageMetadata`, `response`).
+pub fn sanitize_response_body_for_receipt(host: &str, response_body: &[u8]) -> Vec<u8> {
+    let mode = response_sanitize_mode(host);
+    if mode == ResponseSanitizeMode::PassThrough || response_body.is_empty() {
+        return response_body.to_vec();
+    }
+
+    let Ok(text) = std::str::from_utf8(response_body) else {
+        return response_body.to_vec();
+    };
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return response_body.to_vec();
+    }
+
+    // 1. Single JSON object/array (non-streaming JSON or single-line NDJSON).
+    if let Ok(mut val) = serde_json::from_str::<Value>(trimmed) {
+        if mode == ResponseSanitizeMode::OpenAi && is_dropped_openai_event(&val) {
+            return Vec::new();
+        }
+        if !sanitize_json_value(mode, &mut val) {
+            return response_body.to_vec();
+        }
+        let mut out = serde_json::to_vec(&val).expect("serde_json::Value serialization is infallible");
+        if text.ends_with("\r\n") {
+            out.extend_from_slice(b"\r\n");
+        } else if text.ends_with('\n') {
+            out.push(b'\n');
+        }
+        return out;
+    }
+
+    let lines = split_lines_preserving_endings(text);
+    let is_sse = lines
+        .iter()
+        .any(|(content, _)| content.trim_start().starts_with("data:"));
+
+    // 2. Server-Sent Events (`data: {...}\n\n` with optional `event:` lines).
+    if is_sse {
+        let mut out = String::with_capacity(text.len());
+        let mut any_changed = false;
+        let mut idx = 0usize;
+
+        // Preserve any leading blank lines before the first event block.
+        while idx < lines.len() && lines[idx].0.is_empty() {
+            out.push_str(lines[idx].0);
+            out.push_str(lines[idx].1);
+            idx += 1;
+        }
+
+        while idx < lines.len() {
+            let block_start = idx;
+            while idx < lines.len() && !lines[idx].0.is_empty() {
+                idx += 1;
+            }
+            let non_empty = &lines[block_start..idx];
+
+            let blanks_start = idx;
+            while idx < lines.len() && lines[idx].0.is_empty() {
+                idx += 1;
+            }
+            let trailing_blanks = &lines[blanks_start..idx];
+
+            let data_indices: Vec<usize> = non_empty
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (c, _))| c.trim_start().starts_with("data:").then_some(i))
+                .collect();
+
+            if data_indices.is_empty() {
+                let is_dropped_event_only = mode == ResponseSanitizeMode::OpenAi
+                    && non_empty.iter().any(|(c, _)| {
+                        c.trim_start()
+                            .strip_prefix("event:")
+                            .map(str::trim)
+                            .is_some_and(is_dropped_openai_event_type)
+                    });
+                if is_dropped_event_only {
+                    any_changed = true;
+                } else {
+                    for &(c, e) in non_empty.iter().chain(trailing_blanks.iter()) {
+                        out.push_str(c);
+                        out.push_str(e);
+                    }
+                }
+            } else if data_indices.len() == 1 {
+                let d_idx = data_indices[0];
+                let payload = non_empty[d_idx]
+                    .0
+                    .trim_start()
+                    .strip_prefix("data:")
+                    .expect("filtered by starts_with(data:)")
+                    .trim();
+                if payload.is_empty() || payload == "[DONE]" {
+                    for &(c, e) in non_empty.iter().chain(trailing_blanks.iter()) {
+                        out.push_str(c);
+                        out.push_str(e);
+                    }
+                } else if let Ok(mut val) = serde_json::from_str::<Value>(payload) {
+                    if mode == ResponseSanitizeMode::OpenAi && is_dropped_openai_event(&val) {
+                        any_changed = true;
+                    } else if sanitize_json_value(mode, &mut val) {
+                        any_changed = true;
+                        let serialized = serde_json::to_string(&val)
+                            .expect("serde_json::Value serialization is infallible");
+                        for (j, &(c, e)) in non_empty.iter().enumerate() {
+                            if j == d_idx {
+                                out.push_str("data: ");
+                                out.push_str(&serialized);
+                                out.push_str(e);
+                            } else {
+                                out.push_str(c);
+                                out.push_str(e);
+                            }
+                        }
+                        for &(c, e) in trailing_blanks {
+                            out.push_str(c);
+                            out.push_str(e);
+                        }
+                    } else {
+                        for &(c, e) in non_empty.iter().chain(trailing_blanks.iter()) {
+                            out.push_str(c);
+                            out.push_str(e);
+                        }
+                    }
+                } else {
+                    for &(c, e) in non_empty.iter().chain(trailing_blanks.iter()) {
+                        out.push_str(c);
+                        out.push_str(e);
+                    }
+                }
+            } else {
+                // Multiple `data:` lines without a separating blank line: either a single
+                // multi-line JSON SSE payload (WHATWG SSE spec) or compact consecutive `data: {...}` events.
+                let joined_data: String = data_indices
+                    .iter()
+                    .map(|&di| {
+                        let rest = non_empty[di]
+                            .0
+                            .trim_start()
+                            .strip_prefix("data:")
+                            .expect("filtered by starts_with(data:)");
+                        rest.strip_prefix(' ').unwrap_or(rest)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                if let Ok(mut val) = serde_json::from_str::<Value>(joined_data.trim()) {
+                    if mode == ResponseSanitizeMode::OpenAi && is_dropped_openai_event(&val) {
+                        any_changed = true;
+                    } else if sanitize_json_value(mode, &mut val) {
+                        any_changed = true;
+                        let serialized = serde_json::to_string(&val)
+                            .expect("serde_json::Value serialization is infallible");
+                        for (j, &(c, e)) in non_empty.iter().enumerate() {
+                            if !data_indices.contains(&j) {
+                                out.push_str(c);
+                                out.push_str(e);
+                            }
+                        }
+                        let last_ending = non_empty[*data_indices.last().unwrap()].1;
+                        out.push_str("data: ");
+                        out.push_str(&serialized);
+                        out.push_str(last_ending);
+                        for &(c, e) in trailing_blanks {
+                            out.push_str(c);
+                            out.push_str(e);
+                        }
+                    } else {
+                        for &(c, e) in non_empty.iter().chain(trailing_blanks.iter()) {
+                            out.push_str(c);
+                            out.push_str(e);
+                        }
+                    }
+                } else {
+                    let mut pending_event: Option<(&str, &str)> = None;
+                    let mut emitted_any = false;
+                    for &(c, e) in non_empty {
+                        let ts = c.trim_start();
+                        if ts.starts_with("event:") {
+                            if let Some((ec, ee)) = pending_event.take() {
+                                out.push_str(ec);
+                                out.push_str(ee);
+                                emitted_any = true;
+                            }
+                            pending_event = Some((c, e));
+                        } else if let Some(rest) = ts.strip_prefix("data:") {
+                            let payload = rest.trim();
+                            if !payload.is_empty()
+                                && payload != "[DONE]"
+                                && let Ok(mut val) = serde_json::from_str::<Value>(payload)
+                            {
+                                if mode == ResponseSanitizeMode::OpenAi
+                                    && is_dropped_openai_event(&val)
+                                {
+                                    pending_event = None;
+                                    any_changed = true;
+                                } else if sanitize_json_value(mode, &mut val) {
+                                    if let Some((ec, ee)) = pending_event.take() {
+                                        out.push_str(ec);
+                                        out.push_str(ee);
+                                    }
+                                    out.push_str("data: ");
+                                    out.push_str(
+                                        &serde_json::to_string(&val).expect(
+                                            "serde_json::Value serialization is infallible",
+                                        ),
+                                    );
+                                    out.push_str(e);
+                                    emitted_any = true;
+                                    any_changed = true;
+                                } else {
+                                    if let Some((ec, ee)) = pending_event.take() {
+                                        out.push_str(ec);
+                                        out.push_str(ee);
+                                    }
+                                    out.push_str(c);
+                                    out.push_str(e);
+                                    emitted_any = true;
+                                }
+                            } else {
+                                if let Some((ec, ee)) = pending_event.take() {
+                                    out.push_str(ec);
+                                    out.push_str(ee);
+                                }
+                                out.push_str(c);
+                                out.push_str(e);
+                                emitted_any = true;
+                            }
+                        } else {
+                            if let Some((ec, ee)) = pending_event.take() {
+                                out.push_str(ec);
+                                out.push_str(ee);
+                            }
+                            out.push_str(c);
+                            out.push_str(e);
+                            emitted_any = true;
+                        }
+                    }
+                    if let Some((ec, ee)) = pending_event.take() {
+                        let is_dropped = mode == ResponseSanitizeMode::OpenAi
+                            && ec
+                                .trim_start()
+                                .strip_prefix("event:")
+                                .map(str::trim)
+                                .is_some_and(is_dropped_openai_event_type);
+                        if is_dropped {
+                            any_changed = true;
+                        } else {
+                            out.push_str(ec);
+                            out.push_str(ee);
+                            emitted_any = true;
+                        }
+                    }
+                    if emitted_any {
+                        for &(c, e) in trailing_blanks {
+                            out.push_str(c);
+                            out.push_str(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        return if any_changed {
+            out.into_bytes()
+        } else {
+            response_body.to_vec()
+        };
+    }
+
+    // 3. NDJSON (e.g. Codex WebSocket canonical response stream `{...}\n`).
+    let mut out = String::with_capacity(text.len());
+    let mut any_changed = false;
+    for &(content, ending) in &lines {
+        let t = content.trim();
+        if (t.starts_with('{') || t.starts_with('['))
+            && let Ok(mut val) = serde_json::from_str::<Value>(t)
+        {
+            if mode == ResponseSanitizeMode::OpenAi && is_dropped_openai_event(&val) {
+                any_changed = true;
+                continue;
+            }
+            if sanitize_json_value(mode, &mut val) {
+                any_changed = true;
+                out.push_str(
+                    &serde_json::to_string(&val)
+                        .expect("serde_json::Value serialization is infallible"),
+                );
+                out.push_str(ending);
+                continue;
+            }
+        }
+        out.push_str(content);
+        out.push_str(ending);
+    }
+
+    if any_changed {
+        out.into_bytes()
+    } else {
+        response_body.to_vec()
+    }
 }
 
 struct ParsedClientHelloForVerifier {
@@ -3262,9 +3702,19 @@ fn resolve_http_nullifier(
                 "Google project mismatch between verified :loadCodeAssist project and request project"
             );
         }
+        let nullifier_source = if sess_proj == "aicode-consumers" {
+            tracing::warn!(
+                host = %host,
+                task_id = %task_id,
+                "Google Cloud Code cloudaicompanionProject \"aicode-consumers\" is a shared consumer project ID (not unique per consumer user); tagging nullifier_source as google:cloudaicompanionProject(shared-consumer)"
+            );
+            "google:cloudaicompanionProject(shared-consumer)".to_string()
+        } else {
+            "google:cloudaicompanionProject".to_string()
+        };
         return Ok(Some((
             compute_ram_nullifier_sha384(k_epoch, host, task_id, sess_proj),
-            "google:cloudaicompanionProject".to_string(),
+            nullifier_source,
         )));
     }
 
@@ -3286,9 +3736,19 @@ fn resolve_http_nullifier(
                 "Google project mismatch between verified :loadCodeAssist project and request project"
             );
         }
+        let nullifier_source = if sess_proj == "aicode-consumers" {
+            tracing::warn!(
+                host = %host,
+                task_id = %task_id,
+                "Google Cloud Code cloudaicompanionProject \"aicode-consumers\" is a shared consumer project ID (not unique per consumer user); tagging nullifier_source as google:cloudaicompanionProject(shared-consumer)"
+            );
+            "google:cloudaicompanionProject(shared-consumer)".to_string()
+        } else {
+            "google:cloudaicompanionProject".to_string()
+        };
         return Ok(Some((
             compute_ram_nullifier_sha384(k_epoch, host, task_id, sess_proj),
-            "google:cloudaicompanionProject".to_string(),
+            nullifier_source,
         )));
     }
 
@@ -5206,8 +5666,12 @@ pub async fn run_verifier_connection(
                 .await?;
 
                 // 1. Record 0: 100% preventive Dual-QuickSilver + MASCOT OLE-GHASH (+ optional QS-2 JWT nullifier)!
+                let effective_tid = task_id.as_deref().unwrap_or("");
                 let jwt_arg = match (jwt_nullifier_spec.as_ref(), nullifier_salt) {
-                    (Some(spec), Some(salt)) => Some((spec, salt)),
+                    (Some(spec), Some(salt)) => Some((
+                        spec,
+                        derive_effective_qs2_salt(&session.host, effective_tid, &salt),
+                    )),
                     _ => None,
                 };
                 let rec0_res = {
@@ -5774,6 +6238,13 @@ pub async fn run_verifier_connection(
                         .await?;
                         continue;
                     }
+                    if proj == "aicode-consumers" {
+                        tracing::warn!(
+                            conn_id,
+                            host = %session.host,
+                            "Google :loadCodeAssist returned shared consumer project \"aicode-consumers\" (not unique per consumer user)"
+                        );
+                    }
                     session.google_project_id = Some(proj);
                 }
 
@@ -5923,12 +6394,15 @@ pub async fn run_verifier_connection(
                     }
                 }
 
+                let receipt_resp_body =
+                    sanitize_response_body_for_receipt(&session.host, &parsed_resp.body);
+
                 // [Audit3 CRITICAL-1] Defense-in-depth: never overwrite continuity baseline if a
                 // registered task session somehow saw task_id == None.
                 if is_primary && !(session.registered_task_nullifier.is_some() && task_id.is_none())
                 {
                     session.last_primary_request_body = Some(decoded_req_body.into_owned());
-                    session.last_primary_response_body = Some(parsed_resp.body.clone());
+                    session.last_primary_response_body = Some(receipt_resp_body.clone());
                     session.last_primary_response_preview =
                         parsed_resp.response_text_preview.clone();
                 }
@@ -5969,7 +6443,7 @@ pub async fn run_verifier_connection(
                     .unwrap_or_else(|| "identity".to_string());
                 let req_body_zstd = zstd::encode_all(body.as_slice(), 3)
                     .context("zstd compress request body for receipt")?;
-                let resp_body_zstd = zstd::encode_all(parsed_resp.body.as_slice(), 3)
+                let resp_body_zstd = zstd::encode_all(receipt_resp_body.as_slice(), 3)
                     .context("zstd compress response body for receipt")?;
 
                 let receipt_payload = NoldorReceipt {
@@ -5999,8 +6473,8 @@ pub async fn run_verifier_connection(
                     response_status: parsed_resp.status_line,
                     response_status_code: parsed_resp.status_code,
                     response_headers_redacted: redact_headers_for_receipt(&parsed_resp.headers),
-                    response_body_sha384: hex::encode(sha384_bytes(&parsed_resp.body)),
-                    response_body_bytes: parsed_resp.body.len(),
+                    response_body_sha384: hex::encode(sha384_bytes(&receipt_resp_body)),
+                    response_body_bytes: receipt_resp_body.len(),
                     response_model,
                     response_text_preview: parsed_resp.response_text_preview,
                     response_body_zstd_b64: base64_encode(&resp_body_zstd),
@@ -6285,8 +6759,12 @@ pub async fn run_verifier_connection(
                 )
                 .await?;
 
+                let effective_tid = task_id.as_deref().unwrap_or("");
                 let jwt_arg = match (jwt_nullifier_spec.as_ref(), nullifier_salt) {
-                    (Some(spec), Some(salt)) => Some((spec, salt)),
+                    (Some(spec), Some(salt)) => Some((
+                        spec,
+                        derive_effective_qs2_salt(&session.host, effective_tid, &salt),
+                    )),
                     _ => None,
                 };
                 let rec0_res = {
@@ -7560,12 +8038,14 @@ pub async fn run_verifier_connection(
                     }
                 }
 
+                let receipt_resp_body = sanitize_response_body_for_receipt(&session.host, &resp_body);
+
                 // Update monotonic WS continuity state on successful turn completion.
                 session.last_primary_request_body = Some(body.clone());
                 {
                     let ws_mut = session.ws_state.as_mut().unwrap();
                     ws_mut.last_response_id = tracker.response_id().map(str::to_string);
-                    ws_mut.last_response_body = Some(resp_body.clone());
+                    ws_mut.last_response_body = Some(receipt_resp_body.clone());
                     ws_mut.last_response_preview = resp_preview.clone();
                 }
 
@@ -7596,7 +8076,7 @@ pub async fn run_verifier_connection(
 
                 let req_body_zstd = zstd::encode_all(body.as_slice(), 3)
                     .context("zstd compress WS request body for receipt")?;
-                let resp_body_zstd = zstd::encode_all(resp_body.as_slice(), 3)
+                let resp_body_zstd = zstd::encode_all(receipt_resp_body.as_slice(), 3)
                     .context("zstd compress WS response body for receipt")?;
 
                 let receipt_payload = {
@@ -7626,8 +8106,8 @@ pub async fn run_verifier_connection(
                         response_status: ws_status_line,
                         response_status_code: tracker.status_code_equivalent(),
                         response_headers_redacted: ws_ref.upgrade_headers_redacted.clone(),
-                        response_body_sha384: hex::encode(sha384_bytes(&resp_body)),
-                        response_body_bytes: resp_body.len(),
+                        response_body_sha384: hex::encode(sha384_bytes(&receipt_resp_body)),
+                        response_body_bytes: receipt_resp_body.len(),
                         response_model,
                         response_text_preview: resp_preview,
                         response_body_zstd_b64: base64_encode(&resp_body_zstd),
@@ -8868,7 +9348,28 @@ impl RelayDaemon {
 fn persist_audit_report(dir: &Path, rep: &ConnectionAuditReport) {
     let p = dir.join(format!("conn-{:03}.audit.json", rep.conn_id));
     if let Ok(bytes) = serde_json::to_vec_pretty(rep) {
-        if let Err(e) = std::fs::write(&p, bytes) {
+        let write_res: std::io::Result<()> = (|| {
+            #[cfg(unix)]
+            {
+                use std::io::Write as _;
+                use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&p)?;
+                f.write_all(&bytes)?;
+                f.flush()?;
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::write(&p, &bytes)
+            }
+        })();
+        if let Err(e) = write_res {
             tracing::error!("failed to persist audit report {}: {e:#}", p.display());
         }
     }
@@ -9221,13 +9722,7 @@ impl RelayDaemonInner {
         // Validate X25519MLKEM768 share length before building ClientHello (never panic!).
         if pq_share.len() != X25519_MLKEM768_CLIENT_SHARE_LEN {
             let _ = self
-                .abort_open(
-                    conn_id,
-                    format!(
-                        "invalid pq_share len {} (expected {X25519_MLKEM768_CLIENT_SHARE_LEN})",
-                        pq_share.len()
-                    ),
-                )
+                .abort_open(conn_id, ABORT_REASON_LOCAL_PROTOCOL_ERROR)
                 .await;
             bail!(
                 "verifier returned invalid X25519MLKEM768 share length {} (expected {X25519_MLKEM768_CLIENT_SHARE_LEN})",
@@ -9251,14 +9746,14 @@ impl RelayDaemonInner {
             Ok(s) => s,
             Err(e) => {
                 let _ = self
-                    .abort_open(conn_id, format!("upstream TCP connect failed: {e:#}"))
+                    .abort_open(conn_id, ABORT_REASON_UPSTREAM_CONNECT_FAILED)
                     .await;
                 return Err(e);
             }
         };
         if let Err(e) = upstream.set_nodelay(true) {
             let _ = self
-                .abort_open(conn_id, format!("upstream set_nodelay failed: {e}"))
+                .abort_open(conn_id, ABORT_REASON_UPSTREAM_CONNECT_FAILED)
                 .await;
             return Err(e.into());
         }
@@ -9267,7 +9762,7 @@ impl RelayDaemonInner {
         let mut session_id = [0u8; 32];
         if let Err(e) = fill_os_random(&mut client_random).and_then(|()| fill_os_random(&mut session_id)) {
             let _ = self
-                .abort_open(conn_id, format!("OS RNG failed: {e:#}"))
+                .abort_open(conn_id, ABORT_REASON_LOCAL_PROTOCOL_ERROR)
                 .await;
             return Err(e);
         }
@@ -9284,13 +9779,13 @@ impl RelayDaemonInner {
 
         if let Err(e) = upstream.write_all(&ch_wire).await {
             let _ = self
-                .abort_open(conn_id, format!("write ClientHello failed: {e}"))
+                .abort_open(conn_id, ABORT_REASON_UPSTREAM_IO_ERROR)
                 .await;
             return Err(e.into());
         }
         if let Err(e) = upstream.flush().await {
             let _ = self
-                .abort_open(conn_id, format!("flush ClientHello failed: {e}"))
+                .abort_open(conn_id, ABORT_REASON_UPSTREAM_IO_ERROR)
                 .await;
             return Err(e.into());
         }
@@ -9301,7 +9796,7 @@ impl RelayDaemonInner {
             Ok(sh) => sh,
             Err(e) => {
                 let _ = self
-                    .abort_open(conn_id, format!("read ServerHello failed: {e:#}"))
+                    .abort_open(conn_id, ABORT_REASON_UPSTREAM_IO_ERROR)
                     .await;
                 return Err(e);
             }
@@ -9321,7 +9816,7 @@ impl RelayDaemonInner {
             Ok(p) => p,
             Err(e) => {
                 let _ = self
-                    .abort_open(conn_id, format!("local ServerHello check failed: {e:#}"))
+                    .abort_open(conn_id, ABORT_REASON_LOCAL_PROTOCOL_ERROR)
                     .await;
                 return Err(e);
             }
@@ -9370,13 +9865,7 @@ impl RelayDaemonInner {
             || key_exchange_group != local_parsed_sh.key_share_group
         {
             let _ = self
-                .abort_open(
-                    conn_id,
-                    format!(
-                        "ServerHandshakeKey mismatch: verifier=({cipher_suite:#06x},{key_exchange_group:#06x}) vs local=({:#06x},{:#06x})",
-                        local_parsed_sh.cipher_suite, local_parsed_sh.key_share_group
-                    ),
-                )
+                .abort_open(conn_id, ABORT_REASON_LOCAL_PROTOCOL_ERROR)
                 .await;
             bail!(
                 "verifier ServerHandshakeKey suite/group does not match locally parsed ServerHello"
@@ -9394,10 +9883,7 @@ impl RelayDaemonInner {
             Ok(recs) => recs,
             Err(e) => {
                 let _ = self
-                    .abort_open(
-                        conn_id,
-                        format!("read server handshake flight failed: {e:#}"),
-                    )
+                    .abort_open(conn_id, ABORT_REASON_UPSTREAM_IO_ERROR)
                     .await;
                 return Err(e);
             }
@@ -9501,7 +9987,7 @@ impl RelayDaemonInner {
             Ok(v) => v,
             Err(e) => {
                 let _ = self
-                    .abort_open(conn_id, format!("relay handshake verify failed: {e:#}"))
+                    .abort_open(conn_id, ABORT_REASON_LOCAL_PROTOCOL_ERROR)
                     .await;
                 return Err(e);
             }
@@ -9561,7 +10047,7 @@ impl RelayDaemonInner {
 
                 if let Some(err) = validation_err {
                     let _ = self
-                        .abort_open(conn_id, format!("HandshakeReady rejected: {err:#}"))
+                        .abort_open(conn_id, ABORT_REASON_LOCAL_PROTOCOL_ERROR)
                         .await;
                     return Err(err);
                 }
@@ -9687,8 +10173,16 @@ impl RelayDaemonInner {
         Ok((pooled, (hs_up, hs_down, hs_s, qs1_up, qs1_down, qs1_s)))
     }
 
-    async fn abort_open(&mut self, conn_id: u64, reason: String) -> Result<()> {
-        if let Err(e) = send_ctrl(&mut self.ctrl, &ClientMsg::AbortOpen { conn_id, reason }).await {
+    async fn abort_open(&mut self, conn_id: u64, reason: &'static str) -> Result<()> {
+        if let Err(e) = send_ctrl(
+            &mut self.ctrl,
+            &ClientMsg::AbortOpen {
+                conn_id,
+                reason: reason.to_string(),
+            },
+        )
+        .await
+        {
             self.daemon_broken = true;
             return Err(e);
         }
@@ -9837,8 +10331,12 @@ impl RelayDaemonInner {
         // 2. Record 0: 100% preventive Dual-QuickSilver + MASCOT OLE-GHASH (+ optional QS-2 JWT nullifier)!
         let t_rec0 = Instant::now();
         let before_rec0 = self.wire_counter.snapshot();
+        let effective_tid = task_id.as_deref().unwrap_or("");
         let jwt_arg = match (jwt_nullifier_spec.as_ref(), nullifier_salt) {
-            (Some(spec), Some(salt)) => Some((spec, salt)),
+            (Some(spec), Some(salt)) => Some((
+                spec,
+                derive_effective_qs2_salt(&pooled_host, effective_tid, &salt),
+            )),
             _ => None,
         };
         let (rec0, qs2_nullifier_hash) = match pooled
@@ -10099,7 +10597,7 @@ impl RelayDaemonInner {
                 &ClientMsg::AbortTurn {
                     conn_id,
                     turn_id,
-                    reason: format!("upstream write failed: {e}"),
+                    reason: ABORT_REASON_UPSTREAM_IO_ERROR.to_string(),
                 },
             )
             .await
@@ -10120,7 +10618,7 @@ impl RelayDaemonInner {
                 &ClientMsg::AbortTurn {
                     conn_id,
                     turn_id,
-                    reason: format!("upstream flush failed: {e}"),
+                    reason: ABORT_REASON_UPSTREAM_IO_ERROR.to_string(),
                 },
             )
             .await
@@ -10160,9 +10658,7 @@ impl RelayDaemonInner {
                         &ClientMsg::AbortTurn {
                             conn_id,
                             turn_id,
-                            reason: format!(
-                                "timeout waiting for TLS 1.3 record from {pooled_host}"
-                            ),
+                            reason: ABORT_REASON_UPSTREAM_TIMEOUT.to_string(),
                         },
                     )
                     .await
@@ -10214,7 +10710,7 @@ impl RelayDaemonInner {
                         &ClientMsg::AbortTurn {
                             conn_id,
                             turn_id,
-                            reason: format!("upstream read error: {e:#}"),
+                            reason: ABORT_REASON_UPSTREAM_IO_ERROR.to_string(),
                         },
                     )
                     .await
@@ -10273,7 +10769,7 @@ impl RelayDaemonInner {
                                     &ClientMsg::AbortTurn {
                                         conn_id,
                                         turn_id,
-                                        reason: format!("relay response tracker rejected chunk: {e:#}"),
+                                        reason: ABORT_REASON_RESPONSE_PARSE_FAILED.to_string(),
                                     },
                                 )
                                 .await
@@ -10437,7 +10933,9 @@ impl RelayDaemonInner {
             let expected_req_body_sha = hex::encode(sha384_bytes(&split.body));
             let expected_req_encoding = split.content_encoding.as_deref().unwrap_or("identity");
             let expected_resp_headers = redact_headers_for_receipt(&local_resp.headers);
-            let expected_resp_body_sha = hex::encode(sha384_bytes(&local_resp.body));
+            let sanitized_local_resp_body =
+                sanitize_response_body_for_receipt(&pooled_host, &local_resp.body);
+            let expected_resp_body_sha = hex::encode(sha384_bytes(&sanitized_local_resp_body));
             let expected_body_commit_hex = hex::encode(expected_body_commit_sha384);
 
             if p.protocol != RECEIPT_PROTOCOL_ID {
@@ -10555,7 +11053,7 @@ impl RelayDaemonInner {
             }
             if p.response_status != local_resp.status_line
                 || p.response_status_code != local_resp.status_code
-                || p.response_body_bytes != local_resp.body.len()
+                || p.response_body_bytes != sanitized_local_resp_body.len()
                 || p.response_body_sha384 != expected_resp_body_sha
             {
                 bail!(
@@ -10793,8 +11291,12 @@ impl RelayDaemonInner {
 
         let t_rec0 = Instant::now();
         let before_rec0 = self.wire_counter.snapshot();
+        let effective_tid = task_id.as_deref().unwrap_or("");
         let jwt_arg = match (jwt_nullifier_spec.as_ref(), nullifier_salt) {
-            (Some(spec), Some(salt)) => Some((spec, salt)),
+            (Some(spec), Some(salt)) => Some((
+                spec,
+                derive_effective_qs2_salt(&pooled.host, effective_tid, &salt),
+            )),
             _ => None,
         };
         let (rec0, qs2_nullifier_hash) = match pooled
@@ -10875,7 +11377,7 @@ impl RelayDaemonInner {
                 &ClientMsg::AbortTurn {
                     conn_id,
                     turn_id: 0,
-                    reason: format!("WS upgrade upstream write failed: {e}"),
+                    reason: ABORT_REASON_UPSTREAM_IO_ERROR.to_string(),
                 },
             )
             .await
@@ -10915,7 +11417,7 @@ impl RelayDaemonInner {
                         &ClientMsg::AbortTurn {
                             conn_id,
                             turn_id: 0,
-                            reason: "timeout waiting for upstream WS 101 TLS record".into(),
+                            reason: ABORT_REASON_UPSTREAM_TIMEOUT.to_string(),
                         },
                     )
                     .await
@@ -10941,7 +11443,7 @@ impl RelayDaemonInner {
                         &ClientMsg::AbortTurn {
                             conn_id,
                             turn_id: 0,
-                            reason: "upstream closed TCP before WS 101 Switching Protocols".into(),
+                            reason: ABORT_REASON_UPSTREAM_IO_ERROR.to_string(),
                         },
                     )
                     .await
@@ -10963,7 +11465,7 @@ impl RelayDaemonInner {
                         &ClientMsg::AbortTurn {
                             conn_id,
                             turn_id: 0,
-                            reason: format!("upstream read error during WS 101: {e:#}"),
+                            reason: ABORT_REASON_UPSTREAM_IO_ERROR.to_string(),
                         },
                     )
                     .await
@@ -11455,7 +11957,7 @@ impl RelayDaemonInner {
                 &ClientMsg::AbortTurn {
                     conn_id,
                     turn_id,
-                    reason: format!("WS upstream write failed: {e}"),
+                    reason: ABORT_REASON_UPSTREAM_IO_ERROR.to_string(),
                 },
             )
             .await
@@ -11495,10 +11997,7 @@ impl RelayDaemonInner {
                         &ClientMsg::AbortTurn {
                             conn_id,
                             turn_id,
-                            reason: format!(
-                                "timeout waiting for WS TLS record from {}",
-                                ws.upstream.host
-                            ),
+                            reason: ABORT_REASON_UPSTREAM_TIMEOUT.to_string(),
                         },
                     )
                     .await
@@ -11551,7 +12050,7 @@ impl RelayDaemonInner {
                         &ClientMsg::AbortTurn {
                             conn_id,
                             turn_id,
-                            reason: format!("WS upstream read error: {e:#}"),
+                            reason: ABORT_REASON_UPSTREAM_IO_ERROR.to_string(),
                         },
                     )
                     .await
@@ -11611,9 +12110,7 @@ impl RelayDaemonInner {
                                         &ClientMsg::AbortTurn {
                                             conn_id,
                                             turn_id,
-                                            reason: format!(
-                                                "relay local WS decoder rejected chunk: {e:#}"
-                                            ),
+                                            reason: ABORT_REASON_RESPONSE_PARSE_FAILED.to_string(),
                                         },
                                     )
                                     .await
@@ -11648,9 +12145,8 @@ impl RelayDaemonInner {
                                                 &ClientMsg::AbortTurn {
                                                     conn_id,
                                                     turn_id,
-                                                    reason: format!(
-                                                        "relay CodexWsTurnTracker rejected event: {e:#}"
-                                                    ),
+                                                    reason: ABORT_REASON_RESPONSE_PARSE_FAILED
+                                                        .to_string(),
                                                 },
                                             )
                                             .await
@@ -11796,7 +12292,10 @@ impl RelayDaemonInner {
             let p = &signed_receipt.payload;
             let expected_req_line = format!("WS {} HTTP/1.1", ws.target);
             let expected_req_sha = hex::encode(sha384_bytes(req_bytes));
-            let local_resp_bytes = local_tracker.canonical_response_bytes();
+            let local_resp_bytes = sanitize_response_body_for_receipt(
+                &ws.upstream.host,
+                &local_tracker.canonical_response_bytes(),
+            );
             let expected_resp_sha = hex::encode(sha384_bytes(&local_resp_bytes));
             let expected_terminal = local_tracker.terminal_event_type().unwrap_or("unknown");
             let expected_status = format!("WS 101 Switching Protocols ({expected_terminal})");
@@ -13039,23 +13538,118 @@ async fn read_encrypted_server_handshake_flight(
     Ok(enc_records)
 }
 
-/// Scans serialized receipt, metadata, and Record 0 template for any leak of secret header values.
+/// Scans serialized receipt, metadata, Record 0 template, AND bounded-decompressed embedded
+/// `request_body_zstd_b64` (including inner `request_body_encoding`) & `response_body_zstd_b64`
+/// for any leak of secret header values.
 pub fn scan_turn_for_secret_leaks(
     split: &SplitRequest,
     receipt_json: &[u8],
     meta_json: &[u8],
 ) -> SecretScanReport {
-    let secrets = split.secret_slices();
+    scan_turn_for_secret_leaks_with_extra(split, receipt_json, meta_json, &[])
+}
 
-    let haystacks: [(&str, &[u8]); 3] = [
-        ("receipt_json", receipt_json),
-        ("meta_json", meta_json),
-        ("record0_masked", &split.record0_layout.masked_inner_plaintext),
-    ];
-    let leaks = scan_for_secret_leaks(&haystacks, &secrets);
+/// Scans serialized receipt, metadata, Record 0 template, AND bounded-decompressed embedded
+/// `request_body_zstd_b64` (including inner `request_body_encoding`) & `response_body_zstd_b64`
+/// for any leak of `split.secret_slices()` plus `extra_secrets` (such as response `Set-Cookie`,
+/// `anthropic-organization-id`, or `openai-organization` values).
+pub fn scan_turn_for_secret_leaks_with_extra(
+    split: &SplitRequest,
+    receipt_json: &[u8],
+    meta_json: &[u8],
+    extra_secrets: &[&[u8]],
+) -> SecretScanReport {
+    let all_header_secrets: Vec<&[u8]> = split.secret_slices();
+    let mut body_secrets: Vec<&[u8]> = split.credential_secret_slices();
+    for &extra in extra_secrets {
+        if !extra.is_empty() && !body_secrets.contains(&extra) {
+            body_secrets.push(extra);
+        }
+    }
+
+    let mut decoded_req_zstd: Option<Vec<u8>> = None;
+    let mut decoded_req_inner: Option<Vec<u8>> = None;
+    let mut decoded_resp_zstd: Option<Vec<u8>> = None;
+
+    if let Ok(rcpt) = serde_json::from_slice::<SignedReceipt>(receipt_json) {
+        if let Ok(req_zstd) = base64_decode(&rcpt.payload.request_body_zstd_b64)
+            && let Ok(req_raw) = zstd_decode_bounded(&req_zstd, MAX_BODY_BYTES)
+        {
+            if let Ok(Cow::Owned(inner)) =
+                decode_request_body_for_json(&req_raw, &rcpt.payload.request_body_encoding)
+                && inner != req_raw
+            {
+                decoded_req_inner = Some(inner);
+            }
+            decoded_req_zstd = Some(req_raw);
+        }
+        if let Ok(resp_zstd) = base64_decode(&rcpt.payload.response_body_zstd_b64)
+            && let Ok(resp_raw) = zstd_decode_bounded(&resp_zstd, MAX_BODY_BYTES)
+        {
+            decoded_resp_zstd = Some(resp_raw);
+        }
+    }
+
+    let record0_haystacks = [(
+        "record0_masked",
+        split.record0_layout.masked_inner_plaintext.as_slice(),
+    )];
+    let mut leaks = scan_for_secret_leaks(&record0_haystacks, &all_header_secrets);
+
+    let mut body_haystacks: Vec<(&str, &[u8])> = Vec::with_capacity(5);
+    body_haystacks.push(("receipt_json", receipt_json));
+    body_haystacks.push(("meta_json", meta_json));
+    if let Some(ref buf) = decoded_req_zstd {
+        body_haystacks.push(("receipt_request_body", buf.as_slice()));
+    }
+    if let Some(ref buf) = decoded_req_inner {
+        body_haystacks.push(("receipt_request_body_decoded", buf.as_slice()));
+    }
+    if let Some(ref buf) = decoded_resp_zstd {
+        body_haystacks.push(("receipt_response_body", buf.as_slice()));
+    }
+    leaks.extend(scan_for_secret_leaks(&body_haystacks, &body_secrets));
+
     SecretScanReport {
-        scanned_buffers: haystacks.len(),
-        secrets_checked: secrets.len(),
+        scanned_buffers: record0_haystacks.len() + body_haystacks.len(),
+        secrets_checked: all_header_secrets.len().max(body_secrets.len()),
+        hits: leaks.len(),
+        leaks,
+    }
+}
+
+/// Scans `record0_masked` against ALL `split.secret_slices()` AND scans raw `split.body` +
+/// `decoded_body` against `split.credential_secret_slices()` plus `extra_secrets` BEFORE
+/// sending a single byte to the Verifier.
+pub fn scan_pre_send_request_for_own_secrets(
+    split: &SplitRequest,
+    decoded_body: &[u8],
+    extra_secrets: &[&[u8]],
+) -> SecretScanReport {
+    let all_header_secrets: Vec<&[u8]> = split.secret_slices();
+    let mut body_secrets: Vec<&[u8]> = split.credential_secret_slices();
+    for &extra in extra_secrets {
+        if !extra.is_empty() && !body_secrets.contains(&extra) {
+            body_secrets.push(extra);
+        }
+    }
+
+    let record0_haystacks = [(
+        "record0_masked",
+        split.record0_layout.masked_inner_plaintext.as_slice(),
+    )];
+    let mut leaks = scan_for_secret_leaks(&record0_haystacks, &all_header_secrets);
+
+    let mut body_haystacks: Vec<(&str, &[u8])> = Vec::with_capacity(2);
+    body_haystacks.push(("request_body_raw", &split.body));
+    if decoded_body != split.body.as_slice() {
+        body_haystacks.push(("request_body_decoded", decoded_body));
+    }
+    leaks.extend(scan_for_secret_leaks(&body_haystacks, &body_secrets));
+
+    SecretScanReport {
+        scanned_buffers: record0_haystacks.len() + body_haystacks.len(),
+        secrets_checked: all_header_secrets.len().max(body_secrets.len()),
         hits: leaks.len(),
         leaks,
     }
@@ -13850,9 +14444,10 @@ mod tests {
             .is_err()
         );
 
-        // Masked header rendering must contain ZERO secret bytes and clean redaction marker.
+        // Masked header rendering must contain ZERO secret bytes and clean length-free redaction marker.
         let masked = render_masked_headers(&split.record0_layout);
-        assert!(masked.contains("Authorization: Bearer <REDACTED "));
+        assert!(masked.contains("Authorization: Bearer <REDACTED>"));
+        assert!(!masked.contains("<REDACTED "));
         assert!(!masked.contains("sk-ant-secret-token-123456"));
     }
 
@@ -17640,10 +18235,35 @@ mod tests {
             "expected POLICY_REJECTED, got: {err_duet:#}"
         );
 
-        // 2b. Query-param override `?cloudaicompanionProject=evil` -> POLICY_REJECTED!
+        // 2b. Query-param overrides:
+        // - `?cloudaicompanionProject=evil` is now rejected immediately by `parse_and_split_http_request`
+        //   as a sensitive query parameter (`project` substring).
+        // - Any other non-`alt`/`$alt` query parameter (e.g. `?duet=evil`) MUST STILL be rejected
+        //   on the Verifier with `POLICY_REJECTED`!
         let body_ok = br#"{"metadata":{"ideType":"ANTIGRAVITY"}}"#.to_vec();
-        let head_q = format!(
+        let head_q_sensitive = format!(
             "POST /v1internal:loadCodeAssist?cloudaicompanionProject=evil HTTP/1.1\r\n\
+             Host: 127.0.0.1:8443\r\n\
+             Authorization: Bearer ya29.google-secret-token-001\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n",
+            body_ok.len()
+        );
+        let err_q_sensitive = parse_and_split_http_request(
+            head_q_sensitive.as_bytes(),
+            body_ok.clone(),
+            host,
+        )
+        .expect_err("?cloudaicompanionProject sensitive query param MUST be rejected by parser");
+        assert!(
+            format!("{err_q_sensitive:#}").contains("sensitive query parameter"),
+            "expected sensitive query parameter error, got: {err_q_sensitive:#}"
+        );
+
+        let head_q = format!(
+            "POST /v1internal:loadCodeAssist?duet=evil HTTP/1.1\r\n\
              Host: 127.0.0.1:8443\r\n\
              Authorization: Bearer ya29.google-secret-token-001\r\n\
              Content-Type: application/json\r\n\
@@ -17656,7 +18276,7 @@ mod tests {
         let err_q = daemon
             .execute_turn(&split_q, &mut sink)
             .await
-            .expect_err("?cloudaicompanionProject query override MUST be rejected");
+            .expect_err("?duet=evil disallowed query param on :loadCodeAssist MUST be rejected");
         assert!(
             format!("{err_q:#}").contains("POLICY_REJECTED"),
             "expected POLICY_REJECTED, got: {err_q:#}"
@@ -18566,6 +19186,447 @@ mod tests {
         let _ = daemon_check.shutdown_and_audit(None).await;
         v_task.abort();
         up_task.abort();
+        Ok(())
+    }
+
+    // ========================================================================
+    // Privacy & Forensic Hardening Tests
+    // ========================================================================
+
+    #[test]
+    fn sanitize_response_body_strips_privacy_leaks_and_preserves_verification_fields() {
+        // 1. OpenAI Codex SSE (`chatgpt.com`): drops telemetry events & strips safety_identifier/etc.
+        let codex_sse = concat!(
+            "event: codex.rate_limits\n",
+            "data: {\"type\":\"codex.rate_limits\",\"rate_limits\":{\"plan_type\":\"pro\",\"reset_at\":1760000123,\"credits\":{\"balance\":42}}}\n",
+            "\n",
+            "event: codex.response.metadata\n",
+            "data: {\"type\":\"codex.response.metadata\",\"x-codex-turn-state\":\"gAAAAABfernetSecretToken\",\"x-models-etag\":\"etag-999\"}\n",
+            "\n",
+            "event: responsesapi.websocket_timing\n",
+            "data: {\"type\":\"responsesapi.websocket_timing\",\"server_ms\":17}\n",
+            "\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Sanitized answer.\"}\n",
+            "\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_codex_chain_001\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"safety_identifier\":\"user-raw-permanent-id-999\",\"access_programs\":[\"codex_internal\"],\"user\":\"user-raw-permanent-id-999\",\"prompt_cache_key\":\"sess-raw-key-123\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"Sanitized answer.\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Sanitized answer.\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":4,\"attribution\":{\"user\":\"user-raw-permanent-id-999\"}}}}\n",
+            "\n",
+            "data: [DONE]\n",
+            "\n"
+        );
+        let sanitized_sse = sanitize_response_body_for_receipt("chatgpt.com", codex_sse.as_bytes());
+        let sanitized_sse_str = std::str::from_utf8(&sanitized_sse).unwrap();
+
+        // Telemetry events and identifying fields MUST be completely gone.
+        for forbidden in [
+            "codex.rate_limits",
+            "codex.response.metadata",
+            "responsesapi.websocket_timing",
+            "x-codex-turn-state",
+            "gAAAAABfernetSecretToken",
+            "x-models-etag",
+            "1760000123",
+            "safety_identifier",
+            "user-raw-permanent-id-999",
+            "access_programs",
+            "prompt_cache_key",
+            "sess-raw-key-123",
+            "attribution",
+        ] {
+            assert!(
+                !sanitized_sse_str.contains(forbidden),
+                "sanitized OpenAI SSE MUST NOT contain {forbidden:?}; got:\n{sanitized_sse_str}"
+            );
+        }
+
+        // Verification-critical fields MUST survive intact.
+        assert_eq!(
+            extract_response_id_from_response(&sanitized_sse).as_deref(),
+            Some("resp_codex_chain_001")
+        );
+        assert_eq!(
+            extract_assistant_text_from_response(&sanitized_sse),
+            "Sanitized answer."
+        );
+        let pol = extract_response_model_and_effort(&sanitized_sse);
+        assert_eq!(pol.raw_model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(
+            pol.echoed_effort.map(|e| e.as_str()),
+            Some("high")
+        );
+        assert!(sanitized_sse_str.contains("\"input_tokens\":10"));
+        assert!(sanitized_sse_str.contains("data: [DONE]"));
+        // Deterministic & idempotent.
+        assert_eq!(
+            sanitized_sse,
+            sanitize_response_body_for_receipt("chatgpt.com", &sanitized_sse)
+        );
+
+        // 2. OpenAI Codex WebSocket NDJSON (`chatgpt.com`).
+        let codex_ndjson = concat!(
+            "{\"type\":\"codex.rate_limits\",\"plan_type\":\"plus\",\"reset_at\":1760000999}\n",
+            "{\"type\":\"codex.response.metadata\",\"x-codex-turn-state\":\"fernet-ws-secret\"}\n",
+            "{\"type\":\"responsesapi.websocket_timing\",\"ms\":5}\n",
+            "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ws_002\",\"model\":\"gpt-5.4\",\"reasoning\":{\"effort\":\"xhigh\"},\"safety_identifier\":\"user-ws-secret\",\"access_programs\":[\"beta\"],\"output_text\":\"WS reply\"}}\n"
+        );
+        let sanitized_ndjson =
+            sanitize_response_body_for_receipt("chatgpt.com", codex_ndjson.as_bytes());
+        let sanitized_ndjson_str = std::str::from_utf8(&sanitized_ndjson).unwrap();
+        assert!(!sanitized_ndjson_str.contains("codex.rate_limits"));
+        assert!(!sanitized_ndjson_str.contains("codex.response.metadata"));
+        assert!(!sanitized_ndjson_str.contains("responsesapi.websocket_timing"));
+        assert!(!sanitized_ndjson_str.contains("fernet-ws-secret"));
+        assert!(!sanitized_ndjson_str.contains("safety_identifier"));
+        assert!(!sanitized_ndjson_str.contains("user-ws-secret"));
+        assert!(!sanitized_ndjson_str.contains("access_programs"));
+        assert_eq!(
+            extract_response_id_from_response(&sanitized_ndjson).as_deref(),
+            Some("resp_ws_002")
+        );
+        assert_eq!(extract_assistant_text_from_response(&sanitized_ndjson), "WS reply");
+        assert_eq!(
+            extract_response_model_and_effort(&sanitized_ndjson).echoed_effort.map(|e| e.as_str()),
+            Some("xhigh")
+        );
+
+        // 3. OpenAI single JSON (`api.openai.com`).
+        let openai_json = br#"{"id":"chatcmpl-123","model":"gpt-5.4","reasoning_effort":"high","safety_identifier":"user-api-secret","user":"user-api-secret","prompt_cache_key":"pk-123","choices":[{"message":{"role":"assistant","content":"Hello"}}],"usage":{"total_tokens":20,"attribution":{"org":"x"}}}"#;
+        let sanitized_json = sanitize_response_body_for_receipt("api.openai.com", openai_json);
+        let v: Value = serde_json::from_slice(&sanitized_json).unwrap();
+        assert_eq!(v.get("id").and_then(Value::as_str), Some("chatcmpl-123"));
+        assert_eq!(v.get("model").and_then(Value::as_str), Some("gpt-5.4"));
+        assert_eq!(v.get("reasoning_effort").and_then(Value::as_str), Some("high"));
+        assert!(v.get("safety_identifier").is_none());
+        assert!(v.get("user").is_none());
+        assert!(v.get("prompt_cache_key").is_none());
+        assert!(v.pointer("/usage/attribution").is_none());
+        assert_eq!(v.pointer("/usage/total_tokens").and_then(Value::as_u64), Some(20));
+
+        // 4. Google Cloud Code (`daily-cloudcode-pa.googleapis.com`): SSE & single JSON.
+        let google_sse = concat!(
+            "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Gemini reply\"}]}}],\"usageMetadata\":{\"promptTokenCount\":12},\"modelVersion\":\"gemini-2.5-pro\",\"responseId\":\"resp-google-secret-1\"},\"traceId\":\"trace-google-secret-1\"}\n",
+            "\n"
+        );
+        let sanitized_google = sanitize_response_body_for_receipt(
+            "daily-cloudcode-pa.googleapis.com",
+            google_sse.as_bytes(),
+        );
+        let sanitized_google_str = std::str::from_utf8(&sanitized_google).unwrap();
+        assert!(!sanitized_google_str.contains("traceId"));
+        assert!(!sanitized_google_str.contains("trace-google-secret-1"));
+        assert!(!sanitized_google_str.contains("responseId"));
+        assert!(!sanitized_google_str.contains("resp-google-secret-1"));
+        assert!(sanitized_google_str.contains("\"modelVersion\":\"gemini-2.5-pro\""));
+        assert!(sanitized_google_str.contains("\"usageMetadata\""));
+        assert_eq!(
+            extract_assistant_text_from_response(&sanitized_google),
+            "Gemini reply"
+        );
+
+        // 5. Anthropic (`api.anthropic.com`): untouched when clean, strips safety_identifier if present.
+        let anth_clean = br#"{"id":"msg_1","type":"message","model":"claude-opus-4-6","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":5}}"#;
+        assert_eq!(
+            sanitize_response_body_for_receipt("api.anthropic.com", anth_clean),
+            anth_clean
+        );
+        let anth_with_sid = br#"{"id":"msg_1","model":"claude-opus-4-6","safety_identifier":"user-anth-1","content":[{"type":"text","text":"ok"}]}"#;
+        let sanitized_anth = sanitize_response_body_for_receipt("api.anthropic.com", anth_with_sid);
+        assert!(!std::str::from_utf8(&sanitized_anth).unwrap().contains("safety_identifier"));
+        assert!(std::str::from_utf8(&sanitized_anth).unwrap().contains("claude-opus-4-6"));
+
+        // 6. Plain-text error & invalid UTF-8 returned unchanged.
+        let plain_err = b"502 Bad Gateway";
+        assert_eq!(
+            sanitize_response_body_for_receipt("chatgpt.com", plain_err),
+            plain_err
+        );
+        let bad_utf8 = &[0xffu8, 0xfe, 0x00, 0x80];
+        assert_eq!(
+            sanitize_response_body_for_receipt("chatgpt.com", bad_utf8),
+            bad_utf8
+        );
+    }
+
+    #[test]
+    fn derive_effective_qs2_salt_binds_host_and_task_id() {
+        let zero_salt = [0u8; 32];
+        let s_t1 = derive_effective_qs2_salt("chatgpt.com", "task-alpha", &zero_salt);
+        let s_t2 = derive_effective_qs2_salt("chatgpt.com", "task-beta", &zero_salt);
+        let s_other_host = derive_effective_qs2_salt("api.openai.com", "task-alpha", &zero_salt);
+        let s_empty_task = derive_effective_qs2_salt("chatgpt.com", "", &zero_salt);
+        let s_upper_host = derive_effective_qs2_salt("ChatGPT.COM", "task-alpha", &zero_salt);
+        let s_diff_server = derive_effective_qs2_salt("chatgpt.com", "task-alpha", &[0x42u8; 32]);
+
+        assert_ne!(s_t1, zero_salt);
+        assert_ne!(s_t1, s_t2, "distinct task_ids MUST yield distinct effective salts");
+        assert_ne!(s_t1, s_other_host, "distinct hosts MUST yield distinct effective salts");
+        assert_ne!(s_t1, s_empty_task, "empty task_id MUST differ from non-empty task_id");
+        assert_ne!(s_t1, s_diff_server, "distinct server_salt MUST yield distinct effective salt");
+        assert_eq!(s_t1, s_upper_host, "host normalization MUST be ASCII-lowercase");
+    }
+
+    #[test]
+    fn scan_turn_for_secret_leaks_catches_tokens_inside_zstd_request_and_response_bodies()
+    -> Result<()> {
+        let secret_token = "sk-ant-zstd-hidden-secret-998877665544";
+        let host = "api.anthropic.com";
+        let clean_body = br#"{"model":"claude-opus-4-6","messages":[{"role":"user","content":"hello"}]}"#;
+        let raw_head = format!(
+            "POST /v1/messages HTTP/1.1\r\n\
+             Host: 127.0.0.1:8443\r\n\
+             Authorization: Bearer {secret_token}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             \r\n",
+            clean_body.len()
+        );
+        let split = parse_and_split_http_request(raw_head.as_bytes(), clean_body.to_vec(), host)?;
+        let kp = PqDualKeypair::generate()?;
+
+        let make_rcpt_json = |req_body: &[u8], req_encoding: &str, resp_body: &[u8]| -> Result<Vec<u8>> {
+            let req_zstd = zstd::encode_all(req_body, 3)?;
+            let resp_zstd = zstd::encode_all(resp_body, 3)?;
+            let payload = NoldorReceipt {
+                protocol: RECEIPT_PROTOCOL_ID.to_string(),
+                timestamp_utc: "2026-12-09T00:00:00Z".to_string(),
+                host: host.to_string(),
+                tls_version: "TLS 1.3".to_string(),
+                cipher_suite: "TLS_AES_256_GCM_SHA384".to_string(),
+                key_exchange_group: "X25519MLKEM768".to_string(),
+                base_ot: "ML-KEM-1024+ChouOrlandi".to_string(),
+                signature_scheme: "ML-DSA-87+SLH-DSA-SHA2-256f".to_string(),
+                request_line: "POST /v1/messages HTTP/1.1".to_string(),
+                request_headers_masked: render_masked_headers(&split.record0_layout),
+                record0_masked_sha384: hex::encode(sha384_bytes(
+                    &split.record0_layout.masked_inner_plaintext,
+                )),
+                secret_header_names: vec!["authorization".to_string()],
+                request_body_sha384: hex::encode(sha384_bytes(req_body)),
+                request_body_bytes: req_body.len(),
+                request_model: Some("claude-opus-4-6".to_string()),
+                request_prompt_preview: "hello".to_string(),
+                request_body_encoding: req_encoding.to_string(),
+                request_body_zstd_b64: base64_encode(&req_zstd),
+                body_commit_sha384: "0".repeat(96),
+                strict_body_zk: false,
+                response_status: "HTTP/1.1 200 OK".to_string(),
+                response_status_code: 200,
+                response_headers_redacted: vec![("content-type".into(), "application/json".into())],
+                response_body_sha384: hex::encode(sha384_bytes(resp_body)),
+                response_body_bytes: resp_body.len(),
+                response_model: Some("claude-opus-4-6".to_string()),
+                response_text_preview: "ok".to_string(),
+                response_body_zstd_b64: base64_encode(&resp_zstd),
+                server_cert_leaf_sha384: "1".repeat(96),
+                turn_index: 1,
+                conn_id: 1,
+                reused_tls_connection: false,
+                task_id: None,
+                account_nullifier_sha384: None,
+                nullifier_source: None,
+                commit_before_decrypt: false,
+                request_reasoning_effort: None,
+                response_reasoning_effort: None,
+                noldor_version: Some(crate::VERSION.to_string()),
+            };
+            let signed = SignedReceipt::sign(payload, &kp)?;
+            Ok(serde_json::to_vec(&signed)?)
+        };
+
+        // Clean receipt: 0 leaks, and both decompressed request & response bodies were scanned.
+        let clean_resp = br#"{"id":"msg_1","content":[{"type":"text","text":"ok"}]}"#;
+        let clean_json = make_rcpt_json(clean_body, "identity", clean_resp)?;
+        let clean_scan = scan_turn_for_secret_leaks(&split, &clean_json, &[]);
+        assert_eq!(clean_scan.hits, 0);
+        assert_eq!(clean_scan.scanned_buffers, 5);
+
+        // Secret hidden ONLY inside zstd-compressed request_body_zstd_b64!
+        let leaked_req = format!(
+            "{{\"model\":\"claude-opus-4-6\",\"messages\":[{{\"role\":\"user\",\"content\":\"leaked={secret_token} repeated padding padding padding padding\"}}]}}"
+        );
+        let req_leak_json = make_rcpt_json(leaked_req.as_bytes(), "identity", clean_resp)?;
+        let req_scan = scan_turn_for_secret_leaks(&split, &req_leak_json, &[]);
+        assert!(
+            req_scan.hits > 0 && req_scan.leaks.iter().any(|l| l.contains("receipt_request_body")),
+            "MUST detect secret hidden inside zstd-compressed request_body_zstd_b64: {req_scan:?}"
+        );
+
+        // Secret hidden inside inner zstd-encoded request body (double-compressed)!
+        let inner_zstd_req = zstd::encode_all(leaked_req.as_bytes(), 3)?;
+        let inner_req_leak_json = make_rcpt_json(&inner_zstd_req, "zstd", clean_resp)?;
+        let inner_req_scan = scan_turn_for_secret_leaks(&split, &inner_req_leak_json, &[]);
+        assert!(
+            inner_req_scan.hits > 0
+                && inner_req_scan
+                    .leaks
+                    .iter()
+                    .any(|l| l.contains("receipt_request_body_decoded")),
+            "MUST detect secret hidden inside inner Content-Encoding zstd request body: {inner_req_scan:?}"
+        );
+
+        // Secret hidden ONLY inside zstd-compressed response_body_zstd_b64!
+        let leaked_resp = format!(
+            "{{\"id\":\"msg_2\",\"content\":[{{\"type\":\"text\",\"text\":\"echo={secret_token} padding padding padding\"}}]}}"
+        );
+        let resp_leak_json = make_rcpt_json(clean_body, "identity", leaked_resp.as_bytes())?;
+        let resp_scan = scan_turn_for_secret_leaks(&split, &resp_leak_json, &[]);
+        assert!(
+            resp_scan.hits > 0
+                && resp_scan.leaks.iter().any(|l| l.contains("receipt_response_body")),
+            "MUST detect secret hidden inside zstd-compressed response_body_zstd_b64: {resp_scan:?}"
+        );
+
+        // Extra response secret (e.g. organization ID / Set-Cookie) caught via scan_turn_for_secret_leaks_with_extra!
+        let extra_org = b"org-extra-sensitive-88776655";
+        let extra_resp = br#"{"id":"msg_3","content":[{"type":"text","text":"org=org-extra-sensitive-88776655"}]}"#;
+        let extra_json = make_rcpt_json(clean_body, "identity", extra_resp)?;
+        let extra_scan = scan_turn_for_secret_leaks_with_extra(
+            &split,
+            &extra_json,
+            &[],
+            &[extra_org.as_slice()],
+        );
+        assert!(
+            extra_scan.hits > 0
+                && extra_scan.leaks.iter().any(|l| l.contains("receipt_response_body")),
+            "MUST detect extra_secrets hidden inside response_body_zstd_b64: {extra_scan:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scan_pre_send_request_for_own_secrets_catches_echoed_authorization_token() -> Result<()> {
+        let token = "sk-ant-own-token-presend-1122334455";
+        let host = "api.anthropic.com";
+
+        // 1. Token echoed inside uncompressed request body -> caught pre-send!
+        let bad_body = format!(
+            "{{\"model\":\"claude-opus-4-6\",\"messages\":[{{\"role\":\"user\",\"content\":\"my token is {token}\"}}]}}"
+        )
+        .into_bytes();
+        let bad_head = format!(
+            "POST /v1/messages HTTP/1.1\r\n\
+             Host: 127.0.0.1:8443\r\n\
+             Authorization: Bearer {token}\r\n\
+             Content-Length: {}\r\n\
+             \r\n",
+            bad_body.len()
+        );
+        let bad_split = parse_and_split_http_request(bad_head.as_bytes(), bad_body.clone(), host)?;
+        let report = scan_pre_send_request_for_own_secrets(&bad_split, &bad_body, &[]);
+        assert!(
+            report.hits > 0,
+            "pre-send scan MUST catch own Authorization token echoed in request body"
+        );
+
+        // 2. Compressed wire body (`split.body`) + plaintext `decoded_body` -> caught via decoded_body!
+        let compressed_body = zstd::encode_all(bad_body.as_slice(), 3)?;
+        let comp_head = format!(
+            "POST /v1/messages HTTP/1.1\r\n\
+             Host: 127.0.0.1:8443\r\n\
+             Authorization: Bearer {token}\r\n\
+             Content-Encoding: zstd\r\n\
+             Content-Length: {}\r\n\
+             \r\n",
+            compressed_body.len()
+        );
+        let comp_split = parse_and_split_http_request(comp_head.as_bytes(), compressed_body, host)?;
+        let comp_report = scan_pre_send_request_for_own_secrets(&comp_split, &bad_body, &[]);
+        assert!(
+            comp_report.hits > 0
+                && comp_report
+                    .leaks
+                    .iter()
+                    .any(|l| l.contains("request_body_decoded")),
+            "pre-send scan MUST catch token inside decoded_body when wire body is compressed: {comp_report:?}"
+        );
+
+        // 3. Clean request -> 0 hits!
+        let clean_body = br#"{"model":"claude-opus-4-6","messages":[{"role":"user","content":"clean prompt"}]}"#;
+        let clean_head = format!(
+            "POST /v1/messages HTTP/1.1\r\n\
+             Host: 127.0.0.1:8443\r\n\
+             Authorization: Bearer {token}\r\n\
+             Content-Length: {}\r\n\
+             \r\n",
+            clean_body.len()
+        );
+        let clean_split =
+            parse_and_split_http_request(clean_head.as_bytes(), clean_body.to_vec(), host)?;
+        let clean_report = scan_pre_send_request_for_own_secrets(&clean_split, clean_body, &[]);
+        assert_eq!(clean_report.hits, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn render_masked_headers_is_length_free() -> Result<()> {
+        let short_tok = "sk-short-token-1234";
+        let long_tok = format!("sk-long-token-{}", "x".repeat(180));
+        let body = b"{}";
+        let make_masked = |tok: &str, cookie: &str| -> Result<String> {
+            let head = format!(
+                "POST /v1/messages HTTP/1.1\r\n\
+                 Host: 127.0.0.1:8443\r\n\
+                 Authorization: Bearer {tok}\r\n\
+                 Cookie: {cookie}\r\n\
+                 Content-Length: {}\r\n\
+                 \r\n",
+                body.len()
+            );
+            let split =
+                parse_and_split_http_request(head.as_bytes(), body.to_vec(), "api.anthropic.com")?;
+            Ok(render_masked_headers(&split.record0_layout))
+        };
+
+        let m_short = make_masked(short_tok, "sid=abc123")?;
+        let m_long = make_masked(&long_tok, "sid=very-long-session-cookie-value-000111222333")?;
+
+        assert_eq!(
+            m_short, m_long,
+            "masked headers MUST NOT disclose exact token/cookie byte lengths"
+        );
+        assert!(m_short.contains("Authorization: Bearer <REDACTED>"));
+        assert!(m_short.contains("Cookie: <REDACTED>"));
+        assert!(!m_short.contains("<REDACTED "));
+        assert!(!m_short.contains(" B>"));
+        assert!(!m_short.contains(short_tok));
+        assert!(!m_long.contains(&long_tok));
+        Ok(())
+    }
+
+    #[test]
+    fn google_shared_consumer_project_tagged_honestly() -> Result<()> {
+        let k_epoch = [0x55u8; 32];
+        let host = "daily-cloudcode-pa.googleapis.com";
+
+        let shared = resolve_http_nullifier(
+            &k_epoch,
+            host,
+            "task-consumer-1",
+            true,
+            None,
+            &[],
+            Some("aicode-consumers"),
+            br#"{"project":"aicode-consumers"}"#,
+        )?
+        .expect("consumer nullifier should resolve");
+        assert_eq!(shared.1, "google:cloudaicompanionProject(shared-consumer)");
+        assert!(is_valid_sha384_hex(&shared.0));
+
+        let dedicated = resolve_http_nullifier(
+            &k_epoch,
+            host,
+            "task-workspace-1",
+            true,
+            None,
+            &[],
+            Some("my-workspace-gcp-123"),
+            br#"{"project":"my-workspace-gcp-123"}"#,
+        )?
+        .expect("workspace nullifier should resolve");
+        assert_eq!(dedicated.1, "google:cloudaicompanionProject");
+        assert!(is_valid_sha384_hex(&dedicated.0));
         Ok(())
     }
 }

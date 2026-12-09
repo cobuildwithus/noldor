@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use zeroize::Zeroizing;
 
 use crate::{
-    http::{SplitRequest, is_secret_request_header},
+    http::{SplitRequest, check_no_sensitive_query_params, is_secret_request_header},
     types::{Record0Layout, SecretSpan},
 };
 
@@ -304,40 +304,6 @@ fn validate_request_target(target: &str) -> Result<()> {
     let lower_path = path.to_ascii_lowercase();
     if lower_path.contains("%2e") || lower_path.contains("%2f") || lower_path.contains("%5c") {
         bail!("non-canonical HTTP request target path (encoded traversal/separator): {target:?}");
-    }
-    Ok(())
-}
-
-fn check_no_sensitive_query_params(target: &str) -> Result<()> {
-    let Some((_, query)) = target.split_once('?') else {
-        return Ok(());
-    };
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let raw_key = pair.split_once('=').map_or(pair, |(k, _)| k);
-        let key = raw_key.to_ascii_lowercase();
-        if matches!(
-            key.as_str(),
-            "key"
-                | "api_key"
-                | "apikey"
-                | "api-key"
-                | "token"
-                | "access_token"
-                | "access-token"
-                | "auth"
-                | "secret"
-                | "client_secret"
-                | "password"
-                | "session"
-                | "jwt"
-        ) {
-            bail!(
-                "sensitive query parameter {raw_key:?} in WebSocket upgrade target is rejected to prevent credential leaks; pass credentials via HTTP headers instead"
-            );
-        }
     }
     Ok(())
 }
@@ -804,7 +770,9 @@ pub fn parse_and_split_ws_upgrade(raw_head: &[u8], upstream_host: &str) -> Resul
 ///   and any non-zero `Content-Length`.
 /// - Strict secret-span validation: exact match against `is_secret_request_header`, no unmasked
 ///   non-empty secret headers, no `SecretSpan` overlapping the request line, header names,
-///   delimiters, `Upgrade`, `Connection`, `Host`, `Content-Length`, or any `Sec-WebSocket-*` header.
+///   delimiters, `Upgrade`, `Connection`, `Host`, `Content-Length`, or RFC 6455 framing headers
+///   (`Sec-WebSocket-Key`, `Sec-WebSocket-Version`, `Sec-WebSocket-Extensions`, `Sec-WebSocket-Accept`).
+///   `Sec-WebSocket-Protocol` IS masked as a `SecretSpan` because it can carry bearer tokens/API keys.
 pub fn validate_ws_upgrade_layout(
     layout: &Record0Layout,
     expected_host: &str,
@@ -971,8 +939,15 @@ pub fn validate_ws_upgrade_layout(
 
         let is_protected_ws_public_header = matches!(
             lower.as_str(),
-            "host" | "upgrade" | "connection" | "content-length"
-        ) || lower.starts_with("sec-websocket-");
+            "host"
+                | "upgrade"
+                | "connection"
+                | "content-length"
+                | "sec-websocket-key"
+                | "sec-websocket-version"
+                | "sec-websocket-extensions"
+                | "sec-websocket-accept"
+        );
 
         let is_secret = is_secret_request_header(&lower);
 
@@ -2708,5 +2683,127 @@ mod tests {
             )
             .unwrap());
         assert_eq!(incomplete.response_id(), Some("resp_01JINCOMPLETE"));
+    }
+
+    #[test]
+    fn test_ws_upgrade_sec_websocket_protocol_masked_and_query_hardening() {
+        // 1. Sec-WebSocket-Protocol (carrying bearer/API key) and privacy telemetry headers
+        //    MUST be ZK-masked into SecretSpans and accepted by validate_ws_upgrade_layout.
+        let proto_val = "realtime, openai-insecure-api-key.sk-proj-secretWsKey123456";
+        let raw = format!(
+            "GET /backend-api/codex/responses?beta=true&api-version=2025-01-01 HTTP/1.1\r\n\
+             Host: 127.0.0.1:41234\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Protocol: {proto_val}\r\n\
+             oai-device-id: dev_ws_999\r\n\
+             x-codex-window-id: win_ws_888\r\n\
+             x-codex-turn-state: state_ws_777\r\n\
+             Origin: https://private.corp.example\r\n\
+             x-stainless-os: MacOS\r\n\
+             User-Agent: codex-cli/0.105.0\r\n\
+             \r\n"
+        );
+        let split = parse_and_split_ws_upgrade(raw.as_bytes(), "chatgpt.com")
+            .expect("WS upgrade with Sec-WebSocket-Protocol and telemetry headers should succeed");
+        let validated = validate_ws_upgrade_layout(&split.record0_layout, "chatgpt.com")
+            .expect("Verifier must accept ZK-masked Sec-WebSocket-Protocol");
+
+        assert_eq!(
+            validated.secret_header_names,
+            vec![
+                "sec-websocket-protocol",
+                "oai-device-id",
+                "x-codex-window-id",
+                "x-codex-turn-state",
+                "origin",
+                "x-stainless-os",
+            ]
+        );
+        let slices = split.secret_slices();
+        assert_eq!(slices[0], proto_val.as_bytes());
+        assert_eq!(slices[1], b"dev_ws_999");
+
+        let template_str = String::from_utf8_lossy(
+            &split.record0_layout.masked_inner_plaintext[..split.record0_layout.header_len],
+        );
+        for leaked in [
+            "sk-proj-secretWsKey123456",
+            "dev_ws_999",
+            "win_ws_888",
+            "state_ws_777",
+            "private.corp.example",
+            "MacOS",
+        ] {
+            assert!(
+                !template_str.contains(leaked),
+                "sensitive header value {leaked:?} leaked into WS Record 0 masked template"
+            );
+        }
+        assert!(template_str.contains("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="));
+        assert!(template_str.contains("Sec-WebSocket-Version: 13"));
+
+        // 2. Unmasked non-empty Sec-WebSocket-Protocol MUST be rejected by Verifier.
+        let unmasked_proto = concat!(
+            "GET /backend-api/codex/responses HTTP/1.1\r\n",
+            "Host: chatgpt.com\r\n",
+            "Connection: Upgrade\r\n",
+            "Upgrade: websocket\r\n",
+            "Sec-WebSocket-Version: 13\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "Sec-WebSocket-Protocol: openai-insecure-api-key.sk-proj-exposed\r\n",
+            "\r\n",
+        );
+        let mut unmasked_bytes = unmasked_proto.as_bytes().to_vec();
+        let unmasked_len = unmasked_bytes.len();
+        unmasked_bytes.push(CONTENT_APPLICATION_DATA);
+        let unmasked_layout = Record0Layout {
+            header_len: unmasked_len,
+            secret_spans: vec![],
+            masked_inner_plaintext: unmasked_bytes,
+        };
+        assert!(
+            validate_ws_upgrade_layout(&unmasked_layout, "chatgpt.com").is_err(),
+            "Verifier must reject unmasked Sec-WebSocket-Protocol"
+        );
+
+        // 3. Hardened query parameter rejection applies identically in WS upgrade (shared helper).
+        let bad_ws_targets = [
+            "/backend-api/codex/responses?beta=true;api_key=abc",
+            "/backend-api/codex/responses?%61%70%69%5f%6b%65%79=abc",
+            "/backend-api/codex/responses?beta%2=true",
+            "/backend-api/codex/responses?x_device_id=abc",
+            "/backend-api/codex/responses?beta=sk-proj-secret123456",
+            "/backend-api/codex/responses?beta=eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig123",
+        ];
+        for bad in bad_ws_targets {
+            let req = format!(
+                "GET {bad} HTTP/1.1\r\n\
+                 Host: chatgpt.com\r\n\
+                 Connection: Upgrade\r\n\
+                 Upgrade: websocket\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 \r\n"
+            );
+            assert!(
+                parse_and_split_ws_upgrade(req.as_bytes(), "chatgpt.com").is_err(),
+                "parse_and_split_ws_upgrade must reject {bad:?}"
+            );
+            let mut masked = req.into_bytes();
+            let header_len = masked.len();
+            masked.push(CONTENT_APPLICATION_DATA);
+            let layout = Record0Layout {
+                header_len,
+                secret_spans: vec![],
+                masked_inner_plaintext: masked,
+            };
+            assert!(
+                validate_ws_upgrade_layout(&layout, "chatgpt.com").is_err(),
+                "validate_ws_upgrade_layout must reject {bad:?}"
+            );
+        }
     }
 }

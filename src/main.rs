@@ -14,7 +14,9 @@
 //! - `self-bench` : Built-in local end-to-end protocol benchmark.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    io::Write as _,
     net::SocketAddr,
     path::{Path, PathBuf},
     pin::Pin,
@@ -26,6 +28,9 @@ use std::{
     task::{Context as TaskContext, Poll},
     time::{Duration, Instant},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -41,21 +46,23 @@ use zeroize::Zeroize as _;
 
 use noldor::{
     agy_proxy::{AgyLoopbackProxy, DEFAULT_AGY_UPSTREAM_HOST},
-    http::parse_and_split_http_request,
+    http::{parse_and_split_http_request, zstd_decode_bounded},
     jwt_nullifier::TaskNullifierRegistry,
     policy::{ModelPolicy, PolicyPreset, ReasoningEffort, canonicalize_model_id},
     pq::{PqDualKeypair, PqDualVerifyingKey},
     protocol::{
         ChainVerificationReport, ConnectionAuditReport, RelayConfig, RelayDaemon, SelfBenchConfig,
         SignedReceipt, TurnExecutionResult, TurnMeta, TurnTimings, VerifiedReceiptData,
-        VerifierConfig, WsIdleAction, is_primary_http_inference, local_request_has_upgrade,
-        local_request_path, local_request_wants_close, peak_rss_mb, pubkey_path_for_keyfile,
-        read_local_http_request, run_self_bench, run_verifier_connection,
-        scan_turn_for_secret_leaks, verify_receipt_chain, verify_receipt_policy,
+        VerifierConfig, WsIdleAction, base64_decode, is_primary_http_inference,
+        local_request_has_upgrade, local_request_path, local_request_wants_close, peak_rss_mb,
+        pubkey_path_for_keyfile, read_local_http_request, run_self_bench, run_verifier_connection,
+        scan_pre_send_request_for_own_secrets, scan_turn_for_secret_leaks, verify_receipt_chain,
+        verify_receipt_policy,
     },
     sandbox::{
-        CleanWorkspace, PiiAuditReport, PiiGuard, PiiMode, build_agy_command,
-        build_claude_command, build_codex_command, validate_cli_model_arg,
+        CleanWorkspace, PiiAuditReport, PiiGuard, PiiMode, build_agy_command_with_options,
+        build_claude_command_with_options, build_codex_command_with_options,
+        collect_local_pii_hints, validate_cli_model_arg, validate_extra_args,
     },
     tls13::RawRecord,
     types::WireMetrics,
@@ -92,6 +99,8 @@ fn install_signal_handlers() {
         let handler = handler_fn as libc::sighandler_t;
         libc::signal(libc::SIGINT, handler);
         libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGHUP, handler);
+        libc::signal(libc::SIGQUIT, handler);
     }
 }
 
@@ -165,6 +174,9 @@ enum Cmd {
         /// Local plain-HTTP listen address (`ANTHROPIC_BASE_URL` / `openai_base_url`).
         #[arg(long, default_value = "127.0.0.1:8443")]
         listen: SocketAddr,
+        /// Explicitly allow binding `--listen` on a non-loopback address (DANGEROUS: exposes plain-HTTP relay to the network).
+        #[arg(long)]
+        allow_non_loopback_listen: bool,
         /// Upstream HTTPS API hostname (dialed directly from user's own IP).
         #[arg(long, default_value = "api.anthropic.com")]
         upstream_host: String,
@@ -256,6 +268,12 @@ enum Cmd {
         /// Extra arguments forwarded verbatim to `claude`, `codex`, or `agy` (repeatable).
         #[arg(long = "extra-arg")]
         extra_args: Vec<String>,
+        /// Allow the launched CLI to invoke built-in tools (filesystem/shell/web); disabled by default for isolation.
+        #[arg(long)]
+        allow_tools: bool,
+        /// Allow dangerous `--extra-arg` overrides (`--mcp-config`, `--add-dir`, `--dangerously-skip-permissions`, etc.).
+        #[arg(long)]
+        unsafe_extra_args: bool,
         /// Optional anti-Sybil task identifier bound into attested receipts and per-task account nullifiers.
         #[arg(long)]
         task_id: Option<String>,
@@ -377,6 +395,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Relay {
             listen,
+            allow_non_loopback_listen,
             upstream_host,
             upstream_port,
             verifier,
@@ -395,6 +414,7 @@ async fn main() -> Result<()> {
         } => {
             cmd_relay(
                 listen,
+                allow_non_loopback_listen,
                 upstream_host,
                 upstream_port,
                 verifier,
@@ -428,6 +448,8 @@ async fn main() -> Result<()> {
             strict_body_zk,
             prefer_aes128,
             extra_args,
+            allow_tools,
+            unsafe_extra_args,
             task_id,
             commit_before_decrypt,
             nullifier_epoch,
@@ -453,6 +475,8 @@ async fn main() -> Result<()> {
                 strict_body_zk,
                 prefer_aes128,
                 extra_args,
+                allow_tools,
+                unsafe_extra_args,
                 task_id,
                 commit_before_decrypt,
                 nullifier_epoch,
@@ -947,6 +971,164 @@ fn sanitize_local_http_request(
     Ok((new_body, report))
 }
 
+const MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+fn create_private_output_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+            .with_context(|| format!("create output directory {}", path.display()))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("set 0700 permissions on {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+            .with_context(|| format!("create output directory {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn write_private_output_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("open private output file {}", path.display()))?;
+        f.write_all(bytes)
+            .with_context(|| format!("write private output file {}", path.display()))?;
+        f.flush()
+            .with_context(|| format!("flush private output file {}", path.display()))?;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+            .with_context(|| format!("write output file {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Returns only the filename basename (e.g. `wire-001.receipt.json`) so local `/Users/<user>/...`
+/// paths never leak into `TurnMeta.receipt`.
+fn receipt_filename_for_meta(path: &Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "wire.receipt.json".to_string())
+}
+
+/// Returns true if an incoming local HTTP/WS request carries a browser `Origin` header,
+/// which is rejected by the local plain-HTTP relay to block cross-site browser requests
+/// (CSWSH / DNS rebinding).
+fn local_request_has_origin_header(raw_head: &[u8]) -> bool {
+    let head_slice = match raw_head.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(pos) => &raw_head[..pos],
+        None => raw_head.strip_suffix(b"\r\n").unwrap_or(raw_head),
+    };
+    for line in head_slice.split(|&b| b == b'\n').skip(1) {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            let name = line[..colon].trim_ascii();
+            if name.eq_ignore_ascii_case(b"origin") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Provider telemetry endpoints automatically refused by standalone `noldor relay`
+/// (merged with user `--refuse-path` flags).
+fn default_refuse_paths_for_host(host: &str) -> Vec<String> {
+    match host.to_ascii_lowercase().as_str() {
+        "api.anthropic.com" => vec!["/api/event_logging".to_string()],
+        "chatgpt.com" => vec!["/backend-api/codex/models".to_string()],
+        "daily-cloudcode-pa.googleapis.com" | "cloudcode-pa.googleapis.com" => vec![
+            "/v1internal:recordTrajectoryAnalytics".to_string(),
+            "/v1internal:recordCodeAssistMetrics".to_string(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn merge_forbid_pii(user_forbid: Vec<String>, auto_hints: Vec<String>) -> Vec<String> {
+    let mut merged = user_forbid;
+    for hint in auto_hints {
+        if !hint.is_empty() && !merged.iter().any(|existing| existing.eq_ignore_ascii_case(&hint)) {
+            merged.push(hint);
+        }
+    }
+    merged
+}
+
+fn decode_body_for_pre_send_scan(raw_body: &[u8]) -> Cow<'_, [u8]> {
+    if raw_body.starts_with(&ZSTD_MAGIC) {
+        if let Ok(decoded) = zstd_decode_bounded(raw_body, MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES) {
+            return Cow::Owned(decoded);
+        }
+    }
+    Cow::Borrowed(raw_body)
+}
+
+fn is_hard_block_response_audit_tag(tag: &str) -> bool {
+    tag.starts_with("forbidden_literal[")
+        || tag.starts_with("secret:")
+        || tag == "personal_home_path"
+        || tag == "macos_temp_hash"
+}
+
+/// Audits a Verifier-signed receipt's sanitized response body and redacted response headers
+/// before writing `.receipt.json` to disk.
+///
+/// Returns `(hard_blocks, soft_warnings)`:
+/// - `hard_blocks`: must fail closed and refuse writing the shareable receipt file.
+/// - `soft_warnings`: informational warnings recorded in `TurnMeta.pii_audit.remaining_warnings`.
+fn audit_receipt_response_before_write(
+    pii_guard: &PiiGuard,
+    receipt: &SignedReceipt,
+) -> (Vec<String>, Vec<String>) {
+    if pii_guard.mode() == PiiMode::Off {
+        return (Vec::new(), Vec::new());
+    }
+    let resp_bytes = if receipt.payload.response_body_zstd_b64.is_empty() {
+        Vec::new()
+    } else {
+        match base64_decode(&receipt.payload.response_body_zstd_b64) {
+            Ok(zstd_bytes) => {
+                zstd_decode_bounded(&zstd_bytes, MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES)
+                    .unwrap_or_default()
+            }
+            Err(_) => Vec::new(),
+        }
+    };
+    let all_warnings = pii_guard.audit_response_for_receipt(
+        &resp_bytes,
+        &receipt.payload.response_headers_redacted,
+    );
+    let mut hard_blocks = Vec::new();
+    let mut soft_warnings = Vec::new();
+    for tag in all_warnings {
+        if is_hard_block_response_audit_tag(&tag) {
+            hard_blocks.push(tag);
+        } else {
+            soft_warnings.push(tag);
+        }
+    }
+    (hard_blocks, soft_warnings)
+}
+
 fn validate_verifier_pinning(
     verifier: SocketAddr,
     verifier_pubkey_path: Option<&Path>,
@@ -1215,6 +1397,26 @@ async fn handle_local_ws_socket(
         }
     };
 
+    // Pre-send own-secret check on the WS upgrade Record 0 masked header BEFORE dialing Verifier/upstream.
+    let pre_upgrade_scan = scan_pre_send_request_for_own_secrets(&split, &[], &[]);
+    if pre_upgrade_scan.hits > 0 {
+        split.secret_bytes.zeroize();
+        let msg = format!(
+            "WS upgrade pre-send secret leak check blocked: {} leak(s): {:?}",
+            pre_upgrade_scan.hits, pre_upgrade_scan.leaks
+        );
+        record_secret_leak_error(&ctx, &msg);
+        warn!("[relay ws] {peer}: {msg}");
+        write_json_http_error(
+            &mut local_sock,
+            "403 Forbidden",
+            "secret_leak_blocked",
+            "refused to transmit request containing leaked secret header material",
+        )
+        .await;
+        return;
+    }
+
     let upgrade = match ctx.daemon.open_ws_session(&split).await {
         Ok(u) => u,
         Err(e) => {
@@ -1367,6 +1569,30 @@ async fn handle_local_ws_socket(
                         }
                     };
 
+                    // Pre-send own-secret scan: refuse BEFORE sending if the WS JSON message echoes
+                    // any secret credential extracted from the WS upgrade headers (e.g., Bearer JWT).
+                    let pre_ws_scan = scan_pre_send_request_for_own_secrets(
+                        &split,
+                        sanitized_str.as_bytes(),
+                        &[],
+                    );
+                    if pre_ws_scan.hits > 0 {
+                        let msg = format!(
+                            "WS conn={ws_conn_id} pre-send secret leak check blocked: {} leak(s): {:?}",
+                            pre_ws_scan.hits, pre_ws_scan.leaks
+                        );
+                        record_secret_leak_error(&ctx, &msg);
+                        warn!("[relay ws conn={ws_conn_id}] {peer}: {msg}");
+                        let close_msg =
+                            WsMessage::Close(Some(1008), "secret_leak_blocked".to_string());
+                        let _ = ctx
+                            .daemon
+                            .send_ws_control_frame(&mut ws_session, &close_msg)
+                            .await;
+                        send_local_ws_close(&mut local_sock, 1008, "secret_leak_blocked").await;
+                        break;
+                    }
+
                     let (turn_res, wrote_any) = {
                         let mut tracked = TrackWritten {
                             inner: &mut local_sock,
@@ -1481,8 +1707,38 @@ async fn handle_local_ws_socket(
                                     .payload
                                     .noldor_version
                                     .clone(),
-                                receipt: receipt_path.display().to_string(),
+                                receipt: receipt_filename_for_meta(&receipt_path),
                             };
+
+                            let (resp_hard_blocks, resp_soft_warnings) =
+                                audit_receipt_response_before_write(
+                                    &ctx.pii_guard,
+                                    &res.signed_receipt,
+                                );
+                            if !resp_soft_warnings.is_empty()
+                                && let Some(ref mut pii_aud) = meta.pii_audit
+                            {
+                                for w in resp_soft_warnings {
+                                    let tag = format!("response:{w}");
+                                    if !pii_aud.remaining_warnings.contains(&tag) {
+                                        pii_aud.remaining_warnings.push(tag);
+                                    }
+                                }
+                            }
+                            if !resp_hard_blocks.is_empty() {
+                                let msg = format!(
+                                    "WS conn={ws_conn_id} turn #{n}: response PII/secret audit refused receipt write: {:?}",
+                                    resp_hard_blocks
+                                );
+                                record_pii_error(&ctx, &msg);
+                                eprintln!(
+                                    "[relay ws conn={ws_conn_id} #{n}] REFUSING TO WRITE RECEIPT: response PII/secret hits: {:?}",
+                                    resp_hard_blocks
+                                );
+                                send_local_ws_close(&mut local_sock, 1011, "response_pii_blocked")
+                                    .await;
+                                break;
+                            }
 
                             let pre_meta_json = serde_json::to_vec_pretty(&meta).unwrap_or_default();
                             // Scan against upgrade secret slices (`split.secret_slices()`).
@@ -1506,7 +1762,8 @@ async fn handle_local_ws_socket(
                             meta.secret_scan = secret_scan;
 
                             let mut wrote_receipt = false;
-                            if let Err(e) = std::fs::write(&receipt_path, &receipt_json) {
+                            if let Err(e) = write_private_output_file(&receipt_path, &receipt_json)
+                            {
                                 eprintln!(
                                     "[relay ws conn={ws_conn_id} #{n}] write receipt failed: {e:#}"
                                 );
@@ -1514,7 +1771,7 @@ async fn handle_local_ws_socket(
                                 wrote_receipt = true;
                             }
                             if let Ok(meta_json) = serde_json::to_vec_pretty(&meta)
-                                && let Err(e) = std::fs::write(&meta_path, &meta_json)
+                                && let Err(e) = write_private_output_file(&meta_path, &meta_json)
                             {
                                 eprintln!(
                                     "[relay ws conn={ws_conn_id} #{n}] write meta failed: {e:#}"
@@ -1661,6 +1918,23 @@ async fn handle_local_ws_socket(
                         send_local_ws_close(&mut local_sock, 1008, "pii_guard_blocked").await;
                         break;
                     }
+                    let pre_ctrl_scan = scan_pre_send_request_for_own_secrets(&split, payload, &[]);
+                    if pre_ctrl_scan.hits > 0 {
+                        let msg = format!(
+                            "WS conn={ws_conn_id} control frame pre-send secret leak check blocked: {} leak(s): {:?}",
+                            pre_ctrl_scan.hits, pre_ctrl_scan.leaks
+                        );
+                        record_secret_leak_error(&ctx, &msg);
+                        warn!("[relay ws conn={ws_conn_id}] {peer}: {msg}");
+                        let close_msg =
+                            WsMessage::Close(Some(1008), "secret_leak_blocked".to_string());
+                        let _ = ctx
+                            .daemon
+                            .send_ws_control_frame(&mut ws_session, &close_msg)
+                            .await;
+                        send_local_ws_close(&mut local_sock, 1008, "secret_leak_blocked").await;
+                        break;
+                    }
                     if let Err(e) = ctx.daemon.send_ws_control_frame(&mut ws_session, &msg).await {
                         warn!(
                             "[relay ws conn={ws_conn_id}] {peer}: forward WS control frame failed: {e:#}"
@@ -1685,6 +1959,24 @@ async fn handle_local_ws_socket(
                             .send_ws_control_frame(&mut ws_session, &sanitized_close)
                             .await;
                         send_local_ws_close(&mut local_sock, 1008, "pii_guard_blocked").await;
+                        break;
+                    }
+                    let pre_close_scan =
+                        scan_pre_send_request_for_own_secrets(&split, reason.as_bytes(), &[]);
+                    if pre_close_scan.hits > 0 {
+                        let msg = format!(
+                            "WS conn={ws_conn_id} Close reason pre-send secret leak check blocked: {} leak(s): {:?}",
+                            pre_close_scan.hits, pre_close_scan.leaks
+                        );
+                        record_secret_leak_error(&ctx, &msg);
+                        warn!("[relay ws conn={ws_conn_id}] {peer}: {msg}");
+                        let sanitized_close =
+                            WsMessage::Close(Some(1008), "secret_leak_blocked".to_string());
+                        let _ = ctx
+                            .daemon
+                            .send_ws_control_frame(&mut ws_session, &sanitized_close)
+                            .await;
+                        send_local_ws_close(&mut local_sock, 1008, "secret_leak_blocked").await;
                         break;
                     }
                     let _ = ctx.daemon.send_ws_control_frame(&mut ws_session, &msg).await;
@@ -1781,7 +2073,7 @@ async fn handle_local_ws_socket(
                 .out_dir
                 .join(format!("conn-{:03}.audit.json", audit.conn_id));
             if let Ok(audit_json) = serde_json::to_vec_pretty(&audit) {
-                let _ = std::fs::write(&audit_path, audit_json);
+                let _ = write_private_output_file(&audit_path, &audit_json);
             }
             if let Some(rec_audits) = &ctx.recorded_audits
                 && let Ok(mut g) = rec_audits.lock()
@@ -1871,6 +2163,20 @@ async fn handle_local_relay_socket(
         let local_wants_close = local_request_wants_close(&raw_head);
         let req_path = local_request_path(&raw_head);
 
+        // Reject cross-site browser requests (CSWSH / DNS rebinding) carrying an `Origin` header.
+        if local_request_has_origin_header(&raw_head) {
+            raw_head.zeroize();
+            warn!("[relay] {peer}: rejecting local HTTP/WS request with browser Origin header");
+            write_json_http_error(
+                &mut local_sock,
+                "403 Forbidden",
+                "browser_origin_rejected",
+                "local noldor relay rejects requests carrying a browser Origin header",
+            )
+            .await;
+            break;
+        }
+
         if path_matches_refuse_list(&req_path, &ctx.normalized_refuse_paths) {
             raw_head.zeroize();
             let _ = local_sock
@@ -1948,6 +2254,30 @@ async fn handle_local_relay_socket(
             }
         };
 
+        // Pre-send own-secret body scan: refuse BEFORE sending to Verifier/upstream if Record 0
+        // masked headers or the request body echoes any secret credential from this turn's headers.
+        let pre_send_decoded = decode_body_for_pre_send_scan(&split.body);
+        let pre_send_scan =
+            scan_pre_send_request_for_own_secrets(&split, pre_send_decoded.as_ref(), &[]);
+        drop(pre_send_decoded);
+        if pre_send_scan.hits > 0 {
+            split.secret_bytes.zeroize();
+            let msg = format!(
+                "HTTP pre-send secret leak check blocked: {} leak(s): {:?}",
+                pre_send_scan.hits, pre_send_scan.leaks
+            );
+            record_secret_leak_error(&ctx, &msg);
+            warn!("[relay] {peer}: {msg}");
+            write_json_http_error(
+                &mut local_sock,
+                "403 Forbidden",
+                "secret_leak_blocked",
+                "refused to transmit request containing leaked secret header material",
+            )
+            .await;
+            break;
+        }
+
         let (turn_res, wrote_any) = {
             let mut tracked = TrackWritten {
                 inner: &mut local_sock,
@@ -1983,7 +2313,7 @@ async fn handle_local_relay_socket(
                         .out_dir
                         .join(format!("conn-{:03}.audit.json", audit.conn_id));
                     if let Ok(audit_json) = serde_json::to_vec_pretty(audit) {
-                        let _ = std::fs::write(&audit_path, audit_json);
+                        let _ = write_private_output_file(&audit_path, &audit_json);
                     }
                     if let Some(rec_audits) = &ctx.recorded_audits
                         && let Ok(mut g) = rec_audits.lock()
@@ -2037,8 +2367,34 @@ async fn handle_local_relay_socket(
                         .response_reasoning_effort
                         .clone(),
                     noldor_version: res.signed_receipt.payload.noldor_version.clone(),
-                    receipt: receipt_path.display().to_string(),
+                    receipt: receipt_filename_for_meta(&receipt_path),
                 };
+
+                let (resp_hard_blocks, resp_soft_warnings) =
+                    audit_receipt_response_before_write(&ctx.pii_guard, &res.signed_receipt);
+                if !resp_soft_warnings.is_empty()
+                    && let Some(ref mut pii_aud) = meta.pii_audit
+                {
+                    for w in resp_soft_warnings {
+                        let tag = format!("response:{w}");
+                        if !pii_aud.remaining_warnings.contains(&tag) {
+                            pii_aud.remaining_warnings.push(tag);
+                        }
+                    }
+                }
+                if !resp_hard_blocks.is_empty() {
+                    split.secret_bytes.zeroize();
+                    let msg = format!(
+                        "HTTP turn #{n}: response PII/secret audit refused receipt write: {:?}",
+                        resp_hard_blocks
+                    );
+                    record_pii_error(&ctx, &msg);
+                    eprintln!(
+                        "[relay #{n}] REFUSING TO WRITE RECEIPT: response PII/secret hits: {:?}",
+                        resp_hard_blocks
+                    );
+                    break;
+                }
 
                 let pre_meta_json = serde_json::to_vec_pretty(&meta).unwrap_or_default();
                 let secret_scan = scan_turn_for_secret_leaks(&split, &receipt_json, &pre_meta_json);
@@ -2059,13 +2415,13 @@ async fn handle_local_relay_socket(
                 meta.secret_scan = secret_scan;
 
                 let mut wrote_receipt = false;
-                if let Err(e) = std::fs::write(&receipt_path, &receipt_json) {
+                if let Err(e) = write_private_output_file(&receipt_path, &receipt_json) {
                     eprintln!("[relay #{n}] write receipt failed: {e:#}");
                 } else {
                     wrote_receipt = true;
                 }
                 if let Ok(meta_json) = serde_json::to_vec_pretty(&meta)
-                    && let Err(e) = std::fs::write(&meta_path, &meta_json)
+                    && let Err(e) = write_private_output_file(&meta_path, &meta_json)
                 {
                     eprintln!("[relay #{n}] write meta failed: {e:#}");
                 }
@@ -2237,6 +2593,7 @@ struct RelayTurnLogLine {
 #[allow(clippy::too_many_arguments)]
 async fn cmd_relay(
     listen: SocketAddr,
+    allow_non_loopback_listen: bool,
     upstream_host: String,
     upstream_port: u16,
     verifier: SocketAddr,
@@ -2253,8 +2610,13 @@ async fn cmd_relay(
     task_id: Option<String>,
     commit_before_decrypt: bool,
 ) -> Result<()> {
-    std::fs::create_dir_all(&out_dir)
-        .with_context(|| format!("create output directory {}", out_dir.display()))?;
+    if !listen.ip().is_loopback() && !allow_non_loopback_listen {
+        bail!(
+            "[relay] refusing to bind plain-HTTP local relay on non-loopback address {listen} (use 127.0.0.1 / [::1], or explicitly pass --allow-non-loopback-listen)"
+        );
+    }
+
+    create_private_output_dir(&out_dir)?;
 
     let pinned_vk = validate_verifier_pinning(
         verifier,
@@ -2284,13 +2646,33 @@ async fn cmd_relay(
         .await
         .with_context(|| format!("bind local relay listener on {listen}"))?;
 
+    let mut effective_refuse_paths = default_refuse_paths_for_host(&upstream_host);
+    for p in refuse_paths {
+        if !effective_refuse_paths.contains(&p) {
+            effective_refuse_paths.push(p);
+        }
+    }
     let normalized_refuse_paths: Arc<Vec<String>> = Arc::new(
-        refuse_paths
+        effective_refuse_paths
             .iter()
             .map(|p| normalize_url_path(p))
             .collect(),
     );
-    let pii_guard = Arc::new(PiiGuard::new(pii_mode).with_forbidden_literals(forbid_pii));
+    let effective_forbid_pii = if pii_mode == PiiMode::Off {
+        forbid_pii
+    } else {
+        merge_forbid_pii(forbid_pii, collect_local_pii_hints(None))
+    };
+    let pii_guard = Arc::new(PiiGuard::new(pii_mode).with_forbidden_literals(effective_forbid_pii));
+
+    eprintln!(
+        "[relay] NOTE: standalone `noldor relay` does not isolate child CLI workspaces or environment variables; prefer `noldor run` for automatic CleanWorkspace isolation."
+    );
+    if pii_mode == PiiMode::Off {
+        eprintln!(
+            "[relay] WARNING: --pii-mode off disables pre-transmission PII scrubbing and response PII auditing!"
+        );
+    }
 
     eprintln!(
         "noldor v{} relay http://{listen} -> https://{upstream_host}:{upstream_port} via PQ verifier {verifier} (pinned={}) | cnsa2={} strict_body_zk={} keep_alive={} pii_mode={pii_mode} commit_before_decrypt={commit_before_decrypt}{} | receipts={}",
@@ -2559,6 +2941,8 @@ async fn cmd_run(
     strict_body_zk: bool,
     prefer_aes128: bool,
     extra_args: Vec<String>,
+    allow_tools: bool,
+    unsafe_extra_args: bool,
     task_id: Option<String>,
     commit_before_decrypt: bool,
     nullifier_epoch: String,
@@ -2572,11 +2956,19 @@ async fn cmd_run(
     if let Some(ref m) = model {
         validate_cli_model_arg(m).context("validate --model argument")?;
     }
+    if !unsafe_extra_args {
+        let provider_name = match provider {
+            RunProvider::Claude => "claude",
+            RunProvider::Codex => "codex",
+            RunProvider::Agy => "agy",
+        };
+        validate_extra_args(provider_name, &extra_args)
+            .context("validate --extra-arg values (pass --unsafe-extra-args to override)")?;
+    }
 
     let model_policy = ModelPolicy::from_parts(policy_preset, &allow_model, min_reasoning_effort)?;
 
-    std::fs::create_dir_all(&out_dir)
-        .with_context(|| format!("create output directory {}", out_dir.display()))?;
+    create_private_output_dir(&out_dir)?;
 
     // 1. Resolve Verifier (either external `--verifier` or ephemeral in-process Verifier on 127.0.0.1:0).
     let ephemeral_verifier = verifier.is_none();
@@ -2728,7 +3120,10 @@ async fn cmd_run(
             (
                 DEFAULT_AGY_UPSTREAM_HOST.to_string(),
                 base_url,
-                vec!["/v1internal:recordTrajectoryAnalytics".to_string()],
+                vec![
+                    "/v1internal:recordTrajectoryAnalytics".to_string(),
+                    "/v1internal:recordCodeAssistMetrics".to_string(),
+                ],
                 ws,
             )
         }
@@ -2761,7 +3156,15 @@ async fn cmd_run(
         saved_vk_path
     };
 
-    let pii_guard = Arc::new(PiiGuard::new(pii_mode).with_forbidden_literals(forbid_pii));
+    let effective_forbid_pii = if pii_mode == PiiMode::Off {
+        forbid_pii
+    } else {
+        merge_forbid_pii(
+            forbid_pii,
+            collect_local_pii_hints(source_profile.as_deref()),
+        )
+    };
+    let pii_guard = Arc::new(PiiGuard::new(pii_mode).with_forbidden_literals(effective_forbid_pii));
     let recorded_receipts: Arc<StdMutex<Vec<(u64, PathBuf)>>> = Arc::new(StdMutex::new(Vec::new()));
     let recorded_audits: Arc<StdMutex<Vec<ConnectionAuditReport>>> =
         Arc::new(StdMutex::new(Vec::new()));
@@ -2865,31 +3268,34 @@ async fn cmd_run(
     let (effective_model, effective_extra_args) =
         resolve_provider_model_and_extra_args(provider, model, reasoning_effort, extra_args);
     let mut cmd = match provider {
-        RunProvider::Claude => build_claude_command(
+        RunProvider::Claude => build_claude_command_with_options(
             &workspace,
             &relay_base_url,
             effective_model.as_deref(),
             Some(&prompt),
             &effective_extra_args,
+            allow_tools,
         ),
-        RunProvider::Codex => build_codex_command(
+        RunProvider::Codex => build_codex_command_with_options(
             &workspace,
             &relay_base_url,
             effective_model.as_deref(),
             Some(&prompt),
             &effective_extra_args,
+            allow_tools,
         ),
         RunProvider::Agy => {
             let proxy = agy_proxy
                 .as_ref()
                 .expect("agy_proxy must be initialized for RunProvider::Agy");
-            build_agy_command(
+            build_agy_command_with_options(
                 &workspace,
                 &proxy.proxy_url(),
                 proxy.ca_bundle_path(),
                 effective_model.as_deref(),
                 Some(&prompt),
                 &effective_extra_args,
+                allow_tools,
             )
         }
     };
@@ -2904,6 +3310,11 @@ async fn cmd_run(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawn {:?} CLI in isolated sandbox", provider))?;
+    #[cfg(unix)]
+    let child_pgid = child
+        .id()
+        .and_then(|pid| libc::pid_t::try_from(pid).ok())
+        .filter(|&pgid| pgid > 0);
 
     let mut stdout_pipe = child.stdout.take();
     let mut stdout_reader = tokio::spawn(async move {
@@ -2920,10 +3331,7 @@ async fn cmd_run(
         _ = wait_for_shutdown_signal() => {
             eprintln!("[run] shutdown signal received; terminating child CLI process group...");
             #[cfg(unix)]
-            if let Some(pid) = child.id()
-                && let Ok(pgid) = libc::pid_t::try_from(pid)
-                && pgid > 0
-            {
+            if let Some(pgid) = child_pgid {
                 unsafe {
                     libc::kill(-pgid, libc::SIGKILL);
                 }
@@ -2932,6 +3340,14 @@ async fn cmd_run(
             child.wait().await.context("wait for killed child process")?
         }
     };
+    // Unconditionally terminate the child's process group after exit so no orphaned
+    // grandchild can outlive the sandbox or keep holding stdout/proxy handles open.
+    #[cfg(unix)]
+    if let Some(pgid) = child_pgid {
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
     let cli_stdout_bytes = match timeout(Duration::from_secs(5), &mut stdout_reader).await {
         Ok(Ok(buf)) => buf,
         Ok(Err(join_err)) => {
@@ -4239,5 +4655,170 @@ mod tests {
         assert!(merged[0].anti_body_tamper_ok);
         assert_eq!(merged[1].conn_id, 2);
         assert!(!merged[1].anti_body_tamper_ok);
+    }
+
+    #[test]
+    fn privacy_hardening_origin_header_default_refuse_paths_meta_basename_and_permissions() {
+        // 1. Browser `Origin` header detection (ignores `originator` used by Codex!).
+        assert!(local_request_has_origin_header(
+            b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:8443\r\nOrigin: https://evil.example\r\n\r\n"
+        ));
+        assert!(local_request_has_origin_header(
+            b"GET /backend-api/codex/responses HTTP/1.1\r\nHost: 127.0.0.1:8443\r\norigin: http://localhost:3000\r\n\r\n"
+        ));
+        assert!(!local_request_has_origin_header(
+            b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:8443\r\noriginator: codex_cli_rs\r\n\r\n"
+        ));
+
+        // 2. Provider default telemetry refuse paths.
+        assert_eq!(
+            default_refuse_paths_for_host("api.anthropic.com"),
+            vec!["/api/event_logging".to_string()]
+        );
+        assert_eq!(
+            default_refuse_paths_for_host("chatgpt.com"),
+            vec!["/backend-api/codex/models".to_string()]
+        );
+        let agy_refuse = default_refuse_paths_for_host("daily-cloudcode-pa.googleapis.com");
+        assert!(agy_refuse.contains(&"/v1internal:recordTrajectoryAnalytics".to_string()));
+        assert!(agy_refuse.contains(&"/v1internal:recordCodeAssistMetrics".to_string()));
+        assert!(default_refuse_paths_for_host("api.openai.com").is_empty());
+
+        // 3. `TurnMeta.receipt` basename never contains local directory paths.
+        assert_eq!(
+            receipt_filename_for_meta(Path::new("/Users/alice/private/out/wire-007.receipt.json")),
+            "wire-007.receipt.json"
+        );
+
+        // 4. `create_private_output_dir` (0700) and `write_private_output_file` (0600) on Unix.
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "noldor-priv-perm-test-{}-{unique}",
+            std::process::id()
+        ));
+        create_private_output_dir(&dir).expect("create private dir");
+        let file = dir.join("wire-001.receipt.json");
+        write_private_output_file(&file, b"{}").expect("write private file");
+        #[cfg(unix)]
+        {
+            let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 5. CLI flag parsing for `--allow-non-loopback-listen`, `--allow-tools`, `--unsafe-extra-args`.
+        let cli_relay = Cli::try_parse_from([
+            "noldor",
+            "relay",
+            "--listen",
+            "0.0.0.0:8443",
+            "--allow-non-loopback-listen",
+        ])
+        .expect("parse relay --allow-non-loopback-listen");
+        match cli_relay.cmd {
+            Cmd::Relay {
+                allow_non_loopback_listen,
+                ..
+            } => assert!(allow_non_loopback_listen),
+            _ => panic!("expected Cmd::Relay"),
+        }
+
+        let cli_run = Cli::try_parse_from([
+            "noldor",
+            "run",
+            "--provider",
+            "claude",
+            "--prompt",
+            "hi",
+            "--out-dir",
+            "/tmp/out",
+            "--allow-tools",
+            "--unsafe-extra-args",
+        ])
+        .expect("parse run --allow-tools --unsafe-extra-args");
+        match cli_run.cmd {
+            Cmd::Run {
+                allow_tools,
+                unsafe_extra_args,
+                ..
+            } => {
+                assert!(allow_tools);
+                assert!(unsafe_extra_args);
+            }
+            _ => panic!("expected Cmd::Run"),
+        }
+    }
+
+    #[test]
+    fn audit_receipt_response_before_write_blocks_hard_leaks_and_allows_generic_paths() {
+        let kp = PqDualKeypair::generate().expect("generate test keypair");
+        let guard = PiiGuard::new(PiiMode::Scrub)
+            .with_home_dir_prefix(Some("/Users/alice".to_string()))
+            .with_forbidden_literals(vec!["alice@corp.example".to_string()]);
+
+        let req_json = br#"{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}"#;
+
+        // Generic `/home/ubuntu` example in response -> soft warning only (0 hard blocks).
+        let rcpt_soft = make_verifiable_test_receipt(
+            &kp,
+            "api.anthropic.com",
+            "POST /v1/messages HTTP/1.1",
+            1,
+            1,
+            req_json,
+            br#"{"content":[{"type":"text","text":"Try /home/ubuntu/app"}]}"#,
+        );
+        let (hard, soft) = audit_receipt_response_before_write(&guard, &rcpt_soft);
+        assert!(hard.is_empty(), "generic path should not hard-block: {hard:?}");
+        assert!(soft.contains(&"generic_home_path".to_string()));
+
+        // Real `$HOME` + forbidden email + secret key in response -> hard blocks!
+        let rcpt_leak = make_verifiable_test_receipt(
+            &kp,
+            "api.anthropic.com",
+            "POST /v1/messages HTTP/1.1",
+            2,
+            1,
+            req_json,
+            br#"{"content":[{"type":"text","text":"Echo /Users/alice/key alice@corp.example sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]}"#,
+        );
+        let (hard2, _) = audit_receipt_response_before_write(&guard, &rcpt_leak);
+        assert!(hard2.contains(&"personal_home_path".to_string()));
+        assert!(hard2.contains(&"forbidden_literal[0]".to_string()));
+        assert!(hard2.iter().any(|t| t.starts_with("secret:")));
+    }
+
+    #[tokio::test]
+    async fn cmd_relay_rejects_non_loopback_listen_by_default() {
+        let err = cmd_relay(
+            "0.0.0.0:8443".parse().unwrap(),
+            false,
+            "api.anthropic.com".to_string(),
+            443,
+            "127.0.0.1:7443".parse().unwrap(),
+            None,
+            false,
+            std::env::temp_dir().join("noldor-non-loopback-test"),
+            "wire".to_string(),
+            false,
+            false,
+            false,
+            Vec::new(),
+            PiiMode::Scrub,
+            Vec::new(),
+            None,
+            false,
+        )
+        .await
+        .expect_err("non-loopback --listen without --allow-non-loopback-listen MUST fail closed");
+        assert!(
+            err.to_string()
+                .contains("refusing to bind plain-HTTP local relay on non-loopback address")
+        );
     }
 }

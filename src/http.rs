@@ -87,6 +87,25 @@ const ALWAYS_SECRET_HEADER_SUBSTRINGS: &[&str] = &[
     "attestation",
     "secret",
     "password",
+    "device-id",
+    "machine-id",
+    "user-id",
+    "client-id",
+    "installation-id",
+    "fingerprint",
+    "csrf",
+    "xsrf",
+    "subscription-key",
+    "app-key",
+    "client-key",
+    "master-key",
+    "x-key",
+    "bearer",
+    "billing",
+    "customer",
+    "project",
+    "email",
+    "x-org",
 ];
 
 /// Secret request header names whose values MUST be hidden inside `Record0Layout.secret_spans`
@@ -109,7 +128,35 @@ pub fn is_secret_request_header(name: &str) -> bool {
             | "openai-project"
             | "anthropic-organization-id"
             | "anthropic-workspace-id"
+            | "sec-websocket-protocol"
+            | "oai-device-id"
+            | "x-codex-turn-metadata"
+            | "x-codex-turn-state"
+            | "thread-id"
+            | "x-codex-thread-id"
+            | "x-codex-window-id"
+            | "x-codex-installation-id"
+            | "x-client-request-id"
+            | "x-goog-request-params"
+            | "x-anthropic-billing-header"
+            | "from"
+            | "referer"
+            | "origin"
+            | "forwarded"
+            | "x-forwarded-for"
+            | "x-real-ip"
+            | "cf-connecting-ip"
+            | "true-client-ip"
+            | "x-client-ip"
+            | "traceparent"
+            | "tracestate"
+            | "x-cloud-trace-context"
+            | "sentry-trace"
+            | "baggage"
     ) {
+        return true;
+    }
+    if n.starts_with("x-stainless-") {
         return true;
     }
     if ALWAYS_SECRET_HEADER_SUBSTRINGS.iter().any(|k| n.contains(k)) {
@@ -118,6 +165,44 @@ pub fn is_secret_request_header(name: &str) -> bool {
     // Rate-limit headers (e.g. `anthropic-ratelimit-tokens-remaining`) are ONLY exempt
     // from the `"token"` keyword when no other secret keyword matched above.
     n.contains("token") && !n.contains("ratelimit")
+}
+
+/// Returns `true` for masked request headers whose values are either low-entropy SDK runtime
+/// metadata (`x-stainless-*`) or non-credential tracking/session IDs that provider CLIs
+/// legitimately mirror inside JSON request bodies (such as Codex's `prompt_cache_key` or
+/// `client_metadata["x-codex-turn-metadata"]`, which `PiiGuard` replaces with random per-run IDs).
+///
+/// These headers remain ZK-masked in `Record0Layout` (and scanned against `record0_masked`),
+/// while body/receipt credential leak scanners exclude them to prevent false positives against
+/// scrubbed ephemeral IDs or SDK version strings.
+pub fn is_body_mirrored_or_low_entropy_masked_header(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("x-stainless-")
+        || matches!(
+            n.as_str(),
+            "x-codex-turn-metadata"
+                | "x-codex-installation-id"
+                | "x-installation-id"
+                | "x-codex-window-id"
+                | "x-codex-thread-id"
+                | "thread-id"
+                | "session_id"
+                | "session-id"
+                | "x-codex-session-id"
+                | "x-claude-code-session-id"
+                | "conversation_id"
+                | "conversation-id"
+                | "x-conversation-id"
+                | "x-client-request-id"
+                | "x-request-id"
+                | "oai-device-id"
+                | "x-device-id"
+                | "device-id"
+                | "x-machine-id"
+                | "x-trace-id"
+                | "x-user-id"
+                | "x-goog-request-params"
+        )
 }
 
 /// Secret response header names redacted when building shareable/saved receipts.
@@ -139,13 +224,71 @@ pub fn is_secret_response_header(name: &str) -> bool {
             | "anthropic-workspace-id"
             | "openai-organization"
             | "openai-project"
+            | "cf-ray"
+            | "location"
+            | "x-codex-turn-state"
+            | "x-codex-plan-type"
+            | "x-codex-credits"
+            | "x-oai-request-id"
+            | "request-id"
+            | "x-request-id"
+            | "traceresponse"
+            | "x-cloudaicompanion-trace-id"
+            | "x-models-etag"
+            | "report-to"
+            | "nel"
+            | "sec-websocket-protocol"
+            | "x-forwarded-for"
+            | "cf-connecting-ip"
+            | "true-client-ip"
+            | "x-real-ip"
+            | "x-client-ip"
+            | "forwarded"
+            | "traceparent"
+            | "tracestate"
+            | "x-cloud-trace-context"
+            | "sentry-trace"
+            | "baggage"
+            | "oai-device-id"
     ) {
+        return true;
+    }
+    if n.starts_with("x-codex-") {
         return true;
     }
     if ALWAYS_SECRET_HEADER_SUBSTRINGS.iter().any(|k| n.contains(k)) {
         return true;
     }
-    n.contains("token") && !n.contains("ratelimit")
+    n.contains("token") || n.contains("ratelimit") || n.contains("rate-limit")
+}
+
+/// Extracts raw values of auth/identity response headers so post-turn secret-leak scanning
+/// can verify none of them leaked into shareable receipts or metadata.
+pub fn extract_secret_response_header_values(headers: &[(String, String)]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for (k, v) in headers {
+        let lower = k.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "set-cookie"
+                | "anthropic-organization-id"
+                | "anthropic-workspace-id"
+                | "openai-organization"
+                | "openai-project"
+                | "x-codex-turn-state"
+                | "authorization"
+                | "sec-websocket-protocol"
+        ) {
+            let trimmed = trim_http_ows(v);
+            if !trimmed.is_empty() {
+                let bytes = trimmed.as_bytes().to_vec();
+                if !out.contains(&bytes) {
+                    out.push(bytes);
+                }
+            }
+        }
+    }
+    out
 }
 
 // ============================================================================
@@ -185,6 +328,27 @@ impl SplitRequest {
                 break;
             }
             out.push(&self.secret_bytes[off..end]);
+            off = end;
+        }
+        out
+    }
+    /// Returns secret slices strictly for high-value credential/auth headers (excluding
+    /// low-entropy `x-stainless-*` metadata and body-mirrored tracking IDs), suitable for
+    /// scanning request/response bodies and receipts without false positives.
+    pub fn credential_secret_slices(&self) -> Vec<&[u8]> {
+        let mut out = Vec::with_capacity(self.record0_layout.secret_spans.len());
+        let mut off = 0usize;
+        for span in &self.record0_layout.secret_spans {
+            let n = span.end.saturating_sub(span.start);
+            let Some(end) = off.checked_add(n) else {
+                break;
+            };
+            if end > self.secret_bytes.len() {
+                break;
+            }
+            if !is_body_mirrored_or_low_entropy_masked_header(&span.header_name) {
+                out.push(&self.secret_bytes[off..end]);
+            }
             off = end;
         }
         out
@@ -332,35 +496,139 @@ fn validate_request_target(target: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_no_sensitive_query_params(target: &str) -> Result<()> {
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Strictly percent-decodes a query component, rejecting malformed `%` sequences.
+fn percent_decode_strict(s: &str) -> Result<Vec<u8>> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                bail!("malformed percent-encoding in query parameter");
+            }
+            let hi = hex_nibble(bytes[i + 1])
+                .ok_or_else(|| anyhow::anyhow!("malformed percent-encoding in query parameter"))?;
+            let lo = hex_nibble(bytes[i + 2])
+                .ok_or_else(|| anyhow::anyhow!("malformed percent-encoding in query parameter"))?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+const SENSITIVE_QUERY_KEY_SUBSTRINGS: &[&str] = &[
+    "key",
+    "token",
+    "secret",
+    "pass",
+    "auth",
+    "bearer",
+    "session",
+    "sid",
+    "csrf",
+    "xsrf",
+    "sig",
+    "credential",
+    "cookie",
+    "email",
+    "user",
+    "account",
+    "org",
+    "tenant",
+    "workspace",
+    "project",
+    "billing",
+    "customer",
+    "device",
+    "jwt",
+];
+
+const EMBEDDED_QUERY_SECRET_PREFIXES: &[&str] = &[
+    "sk-ant-",
+    "sk-proj-",
+    "sk_live_",
+    "AIza",
+    "ya29.",
+    "AKIA",
+    "ghp_",
+    "github_pat_",
+];
+
+fn contains_embedded_jwt(s: &str) -> bool {
+    let mut rest = s;
+    while let Some(idx) = rest.find("eyJ") {
+        let candidate = &rest[idx..];
+        let token_len = candidate
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'='))
+            .count();
+        let token = &candidate[..token_len];
+        let mut parts = token.split('.');
+        if let (Some(h), Some(p), Some(sig), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && h.len() >= 4
+            && !p.is_empty()
+            && !sig.is_empty()
+        {
+            return true;
+        }
+        rest = &candidate[3..];
+    }
+    false
+}
+
+fn contains_embedded_query_secret(s: &str) -> bool {
+    EMBEDDED_QUERY_SECRET_PREFIXES
+        .iter()
+        .any(|pfx| s.contains(pfx))
+        || contains_embedded_jwt(s)
+}
+
+pub(crate) fn check_no_sensitive_query_params(target: &str) -> Result<()> {
     let Some((_, query)) = target.split_once('?') else {
         return Ok(());
     };
-    for pair in query.split('&') {
+    for pair in query.split(['&', ';']) {
         if pair.is_empty() {
             continue;
         }
-        let raw_key = pair.split_once('=').map_or(pair, |(k, _)| k);
-        let key = raw_key.to_ascii_lowercase();
-        if matches!(
-            key.as_str(),
-            "key"
-                | "api_key"
-                | "apikey"
-                | "api-key"
-                | "token"
-                | "access_token"
-                | "access-token"
-                | "auth"
-                | "secret"
-                | "client_secret"
-                | "password"
-                | "session"
-                | "jwt"
-        ) {
+        let (raw_key, raw_val) = match pair.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (pair, None),
+        };
+        let decoded_key_bytes = percent_decode_strict(raw_key)?;
+        let decoded_key_orig = String::from_utf8_lossy(&decoded_key_bytes);
+        let key = decoded_key_orig.to_ascii_lowercase();
+        if SENSITIVE_QUERY_KEY_SUBSTRINGS
+            .iter()
+            .any(|sub| key.contains(sub))
+            || contains_embedded_query_secret(&decoded_key_orig)
+        {
             bail!(
                 "sensitive query parameter {raw_key:?} in request target is rejected to prevent credential leaks; pass credentials via HTTP headers (e.g. Authorization or x-api-key) instead"
             );
+        }
+        if let Some(rv) = raw_val {
+            let decoded_val_bytes = percent_decode_strict(rv)?;
+            let decoded_val = String::from_utf8_lossy(&decoded_val_bytes);
+            if contains_embedded_query_secret(&decoded_val) {
+                bail!(
+                    "query parameter {raw_key:?} carries a credential/token value and is rejected to prevent credential leaks; pass credentials via HTTP headers (e.g. Authorization or x-api-key) instead"
+                );
+            }
         }
     }
     Ok(())
@@ -2245,6 +2513,17 @@ pub fn parse_request_model_and_summary(
     (model, prompt)
 }
 
+fn is_metadata_boilerplate_block(trimmed: &str) -> bool {
+    let starts_ci = |tag: &str| {
+        trimmed
+            .get(..tag.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(tag))
+    };
+    starts_ci("<system-reminder>")
+        || starts_ci("<environment_context>")
+        || starts_ci("<user_info>")
+}
+
 fn extract_request_prompt_text(val: &Value) -> Option<String> {
     // 1. Anthropic / OpenAI Chat Completions `messages` array (prefer latest `user` message).
     if let Some(messages) = val.get("messages").and_then(Value::as_array) {
@@ -2263,10 +2542,11 @@ fn extract_request_prompt_text(val: &Value) -> Option<String> {
 
     // 2. OpenAI / Codex Responses API `input` (string or array of message/input items).
     if let Some(input) = val.get("input") {
-        if let Some(s) = input.as_str()
-            && !s.trim().is_empty()
-        {
-            return Some(s.to_string());
+        if let Some(s) = input.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !is_metadata_boilerplate_block(trimmed) {
+                return Some(s.to_string());
+            }
         }
         if let Some(items) = input.as_array() {
             if let Some(text) = items
@@ -2278,10 +2558,12 @@ fn extract_request_prompt_text(val: &Value) -> Option<String> {
                 return Some(text);
             }
             if let Some(text) = items.iter().rev().find_map(|item| {
-                if let Some(s) = item.as_str()
-                    && !s.trim().is_empty()
-                {
-                    return Some(s.to_string());
+                if let Some(s) = item.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && !is_metadata_boilerplate_block(trimmed) {
+                        return Some(s.to_string());
+                    }
+                    return None;
                 }
                 extract_content_field(item)
             }) {
@@ -2298,7 +2580,7 @@ fn extract_request_prompt_text(val: &Value) -> Option<String> {
                 .iter()
                 .filter_map(|p| p.get("text").and_then(Value::as_str))
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && !is_metadata_boilerplate_block(s))
                 .collect();
             if joined.is_empty() {
                 None
@@ -2313,7 +2595,10 @@ fn extract_request_prompt_text(val: &Value) -> Option<String> {
     // 4. Legacy `prompt` string fallback.
     val.get("prompt")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| {
+            let trimmed = s.trim();
+            !trimmed.is_empty() && !is_metadata_boilerplate_block(trimmed)
+        })
         .map(str::to_string)
 }
 
@@ -2321,7 +2606,7 @@ fn extract_content_field(item: &Value) -> Option<String> {
     let content = item.get("content")?;
     if let Some(s) = content.as_str() {
         let trimmed = s.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && !is_metadata_boilerplate_block(trimmed) {
             return Some(trimmed.to_string());
         }
         return None;
@@ -2331,7 +2616,7 @@ fn extract_content_field(item: &Value) -> Option<String> {
         for blk in blocks {
             if let Some(t) = blk.get("text").and_then(Value::as_str) {
                 let trimmed = t.trim();
-                if !trimmed.is_empty() {
+                if !trimmed.is_empty() && !is_metadata_boilerplate_block(trimmed) {
                     texts.push(trimmed);
                 }
             }
@@ -2343,7 +2628,7 @@ fn extract_content_field(item: &Value) -> Option<String> {
         for blk in blocks.iter().rev() {
             if let Some(t) = blk.get("content").and_then(Value::as_str) {
                 let trimmed = t.trim();
-                if !trimmed.is_empty() {
+                if !trimmed.is_empty() && !is_metadata_boilerplate_block(trimmed) {
                     return Some(trimmed.to_string());
                 }
             }
@@ -2352,15 +2637,35 @@ fn extract_content_field(item: &Value) -> Option<String> {
     None
 }
 
-/// Redacts all secret request or response headers for inclusion in a shareable receipt.
+/// Strict allowlist of benign response headers whose values may appear unredacted in shareable
+/// receipts. Every other header is redacted to the length-free literal `"<REDACTED>"`.
+fn is_benign_receipt_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "content-type"
+            | "content-encoding"
+            | "date"
+            | "cache-control"
+            | "vary"
+            | "anthropic-version"
+            | "openai-version"
+            | "upgrade"
+            | "connection"
+            | "sec-websocket-accept"
+            | "sec-websocket-extensions"
+    )
+}
+
+/// Redacts all non-allowlisted response headers to the length-free literal `"<REDACTED>"`
+/// for inclusion in a shareable receipt.
 pub fn redact_headers_for_receipt(headers: &[(String, String)]) -> Vec<(String, String)> {
     headers
         .iter()
         .map(|(k, v)| {
-            if is_secret_request_header(k) || is_secret_response_header(k) {
-                (k.clone(), format!("<REDACTED {} B>", v.len()))
-            } else {
+            if is_benign_receipt_header(k) {
                 (k.clone(), v.clone())
+            } else {
+                (k.clone(), "<REDACTED>".to_string())
             }
         })
         .collect()
@@ -2384,9 +2689,9 @@ fn trim_ascii_ows_bytes(mut s: &[u8]) -> &[u8] {
     s
 }
 
-fn push_unique_slice<'a>(out: &mut Vec<&'a [u8]>, slice: &'a [u8]) {
-    if slice.len() >= 6 && !out.contains(&slice) {
-        out.push(slice);
+fn push_unique_candidate(out: &mut Vec<Vec<u8>>, val: Vec<u8>) {
+    if val.len() >= 6 && !out.contains(&val) {
+        out.push(val);
     }
 }
 
@@ -2394,6 +2699,324 @@ fn push_unique_vec(out: &mut Vec<Vec<u8>>, val: Vec<u8>) {
     if !val.is_empty() && !out.contains(&val) {
         out.push(val);
     }
+}
+
+fn base64_decode_flexible(input: &[u8]) -> Option<Vec<u8>> {
+    let trimmed = trim_ascii_ows_bytes(input);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let no_pad = trimmed
+        .strip_suffix(b"==")
+        .or_else(|| trimmed.strip_suffix(b"="))
+        .unwrap_or(trimmed);
+    if no_pad.is_empty() || no_pad.len() % 4 == 1 {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(no_pad.len());
+    for &b in no_pad {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut i = 0;
+    while i + 4 <= vals.len() {
+        let n = ((vals[i] as u32) << 18)
+            | ((vals[i + 1] as u32) << 12)
+            | ((vals[i + 2] as u32) << 6)
+            | (vals[i + 3] as u32);
+        out.push((n >> 16) as u8);
+        out.push((n >> 8) as u8);
+        out.push(n as u8);
+        i += 4;
+    }
+    let rem = vals.len() - i;
+    if rem == 2 {
+        let n = ((vals[i] as u32) << 18) | ((vals[i + 1] as u32) << 12);
+        out.push((n >> 16) as u8);
+    } else if rem == 3 {
+        let n = ((vals[i] as u32) << 18)
+            | ((vals[i + 1] as u32) << 12)
+            | ((vals[i + 2] as u32) << 6);
+        out.push((n >> 16) as u8);
+        out.push((n >> 8) as u8);
+    }
+    Some(out)
+}
+
+fn is_set_cookie_attr_name(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"path")
+        || name.eq_ignore_ascii_case(b"domain")
+        || name.eq_ignore_ascii_case(b"expires")
+        || name.eq_ignore_ascii_case(b"max-age")
+        || name.eq_ignore_ascii_case(b"samesite")
+        || name.eq_ignore_ascii_case(b"priority")
+}
+
+fn is_set_cookie_flag(flag: &[u8]) -> bool {
+    flag.eq_ignore_ascii_case(b"httponly")
+        || flag.eq_ignore_ascii_case(b"secure")
+        || flag.eq_ignore_ascii_case(b"partitioned")
+}
+
+fn is_base64_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'/' | b'=')
+}
+
+fn parse_three_segment_jwt(cand: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let mut parts = cand.split(|&b| b == b'.');
+    let h = parts.next()?;
+    let p = parts.next()?;
+    let s = parts.next()?;
+    if parts.next().is_some() || h.is_empty() || p.is_empty() || s.is_empty() {
+        return None;
+    }
+    if !h.iter().all(|&b| is_base64_token_byte(b))
+        || !p.iter().all(|&b| is_base64_token_byte(b))
+        || !s.iter().all(|&b| is_base64_token_byte(b))
+    {
+        return None;
+    }
+    Some((h, p, s))
+}
+
+fn collect_jwt_claim_strings(val: &Value, depth: usize, out: &mut Vec<Vec<u8>>) {
+    let Some(map) = val.as_object() else {
+        return;
+    };
+    for (k, v) in map {
+        if matches!(k.as_str(), "email" | "chatgpt_user_id" | "sub" | "name") {
+            if let Some(s) = v.as_str() {
+                let t = s.trim();
+                if t.len() >= 6 {
+                    push_unique_candidate(out, t.as_bytes().to_vec());
+                }
+            }
+        } else if depth < 4 && v.is_object() {
+            collect_jwt_claim_strings(v, depth + 1, out);
+        }
+    }
+}
+
+fn extract_jwt_claim_needles(payload_b64: &[u8], out: &mut Vec<Vec<u8>>) {
+    let Some(raw) = base64_decode_flexible(payload_b64) else {
+        return;
+    };
+    let decoded = Zeroizing::new(raw);
+    let Ok(val) = serde_json::from_slice::<Value>(&decoded) else {
+        return;
+    };
+    collect_jwt_claim_strings(&val, 0, out);
+}
+
+fn extract_basic_auth_needles(secret: &[u8], out: &mut Vec<Vec<u8>>) {
+    let push_basic_decoded = |b64: &[u8], require_printable_colon: bool, out: &mut Vec<Vec<u8>>| {
+        let Some(raw) = base64_decode_flexible(b64) else {
+            return;
+        };
+        let decoded = Zeroizing::new(raw);
+        if require_printable_colon {
+            if decoded.len() < 8 || !decoded.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
+                return;
+            }
+            let Some(colon) = decoded.iter().position(|&b| b == b':') else {
+                return;
+            };
+            if colon == 0 || colon + 1 >= decoded.len() {
+                return;
+            }
+        }
+        if decoded.len() >= 8 {
+            push_unique_candidate(out, decoded.to_vec());
+        }
+        if let Some(colon) = decoded.iter().position(|&b| b == b':') {
+            let pw = &decoded[colon + 1..];
+            if pw.len() >= 8 {
+                push_unique_candidate(out, pw.to_vec());
+            }
+        }
+    };
+
+    let trimmed = trim_ascii_ows_bytes(secret);
+    let rest = if trimmed.len() > 14 && trimmed[..14].eq_ignore_ascii_case(b"authorization:") {
+        trim_ascii_ows_bytes(&trimmed[14..])
+    } else {
+        trimmed
+    };
+
+    if rest.len() > 6 && rest[..6].eq_ignore_ascii_case(b"basic ") {
+        let b64 = trim_ascii_ows_bytes(&rest[6..]);
+        push_basic_decoded(b64, false, out);
+    } else {
+        // Also handle standalone `<b64>` slices (e.g., from `SplitRequest::secret_slices()` where
+        // `"Basic "` remained in the public header template).
+        push_basic_decoded(trimmed, true, out);
+    }
+}
+
+const API_KEY_PREFIXES: &[&[u8]] = &[
+    b"sk-",
+    b"ghp_",
+    b"github_pat_",
+    b"AKIA",
+    b"AIza",
+    b"ya29.",
+];
+
+fn extract_embedded_api_key_needles(buf: &[u8], out: &mut Vec<Vec<u8>>) {
+    for &pfx in API_KEY_PREFIXES {
+        let mut from = 0usize;
+        while let Some(pos) = find_sub(buf, pfx, from) {
+            if pos == 0 || !buf[pos - 1].is_ascii_alphanumeric() {
+                let tail = &buf[pos..];
+                let tok_len = tail
+                    .iter()
+                    .take_while(|&&b| {
+                        !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'"' | b'\'' | b'<' | b'>')
+                    })
+                    .count();
+                let tok = &tail[..tok_len];
+                if tok.len() >= 12 {
+                    push_unique_candidate(out, tok.to_vec());
+                    push_unique_candidate(out, tok[..12].to_vec());
+                }
+            }
+            from = pos + pfx.len();
+        }
+    }
+}
+
+fn percent_decode_lenient(hay: &[u8]) -> Option<Vec<u8>> {
+    if !hay.contains(&b'%') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hay.len());
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < hay.len() {
+        if hay[i] == b'%'
+            && i + 2 < hay.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(hay[i + 1]), hex_nibble(hay[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            changed = true;
+            i += 3;
+        } else {
+            out.push(hay[i]);
+            i += 1;
+        }
+    }
+    if changed { Some(out) } else { None }
+}
+
+fn parse_hex_u16(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() != 4 {
+        return None;
+    }
+    let d0 = hex_nibble(bytes[0])? as u16;
+    let d1 = hex_nibble(bytes[1])? as u16;
+    let d2 = hex_nibble(bytes[2])? as u16;
+    let d3 = hex_nibble(bytes[3])? as u16;
+    Some((d0 << 12) | (d1 << 8) | (d2 << 4) | d3)
+}
+
+fn json_unescape_haystack(hay: &[u8]) -> Option<Vec<u8>> {
+    if find_sub(hay, b"\\u", 0).is_none() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hay.len());
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < hay.len() {
+        if hay[i] == b'\\' && i + 1 < hay.len() {
+            match hay[i + 1] {
+                b'u' if i + 6 <= hay.len() => {
+                    if let Some(u1) = parse_hex_u16(&hay[i + 2..i + 6]) {
+                        if (0xD800..=0xDBFF).contains(&u1)
+                            && i + 12 <= hay.len()
+                            && hay[i + 6] == b'\\'
+                            && hay[i + 7] == b'u'
+                            && let Some(u2) = parse_hex_u16(&hay[i + 8..i + 12])
+                            && (0xDC00..=0xDFFF).contains(&u2)
+                        {
+                            let cp = 0x10000
+                                + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                            if let Some(ch) = char::from_u32(cp) {
+                                let mut utf8 = [0u8; 4];
+                                out.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+                                changed = true;
+                                i += 12;
+                                continue;
+                            }
+                        } else if let Some(ch) = char::from_u32(u1 as u32) {
+                            let mut utf8 = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+                            changed = true;
+                            i += 6;
+                            continue;
+                        }
+                    }
+                    out.push(hay[i]);
+                    i += 1;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    changed = true;
+                    i += 2;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    changed = true;
+                    i += 2;
+                }
+                b'/' => {
+                    out.push(b'/');
+                    changed = true;
+                    i += 2;
+                }
+                b'b' => {
+                    out.push(0x08);
+                    changed = true;
+                    i += 2;
+                }
+                b'f' => {
+                    out.push(0x0c);
+                    changed = true;
+                    i += 2;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    changed = true;
+                    i += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    changed = true;
+                    i += 2;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    changed = true;
+                    i += 2;
+                }
+                _ => {
+                    out.push(hay[i]);
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(hay[i]);
+            i += 1;
+        }
+    }
+    if changed { Some(out) } else { None }
 }
 
 fn url_encode_bytes(input: &[u8], uppercase: bool) -> Vec<u8> {
@@ -2439,13 +3062,46 @@ fn json_escape_bytes(input: &[u8], escape_html: bool, escape_slash: bool) -> Vec
 
 /// Scans `haystacks` (labeled byte buffers) for any leak of `secrets` (length >= 6 bytes)
 /// in raw form, hex form (lowercase or uppercase), alignment-independent base64 substrings
-/// (both standard and URL-safe alphabets), URL-encoded form, and JSON-escaped form,
-/// including post-scheme tokens (trimming extra whitespace), multi-cookie `;`/`=` values,
-/// and JWT `.`-separated segments.
+/// (both standard and URL-safe alphabets), URL-encoded form, JSON-escaped form, percent-decoded
+/// haystack copies, and JSON-unescaped haystack copies, including post-scheme tokens, Base64-decoded
+/// Basic credentials, multi-cookie `;`/`=` values, JWT segments and payload identity claims
+/// (`email`, `chatgpt_user_id`, `sub`, `name`), and 12-byte prefixes of high-entropy API key tokens.
 ///
 /// Never includes secret bytes in the returned diagnostic strings.
 pub fn scan_for_secret_leaks(haystacks: &[(&str, &[u8])], secrets: &[&[u8]]) -> Vec<String> {
     let mut leaks: Vec<String> = Vec::new();
+
+    // Precompute percent-decoded and JSON-unescaped copies once per haystack.
+    struct PreparedHaystack<'a> {
+        label: &'a str,
+        raw: &'a [u8],
+        percent_decoded: Option<Vec<u8>>,
+        json_unescaped: Option<Vec<u8>>,
+        json_then_percent: Option<Vec<u8>>,
+    }
+
+    let prepared_haystacks: Vec<PreparedHaystack<'_>> = haystacks
+        .iter()
+        .filter(|(_, hay)| !hay.is_empty())
+        .map(|&(label, raw)| {
+            let percent_decoded = percent_decode_lenient(raw);
+            let json_unescaped = json_unescape_haystack(raw);
+            let json_then_percent = json_unescaped
+                .as_deref()
+                .and_then(percent_decode_lenient);
+            PreparedHaystack {
+                label,
+                raw,
+                percent_decoded,
+                json_unescaped,
+                json_then_percent,
+            }
+        })
+        .collect();
+
+    if prepared_haystacks.is_empty() {
+        return leaks;
+    }
 
     for (secret_idx, &secret) in secrets.iter().enumerate() {
         if secret.len() < 6 {
@@ -2453,54 +3109,79 @@ pub fn scan_for_secret_leaks(haystacks: &[(&str, &[u8])], secrets: &[&[u8]]) -> 
         }
 
         // 1. Collect base candidates: full secret, post-scheme token (trimming extra spaces),
-        //    and multi-cookie `;`/`=` values.
-        let mut base_candidates: Vec<&[u8]> = Vec::new();
-        push_unique_slice(&mut base_candidates, secret);
+        //    Base64-decoded Basic credentials, and multi-cookie `;`/`=` values (skipping
+        //    non-secret `Set-Cookie` metadata attributes like `path`, `domain`, `HttpOnly`).
+        let is_structured_cookie = secret.contains(&b';')
+            && secret
+                .split(|&b| b == b';')
+                .any(|part| part.contains(&b'='));
 
-        if let Some(sp) = secret.iter().position(|&b| b == b' ') {
-            let tail = trim_ascii_ows_bytes(&secret[sp + 1..]);
-            push_unique_slice(&mut base_candidates, tail);
+        let mut base_candidates: Vec<Vec<u8>> = Vec::new();
+        if !is_structured_cookie {
+            push_unique_candidate(&mut base_candidates, secret.to_vec());
+            if let Some(sp) = secret.iter().position(|&b| b == b' ') {
+                let tail = trim_ascii_ows_bytes(&secret[sp + 1..]);
+                push_unique_candidate(&mut base_candidates, tail.to_vec());
+            }
         }
+
+        extract_basic_auth_needles(secret, &mut base_candidates);
 
         if secret.contains(&b';') || secret.contains(&b'=') {
             for pair in secret.split(|&b| b == b';') {
                 let pair = trim_ascii_ows_bytes(pair);
                 if let Some(eq) = pair.iter().position(|&b| b == b'=') {
+                    let key = trim_ascii_ows_bytes(&pair[..eq]);
+                    if is_set_cookie_attr_name(key) {
+                        continue;
+                    }
                     let mut val = trim_ascii_ows_bytes(&pair[eq + 1..]);
                     if val.len() >= 2 && val.first() == Some(&b'"') && val.last() == Some(&b'"') {
                         val = &val[1..val.len() - 1];
                     }
-                    push_unique_slice(&mut base_candidates, val);
-                } else {
-                    push_unique_slice(&mut base_candidates, pair);
+                    push_unique_candidate(&mut base_candidates, val.to_vec());
+                } else if !is_set_cookie_flag(pair) {
+                    push_unique_candidate(&mut base_candidates, pair.to_vec());
                 }
             }
         }
 
-        // 2. Expand JWT `.`-separated segments from every base candidate.
-        let mut candidates: Vec<&[u8]> = base_candidates.clone();
-        for &cand in &base_candidates {
-            if cand.contains(&b'.') {
-                for seg in cand.split(|&b| b == b'.') {
-                    push_unique_slice(&mut candidates, seg);
-                }
+        // 2. Expand 3-segment JWT `.`-separated segments and decoded identity claims
+        //    (`email`, `chatgpt_user_id`, `sub`, `name`), plus high-entropy API key 12-byte prefixes.
+        let mut candidates: Vec<Vec<u8>> = base_candidates.clone();
+        for cand in &base_candidates {
+            if let Some((h, p, s)) = parse_three_segment_jwt(cand) {
+                push_unique_candidate(&mut candidates, h.to_vec());
+                push_unique_candidate(&mut candidates, p.to_vec());
+                push_unique_candidate(&mut candidates, s.to_vec());
+                extract_jwt_claim_needles(p, &mut candidates);
+            }
+            if API_KEY_PREFIXES.iter().any(|pfx| cand.starts_with(pfx)) && cand.len() >= 12 {
+                push_unique_candidate(&mut candidates, cand[..12].to_vec());
             }
         }
+        extract_embedded_api_key_needles(secret, &mut candidates);
 
         // 3. Add 16-byte slices for long candidates (>= 24 bytes).
         let expanded_snapshot = candidates.clone();
-        for &cand in &expanded_snapshot {
+        for cand in &expanded_snapshot {
             if cand.len() >= 24 {
                 for off in [0, cand.len() / 4, cand.len() / 2, cand.len() - 16] {
                     if off + 16 <= cand.len() {
-                        push_unique_slice(&mut candidates, &cand[off..off + 16]);
+                        push_unique_candidate(&mut candidates, cand[off..off + 16].to_vec());
                     }
                 }
             }
         }
 
+        // Always keep the full raw secret as a whole-string needle even for structured cookies,
+        // without slicing across cookie attribute metadata.
+        if is_structured_cookie {
+            push_unique_candidate(&mut candidates, secret.to_vec());
+        }
+
         // 4. Precompute encoded needles once per secret.
-        let mut raw_needles: Vec<&[u8]> = Vec::new();
+        let mut raw_needles: Vec<Vec<u8>> = Vec::new();
         let mut hex_lower_needles: Vec<Vec<u8>> = Vec::new();
         let mut hex_upper_needles: Vec<Vec<u8>> = Vec::new();
         let mut b64_std_needles: Vec<Vec<u8>> = Vec::new();
@@ -2508,13 +3189,11 @@ pub fn scan_for_secret_leaks(haystacks: &[(&str, &[u8])], secrets: &[&[u8]]) -> 
         let mut url_needles: Vec<Vec<u8>> = Vec::new();
         let mut json_needles: Vec<Vec<u8>> = Vec::new();
 
-        for c in candidates {
+        for c in &candidates {
             if c.len() < 6 {
                 continue;
             }
-            if !raw_needles.contains(&c) {
-                raw_needles.push(c);
-            }
+            push_unique_vec(&mut raw_needles, c.clone());
             let hl = hex::encode(c);
             let hu = hl.to_ascii_uppercase();
             push_unique_vec(&mut hex_lower_needles, hl.into_bytes());
@@ -2539,57 +3218,112 @@ pub fn scan_for_secret_leaks(haystacks: &[(&str, &[u8])], secrets: &[&[u8]]) -> 
 
             // URL-encoded variants (uppercase `%XX` and lowercase `%xx`), only when distinct from raw.
             let url_upper = url_encode_bytes(c, true);
-            if url_upper.as_slice() != c {
+            if url_upper.as_slice() != c.as_slice() {
                 push_unique_vec(&mut url_needles, url_upper);
                 let url_lower = url_encode_bytes(c, false);
                 push_unique_vec(&mut url_needles, url_lower);
             }
 
             // JSON-escaped variants (standard, HTML-safe `<>&`, and slash-escaped `\/`).
-            for (esc_html, esc_slash) in [(false, false), (true, false), (false, true), (true, true)]
+            for (esc_html, esc_slash) in
+                [(false, false), (true, false), (false, true), (true, true)]
             {
                 let je = json_escape_bytes(c, esc_html, esc_slash);
-                if je.as_slice() != c {
+                if je.as_slice() != c.as_slice() {
                     push_unique_vec(&mut json_needles, je);
                 }
             }
         }
 
-        for &(label, hay) in haystacks {
-            if hay.is_empty() {
-                continue;
-            }
-            if raw_needles.iter().any(|n| find_sub(hay, n, 0).is_some()) {
+        let any_match = |buf: &[u8], needles: &[Vec<u8>]| -> bool {
+            needles.iter().any(|n| find_sub(buf, n, 0).is_some())
+        };
+
+        for ph in &prepared_haystacks {
+            let label = ph.label;
+            let hay = ph.raw;
+            let hit_raw = any_match(hay, &raw_needles);
+            if hit_raw {
                 leaks.push(format!("{label}: leaked secret #{secret_idx} (raw)"));
             }
-            if hex_lower_needles
-                .iter()
-                .any(|n| find_sub(hay, n, 0).is_some())
-            {
+            if any_match(hay, &hex_lower_needles) {
                 leaks.push(format!("{label}: leaked secret #{secret_idx} (hex)"));
-            } else if hex_upper_needles
-                .iter()
-                .any(|n| find_sub(hay, n, 0).is_some())
-            {
+            } else if any_match(hay, &hex_upper_needles) {
                 leaks.push(format!("{label}: leaked secret #{secret_idx} (hex-upper)"));
             }
-            if b64_std_needles
-                .iter()
-                .any(|n| find_sub(hay, n, 0).is_some())
-            {
+            if any_match(hay, &b64_std_needles) {
                 leaks.push(format!("{label}: leaked secret #{secret_idx} (base64)"));
-            } else if b64_url_needles
-                .iter()
-                .any(|n| find_sub(hay, n, 0).is_some())
-            {
+            } else if any_match(hay, &b64_url_needles) {
                 leaks.push(format!("{label}: leaked secret #{secret_idx} (base64-url)"));
             }
-            if url_needles.iter().any(|n| find_sub(hay, n, 0).is_some()) {
+            if any_match(hay, &url_needles) {
                 leaks.push(format!("{label}: leaked secret #{secret_idx} (url-encoded)"));
             }
-            if json_needles.iter().any(|n| find_sub(hay, n, 0).is_some()) {
+            if any_match(hay, &json_needles) {
                 leaks.push(format!("{label}: leaked secret #{secret_idx} (json-escaped)"));
             }
+
+            let mut hit_decoded = false;
+            if !hit_raw
+                && let Some(pd) = ph.percent_decoded.as_deref()
+                && (any_match(pd, &raw_needles)
+                    || any_match(pd, &hex_lower_needles)
+                    || any_match(pd, &hex_upper_needles)
+                    || any_match(pd, &b64_std_needles)
+                    || any_match(pd, &b64_url_needles))
+            {
+                leaks.push(format!("{label}: leaked secret #{secret_idx} (percent-decoded)"));
+                hit_decoded = true;
+            }
+            if !hit_raw
+                && let Some(ju) = ph.json_unescaped.as_deref()
+                && (any_match(ju, &raw_needles)
+                    || any_match(ju, &hex_lower_needles)
+                    || any_match(ju, &hex_upper_needles)
+                    || any_match(ju, &b64_std_needles)
+                    || any_match(ju, &b64_url_needles))
+            {
+                leaks.push(format!("{label}: leaked secret #{secret_idx} (json-unescaped)"));
+                hit_decoded = true;
+            }
+            if !hit_raw
+                && !hit_decoded
+                && let Some(jp) = ph.json_then_percent.as_deref()
+                && any_match(jp, &raw_needles)
+            {
+                leaks.push(format!(
+                    "{label}: leaked secret #{secret_idx} (json-percent-decoded)"
+                ));
+            }
+        }
+
+        // Zeroize derived needle buffers before moving to next secret.
+        for v in &mut base_candidates {
+            v.zeroize();
+        }
+        for v in &mut candidates {
+            v.zeroize();
+        }
+        for v in &mut raw_needles {
+            v.zeroize();
+        }
+        for v in &mut hex_lower_needles {
+            v.zeroize();
+        }
+        for v in &mut hex_upper_needles {
+            v.zeroize();
+        }
+        for v in &mut b64_std_needles {
+            v.zeroize();
+        }
+        for v in &mut b64_url_needles {
+            v.zeroize();
+        }
+        for v in &mut url_needles {
+            v.zeroize();
+        }
+        for v in &mut json_needles {
+            v.zeroize();
         }
     }
 
@@ -3310,7 +4044,7 @@ mod tests {
         assert!(is_secret_response_header("anthropic-workspace-id"));
         assert!(is_secret_response_header("openai-organization"));
         assert!(is_secret_response_header("openai-project"));
-        assert!(!is_secret_response_header("anthropic-ratelimit-tokens-limit"));
+        assert!(is_secret_response_header("anthropic-ratelimit-tokens-limit"));
         assert!(!is_secret_response_header("content-type"));
 
         let headers = vec![
@@ -3321,13 +4055,14 @@ mod tests {
         ];
         let redacted = redact_headers_for_receipt(&headers);
         assert_eq!(redacted[0], ("content-type".into(), "application/json".into()));
-        assert_eq!(redacted[1].0, "Authorization");
-        assert!(redacted[1].1.starts_with("<REDACTED "));
-        assert_eq!(redacted[2].0, "Set-Cookie");
-        assert!(redacted[2].1.starts_with("<REDACTED "));
+        assert_eq!(redacted[1], ("Authorization".into(), "<REDACTED>".into()));
+        assert_eq!(redacted[2], ("Set-Cookie".into(), "<REDACTED>".into()));
         assert_eq!(
             redacted[3],
-            ("anthropic-ratelimit-tokens-remaining".into(), "99999".into())
+            (
+                "anthropic-ratelimit-tokens-remaining".into(),
+                "<REDACTED>".into()
+            )
         );
     }
 
@@ -4515,5 +5250,470 @@ mod tests {
             format!("{err:#}").contains("unsupported Content-Encoding"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[test]
+    fn test_privacy_hardened_request_headers_and_safe_protocol_headers() {
+        let must_be_secret = [
+            "Sec-WebSocket-Protocol",
+            "oai-device-id",
+            "x-codex-turn-metadata",
+            "x-codex-turn-state",
+            "thread-id",
+            "x-codex-thread-id",
+            "x-codex-window-id",
+            "x-codex-installation-id",
+            "x-client-request-id",
+            "x-goog-request-params",
+            "x-anthropic-billing-header",
+            "From",
+            "Referer",
+            "Origin",
+            "Forwarded",
+            "X-Forwarded-For",
+            "X-Real-IP",
+            "CF-Connecting-IP",
+            "True-Client-IP",
+            "X-Client-IP",
+            "traceparent",
+            "tracestate",
+            "x-cloud-trace-context",
+            "sentry-trace",
+            "baggage",
+            "x-stainless-os",
+            "x-stainless-arch",
+            "x-stainless-runtime-version",
+            "x-device-id",
+            "x-machine-id",
+            "x-user-id",
+            "x-client-id",
+            "x-installation-id",
+            "x-browser-fingerprint",
+            "x-csrf-protection",
+            "x-xsrf-header",
+            "Ocp-Apim-Subscription-Key",
+            "x-app-key",
+            "x-client-key",
+            "x-master-key",
+            "x-key",
+            "x-bearer-proof",
+            "x-billing-tier",
+            "x-customer-ref",
+            "x-my-project",
+            "x-contact-email",
+            "x-org-slug",
+        ];
+        for h in must_be_secret {
+            assert!(
+                is_secret_request_header(h),
+                "expected request header {h:?} to be classified secret"
+            );
+        }
+
+        let must_remain_public = [
+            "host",
+            "content-type",
+            "content-length",
+            "content-encoding",
+            "transfer-encoding",
+            "accept",
+            "accept-encoding",
+            "connection",
+            "upgrade",
+            "user-agent",
+            "anthropic-version",
+            "anthropic-beta",
+            "openai-beta",
+            "sec-websocket-key",
+            "sec-websocket-version",
+            "sec-websocket-extensions",
+        ];
+        for h in must_remain_public {
+            assert!(
+                !is_secret_request_header(h),
+                "safe/framing request header {h:?} MUST NOT be classified secret"
+            );
+        }
+
+        // End-to-end Record 0 split + Verifier validation confirms telemetry/device/origin headers
+        // are ZK-masked out of masked_inner_plaintext while safe protocol headers remain visible.
+        let raw_head = concat!(
+            "POST /v1/messages HTTP/1.1\r\n",
+            "Host: 127.0.0.1:18787\r\n",
+            "Content-Type: application/json\r\n",
+            "User-Agent: claude-cli/2.1\r\n",
+            "anthropic-version: 2023-06-01\r\n",
+            "anthropic-beta: prompt-caching-2024-07-31\r\n",
+            "x-stainless-os: MacOS\r\n",
+            "oai-device-id: dev_secret_98765\r\n",
+            "x-codex-window-id: win_secret_54321\r\n",
+            "x-codex-turn-state: state_opaque_blob\r\n",
+            "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n",
+            "Origin: https://private.corp.internal\r\n",
+            "X-Forwarded-For: 203.0.113.42\r\n",
+            "Content-Length: 2\r\n",
+            "\r\n",
+        );
+        let split = parse_and_split_http_request(
+            raw_head.as_bytes(),
+            b"{}".to_vec(),
+            "api.anthropic.com",
+        )
+        .expect("split with privacy headers should succeed");
+        let validated =
+            verifier_validate_record0_layout(&split.record0_layout, "api.anthropic.com", 2)
+                .expect("verifier should accept masked telemetry/device headers");
+        assert_eq!(
+            validated.secret_header_names,
+            vec![
+                "x-stainless-os",
+                "oai-device-id",
+                "x-codex-window-id",
+                "x-codex-turn-state",
+                "traceparent",
+                "origin",
+                "x-forwarded-for",
+            ]
+        );
+        let masked_str = String::from_utf8_lossy(
+            &split.record0_layout.masked_inner_plaintext[..split.record0_layout.header_len],
+        );
+        for leaked in [
+            "MacOS",
+            "dev_secret_98765",
+            "win_secret_54321",
+            "state_opaque_blob",
+            "4bf92f3577b34da6",
+            "private.corp.internal",
+            "203.0.113.42",
+        ] {
+            assert!(
+                !masked_str.contains(leaked),
+                "sensitive header value {leaked:?} leaked into Record 0 masked template"
+            );
+        }
+        assert!(masked_str.contains("anthropic-version: 2023-06-01"));
+        assert!(masked_str.contains("anthropic-beta: prompt-caching-2024-07-31"));
+        assert!(masked_str.contains("User-Agent: claude-cli/2.1"));
+    }
+
+    #[test]
+    fn test_strict_response_header_allowlist_and_secret_extraction() {
+        let benign = [
+            ("Content-Type", "text/event-stream"),
+            ("Content-Encoding", "gzip"),
+            ("Date", "Wed, 09 Dec 2026 03:00:00 GMT"),
+            ("Cache-Control", "no-store"),
+            ("Vary", "Accept-Encoding"),
+            ("Anthropic-Version", "2023-06-01"),
+            ("OpenAI-Version", "2020-10-01"),
+            ("Upgrade", "websocket"),
+            ("Connection", "Upgrade"),
+            ("Sec-WebSocket-Accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+            ("Sec-WebSocket-Extensions", ""),
+        ];
+        for (k, _) in benign {
+            assert!(
+                !is_secret_response_header(k),
+                "allowlisted response header {k:?} should not be secret"
+            );
+        }
+
+        let redacted_cases = [
+            ("cf-ray", "8f1234567890abcd-SFO"),
+            ("anthropic-ratelimit-tokens-remaining", "99999"),
+            ("anthropic-ratelimit-unified-7d-reset", "1765300000"),
+            ("x-ratelimit-limit-requests", "5000"),
+            ("x-codex-plan-type", "pro"),
+            ("x-codex-credits-balance", "42.50"),
+            ("x-codex-credits", "unlimited"),
+            ("x-codex-turn-state", "opaque_turn_state_123456"),
+            ("request-id", "req_01JXYZ"),
+            ("x-oai-request-id", "oai_req_999"),
+            ("traceresponse", "00-abcd-ef01-01"),
+            ("x-cloudaicompanion-trace-id", "trace_abc123"),
+            ("x-models-etag", "\"etag-123\""),
+            ("report-to", "{\"group\":\"cf-nel\"}"),
+            ("nel", "{\"success_fraction\":0}"),
+            ("location", "https://example.com/callback?code=secret"),
+            ("set-cookie", "__cf_bm=SecretCfVal12345; HttpOnly"),
+            ("anthropic-organization-id", "org_secret_abc"),
+            ("openai-organization", "org-openai-xyz"),
+            ("sec-websocket-protocol", "openai-insecure-api-key.sk-proj-secret"),
+            ("x-user-id", "usr_12345"),
+            ("x-my-project-id", "proj_999"),
+            ("x-forwarded-for", "198.51.100.7"),
+            ("cf-connecting-ip", "198.51.100.7"),
+            ("true-client-ip", "198.51.100.7"),
+            ("server", "cloudflare"),
+            ("x-unknown-telemetry", "any-value-not-allowlisted"),
+        ];
+
+        for (k, _) in &redacted_cases[..25] {
+            assert!(
+                is_secret_response_header(k),
+                "expected response header {k:?} to match is_secret_response_header"
+            );
+        }
+
+        let mut all_headers: Vec<(String, String)> = benign
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        all_headers.extend(
+            redacted_cases
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string())),
+        );
+
+        let redacted = redact_headers_for_receipt(&all_headers);
+        assert_eq!(redacted.len(), all_headers.len());
+        for (i, (k, v)) in benign.iter().enumerate() {
+            assert_eq!(redacted[i], ((*k).to_string(), (*v).to_string()));
+        }
+        for (offset, (k, _)) in redacted_cases.iter().enumerate() {
+            assert_eq!(
+                redacted[benign.len() + offset],
+                ((*k).to_string(), "<REDACTED>".to_string()),
+                "non-allowlisted header {k:?} must redact to length-free <REDACTED>"
+            );
+        }
+
+        // Verify extract_secret_response_header_values returns ONLY auth/identity response headers.
+        let extracted = extract_secret_response_header_values(&[
+            ("Content-Type".into(), "application/json".into()),
+            ("cf-ray".into(), "8f1234-SFO".into()),
+            (
+                "Set-Cookie".into(),
+                "__cf_bm=SecretCfToken9876543210; path=/v1/messages; expires=Thu, 09-Dec-2026 04:00:00 GMT; domain=.anthropic.com; HttpOnly; Secure; SameSite=None".into(),
+            ),
+            ("Anthropic-Organization-Id".into(), "org_secret_abc".into()),
+            ("anthropic-workspace-id".into(), "ws_secret_def".into()),
+            ("OpenAI-Organization".into(), "org-openai-123".into()),
+            ("OpenAI-Project".into(), "proj_openai_456".into()),
+            ("x-codex-turn-state".into(), "turn_state_secret_789".into()),
+            ("Authorization".into(), "Bearer resp_tok_987654".into()),
+            (
+                "Sec-WebSocket-Protocol".into(),
+                "realtime, openai-insecure-api-key.sk-proj-wssecret123".into(),
+            ),
+            ("anthropic-organization-id".into(), "org_secret_abc".into()), // duplicate
+            ("openai-project".into(), "   ".into()), // empty after OWS trim
+        ]);
+        assert_eq!(extracted.len(), 8);
+        assert!(extracted.contains(&b"org_secret_abc".to_vec()));
+        assert!(extracted.contains(&b"ws_secret_def".to_vec()));
+        assert!(extracted.contains(&b"org-openai-123".to_vec()));
+        assert!(extracted.contains(&b"proj_openai_456".to_vec()));
+        assert!(extracted.contains(&b"turn_state_secret_789".to_vec()));
+        assert!(extracted.contains(&b"Bearer resp_tok_987654".to_vec()));
+        assert!(extracted.contains(&b"realtime, openai-insecure-api-key.sk-proj-wssecret123".to_vec()));
+
+        // Passing extracted response values into scan_for_secret_leaks must NOT false-positive on
+        // Set-Cookie attributes (domain/path/HttpOnly/Secure), while catching actual token leaks!
+        let refs: Vec<&[u8]> = extracted.iter().map(Vec::as_slice).collect();
+        let clean_receipt = br#"{"request_line":"POST /v1/messages HTTP/1.1","host":"api.anthropic.com","date":"Thu, 09-Dec-2026 04:00:00 GMT","note":"Secure HttpOnly"}"#;
+        assert!(
+            scan_for_secret_leaks(&[("receipt", clean_receipt)], &refs).is_empty(),
+            "Set-Cookie attributes must not cause false-positive secret leaks"
+        );
+        let leaky_receipt = br#"{"error":"leaked SecretCfToken9876543210 in body"}"#;
+        assert!(
+            !scan_for_secret_leaks(&[("receipt", leaky_receipt)], &refs).is_empty(),
+            "leaked Set-Cookie value must be caught"
+        );
+    }
+
+    #[test]
+    fn test_hardened_query_param_rejection() {
+        // Benign LLM API query params remain allowed.
+        for ok_target in [
+            "/v1/messages",
+            "/v1/messages?beta=true",
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            "/v1beta/models/gemini-2.5-pro:generateContent?$alt=json",
+            "/openai/deployments/gpt-5/responses?api-version=2025-01-01&client_version=1.2.3",
+        ] {
+            assert!(
+                check_no_sensitive_query_params(ok_target).is_ok(),
+                "benign query target {ok_target:?} must be allowed"
+            );
+        }
+
+        // Semicolon separator, percent-encoded keys, malformed %, sensitive substrings, and embedded
+        // secret prefixes/JWTs in query values MUST all be rejected.
+        let bad_targets = [
+            // Semicolon separator
+            "/v1/messages?beta=true;api_key=abc",
+            "/v1/messages?alt=sse;token=xyz",
+            // Percent-encoded keys
+            "/v1/messages?%61%70%69_%6b%65%79=abc",
+            "/v1/messages?x%2dorg=acme",
+            "/v1/messages?user%5fid=42",
+            // Malformed percent encoding
+            "/v1/messages?beta%2=true",
+            "/v1/messages?beta%ZZ=true",
+            "/v1/messages?beta=true%2",
+            "/v1/messages?beta=100%",
+            // Sensitive key substrings
+            "/v1/messages?x_key=1",
+            "/v1/messages?my_token=1",
+            "/v1/messages?client_secret=1",
+            "/v1/messages?db_pass=1",
+            "/v1/messages?reauth=1",
+            "/v1/messages?bearer_val=1",
+            "/v1/messages?user_session=1",
+            "/v1/messages?my_sid=1",
+            "/v1/messages?x_csrf=1",
+            "/v1/messages?xsrf_val=1",
+            "/v1/messages?x_sig=1",
+            "/v1/messages?my_credential=1",
+            "/v1/messages?my_cookie=1",
+            "/v1/messages?contact_email=a@b.com",
+            "/v1/messages?end_user=alice",
+            "/v1/messages?account_id=123",
+            "/v1/messages?org_slug=acme",
+            "/v1/messages?tenant_id=t1",
+            "/v1/messages?workspace_id=w1",
+            "/v1/messages?project_id=p1",
+            "/v1/messages?billing_id=b1",
+            "/v1/messages?customer_id=c1",
+            "/v1/messages?device_id=d1",
+            // High-confidence embedded secret prefixes in query values
+            "/v1/messages?beta=sk-ant-api03-secret123",
+            "/v1/messages?beta=sk-proj-secret123",
+            "/v1/messages?beta=sk_live_secret123",
+            "/v1/messages?beta=AIzaSyTestKey1234",
+            "/v1/messages?beta=ya29.a0AfH6SMexample",
+            "/v1/messages?beta=AKIAIOSFODNN7EXAMPLE",
+            "/v1/messages?beta=ghp_1234567890abcdef",
+            "/v1/messages?beta=github_pat_11ABCDEF123",
+            "/v1/messages?beta=%73%6b%2d%61%6e%74%2dsecret123",
+            "/v1/messages?beta=eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig123",
+            "/v1/messages?beta=eyJhbGci%2eeyJzdWIi%2esig123",
+            "/v1/messages?sk-proj-baretoken123",
+        ];
+
+        for bad in bad_targets {
+            assert!(
+                check_no_sensitive_query_params(bad).is_err(),
+                "sensitive/malformed query target {bad:?} MUST be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_scan_for_secret_leaks_basic_jwt_prefix_and_decoded_haystacks() {
+        // 1. Authorization: Basic / Basic / standalone b64 decoding (full credential + password >= 8)
+        let basic_full = b"Authorization: Basic YWxpY2U6U3VwZXJTZWNyZXRQdzk5"; // alice:SuperSecretPw99
+        let basic_short = b"Basic YWxpY2U6U3VwZXJTZWNyZXRQdzk5";
+        let basic_raw_slice = b"YWxpY2U6U3VwZXJTZWNyZXRQdzk5";
+        for sec in [&basic_full[..], &basic_short[..], &basic_raw_slice[..]] {
+            assert!(
+                !scan_for_secret_leaks(&[("r", b"cred=alice:SuperSecretPw99")], &[sec]).is_empty(),
+                "must catch decoded Basic user:pass"
+            );
+            assert!(
+                !scan_for_secret_leaks(&[("r", b"pw=SuperSecretPw99")], &[sec]).is_empty(),
+                "must catch decoded Basic password"
+            );
+            // Short username (< 8) must NOT trigger a false positive.
+            assert!(
+                scan_for_secret_leaks(&[("r", b"hello alice")], &[sec]).is_empty(),
+                "short Basic username must not false-positive"
+            );
+        }
+
+        // 2. 3-segment JWT payload claim extraction (top-level + nested OpenAI claims)
+        let jwt_payload = br#"{"sub":"auth0|user998877","name":"Alice Wonder","https://api.openai.com/profile":{"email":"alice.wonder@example.com"},"https://api.openai.com/auth":{"chatgpt_user_id":"user-ChatGptId777"}}"#;
+        let jwt_p_b64 = String::from_utf8(base64_encode_standard(jwt_payload))
+            .unwrap()
+            .replace('+', "-")
+            .replace('/', "_")
+            .trim_end_matches('=')
+            .to_string();
+        let jwt_tok = format!("Bearer eyJhbGciOiJSUzI1NiJ9.{jwt_p_b64}.SignatureSegment12345");
+        for leaked_claim in [
+            b"alice.wonder@example.com".as_slice(),
+            b"user-ChatGptId777".as_slice(),
+            b"auth0|user998877".as_slice(),
+            b"Alice Wonder".as_slice(),
+        ] {
+            let mut hay = b"response body mentions ".to_vec();
+            hay.extend_from_slice(leaked_claim);
+            assert!(
+                !scan_for_secret_leaks(&[("resp", &hay)], &[jwt_tok.as_bytes()]).is_empty(),
+                "must catch leaked JWT payload claim {:?}",
+                String::from_utf8_lossy(leaked_claim)
+            );
+        }
+
+        // 3. 12-byte prefix needle for high-entropy API key tokens (masked error echoes)
+        let api_keys: &[(&[u8], &[u8])] = &[
+            (
+                b"sk-proj-abcd1234EFGH5678ijkl9012",
+                b"Invalid key sk-proj-abcd1234****",
+            ),
+            (
+                b"ghp_1234567890abcdefABCDEF1234",
+                b"Bad token ghp_12345678****",
+            ),
+            (
+                b"github_pat_11ABCDEF1234567890",
+                b"Denied github_pat_1****",
+            ),
+            (b"AKIAIOSFODNN7EXAMPLE", b"Rejected key AKIAIOSFODNN****"),
+            (b"AIzaSyB1234567890abcdef", b"Invalid AIzaSyB12345****"),
+            (b"ya29.a0AfH6SMxyz987654321", b"Expired ya29.a0AfH6S****"),
+        ];
+        for &(key, masked_echo) in api_keys {
+            assert!(
+                !scan_for_secret_leaks(&[("err", masked_echo)], &[key]).is_empty(),
+                "must catch 12-byte masked prefix echo for {:?}",
+                String::from_utf8_lossy(masked_echo)
+            );
+        }
+
+        // 4. Percent-decoded haystack copy catches all-hex percent-encoded secrets.
+        let secret = b"sk-proj-abcd1234EFGH5678";
+        let pct_hay = b"err=%73%6b%2d%70%72%6f%6a%2d%61%62%63%64%31%32%33%34";
+        let pct_hits = scan_for_secret_leaks(&[("pct", pct_hay)], &[secret]);
+        assert!(
+            pct_hits.iter().any(|h| h.contains("(percent-decoded)")),
+            "expected percent-decoded leak hit, got {pct_hits:?}"
+        );
+
+        // 5. JSON-unescaped haystack copy catches `\uXXXX`-obfuscated secrets.
+        let json_u_hay = br#"{"error":"Invalid key \u0073\u006b\u002d\u0070\u0072\u006f\u006a\u002d\u0061\u0062\u0063\u0064"}"#;
+        let json_u_hits = scan_for_secret_leaks(&[("json_u", json_u_hay)], &[secret]);
+        assert!(
+            json_u_hits.iter().any(|h| h.contains("(json-unescaped)")),
+            "expected json-unescaped leak hit, got {json_u_hits:?}"
+        );
+    }
+
+    #[test]
+    fn test_request_prompt_preview_skips_metadata_boilerplate() {
+        // 1. Anthropic user message with `<system-reminder>` block before real text.
+        let anthropic_mixed = br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":[{"type":"text","text":"<system-reminder>cwd=/Users/alice/private</system-reminder>"},{"type":"text","text":"Explain ML-KEM-1024"}]}]}"#;
+        let (m, p) = parse_request_model_and_summary(anthropic_mixed, None);
+        assert_eq!(m.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(p, "Explain ML-KEM-1024");
+
+        // 2. Anthropic where latest user message is ONLY `<system-reminder>`, falls back to prior real user message.
+        let anthropic_prev = br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"Audit src/http.rs"},{"role":"assistant","content":"On it"},{"role":"user","content":[{"type":"text","text":"<system-reminder>hook output</system-reminder>"}]}]}"#;
+        let (_, p2) = parse_request_model_and_summary(anthropic_prev, None);
+        assert_eq!(p2, "Audit src/http.rs");
+
+        // 3. OpenAI/Codex `input` skips `<environment_context>` and `<user_info>` blocks and messages.
+        let codex_input = br#"{"model":"gpt-5.3-codex","input":[{"role":"user","content":[{"type":"input_text","text":"Harden header masking"}]},{"role":"user","content":[{"type":"input_text","text":"<environment_context><cwd>/Users/alice</cwd></environment_context>"},{"type":"input_text","text":"<user_info>email=alice@example.com</user_info>"}]}]}"#;
+        let (m3, p3) = parse_request_model_and_summary(codex_input, None);
+        assert_eq!(m3.as_deref(), Some("gpt-5.3-codex"));
+        assert_eq!(p3, "Harden header masking");
+
+        // 4. Only metadata boilerplate present -> empty preview (never promotes boilerplate).
+        let only_meta = br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"<system-reminder>internal metadata only</system-reminder>"}]}"#;
+        let (_, p4) = parse_request_model_and_summary(only_meta, None);
+        assert_eq!(p4, "");
     }
 }
