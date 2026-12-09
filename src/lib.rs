@@ -9,6 +9,8 @@ pub mod policy;
 pub mod pq;
 pub mod protocol;
 pub mod sandbox;
+pub mod summary;
+pub mod tee;
 pub mod tls13;
 pub mod types;
 pub mod vole_ghash;

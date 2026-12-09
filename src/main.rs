@@ -16,7 +16,6 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    io::Write as _,
     net::SocketAddr,
     path::{Path, PathBuf},
     pin::Pin,
@@ -30,7 +29,7 @@ use std::{
 };
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -48,22 +47,35 @@ use noldor::{
     agy_proxy::{AgyLoopbackProxy, DEFAULT_AGY_UPSTREAM_HOST},
     http::{parse_and_split_http_request, zstd_decode_bounded},
     jwt_nullifier::TaskNullifierRegistry,
-    policy::{ModelPolicy, PolicyPreset, ReasoningEffort, canonicalize_model_id},
+    policy::{
+        ModelPolicy, PolicyPreset, ReasoningEffort, canonical_policy_hash_sha384_hex,
+        canonicalize_model_id, host_matches_canonical_model_provider,
+        is_codex_ws_warmup_request_bytes,
+    },
     pq::{PqDualKeypair, PqDualVerifyingKey},
     protocol::{
         ChainVerificationReport, ConnectionAuditReport, RelayConfig, RelayDaemon, SelfBenchConfig,
         SignedReceipt, TurnExecutionResult, TurnMeta, TurnTimings, VerifiedReceiptData,
-        VerifierConfig, WsIdleAction, base64_decode, is_primary_http_inference,
-        local_request_has_upgrade, local_request_path, local_request_wants_close, peak_rss_mb,
-        pubkey_path_for_keyfile, read_local_http_request, run_self_bench, run_verifier_connection,
-        scan_pre_send_request_for_own_secrets, scan_turn_for_secret_leaks, verify_receipt_chain,
-        verify_receipt_policy,
+        VerifierConfig, WsIdleAction, base64_decode, compute_turn_leaf_from_receipt,
+        is_primary_http_inference, local_request_has_upgrade, local_request_path,
+        local_request_wants_close, peak_rss_mb, pubkey_path_for_keyfile, read_local_http_request,
+        run_self_bench, run_verifier_connection, scan_pre_send_request_for_own_secrets,
+        scan_turn_for_secret_leaks, verify_receipt_chain, verify_receipt_policy,
+        verify_receipt_policy_with_turn,
     },
     sandbox::{
         CleanWorkspace, PiiAuditReport, PiiGuard, PiiMode, build_agy_command_with_options,
         build_claude_command_with_options, build_codex_command_with_options,
         collect_local_pii_hints, validate_cli_model_arg, validate_extra_args,
     },
+    summary::{
+        AssuranceTier, LOCAL_AUDIT_ARCHIVE_VERSION, LocalAuditArchive, LocalAuditTurnEntry,
+        MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES, RevealedTurnsBundle, SignedSummaryReceipt,
+        decrypt_audit_archive, is_valid_repo_commit_or_digest, paths_refer_to_same_target,
+        read_audit_key_file, read_bounded_regular_file_nofollow, reveal_turns_from_archive,
+        verify_revealed_turns, write_encrypted_audit_files, write_private_file_atomic,
+    },
+    tee::{TeeBackend, TeePolicyPin, compute_tee_key_binding_hex, verify_tee_attestation_pin},
     tls13::RawRecord,
     types::WireMetrics,
     ws::{
@@ -140,9 +152,24 @@ enum Cmd {
         /// TCP listen address for Relay daemon connections.
         #[arg(long, default_value = "127.0.0.1:7443")]
         listen: SocketAddr,
-        /// Path to persistent Dual-PQ signing keypair JSON (created if missing).
+        /// Path to persistent Dual-PQ signing keypair JSON (created if missing; unused when `--ephemeral-key` is set).
         #[arg(long, default_value = "verifier.pqkey.json")]
         key_file: PathBuf,
+        /// Generate an ephemeral Dual-PQ signing keypair strictly in RAM (never reads or writes `--key-file`).
+        #[arg(long, conflicts_with = "key_file")]
+        ephemeral_key: bool,
+        /// Optional path to write the Verifier's public verifying key JSON (useful with `--ephemeral-key`).
+        #[arg(long)]
+        pubkey_out: Option<PathBuf>,
+        /// Zero-retention RAM mode: wipe every turn body immediately after policy/continuity checks (paired with `NoldorSummaryReceipt`).
+        #[arg(long)]
+        summary_only: bool,
+        /// Omit plaintext `initial_prompt_text` and `final_output_text` from signed `NoldorSummaryReceipt`s (sign SHA-384 hashes only).
+        #[arg(long)]
+        redact_summary_text: bool,
+        /// Allow deterministic output-forcing parameters (`logit_bias`, `responseSchema`/`text.format`, `stop_sequences`, small `max_tokens`) under `--policy-preset`.
+        #[arg(long)]
+        allow_output_forcing: bool,
         /// Instruct connecting Relay daemons to pre-warm Dual-Ferret RCOTs at startup.
         #[arg(long)]
         prewarm: bool,
@@ -222,6 +249,21 @@ enum Cmd {
         /// Hold decrypted response plaintext on Verifier until nullifier checks and Dual-PQ signing succeed.
         #[arg(long)]
         commit_before_decrypt: bool,
+        /// Zero-retention summary mode: write `conn-NNN.summary.receipt.json` + local `0o600` encrypted `conn-NNN.audit.enc`/`.key` instead of raw per-turn receipts.
+        #[arg(long)]
+        summary_only: bool,
+        /// Omit plaintext `initial_prompt_text` and `final_output_text` from `NoldorSummaryReceipt` (hashes only).
+        #[arg(long)]
+        redact_summary_text: bool,
+        /// Optional pinned repository commit SHA or OCI digest (for `pinned-sandbox` assurance tier).
+        #[arg(long)]
+        repo_commit_sha: Option<String>,
+        /// Optional pinned 96-hex SHA-384 hardware TEE measurement (TDX MRTD / SEV-SNP / Nitro PCR0); fails closed if Verifier lacks matching attestation.
+        #[arg(long)]
+        tee_measurement: Option<String>,
+        /// Optional expected hardware TEE backend (`intel-tdx`, `amd-sev-snp`, or `aws-nitro`) paired with `--tee-measurement`.
+        #[arg(long, value_enum)]
+        tee_backend: Option<TeeBackend>,
     },
 
     /// Run `claude`, `codex`, or `agy` inside an ephemeral clean sandbox with PII guard, local relay, and full receipt verification.
@@ -301,13 +343,52 @@ enum Cmd {
         /// Minimum required reasoning effort level (`none|minimal|low|medium|high|xhigh|max|ultra`).
         #[arg(long, value_name = "LEVEL")]
         min_reasoning_effort: Option<ReasoningEffort>,
+        /// Zero-retention summary mode: write `conn-NNN.summary.receipt.json` + local `0o600` encrypted `conn-NNN.audit.enc`/`.key` instead of raw per-turn receipts.
+        #[arg(long)]
+        summary_only: bool,
+        /// Omit plaintext `initial_prompt_text` and `final_output_text` from `NoldorSummaryReceipt` (hashes only).
+        #[arg(long)]
+        redact_summary_text: bool,
+        /// Optional pinned repository commit SHA or OCI digest (for `pinned-sandbox` assurance tier).
+        #[arg(long)]
+        repo_commit_sha: Option<String>,
+        /// Allow deterministic output-forcing parameters under active model policy.
+        #[arg(long)]
+        allow_output_forcing: bool,
+        /// Optional pinned 96-hex SHA-384 hardware TEE measurement; fails closed if external Verifier lacks matching attestation.
+        #[arg(long)]
+        tee_measurement: Option<String>,
+        /// Optional expected hardware TEE backend (`intel-tdx`, `amd-sev-snp`, or `aws-nitro`) paired with `--tee-measurement`.
+        #[arg(long, value_enum)]
+        tee_backend: Option<TeeBackend>,
     },
 
-    /// Offline verification of a Dual-PQ signed receipt and/or multi-turn prefix chain.
+    /// Offline verification of a Dual-PQ signed receipt, multi-turn prefix chain, summary receipt, or selective reveal bundle.
     Verify {
         /// Path to a saved `wire-NNN.receipt.json` file.
-        #[arg(long, required_unless_present = "chain")]
+        #[arg(long, required_unless_present_any = ["chain", "summary_receipt"])]
         receipt: Option<PathBuf>,
+        /// Path to a saved `conn-NNN.summary.receipt.json` (`noldor-cnsa2-summary-v1`) file.
+        #[arg(long)]
+        summary_receipt: Option<PathBuf>,
+        /// Optional selective-reveal bundle JSON (`noldor reveal`) verified against `--summary-receipt`'s Merkle root.
+        #[arg(long, requires = "summary_receipt")]
+        revealed: Option<PathBuf>,
+        /// Minimum required assurance tier for `--summary-receipt` (`api-provenance`, `pinned-sandbox`, or `pure-inference`).
+        #[arg(long, value_enum, requires = "summary_receipt")]
+        require_tier: Option<AssuranceTier>,
+        /// Optional expected pinned Git commit SHA or OCI digest for `--summary-receipt` (`pinned-sandbox` verification).
+        #[arg(long, requires = "summary_receipt")]
+        expected_repo_commit_sha: Option<String>,
+        /// Optional pinned 96-hex SHA-384 hardware TEE measurement (fails closed if summary receipt lacks matching verified TEE attestation).
+        #[arg(long)]
+        tee_measurement: Option<String>,
+        /// Optional expected hardware TEE backend (`intel-tdx`, `amd-sev-snp`, or `aws-nitro`) paired with `--tee-measurement`.
+        #[arg(long, value_enum)]
+        tee_backend: Option<TeeBackend>,
+        /// Optional nullifier epoch bound into `--tee-measurement` verification (default `"default-epoch-v1"`).
+        #[arg(long, default_value = "default-epoch-v1")]
+        nullifier_epoch: String,
         /// Pinned Verifier Dual-PQ public key JSON (`verifier.pqpub.json`). Required unless `--allow-unpinned-verifier` is set.
         #[arg(long)]
         verifier_pubkey: Option<PathBuf>,
@@ -332,6 +413,28 @@ enum Cmd {
         /// Minimum required reasoning effort level (`none|minimal|low|medium|high|xhigh|max|ultra`).
         #[arg(long, value_name = "LEVEL")]
         min_reasoning_effort: Option<ReasoningEffort>,
+        /// Allow deterministic output-forcing parameters under active model policy.
+        #[arg(long)]
+        allow_output_forcing: bool,
+    },
+
+    /// Decrypt selected turns from a local `0o600` encrypted audit archive (`audit.enc`) and emit a Merkle-verified reveal bundle.
+    Reveal {
+        /// Path to the signed `NoldorSummaryReceipt` JSON (`conn-NNN.summary.receipt.json`).
+        #[arg(long)]
+        summary_receipt: PathBuf,
+        /// Path to the local encrypted audit archive (`conn-NNN.audit.enc`).
+        #[arg(long)]
+        audit_log: PathBuf,
+        /// Path to the local `0o600` AES-256-GCM audit key (`conn-NNN.audit.key`).
+        #[arg(long)]
+        audit_key: PathBuf,
+        /// Optional comma-separated or repeatable 1-based turn indices to reveal (if omitted, reveals all archived turns).
+        #[arg(long = "turns", value_delimiter = ',')]
+        turns: Vec<u64>,
+        /// Output path for the Merkle-verified `RevealedTurnsBundle` JSON (`0o600`).
+        #[arg(long)]
+        out: PathBuf,
     },
 
     /// Built-in local end-to-end protocol benchmark (PQ transport + PQ Base OT + X25519MLKEM768 + Dual-PQ receipts).
@@ -370,6 +473,11 @@ async fn main() -> Result<()> {
         Cmd::Verifier {
             listen,
             key_file,
+            ephemeral_key,
+            pubkey_out,
+            summary_only,
+            redact_summary_text,
+            allow_output_forcing,
             prewarm,
             nullifier_epoch,
             nullifier_db,
@@ -382,6 +490,11 @@ async fn main() -> Result<()> {
             cmd_verifier(
                 listen,
                 key_file,
+                ephemeral_key,
+                pubkey_out,
+                summary_only,
+                redact_summary_text,
+                allow_output_forcing,
                 prewarm,
                 nullifier_epoch,
                 nullifier_db,
@@ -411,6 +524,11 @@ async fn main() -> Result<()> {
             forbid_pii,
             task_id,
             commit_before_decrypt,
+            summary_only,
+            redact_summary_text,
+            repo_commit_sha,
+            tee_measurement,
+            tee_backend,
         } => {
             cmd_relay(
                 listen,
@@ -430,6 +548,11 @@ async fn main() -> Result<()> {
                 forbid_pii,
                 task_id,
                 commit_before_decrypt,
+                summary_only,
+                redact_summary_text,
+                repo_commit_sha,
+                tee_measurement,
+                tee_backend,
             )
             .await
         }
@@ -459,6 +582,12 @@ async fn main() -> Result<()> {
             policy_preset,
             allow_model,
             min_reasoning_effort,
+            summary_only,
+            redact_summary_text,
+            repo_commit_sha,
+            allow_output_forcing,
+            tee_measurement,
+            tee_backend,
         } => {
             cmd_run(
                 provider,
@@ -486,11 +615,24 @@ async fn main() -> Result<()> {
                 policy_preset,
                 allow_model,
                 min_reasoning_effort,
+                summary_only,
+                redact_summary_text,
+                repo_commit_sha,
+                allow_output_forcing,
+                tee_measurement,
+                tee_backend,
             )
             .await
         }
         Cmd::Verify {
             receipt,
+            summary_receipt,
+            revealed,
+            require_tier,
+            expected_repo_commit_sha,
+            tee_measurement,
+            tee_backend,
+            nullifier_epoch,
             verifier_pubkey,
             allow_unpinned_verifier,
             chain,
@@ -499,8 +641,16 @@ async fn main() -> Result<()> {
             policy_preset,
             allow_model,
             min_reasoning_effort,
+            allow_output_forcing,
         } => cmd_verify(
             receipt,
+            summary_receipt,
+            revealed,
+            require_tier,
+            expected_repo_commit_sha,
+            tee_measurement,
+            tee_backend,
+            nullifier_epoch,
             verifier_pubkey,
             allow_unpinned_verifier,
             chain,
@@ -509,7 +659,15 @@ async fn main() -> Result<()> {
             policy_preset,
             allow_model,
             min_reasoning_effort,
+            allow_output_forcing,
         ),
+        Cmd::Reveal {
+            summary_receipt,
+            audit_log,
+            audit_key,
+            turns,
+            out,
+        } => cmd_reveal(summary_receipt, audit_log, audit_key, turns, out),
         Cmd::SelfBench {
             turns,
             prefer_aes128,
@@ -543,6 +701,11 @@ fn format_model_policy(policy: Option<&ModelPolicy>) -> String {
 async fn cmd_verifier(
     listen: SocketAddr,
     key_file: PathBuf,
+    ephemeral_key: bool,
+    pubkey_out: Option<PathBuf>,
+    summary_only: bool,
+    redact_summary_text: bool,
+    allow_output_forcing: bool,
     prewarm: bool,
     nullifier_epoch: String,
     nullifier_db: Option<PathBuf>,
@@ -552,13 +715,48 @@ async fn cmd_verifier(
     allow_model: Vec<String>,
     min_reasoning_effort: Option<ReasoningEffort>,
 ) -> Result<()> {
-    let model_policy = ModelPolicy::from_parts(policy_preset, &allow_model, min_reasoning_effort)?;
+    let model_policy = ModelPolicy::from_parts(policy_preset, &allow_model, min_reasoning_effort)?
+        .map(|p| p.with_allow_output_forcing(allow_output_forcing));
+    if allow_output_forcing && model_policy.is_none() {
+        bail!(
+            "--allow-output-forcing requires an active model policy (--policy-preset, --allow-model, or --min-reasoning-effort)"
+        );
+    }
 
-    let keypair = Arc::new(PqDualKeypair::load_or_create(&key_file)?);
+    let (keypair, key_source_label, written_pub_path, print_ephemeral_vk) = if ephemeral_key {
+        let kp = Arc::new(PqDualKeypair::generate()?);
+        let vk = kp.verifying_key();
+        let (pub_path_str, should_print) = if let Some(out_p) = &pubkey_out {
+            std::fs::write(out_p, serde_json::to_vec_pretty(&vk)?)
+                .with_context(|| format!("write verifier public key to {}", out_p.display()))?;
+            (out_p.display().to_string(), false)
+        } else {
+            (
+                "stderr (in-memory ephemeral key; pass --pubkey-out <PATH> to write a file)"
+                    .to_string(),
+                true,
+            )
+        };
+        (
+            kp,
+            "ephemeral-ram-only".to_string(),
+            pub_path_str,
+            should_print,
+        )
+    } else {
+        let kp = Arc::new(PqDualKeypair::load_or_create(&key_file)?);
+        let vk = kp.verifying_key();
+        let pub_path = pubkey_out.unwrap_or_else(|| pubkey_path_for_keyfile(&key_file));
+        std::fs::write(&pub_path, serde_json::to_vec_pretty(&vk)?)
+            .with_context(|| format!("write verifier public key to {}", pub_path.display()))?;
+        (
+            kp,
+            key_file.display().to_string(),
+            pub_path.display().to_string(),
+            false,
+        )
+    };
     let vk = keypair.verifying_key();
-    let pub_path = pubkey_path_for_keyfile(&key_file);
-    std::fs::write(&pub_path, serde_json::to_vec_pretty(&vk)?)
-        .with_context(|| format!("write verifier public key to {}", pub_path.display()))?;
 
     let enforce_unique = enforce_unique_task_nullifier || nullifier_db.is_some();
     let nullifier_registry = match &nullifier_db {
@@ -575,15 +773,16 @@ async fn cmd_verifier(
         .with_context(|| format!("bind verifier listener on {listen}"))?;
 
     eprintln!(
-        "noldor v{} verifier listening on {listen} | max_conns={MAX_CONCURRENT_VERIFIER_CONNS} | prewarm={prewarm} | dual-PQ fingerprint (SHA-384): {}",
+        "noldor v{} verifier listening on {listen} | max_conns={MAX_CONCURRENT_VERIFIER_CONNS} | prewarm={prewarm} | zero_retention={summary_only} redact_summary_text={redact_summary_text} | dual-PQ fingerprint (SHA-384): {}",
         noldor::VERSION,
         vk.fingerprint_sha384_hex()
     );
-    eprintln!(
-        "verifier key={} | public key written to {}",
-        key_file.display(),
-        pub_path.display()
-    );
+    eprintln!("verifier key={key_source_label} | public key={written_pub_path}");
+    if print_ephemeral_vk
+        && let Ok(vk_json) = serde_json::to_string(&vk)
+    {
+        eprintln!("verifier ephemeral_pubkey_json={vk_json}");
+    }
     eprintln!(
         "verifier anti-Sybil nullifiers: epoch={nullifier_epoch} | enforce_unique_task_nullifier={enforce_unique} | db={}",
         nullifier_db
@@ -655,7 +854,9 @@ async fn cmd_verifier(
                     .with_enforce_unique_task_nullifier(enforce_unique)
                     .with_nullifier_registry(nullifier_registry.clone())
                     .with_require_commit_before_decrypt(require_commit_before_decrypt)
-                    .with_model_policy(model_policy.clone());
+                    .with_model_policy(model_policy.clone())
+                    .with_zero_retention(summary_only)
+                    .with_redact_summary_text(redact_summary_text);
                 let h = tokio::spawn(async move {
                     let _permit = permit;
                     let t = Instant::now();
@@ -994,27 +1195,8 @@ fn create_private_output_dir(path: &Path) -> Result<()> {
 }
 
 fn write_private_output_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    #[cfg(unix)]
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .with_context(|| format!("open private output file {}", path.display()))?;
-        f.write_all(bytes)
-            .with_context(|| format!("write private output file {}", path.display()))?;
-        f.flush()
-            .with_context(|| format!("flush private output file {}", path.display()))?;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes)
-            .with_context(|| format!("write output file {}", path.display()))?;
-    }
-    Ok(())
+    write_private_file_atomic(path, bytes)
+        .with_context(|| format!("write private output file {}", path.display()))
 }
 
 /// Returns only the filename basename (e.g. `wire-001.receipt.json`) so local `/Users/<user>/...`
@@ -1151,6 +1333,51 @@ fn validate_verifier_pinning(
     }
 }
 
+fn parse_optional_tee_pin(
+    tee_measurement: Option<&str>,
+    tee_backend: Option<TeeBackend>,
+) -> Result<Option<TeePolicyPin>> {
+    match (tee_measurement, tee_backend) {
+        (Some(m), backend) => Ok(Some(TeePolicyPin::parse_measurement(m, backend)?)),
+        (None, Some(b)) => bail!(
+            "--tee-backend {} requires --tee-measurement <96-hex-sha384>",
+            b
+        ),
+        (None, None) => Ok(None),
+    }
+}
+
+fn validate_optional_repo_commit_sha(repo_commit_sha: Option<&str>) -> Result<()> {
+    if let Some(s) = repo_commit_sha
+        && !is_valid_repo_commit_or_digest(s)
+    {
+        bail!(
+            "INVALID_REPO_COMMIT_SHA: --repo-commit-sha must be a 40/64-char hex Git SHA or sha256:<64-hex> / sha384:<96-hex> OCI digest (got {s:?})"
+        );
+    }
+    Ok(())
+}
+
+fn decode_receipt_bodies_for_leaf(rcpt: &SignedReceipt) -> (Vec<u8>, Vec<u8>) {
+    let req_bytes = if rcpt.payload.request_body_zstd_b64.is_empty() {
+        Vec::new()
+    } else {
+        base64_decode(&rcpt.payload.request_body_zstd_b64)
+            .ok()
+            .and_then(|z| zstd_decode_bounded(&z, MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES).ok())
+            .unwrap_or_default()
+    };
+    let resp_bytes = if rcpt.payload.response_body_zstd_b64.is_empty() {
+        Vec::new()
+    } else {
+        base64_decode(&rcpt.payload.response_body_zstd_b64)
+            .ok()
+            .and_then(|z| zstd_decode_bounded(&z, MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES).ok())
+            .unwrap_or_default()
+    };
+    (req_bytes, resp_bytes)
+}
+
 #[derive(Clone)]
 struct RelayServerContext {
     daemon: RelayDaemon,
@@ -1159,14 +1386,79 @@ struct RelayServerContext {
     prefix: String,
     normalized_refuse_paths: Arc<Vec<String>>,
     pii_guard: Arc<PiiGuard>,
+    summary_only: bool,
+    redact_summary_text: bool,
+    repo_commit_sha: Option<String>,
+    local_audit_turns: Arc<StdMutex<BTreeMap<u64, Vec<LocalAuditTurnEntry>>>>,
+    active_turn_count: Arc<AtomicUsize>,
+    pending_finalize_conns: Arc<StdMutex<BTreeSet<u64>>>,
     recorded_receipts: Option<Arc<StdMutex<Vec<(u64, PathBuf)>>>>,
+    recorded_summaries: Option<Arc<StdMutex<Vec<(u64, PathBuf, PathBuf, PathBuf)>>>>,
     recorded_audits: Option<Arc<StdMutex<Vec<ConnectionAuditReport>>>>,
     sybil_errors: Option<Arc<StdMutex<Vec<String>>>>,
     policy_errors: Option<Arc<StdMutex<Vec<String>>>>,
     secret_leak_errors: Option<Arc<StdMutex<Vec<String>>>>,
     pii_errors: Option<Arc<StdMutex<Vec<String>>>>,
+    summary_errors: Option<Arc<StdMutex<Vec<String>>>>,
     shutdown_notify: Arc<Notify>,
     shutdown_requested: Arc<AtomicBool>,
+}
+
+/// RAII guard tracking in-flight HTTP turns so concurrent `--summary-only` sockets never
+/// finalize a connection before every sibling turn has finished inserting its local audit leaf.
+struct ActiveTurnGuard {
+    active_turn_count: Arc<AtomicUsize>,
+    released: bool,
+}
+
+impl ActiveTurnGuard {
+    fn enter(ctx: &RelayServerContext) -> Self {
+        ctx.active_turn_count.fetch_add(1, Ordering::AcqRel);
+        Self {
+            active_turn_count: ctx.active_turn_count.clone(),
+            released: false,
+        }
+    }
+
+    /// Releases the in-flight slot and returns `true` iff zero turns remain in flight.
+    fn release(mut self) -> bool {
+        self.released = true;
+        self.active_turn_count.fetch_sub(1, Ordering::AcqRel) == 1
+    }
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            self.active_turn_count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+fn queue_conn_for_summary_finalize(ctx: &RelayServerContext, conn_id: u64) {
+    if !ctx.summary_only {
+        return;
+    }
+    if let Ok(mut g) = ctx.pending_finalize_conns.lock() {
+        g.insert(conn_id);
+    }
+}
+
+async fn drain_pending_summary_finalizations(ctx: &RelayServerContext) {
+    if !ctx.summary_only || ctx.active_turn_count.load(Ordering::Acquire) > 0 {
+        return;
+    }
+    loop {
+        let next_conn = ctx
+            .pending_finalize_conns
+            .lock()
+            .ok()
+            .and_then(|mut g| g.pop_first());
+        let Some(conn_id) = next_conn else {
+            break;
+        };
+        finalize_and_persist_summary_for_conn(ctx, conn_id).await;
+    }
 }
 
 impl RelayServerContext {
@@ -1215,6 +1507,208 @@ fn record_pii_error(ctx: &RelayServerContext, message: &str) {
         && let Ok(mut g) = pii_list.lock()
     {
         g.push(message.to_string());
+    }
+}
+
+fn record_summary_error(ctx: &RelayServerContext, message: &str) {
+    if let Some(sum_list) = &ctx.summary_errors
+        && let Ok(mut g) = sum_list.lock()
+    {
+        g.push(message.to_string());
+    }
+}
+
+fn record_local_audit_turn(ctx: &RelayServerContext, rcpt: &SignedReceipt) {
+    if !ctx.summary_only || !is_primary_inference_receipt(rcpt) {
+        return;
+    }
+    let (req_bytes, resp_bytes) = decode_receipt_bodies_for_leaf(rcpt);
+    // Keep Relay's local Merkle tree 1-for-1 synchronized with Verifier's SessionSummaryAccumulator:
+    // Codex WebSocket Turn-1 `generate: false` warm-ups are excluded from primary summary leaves.
+    if rcpt.payload.request_line.starts_with("WS ") && is_codex_ws_warmup_request_bytes(&req_bytes)
+    {
+        return;
+    }
+    let leaf = compute_turn_leaf_from_receipt(rcpt, &req_bytes, &resp_bytes);
+    let entry = LocalAuditTurnEntry {
+        leaf,
+        request_body_encoding: rcpt.payload.request_body_encoding.clone(),
+        request_body_zstd_b64: rcpt.payload.request_body_zstd_b64.clone(),
+        response_body_zstd_b64: rcpt.payload.response_body_zstd_b64.clone(),
+    };
+    if let Ok(mut g) = ctx.local_audit_turns.lock() {
+        let list = g.entry(rcpt.payload.conn_id).or_default();
+        if !list
+            .iter()
+            .any(|existing| existing.leaf.turn_index == entry.leaf.turn_index)
+        {
+            list.push(entry);
+            list.sort_by_key(|t| t.leaf.turn_index);
+        }
+    }
+}
+
+fn audit_summary_receipt_text_before_write(
+    pii_guard: &PiiGuard,
+    summary_receipt: &SignedSummaryReceipt,
+) -> Vec<String> {
+    if pii_guard.mode() == PiiMode::Off {
+        return Vec::new();
+    }
+    let mut hard_blocks = Vec::new();
+    for (field, maybe_text) in [
+        (
+            "initial_prompt_text",
+            summary_receipt.payload.initial_prompt_text.as_deref(),
+        ),
+        (
+            "final_output_text",
+            summary_receipt.payload.final_output_text.as_deref(),
+        ),
+    ] {
+        if let Some(text) = maybe_text {
+            for tag in pii_guard.audit_response_for_receipt(text.as_bytes(), &[]) {
+                if is_hard_block_response_audit_tag(&tag) {
+                    hard_blocks.push(format!("{field}:{tag}"));
+                }
+            }
+        }
+    }
+    hard_blocks
+}
+
+async fn finalize_and_persist_summary_for_conn(ctx: &RelayServerContext, conn_id: u64) {
+    if !ctx.summary_only {
+        return;
+    }
+    // Peek & sort local turns BEFORE calling the Verifier so a transient failure does not drop them.
+    let mut turns = match ctx
+        .local_audit_turns
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&conn_id).cloned())
+    {
+        Some(t) if !t.is_empty() => t,
+        _ => return,
+    };
+    turns.sort_by_key(|t| t.leaf.turn_index);
+
+    let summary_receipt = match ctx
+        .daemon
+        .finalize_connection_summary(
+            conn_id,
+            ctx.redact_summary_text,
+            ctx.repo_commit_sha.clone(),
+        )
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = format!("conn={conn_id} finalize summary failed: {e:#}");
+            record_summary_error(ctx, &msg);
+            eprintln!("[relay summary] {msg}");
+            return;
+        }
+    };
+
+    // Verifier has now consumed `completed_summaries[conn_id]`; remove our local copy.
+    if let Ok(mut g) = ctx.local_audit_turns.lock() {
+        g.remove(&conn_id);
+    }
+
+    let archive = LocalAuditArchive {
+        version: LOCAL_AUDIT_ARCHIVE_VERSION,
+        host: ctx.upstream_host.clone(),
+        conn_id,
+        turns,
+    };
+
+    // Cross-check local archive leaves against Verifier-signed Merkle root before persisting.
+    if let Err(e) = reveal_turns_from_archive(&summary_receipt, &archive, &[]) {
+        let msg = format!(
+            "conn={conn_id} local audit archive Merkle root mismatch against signed summary receipt: {e:#}"
+        );
+        record_summary_error(ctx, &msg);
+        eprintln!("[relay summary] {msg}");
+        return;
+    }
+
+    // Audit reassembled `initial_prompt_text` / `final_output_text` before persisting shareable summary JSON!
+    let summary_pii_blocks =
+        audit_summary_receipt_text_before_write(&ctx.pii_guard, &summary_receipt);
+    if !summary_pii_blocks.is_empty() {
+        let msg = format!(
+            "conn={conn_id} summary receipt PII/secret audit refused write: {:?}",
+            summary_pii_blocks
+        );
+        record_pii_error(ctx, &msg);
+        record_summary_error(ctx, &msg);
+        eprintln!("[relay summary] REFUSING TO WRITE SUMMARY RECEIPT: {msg}");
+        return;
+    }
+
+    let summary_path = ctx
+        .out_dir
+        .join(format!("conn-{conn_id:03}.summary.receipt.json"));
+    let enc_path = ctx.out_dir.join(format!("conn-{conn_id:03}.audit.enc"));
+    let key_path = ctx.out_dir.join(format!("conn-{conn_id:03}.audit.key"));
+
+    let summary_json = match serde_json::to_vec_pretty(&summary_receipt) {
+        Ok(b) => b,
+        Err(e) => {
+            let msg = format!("conn={conn_id} serialize summary receipt failed: {e:#}");
+            record_summary_error(ctx, &msg);
+            eprintln!("[relay summary] {msg}");
+            return;
+        }
+    };
+
+    // Write encrypted local audit archive + 0o600 key FIRST so a failed archive write never
+    // leaves an orphaned shareable summary receipt without its backing audit archive.
+    if let Err(e) = write_encrypted_audit_files(&archive, &enc_path, &key_path) {
+        let msg = format!("conn={conn_id} write encrypted audit archive failed: {e:#}");
+        record_summary_error(ctx, &msg);
+        eprintln!("[relay summary] {msg}");
+        return;
+    }
+    if let Err(e) = write_private_output_file(&summary_path, &summary_json) {
+        let msg = format!("conn={conn_id} write summary receipt failed: {e:#}");
+        record_summary_error(ctx, &msg);
+        eprintln!("[relay summary] {msg}");
+        return;
+    }
+
+    eprintln!(
+        "[relay summary] conn={conn_id} tier={} turns={} merkle={}.. summary={} audit_enc={}",
+        summary_receipt.payload.assurance_tier,
+        summary_receipt.payload.turns_count,
+        &summary_receipt.payload.transcript_merkle_root_sha384
+            [..summary_receipt.payload.transcript_merkle_root_sha384.len().min(16)],
+        summary_path.display(),
+        enc_path.display()
+    );
+
+    if let Some(rec_summaries) = &ctx.recorded_summaries
+        && let Ok(mut g) = rec_summaries.lock()
+    {
+        g.push((conn_id, summary_path, enc_path, key_path));
+    }
+}
+
+async fn finalize_all_pending_summaries(ctx: &RelayServerContext) {
+    if !ctx.summary_only {
+        return;
+    }
+    if let Ok(mut g) = ctx.pending_finalize_conns.lock() {
+        g.clear();
+    }
+    let pending_conn_ids: Vec<u64> = ctx
+        .local_audit_turns
+        .lock()
+        .map(|g| g.keys().copied().collect())
+        .unwrap_or_default();
+    for conn_id in pending_conn_ids {
+        finalize_and_persist_summary_for_conn(ctx, conn_id).await;
     }
 }
 
@@ -1710,6 +2204,14 @@ async fn handle_local_ws_socket(
                                 receipt: receipt_filename_for_meta(&receipt_path),
                             };
 
+                            // In --summary-only mode, record the Verifier-attested leaf immediately so
+                            // local and Verifier Merkle roots never diverge even if a later PII/secret
+                            // check aborts the socket (shareable summary JSON is still PII-audited
+                            // before writing, and hard blocks still fail closed).
+                            if ctx.summary_only {
+                                record_local_audit_turn(&ctx, &res.signed_receipt);
+                            }
+
                             let (resp_hard_blocks, resp_soft_warnings) =
                                 audit_receipt_response_before_write(
                                     &ctx.pii_guard,
@@ -1761,27 +2263,31 @@ async fn handle_local_ws_socket(
                             }
                             meta.secret_scan = secret_scan;
 
-                            let mut wrote_receipt = false;
-                            if let Err(e) = write_private_output_file(&receipt_path, &receipt_json)
-                            {
-                                eprintln!(
-                                    "[relay ws conn={ws_conn_id} #{n}] write receipt failed: {e:#}"
-                                );
-                            } else {
-                                wrote_receipt = true;
-                            }
-                            if let Ok(meta_json) = serde_json::to_vec_pretty(&meta)
-                                && let Err(e) = write_private_output_file(&meta_path, &meta_json)
-                            {
-                                eprintln!(
-                                    "[relay ws conn={ws_conn_id} #{n}] write meta failed: {e:#}"
-                                );
-                            }
-                            if wrote_receipt
-                                && let Some(rec_list) = &ctx.recorded_receipts
-                                && let Ok(mut g) = rec_list.lock()
-                            {
-                                g.push((n, receipt_path.clone()));
+                            if !ctx.summary_only {
+                                let mut wrote_receipt = false;
+                                if let Err(e) =
+                                    write_private_output_file(&receipt_path, &receipt_json)
+                                {
+                                    eprintln!(
+                                        "[relay ws conn={ws_conn_id} #{n}] write receipt failed: {e:#}"
+                                    );
+                                } else {
+                                    wrote_receipt = true;
+                                }
+                                if let Ok(meta_json) = serde_json::to_vec_pretty(&meta)
+                                    && let Err(e) =
+                                        write_private_output_file(&meta_path, &meta_json)
+                                {
+                                    eprintln!(
+                                        "[relay ws conn={ws_conn_id} #{n}] write meta failed: {e:#}"
+                                    );
+                                }
+                                if wrote_receipt
+                                    && let Some(rec_list) = &ctx.recorded_receipts
+                                    && let Ok(mut g) = rec_list.lock()
+                                {
+                                    g.push((n, receipt_path.clone()));
+                                }
                             }
 
                             let model_str = res
@@ -1803,8 +2309,13 @@ async fn handle_local_ws_socket(
                                     }
                                     (None, None) => String::new(),
                                 };
+                            let receipt_log_suffix = if ctx.summary_only {
+                                "summary_only=true".to_string()
+                            } else {
+                                format!("receipt={}", receipt_path.display())
+                            };
                             eprintln!(
-                                "[relay] [WS] turn={n} conn={} model={model_str}{turn_task_info} req={}B resp={}B wire_up={}B wire_down={}B ttfb={:.3}s total={:.3}s receipt={}",
+                                "[relay] [WS] turn={n} conn={} model={model_str}{turn_task_info} req={}B resp={}B wire_up={}B wire_down={}B ttfb={:.3}s total={:.3}s {receipt_log_suffix}",
                                 meta.conn_id,
                                 meta.request_body_bytes,
                                 meta.response_body_bytes,
@@ -1812,7 +2323,6 @@ async fn handle_local_ws_socket(
                                 meta.wire.total_down_bytes,
                                 meta.timings.upstream_ttfb_s,
                                 meta.timings.total_s,
-                                receipt_path.display(),
                             );
 
                             let log_line = RelayTurnLogLine {
@@ -1857,8 +2367,9 @@ async fn handle_local_ws_socket(
                                 request_reasoning_effort: meta.request_reasoning_effort.clone(),
                                 response_reasoning_effort: meta.response_reasoning_effort.clone(),
                                 peak_rss_mb: meta.process_peak_rss_mb,
-                                receipt: receipt_path.display().to_string(),
-                                meta: meta_path.display().to_string(),
+                                receipt: (!ctx.summary_only)
+                                    .then(|| receipt_path.display().to_string()),
+                                meta: (!ctx.summary_only).then(|| meta_path.display().to_string()),
                             };
                             if let Ok(s) = serde_json::to_string(&log_line) {
                                 eprintln!("{s}");
@@ -2087,9 +2598,13 @@ async fn handle_local_ws_socket(
                 audit.body_records_audited,
                 audit.anti_body_tamper_ok
             );
+            if audit.anti_body_tamper_ok {
+                finalize_and_persist_summary_for_conn(&ctx, ws_conn_id).await;
+            }
         }
         Ok(None) => {
             eprintln!("[relay ws conn={ws_conn_id}] session closed cleanly (no audit report)");
+            finalize_and_persist_summary_for_conn(&ctx, ws_conn_id).await;
         }
         Err(e) => {
             let err_msg = format!("{e:#}");
@@ -2278,6 +2793,7 @@ async fn handle_local_relay_socket(
             break;
         }
 
+        let active_turn_guard = ActiveTurnGuard::enter(&ctx);
         let (turn_res, wrote_any) = {
             let mut tracked = TrackWritten {
                 inner: &mut local_sock,
@@ -2289,6 +2805,23 @@ async fn handle_local_relay_socket(
 
         match turn_res {
             Ok(res) => {
+                // Record Verifier-attested leaf BEFORE releasing `active_turn_guard` or running
+                // slow serialization/PII checks so concurrent HTTP tasks never race on
+                // `local_audit_turns` or diverge from the Verifier's Merkle tree.
+                if ctx.summary_only {
+                    record_local_audit_turn(&ctx, &res.signed_receipt);
+                    for audit in res
+                        .prior_closed_audits
+                        .iter()
+                        .chain(res.closed_audit.iter())
+                    {
+                        if audit.anti_body_tamper_ok {
+                            queue_conn_for_summary_finalize(&ctx, audit.conn_id);
+                        }
+                    }
+                }
+                let should_drain_summaries = active_turn_guard.release();
+
                 // Use the Verifier/Daemon-locked monotonic `turn_index` for race-free filenames!
                 let n = res.signed_receipt.payload.turn_index;
                 let pfx = ctx.out_dir.join(format!("{}-{n:03}", ctx.prefix));
@@ -2300,6 +2833,9 @@ async fn handle_local_relay_socket(
                     Err(e) => {
                         split.secret_bytes.zeroize();
                         eprintln!("[relay #{n}] serialize receipt JSON failed: {e:#}");
+                        if should_drain_summaries {
+                            drain_pending_summary_finalizations(&ctx).await;
+                        }
                         break;
                     }
                 };
@@ -2393,6 +2929,9 @@ async fn handle_local_relay_socket(
                         "[relay #{n}] REFUSING TO WRITE RECEIPT: response PII/secret hits: {:?}",
                         resp_hard_blocks
                     );
+                    if should_drain_summaries {
+                        drain_pending_summary_finalizations(&ctx).await;
+                    }
                     break;
                 }
 
@@ -2410,26 +2949,35 @@ async fn handle_local_relay_socket(
                         "[relay #{n}] REFUSING TO WRITE RECEIPT: {} secret leak(s) detected: {:?}",
                         secret_scan.hits, secret_scan.leaks
                     );
+                    if should_drain_summaries {
+                        drain_pending_summary_finalizations(&ctx).await;
+                    }
                     break;
                 }
                 meta.secret_scan = secret_scan;
 
-                let mut wrote_receipt = false;
-                if let Err(e) = write_private_output_file(&receipt_path, &receipt_json) {
-                    eprintln!("[relay #{n}] write receipt failed: {e:#}");
+                if ctx.summary_only {
+                    if should_drain_summaries {
+                        drain_pending_summary_finalizations(&ctx).await;
+                    }
                 } else {
-                    wrote_receipt = true;
-                }
-                if let Ok(meta_json) = serde_json::to_vec_pretty(&meta)
-                    && let Err(e) = write_private_output_file(&meta_path, &meta_json)
-                {
-                    eprintln!("[relay #{n}] write meta failed: {e:#}");
-                }
-                if wrote_receipt
-                    && let Some(rec_list) = &ctx.recorded_receipts
-                    && let Ok(mut g) = rec_list.lock()
-                {
-                    g.push((n, receipt_path.clone()));
+                    let mut wrote_receipt = false;
+                    if let Err(e) = write_private_output_file(&receipt_path, &receipt_json) {
+                        eprintln!("[relay #{n}] write receipt failed: {e:#}");
+                    } else {
+                        wrote_receipt = true;
+                    }
+                    if let Ok(meta_json) = serde_json::to_vec_pretty(&meta)
+                        && let Err(e) = write_private_output_file(&meta_path, &meta_json)
+                    {
+                        eprintln!("[relay #{n}] write meta failed: {e:#}");
+                    }
+                    if wrote_receipt
+                        && let Some(rec_list) = &ctx.recorded_receipts
+                        && let Ok(mut g) = rec_list.lock()
+                    {
+                        g.push((n, receipt_path.clone()));
+                    }
                 }
 
                 let log_line = RelayTurnLogLine {
@@ -2474,8 +3022,8 @@ async fn handle_local_relay_socket(
                     request_reasoning_effort: meta.request_reasoning_effort.clone(),
                     response_reasoning_effort: meta.response_reasoning_effort.clone(),
                     peak_rss_mb: meta.process_peak_rss_mb,
-                    receipt: receipt_path.display().to_string(),
-                    meta: meta_path.display().to_string(),
+                    receipt: (!ctx.summary_only).then(|| receipt_path.display().to_string()),
+                    meta: (!ctx.summary_only).then(|| meta_path.display().to_string()),
                 };
                 if let Ok(s) = serde_json::to_string(&log_line) {
                     eprintln!("{s}");
@@ -2487,6 +3035,10 @@ async fn handle_local_relay_socket(
                 }
             }
             Err(e) => {
+                let should_drain_summaries = active_turn_guard.release();
+                if should_drain_summaries {
+                    drain_pending_summary_finalizations(&ctx).await;
+                }
                 split.secret_bytes.zeroize();
                 let err_msg = format!("{e:#}");
                 eprintln!("[relay] turn FAILED: {err_msg}");
@@ -2586,8 +3138,10 @@ struct RelayTurnLogLine {
     #[serde(skip_serializing_if = "Option::is_none")]
     response_reasoning_effort: Option<String>,
     peak_rss_mb: f64,
-    receipt: String,
-    meta: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    meta: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2609,12 +3163,20 @@ async fn cmd_relay(
     forbid_pii: Vec<String>,
     task_id: Option<String>,
     commit_before_decrypt: bool,
+    summary_only: bool,
+    redact_summary_text: bool,
+    repo_commit_sha: Option<String>,
+    tee_measurement: Option<String>,
+    tee_backend: Option<TeeBackend>,
 ) -> Result<()> {
     if !listen.ip().is_loopback() && !allow_non_loopback_listen {
         bail!(
             "[relay] refusing to bind plain-HTTP local relay on non-loopback address {listen} (use 127.0.0.1 / [::1], or explicitly pass --allow-non-loopback-listen)"
         );
     }
+
+    let tee_pin = parse_optional_tee_pin(tee_measurement.as_deref(), tee_backend)?;
+    validate_optional_repo_commit_sha(repo_commit_sha.as_deref())?;
 
     create_private_output_dir(&out_dir)?;
 
@@ -2636,9 +3198,14 @@ async fn cmd_relay(
     )
     .with_audit_out_dir(Some(out_dir.clone()))
     .with_task_id(task_id.clone())
-    .with_commit_before_decrypt(commit_before_decrypt);
+    .with_commit_before_decrypt(commit_before_decrypt)
+    .with_summary_only(summary_only)
+    .with_redact_summary_text(redact_summary_text)
+    .with_repo_commit_sha(repo_commit_sha.clone())
+    .with_tee_pin(tee_pin);
 
     let daemon = RelayDaemon::connect(relay_cfg).await?;
+    let effective_summary_only = summary_only || daemon.verifier_zero_retention().await;
     let verifier_vk = daemon.verifier_pubkey().await;
     let ((pq_hs_up, pq_hs_down), (prewarm_up, prewarm_down)) = daemon.boot_wire_stats().await;
 
@@ -2696,6 +3263,7 @@ async fn cmd_relay(
     let shutdown_requested = Arc::new(AtomicBool::new(false));
     let recorded_audits: Arc<StdMutex<Vec<ConnectionAuditReport>>> =
         Arc::new(StdMutex::new(Vec::new()));
+    let recorded_summary_errors: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
 
     let ctx = RelayServerContext {
         daemon: daemon.clone(),
@@ -2704,12 +3272,20 @@ async fn cmd_relay(
         prefix,
         normalized_refuse_paths,
         pii_guard,
+        summary_only: effective_summary_only,
+        redact_summary_text,
+        repo_commit_sha,
+        local_audit_turns: Arc::new(StdMutex::new(BTreeMap::new())),
+        active_turn_count: Arc::new(AtomicUsize::new(0)),
+        pending_finalize_conns: Arc::new(StdMutex::new(BTreeSet::new())),
         recorded_receipts: None,
+        recorded_summaries: None,
         recorded_audits: Some(recorded_audits.clone()),
         sybil_errors: None,
         policy_errors: None,
         secret_leak_errors: None,
         pii_errors: None,
+        summary_errors: Some(recorded_summary_errors.clone()),
         shutdown_notify: shutdown_notify.clone(),
         shutdown_requested: shutdown_requested.clone(),
     };
@@ -2743,6 +3319,16 @@ async fn cmd_relay(
                             );
                         }
                     }
+                }
+
+                // Finalize any open pooled HTTP summary receipt(s) BEFORE closing the daemon link (bounded 30s).
+                if timeout(Duration::from_secs(30), finalize_all_pending_summaries(&ctx))
+                    .await
+                    .is_err()
+                {
+                    let msg = "finalize pending summary receipt(s) timed out after 30s".to_string();
+                    record_summary_error(&ctx, &msg);
+                    eprintln!("[relay] {msg}");
                 }
 
                 let shutdown_audit_res =
@@ -2791,10 +3377,20 @@ async fn cmd_relay(
                         ));
                     }
                 }
+                let summary_errs = recorded_summary_errors
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
                 if !audit_errors.is_empty() {
                     bail!(
                         "close-time anti-body-tamper audit failed: {}",
                         audit_errors.join("; ")
+                    );
+                }
+                if !summary_errs.is_empty() {
+                    bail!(
+                        "SUMMARY_RECEIPT_ERROR: failed to finalize summary receipt(s): {}",
+                        summary_errs.join("; ")
                     );
                 }
                 break;
@@ -2842,6 +3438,7 @@ struct RunSummaryOutput {
     verifier_pubkey_path: String,
     verifier_fingerprint_sha384: String,
     pii_mode: PiiMode,
+    summary_only: bool,
     task_id: Option<String>,
     account_nullifiers: Vec<String>,
     request_reasoning_efforts: Vec<String>,
@@ -2850,6 +3447,10 @@ struct RunSummaryOutput {
     exit_code: i32,
     receipts_count: usize,
     receipt_files: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    summary_receipt_files: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    audit_archive_files: Vec<String>,
     all_receipts_verified: bool,
     policy_verified: Option<bool>,
     chain: Option<ChainVerificationReport>,
@@ -2952,6 +3553,12 @@ async fn cmd_run(
     policy_preset: Option<PolicyPreset>,
     allow_model: Vec<String>,
     min_reasoning_effort: Option<ReasoningEffort>,
+    summary_only: bool,
+    redact_summary_text: bool,
+    repo_commit_sha: Option<String>,
+    allow_output_forcing: bool,
+    tee_measurement: Option<String>,
+    tee_backend: Option<TeeBackend>,
 ) -> Result<()> {
     if let Some(ref m) = model {
         validate_cli_model_arg(m).context("validate --model argument")?;
@@ -2966,7 +3573,15 @@ async fn cmd_run(
             .context("validate --extra-arg values (pass --unsafe-extra-args to override)")?;
     }
 
-    let model_policy = ModelPolicy::from_parts(policy_preset, &allow_model, min_reasoning_effort)?;
+    let tee_pin = parse_optional_tee_pin(tee_measurement.as_deref(), tee_backend)?;
+    validate_optional_repo_commit_sha(repo_commit_sha.as_deref())?;
+    let model_policy = ModelPolicy::from_parts(policy_preset, &allow_model, min_reasoning_effort)?
+        .map(|p| p.with_allow_output_forcing(allow_output_forcing));
+    if allow_output_forcing && model_policy.is_none() {
+        bail!(
+            "--allow-output-forcing requires an active model policy (--policy-preset, --allow-model, or --min-reasoning-effort)"
+        );
+    }
 
     create_private_output_dir(&out_dir)?;
 
@@ -3053,7 +3668,9 @@ async fn cmd_run(
                                 .with_enforce_unique_task_nullifier(enforce_unique)
                                 .with_nullifier_registry(v_registry.clone())
                                 .with_require_commit_before_decrypt(require_commit_before_decrypt)
-                                .with_model_policy(v_model_policy.clone());
+                                .with_model_policy(v_model_policy.clone())
+                                .with_zero_retention(summary_only)
+                                .with_redact_summary_text(redact_summary_text);
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 let _ = run_verifier_connection(sock, kp_conn, v_cfg).await;
@@ -3141,9 +3758,14 @@ async fn cmd_run(
     )
     .with_audit_out_dir(Some(out_dir.clone()))
     .with_task_id(task_id.clone())
-    .with_commit_before_decrypt(commit_before_decrypt);
+    .with_commit_before_decrypt(commit_before_decrypt)
+    .with_summary_only(summary_only)
+    .with_redact_summary_text(redact_summary_text)
+    .with_repo_commit_sha(repo_commit_sha.clone())
+    .with_tee_pin(tee_pin);
 
     let daemon = RelayDaemon::connect(relay_cfg).await?;
+    let effective_summary_only = summary_only || daemon.verifier_zero_retention().await;
     let verifier_vk = daemon.verifier_pubkey().await;
 
     // Persist verifier pubkey in out_dir if external verifier was used without a local pubkey file.
@@ -3166,6 +3788,8 @@ async fn cmd_run(
     };
     let pii_guard = Arc::new(PiiGuard::new(pii_mode).with_forbidden_literals(effective_forbid_pii));
     let recorded_receipts: Arc<StdMutex<Vec<(u64, PathBuf)>>> = Arc::new(StdMutex::new(Vec::new()));
+    let recorded_summaries: Arc<StdMutex<Vec<(u64, PathBuf, PathBuf, PathBuf)>>> =
+        Arc::new(StdMutex::new(Vec::new()));
     let recorded_audits: Arc<StdMutex<Vec<ConnectionAuditReport>>> =
         Arc::new(StdMutex::new(Vec::new()));
     let recorded_sybil_errors: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
@@ -3173,6 +3797,7 @@ async fn cmd_run(
     let recorded_secret_leak_errors: Arc<StdMutex<Vec<String>>> =
         Arc::new(StdMutex::new(Vec::new()));
     let recorded_pii_errors: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let recorded_summary_errors: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
     let relay_shutdown_notify = Arc::new(Notify::new());
     let relay_shutdown_requested = Arc::new(AtomicBool::new(false));
 
@@ -3185,15 +3810,24 @@ async fn cmd_run(
             refuse_paths.iter().map(|p| normalize_url_path(p)).collect(),
         ),
         pii_guard,
+        summary_only: effective_summary_only,
+        redact_summary_text,
+        repo_commit_sha,
+        local_audit_turns: Arc::new(StdMutex::new(BTreeMap::new())),
+        active_turn_count: Arc::new(AtomicUsize::new(0)),
+        pending_finalize_conns: Arc::new(StdMutex::new(BTreeSet::new())),
         recorded_receipts: Some(recorded_receipts.clone()),
+        recorded_summaries: Some(recorded_summaries.clone()),
         recorded_audits: Some(recorded_audits.clone()),
         sybil_errors: Some(recorded_sybil_errors.clone()),
         policy_errors: Some(recorded_policy_errors.clone()),
         secret_leak_errors: Some(recorded_secret_leak_errors.clone()),
         pii_errors: Some(recorded_pii_errors.clone()),
+        summary_errors: Some(recorded_summary_errors.clone()),
         shutdown_notify: relay_shutdown_notify.clone(),
         shutdown_requested: relay_shutdown_requested.clone(),
     };
+    let relay_ctx_for_finalize = relay_ctx.clone();
 
     let relay_stop = Arc::new(Notify::new());
     let relay_stop_clone = relay_stop.clone();
@@ -3399,7 +4033,20 @@ async fn cmd_run(
         }
     }
 
-    // 6. Flush close-time Anti-Body-Tamper audit on the pooled upstream TLS connection and collect authoritative audit reports!
+    // 6. Finalize any pending summary receipts BEFORE closing the daemon link (bounded 30s), then flush close-time Anti-Body-Tamper audit!
+    if timeout(
+        Duration::from_secs(30),
+        finalize_all_pending_summaries(&relay_ctx_for_finalize),
+    )
+    .await
+    .is_err()
+    {
+        record_summary_error(
+            &relay_ctx_for_finalize,
+            "finalize pending summary receipt(s) timed out after 30s",
+        );
+    }
+
     let shutdown_audit_res =
         timeout(Duration::from_secs(30), daemon.shutdown_and_audit(Some(&out_dir))).await;
     let mut raw_audits = timeout(Duration::from_secs(5), daemon.recorded_audits())
@@ -3443,20 +4090,36 @@ async fn cmd_run(
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let summary_errs = recorded_summary_errors
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
 
-    // 8. Offline verification of ALL generated receipts, ModelPolicy, required audit coverage, and multi-turn prefix chain!
+    // 8. Offline verification of ALL generated receipts (or summary receipts in --summary-only mode),
+    //    ModelPolicy, required audit coverage, and multi-turn prefix chain!
     let mut receipt_entries = recorded_receipts
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
     receipt_entries.sort_by_key(|(idx, _)| *idx);
 
+    let mut summary_entries = recorded_summaries
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    summary_entries.sort_by_key(|(cid, _, _, _)| *cid);
+
     let mut loaded_receipts: Vec<SignedReceipt> = Vec::with_capacity(receipt_entries.len());
     let mut verified_receipts: Vec<(PathBuf, VerifiedReceiptData)> =
         Vec::with_capacity(receipt_entries.len());
     let mut receipt_files: Vec<String> = Vec::with_capacity(receipt_entries.len());
+    let mut summary_receipt_files: Vec<String> = Vec::with_capacity(summary_entries.len());
+    let mut audit_archive_files: Vec<String> = Vec::with_capacity(summary_entries.len());
+    let mut loaded_summaries: Vec<(PathBuf, SignedSummaryReceipt)> =
+        Vec::with_capacity(summary_entries.len());
     let mut account_nullifiers: Vec<String> = Vec::new();
     let mut request_reasoning_efforts: Vec<String> = Vec::new();
+
     for (_, path) in &receipt_entries {
         let rcpt = load_signed_receipt(path)?;
         let verified_data = rcpt
@@ -3477,33 +4140,83 @@ async fn cmd_run(
         receipt_files.push(path.display().to_string());
     }
 
+    for (_, sum_path, enc_path, _) in &summary_entries {
+        let sum_rcpt = load_signed_summary_receipt(sum_path)?;
+        sum_rcpt
+            .verify(Some(&verifier_vk))
+            .with_context(|| format!("verify generated summary receipt {}", sum_path.display()))?;
+        if let Some(ref nul) = sum_rcpt.payload.account_nullifier_sha384
+            && !account_nullifiers.contains(nul)
+        {
+            account_nullifiers.push(nul.clone());
+        }
+        if let Some(ref eff) = sum_rcpt.payload.min_reasoning_effort
+            && !request_reasoning_efforts.contains(eff)
+        {
+            request_reasoning_efforts.push(eff.clone());
+        }
+        summary_receipt_files.push(sum_path.display().to_string());
+        audit_archive_files.push(enc_path.display().to_string());
+        loaded_summaries.push((sum_path.clone(), sum_rcpt));
+    }
+
     if let Err(coverage_errs) = verify_required_audit_coverage(&loaded_receipts, &audits) {
         audit_errors.extend(coverage_errs);
+    }
+    for (sum_path, sum_rcpt) in &loaded_summaries {
+        if !sum_rcpt.payload.anti_body_tamper_ok {
+            audit_errors.push(format!(
+                "summary receipt {} reported anti_body_tamper_ok=false",
+                sum_path.display()
+            ));
+        }
+        if !audits
+            .iter()
+            .any(|a| a.conn_id == sum_rcpt.payload.conn_id && a.anti_body_tamper_ok)
+            && !strict_body_zk
+        {
+            audit_errors.push(format!(
+                "missing close-time anti-body-tamper audit report for summary receipt conn_id={}",
+                sum_rcpt.payload.conn_id
+            ));
+        }
     }
     let anti_body_tamper_ok =
         audit_errors.is_empty() && audits.iter().all(|a| a.anti_body_tamper_ok);
 
     let policy_verified = if let Some(ref mp) = model_policy {
-        let primary_indices: Vec<usize> = loaded_receipts
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| is_primary_inference_receipt(r).then_some(i))
-            .collect();
-        let indices_to_check: Vec<usize> = if primary_indices.is_empty() {
-            (0..loaded_receipts.len()).collect()
-        } else {
-            primary_indices
-        };
         let mut checked_any = false;
-        for idx in indices_to_check {
-            checked_any = true;
-            let rcpt = &loaded_receipts[idx];
-            let (path, verified_data) = &verified_receipts[idx];
-            if let Err(e) = verify_receipt_policy(rcpt, verified_data, mp) {
-                policy_errs.push(format!(
-                    "offline policy check failed for {}: {e:#}",
-                    path.display()
-                ));
+        if effective_summary_only {
+            for (sum_path, sum_rcpt) in &loaded_summaries {
+                checked_any = true;
+                if let Err(e) = verify_summary_receipt_policy(sum_rcpt, mp) {
+                    policy_errs.push(format!(
+                        "offline summary policy check failed for {}: {e:#}",
+                        sum_path.display()
+                    ));
+                }
+            }
+        } else {
+            let primary_indices: Vec<usize> = loaded_receipts
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| is_primary_inference_receipt(r).then_some(i))
+                .collect();
+            let indices_to_check: Vec<usize> = if primary_indices.is_empty() {
+                (0..loaded_receipts.len()).collect()
+            } else {
+                primary_indices
+            };
+            for (pos, idx) in indices_to_check.into_iter().enumerate() {
+                checked_any = true;
+                let rcpt = &loaded_receipts[idx];
+                let (path, verified_data) = &verified_receipts[idx];
+                if let Err(e) = verify_receipt_policy_with_turn(rcpt, verified_data, mp, pos == 0) {
+                    policy_errs.push(format!(
+                        "offline policy check failed for {}: {e:#}",
+                        path.display()
+                    ));
+                }
             }
         }
         Some(checked_any && policy_errs.is_empty())
@@ -3532,7 +4245,24 @@ async fn cmd_run(
     let chain_ok = chain_report
         .as_ref()
         .map(|c| c.chain_verified)
-        .unwrap_or(true);
+        .unwrap_or(true)
+        && loaded_summaries
+            .iter()
+            .all(|(_, s)| s.payload.chain_verified);
+
+    let produced_any = if effective_summary_only {
+        !loaded_summaries.is_empty()
+    } else {
+        !loaded_receipts.is_empty()
+    };
+    let receipts_count = if effective_summary_only {
+        loaded_summaries
+            .iter()
+            .map(|(_, s)| s.payload.turns_count)
+            .sum()
+    } else {
+        loaded_receipts.len()
+    };
 
     let summary = RunSummaryOutput {
         provider,
@@ -3541,19 +4271,25 @@ async fn cmd_run(
         verifier_pubkey_path: final_vk_path,
         verifier_fingerprint_sha384: verifier_vk.fingerprint_sha384_hex(),
         pii_mode,
+        summary_only: effective_summary_only,
         task_id,
         account_nullifiers,
         request_reasoning_efforts,
         commit_before_decrypt,
         out_dir: out_dir.display().to_string(),
         exit_code,
-        receipts_count: loaded_receipts.len(),
+        receipts_count,
         receipt_files,
-        all_receipts_verified: !loaded_receipts.is_empty()
+        summary_receipt_files,
+        audit_archive_files,
+        all_receipts_verified: produced_any
             && sybil_errs.is_empty()
             && policy_errs.is_empty()
             && secret_leak_errs.is_empty()
             && pii_errs.is_empty()
+            && summary_errs.is_empty()
+            && chain_ok
+            && anti_body_tamper_ok
             && policy_verified != Some(false),
         policy_verified,
         chain: chain_report,
@@ -3585,6 +4321,12 @@ async fn cmd_run(
             pii_errs.join("; ")
         );
     }
+    if !summary_errs.is_empty() {
+        bail!(
+            "SUMMARY_RECEIPT_ERROR: failed to finalize summary receipt(s): {}",
+            summary_errs.join("; ")
+        );
+    }
     if !sybil_errs.is_empty() {
         bail!(
             "SYBIL_DUPLICATE: anti-Sybil nullifier check rejected run: {}",
@@ -3607,7 +4349,7 @@ async fn cmd_run(
     if exit_code != 0 {
         bail!("{provider:?} CLI exited with non-zero status {exit_code}");
     }
-    if loaded_receipts.is_empty() {
+    if !produced_any {
         bail!("{provider:?} CLI exited without producing any attested receipts");
     }
     Ok(())
@@ -3660,12 +4402,48 @@ struct SingleReceiptVerifySummary {
 }
 
 #[derive(Serialize)]
+struct SummaryReceiptVerifySummary {
+    verified: bool,
+    mldsa87_verified: bool,
+    slhdsa_sha2_256f_verified: bool,
+    policy_verified: Option<bool>,
+    verifier_pinned: bool,
+    verifier_fingerprint_sha384: String,
+    protocol: String,
+    assurance_tier: AssuranceTier,
+    host: String,
+    conn_id: u64,
+    turns_count: usize,
+    models_used: Vec<String>,
+    min_reasoning_effort: Option<String>,
+    strict_anti_forcing_ok: bool,
+    pure_single_user_turn: bool,
+    all_turns_completed_2xx: bool,
+    had_session_abort_or_error: bool,
+    chain_verified: bool,
+    anti_body_tamper_ok: bool,
+    zero_retention: bool,
+    transcript_merkle_root_sha384: String,
+    initial_prompt_sha384: String,
+    final_output_sha384: String,
+    task_id: Option<String>,
+    account_nullifier_sha384: Option<String>,
+    nullifier_source: Option<String>,
+    commit_before_decrypt: bool,
+    verifier_require_commit_before_decrypt: bool,
+    repo_commit_sha: Option<String>,
+    revealed_turns_verified: Option<usize>,
+}
+
+#[derive(Serialize)]
 struct VerifyCliOutput {
     verified: bool,
     verifier_pinned: bool,
     policy_verified: Option<bool>,
     receipt: Option<SingleReceiptVerifySummary>,
     chain: Option<ChainVerificationReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary_receipt: Option<SummaryReceiptVerifySummary>,
 }
 
 fn load_verifying_key(path: &Path) -> Result<PqDualVerifyingKey> {
@@ -3682,9 +4460,90 @@ fn load_signed_receipt(path: &Path) -> Result<SignedReceipt> {
         .with_context(|| format!("parse SignedReceipt JSON from {}", path.display()))
 }
 
+fn load_signed_summary_receipt(path: &Path) -> Result<SignedSummaryReceipt> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("read signed summary receipt from {}", path.display()))?;
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse SignedSummaryReceipt JSON from {}", path.display()))
+}
+
+fn load_revealed_turns_bundle(path: &Path) -> Result<RevealedTurnsBundle> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("read revealed turns bundle from {}", path.display()))?;
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse RevealedTurnsBundle JSON from {}", path.display()))
+}
+
+fn verify_summary_receipt_policy(rcpt: &SignedSummaryReceipt, policy: &ModelPolicy) -> Result<()> {
+    let p = &rcpt.payload;
+    if p.turns_count == 0 {
+        bail!("POLICY_REJECTED: summary receipt has turns_count == 0");
+    }
+    if !p.anti_body_tamper_ok {
+        bail!("POLICY_REJECTED: summary receipt reported anti_body_tamper_ok=false");
+    }
+    if !p.chain_verified {
+        bail!("POLICY_REJECTED: summary receipt reported chain_verified=false");
+    }
+    if !p.all_turns_completed_2xx {
+        bail!(
+            "POLICY_REJECTED: summary receipt did not complete all turns with 2xx/verified model echo"
+        );
+    }
+    if !policy.allow_output_forcing && !p.strict_anti_forcing_ok {
+        bail!("POLICY_REJECTED: summary receipt did not pass strict anti-forcing sampling checks");
+    }
+    if p.models_used.is_empty() {
+        bail!("POLICY_REJECTED: summary receipt recorded no models_used");
+    }
+    for model in &p.models_used {
+        let (canon, _) = canonicalize_model_id(model);
+        if canon == "unknown" || canon.is_empty() {
+            bail!("POLICY_REJECTED: summary receipt recorded unrecognized/unknown model {model:?}");
+        }
+        if !host_matches_canonical_model_provider(&p.host, &canon) {
+            bail!(
+                "POLICY_REJECTED: summary receipt host {:?} does not match provider for model {model:?} (canonical {canon:?})",
+                p.host
+            );
+        }
+        if !policy.allowed_models.is_empty() && !policy.allows_canonical_model(&canon) {
+            bail!(
+                "POLICY_REJECTED: summary receipt model {model:?} (canonical {canon:?}) is not in allowed_models {:?}",
+                policy.allowed_models
+            );
+        }
+    }
+    if let Some(required_min) = policy.min_reasoning_effort {
+        let Some(ref actual_str) = p.min_reasoning_effort else {
+            bail!(
+                "POLICY_REJECTED: summary receipt missing min_reasoning_effort (required >= {required_min})"
+            );
+        };
+        let actual: ReasoningEffort = actual_str.parse().map_err(|_| {
+            anyhow::anyhow!(
+                "POLICY_REJECTED: unrecognized summary min_reasoning_effort {actual_str:?}"
+            )
+        })?;
+        if actual < required_min {
+            bail!(
+                "POLICY_REJECTED: summary min_reasoning_effort ({actual}) is below required minimum ({required_min})"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_verify(
     receipt_path: Option<PathBuf>,
+    summary_receipt_path: Option<PathBuf>,
+    revealed_path: Option<PathBuf>,
+    require_tier: Option<AssuranceTier>,
+    expected_repo_commit_sha: Option<String>,
+    tee_measurement: Option<String>,
+    tee_backend: Option<TeeBackend>,
+    nullifier_epoch: String,
     verifier_pubkey_path: Option<PathBuf>,
     allow_unpinned_verifier: bool,
     chain_paths: Vec<PathBuf>,
@@ -3693,8 +4552,20 @@ fn cmd_verify(
     policy_preset: Option<PolicyPreset>,
     allow_model: Vec<String>,
     min_reasoning_effort: Option<ReasoningEffort>,
+    allow_output_forcing: bool,
 ) -> Result<()> {
-    let model_policy = ModelPolicy::from_parts(policy_preset, &allow_model, min_reasoning_effort)?;
+    if receipt_path.is_none() && chain_paths.is_empty() && summary_receipt_path.is_none() {
+        bail!("at least one of --receipt, --chain, or --summary-receipt is required");
+    }
+    let tee_pin = parse_optional_tee_pin(tee_measurement.as_deref(), tee_backend)?;
+    validate_optional_repo_commit_sha(expected_repo_commit_sha.as_deref())?;
+    let model_policy = ModelPolicy::from_parts(policy_preset, &allow_model, min_reasoning_effort)?
+        .map(|p| p.with_allow_output_forcing(allow_output_forcing));
+    if allow_output_forcing && model_policy.is_none() {
+        bail!(
+            "--allow-output-forcing requires an active model policy (--policy-preset, --allow-model, or --min-reasoning-effort)"
+        );
+    }
 
     let pinned_vk = match &verifier_pubkey_path {
         Some(p) => Some(load_verifying_key(p)?),
@@ -3726,7 +4597,7 @@ fn cmd_verify(
         };
 
         if let Some(out) = &request_body_out {
-            std::fs::write(out, &verified_data.request_body)
+            write_private_output_file(out, &verified_data.request_body)
                 .with_context(|| format!("write decoded request body to {}", out.display()))?;
         }
 
@@ -3790,18 +4661,142 @@ fn cmd_verify(
                 first_chain.verifier_pubkey.fingerprint_sha384_hex()
             );
         }
+        if single_verifier_pubkey.is_none()
+            && let Some(first_chain) = chain_receipts.first()
+        {
+            single_verifier_pubkey = Some(first_chain.verifier_pubkey.clone());
+        }
         if let Some(ref mp) = model_policy {
-            for (p, rcpt) in chain_paths.iter().zip(&chain_receipts) {
+            for (idx, (p, rcpt)) in chain_paths.iter().zip(&chain_receipts).enumerate() {
                 let verified = rcpt
                     .verify(pinned_vk.as_ref())
                     .with_context(|| format!("verify chain receipt {}", p.display()))?;
-                verify_receipt_policy(rcpt, &verified, mp).with_context(|| {
-                    format!("verify model policy for chain receipt {}", p.display())
-                })?;
+                verify_receipt_policy_with_turn(rcpt, &verified, mp, idx == 0).with_context(
+                    || format!("verify model policy for chain receipt {}", p.display()),
+                )?;
             }
         }
         Some(verify_receipt_chain(&chain_receipts, pinned_vk.as_ref())?)
     } else {
+        None
+    };
+
+    let summary_receipt_report = if let Some(path) = &summary_receipt_path {
+        let sum_rcpt = load_signed_summary_receipt(path)?;
+        let verified_sum = sum_rcpt
+            .verify(pinned_vk.as_ref())
+            .with_context(|| format!("verify summary receipt {}", path.display()))?;
+        if let Some(prev_vk) = &single_verifier_pubkey
+            && prev_vk != &sum_rcpt.verifier_pubkey
+        {
+            bail!(
+                "verifier public key mismatch between prior receipt (fingerprint {}) and --summary-receipt (fingerprint {})",
+                prev_vk.fingerprint_sha384_hex(),
+                sum_rcpt.verifier_pubkey.fingerprint_sha384_hex()
+            );
+        }
+        if let Some(min_tier) = require_tier
+            && sum_rcpt.payload.assurance_tier < min_tier
+        {
+            bail!(
+                "ASSURANCE_TIER_REJECTED: summary receipt tier ({}) is below required tier ({min_tier})",
+                sum_rcpt.payload.assurance_tier
+            );
+        }
+        if let Some(ref expected_commit) = expected_repo_commit_sha {
+            let actual = sum_rcpt
+                .payload
+                .repo_commit_sha
+                .as_deref()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "REPO_COMMIT_MISMATCH: summary receipt has no repo_commit_sha (expected {expected_commit:?})"
+                    )
+                })?;
+            if !actual.eq_ignore_ascii_case(expected_commit) {
+                bail!(
+                    "REPO_COMMIT_MISMATCH: summary receipt repo_commit_sha {actual:?} != expected {expected_commit:?}"
+                );
+            }
+        }
+        let sum_policy_verified = if let Some(ref mp) = model_policy {
+            verify_summary_receipt_policy(&sum_rcpt, mp)
+                .with_context(|| format!("verify model policy for summary receipt {}", path.display()))?;
+            Some(true)
+        } else {
+            None
+        };
+        if let Some(ref pin) = tee_pin {
+            let policy_hash_hex = canonical_policy_hash_sha384_hex(
+                model_policy.as_ref(),
+                sum_rcpt.payload.verifier_require_commit_before_decrypt,
+            );
+            let expected_binding = compute_tee_key_binding_hex(
+                &verified_sum.verifier_fingerprint_sha384,
+                &nullifier_epoch,
+                &policy_hash_hex,
+                None,
+            );
+            verify_tee_attestation_pin(
+                sum_rcpt.payload.tee_attestation.as_ref(),
+                pin,
+                &expected_binding,
+            )?;
+        }
+        let revealed_count = if let Some(rev_path) = &revealed_path {
+            let bundle = load_revealed_turns_bundle(rev_path)?;
+            let count = verify_revealed_turns(&sum_rcpt, &bundle, pinned_vk.as_ref())
+                .with_context(|| format!("verify revealed turns bundle {}", rev_path.display()))?;
+            Some(count)
+        } else {
+            None
+        };
+        let p = &sum_rcpt.payload;
+        Some(SummaryReceiptVerifySummary {
+            verified: p.turns_count > 0 && p.anti_body_tamper_ok && p.chain_verified,
+            mldsa87_verified: true,
+            slhdsa_sha2_256f_verified: true,
+            policy_verified: sum_policy_verified,
+            verifier_pinned,
+            verifier_fingerprint_sha384: verified_sum.verifier_fingerprint_sha384,
+            protocol: p.protocol.clone(),
+            assurance_tier: p.assurance_tier,
+            host: p.host.clone(),
+            conn_id: p.conn_id,
+            turns_count: p.turns_count,
+            models_used: p.models_used.clone(),
+            min_reasoning_effort: p.min_reasoning_effort.clone(),
+            strict_anti_forcing_ok: p.strict_anti_forcing_ok,
+            pure_single_user_turn: p.pure_single_user_turn,
+            all_turns_completed_2xx: p.all_turns_completed_2xx,
+            had_session_abort_or_error: p.had_session_abort_or_error,
+            chain_verified: p.chain_verified,
+            anti_body_tamper_ok: p.anti_body_tamper_ok,
+            zero_retention: p.zero_retention,
+            transcript_merkle_root_sha384: p.transcript_merkle_root_sha384.clone(),
+            initial_prompt_sha384: p.initial_prompt_sha384.clone(),
+            final_output_sha384: p.final_output_sha384.clone(),
+            task_id: p.task_id.clone(),
+            account_nullifier_sha384: p.account_nullifier_sha384.clone(),
+            nullifier_source: p.nullifier_source.clone(),
+            commit_before_decrypt: p.commit_before_decrypt,
+            verifier_require_commit_before_decrypt: p.verifier_require_commit_before_decrypt,
+            repo_commit_sha: p.repo_commit_sha.clone(),
+            revealed_turns_verified: revealed_count,
+        })
+    } else {
+        if tee_pin.is_some() {
+            bail!("--tee-measurement requires --summary-receipt");
+        }
+        if require_tier.is_some() {
+            bail!("--require-tier requires --summary-receipt");
+        }
+        if expected_repo_commit_sha.is_some() {
+            bail!("--expected-repo-commit-sha requires --summary-receipt");
+        }
+        if revealed_path.is_some() {
+            bail!("--revealed requires --summary-receipt");
+        }
         None
     };
 
@@ -3811,6 +4806,10 @@ fn cmd_verify(
         && chain_report
             .as_ref()
             .map(|c| c.chain_verified)
+            .unwrap_or(true)
+        && summary_receipt_report
+            .as_ref()
+            .map(|s| s.verified)
             .unwrap_or(true);
 
     let output = VerifyCliOutput {
@@ -3819,6 +4818,7 @@ fn cmd_verify(
         policy_verified,
         receipt: single_summary,
         chain: chain_report,
+        summary_receipt: summary_receipt_report,
     };
 
     let json = serde_json::to_string_pretty(&output)?;
@@ -3830,6 +4830,67 @@ fn cmd_verify(
     if !overall_ok {
         bail!("receipt or prefix-chain verification failed");
     }
+    Ok(())
+}
+
+// ============================================================================
+// Subcommand: reveal (local audit.enc selective Merkle reveal)
+// ============================================================================
+
+#[derive(Serialize)]
+struct RevealCliOutput {
+    summary_merkle_root_sha384: String,
+    turns_revealed: usize,
+    revealed_turn_indices: Vec<u64>,
+    out_path: String,
+}
+
+fn cmd_reveal(
+    summary_receipt_path: PathBuf,
+    audit_log_path: PathBuf,
+    audit_key_path: PathBuf,
+    turns: Vec<u64>,
+    out_path: PathBuf,
+) -> Result<()> {
+    if paths_refer_to_same_target(&out_path, &audit_key_path)?
+        || paths_refer_to_same_target(&out_path, &audit_log_path)?
+        || paths_refer_to_same_target(&out_path, &summary_receipt_path)?
+    {
+        bail!(
+            "refusing to overwrite input file with --out {}",
+            out_path.display()
+        );
+    }
+
+    let summary = load_signed_summary_receipt(&summary_receipt_path)?;
+    summary
+        .verify(None)
+        .with_context(|| format!("verify summary receipt {}", summary_receipt_path.display()))?;
+
+    let key = read_audit_key_file(&audit_key_path)?;
+    let ciphertext =
+        read_bounded_regular_file_nofollow(&audit_log_path, MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES)
+            .with_context(|| format!("read encrypted audit log {}", audit_log_path.display()))?;
+    let archive = decrypt_audit_archive(&ciphertext, &key)?;
+
+    let bundle = reveal_turns_from_archive(&summary, &archive, &turns)?;
+    verify_revealed_turns(&summary, &bundle, Some(&summary.verifier_pubkey))
+        .context("self-verify generated selective reveal bundle")?;
+
+    let bundle_json = serde_json::to_vec_pretty(&bundle)?;
+    write_private_output_file(&out_path, &bundle_json)?;
+
+    let out = RevealCliOutput {
+        summary_merkle_root_sha384: bundle.summary_merkle_root_sha384,
+        turns_revealed: bundle.revealed_turns.len(),
+        revealed_turn_indices: bundle
+            .revealed_turns
+            .iter()
+            .map(|t| t.leaf.turn_index)
+            .collect(),
+        out_path: out_path.display().to_string(),
+    };
+    println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
 }
 
@@ -4543,6 +5604,13 @@ mod tests {
         let err_unpinned = cmd_verify(
             Some(r1_path.clone()),
             None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "v1".to_string(),
+            None,
             false,
             Vec::new(),
             None,
@@ -4550,6 +5618,7 @@ mod tests {
             None,
             Vec::new(),
             None,
+            false,
         )
         .expect_err("omitting --verifier-pubkey without --allow-unpinned-verifier MUST fail");
         assert!(
@@ -4562,6 +5631,13 @@ mod tests {
         cmd_verify(
             Some(r1_path.clone()),
             None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "v1".to_string(),
+            None,
             true,
             Vec::new(),
             None,
@@ -4569,12 +5645,20 @@ mod tests {
             None,
             Vec::new(),
             None,
+            false,
         )
         .expect("explicit --allow-unpinned-verifier should succeed");
 
         // 3. Pinned --verifier-pubkey succeeds without --allow-unpinned-verifier.
         cmd_verify(
             Some(r1_path.clone()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "v1".to_string(),
             Some(vk1_path),
             false,
             vec![r1_path.clone()],
@@ -4583,6 +5667,7 @@ mod tests {
             None,
             Vec::new(),
             None,
+            false,
         )
         .expect("pinned --verifier-pubkey should succeed");
 
@@ -4591,6 +5676,13 @@ mod tests {
         let err_mismatch = cmd_verify(
             Some(r1_path),
             None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "v1".to_string(),
+            None,
             true,
             vec![r2_path],
             None,
@@ -4598,6 +5690,7 @@ mod tests {
             None,
             Vec::new(),
             None,
+            false,
         )
         .expect_err("mismatched verifier pubkeys between --receipt and --chain MUST fail closed");
         assert!(
@@ -4813,6 +5906,11 @@ mod tests {
             Vec::new(),
             None,
             false,
+            false,
+            false,
+            None,
+            None,
+            None,
         )
         .await
         .expect_err("non-loopback --listen without --allow-non-loopback-listen MUST fail closed");
@@ -4820,5 +5918,493 @@ mod tests {
             err.to_string()
                 .contains("refusing to bind plain-HTTP local relay on non-loopback address")
         );
+    }
+
+    #[test]
+    fn v020_cli_flags_and_tee_pin_parsing() {
+        // 1. Verifier v0.2.0 flags.
+        let cli_ver = Cli::try_parse_from([
+            "noldor",
+            "verifier",
+            "--ephemeral-key",
+            "--summary-only",
+            "--redact-summary-text",
+            "--allow-output-forcing",
+        ])
+        .expect("parse verifier v0.2.0 flags");
+        match cli_ver.cmd {
+            Cmd::Verifier {
+                ephemeral_key,
+                summary_only,
+                redact_summary_text,
+                allow_output_forcing,
+                ..
+            } => {
+                assert!(ephemeral_key);
+                assert!(summary_only);
+                assert!(redact_summary_text);
+                assert!(allow_output_forcing);
+            }
+            _ => panic!("expected Cmd::Verifier"),
+        }
+
+        // 2. Reveal subcommand parsing (comma-delimited turns).
+        let cli_rev = Cli::try_parse_from([
+            "noldor",
+            "reveal",
+            "--summary-receipt",
+            "/tmp/conn-001.summary.receipt.json",
+            "--audit-log",
+            "/tmp/conn-001.audit.enc",
+            "--audit-key",
+            "/tmp/conn-001.audit.key",
+            "--turns",
+            "1,3",
+            "--out",
+            "/tmp/revealed.json",
+        ])
+        .expect("parse reveal subcommand");
+        match cli_rev.cmd {
+            Cmd::Reveal { turns, .. } => assert_eq!(turns, vec![1, 3]),
+            _ => panic!("expected Cmd::Reveal"),
+        }
+
+        // 3. Verify v0.2.0 flags.
+        let meas_hex = "a".repeat(96);
+        let cli_verify = Cli::try_parse_from([
+            "noldor",
+            "verify",
+            "--summary-receipt",
+            "/tmp/conn-001.summary.receipt.json",
+            "--revealed",
+            "/tmp/revealed.json",
+            "--require-tier",
+            "pure-inference",
+            "--tee-measurement",
+            &meas_hex,
+            "--tee-backend",
+            "intel-tdx",
+            "--verifier-pubkey",
+            "/tmp/verifier.pqpub.json",
+        ])
+        .expect("parse verify v0.2.0 flags");
+        match cli_verify.cmd {
+            Cmd::Verify {
+                require_tier,
+                tee_backend,
+                tee_measurement,
+                ..
+            } => {
+                assert_eq!(require_tier, Some(AssuranceTier::PureInference));
+                assert_eq!(tee_backend, Some(TeeBackend::IntelTdx));
+                assert_eq!(tee_measurement.as_deref(), Some(meas_hex.as_str()));
+            }
+            _ => panic!("expected Cmd::Verify"),
+        }
+
+        // 4. parse_optional_tee_pin edge cases + CLI conflicts/requires guards.
+        assert!(
+            Cli::try_parse_from([
+                "noldor",
+                "verifier",
+                "--ephemeral-key",
+                "--key-file",
+                "/tmp/prod.pqkey.json",
+            ])
+            .is_err(),
+            "--ephemeral-key MUST conflict with explicit --key-file"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "noldor",
+                "verify",
+                "--receipt",
+                "/tmp/r1.json",
+                "--require-tier",
+                "pure-inference",
+            ])
+            .is_err(),
+            "--require-tier without --summary-receipt MUST fail clap parsing"
+        );
+        assert!(parse_optional_tee_pin(None, None).unwrap().is_none());
+        assert!(
+            parse_optional_tee_pin(None, Some(TeeBackend::IntelTdx))
+                .is_err(),
+            "--tee-backend without --tee-measurement MUST fail closed"
+        );
+        assert!(
+            parse_optional_tee_pin(Some("not-hex"), None).is_err(),
+            "non-hex measurement MUST fail closed"
+        );
+        let pin = parse_optional_tee_pin(Some(&meas_hex), Some(TeeBackend::AwsNitro))
+            .expect("valid 96-hex pin")
+            .expect("pin Some");
+        assert_eq!(pin.backend, Some(TeeBackend::AwsNitro));
+        assert_eq!(pin.expected_measurement_hex, meas_hex);
+    }
+
+    #[test]
+    fn v020_summary_receipt_reveal_and_verify_end_to_end() {
+        use noldor::protocol::base64_encode;
+        use noldor::summary::{
+            LOCAL_AUDIT_ARCHIVE_VERSION, LocalAuditArchive, LocalAuditTurnEntry,
+            NoldorSummaryReceipt, TurnLeafRecord, compute_merkle_root_sha384,
+            compute_turn_leaf_sha384, write_encrypted_audit_files,
+        };
+        use noldor::tls13::sha384_bytes;
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "noldor-v020-summary-test-{}-{unique}",
+            std::process::id()
+        )));
+        create_private_output_dir(&dir.0).expect("create test dir");
+
+        let kp = PqDualKeypair::generate().expect("generate test keypair");
+        let vk_path = dir.0.join("verifier.pqpub.json");
+        std::fs::write(
+            &vk_path,
+            serde_json::to_vec(&kp.verifying_key()).expect("ser vk"),
+        )
+        .expect("write vk");
+
+        let turns_data = [
+            (
+                1u64,
+                br#"{"model":"claude-opus-5-5","messages":[{"role":"user","content":"turn 1"}]}"#
+                    .as_slice(),
+                br#"{"id":"msg_1","model":"claude-opus-5-5","content":[{"type":"text","text":"ans 1"}]}"#
+                    .as_slice(),
+            ),
+            (
+                2u64,
+                br#"{"model":"claude-opus-5-5","messages":[{"role":"user","content":"turn 2"}]}"#
+                    .as_slice(),
+                br#"{"id":"msg_2","model":"claude-opus-5-5","content":[{"type":"text","text":"ans 2"}]}"#
+                    .as_slice(),
+            ),
+            (
+                3u64,
+                br#"{"model":"claude-opus-5-5","messages":[{"role":"user","content":"turn 3"}]}"#
+                    .as_slice(),
+                br#"{"id":"msg_3","model":"claude-opus-5-5","content":[{"type":"text","text":"ans 3"}]}"#
+                    .as_slice(),
+            ),
+        ];
+
+        let mut leaf_hashes = Vec::new();
+        let mut audit_turns = Vec::new();
+        let empty_tool_digest = hex::encode(sha384_bytes(b""));
+        for (idx, req, resp) in turns_data {
+            let leaf = TurnLeafRecord {
+                turn_index: idx,
+                request_line: "POST /v1/messages HTTP/1.1".to_string(),
+                request_body_sha384: hex::encode(sha384_bytes(req)),
+                response_body_sha384: hex::encode(sha384_bytes(resp)),
+                canonical_model: "claude-opus-5-5".to_string(),
+                reasoning_effort: "high".to_string(),
+                tool_calls_digest_sha384: empty_tool_digest.clone(),
+            };
+            leaf_hashes.push(compute_turn_leaf_sha384(&leaf));
+            let req_zstd = zstd::encode_all(req, 3).expect("zstd req");
+            let resp_zstd = zstd::encode_all(resp, 3).expect("zstd resp");
+            audit_turns.push(LocalAuditTurnEntry {
+                leaf,
+                request_body_encoding: "plain".to_string(),
+                request_body_zstd_b64: base64_encode(&req_zstd),
+                response_body_zstd_b64: base64_encode(&resp_zstd),
+            });
+        }
+        let merkle_root = hex::encode(compute_merkle_root_sha384(&leaf_hashes));
+
+        let valid_commit = "a".repeat(40);
+        let summary_payload = NoldorSummaryReceipt {
+            protocol: noldor::summary::SUMMARY_RECEIPT_PROTOCOL.to_string(),
+            noldor_version: env!("CARGO_PKG_VERSION").to_string(),
+            assurance_tier: AssuranceTier::PinnedSandbox,
+            host: "api.anthropic.com".to_string(),
+            conn_id: 1,
+            timestamp_start_utc: "2026-12-08T00:00:00Z".to_string(),
+            timestamp_end_utc: "2026-12-08T00:00:10Z".to_string(),
+            tls_version: "TLSv1.3".to_string(),
+            cipher_suite: "TLS_AES_256_GCM_SHA384".to_string(),
+            key_exchange_group: "X25519MLKEM768".to_string(),
+            base_ot: "noldor-pq-mlkem1024-base-ot-v1".to_string(),
+            signature_scheme: "ML-DSA-87 + SLH-DSA-SHA2-256f".to_string(),
+            server_cert_leaf_sha384: "0".repeat(96),
+            turns_count: 3,
+            models_used: vec!["claude-opus-5-5".to_string()],
+            min_reasoning_effort: Some("high".to_string()),
+            policy_verified: true,
+            strict_anti_forcing_ok: true,
+            pure_single_user_turn: false,
+            all_turns_completed_2xx: true,
+            had_session_abort_or_error: false,
+            chain_verified: true,
+            anti_body_tamper_ok: true,
+            commit_before_decrypt: true,
+            verifier_require_commit_before_decrypt: true,
+            zero_retention: true,
+            task_id: Some("task-v020".to_string()),
+            account_nullifier_sha384: Some("1".repeat(96)),
+            nullifier_source: Some("api_key_sha384".to_string()),
+            initial_prompt_sha384: hex::encode(sha384_bytes(b"turn 1")),
+            initial_prompt_text: Some("turn 1".to_string()),
+            final_output_sha384: hex::encode(sha384_bytes(b"ans 3")),
+            final_output_text: Some("ans 3".to_string()),
+            transcript_merkle_root_sha384: merkle_root,
+            repo_commit_sha: Some(valid_commit.clone()),
+            tee_attestation: None,
+        };
+        let signed_summary =
+            SignedSummaryReceipt::sign(summary_payload.clone(), &kp).expect("sign summary");
+
+        let sum_path = dir.0.join("conn-001.summary.receipt.json");
+        let enc_path = dir.0.join("conn-001.audit.enc");
+        let key_path = dir.0.join("conn-001.audit.key");
+        let rev_path = dir.0.join("revealed.json");
+        write_private_output_file(
+            &sum_path,
+            &serde_json::to_vec_pretty(&signed_summary).expect("ser summary"),
+        )
+        .expect("write summary");
+
+        let archive = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.anthropic.com".to_string(),
+            conn_id: 1,
+            turns: audit_turns,
+        };
+        write_encrypted_audit_files(&archive, &enc_path, &key_path)
+            .expect("write encrypted audit files");
+
+        // 0. cmd_reveal MUST refuse to overwrite audit.key / audit.enc / summary receipt!
+        cmd_reveal(
+            sum_path.clone(),
+            enc_path.clone(),
+            key_path.clone(),
+            vec![1],
+            key_path.clone(),
+        )
+        .expect_err("cmd_reveal MUST refuse to overwrite audit_key_path");
+
+        // 1. Selectively reveal turns 1 and 3 from local encrypted archive.
+        cmd_reveal(
+            sum_path.clone(),
+            enc_path,
+            key_path,
+            vec![1, 3],
+            rev_path.clone(),
+        )
+        .expect("cmd_reveal turns 1,3 should succeed");
+
+        // 2. Verify summary receipt + revealed turns + frontier-high policy + pinned-sandbox tier + expected commit.
+        cmd_verify(
+            None,
+            Some(sum_path.clone()),
+            Some(rev_path.clone()),
+            Some(AssuranceTier::PinnedSandbox),
+            Some(valid_commit),
+            None,
+            None,
+            "v1".to_string(),
+            Some(vk_path.clone()),
+            false,
+            Vec::new(),
+            None,
+            None,
+            Some(PolicyPreset::FrontierHigh),
+            Vec::new(),
+            None,
+            false,
+        )
+        .expect("verify summary + revealed + pinned-sandbox + frontier-high should succeed");
+
+        // 2b. Wrong --expected-repo-commit-sha MUST fail closed!
+        let err_commit = cmd_verify(
+            None,
+            Some(sum_path.clone()),
+            None,
+            Some(AssuranceTier::PinnedSandbox),
+            Some("b".repeat(40)),
+            None,
+            None,
+            "v1".to_string(),
+            Some(vk_path.clone()),
+            false,
+            Vec::new(),
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+            false,
+        )
+        .expect_err("wrong --expected-repo-commit-sha MUST fail closed");
+        assert!(err_commit.to_string().contains("REPO_COMMIT_MISMATCH"));
+
+        // 3. Requiring PureInference on a PinnedSandbox receipt MUST fail closed!
+        let err_tier = cmd_verify(
+            None,
+            Some(sum_path.clone()),
+            None,
+            Some(AssuranceTier::PureInference),
+            None,
+            None,
+            None,
+            "v1".to_string(),
+            Some(vk_path.clone()),
+            false,
+            Vec::new(),
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+            false,
+        )
+        .expect_err("PinnedSandbox MUST be rejected when PureInference is required");
+        assert!(err_tier.to_string().contains("ASSURANCE_TIER_REJECTED"));
+
+        // 4. Pinning --tee-measurement against a non-TEE summary receipt MUST fail closed!
+        let err_tee = cmd_verify(
+            None,
+            Some(sum_path.clone()),
+            None,
+            None,
+            None,
+            Some("a".repeat(96)),
+            Some(TeeBackend::IntelTdx),
+            "v1".to_string(),
+            Some(vk_path.clone()),
+            false,
+            Vec::new(),
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+            false,
+        )
+        .expect_err("--tee-measurement without TEE attestation MUST fail closed");
+        assert!(err_tee.to_string().contains("TEE_ATTESTATION_MISSING"));
+
+        // 5. Tampering with a revealed turn body MUST fail Merkle verification!
+        let mut tampered: RevealedTurnsBundle =
+            serde_json::from_slice(&std::fs::read(&rev_path).expect("read rev"))
+                .expect("parse rev");
+        tampered.revealed_turns[0].response_body_b64 = base64_encode(b"tampered response");
+        let tampered_path = dir.0.join("tampered.json");
+        std::fs::write(
+            &tampered_path,
+            serde_json::to_vec(&tampered).expect("ser tampered"),
+        )
+        .expect("write tampered");
+        cmd_verify(
+            None,
+            Some(sum_path.clone()),
+            Some(tampered_path),
+            None,
+            None,
+            None,
+            None,
+            "v1".to_string(),
+            Some(vk_path.clone()),
+            false,
+            Vec::new(),
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+            false,
+        )
+        .expect_err("tampered revealed turn body MUST fail Merkle verification");
+
+        // 6. Audit regression: spoofed host (`evil.example` returning `claude-opus-5-5`) and
+        //    non-2xx `all_turns_completed_2xx=false` MUST fail `verify_summary_receipt_policy`!
+        let mp = ModelPolicy::from_parts(Some(PolicyPreset::FrontierHigh), &[], None)
+            .expect("frontier-high policy")
+            .expect("some policy");
+        let mut spoofed_host = summary_payload.clone();
+        spoofed_host.host = "llm.attacker.example".to_string();
+        let signed_spoofed_host =
+            SignedSummaryReceipt::sign(spoofed_host, &kp).expect("sign spoofed host");
+        let err_host = verify_summary_receipt_policy(&signed_spoofed_host, &mp)
+            .expect_err("spoofed host returning claude-opus-5-5 MUST fail policy");
+        assert!(err_host.to_string().contains("does not match provider"));
+
+        let mut non_2xx = summary_payload.clone();
+        non_2xx.all_turns_completed_2xx = false;
+        let signed_non_2xx = SignedSummaryReceipt::sign(non_2xx, &kp).expect("sign non-2xx");
+        verify_summary_receipt_policy(&signed_non_2xx, &mp)
+            .expect_err("all_turns_completed_2xx=false MUST fail policy");
+
+        // 7. Audit regression: reassembled PII/secret in `final_output_text` MUST be blocked by
+        //    `audit_summary_receipt_text_before_write`!
+        let guard = PiiGuard::new(PiiMode::Scrub)
+            .with_forbidden_literals(vec!["ACME-SECRET-42".to_string()]);
+        let mut pii_summary = summary_payload;
+        pii_summary.final_output_text = Some("Output contains ACME-SECRET-42".to_string());
+        pii_summary.final_output_sha384 =
+            hex::encode(sha384_bytes(b"Output contains ACME-SECRET-42"));
+        let signed_pii_sum = SignedSummaryReceipt::sign(pii_summary, &kp).expect("sign pii sum");
+        let blocks = audit_summary_receipt_text_before_write(&guard, &signed_pii_sum);
+        assert!(
+            blocks.iter().any(|b| b.contains("final_output_text:forbidden_literal")),
+            "reassembled forbidden literal in final_output_text MUST be hard-blocked: {blocks:?}"
+        );
+
+        // 8. Audit regression: `--allow-output-forcing` without active policy and empty inputs fail closed!
+        cmd_verify(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "v1".to_string(),
+            Some(vk_path.clone()),
+            false,
+            Vec::new(),
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+            false,
+        )
+        .expect_err("cmd_verify with no receipt/chain/summary MUST fail closed");
+        cmd_verify(
+            None,
+            Some(sum_path),
+            None,
+            None,
+            None,
+            None,
+            None,
+            "v1".to_string(),
+            Some(vk_path),
+            false,
+            Vec::new(),
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+            true,
+        )
+        .expect_err("--allow-output-forcing without active policy MUST fail closed");
     }
 }

@@ -1361,6 +1361,19 @@ pub fn compute_native_qs2_nullifier_hash(nullifier_salt: &[u8; 32], uid: &[u8]) 
     hasher.finalize().into()
 }
 
+/// Cloud-agnostic persistence interface for per-task anti-Sybil account nullifiers.
+///
+/// Implementations store ONLY `(task_id, account_nullifier_sha384)` hashes—never prompts,
+/// credentials, or user PII—allowing drop-in local JSON, SQLite, Postgres, or Redis backends.
+pub trait NullifierStore: Send + Sync {
+    /// Atomically checks whether `(task_id, account_nullifier_sha384)` has already been attested
+    /// and records it if unseen. Returns `Ok(true)` if newly inserted, `Ok(false)` if duplicate.
+    fn check_and_record(&self, task_id: &str, account_nullifier_sha384: &str) -> Result<bool>;
+
+    /// Checks whether `(task_id, account_nullifier_sha384)` is already present without inserting.
+    fn contains(&self, task_id: &str, account_nullifier_sha384: &str) -> Result<bool>;
+}
+
 /// Verifier-side persistent uniqueness registry enforcing that no `(task_id, account_nullifier_sha384)`
 /// pair can be accepted more than once (blocks multi-submission Sybil attacks per task).
 #[derive(Debug)]
@@ -1460,6 +1473,22 @@ impl TaskNullifierRegistry {
                     .get(task_id)
                     .is_some_and(|seen| seen.contains(nullifier_sha384))
             })
+    }
+}
+
+impl NullifierStore for TaskNullifierRegistry {
+    fn check_and_record(&self, task_id: &str, account_nullifier_sha384: &str) -> Result<bool> {
+        TaskNullifierRegistry::check_and_record(self, task_id, account_nullifier_sha384)
+    }
+
+    fn contains(&self, task_id: &str, account_nullifier_sha384: &str) -> Result<bool> {
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|_| anyhow!("TaskNullifierRegistry mutex poisoned"))?;
+        Ok(guard
+            .get(task_id)
+            .is_some_and(|seen| seen.contains(account_nullifier_sha384)))
     }
 }
 
@@ -2904,6 +2933,64 @@ mod tests {
             validate_unique_authorization_bearer_span(&l_exact).is_ok(),
             "strictly framed CRLF headers with exact `Bearer ` MUST succeed"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_nullifier_store_trait_object_arc_dyn() -> Result<()> {
+        let k_epoch = derive_nullifier_epoch_key(b"trait-object-seed", "2026-W50");
+        let n1 = compute_ram_nullifier_sha384(&k_epoch, "api.openai.com", "task-trait-1", "org-1");
+        let n2 = compute_ram_nullifier_sha384(&k_epoch, "api.openai.com", "task-trait-1", "org-2");
+
+        // 1. In-memory backend behind `Arc<dyn NullifierStore>`.
+        let store: Arc<dyn NullifierStore> = Arc::new(TaskNullifierRegistry::new_in_memory());
+        assert!(!store.contains("task-trait-1", &n1)?);
+        assert!(store.check_and_record("task-trait-1", &n1)?);
+        assert!(store.contains("task-trait-1", &n1)?);
+        assert!(
+            !store.check_and_record("task-trait-1", &n1)?,
+            "duplicate nullifier via Arc<dyn NullifierStore> MUST return Ok(false)"
+        );
+        assert!(store.check_and_record("task-trait-1", &n2)?);
+        assert!(store.contains("task-trait-1", &n2)?);
+        assert!(store.check_and_record("", &n1).is_err());
+        assert!(store.check_and_record("task-trait-1", "").is_err());
+
+        // Verify `Send + Sync` trait-object sharing across OS threads.
+        let store_clone = Arc::clone(&store);
+        let n1_clone = n1.clone();
+        let seen_in_thread = std::thread::spawn(move || -> Result<bool> {
+            let dup = store_clone.check_and_record("task-trait-1", &n1_clone)?;
+            assert!(!dup);
+            store_clone.contains("task-trait-1", &n1_clone)
+        })
+        .join()
+        .expect("worker thread must not panic")?;
+        assert!(seen_in_thread);
+
+        // 2. Disk-persisted backend behind `Arc<dyn NullifierStore>`.
+        let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "noldor-nullifier-store-trait-test-{}-{seq}",
+            std::process::id()
+        ));
+        let reg_path = dir.join("nullifiers.json");
+        {
+            let disk_store: Arc<dyn NullifierStore> =
+                Arc::new(TaskNullifierRegistry::open_or_create(&reg_path)?);
+            assert!(!disk_store.contains("task-trait-2", &n1)?);
+            assert!(disk_store.check_and_record("task-trait-2", &n1)?);
+            assert!(disk_store.contains("task-trait-2", &n1)?);
+            assert!(!disk_store.check_and_record("task-trait-2", &n1)?);
+        }
+        {
+            let reopened_store: Arc<dyn NullifierStore> =
+                Arc::new(TaskNullifierRegistry::open_or_create(&reg_path)?);
+            assert!(reopened_store.contains("task-trait-2", &n1)?);
+            assert!(!reopened_store.check_and_record("task-trait-2", &n1)?);
+        }
+        let _ = fs::remove_dir_all(&dir);
 
         Ok(())
     }

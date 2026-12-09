@@ -1,0 +1,41 @@
+# Cloud-agnostic multi-stage Dockerfile for `noldor`
+# Runs identically on bare-metal Linux, $5 VPS, Intel TDX, AMD SEV-SNP, or AWS Nitro Enclaves.
+#
+# Reproducible enclave measurements (Intel TDX MRTD / AMD SEV-SNP MEASUREMENT / AWS Nitro PCR0):
+# Floating tags (`rust:1.97-bookworm`, `gcr.io/distroless/cc-debian12:nonroot`) are convenient for
+# development but can drift upstream and alter image digests. For reproducible enclave
+# measurements, pin both `FROM` images to immutable `@sha256:...` digests (e.g. via
+# `docker buildx imagetools inspect <image>` -> `FROM <image>@sha256:<digest>`) and build with:
+#   docker build --build-arg SOURCE_DATE_EPOCH=0 -t noldor:0.2.0 .
+
+# Matches workspace toolchain rustc 1.97.0 (satisfying mpz-fields MSRV 1.95 and aes 0.9.4 MSRV
+# 1.89) while keeping Debian Bookworm glibc 2.36 matching gcr.io/distroless/cc-debian12:nonroot.
+FROM rust:1.97-bookworm AS builder
+
+ARG SOURCE_DATE_EPOCH=0
+ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
+ENV CARGO_TERM_COLOR=never
+ENV RUSTFLAGS="--remap-path-prefix=/build=/src --remap-path-prefix=/usr/local/cargo=/cargo"
+
+WORKDIR /build
+
+# Copy manifests and source for locked reproducible build.
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+
+RUN cargo build --release --locked --bin noldor \
+    && strip /build/target/release/noldor
+
+# Minimal non-root runtime image (zero shell, zero SSH, zero cloud SDKs).
+# Pin to `gcr.io/distroless/cc-debian12:nonroot@sha256:...` for reproducible enclave measurements.
+FROM gcr.io/distroless/cc-debian12:nonroot
+
+COPY --from=builder /build/target/release/noldor /usr/local/bin/noldor
+
+EXPOSE 7443
+
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/noldor"]
+# `--ephemeral-key` prints the verifier's dual-PQ public key JSON on startup for
+# `--verifier-pubkey` pinning.
+CMD ["verifier", "--ephemeral-key", "--summary-only", "--listen", "0.0.0.0:7443"]

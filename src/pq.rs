@@ -1647,6 +1647,30 @@ pub const PQ_TRANSPORT_CLIENT_KEX_LEN: usize = 5 + 32 + ml_kem_1024::CT_LEN + 32
 /// `ServerFinished` wire size: `48`-byte HMAC-SHA384 key-confirmation tag.
 pub const PQ_TRANSPORT_SERVER_FINISHED_LEN: usize = 48;
 
+/// `ServerHello` flag bit indicating dual-PQ (`ML-DSA-87` + `SLH-DSA-SHA2-256f`) server auth.
+const PQ_SERVER_HELLO_FLAG_AUTH: u8 = 0x01;
+
+/// `ServerHello` flag bit indicating an optional length-prefixed JSON [`PqServerHelloExtensions`] tail.
+const PQ_SERVER_HELLO_FLAG_EXT: u8 = 0x02;
+
+/// Maximum serialized wire size (`2 MiB`) for the optional `ServerHello` JSON extension tail.
+///
+/// Sized with headroom above the largest valid [`crate::tee::TeeAttestationBundle`] accepted by
+/// `validate_well_formed()` (`256 KiB` decoded Base64 payload + `512 KiB` auxiliary collateral/PEM
+/// plus JSON string-escaping overhead).
+pub const PQ_TRANSPORT_MAX_SERVER_HELLO_EXT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Optional serde-extensible `ServerHello` metadata carried on the PQ transport handshake
+/// when [`PQ_SERVER_HELLO_FLAG_EXT`] (`0x02`) is set.
+///
+/// Omitted completely from the wire when empty (`None`), preserving 100% byte-for-byte
+/// backwards compatibility with v2 [`PqTransportStream`] peers that do not attach TEE attestation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqServerHelloExtensions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tee_attestation: Option<crate::tee::TeeAttestationBundle>,
+}
+
 /// Client-first Hybrid `ML-KEM-1024` (FIPS 203, CNSA 2.0) + `X25519` -> `AES-256-GCM` encrypted
 /// bidirectional transport stream implementing `tokio::io::AsyncRead + AsyncWrite`.
 ///
@@ -1656,6 +1680,7 @@ pub const PQ_TRANSPORT_SERVER_FINISHED_LEN: usize = 48;
 pub struct PqTransportStream<S> {
     inner: Option<S>,
     server_vk: Option<PqDualVerifyingKey>,
+    tee_attestation: Option<crate::tee::TeeAttestationBundle>,
     transcript_hash: [u8; 32],
 
     // Stream lifecycle & error state
@@ -1701,6 +1726,7 @@ impl<S: fmt::Debug> fmt::Debug for PqTransportStream<S> {
         f.debug_struct("PqTransportStream")
             .field("inner", &self.inner)
             .field("authenticated_server", &self.server_vk.is_some())
+            .field("has_tee_attestation", &self.tee_attestation.is_some())
             .field("poisoned", &self.poisoned)
             .field("read_seq", &self.read_seq)
             .field("write_seq", &self.write_seq)
@@ -1714,8 +1740,18 @@ impl<S> PqTransportStream<S> {
         self.server_vk.as_ref()
     }
 
+    /// Returns the server's optional [`crate::tee::TeeAttestationBundle`] received in `ServerHello`,
+    /// if any.
+    ///
+    /// Note: callers enforcing hardware TEE pinning MUST still verify the returned bundle via
+    /// [`crate::tee::verify_tee_attestation_pin`].
+    pub fn tee_attestation(&self) -> Option<&crate::tee::TeeAttestationBundle> {
+        self.tee_attestation.as_ref()
+    }
+
     /// Returns the 32-byte BLAKE3 handshake transcript hash binding `ClientHello`, `ServerHello`
-    /// (including any server dual-PQ authentication signature), and `ClientKeyExchange`.
+    /// (including any server dual-PQ authentication signature and optional TEE extension), and
+    /// `ClientKeyExchange`.
     pub fn handshake_transcript_hash(&self) -> [u8; 32] {
         self.transcript_hash
     }
@@ -1749,11 +1785,26 @@ impl<S> PqTransportStream<S> {
         server_accept_pq_authenticated(stream, server_identity).await
     }
 
+    /// Performs the server side of the PQ transport handshake with optional dual-PQ identity and
+    /// optional hardware TEE attestation bundle.
+    pub async fn server_accept_with_attestation(
+        stream: S,
+        server_identity: Option<&PqDualKeypair>,
+        tee_attestation: Option<&crate::tee::TeeAttestationBundle>,
+    ) -> Result<Self>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        server_accept_pq_authenticated_with_attestation(stream, server_identity, tee_attestation)
+            .await
+    }
+
     fn new_from_keys(
         inner: S,
         is_client: bool,
         keys: TransportKeys,
         server_vk: Option<PqDualVerifyingKey>,
+        tee_attestation: Option<crate::tee::TeeAttestationBundle>,
         transcript_hash: [u8; 32],
     ) -> Self {
         let (write_key, write_iv, write_dir, read_key, read_iv, read_dir) = if is_client {
@@ -1779,6 +1830,7 @@ impl<S> PqTransportStream<S> {
         Self {
             inner: Some(inner),
             server_vk,
+            tee_attestation,
             transcript_hash,
             poisoned: false,
             read_eof: false,
@@ -1892,6 +1944,21 @@ fn build_server_auth_signing_input(client_nonce: &[u8; 32], server_hello_body: &
     msg
 }
 
+fn build_server_auth_signing_input_with_ext(
+    client_nonce: &[u8; 32],
+    server_hello_body: &[u8],
+    flags: u8,
+    ext_bytes: &[u8],
+) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(32 + server_hello_body.len() + 1 + 4 + ext_bytes.len());
+    msg.extend_from_slice(client_nonce);
+    msg.extend_from_slice(server_hello_body);
+    msg.push(flags);
+    msg.extend_from_slice(&(ext_bytes.len() as u32).to_be_bytes());
+    msg.extend_from_slice(ext_bytes);
+    msg
+}
+
 #[inline]
 fn make_gcm_nonce(base_iv: &[u8; 12], seq: u64) -> [u8; 12] {
     let mut nonce = *base_iv;
@@ -1976,80 +2043,140 @@ where
     let ek_start = 5 + 32;
     let ek_end = ek_start + ml_kem_1024::EK_LEN;
     let x25519_end = ek_end + 32;
-    let has_auth = server_hello[x25519_end];
+    let flags = server_hello[x25519_end];
+    if flags & !(PQ_SERVER_HELLO_FLAG_AUTH | PQ_SERVER_HELLO_FLAG_EXT) != 0 {
+        bail!("invalid PQ transport ServerHello auth/extension flags: 0x{flags:02x}");
+    }
+    let has_auth = (flags & PQ_SERVER_HELLO_FLAG_AUTH) != 0;
+    let has_ext = (flags & PQ_SERVER_HELLO_FLAG_EXT) != 0;
 
-    let verified_server_vk = match has_auth {
-        0 => {
-            if expected_server_vk.is_some() {
-                bail!(
-                    "PQ transport MITM/downgrade rejected: server did not authenticate, but client requires pinned PqDualVerifyingKey"
-                );
+    if !has_auth && expected_server_vk.is_some() {
+        bail!(
+            "PQ transport MITM/downgrade rejected: server did not authenticate, but client requires pinned PqDualVerifyingKey"
+        );
+    }
+
+    let auth_parsed = if has_auth {
+        let auth_len = ml_dsa_87::PK_LEN
+            + slh_dsa_sha2_256f::PK_LEN
+            + ml_dsa_87::SIG_LEN
+            + slh_dsa_sha2_256f::SIG_LEN;
+        let mut auth_tail = vec![0u8; auth_len];
+        stream
+            .read_exact(&mut auth_tail)
+            .await
+            .context("failed to read PQ transport ServerHello dual-PQ authentication")?;
+
+        let mut off = 0usize;
+        let mldsa_pk_arr: [u8; ml_dsa_87::PK_LEN] = auth_tail[off..off + ml_dsa_87::PK_LEN]
+            .try_into()
+            .map_err(|_| anyhow!("ML-DSA-87 pk slice length mismatch"))?;
+        off += ml_dsa_87::PK_LEN;
+
+        let slh_pk_arr: [u8; slh_dsa_sha2_256f::PK_LEN] = auth_tail
+            [off..off + slh_dsa_sha2_256f::PK_LEN]
+            .try_into()
+            .map_err(|_| anyhow!("SLH-DSA pk slice length mismatch"))?;
+        off += slh_dsa_sha2_256f::PK_LEN;
+
+        let mldsa_sig_arr: [u8; ml_dsa_87::SIG_LEN] = auth_tail[off..off + ml_dsa_87::SIG_LEN]
+            .try_into()
+            .map_err(|_| anyhow!("ML-DSA-87 sig slice length mismatch"))?;
+        off += ml_dsa_87::SIG_LEN;
+
+        let slh_sig_arr: [u8; slh_dsa_sha2_256f::SIG_LEN] = auth_tail
+            [off..off + slh_dsa_sha2_256f::SIG_LEN]
+            .try_into()
+            .map_err(|_| anyhow!("SLH-DSA sig slice length mismatch"))?;
+
+        if let Some(expected) = expected_server_vk {
+            let (exp_mldsa, exp_slh) = expected.to_raw_keys()?;
+            if exp_mldsa != mldsa_pk_arr || exp_slh != slh_pk_arr {
+                bail!("PQ transport server dual-PQ identity key mismatch");
             }
-            None
         }
-        1 => {
-            let auth_len = ml_dsa_87::PK_LEN
-                + slh_dsa_sha2_256f::PK_LEN
-                + ml_dsa_87::SIG_LEN
-                + slh_dsa_sha2_256f::SIG_LEN;
-            let mut auth_tail = vec![0u8; auth_len];
-            stream
-                .read_exact(&mut auth_tail)
-                .await
-                .context("failed to read PQ transport ServerHello dual-PQ authentication")?;
 
-            let mut off = 0usize;
-            let mldsa_pk_arr: [u8; ml_dsa_87::PK_LEN] = auth_tail[off..off + ml_dsa_87::PK_LEN]
-                .try_into()
-                .map_err(|_| anyhow!("ML-DSA-87 pk slice length mismatch"))?;
-            off += ml_dsa_87::PK_LEN;
+        Some((auth_tail, mldsa_pk_arr, slh_pk_arr, mldsa_sig_arr, slh_sig_arr))
+    } else {
+        None
+    };
 
-            let slh_pk_arr: [u8; slh_dsa_sha2_256f::PK_LEN] = auth_tail
-                [off..off + slh_dsa_sha2_256f::PK_LEN]
-                .try_into()
-                .map_err(|_| anyhow!("SLH-DSA pk slice length mismatch"))?;
-            off += slh_dsa_sha2_256f::PK_LEN;
-
-            let mldsa_sig_arr: [u8; ml_dsa_87::SIG_LEN] = auth_tail
-                [off..off + ml_dsa_87::SIG_LEN]
-                .try_into()
-                .map_err(|_| anyhow!("ML-DSA-87 sig slice length mismatch"))?;
-            off += ml_dsa_87::SIG_LEN;
-
-            let slh_sig_arr: [u8; slh_dsa_sha2_256f::SIG_LEN] = auth_tail
-                [off..off + slh_dsa_sha2_256f::SIG_LEN]
-                .try_into()
-                .map_err(|_| anyhow!("SLH-DSA sig slice length mismatch"))?;
-
-            if let Some(expected) = expected_server_vk {
-                let (exp_mldsa, exp_slh) = expected.to_raw_keys()?;
-                if exp_mldsa != mldsa_pk_arr || exp_slh != slh_pk_arr {
-                    bail!("PQ transport server dual-PQ identity key mismatch");
-                }
-            }
-
-            // Verify BOTH ML-DSA-87 AND SLH-DSA-SHA2-256f over `(client_nonce || server_hello_body)`
-            // under the dedicated FIPS 204/205 transport context `PQ_TRANSPORT_AUTH_SIG_CTX`.
-            let signing_input =
-                build_server_auth_signing_input(&client_nonce, &server_hello[..x25519_end]);
-            verify_dual_raw_with_ctx(
-                &signing_input,
-                PQ_TRANSPORT_AUTH_SIG_CTX,
-                &mldsa_pk_arr,
-                &slh_pk_arr,
-                &mldsa_sig_arr,
-                &slh_sig_arr,
-            )
-            .context("PQ transport ServerHello dual-PQ signature verification failed")?;
-
-            server_hello.extend_from_slice(&auth_tail);
-
-            Some(PqDualVerifyingKey {
-                mldsa87_pk_hex: hex::encode(mldsa_pk_arr),
-                slhdsa_sha2_256f_pk_hex: hex::encode(slh_pk_arr),
-            })
+    let ext_tail = if has_ext {
+        let mut ext_len_be = [0u8; 4];
+        stream
+            .read_exact(&mut ext_len_be)
+            .await
+            .context("failed to read PQ transport ServerHello extension length")?;
+        let ext_len = u32::from_be_bytes(ext_len_be) as usize;
+        if ext_len == 0 || ext_len > PQ_TRANSPORT_MAX_SERVER_HELLO_EXT_BYTES {
+            bail!(
+                "invalid PQ transport ServerHello extension length: {ext_len} (must be in 1..={PQ_TRANSPORT_MAX_SERVER_HELLO_EXT_BYTES})"
+            );
         }
-        other => bail!("invalid PQ transport ServerHello auth flag: {other}"),
+        let mut ext_bytes = vec![0u8; ext_len];
+        stream
+            .read_exact(&mut ext_bytes)
+            .await
+            .context("failed to read PQ transport ServerHello extensions")?;
+        Some((ext_len_be, ext_bytes))
+    } else {
+        None
+    };
+
+    let verified_server_vk = if let Some((
+        auth_tail,
+        mldsa_pk_arr,
+        slh_pk_arr,
+        mldsa_sig_arr,
+        slh_sig_arr,
+    )) = auth_parsed
+    {
+        // Verify BOTH ML-DSA-87 AND SLH-DSA-SHA2-256f under `PQ_TRANSPORT_AUTH_SIG_CTX`
+        // BEFORE parsing untrusted extension JSON. When `has_ext` is set, the signature also
+        // binds `flags || ext_len_be || ext_bytes` to prevent stripping or tampering.
+        let signing_input = match &ext_tail {
+            Some((_, ext_bytes)) => build_server_auth_signing_input_with_ext(
+                &client_nonce,
+                &server_hello[..x25519_end],
+                flags,
+                ext_bytes,
+            ),
+            None => build_server_auth_signing_input(&client_nonce, &server_hello[..x25519_end]),
+        };
+        verify_dual_raw_with_ctx(
+            &signing_input,
+            PQ_TRANSPORT_AUTH_SIG_CTX,
+            &mldsa_pk_arr,
+            &slh_pk_arr,
+            &mldsa_sig_arr,
+            &slh_sig_arr,
+        )
+        .context("PQ transport ServerHello dual-PQ signature verification failed")?;
+
+        server_hello.extend_from_slice(&auth_tail);
+
+        Some(PqDualVerifyingKey {
+            mldsa87_pk_hex: hex::encode(mldsa_pk_arr),
+            slhdsa_sha2_256f_pk_hex: hex::encode(slh_pk_arr),
+        })
+    } else {
+        None
+    };
+
+    let server_tee_attestation = if let Some((ext_len_be, ext_bytes)) = ext_tail {
+        server_hello.extend_from_slice(&ext_len_be);
+        server_hello.extend_from_slice(&ext_bytes);
+
+        let ext: PqServerHelloExtensions = serde_json::from_slice(&ext_bytes)
+            .context("failed to parse PQ transport ServerHello extensions JSON")?;
+        if let Some(ref bundle) = ext.tee_attestation {
+            bundle
+                .validate_well_formed()
+                .context("PQ transport ServerHello TEE attestation bundle malformed")?;
+        }
+        ext.tee_attestation
+    } else {
+        None
     };
 
     // 3. Encapsulate ML-KEM-1024 + agree X25519.
@@ -2121,6 +2248,7 @@ where
         true,
         keys,
         verified_server_vk,
+        server_tee_attestation,
         transcript_hash,
     ))
 }
@@ -2129,12 +2257,50 @@ where
 /// `AES-256-GCM` with `ServerFinished` key confirmation, optionally authenticating the
 /// `ServerHello` with `server_identity` (`ML-DSA-87` + `SLH-DSA-SHA2-256f`).
 pub async fn server_accept_pq_authenticated<S>(
-    mut stream: S,
+    stream: S,
     server_identity: Option<&PqDualKeypair>,
 ) -> Result<PqTransportStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    server_accept_pq_authenticated_with_attestation(stream, server_identity, None).await
+}
+
+/// Accepts as the server over `stream` using client-first Hybrid `ML-KEM-1024` + `X25519` ->
+/// `AES-256-GCM` with `ServerFinished` key confirmation, optionally authenticating the
+/// `ServerHello` with `server_identity` (`ML-DSA-87` + `SLH-DSA-SHA2-256f`) and optionally
+/// attaching a hardware [`crate::tee::TeeAttestationBundle`].
+///
+/// When `tee_attestation` is `None`, the emitted `ServerHello` wire bytes are 100% identical to
+/// [`server_accept_pq_authenticated`].
+pub async fn server_accept_pq_authenticated_with_attestation<S>(
+    mut stream: S,
+    server_identity: Option<&PqDualKeypair>,
+    tee_attestation: Option<&crate::tee::TeeAttestationBundle>,
+) -> Result<PqTransportStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let ext_bytes = if let Some(bundle) = tee_attestation {
+        bundle
+            .validate_well_formed()
+            .context("refusing to send malformed TEE attestation bundle in PQ ServerHello")?;
+        let ext = PqServerHelloExtensions {
+            tee_attestation: Some(bundle.clone()),
+        };
+        let encoded =
+            serde_json::to_vec(&ext).context("failed to serialize PQ ServerHello extensions")?;
+        if encoded.is_empty() || encoded.len() > PQ_TRANSPORT_MAX_SERVER_HELLO_EXT_BYTES {
+            bail!(
+                "PQ ServerHello extensions length {} outside 1..={PQ_TRANSPORT_MAX_SERVER_HELLO_EXT_BYTES}",
+                encoded.len()
+            );
+        }
+        Some(encoded)
+    } else {
+        None
+    };
+
     // 1. Read ClientHello FIRST (prevents unauthenticated server-side SLH-DSA DoS & replay).
     let mut client_hello = [0u8; PQ_TRANSPORT_CLIENT_HELLO_LEN];
     stream
@@ -2170,35 +2336,64 @@ where
         );
     }
 
-    let capacity = if server_identity.is_some() {
+    let base_capacity = if server_identity.is_some() {
         PQ_TRANSPORT_SERVER_HELLO_AUTH_LEN
     } else {
         PQ_TRANSPORT_SERVER_HELLO_UNAUTH_LEN
     };
-    let mut server_hello = Vec::with_capacity(capacity);
+    let ext_capacity = ext_bytes.as_ref().map_or(0, |b| 4 + b.len());
+    let mut server_hello = Vec::with_capacity(base_capacity + ext_capacity);
     server_hello.extend_from_slice(PQ_TRANSPORT_MAGIC);
     server_hello.extend_from_slice(&server_nonce);
     server_hello.extend_from_slice(&mlkem_ek_bytes);
     server_hello.extend_from_slice(server_x25519_pub.as_ref());
 
+    let flags = if server_identity.is_some() {
+        PQ_SERVER_HELLO_FLAG_AUTH
+    } else {
+        0
+    } | if ext_bytes.is_some() {
+        PQ_SERVER_HELLO_FLAG_EXT
+    } else {
+        0
+    };
+
     let own_vk = if let Some(kp) = server_identity {
-        let signing_input = build_server_auth_signing_input(&client_nonce, &server_hello);
+        let signing_input = match &ext_bytes {
+            Some(ext) => build_server_auth_signing_input_with_ext(
+                &client_nonce,
+                &server_hello,
+                flags,
+                ext,
+            ),
+            None => build_server_auth_signing_input(&client_nonce, &server_hello),
+        };
         let (mldsa_sig, slh_sig) =
             kp.sign_raw_with_ctx(&signing_input, PQ_TRANSPORT_AUTH_SIG_CTX)?;
         let (mldsa_pk, slh_pk) = kp.raw_public_keys();
 
-        server_hello.push(1u8);
+        server_hello.push(flags);
         server_hello.extend_from_slice(mldsa_pk);
         server_hello.extend_from_slice(slh_pk);
         server_hello.extend_from_slice(&mldsa_sig);
         server_hello.extend_from_slice(&slh_sig);
-        debug_assert_eq!(server_hello.len(), PQ_TRANSPORT_SERVER_HELLO_AUTH_LEN);
+        if ext_bytes.is_none() {
+            debug_assert_eq!(server_hello.len(), PQ_TRANSPORT_SERVER_HELLO_AUTH_LEN);
+        }
         Some(kp.verifying_key())
     } else {
-        server_hello.push(0u8);
-        debug_assert_eq!(server_hello.len(), PQ_TRANSPORT_SERVER_HELLO_UNAUTH_LEN);
+        server_hello.push(flags);
+        if ext_bytes.is_none() {
+            debug_assert_eq!(server_hello.len(), PQ_TRANSPORT_SERVER_HELLO_UNAUTH_LEN);
+        }
         None
     };
+
+    if let Some(ref ext) = ext_bytes {
+        server_hello.extend_from_slice(&(ext.len() as u32).to_be_bytes());
+        server_hello.extend_from_slice(ext);
+        debug_assert_eq!(server_hello.len(), base_capacity + ext_capacity);
+    }
 
     // 3. Send ServerHello and read ClientKeyExchange.
     stream
@@ -2259,6 +2454,7 @@ where
         false,
         keys,
         own_vk,
+        tee_attestation.cloned(),
         transcript_hash,
     ))
 }
@@ -3225,5 +3421,164 @@ mod tests {
         let mut receiver = HybridPqBaseOtReceiver::default();
         let _rfut = receiver.queue_recv_ot(&[true, false, true, true]).unwrap();
         drop(receiver);
+    }
+
+    #[test]
+    fn pq_server_hello_extensions_serde_backwards_compat() {
+        let empty = PqServerHelloExtensions::default();
+        let json = serde_json::to_string(&empty).unwrap();
+        assert_eq!(json, "{}");
+        assert_eq!(
+            serde_json::from_str::<PqServerHelloExtensions>("{}").unwrap(),
+            empty
+        );
+    }
+
+    #[tokio::test]
+    async fn pq_transport_stream_tee_attestation_round_trip_and_tamper_strip_rejection() {
+        let server_kp = PqDualKeypair::generate().unwrap();
+        let server_vk = server_kp.verifying_key();
+        let binding_hex = crate::tee::compute_tee_key_binding_hex(
+            &server_vk.fingerprint_sha384_hex(),
+            "default-epoch-v1",
+            &hex::encode([0x44u8; 48]),
+            None,
+        );
+        let bundle = crate::tee::TeeAttestationBundle::IntelTdx {
+            quote_b64: "dGVzdC10ZHgtcXVvdGU=".into(),
+            collateral_json: Some(r#"{"version":4}"#.into()),
+            measurement_hex: hex::encode([0x12u8; 48]),
+            binding_sha384_hex: binding_hex,
+        };
+
+        // 1. Authenticated PQ transport carrying optional TEE attestation bundle.
+        let (c_io, s_io) = tokio::io::duplex(128 * 1024);
+        let (mut client, mut server) = tokio::try_join!(
+            client_connect_pq_authenticated(c_io, Some(&server_vk)),
+            server_accept_pq_authenticated_with_attestation(s_io, Some(&server_kp), Some(&bundle))
+        )
+        .unwrap();
+        assert_eq!(client.server_verifying_key(), Some(&server_vk));
+        assert_eq!(client.tee_attestation(), Some(&bundle));
+        assert_eq!(server.tee_attestation(), Some(&bundle));
+        assert_eq!(
+            client.handshake_transcript_hash(),
+            server.handshake_transcript_hash()
+        );
+
+        client.write_all(b"tee-bound-msg").await.unwrap();
+        client.flush().await.unwrap();
+        let mut recv = [0u8; 13];
+        server.read_exact(&mut recv).await.unwrap();
+        assert_eq!(&recv, b"tee-bound-msg");
+
+        // 2. Unauthenticated PQ transport with optional TEE attestation bundle (flags == 0x02).
+        let (c_io_u, s_io_u) = tokio::io::duplex(128 * 1024);
+        let (client_u, server_u) = tokio::try_join!(
+            client_connect_pq(c_io_u),
+            server_accept_pq_authenticated_with_attestation(s_io_u, None, Some(&bundle))
+        )
+        .unwrap();
+        assert!(client_u.server_verifying_key().is_none());
+        assert_eq!(client_u.tee_attestation(), Some(&bundle));
+        assert_eq!(server_u.tee_attestation(), Some(&bundle));
+
+        // 3. Server refuses to transmit a malformed TEE attestation bundle.
+        let bad_bundle = crate::tee::TeeAttestationBundle::AwsNitro {
+            cose_sign1_b64: String::new(),
+            pcr0_hex: "bad".into(),
+            binding_sha384_hex: "bad".into(),
+        };
+        let (_c_unused, s_bad) = tokio::io::duplex(1024);
+        assert!(
+            server_accept_pq_authenticated_with_attestation(
+                s_bad,
+                Some(&server_kp),
+                Some(&bad_bundle)
+            )
+            .await
+            .is_err()
+        );
+
+        // 4. MITM stripping TEE attestation from an authenticated ServerHello (0x03 -> 0x01) MUST fail.
+        let (c_io_strip, mut mitm_c) = tokio::io::duplex(128 * 1024);
+        let (mut mitm_s, s_io_strip) = tokio::io::duplex(128 * 1024);
+        let kp_strip = server_kp.clone();
+        let bundle_strip = bundle.clone();
+        let server_task = tokio::spawn(async move {
+            let _ = server_accept_pq_authenticated_with_attestation(
+                s_io_strip,
+                Some(&kp_strip),
+                Some(&bundle_strip),
+            )
+            .await;
+        });
+        let mitm_task = tokio::spawn(async move {
+            let mut ch = [0u8; PQ_TRANSPORT_CLIENT_HELLO_LEN];
+            mitm_c.read_exact(&mut ch).await.unwrap();
+            mitm_s.write_all(&ch).await.unwrap();
+            mitm_s.flush().await.unwrap();
+
+            let mut sh_auth = vec![0u8; PQ_TRANSPORT_SERVER_HELLO_AUTH_LEN];
+            mitm_s.read_exact(&mut sh_auth).await.unwrap();
+            let flag_idx = PQ_TRANSPORT_SERVER_HELLO_UNAUTH_LEN - 1;
+            assert_eq!(
+                sh_auth[flag_idx],
+                PQ_SERVER_HELLO_FLAG_AUTH | PQ_SERVER_HELLO_FLAG_EXT
+            );
+            // Strip extension flag bit and drop trailing extension payload.
+            sh_auth[flag_idx] = PQ_SERVER_HELLO_FLAG_AUTH;
+            mitm_c.write_all(&sh_auth).await.unwrap();
+            mitm_c.flush().await.unwrap();
+        });
+        let strip_res = client_connect_pq_authenticated(c_io_strip, Some(&server_vk)).await;
+        assert!(
+            strip_res.is_err(),
+            "stripping TEE attestation from authenticated ServerHello must break dual-PQ signature"
+        );
+        mitm_task.await.unwrap();
+        let _ = server_task.await;
+
+        // 5. MITM tampering with 1 byte of the TEE attestation JSON in authenticated ServerHello MUST fail.
+        let (c_io_tamper, mut mitm_c2) = tokio::io::duplex(128 * 1024);
+        let (mut mitm_s2, s_io_tamper) = tokio::io::duplex(128 * 1024);
+        let kp_tamper = server_kp.clone();
+        let bundle_tamper = bundle.clone();
+        let server_task2 = tokio::spawn(async move {
+            let _ = server_accept_pq_authenticated_with_attestation(
+                s_io_tamper,
+                Some(&kp_tamper),
+                Some(&bundle_tamper),
+            )
+            .await;
+        });
+        let mitm_task2 = tokio::spawn(async move {
+            let mut ch = [0u8; PQ_TRANSPORT_CLIENT_HELLO_LEN];
+            mitm_c2.read_exact(&mut ch).await.unwrap();
+            mitm_s2.write_all(&ch).await.unwrap();
+            mitm_s2.flush().await.unwrap();
+
+            let mut sh_auth = vec![0u8; PQ_TRANSPORT_SERVER_HELLO_AUTH_LEN];
+            mitm_s2.read_exact(&mut sh_auth).await.unwrap();
+            let mut ext_len_be = [0u8; 4];
+            mitm_s2.read_exact(&mut ext_len_be).await.unwrap();
+            let ext_len = u32::from_be_bytes(ext_len_be) as usize;
+            let mut ext_body = vec![0u8; ext_len];
+            mitm_s2.read_exact(&mut ext_body).await.unwrap();
+
+            // Flip 1 byte in the TEE JSON payload.
+            ext_body[ext_len / 2] ^= 0x01;
+            mitm_c2.write_all(&sh_auth).await.unwrap();
+            mitm_c2.write_all(&ext_len_be).await.unwrap();
+            mitm_c2.write_all(&ext_body).await.unwrap();
+            mitm_c2.flush().await.unwrap();
+        });
+        let tamper_res = client_connect_pq_authenticated(c_io_tamper, Some(&server_vk)).await;
+        assert!(
+            tamper_res.is_err(),
+            "tampering with TEE attestation JSON in authenticated ServerHello must break dual-PQ signature"
+        );
+        mitm_task2.await.unwrap();
+        let _ = server_task2.await;
     }
 }

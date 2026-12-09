@@ -155,7 +155,7 @@ All runs below were executed end-to-end against live production lab endpoints wi
 
 ### Build & Test
 
-Requires Rust 1.85+ (edition 2024):
+Requires Rust 1.95+ (edition 2024):
 
 ```bash
 cargo build --release
@@ -241,6 +241,55 @@ Omit `--verifier` to automatically spin up an ephemeral pinned in-process Verifi
   --policy-preset frontier-high
 ```
 
+### 4. Zero-Retention Summary Mode, Selective Reveal & Cloud-Agnostic Docker (`v0.2.0+`)
+
+Run the Verifier with `--ephemeral-key --summary-only` (or via the included multi-stage `Dockerfile`) so raw prompts and responses are verified and wiped from Verifier RAM after each turn, leaving only a compact Dual-PQ `NoldorSummaryReceipt` (`noldor-cnsa2-summary-v1`) plus a Prover-held `0o600` AES-256-GCM encrypted local audit archive (`conn-NNN.audit.enc` / `.key`):
+
+```bash
+# Zero-retention Verifier (RAM-only key, prints verifier_pubkey JSON on startup or writes --pubkey-out)
+./target/release/noldor verifier \
+  --listen 127.0.0.1:7443 \
+  --ephemeral-key \
+  --pubkey-out verifier.pqpub.json \
+  --summary-only \
+  --enforce-unique-task-nullifier \
+  --require-commit-before-decrypt \
+  --policy-preset frontier-high
+
+# Run with --summary-only (add --redact-summary-text for hashes-only summaries, or --repo-commit-sha <40-hex> for pinned-sandbox)
+./target/release/noldor run \
+  --provider claude \
+  --model claude-opus-5-5 \
+  --reasoning-effort high \
+  --summary-only \
+  --commit-before-decrypt \
+  --policy-preset frontier-high \
+  --verifier 127.0.0.1:7443 \
+  --verifier-pubkey verifier.pqpub.json \
+  --out-dir ./out-summary \
+  --prompt "Explain post-quantum ML-KEM in two sentences."
+
+# Selectively reveal turn 1 from the local encrypted archive and verify offline against the Merkle root
+./target/release/noldor reveal \
+  --summary-receipt ./out-summary/conn-001.summary.receipt.json \
+  --audit-log ./out-summary/conn-001.audit.enc \
+  --audit-key ./out-summary/conn-001.audit.key \
+  --turns 1 \
+  --out ./out-summary/revealed.json
+
+./target/release/noldor verify \
+  --summary-receipt ./out-summary/conn-001.summary.receipt.json \
+  --revealed ./out-summary/revealed.json \
+  --verifier-pubkey verifier.pqpub.json \
+  --policy-preset frontier-high \
+  --require-tier api-provenance
+```
+
+Summary receipts classify every session honestly into one of three `AssuranceTier`s:
+- **`api-provenance`**: multi-turn / tool-using / system-prompted sessions (proves authentic lab TLS, model, reasoning effort, anti-Sybil nullifier, and full tool-argument continuity; local tools remain Prover-controlled).
+- **`pinned-sandbox`**: attested session bound to a valid Git commit SHA or OCI digest (`--repo-commit-sha`, checked offline via `--expected-repo-commit-sha`) with selectively revealable encrypted audit archive.
+- **`pure-inference`**: 1 real 2xx turn on a known LLM host, zero tools, single pure text user prompt (no `system`/`instructions`/`developer` prompt or non-text blocks), strict anti-forcing, and verified integrity flags.
+
 ---
 
 ## Security Model & Scope
@@ -258,9 +307,9 @@ Omit `--verifier` to automatically spin up an ephemeral pinned in-process Verifi
 
 | Axis | Current Value | Where | Compatibility Contract |
 |---|---|---|---|
-| **Crate & CLI SemVer** | `0.1.1` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
-| **Receipt Schema** | `noldor-cnsa2-v1` | `NoldorReceipt.protocol` | Additive optional fields (`#[serde(default)]`) stay on `v1`; breaking receipt changes bump to `noldor-cnsa2-v2`. |
-| **Daemon Wire Protocol** | `1` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Checked during `DaemonHello`; incompatible Relay/Verifier wire versions fail fast with an explicit mismatch error. |
+| **Crate & CLI SemVer** | `0.2.0` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
+| **Receipt Schemas** | `noldor-cnsa2-v1`, `noldor-cnsa2-summary-v1` | `NoldorReceipt.protocol`, `NoldorSummaryReceipt.protocol` | Additive optional fields stay on `v1`; separate Dual-PQ signing domains prevent cross-schema replay. |
+| **Daemon Wire Protocol** | `2` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Checked during `DaemonHello`; incompatible Relay/Verifier wire versions fail fast with an explicit mismatch error. |
 
 Releases are tagged as `vX.Y.Z` on `main` and published under [GitHub Releases](https://github.com/cobuildwithus/noldor/releases).
 

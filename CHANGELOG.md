@@ -5,6 +5,32 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-08
+
+Zero-retention summary receipts (`noldor-cnsa2-summary-v1`), SHA-384 Merkle selective reveal (`noldor reveal`), sampling anti-forcing & full tool-call continuity lockdowns, honest 3-tier `AssuranceTier`, and cloud-agnostic hardware TEE attestation readiness (Intel TDX / AMD SEV-SNP / AWS Nitro). Hardened with a 4-way pre-release adversarial audit (Claude Opus + 3 parallel security auditors) and live 3-lab smoke verification across Codex WS, Claude Code, and Antigravity CLI.
+
+### Breaking Changes
+- **Daemon Wire Protocol bumped `1 -> 2` (`DAEMON_PROTOCOL_VERSION = 2`):** Relays and Verifiers must both run `v0.2.0+` (`DaemonHello` rejects mismatched versions cleanly). Existing single-turn `noldor-cnsa2-v1` receipts remain verifiable offline.
+
+### Added
+- **Zero-Retention Verifier RAM & Dual-PQ Summary Receipts (`src/summary.rs`, `src/protocol.rs`, `src/main.rs`):**
+  - Added `--summary-only` (Verifier/Relay/Run) and `--redact-summary-text` (hashes-only summaries) so the Verifier validates policy, continuity, anti-Sybil nullifiers, and SHA-384 Merkle leaves in RAM and immediately zeroizes & drops raw turn bodies after every turn (with a 256 KiB plaintext cap in unfinalized summaries).
+  - Signed compact `NoldorSummaryReceipt` (`noldor-cnsa2-summary-v1`, distinct Dual-PQ signing domain `b"noldor-cnsa2-summary-v1\0"`) with RFC 6962-style domain-separated SHA-384 Merkle roots (odd-node promotion immune to CVE-2012-2459), `all_turns_completed_2xx`, `pure_single_user_turn`, `had_session_abort_or_error`, and `verifier_require_commit_before_decrypt`.
+  - Added local `0o600` atomic `AES-256-GCM` + bounded `zstd` encrypted audit archives (`conn-NNN.audit.enc` / `conn-NNN.audit.key`, staged two-file commit with `fchmod` + `O_NOFOLLOW`) and the `noldor reveal` subcommand to export Merkle-verified `RevealedTurnsBundle` (`noldor-reveal-v1`) subsets for offline `noldor verify --summary-receipt --revealed`.
+- **Honest 3-Tier `AssuranceTier` & Anti-Forcing Lockdowns (`src/policy.rs`, `src/summary.rs`, `src/protocol.rs`):**
+  - Added `AssuranceTier` (`api-provenance < pinned-sandbox < pure-inference`) enforced via `noldor verify --require-tier` and `--expected-repo-commit-sha` (requiring valid 40/64-hex Git SHA or `sha256:`/`sha384:` OCI digest). `pure-inference` strictly requires 1 real 2xx turn on a known LLM host, zero tools (including `mcp_servers`/`web_search_options`/inline `additional_tools`), zero hidden `system`/`instructions`/`developer` prompt or non-text blocks, strict anti-forcing, and verified chain/anti-tamper flags.
+  - Added sampling anti-forcing lockdowns under active model policies (opt-out via `--allow-output-forcing`): rejects `logit_bias`, structured-output forcing (`response_format`, `text.format`, `output_config.format`, `responseSchema`, non-`text/plain` `responseMimeType`), `stop`/`stop_sequences`/`stopSequences`, `max_tokens < 1024`, multi-candidate `n != 1` / `candidateCount != 1`, Turn-1 `previous_response_id` / assistant / `item_reference` / `reasoning` / tool-call smuggling, and non-warmup `generate: false` (while properly handling Codex WS Turn-1 warm-ups and `additional_tools` developer items).
+  - Upgraded multi-turn continuity to verify full canonicalized tool-call arguments (`input`/`arguments`/`args`/`action` with duplicate-key rejection & float normalization) and `id`/`call_id` across Anthropic, OpenAI Responses (HTTP + WS), Chat Completions (including legacy `function_call`), and Google Gemini/Antigravity, plus link-level reconnect continuity across fresh TLS connections.
+  - Added host-to-model provider binding (`is_known_llm_host`, `host_matches_canonical_model_provider`) enforced both live and offline in `verify_receipt_policy` and `verify_summary_receipt_policy`.
+- **Cloud-Agnostic TEE Readiness & Operations (`src/tee.rs`, `src/pq.rs`, `src/jwt_nullifier.rs`, `Dockerfile`, `.dockerignore`):**
+  - Added `TeeBackend` (`intel-tdx`, `amd-sev-snp`, `aws-nitro`), `TeeAttestationBundle`, `TeeAttester` trait, length-prefixed `compute_tee_key_binding_sha384`, `AWPQ` handshake extension bitflag (`0x02`) carrying optional TEE attestation bound into Dual-PQ handshake signatures and transcript hash, and fail-closed `--tee-measurement` / `--tee-backend` pinning (`TEE_ATTESTATION_MISSING` / `TEE_CRYPTO_VERIFY_UNSUPPORTED`).
+  - Added Verifier `--ephemeral-key` RAM-only mode (printing `verifier ephemeral_pubkey_json=...` on stderr when `--pubkey-out` is omitted), pluggable `NullifierStore` trait, and cloud-agnostic multi-stage `Dockerfile` (`rust:1.97-bookworm` -> `distroless/cc-debian12:nonroot`, `EXPOSE 7443`) with strict allowlist `.dockerignore`.
+
+### Security & Bug Fixes (Pre-Release Adversarial Audit)
+- Made `SignedSummaryReceipt::verify()` and `verify_revealed_turns()` fail closed on `turns_count == 0`, `anti_body_tamper_ok == false`, `chain_verified == false`, and inconsistent `AssuranceTier` payloads.
+- Added post-reassembly `PiiGuard` auditing on `initial_prompt_text` / `final_output_text` before persisting `conn-NNN.summary.receipt.json`, atomic `O_NOFOLLOW` `write_private_file_atomic` across all private outputs (`reveal --out`, `--request-body-out`, receipts), bounded `audit.enc` read/write caps, and `ActiveTurnGuard` serialization eliminating concurrent-HTTP `local_audit_turns` races.
+- Preserved legitimate tool-call argument keys (`traceId`, `responseId`, `user`, `safety_identifier`) inside `sanitize_response_body_for_receipt` so multi-turn continuity does not break on tool schemas using those keys.
+
 ## [0.1.2] - 2026-12-08
 
 Privacy, secret-leak, and sandbox-isolation hardening release following a 4-way parallel privacy and live-receipt forensic audit across real Claude Code, OpenAI Codex WebSockets, and Google Antigravity CLI sessions. No breaking receipt-schema (`noldor-cnsa2-v1`) or daemon wire-protocol (`1`) changes.
