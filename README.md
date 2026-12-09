@@ -4,7 +4,62 @@ Post-quantum **NSA CNSA 2.0** TLS 1.3 attestation relay, verifier, clean-sandbox
 
 `noldor` produces cryptographically signed, third-party-verifiable transcripts of real LLM API sessions directly from the user's own IP address—without central HTTPS proxying, without ever revealing OAuth tokens or API keys to the Verifier, and with post-quantum cryptographic guarantees throughout.
 
-## Why `noldor`
+---
+
+## Motivation
+
+When your laptop talks to Anthropic, OpenAI, or Google over HTTPS (TLS 1.3), the session is encrypted end-to-end—so afterward, **you cannot prove to anyone else** what prompt you sent, which model/reasoning tier actually ran, or what the lab returned. Screenshots and exported JSON logs are trivial to edit, cherry-pick, or fake.
+
+Putting a central proxy server in the middle to record sessions breaks down immediately:
+1. **Shared datacenter IP:** routing every user through one server triggers lab rate limits and abuse blocks.
+2. **Central credential honeypot:** a proxy sees every user's OAuth token / API key—one compromised server drains everyone.
+3. **No anti-cheat guarantees:** nothing stops someone from retrying a prompt 50 times across accounts, downgrading to a cheaper model, or peeking at an answer before deciding whether to submit it.
+
+**`noldor` gives you unforgeable LLM receipts without any of those trade-offs.**
+
+---
+
+## How It Works (Plain English)
+
+```text
+  [claude / codex / agy]
+            │  (isolated 0o700 temp sandbox + PII scrub)
+            ▼
+     [noldor relay]  ◄═══ PQ tunnel + QuickSilver ZK / MASCOT OLE ═══►  [noldor verifier]
+     (your laptop)        (OAuth/API key NEVER leaves your machine)      (zero upstream I/O,
+            │                                                             never sees tokens)
+            │  Direct TLS 1.3 (X25519MLKEM768 + AES-256-GCM)
+            │  straight from your own IP address
+            ▼
+  [api.anthropic.com / chatgpt.com / daily-cloudcode-pa.googleapis.com]
+```
+
+1. **Your machine talks straight to the lab from your own IP.**
+   The local `noldor relay` opens the real TLS 1.3 connection directly to the model provider. The Verifier never proxies upstream traffic.
+2. **The Verifier co-runs TLS encryption while staying blind to your credentials.**
+   - Think of each request as a letter in a sealed envelope. The Verifier holds the ephemeral TLS session key so it can verify the lab's WebPKI certificate and decrypt the lab's response.
+   - **Your OAuth token / API key never leaves your machine.** Using fast zero-knowledge proofs (QuickSilver VOLE-ZK + $\tau=3$ MASCOT Authenticated OLE-GHASH), your laptop proves your secret header is well-formed and co-computes the exact TLS AES-GCM authentication tag with the Verifier—so the Verifier never learns a single byte of your credentials.
+   - At connection close (or preventively on every record with `--strict-body-zk`), your laptop audits the Verifier's encryption bit-for-bit against the disclosed handshake secret `Z`, guaranteeing the Verifier didn't tamper with your prompt either.
+3. **Every turn gets a post-quantum receipt.**
+   The Verifier signs the exact request, response, model, reasoning effort, and timestamp using **two** NIST post-quantum signature schemes (**ML-DSA-87 + SLH-DSA-SHA2-256f**). Anyone can verify a receipt or a full multi-turn chain offline in milliseconds.
+4. **Built-in clean room + anti-cheat guardrails.**
+   - **Isolated sandbox + PII guard:** `noldor run` runs CLIs inside an ephemeral `0o700` folder and strips personal files (`CLAUDE.md`, `AGENTS.md`), emails, home paths, and tracking IDs before anything leaves your laptop.
+   - **Per-task anti-Sybil nullifiers:** proves *one unique account per task* without exposing user identity or linking across tasks (on Codex, extracting OpenAI's signed `"chatgpt_user_id"` directly inside ZK so fake headers and token refreshes cannot double-submit).
+   - **Commit-before-decrypt:** withholds the model's answer until policy checks, nullifier checks, and receipt signing succeed—blocking peek-and-abort cherry-picking.
+   - **Model & reasoning enforcement:** rejects older/cheaper models or low reasoning *before* hitting the lab, and cross-checks the lab's own echoed model/reasoning fields on the response.
+
+---
+
+## What This Unlocks
+
+- **Verifiable benchmarks, evals & agent arenas:** Contributors run `claude`, `codex`, or `agy` on their own subscription from their own IP and submit unforgeable proof that a real frontier model at `high+` reasoning produced the entire multi-turn trace—with one attempt per account per task, no cherry-picking, and no silent downgrades.
+- **Trustless bounties & proof-of-agent-work:** Score or reward coding and research runs from cryptographically attested reasoning trails instead of self-reported logs.
+- **Publishable, privacy-safe agent transcripts:** Share verified multi-turn sessions publicly (`noldor verify --chain ...`) with zero leaked tokens, emails, or personal workspace files.
+- **Fast enough for real agent loops:** `~19 ms/turn` on Codex WebSockets (`<1 s` total crypto for 50 live turns) and `~94–139 ms/turn` on Claude and Antigravity.
+
+---
+
+## Why `noldor` (At a Glance)
 
 | Property | How `noldor` achieves it |
 |---|---|
