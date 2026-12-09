@@ -85,10 +85,10 @@ const MAX_SLICE_B64_LEN: usize = 128;
 /// Maximum extracted user ID length in bytes.
 const MAX_UID_VAL_LEN: usize = 64;
 
-const EPOCH_KEY_DOMAIN: &[u8] = b"attest-wire/nullifier-epoch-key/v1\0";
-const SALT_DOMAIN: &[u8] = b"attest-wire/nullifier-salt/v1";
-const RAM_NULLIFIER_DOMAIN: &[u8] = b"attest-wire/nullifier/v1\0";
-const QS2_NULLIFIER_DOMAIN: &[u8] = b"attest-wire/nullifier-qs2/v1\0";
+const EPOCH_KEY_DOMAIN: &[u8] = b"noldor/nullifier-epoch-key/v1\0";
+const SALT_DOMAIN: &[u8] = b"noldor/nullifier-salt/v1";
+const RAM_NULLIFIER_DOMAIN: &[u8] = b"noldor/nullifier/v1\0";
+const QS2_NULLIFIER_DOMAIN: &[u8] = b"noldor/nullifier-qs2/v1\0";
 
 static REGISTRY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1231,7 +1231,7 @@ pub fn derive_nullifier_epoch_key(verifier_secret_seed: &[u8], epoch: &str) -> [
 }
 
 /// Derives the 32-byte per-task QS-2 nullifier salt:
-/// `BLAKE3("attest-wire/nullifier-salt/v1" || k_epoch || host.to_ascii_lowercase() || "\0" || task_id)`.
+/// `BLAKE3("noldor/nullifier-salt/v1" || k_epoch || host.to_ascii_lowercase() || "\0" || task_id)`.
 pub fn derive_nullifier_salt(k_epoch: &[u8; 32], host: &str, task_id: &str) -> [u8; 32] {
     let host_lower = host.to_ascii_lowercase();
     let mut hasher = blake3::Hasher::new();
@@ -1245,7 +1245,7 @@ pub fn derive_nullifier_salt(k_epoch: &[u8; 32], host: &str, task_id: &str) -> [
 
 /// Computes the 96-char lowercase hex Verifier-RAM account nullifier for server-enforced
 /// org/project IDs (`anthropic-organization-id`, `openai-organization`, `cloudaicompanionProject`):
-/// `HMAC-SHA384(k_epoch, "attest-wire/nullifier/v1\0" || host.to_ascii_lowercase() || "\0" || task_id || "\0" || account_id)`.
+/// `HMAC-SHA384(k_epoch, "noldor/nullifier/v1\0" || host.to_ascii_lowercase() || "\0" || task_id || "\0" || account_id)`.
 pub fn compute_ram_nullifier_sha384(
     k_epoch: &[u8; 32],
     host: &str,
@@ -1264,7 +1264,7 @@ pub fn compute_ram_nullifier_sha384(
 }
 
 /// Finalizes the 96-char lowercase hex Verifier account nullifier from the QS-2 `qs2_hash`:
-/// `HMAC-SHA384(k_epoch, "attest-wire/nullifier-qs2/v1\0" || host.to_ascii_lowercase() || "\0" || task_id || "\0" || qs2_hash)`.
+/// `HMAC-SHA384(k_epoch, "noldor/nullifier-qs2/v1\0" || host.to_ascii_lowercase() || "\0" || task_id || "\0" || qs2_hash)`.
 pub fn finalize_qs2_nullifier_sha384(
     k_epoch: &[u8; 32],
     host: &str,
@@ -2298,7 +2298,7 @@ mod tests {
         // 2. Persistent atomic 0o600 registry checks across reopen.
         let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "attest-wire-nullifier-test-{}-{seq}",
+            "noldor-nullifier-test-{}-{seq}",
             std::process::id()
         ));
         let reg_path = dir.join("nullifiers.json");

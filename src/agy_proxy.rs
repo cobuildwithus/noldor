@@ -1,10 +1,10 @@
-//! Pure-Rust ephemeral local loopback HTTPS `CONNECT` shim for `attest-wire run --provider agy`.
+//! Pure-Rust ephemeral local loopback HTTPS `CONNECT` shim for `noldor run --provider agy`.
 //!
 //! Antigravity (`agy` / Go `net/http`) routes HTTPS traffic via `HTTPS_PROXY` + `SSL_CERT_FILE`:
 //! - For the configured model-inference `target_host:443` (default:
 //!   `daily-cloudcode-pa.googleapis.com:443`), this shim terminates **only** the local `127.0.0.1`
 //!   TLS hop using an ephemeral in-memory ECDSA P-256 CA + leaf certificate (pinning ALPN to
-//!   `http/1.1`) and forwards the plaintext HTTP/1.1 byte stream to `attest-wire relay`.
+//!   `http/1.1`) and forwards the plaintext HTTP/1.1 byte stream to `noldor relay`.
 //! - For non-model Google endpoints (`*.googleapis.com:443` and `*.google.com:443`, such as
 //!   `www.googleapis.com`, `play.googleapis.com`, `oauth2.googleapis.com`), this shim resolves DNS,
 //!   rejects any non-globally-routable IP (SSRF / DNS-rebinding defense), and transparently tunnels
@@ -53,7 +53,7 @@ use tracing::{debug, warn};
 pub const DEFAULT_AGY_UPSTREAM_HOST: &str = "daily-cloudcode-pa.googleapis.com";
 
 /// Common Name (`CN`) embedded in the ephemeral loopback Root CA certificate.
-const LOOPBACK_CA_COMMON_NAME: &str = "attest-wire-local-loopback-ca";
+const LOOPBACK_CA_COMMON_NAME: &str = "noldor-local-loopback-ca";
 
 /// Filename written inside `cert_dir` containing system root CAs + the ephemeral loopback CA.
 const CA_BUNDLE_FILENAME: &str = "ca-bundle.pem";
@@ -87,10 +87,10 @@ const SYSTEM_CA_BUNDLE_PATHS: &[&str] = &[
     "/etc/ssl/cert.pem",
 ];
 
-/// Pure-Rust ephemeral loopback HTTPS `CONNECT` shim for `attest-wire run --provider agy`.
+/// Pure-Rust ephemeral loopback HTTPS `CONNECT` shim for `noldor run --provider agy`.
 ///
 /// Terminates only the local `127.0.0.1` TLS hop for `target_host:443` and forwards decrypted
-/// HTTP/1.1 traffic to `attest-wire relay`, while transparently tunneling allowlisted Google
+/// HTTP/1.1 traffic to `noldor relay`, while transparently tunneling allowlisted Google
 /// endpoints (`*.googleapis.com:443`, `*.google.com:443`) untouched.
 ///
 /// Dropping or calling [`AgyLoopbackProxy::shutdown`] signals shutdown to active connections and
@@ -107,7 +107,7 @@ pub struct AgyLoopbackProxy {
 impl AgyLoopbackProxy {
     /// Starts an ephemeral loopback HTTPS `CONNECT` proxy bound to `127.0.0.1:0`.
     ///
-    /// - Generates an in-memory ephemeral ECDSA P-256 Root CA (`CN=attest-wire-local-loopback-ca`,
+    /// - Generates an in-memory ephemeral ECDSA P-256 Root CA (`CN=noldor-local-loopback-ca`,
     ///   `BasicConstraints::Constrained(0)`, `KeyUsagePurpose::KeyCertSign`) and leaf certificate
     ///   (`SAN = DNS:<target_host>`, `ExtendedKeyUsagePurpose::ServerAuth`).
     /// - Writes `ca-bundle.pem` (`0o600`) inside `cert_dir` concatenating the host OS system root
@@ -462,7 +462,7 @@ fn build_tls_acceptor(
         .with_single_cert(vec![leaf_cert_der], leaf_key_der)
         .context("configure ephemeral leaf cert for AGY loopback proxy")?;
 
-    // Pin ALPN to HTTP/1.1 so Go clients (`agy`) speak HTTP/1.1 into `attest-wire relay`.
+    // Pin ALPN to HTTP/1.1 so Go clients (`agy`) speak HTTP/1.1 into `noldor relay`.
     server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
     Ok(TlsAcceptor::from(Arc::new(server_config)))
@@ -559,7 +559,7 @@ async fn handle_client(
     };
 
     // Route 1: Target model host on port 443 -> terminate ONLY local 127.0.0.1 TLS hop and
-    // forward plaintext HTTP/1.1 to `attest-wire relay`.
+    // forward plaintext HTTP/1.1 to `noldor relay`.
     if !req.is_ip_literal && req.port == 443 && req.host.eq_ignore_ascii_case(&state.target_host) {
         write_http_response(&mut client_tcp, b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await
@@ -1289,7 +1289,7 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let path = std::env::temp_dir().join(format!(
-                "attest-wire-{label}-{}-{nanos}-{seq}",
+                "noldor-{label}-{}-{nanos}-{seq}",
                 std::process::id()
             ));
             fs::create_dir_all(&path)?;

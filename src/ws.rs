@@ -1,5 +1,5 @@
 //! RFC 6455 WebSocket upgrade validation/splitting, wire frame codec, and Codex Responses
-//! WebSocket turn tracker for `attest-wire`.
+//! WebSocket turn tracker for `noldor`.
 //!
 //! Zero extra crate dependencies: includes a pure-Rust RFC 3174 SHA-1 + standard Base64
 //! implementation for `Sec-WebSocket-Key` validation and `Sec-WebSocket-Accept` verification.

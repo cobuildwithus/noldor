@@ -32,10 +32,10 @@ use zeroize::Zeroize;
 /// security against selective-failure attacks by a malicious OLE sender.
 pub const MASCOT_TAU: usize = 3;
 
-const GF128_QUAD_DOMAIN: &[u8] = b"attest-wire/gf128-quad-v1";
-const MASCOT_EFFECTIVE_SID_DOMAIN: &[u8] = b"attest-wire/mascot-effective-sid-v1";
-const MASCOT_TCR_DOMAIN: &[u8] = b"attest-wire/mascot-tcr-v1";
-const MASCOT_R_DOMAIN: &[u8] = b"attest-wire/mascot-r-v1";
+const GF128_QUAD_DOMAIN: &[u8] = b"noldor/gf128-quad-v1";
+const MASCOT_EFFECTIVE_SID_DOMAIN: &[u8] = b"noldor/mascot-effective-sid-v1";
+const MASCOT_TCR_DOMAIN: &[u8] = b"noldor/mascot-tcr-v1";
+const MASCOT_R_DOMAIN: &[u8] = b"noldor/mascot-r-v1";
 
 #[inline]
 pub(crate) fn zeroize_block(b: &mut Block) {

@@ -1,6 +1,6 @@
 //! Post-Quantum Persistent Wire Protocol, Live SSE Streaming Relay, Verifier Daemon,
 //! Dual-PQ Receipt Signing/Verification, Close-Time Anti-Body-Tamper Audit, and Local Self-Bench
-//! for `attest-wire` (NSA CNSA 2.0 + Hybrid Post-Quantum TLS 1.3 Attestation).
+//! for `noldor` (NSA CNSA 2.0 + Hybrid Post-Quantum TLS 1.3 Attestation).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -89,7 +89,7 @@ use crate::{
 pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
 
 /// Receipt protocol identifier.
-pub const RECEIPT_PROTOCOL_ID: &str = "attest-wire-cnsa2-v1";
+pub const RECEIPT_PROTOCOL_ID: &str = "noldor-cnsa2-v1";
 
 /// Maximum framed bincode control message size (32 MiB).
 const MAX_CTRL_MSG_BYTES: usize = 32 << 20;
@@ -137,10 +137,10 @@ const CTRL_READ_TIMEOUT: Duration = Duration::from_secs(240);
 const IDLE_CTRL_READ_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// ML-DSA-87 domain separation context for pre-send fast-body commitment signatures.
-const FAST_BODY_COMMIT_SIG_CTX: &[u8] = b"attest-wire/fast-body-commit/v1";
+const FAST_BODY_COMMIT_SIG_CTX: &[u8] = b"noldor/fast-body-commit/v1";
 
 /// ML-DSA-87 domain separation context for close-time `Z` audit disclosure signatures.
-const CLOSE_AUDIT_SIG_CTX: &[u8] = b"attest-wire/close-audit/v1";
+const CLOSE_AUDIT_SIG_CTX: &[u8] = b"noldor/close-audit/v1";
 
 // ============================================================================
 // 1. CountingStream & WireCounter (exact TCP-level P->V / V->P byte accounting)
@@ -528,7 +528,7 @@ fn fill_os_random(buf: &mut [u8]) -> Result<()> {
 
 /// Canonical CNSA 2.0 + Dual-PQ attestation receipt payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AttestWireReceipt {
+pub struct NoldorReceipt {
     pub protocol: String,
     pub timestamp_utc: String,
     pub host: String,
@@ -578,7 +578,7 @@ pub struct AttestWireReceipt {
 /// Receipt signed with BOTH `ML-DSA-87` (FIPS 204) AND `SLH-DSA-SHA2-256f` (FIPS 205).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedReceipt {
-    pub payload: AttestWireReceipt,
+    pub payload: NoldorReceipt,
     pub verifier_pubkey: PqDualVerifyingKey,
     pub signature: PqDualSignature,
 }
@@ -593,12 +593,12 @@ pub struct VerifiedReceiptData {
 
 impl SignedReceipt {
     /// Produces the deterministic canonical JSON bytes signed by `PqDualKeypair`.
-    pub fn canonical_payload_bytes(payload: &AttestWireReceipt) -> Result<Vec<u8>> {
-        serde_json::to_vec(payload).context("serialize canonical AttestWireReceipt JSON")
+    pub fn canonical_payload_bytes(payload: &NoldorReceipt) -> Result<Vec<u8>> {
+        serde_json::to_vec(payload).context("serialize canonical NoldorReceipt JSON")
     }
 
     /// Signs `payload` with BOTH `ML-DSA-87` AND `SLH-DSA-SHA2-256f`.
-    pub fn sign(payload: AttestWireReceipt, keypair: &PqDualKeypair) -> Result<Self> {
+    pub fn sign(payload: NoldorReceipt, keypair: &PqDualKeypair) -> Result<Self> {
         let bytes = Self::canonical_payload_bytes(&payload)?;
         let signature = keypair.sign(&bytes)?;
         Ok(Self {
@@ -1894,7 +1894,7 @@ enum ServerMsg {
         turn_id: u64,
         /// Canonical JSON bytes of [`SignedReceipt`] (transported as JSON so
         /// `#[serde(default, skip_serializing_if = "Option::is_none")]` on
-        /// [`AttestWireReceipt`] never conflicts with non-self-describing `bincode`).
+        /// [`NoldorReceipt`] never conflicts with non-self-describing `bincode`).
         signed_receipt_json: Vec<u8>,
         keep_alive_ok: bool,
     },
@@ -2194,7 +2194,7 @@ fn derive_joint_turn_sid(
 ) -> [u8; 32] {
     let masked_sha = sha384_bytes(masked_inner_plaintext);
     let mut h = blake3::Hasher::new();
-    h.update(b"attest-wire/turn-sid/v1");
+    h.update(b"noldor/turn-sid/v1");
     h.update(&conn_id.to_be_bytes());
     h.update(&turn_id.to_be_bytes());
     h.update(&record0_seq.to_be_bytes());
@@ -2229,7 +2229,7 @@ fn close_audit_signing_msg(conn_id: u64, cipher_suite: u16, z: &[u8]) -> Vec<u8>
 
 fn derive_body_record_sid(turn_sid: &[u8; 32], chunk_idx: u64) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"attest-wire/body-record-sid/v1");
+    h.update(b"noldor/body-record-sid/v1");
     h.update(turn_sid);
     h.update(&chunk_idx.to_be_bytes());
     *h.finalize().as_bytes()
@@ -2252,7 +2252,7 @@ fn compute_body_commit_sha384(
     let recs_hash = rec_hasher.finalize();
 
     let mut commit = Sha384::new();
-    commit.update(b"attest-wire/body-commit/v1");
+    commit.update(b"noldor/body-commit/v1");
     commit.update(&conn_id.to_be_bytes());
     commit.update(&turn_id.to_be_bytes());
     commit.update(&body_hash);
@@ -2919,7 +2919,7 @@ fn verify_server_handshake_local_sim_384(
         bail!("sim SHA-384 server handshake missing Finished");
     }
     let h_ch_sf = sha384_bytes(&transcript);
-    let leaf_sha = sha384_bytes(b"attest-wire-local-sim-cert-v1");
+    let leaf_sha = sha384_bytes(b"noldor-local-sim-cert-v1");
     Ok((h_ch_sf, leaf_sha))
 }
 
@@ -2971,7 +2971,7 @@ fn verify_server_handshake_local_sim_256(
         bail!("sim SHA-256 server handshake missing Finished");
     }
     let h_ch_sf = sha256_bytes(&transcript);
-    let leaf_sha = sha384_bytes(b"attest-wire-local-sim-cert-v1");
+    let leaf_sha = sha384_bytes(b"noldor-local-sim-cert-v1");
     Ok((h_ch_sf, leaf_sha))
 }
 
@@ -3735,7 +3735,7 @@ pub async fn run_verifier_connection(
                             )?;
                             if !verified.alpn.as_deref().is_none_or(|a| a == "http/1.1") {
                                 bail!(
-                                    "unsupported negotiated ALPN {:?}; attest-wire requires http/1.1",
+                                    "unsupported negotiated ALPN {:?}; noldor requires http/1.1",
                                     verified.alpn
                                 );
                             }
@@ -3789,7 +3789,7 @@ pub async fn run_verifier_connection(
                             )?;
                             if !verified.alpn.as_deref().is_none_or(|a| a == "http/1.1") {
                                 bail!(
-                                    "unsupported negotiated ALPN {:?}; attest-wire requires http/1.1",
+                                    "unsupported negotiated ALPN {:?}; noldor requires http/1.1",
                                     verified.alpn
                                 );
                             }
@@ -5154,7 +5154,7 @@ pub async fn run_verifier_connection(
                 let resp_body_zstd = zstd::encode_all(parsed_resp.body.as_slice(), 3)
                     .context("zstd compress response body for receipt")?;
 
-                let receipt_payload = AttestWireReceipt {
+                let receipt_payload = NoldorReceipt {
                     protocol: RECEIPT_PROTOCOL_ID.to_string(),
                     timestamp_utc: chrono::Utc::now().to_rfc3339(),
                     host: session.host.clone(),
@@ -6605,7 +6605,7 @@ pub async fn run_verifier_connection(
 
                 let ws_ref = session.ws_state.as_ref().unwrap();
                 let terminal = tracker.terminal_event_type().unwrap_or("unknown");
-                let receipt_payload = AttestWireReceipt {
+                let receipt_payload = NoldorReceipt {
                     protocol: RECEIPT_PROTOCOL_ID.to_string(),
                     timestamp_utc: chrono::Utc::now().to_rfc3339(),
                     host: session.host.clone(),
@@ -8383,7 +8383,7 @@ impl RelayDaemonInner {
                         )?;
                         if !v.alpn.as_deref().is_none_or(|a| a == "http/1.1") {
                             bail!(
-                                "unsupported negotiated ALPN {:?}; attest-wire requires http/1.1",
+                                "unsupported negotiated ALPN {:?}; noldor requires http/1.1",
                                 v.alpn
                             );
                         }
@@ -8425,7 +8425,7 @@ impl RelayDaemonInner {
                         )?;
                         if !v.alpn.as_deref().is_none_or(|a| a == "http/1.1") {
                             bail!(
-                                "unsupported negotiated ALPN {:?}; attest-wire requires http/1.1",
+                                "unsupported negotiated ALPN {:?}; noldor requires http/1.1",
                                 v.alpn
                             );
                         }
@@ -11486,7 +11486,7 @@ pub fn scan_turn_for_secret_leaks(
 }
 
 // ============================================================================
-// 10. Built-In End-to-End Local Benchmark (`attest-wire self-bench`)
+// 10. Built-In End-to-End Local Benchmark (`noldor self-bench`)
 // ============================================================================
 
 /// Options for [`run_self_bench`].
@@ -11622,7 +11622,7 @@ pub async fn run_self_bench(cfg: SelfBenchConfig) -> Result<SelfBenchReport> {
             "model": "claude-opus-4-6",
             "max_tokens": 512,
             "stream": true,
-            "system": "You are a concise cryptography benchmark assistant verifying attest-wire CNSA 2.0 receipts.",
+            "system": "You are a concise cryptography benchmark assistant verifying noldor CNSA 2.0 receipts.",
             "messages": messages,
         });
         let body_bytes = serde_json::to_vec(&body_json)?;
@@ -12827,7 +12827,7 @@ mod tests {
         let req_zstd = zstd::encode_all(req_bytes.as_slice(), 3)?;
         let resp_zstd = zstd::encode_all(resp_bytes.as_slice(), 3)?;
 
-        let payload = AttestWireReceipt {
+        let payload = NoldorReceipt {
             protocol: RECEIPT_PROTOCOL_ID.to_string(),
             timestamp_utc: timestamp_utc.to_string(),
             host: "api.anthropic.com".to_string(),
@@ -15259,7 +15259,7 @@ mod tests {
             let resp_bytes = serde_json::to_vec(resp_json)?;
             let req_zstd = zstd::encode_all(req_bytes.as_slice(), 3)?;
             let resp_zstd = zstd::encode_all(resp_bytes.as_slice(), 3)?;
-            let payload = AttestWireReceipt {
+            let payload = NoldorReceipt {
                 protocol: RECEIPT_PROTOCOL_ID.to_string(),
                 timestamp_utc: "2026-12-08T12:00:00Z".to_string(),
                 host: "api.openai.com".to_string(),

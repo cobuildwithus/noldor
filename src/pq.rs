@@ -1,4 +1,4 @@
-//! NSA CNSA 2.0 / NIST FIPS 203, 204, 205 Post-Quantum Cryptography primitives for `attest-wire`.
+//! NSA CNSA 2.0 / NIST FIPS 203, 204, 205 Post-Quantum Cryptography primitives for `noldor`.
 //!
 //! Eliminates ALL classical-only asymmetric cryptography (ECC/RSA) across the entire stack:
 //! 1. **TLS 1.3 Hybrid PQ Key Exchange (`X25519MLKEM768`, `0x11EC`)** — NIST FIPS 203 (`ML-KEM-768`)
@@ -309,7 +309,7 @@ pub fn derive_challenge_vec_r(
     ot_idx: u32,
 ) -> [u16; MLKEM1024_T_COEFFS] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"attest-wire/mlkem1024-ot-challenge/v1");
+    hasher.update(b"noldor/mlkem1024-ot-challenge/v1");
     hasher.update(seed);
     hasher.update(rho);
     hasher.update(&ot_idx.to_le_bytes());
@@ -345,7 +345,7 @@ fn derive_hybrid_ot_mask(
     co_pad: &Block,
 ) -> Block {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"attest-wire/hybrid-ot");
+    hasher.update(b"noldor/hybrid-ot");
     hasher.update(seed);
     hasher.update(&ot_idx.to_le_bytes());
     hasher.update(&[branch]);
@@ -1051,11 +1051,11 @@ pub const SLHDSA_SHA2_256F_PK_LEN: usize = slh_dsa_sha2_256f::PK_LEN;
 pub const SLHDSA_SHA2_256F_SIG_LEN: usize = slh_dsa_sha2_256f::SIG_LEN;
 
 /// Domain-separated FIPS 204 / FIPS 205 signature context string for dual-PQ receipts (<= 255 bytes).
-pub const PQ_DUAL_RECEIPT_SIG_CTX: &[u8] = b"attest-wire/pq-dual-receipt/v1";
+pub const PQ_DUAL_RECEIPT_SIG_CTX: &[u8] = b"noldor/pq-dual-receipt/v1";
 
 /// Domain-separated FIPS 204 / FIPS 205 signature context string exclusively for `PqTransportStream`
 /// server authentication (<= 255 bytes).
-pub const PQ_TRANSPORT_AUTH_SIG_CTX: &[u8] = b"attest-wire/pq-transport-server-auth/v1";
+pub const PQ_TRANSPORT_AUTH_SIG_CTX: &[u8] = b"noldor/pq-transport-server-auth/v1";
 
 fn validate_fast_mldsa87_ctx(ctx: &[u8]) -> Result<()> {
     if ctx.is_empty() {
@@ -1509,13 +1509,13 @@ impl PqDualVerifyingKey {
     pub fn fingerprint_sha384_hex(&self) -> String {
         let mut hasher = Sha384::new();
         if let Ok((mldsa, slh)) = self.to_raw_keys() {
-            hasher.update(b"attest-wire/pq-dual-vk/v1");
+            hasher.update(b"noldor/pq-dual-vk/v1");
             hasher.update(&(mldsa.len() as u32).to_be_bytes());
             hasher.update(&mldsa);
             hasher.update(&(slh.len() as u32).to_be_bytes());
             hasher.update(&slh);
         } else {
-            hasher.update(b"attest-wire/pq-dual-vk-invalid-fallback/v1");
+            hasher.update(b"noldor/pq-dual-vk-invalid-fallback/v1");
             hasher.update(&(self.mldsa87_pk_hex.len() as u64).to_be_bytes());
             hasher.update(self.mldsa87_pk_hex.as_bytes());
             hasher.update(&(self.slhdsa_sha2_256f_pk_hex.len() as u64).to_be_bytes());
@@ -1796,7 +1796,7 @@ fn derive_transport_keys(
     // followed by BLAKE3 keyed XOF expansion into directional AES-256-GCM keys/IVs + server_fin_key.
     let mut prk_mac = <Hmac<Sha384> as hmac::Mac>::new_from_slice(transcript_hash)
         .expect("HMAC-SHA384 accepts 32-byte key");
-    prk_mac.update(b"attest-wire/pq-transport-keys/v2");
+    prk_mac.update(b"noldor/pq-transport-keys/v2");
     prk_mac.update(mlkem1024_ss);
     prk_mac.update(x25519_ss);
     let mut prk = Zeroizing::new([0u8; 48]);
@@ -1805,7 +1805,7 @@ fn derive_transport_keys(
     let mut b3_key = Zeroizing::new([0u8; 32]);
     b3_key.copy_from_slice(&prk[..32]);
     let mut hasher = blake3::Hasher::new_keyed(&b3_key);
-    hasher.update(b"attest-wire/pq-transport-expand/v2");
+    hasher.update(b"noldor/pq-transport-expand/v2");
     hasher.update(&prk[32..48]);
     hasher.update(transcript_hash);
 
@@ -1836,7 +1836,7 @@ fn derive_transport_keys(
 fn compute_server_finished(server_fin_key: &[u8; 48], transcript_hash: &[u8; 32]) -> [u8; 48] {
     let mut mac = <Hmac<Sha384> as hmac::Mac>::new_from_slice(server_fin_key)
         .expect("HMAC-SHA384 accepts 48-byte key");
-    mac.update(b"attest-wire/pq-transport-server-finished/v2");
+    mac.update(b"noldor/pq-transport-server-finished/v2");
     mac.update(transcript_hash);
     let mut out = [0u8; 48];
     out.copy_from_slice(&mac.finalize().into_bytes());
@@ -1849,7 +1849,7 @@ fn compute_transport_transcript_hash(
     client_kex: &[u8],
 ) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"attest-wire/pq-transport-transcript/v2");
+    hasher.update(b"noldor/pq-transport-transcript/v2");
     hasher.update(&(client_hello.len() as u64).to_be_bytes());
     hasher.update(client_hello);
     hasher.update(&(server_hello.len() as u64).to_be_bytes());
@@ -2802,7 +2802,7 @@ mod tests {
         assert_eq!(vk.slhdsa_sha2_256f_pk_hex.len(), SLHDSA_SHA2_256F_PK_LEN * 2);
         assert_eq!(vk.fingerprint_sha384_hex().len(), 96);
 
-        let msg = b"attest-wire receipt canonical payload v1";
+        let msg = b"noldor receipt canonical payload v1";
         let sig = kp.sign(msg).unwrap();
         assert_eq!(sig.mldsa87_sig_hex.len(), MLDSA87_SIG_LEN * 2);
         assert_eq!(
@@ -2836,7 +2836,7 @@ mod tests {
         let mut unique_bytes = [0u8; 8];
         SystemRandom::new().fill(&mut unique_bytes).unwrap();
         let path = std::env::temp_dir().join(format!(
-            "attest-wire-pq-dual-key-{}.json",
+            "noldor-pq-dual-key-{}.json",
             hex::encode(unique_bytes)
         ));
         let created = PqDualKeypair::load_or_create(&path).unwrap();
@@ -3117,7 +3117,7 @@ mod tests {
         assert!(kp.sign_fast_mldsa87(PQ_TRANSPORT_AUTH_SIG_CTX, b"msg").is_err());
         assert!(kp.sign_fast_mldsa87(b"", b"msg").is_err());
 
-        let ctx = b"attest-wire/pre-send-commit/v1";
+        let ctx = b"noldor/pre-send-commit/v1";
         let sig = kp.sign_fast_mldsa87(ctx, b"commitment payload").unwrap();
         assert_eq!(sig.len(), MLDSA87_SIG_LEN);
         vk.verify_fast_mldsa87(ctx, b"commitment payload", &sig)
@@ -3125,7 +3125,7 @@ mod tests {
 
         // Cross-context verification and reserved-context verification MUST fail.
         assert!(
-            vk.verify_fast_mldsa87(b"attest-wire/other-domain/v1", b"commitment payload", &sig)
+            vk.verify_fast_mldsa87(b"noldor/other-domain/v1", b"commitment payload", &sig)
                 .is_err()
         );
         assert!(
@@ -3151,7 +3151,7 @@ mod tests {
 
         let mut uniq = [0u8; 8];
         SystemRandom::new().fill(&mut uniq).unwrap();
-        let base = std::env::temp_dir().join(format!("attest-wire-perm-test-{}", hex::encode(uniq)));
+        let base = std::env::temp_dir().join(format!("noldor-perm-test-{}", hex::encode(uniq)));
         std::fs::create_dir_all(&base).unwrap();
 
         let key_path = base.join("key.json");

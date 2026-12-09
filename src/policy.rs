@@ -1,8 +1,8 @@
-//! Anti-cheat Model + Minimum Reasoning Effort policy engine for `attest-wire`.
+//! Anti-cheat Model + Minimum Reasoning Effort policy engine for `noldor`.
 //!
 //! Enforced both live on the Verifier (pre-send on every decoded request body AND
 //! post-response on every attested upstream response) and offline during
-//! `attest-wire verify`. Supports arbitrary user allowlists / minimum reasoning
+//! `noldor verify`. Supports arbitrary user allowlists / minimum reasoning
 //! floors as well as the built-in [`PolicyPreset::FrontierHigh`] preset covering
 //! OpenAI (Astra, Sol), Anthropic (Fable, Opus), and Google (Neon) at `high` or
 //! above reasoning effort.

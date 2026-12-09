@@ -1,12 +1,12 @@
-# `attest-wire`
+# `noldor`
 
 Post-quantum **NSA CNSA 2.0** TLS 1.3 attestation relay, verifier, clean-sandbox runner, and offline receipt checker for LLM coding CLIs (**Claude Code**, **OpenAI Codex** HTTP/1.1 & **WebSockets**, and **Google Antigravity CLI**).
 
-`attest-wire` produces cryptographically signed, third-party-verifiable transcripts of real LLM API sessions directly from the user's own IP address—without central HTTPS proxying, without ever revealing OAuth tokens or API keys to the Verifier, and with post-quantum cryptographic guarantees throughout.
+`noldor` produces cryptographically signed, third-party-verifiable transcripts of real LLM API sessions directly from the user's own IP address—without central HTTPS proxying, without ever revealing OAuth tokens or API keys to the Verifier, and with post-quantum cryptographic guarantees throughout.
 
-## Why `attest-wire`
+## Why `noldor`
 
-| Property | How `attest-wire` achieves it |
+| Property | How `noldor` achieves it |
 |---|---|
 | **Zero central IP proxy** | The local `relay` dials `api.anthropic.com`, `chatgpt.com`, `api.openai.com`, or `daily-cloudcode-pa.googleapis.com` directly from the user's own residential IP. The Verifier never opens an upstream socket. |
 | **Zero OAuth / API-key exposure** | Secret headers (`Authorization`, `x-api-key`, `Cookie`, etc.) are masked out of TLS 1.3 Record 0 and proven exclusively inside **QuickSilver VOLE-ZK (QS-2)** + **$\tau=3$ MASCOT Authenticated OLE-GHASH**. Compromising the Verifier steals zero user credentials. |
@@ -14,7 +14,7 @@ Post-quantum **NSA CNSA 2.0** TLS 1.3 attestation relay, verifier, clean-sandbox
 | **Full NSA CNSA 2.0 Post-Quantum** | Hybrid `X25519MLKEM768` (`0x11EC`) + `TLS_AES_256_GCM_SHA384` (`0x1302`), `ML-KEM-1024 + ChouOrlandi` hybrid Base OT, `ML-KEM-1024 + X25519 -> AES-256-GCM` daemon tunnel, and Dual `ML-DSA-87` (FIPS 204) + `SLH-DSA-SHA2-256f` (FIPS 205) receipt signatures. |
 | **Anti-Sybil per-task nullifiers** | Prevents one account from submitting multiple rollouts for the same `--task-id` across HTTP & WebSockets without revealing user identity or linking across tasks. |
 | **Model + reasoning effort policy** | Enforces allowed frontier models and minimum reasoning/thinking effort (`--policy-preset frontier-high` or custom `--allow-model` / `--min-reasoning-effort`) both live on the Verifier (pre-send and against lab-attested response model/effort) and offline in `verify`. |
-| **Isolated clean sandbox + PII guard** | `attest-wire run` launches CLIs inside an ephemeral `0o700` temp directory (zero personal `CLAUDE.md` / `AGENTS.md` / git history) with a fail-closed pre-transmission `PiiGuard` (`scrub` by default). |
+| **Isolated clean sandbox + PII guard** | `noldor run` launches CLIs inside an ephemeral `0o700` temp directory (zero personal `CLAUDE.md` / `AGENTS.md` / git history) with a fail-closed pre-transmission `PiiGuard` (`scrub` by default). |
 
 ---
 
@@ -29,7 +29,7 @@ Post-quantum **NSA CNSA 2.0** TLS 1.3 attestation relay, verifier, clean-sandbox
    - **QS-2 (P-Proved) + $\tau=3$ MASCOT Authenticated OLE-GHASH:** Proves all secret header bytes satisfy printable CRLF-free ASCII (`0x20..=0x7E`), optionally proves in-ZK JWT claim extraction, and computes the exact TLS 1.3 AES-256-GCM tag over secret blocks without revealing a single credential byte.
 3. **Daemon Transport & Dual-PQ Receipts (`src/pq.rs`, `src/protocol.rs`):**
    - Relay <-> Verifier link is protected by a 4-flight client-first `AWPQ\x02` `ML-KEM-1024 + X25519 -> AES-256-GCM` tunnel authenticated by the Verifier's pinned Dual-PQ identity key.
-   - Every `AttestWireReceipt` (`attest-wire-cnsa2-v1`) is dual-signed with **both** `ML-DSA-87` (lattice, FIPS 204) and `SLH-DSA-SHA2-256f` (stateless hash-based, FIPS 205), so receipts remain unforgeable even if lattice assumptions were ever broken.
+   - Every `NoldorReceipt` (`noldor-cnsa2-v1`) is dual-signed with **both** `ML-DSA-87` (lattice, FIPS 204) and `SLH-DSA-SHA2-256f` (stateless hash-based, FIPS 205), so receipts remain unforgeable even if lattice assumptions were ever broken.
 
 ---
 
@@ -37,7 +37,7 @@ Post-quantum **NSA CNSA 2.0** TLS 1.3 attestation relay, verifier, clean-sandbox
 
 Enable per-task anti-Sybil enforcement on the Verifier with `--enforce-unique-task-nullifier` and `--nullifier-db <PATH>` (and pass `--task-id <ID>` on `relay` or `run`):
 
-- **OpenAI / Codex (`chatgpt.com`, HTTP/1.1 & WebSockets):** Because `chatgpt.com` does not enforce the client-supplied `chatgpt-account-id` header against the bearer token, `attest-wire` proves the entire `Authorization: Bearer <JWT>` span is strictly `<b64url>.<b64url>.<b64url>` (`24` ANDs/byte) inside **QS-2**, Base64URL-decodes segment #2 (`payload_b64`), pins the JSON delimiters around `"chatgpt_user_id":"<uid>"`, and evaluates `SHA-256(nullifier_salt || len || uid)` in-ZK (`~5.6 KB + ~6.0 KB` once per WebSocket connection, 0 bytes on Turns 2..N). The Verifier finalizes `HMAC-SHA384(K_epoch, ...)`—stable across JWT refreshes, spoof-proof, and unlinkable across tasks.
+- **OpenAI / Codex (`chatgpt.com`, HTTP/1.1 & WebSockets):** Because `chatgpt.com` does not enforce the client-supplied `chatgpt-account-id` header against the bearer token, `noldor` proves the entire `Authorization: Bearer <JWT>` span is strictly `<b64url>.<b64url>.<b64url>` (`24` ANDs/byte) inside **QS-2**, Base64URL-decodes segment #2 (`payload_b64`), pins the JSON delimiters around `"chatgpt_user_id":"<uid>"`, and evaluates `SHA-256(nullifier_salt || len || uid)` in-ZK (`~5.6 KB + ~6.0 KB` once per WebSocket connection, 0 bytes on Turns 2..N). The Verifier finalizes `HMAC-SHA384(K_epoch, ...)`—stable across JWT refreshes, spoof-proof, and unlinkable across tasks.
 - **Anthropic (`api.anthropic.com`):** Keyed `HMAC-SHA384(K_epoch, ...)` over the raw decrypted `anthropic-organization-id` response header (header value is redacted from receipts).
 - **OpenAI API (`api.openai.com`):** Keyed `HMAC-SHA384(K_epoch, ...)` over the raw decrypted `openai-organization` response header.
 - **Google Antigravity (`daily-cloudcode-pa.googleapis.com`):** Keyed `HMAC-SHA384(K_epoch, ...)` over the server-returned `cloudaicompanionProject` from `:loadCodeAssist`, cross-checked against the request `"project"`.
@@ -48,7 +48,7 @@ Enable per-task anti-Sybil enforcement on the Verifier with `--enforce-unique-ta
 
 ## Model & Minimum Reasoning Effort Policy
 
-Enforce exact frontier models and minimum reasoning levels on **both** the live Verifier (before sending requests upstream and against lab-attested response model/effort) and offline `attest-wire verify`:
+Enforce exact frontier models and minimum reasoning levels on **both** the live Verifier (before sending requests upstream and against lab-attested response model/effort) and offline `noldor verify`:
 
 - Built-in `--policy-preset frontier-high` allows latest frontier models at `high` or above (`high`, `xhigh`, `max`, `ultra`):
   - `gpt-6.2-astra` (OpenAI / Codex)
@@ -90,13 +90,13 @@ cargo test --release
 Run the built-in local end-to-end CNSA 2.0 protocol benchmark (no API keys required):
 
 ```bash
-./target/release/attest-wire self-bench --turns 10 --prewarm
+./target/release/noldor self-bench --turns 10 --prewarm
 ```
 
 ### 1. Start a Persistent Verifier
 
 ```bash
-./target/release/attest-wire verifier \
+./target/release/noldor verifier \
   --listen 127.0.0.1:7443 \
   --key-file verifier.pqkey.json \
   --nullifier-db nullifiers.json \
@@ -112,7 +112,7 @@ This creates `verifier.pqkey.json` (`0o600`) and exports the public verifying ke
 
 ```bash
 # OpenAI Codex over WebSockets (gpt-6.2-astra, high reasoning, QS-2 JWT nullifier)
-./target/release/attest-wire run \
+./target/release/noldor run \
   --provider codex \
   --model gpt-6.2-astra \
   --reasoning-effort high \
@@ -124,7 +124,7 @@ This creates `verifier.pqkey.json` (`0o600`) and exports the public verifying ke
   --prompt "Explain post-quantum ML-KEM in two sentences."
 
 # Claude Code (claude-opus-5-5, high reasoning, commit-before-decrypt)
-./target/release/attest-wire run \
+./target/release/noldor run \
   --provider claude \
   --model claude-opus-5-5 \
   --reasoning-effort high \
@@ -136,7 +136,7 @@ This creates `verifier.pqkey.json` (`0o600`) and exports the public verifying ke
   --prompt "Explain post-quantum ML-KEM in two sentences."
 
 # Google Antigravity CLI (gemini-4-neon-high, built-in pure-Rust loopback CONNECT shim)
-./target/release/attest-wire run \
+./target/release/noldor run \
   --provider agy \
   --model gemini-4-neon \
   --reasoning-effort high \
@@ -154,13 +154,13 @@ Omit `--verifier` to automatically spin up an ephemeral pinned in-process Verifi
 
 ```bash
 # Single receipt + model/reasoning policy check
-./target/release/attest-wire verify \
+./target/release/noldor verify \
   --receipt ./out-codex/wire-002.receipt.json \
   --verifier-pubkey verifier.pqpub.json \
   --policy-preset frontier-high
 
 # Multi-turn prefix / previous_response_id chain verification
-./target/release/attest-wire verify \
+./target/release/noldor verify \
   --chain ./out-codex/wire-001.receipt.json ./out-codex/wire-002.receipt.json \
   --verifier-pubkey verifier.pqpub.json \
   --policy-preset frontier-high

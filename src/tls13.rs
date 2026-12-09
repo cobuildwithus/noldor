@@ -1,6 +1,6 @@
 //! Native RFC 8446 TLS 1.3 wire framing, X25519 ECDHE, HKDF-SHA256 key schedule,
 //! AES-128-GCM / CTR / GHASH primitives, and Mozilla WebPKI handshake verification
-//! for `attest-wire` (Approach A: Wire-Identical Verifier-Owned ECDHE).
+//! for `noldor` (Approach A: Wire-Identical Verifier-Owned ECDHE).
 
 use aes_gcm::{Aes128Gcm, Aes256Gcm, NewAead, aead::AeadMutInPlace};
 use anyhow::{Context, Result, anyhow, bail};

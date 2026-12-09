@@ -1,4 +1,4 @@
-//! `attest-wire`: NSA CNSA 2.0 + Hybrid Post-Quantum TLS 1.3 Attestation CLI
+//! `noldor`: NSA CNSA 2.0 + Hybrid Post-Quantum TLS 1.3 Attestation CLI
 //! (`X25519MLKEM768` + `TLS_AES_256_GCM_SHA384` + Dual-QuickSilver + MASCOT OLE-GHASH +
 //! Hybrid `ML-KEM-1024` Base OT + Dual `ML-DSA-87 + SLH-DSA-SHA2-256f` Receipts).
 //!
@@ -39,7 +39,7 @@ use tokio::{
 use tracing::warn;
 use zeroize::Zeroize as _;
 
-use attest_wire::{
+use noldor::{
     agy_proxy::{AgyLoopbackProxy, DEFAULT_AGY_UPSTREAM_HOST},
     http::parse_and_split_http_request,
     jwt_nullifier::TaskNullifierRegistry,
@@ -65,7 +65,7 @@ use attest_wire::{
     },
 };
 
-/// Maximum concurrent Relay daemon connections accepted by `attest-wire verifier`.
+/// Maximum concurrent Relay daemon connections accepted by `noldor verifier`.
 const MAX_CONCURRENT_VERIFIER_CONNS: usize = 64;
 
 // ============================================================================
@@ -109,7 +109,7 @@ enum RunProvider {
 
 #[derive(Parser)]
 #[command(
-    name = "attest-wire",
+    name = "noldor",
     about = "Post-Quantum CNSA 2.0 TLS 1.3 attestation relay, verifier, clean-sandbox runner, and receipt checker"
 )]
 struct Cli {
@@ -331,7 +331,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "warn,attest_wire=info".into()),
+                .unwrap_or_else(|_| "warn,noldor=info".into()),
         )
         .with_writer(std::io::stderr)
         .init();
@@ -539,7 +539,7 @@ async fn cmd_verifier(
         .with_context(|| format!("bind verifier listener on {listen}"))?;
 
     eprintln!(
-        "attest-wire verifier listening on {listen} | max_conns={MAX_CONCURRENT_VERIFIER_CONNS} | prewarm={prewarm} | dual-PQ fingerprint (SHA-384): {}",
+        "noldor verifier listening on {listen} | max_conns={MAX_CONCURRENT_VERIFIER_CONNS} | prewarm={prewarm} | dual-PQ fingerprint (SHA-384): {}",
         vk.fingerprint_sha384_hex()
     );
     eprintln!(
@@ -1136,7 +1136,7 @@ async fn handle_local_ws_socket(
                     &mut local_sock,
                     "502 Bad Gateway",
                     "ws_upgrade_failed",
-                    "attest-wire WebSocket upgrade failed",
+                    "noldor WebSocket upgrade failed",
                 )
                 .await;
             }
@@ -1741,7 +1741,7 @@ async fn handle_local_relay_socket(
 
         if local_request_has_upgrade(&raw_head) {
             raw_head.zeroize();
-            let msg = b"non-websocket HTTP upgrade not supported by attest-wire relay";
+            let msg = b"non-websocket HTTP upgrade not supported by noldor relay";
             let head = format!(
                 "HTTP/1.1 501 Not Implemented\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                 msg.len()
@@ -2000,7 +2000,7 @@ async fn handle_local_relay_socket(
                             &mut local_sock,
                             "502 Bad Gateway",
                             "relay_error",
-                            "attest-wire turn failed",
+                            "noldor turn failed",
                         )
                         .await;
                     }
@@ -2128,7 +2128,7 @@ async fn cmd_relay(
     let pii_guard = Arc::new(PiiGuard::new(pii_mode).with_forbidden_literals(forbid_pii));
 
     eprintln!(
-        "attest-wire relay http://{listen} -> https://{upstream_host}:{upstream_port} via PQ verifier {verifier} (pinned={}) | cnsa2={} strict_body_zk={} keep_alive={} pii_mode={pii_mode} commit_before_decrypt={commit_before_decrypt}{} | receipts={}",
+        "noldor relay http://{listen} -> https://{upstream_host}:{upstream_port} via PQ verifier {verifier} (pinned={}) | cnsa2={} strict_body_zk={} keep_alive={} pii_mode={pii_mode} commit_before_decrypt={commit_before_decrypt}{} | receipts={}",
         verifier_pubkey_path.is_some(),
         !prefer_aes128,
         strict_body_zk,
@@ -3142,7 +3142,7 @@ async fn cmd_self_bench(
     .await?;
 
     eprintln!(
-        "attest-wire self-bench | suite={} | group={} | base_ot={} | sig={}",
+        "noldor self-bench | suite={} | group={} | base_ot={} | sig={}",
         report.cipher_suite, report.key_exchange_group, report.base_ot, report.signature_scheme
     );
     eprintln!(
@@ -3211,7 +3211,7 @@ mod tests {
     #[test]
     fn cli_parses_wave2_verifier_relay_and_run_flags() {
         let cli_v = Cli::try_parse_from([
-            "attest-wire",
+            "noldor",
             "verifier",
             "--nullifier-epoch",
             "epoch-2026",
@@ -3270,7 +3270,7 @@ mod tests {
         }
 
         let cli_r = Cli::try_parse_from([
-            "attest-wire",
+            "noldor",
             "relay",
             "--task-id",
             "task-42",
@@ -3290,7 +3290,7 @@ mod tests {
         }
 
         let cli_run = Cli::try_parse_from([
-            "attest-wire",
+            "noldor",
             "run",
             "--provider",
             "agy",
@@ -3352,7 +3352,7 @@ mod tests {
         }
 
         let cli_verify = Cli::try_parse_from([
-            "attest-wire",
+            "noldor",
             "verify",
             "--receipt",
             "/tmp/wire-001.receipt.json",
@@ -3436,8 +3436,8 @@ mod tests {
         conn_id: u64,
         strict_body_zk: bool,
     ) -> SignedReceipt {
-        let payload = attest_wire::protocol::AttestWireReceipt {
-            protocol: "attest-wire-cnsa2-v1".into(),
+        let payload = noldor::protocol::NoldorReceipt {
+            protocol: "noldor-cnsa2-v1".into(),
             timestamp_utc: "2026-01-01T00:00:00Z".into(),
             host: "example.com".into(),
             tls_version: "TLSv1.3".into(),

@@ -196,56 +196,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "attest-wire"
-version = "0.1.0"
-dependencies = [
- "aes 0.8.4",
- "aes-gcm",
- "anyhow",
- "async-trait",
- "bincode",
- "blake3",
- "chrono",
- "clap",
- "fips203",
- "fips204",
- "fips205",
- "futures",
- "hex",
- "hmac",
- "k256",
- "libc",
- "mpz-circuits",
- "mpz-common",
- "mpz-core",
- "mpz-fields",
- "mpz-hash",
- "mpz-memory-core",
- "mpz-ot",
- "mpz-vm-core",
- "mpz-zk",
- "pin-project-lite",
- "rand",
- "rcgen",
- "ring",
- "serde",
- "serde_json",
- "serio",
- "sha2",
- "subtle",
- "tlsn-core",
- "tlsn-mux",
- "tlsn-tls-core",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "zeroize",
- "zstd",
-]
-
-[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1531,6 +1481,56 @@ name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
+
+[[package]]
+name = "noldor"
+version = "0.1.0"
+dependencies = [
+ "aes 0.8.4",
+ "aes-gcm",
+ "anyhow",
+ "async-trait",
+ "bincode",
+ "blake3",
+ "chrono",
+ "clap",
+ "fips203",
+ "fips204",
+ "fips205",
+ "futures",
+ "hex",
+ "hmac",
+ "k256",
+ "libc",
+ "mpz-circuits",
+ "mpz-common",
+ "mpz-core",
+ "mpz-fields",
+ "mpz-hash",
+ "mpz-memory-core",
+ "mpz-ot",
+ "mpz-vm-core",
+ "mpz-zk",
+ "pin-project-lite",
+ "rand",
+ "rcgen",
+ "ring",
+ "serde",
+ "serde_json",
+ "serio",
+ "sha2",
+ "subtle",
+ "tlsn-core",
+ "tlsn-mux",
+ "tlsn-tls-core",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+ "zstd",
+]
 
 [[package]]
 name = "nom"

@@ -3714,11 +3714,11 @@ mod tests {
         assert_eq!(s, "Prove this TLS transcript");
 
         // 2. Zstd-compressed OpenAI/Codex `input` JSON
-        let codex_json = br#"{"model":"gpt-5.2-codex","input":[{"role":"developer","content":"System"},{"role":"user","content":[{"type":"input_text","text":"Refactor attest-wire http.rs"}]}]}"#;
+        let codex_json = br#"{"model":"gpt-5.2-codex","input":[{"role":"developer","content":"System"},{"role":"user","content":[{"type":"input_text","text":"Refactor noldor http.rs"}]}]}"#;
         let codex_zstd = zstd::encode_all(&codex_json[..], 3).unwrap();
         let (m2, s2) = parse_request_model_and_summary(&codex_zstd, Some("zstd"));
         assert_eq!(m2.as_deref(), Some("gpt-5.2-codex"));
-        assert_eq!(s2, "Refactor attest-wire http.rs");
+        assert_eq!(s2, "Refactor noldor http.rs");
 
         // 3. Real gzip-compressed Anthropic JSON (dynamic Huffman + LZ77 back-references)
         let gz_hex = "1f8b08000000000000ffd58cb10ec2300c447fc5f24c9810033b1b1b6c88216a4e55456a57b52b5a2afe9da47c05f2703abd775eb9d784cc27e226c72921988ac0c3211c7947dcc32cb6b022dc571e35a3aa9361acb4517188ffa02fc3061db357b865e9e779c8b1137a63d4f0147d65a41674bb5c29bac33c7aa742c5500119eacb067bfa971d7f1ee5bec2a071db49010000";

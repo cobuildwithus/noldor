@@ -1,4 +1,4 @@
-//! Dual-QuickSilver + MASCOT Authenticated OLE-GHASH engine for `attest-wire` (Approach A),
+//! Dual-QuickSilver + MASCOT Authenticated OLE-GHASH engine for `noldor` (Approach A),
 //! upgraded to full **NSA CNSA 2.0 + Post-Quantum Base OT** (`TLS_AES_256_GCM_SHA384` +
 //! `X25519MLKEM768` 64-byte `Z` + `ML-KEM-1024` hybrid base OT, with backward-compatible
 //! `TLS_AES_128_GCM_SHA256` support).
@@ -101,8 +101,8 @@ use crate::{
 const IPAD: [u8; 64] = [0x36; 64];
 const OPAD: [u8; 64] = [0x5c; 64];
 
-const GF128_QUAD_CHALLENGE_DOMAIN: &[u8] = b"attest-wire/gf128-quad-challenge-v1";
-const MASCOT_OLE_SID_DOMAIN: &[u8] = b"attest-wire/mascot-ole-sid-v1";
+const GF128_QUAD_CHALLENGE_DOMAIN: &[u8] = b"noldor/gf128-quad-challenge-v1";
+const MASCOT_OLE_SID_DOMAIN: &[u8] = b"noldor/mascot-ole-sid-v1";
 
 /// Maximum QS-1 RCOTs allowed per `prewarm` / `prewarm_sequential` call.
 pub const MAX_PREWARM_QS1_COTS: usize = 20_000_000;
