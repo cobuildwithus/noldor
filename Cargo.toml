@@ -1,0 +1,66 @@
+[package]
+name = "attest-wire"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Post-quantum CNSA 2.0 TLS 1.3 attestation relay, verifier, clean-sandbox runner, and offline receipt checker for LLM APIs"
+repository = "https://github.com/cobuildwithus/attest-wire"
+readme = "README.md"
+keywords = ["zktls", "post-quantum", "cnsa2", "attestation", "llm"]
+categories = ["cryptography", "command-line-utilities", "network-programming"]
+
+[workspace]
+
+[dependencies]
+tlsn-core = { git = "https://github.com/tlsnotary/tlsn", rev = "40a069565a2eaecbb5e691dbc634be20e8498daf", features = ["mozilla-certs"] }
+tlsn-tls-core = { git = "https://github.com/tlsnotary/tlsn", rev = "40a069565a2eaecbb5e691dbc634be20e8498daf" }
+tlsn-mux = { git = "https://github.com/tlsnotary/tlsn-utils", rev = "e2f31e6a30bc5d1641ed6407fb1a38a595e523ce" }
+
+mpz-circuits = { git = "https://github.com/tlsnotary/mpz2", rev = "23e2cc08ed11ae86d71f72fb968f1273d70c9e88", features = ["aes", "sha2"] }
+mpz-common = { git = "https://github.com/tlsnotary/mpz2", rev = "23e2cc08ed11ae86d71f72fb968f1273d70c9e88" }
+mpz-core = { git = "https://github.com/tlsnotary/mpz2", rev = "23e2cc08ed11ae86d71f72fb968f1273d70c9e88" }
+mpz-fields = { git = "https://github.com/tlsnotary/mpz2", rev = "23e2cc08ed11ae86d71f72fb968f1273d70c9e88" }
+mpz-hash = { git = "https://github.com/tlsnotary/mpz2", rev = "23e2cc08ed11ae86d71f72fb968f1273d70c9e88", default-features = false, features = ["sha256"] }
+mpz-memory-core = { git = "https://github.com/tlsnotary/mpz2", rev = "23e2cc08ed11ae86d71f72fb968f1273d70c9e88" }
+mpz-ot = { git = "https://github.com/tlsnotary/mpz2", rev = "23e2cc08ed11ae86d71f72fb968f1273d70c9e88" }
+mpz-vm-core = { git = "https://github.com/tlsnotary/mpz2", rev = "23e2cc08ed11ae86d71f72fb968f1273d70c9e88" }
+mpz-zk = { git = "https://github.com/tlsnotary/mpz2", rev = "23e2cc08ed11ae86d71f72fb968f1273d70c9e88" }
+
+aes = "0.8"
+aes-gcm = "0.9"
+anyhow = "1.0"
+async-trait = "0.1"
+bincode = "1.3"
+blake3 = "1.8"
+chrono = "0.4"
+clap = { version = "4.5", features = ["derive"] }
+fips203 = "0.5"
+fips204 = "0.5"
+fips205 = "0.5"
+futures = "0.3"
+hex = "0.4"
+hmac = "0.12"
+k256 = { version = "0.13", features = ["ecdsa"] }
+libc = "0.2"
+pin-project-lite = "0.2"
+rand = "0.10"
+rcgen = "0.14"
+ring = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serio = "0.2"
+sha2 = { version = "0.10", features = ["compress"] }
+subtle = "2.6"
+tokio = { version = "1.38", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time", "fs", "sync", "process"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = { version = "1.8", features = ["zeroize_derive"] }
+zstd = "0.13"
+
+[dev-dependencies]
+mpz-common = { git = "https://github.com/tlsnotary/mpz2", rev = "23e2cc08ed11ae86d71f72fb968f1273d70c9e88", features = ["test-utils"] }
+
+[profile.release]
+debug = false

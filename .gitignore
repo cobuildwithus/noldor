@@ -1,0 +1,11 @@
+/target
+Cargo.lock.bak
+*.pqkey.json
+*.pqpub.json
+*.receipt.json
+*.meta.json
+*.audit.json
+nullifiers.json
+receipts/
+.DS_Store
+*.log
