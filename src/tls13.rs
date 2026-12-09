@@ -767,7 +767,11 @@ pub fn build_client_hello_x25519(
     // 1. server_name (0x0000) — omitted for literal IP addresses per RFC 6066 §3
     if !host.is_empty() && host.parse::<std::net::IpAddr>().is_err() {
         let hb = host.as_bytes();
-        assert!(hb.len() <= u16::MAX as usize - 3, "SNI hostname too long");
+        assert!(
+            hb.len() <= 255,
+            "SNI hostname exceeds RFC 6066 DNS limit (255 bytes): got {} bytes",
+            hb.len()
+        );
         let mut sni = Vec::with_capacity(hb.len() + 5);
         sni.extend_from_slice(&((hb.len() + 3) as u16).to_be_bytes());
         sni.push(0x00); // host_name
@@ -851,6 +855,11 @@ pub fn build_client_hello_x25519(
     hs.push(((blen >> 8) & 0xff) as u8);
     hs.push((blen & 0xff) as u8);
     hs.extend_from_slice(&body);
+    assert!(
+        hs.len() <= MAX_TLS_PLAINTEXT,
+        "ClientHello handshake message ({} bytes) exceeds MAX_TLS_PLAINTEXT ({MAX_TLS_PLAINTEXT})",
+        hs.len()
+    );
 
     // RFC 8446 §5.1 recommends legacy_record_version = 0x0301 for the initial ClientHello record.
     let wire = RawRecord {
@@ -918,7 +927,11 @@ pub fn build_client_hello_pq_cnsa2(
     // 1. server_name (0x0000) — omitted for literal IP addresses per RFC 6066 §3
     if !host.is_empty() && host.parse::<std::net::IpAddr>().is_err() {
         let hb = host.as_bytes();
-        assert!(hb.len() <= u16::MAX as usize - 3, "SNI hostname too long");
+        assert!(
+            hb.len() <= 255,
+            "SNI hostname exceeds RFC 6066 DNS limit (255 bytes): got {} bytes",
+            hb.len()
+        );
         let mut sni = Vec::with_capacity(hb.len() + 5);
         sni.extend_from_slice(&((hb.len() + 3) as u16).to_be_bytes());
         sni.push(0x00); // host_name
@@ -1008,6 +1021,11 @@ pub fn build_client_hello_pq_cnsa2(
     hs.push(((blen >> 8) & 0xff) as u8);
     hs.push((blen & 0xff) as u8);
     hs.extend_from_slice(&body);
+    assert!(
+        hs.len() <= MAX_TLS_PLAINTEXT,
+        "ClientHello handshake message ({} bytes) exceeds MAX_TLS_PLAINTEXT ({MAX_TLS_PLAINTEXT})",
+        hs.len()
+    );
 
     // RFC 8446 §5.1 recommends legacy_record_version = 0x0301 for the initial ClientHello record.
     let wire = RawRecord {
@@ -1215,9 +1233,10 @@ pub fn parse_server_hello_checked(
     Ok(parsed)
 }
 
-/// Extracts the `signature_algorithms` (`0x000d`) list offered in a TLS 1.3 `ClientHello`,
-/// failing closed on malformed `ClientHello` messages or duplicate extensions per RFC 8446 §4.2.
-fn extract_offered_signature_algorithms(ch_hs: &[u8]) -> Result<Vec<u16>> {
+/// Extracts the `signature_algorithms` (`0x000d`) and optional `application_layer_protocol_negotiation`
+/// (`0x0010`) lists offered in a TLS 1.3 `ClientHello`, failing closed on malformed `ClientHello`
+/// messages or duplicate extensions per RFC 8446 §4.2 / RFC 7301 §3.1.
+fn extract_client_hello_offers(ch_hs: &[u8]) -> Result<(Vec<u16>, Vec<Vec<u8>>)> {
     if ch_hs.len() < 4 || ch_hs[0] != HS_CLIENT_HELLO {
         bail!("not a ClientHello handshake message");
     }
@@ -1267,6 +1286,7 @@ fn extract_offered_signature_algorithms(ch_hs: &[u8]) -> Result<Vec<u16>> {
     }
     let mut seen_exts = HashSet::<u16>::new();
     let mut offered_algs: Option<Vec<u16>> = None;
+    let mut offered_alpn: Vec<Vec<u8>> = Vec::new();
     while pos < end {
         if pos + 4 > end {
             bail!("ClientHello extension header truncated");
@@ -1295,10 +1315,36 @@ fn extract_offered_signature_algorithms(ch_hs: &[u8]) -> Result<Vec<u16>> {
                 algs.push(u16::from_be_bytes([pair[0], pair[1]]));
             }
             offered_algs = Some(algs);
+        } else if etyp == 0x0010 {
+            if edata.len() < 2 {
+                bail!("ClientHello ALPN extension too short");
+            }
+            let list_len = u16::from_be_bytes([edata[0], edata[1]]) as usize;
+            if 2 + list_len != edata.len() || list_len == 0 {
+                bail!("ClientHello ALPN extension malformed");
+            }
+            let mut apos = 2usize;
+            while apos < edata.len() {
+                let plen = edata[apos] as usize;
+                apos += 1;
+                if plen == 0 || apos + plen > edata.len() {
+                    bail!("ClientHello ALPN protocol entry malformed");
+                }
+                offered_alpn.push(edata[apos..apos + plen].to_vec());
+                apos += plen;
+            }
         }
     }
-    offered_algs
-        .ok_or_else(|| anyhow!("ClientHello missing required signature_algorithms (0x000d) extension"))
+    let algs = offered_algs
+        .ok_or_else(|| anyhow!("ClientHello missing required signature_algorithms (0x000d) extension"))?;
+    Ok((algs, offered_alpn))
+}
+
+/// Extracts the `signature_algorithms` (`0x000d`) list offered in a TLS 1.3 `ClientHello`,
+/// failing closed on malformed `ClientHello` messages or duplicate extensions per RFC 8446 §4.2.
+#[cfg_attr(not(test), allow(dead_code))]
+fn extract_offered_signature_algorithms(ch_hs: &[u8]) -> Result<Vec<u16>> {
+    extract_client_hello_offers(ch_hs).map(|(algs, _)| algs)
 }
 
 /// Parses one or more TLS 1.3 handshake messages from a concatenated handshake byte buffer.
@@ -1480,7 +1526,7 @@ pub fn decrypt_and_verify_server_handshake(
     enc_records: &[RawRecord],
     s_hs_traffic: &[u8; 32],
 ) -> Result<VerifiedServerHandshake> {
-    let offered_sig_algs = extract_offered_signature_algorithms(ch_hs)?;
+    let (offered_sig_algs, offered_alpn) = extract_client_hello_offers(ch_hs)?;
     let (s_hs_key, s_hs_iv) = {
         let (k, iv) = derive_key_iv(s_hs_traffic);
         (Zeroizing::new(k), Zeroizing::new(iv))
@@ -1540,7 +1586,6 @@ pub fn decrypt_and_verify_server_handshake(
         .as_secs();
 
     let mut saw_ee = false;
-    let mut saw_cert_req = false;
     let mut alpn: Option<String> = None;
     let mut server_certs_der: Option<Vec<Vec<u8>>> = None;
     let mut verified_cv = false;
@@ -1555,17 +1600,23 @@ pub fn decrypt_and_verify_server_handshake(
                 if saw_ee {
                     bail!("duplicate EncryptedExtensions in server handshake");
                 }
-                alpn = parse_encrypted_extensions_alpn(&raw_msg)?;
+                let selected_alpn = parse_encrypted_extensions_alpn(&raw_msg)?;
+                if let Some(ref selected) = selected_alpn
+                    && !offered_alpn.iter().any(|p| p.as_slice() == selected.as_bytes())
+                {
+                    bail!(
+                        "server selected unoffered ALPN protocol {:?} in EncryptedExtensions",
+                        selected
+                    );
+                }
+                alpn = selected_alpn;
                 saw_ee = true;
                 transcript.extend_from_slice(&raw_msg);
             }
             HS_CERTIFICATE_REQUEST => {
-                if !saw_ee || saw_cert_req || server_certs_der.is_some() {
-                    bail!("CertificateRequest arrived out of order or duplicated");
-                }
-                saw_cert_req = true;
-                tracing::debug!("saw server CertificateRequest in handshake flight");
-                transcript.extend_from_slice(&raw_msg);
+                bail!(
+                    "server requested TLS 1.3 client certificate authentication (HS_CERTIFICATE_REQUEST unsupported)"
+                );
             }
             HS_CERTIFICATE => {
                 if !saw_ee {
@@ -1692,7 +1743,7 @@ pub fn decrypt_and_verify_server_handshake_384(
     enc_records: &[RawRecord],
     s_hs_traffic: &[u8; 48],
 ) -> Result<VerifiedServerHandshake384> {
-    let offered_sig_algs = extract_offered_signature_algorithms(ch_hs)?;
+    let (offered_sig_algs, offered_alpn) = extract_client_hello_offers(ch_hs)?;
     let (s_hs_key, s_hs_iv) = {
         let (k, iv) = derive_key_iv_256(s_hs_traffic);
         (Zeroizing::new(k), Zeroizing::new(iv))
@@ -1752,7 +1803,6 @@ pub fn decrypt_and_verify_server_handshake_384(
         .as_secs();
 
     let mut saw_ee = false;
-    let mut saw_cert_req = false;
     let mut alpn: Option<String> = None;
     let mut server_certs_der: Option<Vec<Vec<u8>>> = None;
     let mut verified_cv = false;
@@ -1767,17 +1817,23 @@ pub fn decrypt_and_verify_server_handshake_384(
                 if saw_ee {
                     bail!("duplicate EncryptedExtensions in server handshake");
                 }
-                alpn = parse_encrypted_extensions_alpn(&raw_msg)?;
+                let selected_alpn = parse_encrypted_extensions_alpn(&raw_msg)?;
+                if let Some(ref selected) = selected_alpn
+                    && !offered_alpn.iter().any(|p| p.as_slice() == selected.as_bytes())
+                {
+                    bail!(
+                        "server selected unoffered ALPN protocol {:?} in EncryptedExtensions",
+                        selected
+                    );
+                }
+                alpn = selected_alpn;
                 saw_ee = true;
                 transcript.extend_from_slice(&raw_msg);
             }
             HS_CERTIFICATE_REQUEST => {
-                if !saw_ee || saw_cert_req || server_certs_der.is_some() {
-                    bail!("CertificateRequest arrived out of order or duplicated");
-                }
-                saw_cert_req = true;
-                tracing::debug!("saw server CertificateRequest in handshake flight");
-                transcript.extend_from_slice(&raw_msg);
+                bail!(
+                    "server requested TLS 1.3 client certificate authentication (HS_CERTIFICATE_REQUEST unsupported)"
+                );
             }
             HS_CERTIFICATE => {
                 if !saw_ee {
@@ -3222,5 +3278,108 @@ mod tests {
         let ch_dup_sa = build_ch_with_exts(&exts_dup_sa);
         let err_dup_sa = extract_offered_signature_algorithms(&ch_dup_sa).unwrap_err();
         assert!(err_dup_sa.to_string().contains("duplicate extension"));
+    }
+
+    #[test]
+    fn client_hello_sni_255_bound_and_cert_request_fail_closed() {
+        let host_255 = "a".repeat(255);
+        let pq_share = [0x42u8; 1216];
+        let (hs1, _) =
+            build_client_hello_x25519(&host_255, &[1u8; 32], &[2u8; 32], &[3u8; 32], &[b"http/1.1"]);
+        assert!(hs1.len() <= MAX_TLS_PLAINTEXT);
+        let (hs2, _) = build_client_hello_pq_cnsa2(
+            &host_255,
+            &[1u8; 32],
+            &[2u8; 32],
+            &pq_share,
+            &[3u8; 32],
+            &[b"http/1.1"],
+            true,
+        );
+        assert!(hs2.len() <= MAX_TLS_PLAINTEXT);
+
+        // L-10: HS_CERTIFICATE_REQUEST MUST fail closed in both SHA-256 and SHA-384 verifiers.
+        let s_hs_256 = [0x11u8; 32];
+        let (k256, iv256) = derive_key_iv(&s_hs_256);
+        let s_hs_384 = [0x22u8; 48];
+        let (k384, iv384) = derive_key_iv_256(&s_hs_384);
+
+        let mut flight = vec![
+            HS_ENCRYPTED_EXTENSIONS, 0x00, 0x00, 0x02, 0x00, 0x00, // empty EE
+            HS_CERTIFICATE_REQUEST, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, // minimal CertReq
+        ];
+        flight.extend_from_slice(&[HS_FINISHED, 0x00, 0x00, 32]);
+        flight.extend_from_slice(&[0u8; 32]);
+
+        let rec256 =
+            encrypt_tls13_record(&k256, &iv256, 0, CONTENT_HANDSHAKE, &flight).unwrap();
+        let err256 = decrypt_and_verify_server_handshake(
+            "example.com",
+            &hs1,
+            b"",
+            &[rec256],
+            &s_hs_256,
+        )
+        .unwrap_err();
+        assert!(
+            err256
+                .to_string()
+                .contains("HS_CERTIFICATE_REQUEST unsupported"),
+            "unexpected error for SHA-256 HS_CERTIFICATE_REQUEST: {err256}"
+        );
+
+        let mut flight384 = vec![
+            HS_ENCRYPTED_EXTENSIONS, 0x00, 0x00, 0x02, 0x00, 0x00, // empty EE
+            HS_CERTIFICATE_REQUEST, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, // minimal CertReq
+        ];
+        flight384.extend_from_slice(&[HS_FINISHED, 0x00, 0x00, 48]);
+        flight384.extend_from_slice(&[0u8; 48]);
+
+        let rec384 =
+            encrypt_tls13_record_256(&k384, &iv384, 0, CONTENT_HANDSHAKE, &flight384).unwrap();
+        let err384 = decrypt_and_verify_server_handshake_384(
+            "example.com",
+            &hs2,
+            b"",
+            &[rec384],
+            &s_hs_384,
+        )
+        .unwrap_err();
+        assert!(
+            err384
+                .to_string()
+                .contains("HS_CERTIFICATE_REQUEST unsupported"),
+            "unexpected error for SHA-384 HS_CERTIFICATE_REQUEST: {err384}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "RFC 6066 DNS limit")]
+    fn client_hello_x25519_rejects_sni_over_255_bytes() {
+        let host_256 = "a".repeat(256);
+        let _ = build_client_hello_x25519(&host_256, &[1u8; 32], &[2u8; 32], &[3u8; 32], &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "RFC 6066 DNS limit")]
+    fn client_hello_pq_cnsa2_rejects_sni_over_255_bytes() {
+        let host_256 = "a".repeat(256);
+        let _ = build_client_hello_pq_cnsa2(
+            &host_256,
+            &[1u8; 32],
+            &[2u8; 32],
+            &[0x42u8; 1216],
+            &[3u8; 32],
+            &[],
+            true,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "MAX_TLS_PLAINTEXT")]
+    fn client_hello_rejects_record_over_max_tls_plaintext() {
+        let proto = [b'x'; 255];
+        let alpn: Vec<&[u8]> = vec![&proto; 70]; // 70 * 256 = 17920 > MAX_TLS_PLAINTEXT (16384)
+        let _ = build_client_hello_x25519("example.com", &[1u8; 32], &[2u8; 32], &[3u8; 32], &alpn);
     }
 }

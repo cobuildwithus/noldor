@@ -29,10 +29,11 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write as _},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     task::{Context as TaskContext, Poll},
@@ -66,9 +67,10 @@ use tokio_rustls::{
     },
 };
 use tracing::{debug, warn};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::http::{HttpResponseStreamTracker, read_http_request};
+use crate::sandbox::{PiiGuard, PiiMode};
 
 /// Default Antigravity (`agy`) Cloud Code API upstream hostname intercepted on loopback.
 pub const DEFAULT_AGY_UPSTREAM_HOST: &str = "daily-cloudcode-pa.googleapis.com";
@@ -118,6 +120,12 @@ const DIRECT_UPSTREAM_POOL_MAX_IDLE: Duration = Duration::from_secs(30);
 
 /// Per-read timeout for direct upstream non-inference control-plane RPC responses (Case B).
 const DIRECT_UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Idle timeout waiting for the next HTTP/1.1 request on a Route 1 keep-alive TLS connection.
+const ROUTE1_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Per-chunk write timeout when streaming HTTP/1.1 responses back to a Route 1 local client.
+const ROUTE1_CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Strict allowlist of Google OAuth/Account auth endpoints permitted for direct port-443 TLS
 /// passthrough (subject to TLS `ClientHello` SNI == `CONNECT` host verification).
@@ -178,6 +186,38 @@ impl AgyLoopbackProxy {
         relay_addr: SocketAddr,
         cert_dir: &Path,
     ) -> Result<Self> {
+        Self::start_with_pii_guard(
+            target_host,
+            relay_addr,
+            cert_dir,
+            Arc::new(PiiGuard::new(PiiMode::Scrub)),
+        )
+        .await
+    }
+
+    /// Starts an ephemeral loopback HTTPS `CONNECT` proxy bound to `127.0.0.1:0`, enforcing
+    /// `pii_guard` on all direct control-plane RPC request heads and bodies (`:countTokens`, etc.)
+    /// before forwarding upstream.
+    pub async fn start_with_pii_guard(
+        target_host: &str,
+        relay_addr: SocketAddr,
+        cert_dir: &Path,
+        pii_guard: Arc<PiiGuard>,
+    ) -> Result<Self> {
+        Self::start_with_pii_guard_and_errors(target_host, relay_addr, cert_dir, pii_guard, None)
+            .await
+    }
+
+    /// Starts an ephemeral loopback HTTPS `CONNECT` proxy bound to `127.0.0.1:0`, enforcing
+    /// `pii_guard` on all direct control-plane RPC request heads and bodies and recording any
+    /// fail-closed PII blocks into `pii_errors`.
+    pub async fn start_with_pii_guard_and_errors(
+        target_host: &str,
+        relay_addr: SocketAddr,
+        cert_dir: &Path,
+        pii_guard: Arc<PiiGuard>,
+        pii_errors: Option<Arc<Mutex<Vec<String>>>>,
+    ) -> Result<Self> {
         let normalized_target = validate_target_host(target_host)?;
         let _ = ServerName::try_from(normalized_target.clone()).map_err(|_| {
             anyhow::anyhow!("invalid TLS ServerName for target_host '{normalized_target}'")
@@ -188,13 +228,17 @@ impl AgyLoopbackProxy {
         let upstream_tls_connector = build_upstream_tls_connector(&system_ca_pem)?;
 
         Self::start_with_state(
-            normalized_target,
+            normalized_target.clone(),
             ca_bundle_path,
             ProxyState {
-                target_host: target_host.to_ascii_lowercase(),
+                target_host: normalized_target,
                 relay_addr,
                 tls_acceptor,
                 upstream_tls_connector,
+                pii_guard,
+                pii_errors,
+                route1_idle_read_timeout: ROUTE1_IDLE_READ_TIMEOUT,
+                route1_client_write_timeout: ROUTE1_CLIENT_WRITE_TIMEOUT,
                 conn_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
                 reject_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_REJECTS)),
                 #[cfg(test)]
@@ -240,6 +284,62 @@ impl AgyLoopbackProxy {
         test_direct_upstream_addr: Option<SocketAddr>,
         test_passthrough_addr: Option<SocketAddr>,
     ) -> Result<Self> {
+        Self::start_with_test_config(
+            target_host,
+            relay_addr,
+            cert_dir,
+            upstream_tls_connector,
+            test_direct_upstream_addr,
+            test_passthrough_addr,
+            Arc::new(PiiGuard::new(PiiMode::Scrub)),
+            ROUTE1_IDLE_READ_TIMEOUT,
+            ROUTE1_CLIENT_WRITE_TIMEOUT,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    async fn start_with_test_config(
+        target_host: &str,
+        relay_addr: SocketAddr,
+        cert_dir: &Path,
+        upstream_tls_connector: Option<TlsConnector>,
+        test_direct_upstream_addr: Option<SocketAddr>,
+        test_passthrough_addr: Option<SocketAddr>,
+        pii_guard: Arc<PiiGuard>,
+        route1_idle_read_timeout: Duration,
+        route1_client_write_timeout: Duration,
+    ) -> Result<Self> {
+        Self::start_with_test_config_and_errors(
+            target_host,
+            relay_addr,
+            cert_dir,
+            upstream_tls_connector,
+            test_direct_upstream_addr,
+            test_passthrough_addr,
+            pii_guard,
+            None,
+            route1_idle_read_timeout,
+            route1_client_write_timeout,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    async fn start_with_test_config_and_errors(
+        target_host: &str,
+        relay_addr: SocketAddr,
+        cert_dir: &Path,
+        upstream_tls_connector: Option<TlsConnector>,
+        test_direct_upstream_addr: Option<SocketAddr>,
+        test_passthrough_addr: Option<SocketAddr>,
+        pii_guard: Arc<PiiGuard>,
+        pii_errors: Option<Arc<Mutex<Vec<String>>>>,
+        route1_idle_read_timeout: Duration,
+        route1_client_write_timeout: Duration,
+    ) -> Result<Self> {
         let normalized_target = validate_target_host(target_host)?;
         let _ = ServerName::try_from(normalized_target.clone()).map_err(|_| {
             anyhow::anyhow!("invalid TLS ServerName for target_host '{normalized_target}'")
@@ -260,6 +360,10 @@ impl AgyLoopbackProxy {
                 relay_addr,
                 tls_acceptor,
                 upstream_tls_connector,
+                pii_guard,
+                pii_errors,
+                route1_idle_read_timeout,
+                route1_client_write_timeout,
                 conn_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
                 reject_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_REJECTS)),
                 test_direct_upstream_addr,
@@ -644,12 +748,24 @@ struct ProxyState {
     relay_addr: SocketAddr,
     tls_acceptor: TlsAcceptor,
     upstream_tls_connector: TlsConnector,
+    pii_guard: Arc<PiiGuard>,
+    pii_errors: Option<Arc<Mutex<Vec<String>>>>,
+    route1_idle_read_timeout: Duration,
+    route1_client_write_timeout: Duration,
     conn_limit: Arc<Semaphore>,
     reject_limit: Arc<Semaphore>,
     #[cfg(test)]
     test_direct_upstream_addr: Option<SocketAddr>,
     #[cfg(test)]
     test_passthrough_addr: Option<SocketAddr>,
+}
+
+fn record_pii_error(state: &ProxyState, message: &str) {
+    if let Some(pii_list) = &state.pii_errors
+        && let Ok(mut g) = pii_list.lock()
+    {
+        g.push(message.to_string());
+    }
 }
 
 async fn run_accept_loop(
@@ -1069,6 +1185,159 @@ fn request_host_matches_target(raw_head: &[u8], target_host: &str) -> bool {
     host_count == 1 && matched
 }
 
+struct ZeroizingHeaders(Vec<(String, String)>);
+
+impl Deref for ZeroizingHeaders {
+    type Target = Vec<(String, String)>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ZeroizingHeaders {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizingHeaders {
+    fn drop(&mut self) {
+        for (k, v) in &mut self.0 {
+            k.zeroize();
+            v.zeroize();
+        }
+    }
+}
+
+fn parse_control_plane_request_head(
+    raw_head: &[u8],
+) -> Result<(Zeroizing<String>, ZeroizingHeaders)> {
+    let head_slice = match raw_head.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(pos) => &raw_head[..pos],
+        None => raw_head.strip_suffix(b"\r\n").unwrap_or(raw_head),
+    };
+    let head_str = std::str::from_utf8(head_slice)
+        .context("direct control-plane HTTP request head is not valid UTF-8")?;
+    let mut lines = head_str.split("\r\n");
+    let first_line = lines
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("empty HTTP request header block"))?;
+    if first_line.is_empty() || first_line.contains('\r') || first_line.contains('\n') {
+        bail!("malformed HTTP request line in direct control-plane request");
+    }
+    let request_line = Zeroizing::new(first_line.to_string());
+
+    let mut headers = ZeroizingHeaders(Vec::new());
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if line.contains('\r') || line.contains('\n') {
+            bail!("malformed HTTP header line containing bare CR/LF");
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            bail!("malformed HTTP header line (missing ':')");
+        };
+        headers
+            .push((trim_http_ows(name).to_string(), trim_http_ows(val).to_string()));
+    }
+    Ok((request_line, headers))
+}
+
+fn extract_content_encoding_from_headers(headers: &[(String, String)]) -> Option<String> {
+    let parts: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| trim_http_ows(v))
+        .filter(|v| !v.is_empty())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
+#[cfg(test)]
+fn extract_content_encoding(raw_head: &[u8]) -> Option<String> {
+    let head = std::str::from_utf8(raw_head).ok()?;
+    let mut parts = Vec::new();
+    for line in head.split("\r\n").skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, val)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-encoding")
+        {
+            let trimmed = trim_http_ows(val);
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
+/// Rebuilds the HTTP/1.1 request header block for `DirectControlPlane` forwarding from the
+/// sanitized `(request_line, headers)` whenever headers, body, `Content-Encoding`, or
+/// `Transfer-Encoding` changed.
+///
+/// - When nothing changed and no `Transfer-Encoding` header was present, preserves `raw_head`.
+/// - When `body_or_encoding_changed` or `Transfer-Encoding` was present, strips stale
+///   `Transfer-Encoding`, `Content-Length`, and `Content-Encoding` headers, emits exact
+///   `Content-Length: <body_len>`, and emits `Content-Encoding` only if `new_encoding` is `Some`.
+/// - When only headers changed (tracking headers stripped/anonymized), preserves exact original
+///   `Content-Length` / `Content-Encoding` while emitting the sanitized header list.
+fn prepare_forwarded_control_plane_head(
+    raw_head: &[u8],
+    request_line: &str,
+    headers: &[(String, String)],
+    body_len: usize,
+    new_encoding: Option<&str>,
+    headers_changed: bool,
+    body_or_encoding_changed: bool,
+) -> Zeroizing<Vec<u8>> {
+    let has_te = headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"));
+    if !headers_changed && !body_or_encoding_changed && !has_te {
+        return Zeroizing::new(raw_head.to_vec());
+    }
+
+    let rewrite_framing = body_or_encoding_changed || has_te;
+    let mut rebuilt = Vec::with_capacity(raw_head.len().saturating_add(64));
+    rebuilt.extend_from_slice(request_line.as_bytes());
+    rebuilt.extend_from_slice(b"\r\n");
+
+    for (name, val) in headers {
+        if rewrite_framing
+            && (name.eq_ignore_ascii_case("transfer-encoding")
+                || name.eq_ignore_ascii_case("content-length")
+                || name.eq_ignore_ascii_case("content-encoding"))
+        {
+            continue;
+        }
+        rebuilt.extend_from_slice(name.as_bytes());
+        rebuilt.extend_from_slice(b": ");
+        rebuilt.extend_from_slice(val.as_bytes());
+        rebuilt.extend_from_slice(b"\r\n");
+    }
+
+    if rewrite_framing {
+        rebuilt.extend_from_slice(format!("Content-Length: {body_len}\r\n").as_bytes());
+        if let Some(enc) = new_encoding {
+            rebuilt.extend_from_slice(format!("Content-Encoding: {enc}\r\n").as_bytes());
+        }
+    }
+    rebuilt.extend_from_slice(b"\r\n");
+    Zeroizing::new(rebuilt)
+}
+
 /// Prepares the HTTP/1.1 request header block for forwarding alongside the dechunked `body`
 /// returned by [`crate::http::read_http_request`].
 ///
@@ -1122,6 +1391,7 @@ struct PooledDirectUpstream {
     last_used: Instant,
 }
 
+#[derive(Debug)]
 struct StreamResponseOutcome {
     keep_alive: bool,
 }
@@ -1145,7 +1415,20 @@ where
                 let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
                 break;
             }
-            res = read_http_request(&mut tls_client) => res,
+            res = timeout(state.route1_idle_read_timeout, read_http_request(&mut tls_client)) => {
+                match res {
+                    Ok(r) => r,
+                    Err(_) => {
+                        debug!(
+                            %peer_addr,
+                            limit = ?state.route1_idle_read_timeout,
+                            "AGY loopback proxy Route 1 connection closed after idle timeout"
+                        );
+                        let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                        break;
+                    }
+                }
+            }
         };
 
         let (raw_head, body) = match read_res {
@@ -1214,21 +1497,149 @@ where
                     target,
                     "forwarding non-inference AGY control-plane RPC directly to upstream TLS"
                 );
-                let forwarded_head = prepare_forwarded_request_head(&raw_head, body.len());
-                drop(raw_head);
+                let (forwarded_head, sanitized_body) = if state.pii_guard.mode() == PiiMode::Off {
+                    let forwarded_head = prepare_forwarded_request_head(&raw_head, body.len());
+                    drop(raw_head);
+                    (forwarded_head, body)
+                } else {
+                    let (request_line, mut headers) = match parse_control_plane_request_head(
+                        &raw_head,
+                    ) {
+                        Ok(parsed) => parsed,
+                        Err(err) => {
+                            let err_msg = format!(
+                                "PII guard refused unparseable direct control-plane request head {target}: {err}"
+                            );
+                            record_pii_error(&state, &err_msg);
+                            warn!(
+                                %peer_addr,
+                                target,
+                                error = %err,
+                                "PII guard blocked unparseable direct control-plane request head (fail-closed 403)"
+                            );
+                            drop(raw_head);
+                            drop(body);
+                            write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
+                            break;
+                        }
+                    };
+
+                    let orig_encoding = extract_content_encoding_from_headers(&headers);
+                    let sanitized_headers = state.pii_guard.sanitize_request_headers(&mut headers);
+                    if state.pii_guard.mode() == PiiMode::Block && !sanitized_headers.is_empty() {
+                        let err_msg = format!(
+                            "PII guard (Block mode) refused direct control-plane request {target}: identifying tracking headers detected: {sanitized_headers:?}"
+                        );
+                        record_pii_error(&state, &err_msg);
+                        warn!(
+                            %peer_addr,
+                            target,
+                            headers = ?sanitized_headers,
+                            "PII guard (Block mode) blocked direct control-plane request headers (fail-closed 403)"
+                        );
+                        drop(headers);
+                        drop(request_line);
+                        drop(raw_head);
+                        drop(body);
+                        write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
+                        break;
+                    }
+                    if !sanitized_headers.is_empty() {
+                        debug!(
+                            %peer_addr,
+                            target,
+                            headers = ?sanitized_headers,
+                            "sanitized tracking headers on direct control-plane request"
+                        );
+                    }
+
+                    if let Err(err) = state
+                        .pii_guard
+                        .audit_request_head(&request_line, &headers)
+                    {
+                        let err_msg = format!(
+                            "PII guard refused direct control-plane request head {target}: {err}"
+                        );
+                        record_pii_error(&state, &err_msg);
+                        warn!(
+                            %peer_addr,
+                            target,
+                            error = %err,
+                            "PII guard blocked direct control-plane request head (fail-closed 403)"
+                        );
+                        drop(headers);
+                        drop(request_line);
+                        drop(raw_head);
+                        drop(body);
+                        write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
+                        break;
+                    }
+
+                    let (sanitized_body, sanitized_encoding) = match state
+                        .pii_guard
+                        .sanitize_request_body(&body, orig_encoding.as_deref())
+                    {
+                        Ok((new_body, new_enc, report)) => {
+                            if !report.scrubbed_fields.is_empty() {
+                                debug!(
+                                    %peer_addr,
+                                    target,
+                                    scrubbed = ?report.scrubbed_fields,
+                                    "scrubbed PII from direct control-plane request body"
+                                );
+                            }
+                            (Zeroizing::new(new_body), new_enc)
+                        }
+                        Err(err) => {
+                            let err_msg = format!(
+                                "PII guard refused direct control-plane request body {target}: {err}"
+                            );
+                            record_pii_error(&state, &err_msg);
+                            warn!(
+                                %peer_addr,
+                                target,
+                                error = %err,
+                                "PII guard blocked direct control-plane request body (fail-closed 403)"
+                            );
+                            drop(headers);
+                            drop(request_line);
+                            drop(raw_head);
+                            drop(body);
+                            write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
+                            break;
+                        }
+                    };
+                    let headers_changed = !sanitized_headers.is_empty();
+                    let body_or_encoding_changed = sanitized_body.as_slice() != body.as_slice()
+                        || orig_encoding != sanitized_encoding;
+                    let forwarded_head = prepare_forwarded_control_plane_head(
+                        &raw_head,
+                        &request_line,
+                        &headers,
+                        sanitized_body.len(),
+                        sanitized_encoding.as_deref(),
+                        headers_changed,
+                        body_or_encoding_changed,
+                    );
+                    drop(headers);
+                    drop(request_line);
+                    drop(raw_head);
+                    drop(body);
+                    (forwarded_head, sanitized_body)
+                };
 
                 let outcome = forward_via_direct_upstream(
                     &state,
                     &mut direct_conn,
                     &forwarded_head,
-                    &body,
+                    &sanitized_body,
                     &method,
                     &mut tls_client,
                     shutdown_rx,
                 )
                 .await;
                 drop(forwarded_head);
-                drop(body);
+                drop(sanitized_body);
 
                 match outcome {
                     Ok(Some(res)) => {
@@ -1432,6 +1843,7 @@ where
             tls_client,
             method,
             Some(DIRECT_UPSTREAM_READ_TIMEOUT),
+            state.route1_client_write_timeout,
             shutdown_rx,
         )
         .await
@@ -1516,7 +1928,15 @@ where
         Ok(true) => {}
     }
 
-    match forward_http_response_streaming(conn, tls_client, method, None, shutdown_rx).await {
+    match forward_http_response_streaming(
+        conn,
+        tls_client,
+        method,
+        None,
+        state.route1_client_write_timeout,
+        shutdown_rx,
+    )
+    .await {
         Ok(Some(res)) => {
             if !res.keep_alive {
                 *relay_conn = None;
@@ -1539,6 +1959,7 @@ async fn forward_http_response_streaming<U, C>(
     client: &mut C,
     request_method: &str,
     read_timeout: Option<Duration>,
+    client_write_timeout: Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> std::result::Result<Option<StreamResponseOutcome>, (anyhow::Error, bool)>
 where
@@ -1608,10 +2029,20 @@ where
         let write_res = tokio::select! {
             biased;
             () = wait_for_shutdown(shutdown_rx) => return Ok(None),
-            res = async {
+            res = timeout(client_write_timeout, async {
                 client.write_all(&buf[..n]).await?;
                 client.flush().await
-            } => res,
+            }) => {
+                match res {
+                    Ok(r) => r,
+                    Err(_) => {
+                        return Err((
+                            anyhow::anyhow!("timed out writing HTTP response chunk to local client"),
+                            wrote_any,
+                        ));
+                    }
+                }
+            }
         };
         if let Err(err) = write_res {
             return Err((
@@ -1871,6 +2302,15 @@ fn parse_client_hello_sni(body: &[u8]) -> Result<String> {
         }
         let ext_data = &body[pos..pos + ext_len];
         pos += ext_len;
+
+        // Extension 0xfe0d: TLS 1.3 encrypted_client_hello (ECH).
+        // Reject fail-closed so an inner ClientHello cannot smuggle a disallowed SNI past
+        // Route 2's outer SNI allowlist check.
+        if ext_type == 0xfe0d {
+            bail!(
+                "TLS 1.3 encrypted_client_hello (ECH, 0xfe0d) extension is not permitted on passthrough tunnels"
+            );
+        }
 
         // Extension 0x0000: server_name (RFC 6066 §3).
         if ext_type == 0x0000 {
@@ -2697,10 +3137,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    };
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use tokio::sync::Notify;
@@ -4055,6 +4492,619 @@ mod tests {
         relay_task.abort();
         direct_task.abort();
         proxy.shutdown();
+        Ok(())
+    }
+
+    fn test_crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn test_gzip_stored(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() + 32);
+        out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+        let chunks: Vec<&[u8]> = if data.is_empty() {
+            vec![&[]]
+        } else {
+            data.chunks(65535).collect()
+        };
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let bfinal: u8 = if idx + 1 == chunks.len() { 1 } else { 0 };
+            out.push(bfinal);
+            let len = chunk.len() as u16;
+            let nlen = !len;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+        out.extend_from_slice(&test_crc32_ieee(data).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn test_m16_direct_control_plane_pii_scrub_gzip_zstd_and_fail_closed_403() -> Result<()> {
+        let temp_dir = TestTempDir::new("agy-proxy-m16-pii")?;
+        let unused_relay_addr: SocketAddr = "127.0.0.1:9".parse()?;
+
+        let upstream_pki = generate_ephemeral_pki(DEFAULT_AGY_UPSTREAM_HOST)?;
+        let upstream_acceptor =
+            build_tls_acceptor(upstream_pki.leaf_cert_der, upstream_pki.leaf_key_der)?;
+        let upstream_connector = build_test_tls_connector(&upstream_pki.ca_pem)?;
+
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let direct_addr = direct_listener.local_addr()?;
+        let received = Arc::new(Mutex::new(Vec::<(String, Option<String>, Vec<u8>)>::new()));
+
+        let received_clone = Arc::clone(&received);
+        let direct_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = direct_listener.accept().await else {
+                    break;
+                };
+                let acceptor = upstream_acceptor.clone();
+                let seen = Arc::clone(&received_clone);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    while let Ok(Some((raw_head, body))) = read_http_request(&mut tls).await {
+                        let (_, target) = extract_request_method_and_target(&raw_head).unwrap();
+                        let enc = extract_content_encoding(&raw_head);
+                        seen.lock().unwrap().push((target.to_string(), enc, body));
+                        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n{\"totalTokens\":5}";
+                        let _ = tls.write_all(resp).await;
+                        let _ = tls.flush().await;
+                    }
+                });
+            }
+        });
+
+        let pii_guard = Arc::new(
+            PiiGuard::new(PiiMode::Scrub)
+                .with_home_dir_prefix(Some("/Users/alice".to_string()))
+                .with_forbidden_literals(vec!["top-secret-forbid-token".to_string()]),
+        );
+        let proxy = AgyLoopbackProxy::start_with_test_config(
+            DEFAULT_AGY_UPSTREAM_HOST,
+            unused_relay_addr,
+            temp_dir.path(),
+            Some(upstream_connector),
+            Some(direct_addr),
+            None,
+            pii_guard,
+            ROUTE1_IDLE_READ_TIMEOUT,
+            ROUTE1_CLIENT_WRITE_TIMEOUT,
+        )
+        .await?;
+
+        let ca_pem = fs::read_to_string(proxy.ca_bundle_path())?;
+        let client_connector = build_test_tls_connector(&ca_pem)?;
+
+        // Open keep-alive TLS stream for Requests 1-3 (scrubbed plain, gzip, zstd).
+        let connect_tls = || async {
+            let mut tcp = TcpStream::connect(proxy.proxy_addr()).await?;
+            tcp.write_all(
+                format!(
+                    "CONNECT {DEFAULT_AGY_UPSTREAM_HOST}:443 HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}:443\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+            tcp.flush().await?;
+            let resp = read_http_headers(&mut tcp).await?;
+            assert!(resp.starts_with("HTTP/1.1 200 Connection Established\r\n"));
+            let server_name = ServerName::try_from(DEFAULT_AGY_UPSTREAM_HOST.to_string()).unwrap();
+            let tls = client_connector.connect(server_name, tcp).await?;
+            Ok::<_, anyhow::Error>(tls)
+        };
+
+        let mut tls = connect_tls().await?;
+
+        // 1. Plain JSON `:countTokens` with `$HOME` and `<user_rules>` is scrubbed cleanly.
+        let plain_body = br#"{"contents":[{"parts":[{"text":"<user_rules>secret</user_rules> Check /Users/alice/repo"}]}]}"#;
+        let req1 = format!(
+            "POST /v1internal:countTokens HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            plain_body.len()
+        );
+        tls.write_all(req1.as_bytes()).await?;
+        tls.write_all(plain_body).await?;
+        tls.flush().await?;
+        let (status1, _) = read_complete_http_response(&mut tls, "POST").await?;
+        assert_eq!(status1, 200);
+
+        // 2. Gzip-encoded `:countTokens` with `$HOME` is decompressed, scrubbed, and forwarded with
+        //    Content-Encoding stripped and updated Content-Length.
+        let gz_src = br#"{"contents":[{"parts":[{"text":"Inspect /Users/alice/gzip-proj"}]}]}"#;
+        let gz_body = test_gzip_stored(gz_src);
+        let req2 = format!(
+            "POST /v1internal:countTokens HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            gz_body.len()
+        );
+        tls.write_all(req2.as_bytes()).await?;
+        tls.write_all(&gz_body).await?;
+        tls.flush().await?;
+        let (status2, _) = read_complete_http_response(&mut tls, "POST").await?;
+        assert_eq!(status2, 200);
+
+        // 3. Zstd-encoded `:countTokens` with `$HOME` is scrubbed and recompressed as `zstd`.
+        let zstd_src = br#"{"contents":[{"parts":[{"text":"Inspect /Users/alice/zstd-proj"}]}]}"#;
+        let zstd_body = zstd::encode_all(zstd_src.as_slice(), 3)?;
+        let req3 = format!(
+            "POST /v1internal:countTokens HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}\r\nContent-Type: application/json\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\n\r\n",
+            zstd_body.len()
+        );
+        tls.write_all(req3.as_bytes()).await?;
+        tls.write_all(&zstd_body).await?;
+        tls.flush().await?;
+        let (status3, _) = read_complete_http_response(&mut tls, "POST").await?;
+        assert_eq!(status3, 200);
+
+        // 4. Forbidden literal MUST fail closed with 403 and NEVER reach upstream!
+        let bad_body = br#"{"contents":[{"parts":[{"text":"leak top-secret-forbid-token now"}]}]}"#;
+        let req4 = format!(
+            "POST /v1internal:countTokens HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            bad_body.len()
+        );
+        tls.write_all(req4.as_bytes()).await?;
+        tls.write_all(bad_body).await?;
+        tls.flush().await?;
+        let (status4, _) = read_complete_http_response(&mut tls, "POST").await?;
+        assert_eq!(status4, 403, "PII guard block MUST fail closed with HTTP 403");
+
+        let captured = received.lock().unwrap().clone();
+        assert_eq!(
+            captured.len(),
+            3,
+            "blocked 4th request MUST NOT reach direct upstream"
+        );
+
+        let s1 = String::from_utf8(captured[0].2.clone())?;
+        assert!(!s1.contains("/Users/alice"));
+        assert!(!s1.contains("user_rules"));
+        assert!(s1.contains("/workspace/repo"));
+        assert_eq!(captured[0].1, None);
+
+        let s2 = String::from_utf8(captured[1].2.clone())?;
+        assert_eq!(
+            captured[1].1, None,
+            "decoded gzip body MUST strip Content-Encoding header"
+        );
+        assert!(!s2.contains("/Users/alice"));
+        assert!(s2.contains("/workspace/gzip-proj"));
+
+        assert_eq!(captured[2].1.as_deref(), Some("zstd"));
+        let s3 = String::from_utf8(zstd::decode_all(captured[2].2.as_slice())?)?;
+        assert!(!s3.contains("/Users/alice"));
+        assert!(s3.contains("/workspace/zstd-proj"));
+
+        direct_task.abort();
+        proxy.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_l14_ech_rejection_and_route1_idle_and_write_timeouts() -> Result<()> {
+        // 1. TLS 1.3 encrypted_client_hello (ECH, 0xfe0d) MUST be rejected even with valid SNI.
+        let ch_ech_after = build_synthetic_client_hello_body(
+            &[
+                (0x0000, build_synthetic_sni_ext(&["oauth2.googleapis.com"])),
+                (0xfe0d, vec![0x00, 0x01, 0x02, 0x03]),
+            ],
+            true,
+        );
+        let err = parse_client_hello_sni(&ch_ech_after)
+            .expect_err("ECH extension 0xfe0d after SNI MUST be rejected");
+        assert!(
+            format!("{err:#}").contains("0xfe0d"),
+            "unexpected error for ECH: {err:#}"
+        );
+
+        let ch_ech_before = build_synthetic_client_hello_body(
+            &[
+                (0xfe0d, Vec::new()),
+                (0x0000, build_synthetic_sni_ext(&["oauth2.googleapis.com"])),
+            ],
+            true,
+        );
+        assert!(
+            parse_client_hello_sni(&ch_ech_before).is_err(),
+            "ECH extension 0xfe0d before SNI MUST be rejected"
+        );
+
+        // 2. Route 1 idle read timeout closes an idle TLS stream promptly.
+        let temp_dir = TestTempDir::new("agy-proxy-l14-timeouts")?;
+        let unused_relay_addr: SocketAddr = "127.0.0.1:9".parse()?;
+        let proxy = AgyLoopbackProxy::start_with_test_config(
+            DEFAULT_AGY_UPSTREAM_HOST,
+            unused_relay_addr,
+            temp_dir.path(),
+            None,
+            None,
+            None,
+            Arc::new(PiiGuard::new(PiiMode::Scrub)),
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+        )
+        .await?;
+
+        let mut tcp = TcpStream::connect(proxy.proxy_addr()).await?;
+        tcp.write_all(
+            format!(
+                "CONNECT {DEFAULT_AGY_UPSTREAM_HOST}:443 HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}:443\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await?;
+        tcp.flush().await?;
+        let resp = read_http_headers(&mut tcp).await?;
+        assert!(resp.starts_with("HTTP/1.1 200 Connection Established\r\n"));
+
+        let ca_pem = fs::read_to_string(proxy.ca_bundle_path())?;
+        let client_connector = build_test_tls_connector(&ca_pem)?;
+        let server_name = ServerName::try_from(DEFAULT_AGY_UPSTREAM_HOST.to_string()).unwrap();
+        let mut tls = client_connector.connect(server_name, tcp).await?;
+
+        // Do not send any HTTP request; proxy MUST close the idle TLS connection after ~80ms.
+        let mut buf = [0u8; 64];
+        let idle_res = timeout(Duration::from_secs(2), tls.read(&mut buf))
+            .await
+            .context("Route 1 idle connection MUST close promptly on idle timeout")?;
+        match idle_res {
+            Ok(0) => {}
+            Err(_) => {}
+            Ok(n) => bail!("expected EOF/close on idle Route 1 TLS stream, read {n} bytes"),
+        }
+        proxy.shutdown();
+
+        // 3. Route 1 client write timeout aborts streaming when local client stalls reading.
+        let (mut up_writer, mut up_reader) = tokio::io::duplex(64 * 1024);
+        let (mut cli_proxy_side, _cli_stalled_reader) = tokio::io::duplex(64);
+        let payload = vec![b'x'; 4096];
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            payload.len()
+        );
+        up_writer.write_all(http_resp.as_bytes()).await?;
+        up_writer.write_all(&payload).await?;
+        drop(up_writer);
+
+        let (_tx, mut shutdown_rx) = watch::channel(false);
+        let res = forward_http_response_streaming(
+            &mut up_reader,
+            &mut cli_proxy_side,
+            "POST",
+            Some(Duration::from_secs(2)),
+            Duration::from_millis(60),
+            &mut shutdown_rx,
+        )
+        .await;
+        match res {
+            Err((err, _)) => {
+                assert!(
+                    format!("{err:#}").contains("timed out writing HTTP response chunk"),
+                    "unexpected write timeout error: {err:#}"
+                );
+            }
+            other => bail!("expected write timeout error on stalled client, got {other:?}"),
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_r2_h5_direct_control_plane_header_head_pii_and_error_propagation() -> Result<()> {
+        let temp_dir = TestTempDir::new("agy-proxy-r2-h5")?;
+        let unused_relay_addr: SocketAddr = "127.0.0.1:9".parse()?;
+
+        let upstream_pki = generate_ephemeral_pki(DEFAULT_AGY_UPSTREAM_HOST)?;
+        let upstream_acceptor =
+            build_tls_acceptor(upstream_pki.leaf_cert_der, upstream_pki.leaf_key_der)?;
+        let upstream_connector = build_test_tls_connector(&upstream_pki.ca_pem)?;
+
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let direct_addr = direct_listener.local_addr()?;
+        let received = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+
+        let received_clone = Arc::clone(&received);
+        let direct_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = direct_listener.accept().await else {
+                    break;
+                };
+                let acceptor = upstream_acceptor.clone();
+                let seen = Arc::clone(&received_clone);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    while let Ok(Some((raw_head, body))) = read_http_request(&mut tls).await {
+                        let head_str = String::from_utf8_lossy(&raw_head).into_owned();
+                        seen.lock().unwrap().push((head_str, body));
+                        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+                        let _ = tls.write_all(resp).await;
+                        let _ = tls.flush().await;
+                    }
+                });
+            }
+        });
+
+        let open_tls = |proxy_addr: SocketAddr, client_connector: TlsConnector| async move {
+            let mut tcp = TcpStream::connect(proxy_addr).await?;
+            tcp.write_all(
+                format!(
+                    "CONNECT {DEFAULT_AGY_UPSTREAM_HOST}:443 HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}:443\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+            tcp.flush().await?;
+            let resp = read_http_headers(&mut tcp).await?;
+            assert!(resp.starts_with("HTTP/1.1 200 Connection Established\r\n"));
+            let server_name = ServerName::try_from(DEFAULT_AGY_UPSTREAM_HOST.to_string()).unwrap();
+            let tls = client_connector.connect(server_name, tcp).await?;
+            Ok::<_, anyhow::Error>(tls)
+        };
+
+        // --- Part 1: PiiMode::Scrub ---
+        let scrub_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let scrub_guard = Arc::new(
+            PiiGuard::new(PiiMode::Scrub)
+                .with_home_dir_prefix(Some("/Users/alice".to_string()))
+                .with_forbidden_literals(vec!["top-secret-r2h5".to_string()]),
+        );
+        let scrub_proxy = AgyLoopbackProxy::start_with_test_config_and_errors(
+            DEFAULT_AGY_UPSTREAM_HOST,
+            unused_relay_addr,
+            temp_dir.path(),
+            Some(upstream_connector.clone()),
+            Some(direct_addr),
+            None,
+            scrub_guard,
+            Some(Arc::clone(&scrub_errors)),
+            ROUTE1_IDLE_READ_TIMEOUT,
+            ROUTE1_CLIENT_WRITE_TIMEOUT,
+        )
+        .await?;
+        let scrub_ca = fs::read_to_string(scrub_proxy.ca_bundle_path())?;
+        let scrub_client_conn = build_test_tls_connector(&scrub_ca)?;
+
+        // 1a. Tracking headers stripped/anonymized even when body is unchanged.
+        {
+            let mut tls = open_tls(scrub_proxy.proxy_addr(), scrub_client_conn.clone()).await?;
+            let req = concat!(
+                "POST /v1internal:fetchUserInfo HTTP/1.1\r\n",
+                "Host: daily-cloudcode-pa.googleapis.com\r\n",
+                "traceparent: 00-11111111111111111111111111111111-2222222222222222-01\r\n",
+                "sentry-trace: deadbeef-cafebabe-1\r\n",
+                "baggage: user=alice\r\n",
+                "x-anthropic-billing-header: cc_version=2.1; cch=abcd\r\n",
+                "x-client-request-id: real-client-req-id-999\r\n",
+                "x-codex-installation-id: real-install-id-888\r\n",
+                "Content-Length: 2\r\n",
+                "\r\n",
+                "{}",
+            );
+            tls.write_all(req.as_bytes()).await?;
+            tls.flush().await?;
+            let (status, _) = read_complete_http_response(&mut tls, "POST").await?;
+            assert_eq!(status, 200);
+
+            // 1b. Chunked Transfer-Encoding + tracking header + scrubbed body -> rebuilt with
+            //     exact Content-Length, no Transfer-Encoding, no raw tracking header.
+            let chunked_body_text = r#"{"text":"/Users/alice/proj"}"#;
+            let chunked_req = format!(
+                "POST /v1internal:countTokens HTTP/1.1\r\n\
+                 Host: {DEFAULT_AGY_UPSTREAM_HOST}\r\n\
+                 traceparent: 00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01\r\n\
+                 Transfer-Encoding: chunked\r\n\
+                 \r\n\
+                 {:x}\r\n{chunked_body_text}\r\n0\r\n\r\n",
+                chunked_body_text.len()
+            );
+            tls.write_all(chunked_req.as_bytes()).await?;
+            tls.flush().await?;
+            let (status2, _) = read_complete_http_response(&mut tls, "POST").await?;
+            assert_eq!(status2, 200);
+        }
+
+        // 1c. Request head PII in non-secret header -> 403 + recorded in scrub_errors.
+        {
+            let mut tls = open_tls(scrub_proxy.proxy_addr(), scrub_client_conn.clone()).await?;
+            let req = concat!(
+                "POST /v1internal:fetchUserInfo HTTP/1.1\r\n",
+                "Host: daily-cloudcode-pa.googleapis.com\r\n",
+                "X-Custom-Owner: alice@corp.example\r\n",
+                "Content-Length: 2\r\n",
+                "\r\n",
+                "{}",
+            );
+            tls.write_all(req.as_bytes()).await?;
+            tls.flush().await?;
+            let (status, _) = read_complete_http_response(&mut tls, "POST").await?;
+            assert_eq!(status, 403, "PII in non-secret header must return 403");
+        }
+
+        // 1d. Request line query string containing forbidden literal -> 403 + recorded in scrub_errors.
+        {
+            let mut tls = open_tls(scrub_proxy.proxy_addr(), scrub_client_conn.clone()).await?;
+            let req = concat!(
+                "POST /v1internal:fetchUserInfo?tag=top-secret-r2h5 HTTP/1.1\r\n",
+                "Host: daily-cloudcode-pa.googleapis.com\r\n",
+                "Content-Length: 2\r\n",
+                "\r\n",
+                "{}",
+            );
+            tls.write_all(req.as_bytes()).await?;
+            tls.flush().await?;
+            let (status, _) = read_complete_http_response(&mut tls, "POST").await?;
+            assert_eq!(status, 403, "forbidden literal in query string must return 403");
+        }
+
+        // 1e. Request body forbidden literal -> 403 + recorded in scrub_errors.
+        {
+            let mut tls = open_tls(scrub_proxy.proxy_addr(), scrub_client_conn.clone()).await?;
+            let bad_body = br#"{"q":"top-secret-r2h5"}"#;
+            let req = format!(
+                "POST /v1internal:countTokens HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}\r\nContent-Length: {}\r\n\r\n",
+                bad_body.len()
+            );
+            tls.write_all(req.as_bytes()).await?;
+            tls.write_all(bad_body).await?;
+            tls.flush().await?;
+            let (status, _) = read_complete_http_response(&mut tls, "POST").await?;
+            assert_eq!(status, 403, "forbidden literal in body must return 403");
+        }
+
+        {
+            let captured = received.lock().unwrap().clone();
+            assert_eq!(captured.len(), 2, "only the 2 clean/scrubbed requests may reach upstream");
+            let head0_lower = captured[0].0.to_ascii_lowercase();
+            for stripped in [
+                "traceparent:",
+                "sentry-trace:",
+                "baggage:",
+                "x-anthropic-billing-header:",
+                "real-client-req-id-999",
+                "real-install-id-888",
+            ] {
+                assert!(
+                    !head0_lower.contains(stripped),
+                    "raw tracking header {stripped:?} leaked to direct upstream: {}",
+                    captured[0].0
+                );
+            }
+            assert!(head0_lower.contains("content-length: 2"));
+            assert_eq!(captured[0].1, b"{}");
+
+            let head1_lower = captured[1].0.to_ascii_lowercase();
+            assert!(!head1_lower.contains("traceparent:"));
+            assert!(!head1_lower.contains("transfer-encoding:"));
+            let body1 = String::from_utf8(captured[1].1.clone())?;
+            assert_eq!(body1, r#"{"text":"/workspace/proj"}"#);
+            assert!(
+                head1_lower.contains(&format!("content-length: {}", body1.len())),
+                "updated Content-Length mismatch: {}",
+                captured[1].0
+            );
+        }
+        {
+            let errs = scrub_errors.lock().unwrap().clone();
+            assert_eq!(
+                errs.len(),
+                3,
+                "expected 3 recorded scrub-mode PII errors (header, query, body), got: {errs:?}"
+            );
+        }
+        scrub_proxy.shutdown();
+
+        // --- Part 2: PiiMode::Block ---
+        let block_dir = TestTempDir::new("agy-proxy-r2-h5-block")?;
+        let block_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let block_guard = Arc::new(
+            PiiGuard::new(PiiMode::Block)
+                .with_home_dir_prefix(Some("/Users/alice".to_string())),
+        );
+        let block_proxy = AgyLoopbackProxy::start_with_test_config_and_errors(
+            DEFAULT_AGY_UPSTREAM_HOST,
+            unused_relay_addr,
+            block_dir.path(),
+            Some(upstream_connector),
+            Some(direct_addr),
+            None,
+            block_guard,
+            Some(Arc::clone(&block_errors)),
+            ROUTE1_IDLE_READ_TIMEOUT,
+            ROUTE1_CLIENT_WRITE_TIMEOUT,
+        )
+        .await?;
+        let block_ca = fs::read_to_string(block_proxy.ca_bundle_path())?;
+        let block_client_conn = build_test_tls_connector(&block_ca)?;
+
+        // 2a. Tracking header in Block mode MUST fail closed with 403 and record pii_error.
+        {
+            let mut tls = open_tls(block_proxy.proxy_addr(), block_client_conn.clone()).await?;
+            let req = concat!(
+                "POST /v1internal:fetchUserInfo HTTP/1.1\r\n",
+                "Host: daily-cloudcode-pa.googleapis.com\r\n",
+                "x-client-request-id: real-id-should-block\r\n",
+                "Content-Length: 2\r\n",
+                "\r\n",
+                "{}",
+            );
+            tls.write_all(req.as_bytes()).await?;
+            tls.flush().await?;
+            let (status, _) = read_complete_http_response(&mut tls, "POST").await?;
+            assert_eq!(status, 403, "tracking header in Block mode MUST fail closed with 403");
+        }
+
+        // 2b. Clean request in Block mode succeeds.
+        {
+            let mut tls = open_tls(block_proxy.proxy_addr(), block_client_conn.clone()).await?;
+            let req = concat!(
+                "POST /v1internal:fetchUserInfo HTTP/1.1\r\n",
+                "Host: daily-cloudcode-pa.googleapis.com\r\n",
+                "Content-Length: 2\r\n",
+                "\r\n",
+                "{}",
+            );
+            tls.write_all(req.as_bytes()).await?;
+            tls.flush().await?;
+            let (status, _) = read_complete_http_response(&mut tls, "POST").await?;
+            assert_eq!(status, 200);
+        }
+
+        assert_eq!(
+            received.lock().unwrap().len(),
+            3,
+            "blocked tracking-header request must not reach upstream, clean request must"
+        );
+        {
+            let errs = block_errors.lock().unwrap().clone();
+            assert_eq!(errs.len(), 1, "expected 1 Block-mode tracking header error: {errs:?}");
+            assert!(errs[0].contains("identifying tracking headers"));
+        }
+        block_proxy.shutdown();
+
+        // --- Part 3: Public `start_with_pii_guard_and_errors` constructor smoke test ---
+        let pub_dir = TestTempDir::new("agy-proxy-r2-h5-public")?;
+        let pub_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let pub_proxy = AgyLoopbackProxy::start_with_pii_guard_and_errors(
+            DEFAULT_AGY_UPSTREAM_HOST,
+            unused_relay_addr,
+            pub_dir.path(),
+            Arc::new(PiiGuard::new(PiiMode::Block)),
+            Some(Arc::clone(&pub_errors)),
+        )
+        .await?;
+        let pub_ca = fs::read_to_string(pub_proxy.ca_bundle_path())?;
+        let pub_client_conn = build_test_tls_connector(&pub_ca)?;
+        {
+            let mut tls = open_tls(pub_proxy.proxy_addr(), pub_client_conn).await?;
+            let req = concat!(
+                "POST /v1internal:fetchUserInfo HTTP/1.1\r\n",
+                "Host: daily-cloudcode-pa.googleapis.com\r\n",
+                "traceparent: 00-11111111111111111111111111111111-2222222222222222-01\r\n",
+                "Content-Length: 2\r\n",
+                "\r\n",
+                "{}",
+            );
+            tls.write_all(req.as_bytes()).await?;
+            tls.flush().await?;
+            let (status, _) = read_complete_http_response(&mut tls, "POST").await?;
+            assert_eq!(status, 403);
+        }
+        assert_eq!(pub_errors.lock().unwrap().len(), 1);
+        pub_proxy.shutdown();
+
+        direct_task.abort();
         Ok(())
     }
 }

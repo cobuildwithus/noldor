@@ -41,17 +41,16 @@
 use std::{
     array::from_fn,
     collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
-    io::Write as _,
+    fs,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(all(test, unix))]
+use std::os::unix::fs::PermissionsExt as _;
 
 use anyhow::{Context as AnyhowContext, Result, anyhow, bail};
 use hmac::{Hmac, Mac as HmacMac};
@@ -85,11 +84,23 @@ const MAX_SLICE_B64_LEN: usize = 128;
 /// Maximum extracted user ID length in bytes.
 const MAX_UID_VAL_LEN: usize = 64;
 
+/// Maximum permitted serialized on-disk size for a [`TaskNullifierRegistry`] JSON file (32 MiB).
+const MAX_NULLIFIER_DB_FILE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum permitted distinct `task_id` keys in a [`TaskNullifierRegistry`] (anti-DoS cap).
+const MAX_NULLIFIER_TASKS: usize = 50_000;
+/// Maximum permitted total `(task_id, account_nullifier_sha384)` entries in a
+/// [`TaskNullifierRegistry`] (anti-DoS cap aligned with compact JSON & `MAX_NULLIFIER_DB_FILE_BYTES`).
+const MAX_NULLIFIER_TOTAL_ENTRIES: usize = 250_000;
+/// Maximum permitted distinct tasks recorded under any single `account_nullifier_sha384`
+/// (prevents a single Sybil account from exhausting global registry capacity for all other users).
+const MAX_NULLIFIER_TASKS_PER_ACCOUNT: usize = 2_048;
+
 const EPOCH_KEY_DOMAIN: &[u8] = b"noldor/nullifier-epoch-key/v1\0";
 const SALT_DOMAIN: &[u8] = b"noldor/nullifier-salt/v1";
 const RAM_NULLIFIER_DOMAIN: &[u8] = b"noldor/nullifier/v1\0";
 const QS2_NULLIFIER_DOMAIN: &[u8] = b"noldor/nullifier-qs2/v1\0";
 
+#[cfg(test)]
 static REGISTRY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // ============================================================================
@@ -1372,14 +1383,135 @@ pub trait NullifierStore: Send + Sync {
 
     /// Checks whether `(task_id, account_nullifier_sha384)` is already present without inserting.
     fn contains(&self, task_id: &str, account_nullifier_sha384: &str) -> Result<bool>;
+
+    /// Read-only pre-flight check verifying whether inserting `(task_id, account_nullifier_sha384)`
+    /// fits within global and per-account capacity limits without mutating state.
+    fn check_capacity_for_new_entry(
+        &self,
+        _task_id: &str,
+        _account_nullifier_sha384: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+struct RegistryState {
+    entries: BTreeMap<String, BTreeSet<String>>,
+    total_entries: usize,
+    account_task_counts: BTreeMap<String, usize>,
+}
+
+/// Computes the sidecar lock file path (`<db>.lock`) paired with a persistent registry file.
+#[cfg(unix)]
+fn sidecar_lock_path(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// Acquires an exclusive non-blocking `flock(LOCK_EX | LOCK_NB)` on `<db>.lock`
+/// (`O_CREAT | O_RDWR | O_NOFOLLOW`, `0o600`), failing closed if another process holds the lock.
+#[cfg(unix)]
+fn acquire_registry_flock(db_path: &Path) -> Result<fs::File> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let lock_path = sidecar_lock_path(db_path);
+    match fs::symlink_metadata(&lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "TaskNullifierRegistry: refusing to open lock symlink at {}",
+                    lock_path.display()
+                );
+            }
+            if !meta.file_type().is_file() {
+                bail!(
+                    "TaskNullifierRegistry: lock path is not a regular file: {}",
+                    lock_path.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "stat TaskNullifierRegistry lock file at {}",
+                    lock_path.display()
+                )
+            });
+        }
+    }
+
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .with_context(|| {
+            format!(
+                "open TaskNullifierRegistry lock file at {}",
+                lock_path.display()
+            )
+        })?;
+    let meta = lock_file.metadata().with_context(|| {
+        format!(
+            "fstat TaskNullifierRegistry lock file at {}",
+            lock_path.display()
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "TaskNullifierRegistry: lock file is not a regular file: {}",
+            lock_path.display()
+        );
+    }
+    lock_file
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| {
+            format!(
+                "fchmod 0600 TaskNullifierRegistry lock file at {}",
+                lock_path.display()
+            )
+        })?;
+
+    // SAFETY: `lock_file.as_raw_fd()` is a valid open file descriptor held in `TaskNullifierRegistry`.
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            || err.kind() == std::io::ErrorKind::WouldBlock
+        {
+            bail!(
+                "TaskNullifierRegistry: lock file {} is already held exclusively by another process (refusing concurrent writers to {})",
+                lock_path.display(),
+                db_path.display()
+            );
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "acquire exclusive flock on TaskNullifierRegistry lock file {}",
+                lock_path.display()
+            )
+        });
+    }
+
+    Ok(lock_file)
 }
 
 /// Verifier-side persistent uniqueness registry enforcing that no `(task_id, account_nullifier_sha384)`
 /// pair can be accepted more than once (blocks multi-submission Sybil attacks per task).
 #[derive(Debug)]
 pub struct TaskNullifierRegistry {
-    entries: Mutex<BTreeMap<String, BTreeSet<String>>>,
+    state: Mutex<RegistryState>,
     path: Option<PathBuf>,
+    max_tasks: usize,
+    max_total_entries: usize,
+    max_tasks_per_account: usize,
+    _lock_file: Option<fs::File>,
 }
 
 impl Default for TaskNullifierRegistry {
@@ -1392,29 +1524,221 @@ impl TaskNullifierRegistry {
     /// Creates an ephemeral in-memory registry (no disk persistence).
     pub fn new_in_memory() -> Self {
         Self {
-            entries: Mutex::new(BTreeMap::new()),
+            state: Mutex::new(RegistryState::default()),
             path: None,
+            max_tasks: MAX_NULLIFIER_TASKS,
+            max_total_entries: MAX_NULLIFIER_TOTAL_ENTRIES,
+            max_tasks_per_account: MAX_NULLIFIER_TASKS_PER_ACCOUNT,
+            _lock_file: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_limits(mut self, max_tasks: usize, max_total_entries: usize) -> Self {
+        self.max_tasks = max_tasks;
+        self.max_total_entries = max_total_entries;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_per_account_limit(mut self, max_tasks_per_account: usize) -> Self {
+        self.max_tasks_per_account = max_tasks_per_account;
+        self
     }
 
     /// Opens an existing JSON registry file at `path`, or atomically creates an empty `0o600`
     /// registry file if `path` does not yet exist.
+    ///
+    /// On Unix, acquires an exclusive non-blocking `flock` on `<path>.lock` and holds it for the
+    /// lifetime of the [`TaskNullifierRegistry`] so concurrent verifier processes cannot overwrite
+    /// each other's updates. Rejects symlinks (including dangling symlinks), non-regular files,
+    /// files exceeding [`MAX_NULLIFIER_DB_FILE_BYTES`], and registries exceeding anti-DoS
+    /// global/per-account caps.
     pub fn open_or_create(path: &Path) -> Result<Self> {
-        let entries: BTreeMap<String, BTreeSet<String>> = if path.exists() {
-            let raw = fs::read(path)
+        if path.file_name().is_none() {
+            bail!(
+                "TaskNullifierRegistry: refusing to open path without a regular file name: {}",
+                path.display()
+            );
+        }
+
+        // Pre-validate target path BEFORE creating parent directories or opening `<path>.lock`.
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "TaskNullifierRegistry: refusing to open symlink at {}",
+                        path.display()
+                    );
+                }
+                if !meta.file_type().is_file() {
+                    bail!(
+                        "TaskNullifierRegistry: path is not a regular file: {}",
+                        path.display()
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("stat TaskNullifierRegistry at {}", path.display())
+                });
+            }
+        }
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "create parent directory {} for TaskNullifierRegistry",
+                    parent.display()
+                )
+            })?;
+        }
+
+        #[cfg(unix)]
+        let lock_file = Some(acquire_registry_flock(path)?);
+        #[cfg(not(unix))]
+        let lock_file: Option<fs::File> = None;
+
+        let (entries, total_entries, account_task_counts) = match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "TaskNullifierRegistry: refusing to open symlink at {}",
+                        path.display()
+                    );
+                }
+                if !meta.file_type().is_file() {
+                    bail!(
+                        "TaskNullifierRegistry: path is not a regular file: {}",
+                        path.display()
+                    );
+                }
+                let raw = crate::summary::read_bounded_regular_file_nofollow(
+                    path,
+                    MAX_NULLIFIER_DB_FILE_BYTES,
+                )
                 .with_context(|| format!("read TaskNullifierRegistry at {}", path.display()))?;
-            serde_json::from_slice(&raw)
-                .with_context(|| format!("parse TaskNullifierRegistry JSON at {}", path.display()))?
-        } else {
-            let empty = BTreeMap::new();
-            write_registry_atomic(path, &empty)?;
-            empty
+                let parsed: BTreeMap<String, BTreeSet<String>> = serde_json::from_slice(&raw)
+                    .with_context(|| {
+                        format!("parse TaskNullifierRegistry JSON at {}", path.display())
+                    })?;
+                if parsed.len() > MAX_NULLIFIER_TASKS {
+                    bail!(
+                        "TaskNullifierRegistry at {} exceeds maximum task count ({} > {MAX_NULLIFIER_TASKS})",
+                        path.display(),
+                        parsed.len()
+                    );
+                }
+                let total_entries = parsed
+                    .values()
+                    .try_fold(0usize, |acc, s| acc.checked_add(s.len()))
+                    .ok_or_else(|| anyhow!("TaskNullifierRegistry entry count overflow"))?;
+                if total_entries > MAX_NULLIFIER_TOTAL_ENTRIES {
+                    bail!(
+                        "TaskNullifierRegistry at {} exceeds maximum total entries ({total_entries} > {MAX_NULLIFIER_TOTAL_ENTRIES})",
+                        path.display()
+                    );
+                }
+                let mut account_task_counts: BTreeMap<String, usize> = BTreeMap::new();
+                for seen in parsed.values() {
+                    for nul in seen {
+                        let cnt = account_task_counts.entry(nul.clone()).or_insert(0);
+                        *cnt = cnt.checked_add(1).ok_or_else(|| {
+                            anyhow!("TaskNullifierRegistry per-account count overflow")
+                        })?;
+                        if *cnt > MAX_NULLIFIER_TASKS_PER_ACCOUNT {
+                            bail!(
+                                "TaskNullifierRegistry at {} exceeds maximum per-account task cap ({} > {MAX_NULLIFIER_TASKS_PER_ACCOUNT})",
+                                path.display(),
+                                *cnt
+                            );
+                        }
+                    }
+                }
+                (parsed, total_entries, account_task_counts)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let empty = BTreeMap::new();
+                write_registry_atomic(path, &empty)?;
+                (empty, 0, BTreeMap::new())
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("stat TaskNullifierRegistry at {}", path.display())
+                });
+            }
         };
 
         Ok(Self {
-            entries: Mutex::new(entries),
+            state: Mutex::new(RegistryState {
+                entries,
+                total_entries,
+                account_task_counts,
+            }),
             path: Some(path.to_path_buf()),
+            max_tasks: MAX_NULLIFIER_TASKS,
+            max_total_entries: MAX_NULLIFIER_TOTAL_ENTRIES,
+            max_tasks_per_account: MAX_NULLIFIER_TASKS_PER_ACCOUNT,
+            _lock_file: lock_file,
         })
+    }
+
+    /// Read-only pre-flight check verifying whether inserting `(task_id, account_nullifier_sha384)`
+    /// would fit within global task, total entry, and per-account task limits without mutating state.
+    pub fn check_capacity_for_new_entry(
+        &self,
+        task_id: &str,
+        account_nullifier_sha384: &str,
+    ) -> Result<()> {
+        if task_id.is_empty() {
+            bail!("TaskNullifierRegistry: task_id must not be empty");
+        }
+        if account_nullifier_sha384.is_empty() {
+            bail!("TaskNullifierRegistry: nullifier_sha384 must not be empty");
+        }
+
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("TaskNullifierRegistry mutex poisoned"))?;
+
+        if guard
+            .entries
+            .get(task_id)
+            .is_some_and(|seen| seen.contains(account_nullifier_sha384))
+        {
+            return Ok(());
+        }
+
+        let is_new_task = !guard.entries.contains_key(task_id);
+        if is_new_task && guard.entries.len() >= self.max_tasks {
+            bail!(
+                "TaskNullifierRegistry: maximum task capacity reached ({})",
+                self.max_tasks
+            );
+        }
+        if guard.total_entries >= self.max_total_entries {
+            bail!(
+                "TaskNullifierRegistry: maximum total entry capacity reached ({})",
+                self.max_total_entries
+            );
+        }
+        let acct_count = guard
+            .account_task_counts
+            .get(account_nullifier_sha384)
+            .copied()
+            .unwrap_or(0);
+        if acct_count >= self.max_tasks_per_account {
+            bail!(
+                "TaskNullifierRegistry: per-account task capacity reached ({})",
+                self.max_tasks_per_account
+            );
+        }
+
+        Ok(())
     }
 
     /// Atomically checks whether `(task_id, nullifier_sha384)` has already been seen and records it
@@ -1422,6 +1746,7 @@ impl TaskNullifierRegistry {
     ///
     /// - Returns `Ok(true)` if fresh and durably recorded.
     /// - Returns `Ok(false)` if **SYBIL DUPLICATE** (already recorded for `task_id`).
+    /// - Returns `Err` if inputs are empty, anti-DoS caps are reached, or atomic persistence fails.
     pub fn check_and_record(&self, task_id: &str, nullifier_sha384: &str) -> Result<bool> {
         if task_id.is_empty() {
             bail!("TaskNullifierRegistry: task_id must not be empty");
@@ -1431,31 +1756,75 @@ impl TaskNullifierRegistry {
         }
 
         let mut guard = self
-            .entries
+            .state
             .lock()
             .map_err(|_| anyhow!("TaskNullifierRegistry mutex poisoned"))?;
 
         if guard
+            .entries
             .get(task_id)
             .is_some_and(|seen| seen.contains(nullifier_sha384))
         {
             return Ok(false);
         }
 
+        let is_new_task = !guard.entries.contains_key(task_id);
+        if is_new_task && guard.entries.len() >= self.max_tasks {
+            bail!(
+                "TaskNullifierRegistry: maximum task capacity reached ({})",
+                self.max_tasks
+            );
+        }
+        if guard.total_entries >= self.max_total_entries {
+            bail!(
+                "TaskNullifierRegistry: maximum total entry capacity reached ({})",
+                self.max_total_entries
+            );
+        }
+        let acct_count = guard
+            .account_task_counts
+            .get(nullifier_sha384)
+            .copied()
+            .unwrap_or(0);
+        if acct_count >= self.max_tasks_per_account {
+            bail!(
+                "TaskNullifierRegistry: per-account task capacity reached ({})",
+                self.max_tasks_per_account
+            );
+        }
+
         guard
+            .entries
             .entry(task_id.to_string())
             .or_default()
             .insert(nullifier_sha384.to_string());
+        guard.total_entries += 1;
+        *guard
+            .account_task_counts
+            .entry(nullifier_sha384.to_string())
+            .or_insert(0) += 1;
 
         if let Some(path) = &self.path
-            && let Err(err) = write_registry_atomic(path, &guard)
+            && let Err(err) = write_registry_atomic(path, &guard.entries)
         {
             // Roll back in-memory insertion if atomic persistence fails.
-            if let Some(seen) = guard.get_mut(task_id) {
-                seen.remove(nullifier_sha384);
-                if seen.is_empty() {
-                    guard.remove(task_id);
+            let (removed, became_empty) = if let Some(seen) = guard.entries.get_mut(task_id) {
+                let removed = seen.remove(nullifier_sha384);
+                (removed, seen.is_empty())
+            } else {
+                (false, false)
+            };
+            if removed {
+                guard.total_entries = guard.total_entries.saturating_sub(1);
+                if let Some(cnt) = guard.account_task_counts.get_mut(nullifier_sha384) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        guard.account_task_counts.remove(nullifier_sha384);
+                    }
                 }
+            }
+            if became_empty {
+                guard.entries.remove(task_id);
             }
             return Err(err);
         }
@@ -1465,11 +1834,12 @@ impl TaskNullifierRegistry {
 
     /// Returns `true` iff `(task_id, nullifier_sha384)` is currently recorded in the registry.
     pub fn contains(&self, task_id: &str, nullifier_sha384: &str) -> bool {
-        self.entries
+        self.state
             .lock()
             .ok()
             .is_some_and(|guard| {
                 guard
+                    .entries
                     .get(task_id)
                     .is_some_and(|seen| seen.contains(nullifier_sha384))
             })
@@ -1483,74 +1853,42 @@ impl NullifierStore for TaskNullifierRegistry {
 
     fn contains(&self, task_id: &str, account_nullifier_sha384: &str) -> Result<bool> {
         let guard = self
-            .entries
+            .state
             .lock()
             .map_err(|_| anyhow!("TaskNullifierRegistry mutex poisoned"))?;
         Ok(guard
+            .entries
             .get(task_id)
             .is_some_and(|seen| seen.contains(account_nullifier_sha384)))
     }
+
+    fn check_capacity_for_new_entry(
+        &self,
+        task_id: &str,
+        account_nullifier_sha384: &str,
+    ) -> Result<()> {
+        TaskNullifierRegistry::check_capacity_for_new_entry(self, task_id, account_nullifier_sha384)
+    }
 }
 
-/// Atomically writes `entries` as pretty-printed JSON to a sibling temporary file with `0o600`
-/// permissions, `fsync`s it, and atomically renames it over `path`.
+/// Atomically writes `entries` as compact JSON via [`crate::summary::write_private_file_atomic`]
+/// (`O_NOFOLLOW`, CSPRNG temp filename, fd-`fchmod(0o600)`, `sync_all`, parent-dir `fsync`, and
+/// symlink/non-regular-file refusal).
 fn write_registry_atomic(path: &Path, entries: &BTreeMap<String, BTreeSet<String>>) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "create parent directory for TaskNullifierRegistry at {}",
-                parent.display()
-            )
-        })?;
+    let mut bytes = serde_json::to_vec(entries).context("serialize TaskNullifierRegistry JSON")?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_NULLIFIER_DB_FILE_BYTES {
+        bail!(
+            "TaskNullifierRegistry serialized size ({} bytes) exceeds MAX_NULLIFIER_DB_FILE_BYTES ({MAX_NULLIFIER_DB_FILE_BYTES})",
+            bytes.len()
+        );
     }
-
-    let json = serde_json::to_vec_pretty(entries)
-        .context("serialize TaskNullifierRegistry JSON")?;
-
-    let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let base = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("nullifiers.json");
-    let tmp_path = path.with_file_name(format!(".{base}.tmp.{pid}.{seq}"));
-
-    let write_res = (|| -> Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-
-        let mut file = opts.open(&tmp_path).with_context(|| {
-            format!(
-                "create temporary TaskNullifierRegistry file {}",
-                tmp_path.display()
-            )
-        })?;
-        file.write_all(&json)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        drop(file);
-
-        #[cfg(unix)]
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
-
-        fs::rename(&tmp_path, path).with_context(|| {
-            format!(
-                "atomically rename TaskNullifierRegistry {} -> {}",
-                tmp_path.display(),
-                path.display()
-            )
-        })?;
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res
+    crate::summary::write_private_file_atomic(path, &bytes).with_context(|| {
+        format!(
+            "atomically persist TaskNullifierRegistry at {}",
+            path.display()
+        )
+    })
 }
 
 // ============================================================================
@@ -2992,6 +3330,228 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_m17_nullifier_registry_hardened_io_and_dos_caps() -> Result<()> {
+        let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "noldor-nullifier-m17-test-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+
+        // 1. Directory (non-regular file) MUST be rejected by open_or_create.
+        let sub_dir = dir.join("subdir");
+        fs::create_dir_all(&sub_dir)?;
+        assert!(
+            TaskNullifierRegistry::open_or_create(&sub_dir).is_err(),
+            "directory path MUST be rejected by TaskNullifierRegistry::open_or_create"
+        );
+
+        // 2. Oversized DB (> MAX_NULLIFIER_DB_FILE_BYTES) MUST be rejected cleanly without unbounded read.
+        let oversized_path = dir.join("oversized.json");
+        {
+            let f = fs::File::create(&oversized_path)?;
+            f.set_len((MAX_NULLIFIER_DB_FILE_BYTES + 1) as u64)?;
+        }
+        assert!(
+            TaskNullifierRegistry::open_or_create(&oversized_path).is_err(),
+            "registry file exceeding MAX_NULLIFIER_DB_FILE_BYTES MUST be rejected"
+        );
+
+        // 3. Symlinks (both live and dangling) MUST be rejected by open_or_create and writes.
+        #[cfg(unix)]
+        {
+            let real_target = dir.join("real.json");
+            fs::write(&real_target, b"{}\n")?;
+            let live_link = dir.join("live-link.json");
+            std::os::unix::fs::symlink(&real_target, &live_link)?;
+            assert!(
+                TaskNullifierRegistry::open_or_create(&live_link).is_err(),
+                "live symlink MUST be rejected by TaskNullifierRegistry::open_or_create"
+            );
+
+            let dangling_target = dir.join("does-not-exist.json");
+            let dangling_link = dir.join("dangling-link.json");
+            std::os::unix::fs::symlink(&dangling_target, &dangling_link)?;
+            assert!(
+                TaskNullifierRegistry::open_or_create(&dangling_link).is_err(),
+                "dangling symlink MUST be rejected by TaskNullifierRegistry::open_or_create"
+            );
+            assert!(
+                !dangling_target.exists(),
+                "dangling symlink target MUST NOT be created"
+            );
+        }
+
+        // 4. Anti-DoS caps: MAX_NULLIFIER_TASKS & MAX_NULLIFIER_TOTAL_ENTRIES enforced before insert.
+        let capped = TaskNullifierRegistry::new_in_memory().with_limits(2, 3);
+        assert!(capped.check_and_record("task-1", "null-a")?);
+        assert!(capped.check_and_record("task-2", "null-a")?);
+        // Distinct 3rd task MUST be rejected cleanly without mutating state.
+        assert!(
+            capped.check_and_record("task-3", "null-a").is_err(),
+            "new task beyond max_tasks MUST fail"
+        );
+        assert!(!capped.contains("task-3", "null-a"));
+        // Existing duplicate still returns Ok(false) even when task cap is reached.
+        assert!(!capped.check_and_record("task-1", "null-a")?);
+        // Existing task can still accept a new nullifier until max_total_entries is reached.
+        assert!(capped.check_and_record("task-1", "null-b")?);
+        // 4th total entry MUST be rejected cleanly without mutating state.
+        assert!(
+            capped.check_and_record("task-2", "null-b").is_err(),
+            "new entry beyond max_total_entries MUST fail"
+        );
+        assert!(!capped.contains("task-2", "null-b"));
+        // Existing duplicate still returns Ok(false) even when total entry cap is reached.
+        assert!(!capped.check_and_record("task-1", "null-b")?);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_r2_m5_flock_exclusion_per_account_cap_compact_json_and_capacity_precheck() -> Result<()> {
+        // 1. Per-account task cap + read-only `check_capacity_for_new_entry` pre-flight check.
+        let reg = TaskNullifierRegistry::new_in_memory()
+            .with_limits(10, 20)
+            .with_per_account_limit(2);
+        reg.check_capacity_for_new_entry("task-1", "acct-sybil")?;
+        assert!(reg.check_and_record("task-1", "acct-sybil")?);
+        reg.check_capacity_for_new_entry("task-2", "acct-sybil")?;
+        assert!(reg.check_and_record("task-2", "acct-sybil")?);
+
+        // 3rd distinct task for the same account MUST fail BOTH capacity precheck AND check_and_record!
+        let cap_err = reg
+            .check_capacity_for_new_entry("task-3", "acct-sybil")
+            .expect_err("per-account cap MUST fail check_capacity_for_new_entry");
+        assert!(format!("{cap_err:#}").contains("per-account task capacity"));
+        assert!(
+            reg.check_and_record("task-3", "acct-sybil").is_err(),
+            "per-account cap MUST block 3rd task for same account"
+        );
+        assert!(!reg.contains("task-3", "acct-sybil"));
+
+        // Existing duplicate still passes capacity precheck and returns Ok(false) on check_and_record.
+        reg.check_capacity_for_new_entry("task-1", "acct-sybil")?;
+        assert!(!reg.check_and_record("task-1", "acct-sybil")?);
+
+        // A DIFFERENT honest account is NOT blocked by the Sybil account hitting its per-account cap!
+        reg.check_capacity_for_new_entry("task-3", "acct-honest")?;
+        assert!(reg.check_and_record("task-3", "acct-honest")?);
+        assert!(reg.contains("task-3", "acct-honest"));
+
+        // Trait-object `Arc<dyn NullifierStore>::check_capacity_for_new_entry` enforces identical caps!
+        let trait_store: Arc<dyn NullifierStore> = Arc::new(reg);
+        assert!(
+            trait_store
+                .check_capacity_for_new_entry("task-4", "acct-sybil")
+                .is_err()
+        );
+        assert!(
+            trait_store
+                .check_capacity_for_new_entry("task-4", "acct-honest")
+                .is_ok()
+        );
+
+        // 2. Compact JSON persistence + backward compatibility with legacy pretty-printed JSON.
+        let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "noldor-nullifier-r2-m5-test-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+        let reg_path = dir.join("nullifiers.json");
+
+        // Pre-seed a legacy pretty-printed JSON file on disk and confirm open_or_create reads it.
+        let legacy_pretty = "{\n  \"legacy-task\": [\n    \"acct-legacy\"\n  ]\n}\n";
+        fs::write(&reg_path, legacy_pretty.as_bytes())?;
+        {
+            let opened = TaskNullifierRegistry::open_or_create(&reg_path)?;
+            assert!(opened.contains("legacy-task", "acct-legacy"));
+            assert!(opened.check_and_record("new-task", "acct-new")?);
+
+            // Persisted file MUST now be compact JSON (single line + trailing newline).
+            let on_disk = fs::read_to_string(&reg_path)?;
+            assert_eq!(
+                on_disk.lines().count(),
+                1,
+                "TaskNullifierRegistry MUST persist compact single-line JSON, got: {on_disk:?}"
+            );
+
+            // 3. Unix `flock` exclusion: second open_or_create AND cross-process flock MUST fail!
+            #[cfg(unix)]
+            {
+                let lock_path = sidecar_lock_path(&reg_path);
+                let lock_mode = fs::metadata(&lock_path)?.permissions().mode() & 0o777;
+                assert_eq!(lock_mode, 0o600, "sidecar lock file MUST have 0o600 permissions");
+
+                // Independent open file description in same process MUST fail closed with flock error.
+                let err_same = TaskNullifierRegistry::open_or_create(&reg_path)
+                    .expect_err("concurrent open_or_create while lock is held MUST fail closed");
+                assert!(
+                    format!("{err_same:#}").contains("already held exclusively"),
+                    "unexpected flock error: {err_same:#}"
+                );
+
+                // Cross-process `flock(LOCK_EX | LOCK_NB)` check via child python3 process.
+                if let Ok(status) = std::process::Command::new("python3")
+                    .arg("-c")
+                    .arg("import fcntl, sys\nf = open(sys.argv[1], 'r+')\ntry:\n    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n    sys.exit(0)\nexcept BlockingIOError:\n    sys.exit(42)\n")
+                    .arg(&lock_path)
+                    .status()
+                {
+                    assert_eq!(
+                        status.code(),
+                        Some(42),
+                        "separate OS process MUST observe EWOULDBLOCK on TaskNullifierRegistry flock"
+                    );
+                }
+            }
+        }
+
+        // After dropping `opened`, lock is released: reopen succeeds AND cross-process lock holder
+        // blocks our `open_or_create`!
+        #[cfg(unix)]
+        {
+            let lock_path = sidecar_lock_path(&reg_path);
+            if let Ok(mut child) = std::process::Command::new("python3")
+                .arg("-c")
+                .arg("import fcntl, sys\nf = open(sys.argv[1], 'r+')\nfcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\nsys.stdout.write('LOCKED\\n')\nsys.stdout.flush()\nsys.stdin.read()\n")
+                .arg(&lock_path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+            {
+                use std::io::{BufRead as _, BufReader};
+                let stdout = child.stdout.take().expect("child stdout");
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                reader.read_line(&mut line)?;
+                assert_eq!(line.trim(), "LOCKED");
+
+                let cross_err = TaskNullifierRegistry::open_or_create(&reg_path)
+                    .expect_err("open_or_create MUST fail closed when another OS process holds flock");
+                assert!(
+                    format!("{cross_err:#}").contains("already held exclusively"),
+                    "unexpected cross-process flock error: {cross_err:#}"
+                );
+
+                drop(child.stdin.take());
+                let _ = child.wait();
+            }
+        }
+
+        // Once all holders exit, open_or_create succeeds cleanly and sees persisted data.
+        let reopened = TaskNullifierRegistry::open_or_create(&reg_path)?;
+        assert!(reopened.contains("legacy-task", "acct-legacy"));
+        assert!(reopened.contains("new-task", "acct-new"));
+        drop(reopened);
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

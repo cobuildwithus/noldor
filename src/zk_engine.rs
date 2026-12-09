@@ -89,12 +89,13 @@ use crate::{
     },
     types::Record0Layout,
     vole_ghash::{
-        AuthElemProver, AuthElemVerifier, Gf128QuadProof, MASCOT_TAU, MascotOleP1Msg,
-        MascotOleV1Msg, MascotOleV2Msg, bytes_to_ghash_block, compute_t_pub_prover,
-        compute_t_pub_verifier, gf128_quad_prove, gf128_quad_verify, ghash_block_to_bytes,
-        ghash_mul_bytes, keys_to_ghash_vole, macs_to_ghash_vole, mascot_ole_prover_finish,
-        mascot_ole_prover_round1, mascot_ole_verifier_round1, mascot_ole_verifier_round2,
-        zeroize_block,
+        AuthElemProver, AuthElemVerifier, Gf128QuadProof, MASCOT_TAU, MascotOleCheckChallenge,
+        MascotOleCheckResp, MascotOleP1Msg, MascotOleV1Msg, MascotOleV2Msg, bytes_to_ghash_block,
+        compute_t_pub_prover, compute_t_pub_verifier, gf128_quad_prove, gf128_quad_verify,
+        ghash_block_to_bytes, ghash_mul_bytes, keys_to_ghash_vole, macs_to_ghash_vole,
+        mascot_ole_prover_finish, mascot_ole_prover_prepare_check, mascot_ole_prover_round1,
+        mascot_ole_prover_verify_check, mascot_ole_verifier_check, mascot_ole_verifier_round1,
+        mascot_ole_verifier_round2, zeroize_block,
     },
 };
 
@@ -409,12 +410,19 @@ impl<T: Flush + Send> Flush for BorrowedRcot<T> {
 ///
 /// - `qs1_sender` (`delta_p`): acts as ZK-Verifier RCOT sender for QS-1 (`V -> P`).
 /// - `qs2_receiver`: acts as ZK-Prover & MASCOT OLE RCOT receiver for QS-2 (`P -> V`).
-#[derive(Debug, Clone)]
 pub struct DualFerretClient {
     pub delta_p: Delta,
     pub qs1_sender: BorrowedRcot<FerretSender>,
     pub qs2_receiver: BorrowedRcot<FerretReceiver>,
     poisoned: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for DualFerretClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DualFerretClient")
+            .field("poisoned", &self.is_poisoned())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for DualFerretClient {
@@ -558,12 +566,19 @@ impl DualFerretClient {
 ///
 /// - `qs1_receiver`: acts as ZK-Prover RCOT receiver for QS-1 (`V -> P`).
 /// - `qs2_sender` (`delta_v`): acts as ZK-Verifier & MASCOT OLE RCOT sender for QS-2 (`P -> V`).
-#[derive(Debug, Clone)]
 pub struct DualFerretServer {
     pub delta_v: Delta,
     pub qs1_receiver: BorrowedRcot<FerretReceiver>,
     pub qs2_sender: BorrowedRcot<FerretSender>,
     poisoned: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for DualFerretServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DualFerretServer")
+            .field("poisoned", &self.is_poisoned())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for DualFerretServer {
@@ -1829,6 +1844,19 @@ impl Qs1ServerState {
         self.vm.assign(r_mask_ref, *r_mask_bytes)?;
         self.vm.commit(r_mask_ref)?;
 
+        // When k > 0, commit a fresh single-use random private mask `ole_chk_mask` for the
+        // MASCOT OLE pre-eps consistency check so Prover learns zero bits about H / H^j.
+        let ole_chk_mask_commit = if k > 0 {
+            let bytes: Zeroizing<[u8; 16]> = Zeroizing::new(rand::rng().random());
+            let r: Array<U8, 16> = self.vm.alloc()?;
+            self.vm.mark_private(r)?;
+            self.vm.assign(r, *bytes)?;
+            self.vm.commit(r)?;
+            Some((r, bytes))
+        } else {
+            None
+        };
+
         self.vm
             .execute_all(ctx)
             .await
@@ -1838,6 +1866,7 @@ impl Qs1ServerState {
         // are locked in by `execute_all`.
         let quad_challenge: [u8; 32] = ctx
             .io_mut()
+            .with_limit(128)
             .expect_next()
             .await
             .context("recv Gf128QuadProof post-commitment challenge")?;
@@ -1887,6 +1916,21 @@ impl Qs1ServerState {
         });
         drop(r_mask_bytes);
 
+        let mut ole_chk_mask = match ole_chk_mask_commit {
+            Some((r_ref, bytes)) => {
+                let macs = self
+                    .vm
+                    .get_macs(r_ref)
+                    .map_err(|e| anyhow!("QS-1 server get_macs(ole_chk_mask): {e}"))?;
+                debug_assert_eq!(macs_to_bytes_16(macs), *bytes);
+                Some(ZeroizeAuthProver(AuthElemProver {
+                    val: bytes_to_ghash_block(&bytes),
+                    mac: macs_to_ghash_vole(macs),
+                }))
+            }
+            None => None,
+        };
+
         // Prove H^2 = H*H, H^3 = H^2*H, ..., H^{m+2} = H^{m+1}*H under post-commitment quad_seed
         let quad_triples = ZeroizeQuadProverVec(
             (0..(m + 1))
@@ -1898,6 +1942,7 @@ impl Qs1ServerState {
         drop(quad_triples);
         drop(r_mask_auth);
         ctx.io_mut()
+            .with_limit(128)
             .send(quad_proof)
             .await
             .context("send Gf128QuadProof")?;
@@ -1920,6 +1965,7 @@ impl Qs1ServerState {
                 bail!("QS-1 server: cannot skip QS-2 when jwt_nullifier is requested");
             }
             ctx.io_mut()
+                .with_limit(128)
                 .send(TpubOpenMsg {
                     val: t_pub.0.val,
                     mac: t_pub.0.mac,
@@ -2000,7 +2046,7 @@ impl Qs1ServerState {
         let rcot_keys = ZeroizeBlockVec(rcot_keys_raw);
 
         let ole_sid = derive_mascot_ole_sid(&self.h_ch_sf, &sid, record_seq);
-        let (ole_v_state, v1_msg): (_, MascotOleV1Msg) = mascot_ole_verifier_round1(
+        let (mut ole_v_state, v1_msg): (_, MascotOleV1Msg) = mascot_ole_verifier_round1(
             &ole_sid,
             self.delta_v.into_inner(),
             &rcot_keys.0,
@@ -2010,13 +2056,37 @@ impl Qs1ServerState {
         drop(rcot_keys);
         drop(h_sec_powers);
         drop(t_pub);
+
+        let v1_frame_limit = 64usize.saturating_add(ole_rcot_count.saturating_mul(32));
         ctx.io_mut()
+            .with_limit(v1_frame_limit)
             .send(v1_msg)
             .await
             .context("send MascotOleV1Msg")?;
 
+        // Pre-eps random linear consistency check (blocks selective-failure oracle before eps).
+        let check_challenge: MascotOleCheckChallenge = ctx
+            .io_mut()
+            .with_limit(1024)
+            .expect_next()
+            .await
+            .context("recv MascotOleCheckChallenge")?;
+        let chk_mask = ole_chk_mask
+            .take()
+            .ok_or_else(|| anyhow!("QS-1 server: missing ole_chk_mask for k > 0"))?;
+        let check_resp: MascotOleCheckResp =
+            mascot_ole_verifier_check(&mut ole_v_state, chk_mask.0, &check_challenge)?;
+        drop(chk_mask);
+        ctx.io_mut()
+            .with_limit(1024)
+            .send(check_resp)
+            .await
+            .context("send MascotOleCheckResp")?;
+
+        let p1_frame_limit = 1024usize.saturating_add(k.saturating_mul(32));
         let p1_msg: MascotOleP1Msg = ctx
             .io_mut()
+            .with_limit(p1_frame_limit)
             .expect_next()
             .await
             .context("recv MascotOleP1Msg")?;
@@ -2024,6 +2094,7 @@ impl Qs1ServerState {
         let v2_msg: MascotOleV2Msg = mascot_ole_verifier_round2(ole_v_state, &k_c_elems.0, &p1_msg)?;
         drop(k_c_elems);
         ctx.io_mut()
+            .with_limit(1024)
             .send(v2_msg)
             .await
             .context("send MascotOleV2Msg")?;
@@ -2146,6 +2217,7 @@ impl Qs1ServerState {
         // are locked in by `execute_all`.
         let quad_challenge: [u8; 32] = ctx
             .io_mut()
+            .with_limit(128)
             .expect_next()
             .await
             .context("recv body Gf128QuadProof post-commitment challenge")?;
@@ -2202,6 +2274,7 @@ impl Qs1ServerState {
         drop(quad_triples);
         drop(r_mask_auth);
         ctx.io_mut()
+            .with_limit(128)
             .send(quad_proof)
             .await
             .context("send body Gf128QuadProof")?;
@@ -2220,6 +2293,7 @@ impl Qs1ServerState {
         drop(h_powers);
 
         ctx.io_mut()
+            .with_limit(128)
             .send(TpubOpenMsg {
                 val: t_pub.0.val,
                 mac: t_pub.0.mac,
@@ -2541,6 +2615,15 @@ impl Qs1ClientState {
         self.vm.mark_blind(r_mask_ref)?;
         self.vm.commit(r_mask_ref)?;
 
+        let ole_chk_mask_ref = if k > 0 {
+            let r: Array<U8, 16> = self.vm.alloc()?;
+            self.vm.mark_blind(r)?;
+            self.vm.commit(r)?;
+            Some(r)
+        } else {
+            None
+        };
+
         self.vm
             .execute_all(ctx)
             .await
@@ -2550,6 +2633,7 @@ impl Qs1ClientState {
         // commitments are locked in by `execute_all`.
         let quad_challenge: [u8; 32] = rand::rng().random();
         ctx.io_mut()
+            .with_limit(128)
             .send(quad_challenge)
             .await
             .context("send Gf128QuadProof post-commitment challenge")?;
@@ -2587,9 +2671,23 @@ impl Qs1ClientState {
             key: keys_to_ghash_vole(r_mask_keys),
         });
 
+        let mut k_ole_chk_mask = match ole_chk_mask_ref {
+            Some(r_ref) => {
+                let keys = self
+                    .vm
+                    .get_keys(r_ref)
+                    .map_err(|e| anyhow!("QS-1 client get_keys(ole_chk_mask): {e}"))?;
+                Some(ZeroizeAuthVerifier(AuthElemVerifier {
+                    key: keys_to_ghash_vole(keys),
+                }))
+            }
+            None => None,
+        };
+
         // Verify H^2 = H*H, ..., H^{m+2} = H^{m+1}*H under post-commitment quad_seed
         let quad_proof: Gf128QuadProof = ctx
             .io_mut()
+            .with_limit(128)
             .expect_next()
             .await
             .context("recv Gf128QuadProof")?;
@@ -2628,6 +2726,7 @@ impl Qs1ClientState {
             }
             let open_msg: TpubOpenMsg = ctx
                 .io_mut()
+                .with_limit(128)
                 .expect_next()
                 .await
                 .context("recv TpubOpenMsg (k=0)")?;
@@ -2724,32 +2823,68 @@ impl Qs1ClientState {
         let rcot_choices = Zeroizing::new(rcot_choices_raw);
         let rcot_macs = ZeroizeBlockVec(rcot_macs_raw);
 
+        let v1_frame_limit = 64usize.saturating_add(ole_rcot_count.saturating_mul(32));
         let v1_msg: MascotOleV1Msg = ctx
             .io_mut()
+            .with_limit(v1_frame_limit)
             .expect_next()
             .await
             .context("recv MascotOleV1Msg")?;
 
-        let r_seed: [u8; 32] = rand::rng().random();
+        // Pre-eps random linear consistency check (blocks selective-failure oracle before eps).
+        let s_seed: [u8; 32] = rand::rng().random();
         let ole_sid = derive_mascot_ole_sid(&self.h_ch_sf, &sid, record_seq);
-        let (ole_p_state, p1_msg): (_, MascotOleP1Msg) = mascot_ole_prover_round1(
-            &ole_sid,
-            &rcot_choices,
-            &rcot_macs.0,
-            &c_elems.0,
-            &v1_msg,
-            r_seed,
-        )?;
+        let (ole_pre_state, check_challenge): (_, MascotOleCheckChallenge) =
+            mascot_ole_prover_prepare_check(
+                &ole_sid,
+                k,
+                &rcot_choices,
+                &rcot_macs.0,
+                &v1_msg,
+                s_seed,
+            )?;
         drop(rcot_choices);
         drop(rcot_macs);
-        drop(c_elems);
         ctx.io_mut()
+            .with_limit(1024)
+            .send(check_challenge)
+            .await
+            .context("send MascotOleCheckChallenge")?;
+
+        let check_resp: MascotOleCheckResp = ctx
+            .io_mut()
+            .with_limit(1024)
+            .expect_next()
+            .await
+            .context("recv MascotOleCheckResp")?;
+        let k_chk_mask = k_ole_chk_mask
+            .take()
+            .ok_or_else(|| anyhow!("QS-1 client: missing k_ole_chk_mask for k > 0"))?;
+        let ole_checked_state = mascot_ole_prover_verify_check(
+            ole_pre_state,
+            k_chk_mask.0,
+            &k_h_sec_powers.0,
+            self.delta_p.into_inner(),
+            &check_resp,
+        )
+        .context("mascot_ole_prover_verify_check pre-eps consistency check")?;
+        drop(k_chk_mask);
+
+        // Draw fresh combination seed r_seed ONLY AFTER the pre-eps consistency check succeeds.
+        let r_seed: [u8; 32] = rand::rng().random();
+        let (ole_p_state, p1_msg): (_, MascotOleP1Msg) =
+            mascot_ole_prover_round1(ole_checked_state, &c_elems.0, r_seed)?;
+        drop(c_elems);
+        let p1_frame_limit = 1024usize.saturating_add(k.saturating_mul(32));
+        ctx.io_mut()
+            .with_limit(p1_frame_limit)
             .send(p1_msg)
             .await
             .context("send MascotOleP1Msg")?;
 
         let v2_msg: MascotOleV2Msg = ctx
             .io_mut()
+            .with_limit(1024)
             .expect_next()
             .await
             .context("recv MascotOleV2Msg")?;
@@ -2877,6 +3012,7 @@ impl Qs1ClientState {
         // commitments are locked in by `execute_all`.
         let quad_challenge: [u8; 32] = rand::rng().random();
         ctx.io_mut()
+            .with_limit(128)
             .send(quad_challenge)
             .await
             .context("send body Gf128QuadProof post-commitment challenge")?;
@@ -2916,6 +3052,7 @@ impl Qs1ClientState {
 
         let quad_proof: Gf128QuadProof = ctx
             .io_mut()
+            .with_limit(128)
             .expect_next()
             .await
             .context("recv body Gf128QuadProof")?;
@@ -2950,6 +3087,7 @@ impl Qs1ClientState {
 
         let open_msg: TpubOpenMsg = ctx
             .io_mut()
+            .with_limit(128)
             .expect_next()
             .await
             .context("recv body TpubOpenMsg")?;
@@ -4227,6 +4365,14 @@ mod tests {
 
         let mut ferret_p = DualFerretClient::new();
         let mut ferret_v = DualFerretServer::new();
+
+        // L-12: Redacted Debug formatting must never print delta_p / delta_v or RCOT internals.
+        let fp_dbg = format!("{ferret_p:?}");
+        let fv_dbg = format!("{ferret_v:?}");
+        assert!(fp_dbg.contains("DualFerretClient") && fp_dbg.contains(".."));
+        assert!(!fp_dbg.contains("delta_p") && !fp_dbg.contains("qs1_sender"));
+        assert!(fv_dbg.contains("DualFerretServer") && fv_dbg.contains(".."));
+        assert!(!fv_dbg.contains("delta_v") && !fv_dbg.contains("qs2_sender"));
 
         // MEDIUM-2: Prewarm caps reject excessive COT counts before touching OT.
         assert!(

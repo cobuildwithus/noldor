@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     http::{SplitRequest, check_no_sensitive_query_params, is_secret_request_header},
@@ -288,6 +288,9 @@ fn validate_request_target(target: &str) -> Result<()> {
     if !target.starts_with('/') || !target.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
         bail!("invalid HTTP origin-form request target: {target:?}");
     }
+    if target.contains('#') {
+        bail!("HTTP origin-form request target must not contain '#': {target:?}");
+    }
     let path = target.split_once('?').map_or(target, |(p, _)| p);
     if path.contains("//") {
         bail!("non-canonical HTTP request target path (duplicate '//'): {target:?}");
@@ -301,9 +304,10 @@ fn validate_request_target(target: &str) -> Result<()> {
     if path.split('/').any(|seg| seg == "." || seg == "..") {
         bail!("non-canonical HTTP request target path (dot segment): {target:?}");
     }
-    let lower_path = path.to_ascii_lowercase();
-    if lower_path.contains("%2e") || lower_path.contains("%2f") || lower_path.contains("%5c") {
-        bail!("non-canonical HTTP request target path (encoded traversal/separator): {target:?}");
+    if path.contains('%') {
+        bail!(
+            "non-canonical HTTP request target path (percent-encoding in path is forbidden): {target:?}"
+        );
     }
     Ok(())
 }
@@ -919,7 +923,13 @@ pub fn validate_ws_upgrade_layout(
 
         if matches!(
             lower.as_str(),
-            "transfer-encoding" | "expect" | "proxy-connection" | "proxy-authorization" | "te"
+            "transfer-encoding"
+                | "expect"
+                | "proxy-connection"
+                | "proxy-authorization"
+                | "te"
+                | "sec-websocket-extensions"
+                | "sec-websocket-accept"
         ) {
             bail!("forbidden HTTP header in Record 0 WebSocket upgrade: {name:?}");
         }
@@ -1445,6 +1455,21 @@ pub struct WsStreamDecoder {
     poisoned: bool,
 }
 
+impl Drop for WsStreamDecoder {
+    fn drop(&mut self) {
+        self.buf.zeroize();
+        self.frag_buf.zeroize();
+        for msg in &mut self.pending {
+            match msg {
+                WsMessage::Text(s) => s.zeroize(),
+                WsMessage::Binary(b) | WsMessage::Ping(b) | WsMessage::Pong(b) => b.zeroize(),
+                WsMessage::Close(_, reason) => reason.zeroize(),
+            }
+        }
+        self.pending.clear();
+    }
+}
+
 impl WsStreamDecoder {
     /// Creates a new incremental decoder.
     ///
@@ -1488,7 +1513,7 @@ impl WsStreamDecoder {
         match self.decode_available(&mut out) {
             Ok(()) => {
                 if self.cursor == self.buf.len() {
-                    self.buf.clear();
+                    self.buf.zeroize();
                     self.cursor = 0;
                 }
                 Ok(out)
@@ -1553,10 +1578,14 @@ impl WsStreamDecoder {
             return;
         }
         if self.cursor >= self.buf.len() {
-            self.buf.clear();
+            self.buf.zeroize();
             self.cursor = 0;
         } else if self.cursor >= 64 * 1024 && self.cursor.saturating_mul(2) >= self.buf.len() {
-            self.buf.drain(..self.cursor);
+            let remaining = self.buf.len() - self.cursor;
+            self.buf[..self.cursor].zeroize();
+            self.buf.copy_within(self.cursor.., 0);
+            self.buf[remaining..].zeroize();
+            self.buf.truncate(remaining);
             self.cursor = 0;
         }
     }
@@ -1814,6 +1843,29 @@ pub struct CodexWsTurnTracker {
     terminal_event: Option<String>,
 }
 
+impl Drop for CodexWsTurnTracker {
+    fn drop(&mut self) {
+        self.ndjson.zeroize();
+        self.delta_text.zeroize();
+        self.done_text.zeroize();
+        if let Some(ref mut s) = self.final_output_text {
+            s.zeroize();
+        }
+        if let Some(ref mut s) = self.error_message {
+            s.zeroize();
+        }
+        if let Some(ref mut s) = self.response_id {
+            s.zeroize();
+        }
+        if let Some(ref mut s) = self.model {
+            s.zeroize();
+        }
+        if let Some(ref mut s) = self.terminal_event {
+            s.zeroize();
+        }
+    }
+}
+
 impl CodexWsTurnTracker {
     pub fn new() -> Self {
         Self::default()
@@ -1828,7 +1880,7 @@ impl CodexWsTurnTracker {
             bail!("CodexWsTurnTracker already reached terminal event");
         }
 
-        let val: Value = serde_json::from_str(json_text)
+        let val: Value = crate::policy::parse_json_str_no_duplicate_keys(json_text)
             .context("invalid JSON in Codex WebSocket server text frame")?;
 
         let trimmed = json_text.trim();
@@ -2805,5 +2857,199 @@ mod tests {
                 "validate_ws_upgrade_layout must reject {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_pass1_audit_ws_fixes_l1_l2_l3_l13() {
+        // [L-1] Reject `#` fragments in `ws::validate_request_target`, parser, and Verifier layout.
+        for frag_target in [
+            "/backend-api/codex/responses#frag",
+            "/backend-api/codex/responses?beta=true#frag",
+            "/#anything",
+        ] {
+            assert!(
+                validate_request_target(frag_target).is_err(),
+                "L-1: ws::validate_request_target must reject {frag_target:?}"
+            );
+            let raw = format!(
+                "GET {frag_target} HTTP/1.1\r\n\
+                 Host: chatgpt.com\r\n\
+                 Connection: Upgrade\r\n\
+                 Upgrade: websocket\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 \r\n"
+            );
+            assert!(parse_and_split_ws_upgrade(raw.as_bytes(), "chatgpt.com").is_err());
+            let mut masked = raw.into_bytes();
+            let header_len = masked.len();
+            masked.push(CONTENT_APPLICATION_DATA);
+            let layout = Record0Layout {
+                header_len,
+                secret_spans: vec![],
+                masked_inner_plaintext: masked,
+            };
+            assert!(validate_ws_upgrade_layout(&layout, "chatgpt.com").is_err());
+        }
+
+        // [L-2] Forbid `Sec-WebSocket-Extensions` and `Sec-WebSocket-Accept` in `validate_ws_upgrade_layout`.
+        for forbidden_hdr in [
+            "Sec-WebSocket-Extensions: permessage-deflate",
+            "sec-websocket-extensions: ",
+            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+        ] {
+            let raw = format!(
+                "GET /backend-api/codex/responses HTTP/1.1\r\n\
+                 Host: chatgpt.com\r\n\
+                 Connection: Upgrade\r\n\
+                 Upgrade: websocket\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 {forbidden_hdr}\r\n\
+                 \r\n"
+            );
+            let mut masked = raw.into_bytes();
+            let header_len = masked.len();
+            masked.push(CONTENT_APPLICATION_DATA);
+            let layout = Record0Layout {
+                header_len,
+                secret_spans: vec![],
+                masked_inner_plaintext: masked,
+            };
+            let err = validate_ws_upgrade_layout(&layout, "chatgpt.com").expect_err(&format!(
+                "L-2: validate_ws_upgrade_layout must reject {forbidden_hdr:?}"
+            ));
+            assert!(
+                format!("{err:#}").contains("forbidden HTTP header"),
+                "unexpected L-2 error: {err:#}"
+            );
+        }
+
+        // Relay `parse_and_split_ws_upgrade` still strips client `Sec-WebSocket-Extensions` so local clients work.
+        let with_ext_req = concat!(
+            "GET /backend-api/codex/responses HTTP/1.1\r\n",
+            "Host: chatgpt.com\r\n",
+            "Connection: Upgrade\r\n",
+            "Upgrade: websocket\r\n",
+            "Sec-WebSocket-Version: 13\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n",
+            "\r\n",
+        );
+        assert!(parse_and_split_ws_upgrade(with_ext_req.as_bytes(), "chatgpt.com").is_ok());
+
+        // [L-3] `CodexWsTurnTracker::feed_server_text` rejects duplicate JSON keys.
+        for dup_json in [
+            r#"{"type":"response.completed","response":{"model":"gpt-5-mini","model":"gpt-6.2-astra"}}"#,
+            r#"{"type":"response.completed","response":{"model":"gpt-5-mini","\u006dodel":"gpt-6.2-astra"}}"#,
+            r#"{"type":"response.created","type":"response.completed","response":{"model":"gpt-6.2-astra"}}"#,
+        ] {
+            let mut tracker = CodexWsTurnTracker::new();
+            let err = tracker
+                .feed_server_text(dup_json)
+                .expect_err(&format!("L-3: duplicate JSON key must be rejected: {dup_json}"));
+            assert!(
+                format!("{err:#}").contains("duplicate JSON key"),
+                "unexpected L-3 error: {err:#}"
+            );
+        }
+
+        // [L-13] `WsStreamDecoder` and `CodexWsTurnTracker` implement `Drop` zeroization.
+        assert!(std::mem::needs_drop::<WsStreamDecoder>());
+        assert!(std::mem::needs_drop::<CodexWsTurnTracker>());
+        {
+            let mut dec = WsStreamDecoder::new(false);
+            // Feed an incomplete fragmented text frame so `frag_buf` and `buf` hold plaintext on drop.
+            let _ = dec.feed(&[0x01, 5, b'h', b'e', b'l', b'l', b'o']).unwrap();
+            let _ = dec.feed(&[0x80, 10, b'p', b'a', b'r']).unwrap();
+            drop(dec);
+        }
+        {
+            let mut tracker = CodexWsTurnTracker::new();
+            let _ = tracker
+                .feed_server_text(r#"{"type":"response.output_text.delta","delta":"secret text"}"#)
+                .unwrap();
+            let _ = tracker
+                .feed_server_text(r#"{"type":"response.output_text.done","text":"secret text"}"#)
+                .unwrap();
+            let _ = tracker
+                .feed_server_text(
+                    r#"{"type":"response.completed","response":{"id":"resp_1","model":"gpt-6.2-astra","output_text":"secret text"}}"#,
+                )
+                .unwrap();
+            drop(tracker);
+        }
+    }
+
+    #[test]
+    fn test_round2_pass2_ws_percent_path_rejection_and_decoder_compaction_zeroize() {
+        // [R2-H3] Reject ANY `%` in the path component (before `?`), while allowing query strings.
+        let bad_percent_paths = [
+            "/v1/%72esponses",
+            "/backend-api/codex/%72esponses",
+            "/v1beta/%6dodels/gemini-4-neon:generateContent",
+            "/v1beta/models/foo%3AgenerateContent",
+            "/backend-api/codex/responses%20",
+            "/backend-api/codex/responses%2",
+            "/%",
+        ];
+        for bad in bad_percent_paths {
+            assert!(
+                validate_request_target(bad).is_err(),
+                "R2-H3: ws::validate_request_target must reject {bad:?}"
+            );
+            let raw = format!(
+                "GET {bad} HTTP/1.1\r\n\
+                 Host: chatgpt.com\r\n\
+                 Connection: Upgrade\r\n\
+                 Upgrade: websocket\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 \r\n"
+            );
+            assert!(
+                parse_and_split_ws_upgrade(raw.as_bytes(), "chatgpt.com").is_err(),
+                "R2-H3: parse_and_split_ws_upgrade must reject {bad:?}"
+            );
+            let mut masked = raw.into_bytes();
+            let header_len = masked.len();
+            masked.push(CONTENT_APPLICATION_DATA);
+            let layout = Record0Layout {
+                header_len,
+                secret_spans: vec![],
+                masked_inner_plaintext: masked,
+            };
+            assert!(
+                validate_ws_upgrade_layout(&layout, "chatgpt.com").is_err(),
+                "R2-H3: validate_ws_upgrade_layout must reject {bad:?}"
+            );
+        }
+
+        // Safe percent-encoding in query string after `?` remains permitted by validate_request_target.
+        assert!(validate_request_target("/backend-api/codex/responses?beta=true&v=%31").is_ok());
+
+        // [L-2] Exercise `WsStreamDecoder` full drain (`self.buf.zeroize()`) AND `compact_if_needed`
+        // (> 64 KiB consumed prefix + trailing partial frame, verifying zeroization + exact decode).
+        let big_payload = "A".repeat(70 * 1024);
+        let second_payload = "second-message-after-compaction-payload";
+        let frame1 = encode_ws_message(&WsMessage::Text(big_payload.clone()), false).unwrap();
+        let frame2 = encode_ws_message(&WsMessage::Text(second_payload.to_string()), false).unwrap();
+
+        let mut combined = frame1.clone();
+        // Append only the first 10 bytes of frame2 so cursor >= 64 KiB with unread tail remaining.
+        combined.extend_from_slice(&frame2[..10]);
+
+        let mut dec = WsStreamDecoder::new(false);
+        let msgs1 = dec.feed(&combined).unwrap();
+        assert_eq!(msgs1, vec![WsMessage::Text(big_payload)]);
+        assert!(dec.cursor >= 64 * 1024);
+        assert!(dec.cursor < dec.buf.len());
+
+        // Feeding the rest of frame2 triggers `compact_if_needed` (which zeroizes drained prefix +
+        // leftover tail) and then full drain (which calls `self.buf.zeroize()`).
+        let msgs2 = dec.feed(&frame2[10..]).unwrap();
+        assert_eq!(msgs2, vec![WsMessage::Text(second_payload.to_string())]);
+        assert_eq!(dec.cursor, 0);
+        assert!(dec.buf.is_empty());
     }
 }

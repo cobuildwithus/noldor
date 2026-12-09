@@ -14,9 +14,8 @@
 //! - `self-bench` : Built-in local end-to-end protocol benchmark.
 
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
@@ -29,7 +28,12 @@ use std::{
 };
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::os::unix::{
+    fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _},
+    io::AsRawFd as _,
+};
+#[cfg(all(unix, test))]
+use std::os::unix::fs::PermissionsExt as _;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -41,7 +45,7 @@ use tokio::{
     time::{timeout, timeout_at},
 };
 use tracing::warn;
-use zeroize::Zeroize as _;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use noldor::{
     agy_proxy::{AgyLoopbackProxy, DEFAULT_AGY_UPSTREAM_HOST},
@@ -66,14 +70,15 @@ use noldor::{
     sandbox::{
         CleanWorkspace, PiiAuditReport, PiiGuard, PiiMode, build_agy_command_with_options,
         build_claude_command_with_options, build_codex_command_with_options,
-        collect_local_pii_hints, validate_cli_model_arg, validate_extra_args,
+        collect_local_pii_hints, gunzip_bounded, validate_cli_model_arg, validate_extra_args,
     },
     summary::{
         AssuranceTier, LOCAL_AUDIT_ARCHIVE_VERSION, LocalAuditArchive, LocalAuditTurnEntry,
         MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES, RevealedTurnsBundle, SignedSummaryReceipt,
         decrypt_audit_archive, is_valid_repo_commit_or_digest, paths_refer_to_same_target,
         read_audit_key_file, read_bounded_regular_file_nofollow, reveal_turns_from_archive,
-        verify_revealed_turns, write_encrypted_audit_files, write_private_file_atomic,
+        verify_archive_merkle_root, verify_revealed_turns, write_encrypted_audit_files,
+        write_private_file_atomic,
     },
     tee::{TeeBackend, TeePolicyPin, compute_tee_key_binding_hex, verify_tee_attestation_pin},
     tls13::RawRecord,
@@ -86,6 +91,13 @@ use noldor::{
 
 /// Maximum concurrent Relay daemon connections accepted by `noldor verifier`.
 const MAX_CONCURRENT_VERIFIER_CONNS: usize = 64;
+
+/// Maximum concurrent Verifier daemon connections allowed from any single non-loopback peer IP
+/// (prevents one unauthenticated host from exhausting all `MAX_CONCURRENT_VERIFIER_CONNS` slots).
+const MAX_VERIFIER_CONNS_PER_IP: usize = 8;
+
+/// Maximum concurrent Verifier daemon connections allowed from a single loopback peer IP.
+const MAX_VERIFIER_CONNS_PER_LOOPBACK_IP: usize = 32;
 
 /// Maximum concurrent local client connections accepted by `noldor relay` / `noldor run`.
 const MAX_CONCURRENT_LOCAL_RELAY_CONNS: usize = 128;
@@ -182,6 +194,9 @@ enum Cmd {
         /// Reject duplicate `(task_id, account_nullifier_sha384)` attestations and non-monotonic prompt resets.
         #[arg(long)]
         enforce_unique_task_nullifier: bool,
+        /// Allow shared Google consumer project `"aicode-consumers"` under `--enforce-unique-task-nullifier` (weakens per-user Sybil uniqueness; default false).
+        #[arg(long)]
+        allow_shared_google_consumer_project: bool,
         /// Require `commit_before_decrypt=true` on primary HTTP/WS turns when `task_id` is set.
         #[arg(long)]
         require_commit_before_decrypt: bool,
@@ -331,6 +346,9 @@ enum Cmd {
         /// Enforce unique `(task_id, account_nullifier_sha384)` on the ephemeral in-process Verifier.
         #[arg(long)]
         enforce_unique_task_nullifier: bool,
+        /// Allow shared Google consumer project `"aicode-consumers"` under `--enforce-unique-task-nullifier` on the ephemeral in-process Verifier (default false).
+        #[arg(long)]
+        allow_shared_google_consumer_project: bool,
         /// Require `commit_before_decrypt=true` on primary HTTP/WS turns when `task_id` is set (ephemeral in-process Verifier).
         #[arg(long)]
         require_commit_before_decrypt: bool,
@@ -402,7 +420,7 @@ enum Cmd {
         #[arg(long)]
         summary: Option<PathBuf>,
         /// Optional path to export the verified decoded request body of `--receipt`.
-        #[arg(long)]
+        #[arg(long, requires = "receipt")]
         request_body_out: Option<PathBuf>,
         /// Built-in model + reasoning effort policy preset (e.g. `frontier-high`).
         #[arg(long, value_name = "PRESET")]
@@ -482,6 +500,7 @@ async fn main() -> Result<()> {
             nullifier_epoch,
             nullifier_db,
             enforce_unique_task_nullifier,
+            allow_shared_google_consumer_project,
             require_commit_before_decrypt,
             policy_preset,
             allow_model,
@@ -499,6 +518,7 @@ async fn main() -> Result<()> {
                 nullifier_epoch,
                 nullifier_db,
                 enforce_unique_task_nullifier,
+                allow_shared_google_consumer_project,
                 require_commit_before_decrypt,
                 policy_preset,
                 allow_model,
@@ -578,6 +598,7 @@ async fn main() -> Result<()> {
             nullifier_epoch,
             nullifier_db,
             enforce_unique_task_nullifier,
+            allow_shared_google_consumer_project,
             require_commit_before_decrypt,
             policy_preset,
             allow_model,
@@ -611,6 +632,7 @@ async fn main() -> Result<()> {
                 nullifier_epoch,
                 nullifier_db,
                 enforce_unique_task_nullifier,
+                allow_shared_google_consumer_project,
                 require_commit_before_decrypt,
                 policy_preset,
                 allow_model,
@@ -710,6 +732,7 @@ async fn cmd_verifier(
     nullifier_epoch: String,
     nullifier_db: Option<PathBuf>,
     enforce_unique_task_nullifier: bool,
+    allow_shared_google_consumer_project: bool,
     require_commit_before_decrypt: bool,
     policy_preset: Option<PolicyPreset>,
     allow_model: Vec<String>,
@@ -727,7 +750,7 @@ async fn cmd_verifier(
         let kp = Arc::new(PqDualKeypair::generate()?);
         let vk = kp.verifying_key();
         let (pub_path_str, should_print) = if let Some(out_p) = &pubkey_out {
-            std::fs::write(out_p, serde_json::to_vec_pretty(&vk)?)
+            write_private_output_file(out_p, &serde_json::to_vec_pretty(&vk)?)
                 .with_context(|| format!("write verifier public key to {}", out_p.display()))?;
             (out_p.display().to_string(), false)
         } else {
@@ -744,10 +767,17 @@ async fn cmd_verifier(
             should_print,
         )
     } else {
+        let pub_path = pubkey_out.unwrap_or_else(|| pubkey_path_for_keyfile(&key_file));
+        if paths_refer_to_same_target(&pub_path, &key_file)? {
+            bail!(
+                "refusing to overwrite private verifier key {} with --pubkey-out {}",
+                key_file.display(),
+                pub_path.display()
+            );
+        }
         let kp = Arc::new(PqDualKeypair::load_or_create(&key_file)?);
         let vk = kp.verifying_key();
-        let pub_path = pubkey_out.unwrap_or_else(|| pubkey_path_for_keyfile(&key_file));
-        std::fs::write(&pub_path, serde_json::to_vec_pretty(&vk)?)
+        write_private_output_file(&pub_path, &serde_json::to_vec_pretty(&vk)?)
             .with_context(|| format!("write verifier public key to {}", pub_path.display()))?;
         (
             kp,
@@ -797,7 +827,26 @@ async fn cmd_verifier(
 
     let daemon_counter = Arc::new(AtomicUsize::new(1));
     let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFIER_CONNS));
+    let per_ip_conns: Arc<StdMutex<BTreeMap<IpAddr, usize>>> =
+        Arc::new(StdMutex::new(BTreeMap::new()));
     let mut conn_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
+    struct PerIpConnGuard {
+        counts: Arc<StdMutex<BTreeMap<IpAddr, usize>>>,
+        ip: IpAddr,
+    }
+    impl Drop for PerIpConnGuard {
+        fn drop(&mut self) {
+            if let Ok(mut map) = self.counts.lock() {
+                if let Some(c) = map.get_mut(&self.ip) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        map.remove(&self.ip);
+                    }
+                }
+            }
+        }
+    }
 
     loop {
         tokio::select! {
@@ -847,11 +896,38 @@ async fn cmd_verifier(
                     drop(sock);
                     continue;
                 };
+                let peer_ip = peer.ip();
+                let per_ip_cap = if peer_ip.is_loopback() {
+                    MAX_VERIFIER_CONNS_PER_LOOPBACK_IP
+                } else {
+                    MAX_VERIFIER_CONNS_PER_IP
+                };
+                let ip_guard = {
+                    let mut map = per_ip_conns
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let cur = map.get(&peer_ip).copied().unwrap_or(0);
+                    if cur >= per_ip_cap {
+                        warn!(
+                            "[verifier] rejecting {peer}: per-IP concurrency limit ({per_ip_cap}) reached for {peer_ip}"
+                        );
+                        drop(map);
+                        drop(permit);
+                        drop(sock);
+                        continue;
+                    }
+                    map.insert(peer_ip, cur + 1);
+                    PerIpConnGuard {
+                        counts: per_ip_conns.clone(),
+                        ip: peer_ip,
+                    }
+                };
                 let kp = keypair.clone();
                 let id = daemon_counter.fetch_add(1, Ordering::SeqCst);
                 let cfg = VerifierConfig::production(prewarm)
                     .with_nullifier_epoch(nullifier_epoch.clone())
                     .with_enforce_unique_task_nullifier(enforce_unique)
+                    .with_allow_shared_google_consumer_project(allow_shared_google_consumer_project)
                     .with_nullifier_registry(nullifier_registry.clone())
                     .with_require_commit_before_decrypt(require_commit_before_decrypt)
                     .with_model_policy(model_policy.clone())
@@ -859,6 +935,7 @@ async fn cmd_verifier(
                     .with_redact_summary_text(redact_summary_text);
                 let h = tokio::spawn(async move {
                     let _permit = permit;
+                    let _ip_guard = ip_guard;
                     let t = Instant::now();
                     match run_verifier_connection(sock, kp, cfg).await {
                         Ok(summary) => eprintln!(
@@ -1174,17 +1251,100 @@ fn sanitize_local_http_request(
 
 const MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+const MAX_VERIFYING_KEY_FILE_BYTES: usize = 64 * 1024;
+const MAX_SUMMARY_RECEIPT_FILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SIGNED_RECEIPT_FILE_BYTES: usize = 200 * 1024 * 1024;
+const MAX_REVEALED_BUNDLE_FILE_BYTES: usize = 200 * 1024 * 1024;
 
 fn create_private_output_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)
-            .with_context(|| format!("create output directory {}", path.display()))?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("set 0700 permissions on {}", path.display()))?;
+        // Normalize via `Path::components()` so trailing `/` and `/.` are stripped without
+        // lossy UTF-8 conversion and `symlink_metadata` inspects the target itself rather than
+        // dereferencing a symlinked directory path (e.g. `/tmp/sym/.`).
+        let clean_path: PathBuf = path.components().collect();
+        if clean_path.as_os_str().is_empty() {
+            bail!("private output directory path must not be empty");
+        }
+        let euid = unsafe { libc::geteuid() };
+        match std::fs::symlink_metadata(&clean_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "refusing to use symlink as private output directory {}",
+                        clean_path.display()
+                    );
+                }
+                if !meta.file_type().is_dir() {
+                    bail!(
+                        "private output directory path {} exists and is not a directory",
+                        clean_path.display()
+                    );
+                }
+                if meta.uid() != euid {
+                    bail!(
+                        "private output directory {} is owned by uid {} (expected current euid {euid})",
+                        clean_path.display(),
+                        meta.uid()
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&clean_path)
+                    .with_context(|| format!("create output directory {}", clean_path.display()))?;
+                let meta = std::fs::symlink_metadata(&clean_path).with_context(|| {
+                    format!("stat created output directory {}", clean_path.display())
+                })?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    bail!(
+                        "refusing to use non-directory or symlink output path {}",
+                        clean_path.display()
+                    );
+                }
+                if meta.uid() != euid {
+                    bail!(
+                        "created output directory {} is owned by uid {} (expected current euid {euid})",
+                        clean_path.display(),
+                        meta.uid()
+                    );
+                }
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("inspect output directory {}", clean_path.display())
+                });
+            }
+        }
+        // Open the verified directory fd with O_NOFOLLOW | O_DIRECTORY, re-verify owner/type
+        // via fstat, and apply 0o700 via fchmod to eliminate symlink-swap TOCTOU races.
+        let dir_fd = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&clean_path)
+            .with_context(|| {
+                format!(
+                    "open private output directory with O_NOFOLLOW {}",
+                    clean_path.display()
+                )
+            })?;
+        let fmeta = dir_fd.metadata().with_context(|| {
+            format!("fstat private output directory {}", clean_path.display())
+        })?;
+        if !fmeta.file_type().is_dir() || fmeta.uid() != euid {
+            bail!(
+                "private output directory {} failed post-open directory/owner verification",
+                clean_path.display()
+            );
+        }
+        if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!("fchmod 0700 on output directory {}", clean_path.display())
+            });
+        }
     }
     #[cfg(not(unix))]
     {
@@ -1255,13 +1415,94 @@ fn merge_forbid_pii(user_forbid: Vec<String>, auto_hints: Vec<String>) -> Vec<St
     merged
 }
 
-fn decode_body_for_pre_send_scan(raw_body: &[u8]) -> Cow<'_, [u8]> {
-    if raw_body.starts_with(&ZSTD_MAGIC) {
-        if let Ok(decoded) = zstd_decode_bounded(raw_body, MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES) {
-            return Cow::Owned(decoded);
+fn extract_raw_content_encoding(raw_head: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(raw_head).ok()?;
+    let vals: Vec<&str> = text
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-encoding") {
+                let v = value.trim();
+                (!v.is_empty()).then_some(v)
+            } else {
+                None
+            }
+        })
+        .collect();
+    (!vals.is_empty()).then(|| vals.join(", "))
+}
+
+fn decode_body_for_pre_send_scan(
+    content_encoding: Option<&str>,
+    raw_body: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    const MAX_LAYERS: usize = 4;
+    let mut current = Zeroizing::new(raw_body.to_vec());
+    let mut layers_used = 0usize;
+
+    if let Some(ce) = content_encoding {
+        let mut encodings: Vec<String> = Vec::new();
+        for tok in ce.split(',') {
+            let enc = tok.trim().to_ascii_lowercase();
+            if enc.is_empty() || enc == "identity" {
+                continue;
+            }
+            encodings.push(enc);
+        }
+        if encodings.len() > MAX_LAYERS {
+            bail!(
+                "pre-send secret scan refused >{MAX_LAYERS} Content-Encoding layers ({})",
+                encodings.len()
+            );
+        }
+        // RFC 9110: Content-Encoding lists encodings in application order; peel outermost first.
+        for enc in encodings.iter().rev() {
+            layers_used += 1;
+            let decoded = match enc.as_str() {
+                "zstd" => zstd_decode_bounded(
+                    current.as_slice(),
+                    MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES,
+                )
+                .context("pre-send secret scan failed to decode zstd request body")?,
+                "gzip" | "x-gzip" => gunzip_bounded(
+                    current.as_slice(),
+                    MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES,
+                )
+                .context("pre-send secret scan failed to decode gzip request body")?,
+                other => bail!(
+                    "pre-send secret scan refuses unsupported Content-Encoding {other:?}"
+                ),
+            };
+            current = Zeroizing::new(decoded);
         }
     }
-    Cow::Borrowed(raw_body)
+
+    // Peel any remaining unlabelled zstd/gzip layers (failing closed on corrupt streams or >4 total layers).
+    loop {
+        if current.starts_with(&ZSTD_MAGIC) {
+            if layers_used >= MAX_LAYERS {
+                bail!("pre-send secret scan refused >{MAX_LAYERS} stacked compressed request layers");
+            }
+            layers_used += 1;
+            let decoded =
+                zstd_decode_bounded(current.as_slice(), MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES)
+                    .context("pre-send secret scan failed to decode magic-zstd request body")?;
+            current = Zeroizing::new(decoded);
+        } else if current.starts_with(&GZIP_MAGIC) {
+            if layers_used >= MAX_LAYERS {
+                bail!("pre-send secret scan refused >{MAX_LAYERS} stacked compressed request layers");
+            }
+            layers_used += 1;
+            let decoded =
+                gunzip_bounded(current.as_slice(), MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES)
+                    .context("pre-send secret scan failed to decode magic-gzip request body")?;
+            current = Zeroizing::new(decoded);
+        } else {
+            break;
+        }
+    }
+    Ok(current)
 }
 
 fn is_hard_block_response_audit_tag(tag: &str) -> bool {
@@ -1269,10 +1510,11 @@ fn is_hard_block_response_audit_tag(tag: &str) -> bool {
         || tag.starts_with("secret:")
         || tag == "personal_home_path"
         || tag == "macos_temp_hash"
+        || tag == "response_body_decode_error"
 }
 
-/// Audits a Verifier-signed receipt's sanitized response body and redacted response headers
-/// before writing `.receipt.json` to disk.
+/// Audits a Verifier-signed receipt's sanitized response body, response preview, and redacted
+/// response headers before writing `.receipt.json` to disk.
 ///
 /// Returns `(hard_blocks, soft_warnings)`:
 /// - `hard_blocks`: must fail closed and refuse writing the shareable receipt file.
@@ -1284,21 +1526,42 @@ fn audit_receipt_response_before_write(
     if pii_guard.mode() == PiiMode::Off {
         return (Vec::new(), Vec::new());
     }
+    let mut all_warnings: Vec<String> = Vec::new();
     let resp_bytes = if receipt.payload.response_body_zstd_b64.is_empty() {
         Vec::new()
     } else {
         match base64_decode(&receipt.payload.response_body_zstd_b64) {
             Ok(zstd_bytes) => {
-                zstd_decode_bounded(&zstd_bytes, MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES)
-                    .unwrap_or_default()
+                match zstd_decode_bounded(&zstd_bytes, MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES) {
+                    Ok(decoded) => decoded,
+                    Err(_) => {
+                        all_warnings.push("response_body_decode_error".to_string());
+                        Vec::new()
+                    }
+                }
             }
-            Err(_) => Vec::new(),
+            Err(_) => {
+                all_warnings.push("response_body_decode_error".to_string());
+                Vec::new()
+            }
         }
     };
-    let all_warnings = pii_guard.audit_response_for_receipt(
-        &resp_bytes,
-        &receipt.payload.response_headers_redacted,
-    );
+    for tag in pii_guard
+        .audit_response_for_receipt(&resp_bytes, &receipt.payload.response_headers_redacted)
+    {
+        if !all_warnings.contains(&tag) {
+            all_warnings.push(tag);
+        }
+    }
+    if !receipt.payload.response_text_preview.is_empty() {
+        for tag in pii_guard
+            .audit_response_for_receipt(receipt.payload.response_text_preview.as_bytes(), &[])
+        {
+            if !all_warnings.contains(&tag) {
+                all_warnings.push(tag);
+            }
+        }
+    }
     let mut hard_blocks = Vec::new();
     let mut soft_warnings = Vec::new();
     for tag in all_warnings {
@@ -1378,6 +1641,14 @@ fn decode_receipt_bodies_for_leaf(rcpt: &SignedReceipt) -> (Vec<u8>, Vec<u8>) {
     (req_bytes, resp_bytes)
 }
 
+#[derive(Default)]
+struct SummaryFinalizeState {
+    active_turns: usize,
+    pending_conns: BTreeSet<u64>,
+    tainted_conns: BTreeSet<u64>,
+    ws_warmup_skipped_conns: BTreeSet<u64>,
+}
+
 #[derive(Clone)]
 struct RelayServerContext {
     daemon: RelayDaemon,
@@ -1390,8 +1661,7 @@ struct RelayServerContext {
     redact_summary_text: bool,
     repo_commit_sha: Option<String>,
     local_audit_turns: Arc<StdMutex<BTreeMap<u64, Vec<LocalAuditTurnEntry>>>>,
-    active_turn_count: Arc<AtomicUsize>,
-    pending_finalize_conns: Arc<StdMutex<BTreeSet<u64>>>,
+    finalize_state: Arc<StdMutex<SummaryFinalizeState>>,
     recorded_receipts: Option<Arc<StdMutex<Vec<(u64, PathBuf)>>>>,
     recorded_summaries: Option<Arc<StdMutex<Vec<(u64, PathBuf, PathBuf, PathBuf)>>>>,
     recorded_audits: Option<Arc<StdMutex<Vec<ConnectionAuditReport>>>>,
@@ -1404,33 +1674,44 @@ struct RelayServerContext {
     shutdown_requested: Arc<AtomicBool>,
 }
 
-/// RAII guard tracking in-flight HTTP turns so concurrent `--summary-only` sockets never
-/// finalize a connection before every sibling turn has finished inserting its local audit leaf.
+/// RAII guard tracking in-flight HTTP turns under `finalize_state` so concurrent `--summary-only`
+/// sockets can never finalize a connection before every sibling turn finishes leaf insertion AND
+/// PII/secret taint evaluation.
 struct ActiveTurnGuard {
-    active_turn_count: Arc<AtomicUsize>,
+    finalize_state: Arc<StdMutex<SummaryFinalizeState>>,
     released: bool,
 }
 
 impl ActiveTurnGuard {
     fn enter(ctx: &RelayServerContext) -> Self {
-        ctx.active_turn_count.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut st) = ctx.finalize_state.lock() {
+            st.active_turns = st.active_turns.saturating_add(1);
+        }
         Self {
-            active_turn_count: ctx.active_turn_count.clone(),
+            finalize_state: ctx.finalize_state.clone(),
             released: false,
         }
     }
 
-    /// Releases the in-flight slot and returns `true` iff zero turns remain in flight.
+    /// Atomically decrements `active_turns` under the mutex and returns `true` iff zero turns
+    /// remain in flight and at least one pending connection is queued for finalization.
     fn release(mut self) -> bool {
         self.released = true;
-        self.active_turn_count.fetch_sub(1, Ordering::AcqRel) == 1
+        if let Ok(mut st) = self.finalize_state.lock() {
+            st.active_turns = st.active_turns.saturating_sub(1);
+            st.active_turns == 0 && !st.pending_conns.is_empty()
+        } else {
+            false
+        }
     }
 }
 
 impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
-        if !self.released {
-            self.active_turn_count.fetch_sub(1, Ordering::AcqRel);
+        if !self.released
+            && let Ok(mut st) = self.finalize_state.lock()
+        {
+            st.active_turns = st.active_turns.saturating_sub(1);
         }
     }
 }
@@ -1439,21 +1720,49 @@ fn queue_conn_for_summary_finalize(ctx: &RelayServerContext, conn_id: u64) {
     if !ctx.summary_only {
         return;
     }
-    if let Ok(mut g) = ctx.pending_finalize_conns.lock() {
-        g.insert(conn_id);
+    if let Ok(mut st) = ctx.finalize_state.lock()
+        && !st.tainted_conns.contains(&conn_id)
+    {
+        st.pending_conns.insert(conn_id);
     }
 }
 
+/// Marks `conn_id` as tainted (due to a response PII hard block or credential secret leak) so
+/// `--summary-only` will NEVER persist `conn-NNN.summary.receipt.json` / `audit.enc` / `audit.key`
+/// for that connection, discards any buffered local turns, and records a summary error.
+fn taint_summary_conn(ctx: &RelayServerContext, conn_id: u64, reason: &str) {
+    if !ctx.summary_only {
+        return;
+    }
+    if let Ok(mut st) = ctx.finalize_state.lock() {
+        st.tainted_conns.insert(conn_id);
+        st.pending_conns.remove(&conn_id);
+    }
+    if let Ok(mut g) = ctx.local_audit_turns.lock() {
+        g.remove(&conn_id);
+    }
+    record_summary_error(
+        ctx,
+        &format!("conn={conn_id} summary refused (tainted by secret/PII block): {reason}"),
+    );
+}
+
 async fn drain_pending_summary_finalizations(ctx: &RelayServerContext) {
-    if !ctx.summary_only || ctx.active_turn_count.load(Ordering::Acquire) > 0 {
+    if !ctx.summary_only {
         return;
     }
     loop {
-        let next_conn = ctx
-            .pending_finalize_conns
-            .lock()
-            .ok()
-            .and_then(|mut g| g.pop_first());
+        // Re-check `active_turns == 0` under the SAME mutex on EVERY iteration so concurrent
+        // sockets entering during an `.await` can never race leaf insertion or taint marking.
+        let next_conn = {
+            let Ok(mut st) = ctx.finalize_state.lock() else {
+                break;
+            };
+            if st.active_turns > 0 {
+                break;
+            }
+            st.pending_conns.pop_first()
+        };
         let Some(conn_id) = next_conn else {
             break;
         };
@@ -1522,12 +1831,35 @@ fn record_local_audit_turn(ctx: &RelayServerContext, rcpt: &SignedReceipt) {
     if !ctx.summary_only || !is_primary_inference_receipt(rcpt) {
         return;
     }
+    let conn_id = rcpt.payload.conn_id;
+    let is_tainted = ctx
+        .finalize_state
+        .lock()
+        .ok()
+        .is_some_and(|st| st.tainted_conns.contains(&conn_id));
+    if is_tainted {
+        return;
+    }
     let (req_bytes, resp_bytes) = decode_receipt_bodies_for_leaf(rcpt);
     // Keep Relay's local Merkle tree 1-for-1 synchronized with Verifier's SessionSummaryAccumulator:
-    // Codex WebSocket Turn-1 `generate: false` warm-ups are excluded from primary summary leaves.
+    // ONLY the FIRST Codex WebSocket Turn-1 `generate: false` warm-up on a connection (when 0
+    // primary turns have been recorded yet) is excluded from primary summary leaves.
     if rcpt.payload.request_line.starts_with("WS ") && is_codex_ws_warmup_request_bytes(&req_bytes)
     {
-        return;
+        let zero_recorded = ctx
+            .local_audit_turns
+            .lock()
+            .ok()
+            .is_none_or(|g| g.get(&conn_id).is_none_or(Vec::is_empty));
+        if zero_recorded
+            && ctx
+                .finalize_state
+                .lock()
+                .ok()
+                .is_some_and(|mut st| st.ws_warmup_skipped_conns.insert(conn_id))
+        {
+            return;
+        }
     }
     let leaf = compute_turn_leaf_from_receipt(rcpt, &req_bytes, &resp_bytes);
     let entry = LocalAuditTurnEntry {
@@ -1537,7 +1869,7 @@ fn record_local_audit_turn(ctx: &RelayServerContext, rcpt: &SignedReceipt) {
         response_body_zstd_b64: rcpt.payload.response_body_zstd_b64.clone(),
     };
     if let Ok(mut g) = ctx.local_audit_turns.lock() {
-        let list = g.entry(rcpt.payload.conn_id).or_default();
+        let list = g.entry(conn_id).or_default();
         if !list
             .iter()
             .any(|existing| existing.leaf.turn_index == entry.leaf.turn_index)
@@ -1581,12 +1913,27 @@ async fn finalize_and_persist_summary_for_conn(ctx: &RelayServerContext, conn_id
     if !ctx.summary_only {
         return;
     }
-    // Peek & sort local turns BEFORE calling the Verifier so a transient failure does not drop them.
+    if ctx
+        .finalize_state
+        .lock()
+        .ok()
+        .is_some_and(|st| st.tainted_conns.contains(&conn_id))
+    {
+        if let Ok(mut g) = ctx.local_audit_turns.lock() {
+            g.remove(&conn_id);
+        }
+        eprintln!(
+            "[relay summary] REFUSING TO FINALIZE conn={conn_id}: connection was tainted by a PII or secret-leak block"
+        );
+        return;
+    }
+    // Take & sort local turns BEFORE calling the one-shot Verifier `FinalizeSummary` RPC so
+    // turn bodies are immediately released from RAM and shutdown never re-calls the Verifier.
     let mut turns = match ctx
         .local_audit_turns
         .lock()
         .ok()
-        .and_then(|g| g.get(&conn_id).cloned())
+        .and_then(|mut g| g.remove(&conn_id))
     {
         Some(t) if !t.is_empty() => t,
         _ => return,
@@ -1611,11 +1958,6 @@ async fn finalize_and_persist_summary_for_conn(ctx: &RelayServerContext, conn_id
         }
     };
 
-    // Verifier has now consumed `completed_summaries[conn_id]`; remove our local copy.
-    if let Ok(mut g) = ctx.local_audit_turns.lock() {
-        g.remove(&conn_id);
-    }
-
     let archive = LocalAuditArchive {
         version: LOCAL_AUDIT_ARCHIVE_VERSION,
         host: ctx.upstream_host.clone(),
@@ -1623,8 +1965,9 @@ async fn finalize_and_persist_summary_for_conn(ctx: &RelayServerContext, conn_id
         turns,
     };
 
-    // Cross-check local archive leaves against Verifier-signed Merkle root before persisting.
-    if let Err(e) = reveal_turns_from_archive(&summary_receipt, &archive, &[]) {
+    // Leaf-only Merkle root cross-check (does NOT decompress all turn bodies into RAM, so
+    // >128 MiB multi-turn sessions still verify cleanly without hitting reveal-bundle limits).
+    if let Err(e) = verify_archive_merkle_root(&summary_receipt, &archive) {
         let msg = format!(
             "conn={conn_id} local audit archive Merkle root mismatch against signed summary receipt: {e:#}"
         );
@@ -1672,6 +2015,13 @@ async fn finalize_and_persist_summary_for_conn(ctx: &RelayServerContext, conn_id
         return;
     }
     if let Err(e) = write_private_output_file(&summary_path, &summary_json) {
+        // Best-effort cleanup of newly written audit key/archive so a failed summary write
+        // never leaves orphaned `.audit.enc`/`.audit.key` files on disk.
+        for orphan in [&key_path, &enc_path] {
+            if std::fs::symlink_metadata(orphan).is_ok_and(|m| m.file_type().is_file()) {
+                let _ = std::fs::remove_file(orphan);
+            }
+        }
         let msg = format!("conn={conn_id} write summary receipt failed: {e:#}");
         record_summary_error(ctx, &msg);
         eprintln!("[relay summary] {msg}");
@@ -1699,8 +2049,8 @@ async fn finalize_all_pending_summaries(ctx: &RelayServerContext) {
     if !ctx.summary_only {
         return;
     }
-    if let Ok(mut g) = ctx.pending_finalize_conns.lock() {
-        g.clear();
+    if let Ok(mut st) = ctx.finalize_state.lock() {
+        st.pending_conns.clear();
     }
     let pending_conn_ids: Vec<u64> = ctx
         .local_audit_turns
@@ -2233,6 +2583,7 @@ async fn handle_local_ws_socket(
                                     resp_hard_blocks
                                 );
                                 record_pii_error(&ctx, &msg);
+                                taint_summary_conn(&ctx, ws_conn_id, &msg);
                                 eprintln!(
                                     "[relay ws conn={ws_conn_id} #{n}] REFUSING TO WRITE RECEIPT: response PII/secret hits: {:?}",
                                     resp_hard_blocks
@@ -2253,6 +2604,7 @@ async fn handle_local_ws_socket(
                                     secret_scan.hits, secret_scan.leaks
                                 );
                                 record_secret_leak_error(&ctx, &msg);
+                                taint_summary_conn(&ctx, ws_conn_id, &msg);
                                 eprintln!(
                                     "[relay ws conn={ws_conn_id} #{n}] REFUSING TO WRITE RECEIPT: {} secret leak(s) detected: {:?}",
                                     secret_scan.hits, secret_scan.leaks
@@ -2749,6 +3101,7 @@ async fn handle_local_relay_socket(
                 }
             };
 
+        let pre_send_content_encoding = extract_raw_content_encoding(&raw_head);
         let split_res = parse_and_split_http_request(&raw_head, sanitized_body, &ctx.upstream_host);
         // Zeroize raw HTTP headers (including secret Authorization / Cookie bytes) immediately after splitting!
         raw_head.zeroize();
@@ -2771,9 +3124,28 @@ async fn handle_local_relay_socket(
 
         // Pre-send own-secret body scan: refuse BEFORE sending to Verifier/upstream if Record 0
         // masked headers or the request body echoes any secret credential from this turn's headers.
-        let pre_send_decoded = decode_body_for_pre_send_scan(&split.body);
+        let pre_send_decoded = match decode_body_for_pre_send_scan(
+            pre_send_content_encoding.as_deref(),
+            &split.body,
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                split.secret_bytes.zeroize();
+                let msg = format!("HTTP pre-send secret scan body decode failed: {e:#}");
+                record_secret_leak_error(&ctx, &msg);
+                warn!("[relay] {peer}: {msg}");
+                write_json_http_error(
+                    &mut local_sock,
+                    "400 Bad Request",
+                    "invalid_content_encoding",
+                    "refused to transmit request with unsupported or corrupt Content-Encoding",
+                )
+                .await;
+                break;
+            }
+        };
         let pre_send_scan =
-            scan_pre_send_request_for_own_secrets(&split, pre_send_decoded.as_ref(), &[]);
+            scan_pre_send_request_for_own_secrets(&split, pre_send_decoded.as_slice(), &[]);
         drop(pre_send_decoded);
         if pre_send_scan.hits > 0 {
             split.secret_bytes.zeroize();
@@ -2805,22 +3177,12 @@ async fn handle_local_relay_socket(
 
         match turn_res {
             Ok(res) => {
-                // Record Verifier-attested leaf BEFORE releasing `active_turn_guard` or running
-                // slow serialization/PII checks so concurrent HTTP tasks never race on
-                // `local_audit_turns` or diverge from the Verifier's Merkle tree.
+                // Keep `active_turn_guard` held until BOTH leaf insertion AND PII/secret taint
+                // evaluation complete so no sibling task can drain/finalize a tainted conn_id!
+                let turn_conn_id = res.signed_receipt.payload.conn_id;
                 if ctx.summary_only {
                     record_local_audit_turn(&ctx, &res.signed_receipt);
-                    for audit in res
-                        .prior_closed_audits
-                        .iter()
-                        .chain(res.closed_audit.iter())
-                    {
-                        if audit.anti_body_tamper_ok {
-                            queue_conn_for_summary_finalize(&ctx, audit.conn_id);
-                        }
-                    }
                 }
-                let should_drain_summaries = active_turn_guard.release();
 
                 // Use the Verifier/Daemon-locked monotonic `turn_index` for race-free filenames!
                 let n = res.signed_receipt.payload.turn_index;
@@ -2833,7 +3195,8 @@ async fn handle_local_relay_socket(
                     Err(e) => {
                         split.secret_bytes.zeroize();
                         eprintln!("[relay #{n}] serialize receipt JSON failed: {e:#}");
-                        if should_drain_summaries {
+                        let should_drain = active_turn_guard.release();
+                        if should_drain {
                             drain_pending_summary_finalizations(&ctx).await;
                         }
                         break;
@@ -2925,6 +3288,13 @@ async fn handle_local_relay_socket(
                         resp_hard_blocks
                     );
                     record_pii_error(&ctx, &msg);
+                    taint_summary_conn(&ctx, turn_conn_id, &msg);
+                    for audit in &res.prior_closed_audits {
+                        if audit.anti_body_tamper_ok && audit.conn_id != turn_conn_id {
+                            queue_conn_for_summary_finalize(&ctx, audit.conn_id);
+                        }
+                    }
+                    let should_drain_summaries = active_turn_guard.release();
                     eprintln!(
                         "[relay #{n}] REFUSING TO WRITE RECEIPT: response PII/secret hits: {:?}",
                         resp_hard_blocks
@@ -2945,6 +3315,13 @@ async fn handle_local_relay_socket(
                         secret_scan.hits, secret_scan.leaks
                     );
                     record_secret_leak_error(&ctx, &msg);
+                    taint_summary_conn(&ctx, turn_conn_id, &msg);
+                    for audit in &res.prior_closed_audits {
+                        if audit.anti_body_tamper_ok && audit.conn_id != turn_conn_id {
+                            queue_conn_for_summary_finalize(&ctx, audit.conn_id);
+                        }
+                    }
+                    let should_drain_summaries = active_turn_guard.release();
                     eprintln!(
                         "[relay #{n}] REFUSING TO WRITE RECEIPT: {} secret leak(s) detected: {:?}",
                         secret_scan.hits, secret_scan.leaks
@@ -2955,6 +3332,19 @@ async fn handle_local_relay_socket(
                     break;
                 }
                 meta.secret_scan = secret_scan;
+
+                if ctx.summary_only {
+                    for audit in res
+                        .prior_closed_audits
+                        .iter()
+                        .chain(res.closed_audit.iter())
+                    {
+                        if audit.anti_body_tamper_ok {
+                            queue_conn_for_summary_finalize(&ctx, audit.conn_id);
+                        }
+                    }
+                }
+                let should_drain_summaries = active_turn_guard.release();
 
                 if ctx.summary_only {
                     if should_drain_summaries {
@@ -3263,6 +3653,9 @@ async fn cmd_relay(
     let shutdown_requested = Arc::new(AtomicBool::new(false));
     let recorded_audits: Arc<StdMutex<Vec<ConnectionAuditReport>>> =
         Arc::new(StdMutex::new(Vec::new()));
+    let recorded_secret_leak_errors: Arc<StdMutex<Vec<String>>> =
+        Arc::new(StdMutex::new(Vec::new()));
+    let recorded_pii_errors: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
     let recorded_summary_errors: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
 
     let ctx = RelayServerContext {
@@ -3276,15 +3669,14 @@ async fn cmd_relay(
         redact_summary_text,
         repo_commit_sha,
         local_audit_turns: Arc::new(StdMutex::new(BTreeMap::new())),
-        active_turn_count: Arc::new(AtomicUsize::new(0)),
-        pending_finalize_conns: Arc::new(StdMutex::new(BTreeSet::new())),
+        finalize_state: Arc::new(StdMutex::new(SummaryFinalizeState::default())),
         recorded_receipts: None,
         recorded_summaries: None,
         recorded_audits: Some(recorded_audits.clone()),
         sybil_errors: None,
         policy_errors: None,
-        secret_leak_errors: None,
-        pii_errors: None,
+        secret_leak_errors: Some(recorded_secret_leak_errors.clone()),
+        pii_errors: Some(recorded_pii_errors.clone()),
         summary_errors: Some(recorded_summary_errors.clone()),
         shutdown_notify: shutdown_notify.clone(),
         shutdown_requested: shutdown_requested.clone(),
@@ -3377,6 +3769,14 @@ async fn cmd_relay(
                         ));
                     }
                 }
+                let secret_leak_errs = recorded_secret_leak_errors
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let pii_errs = recorded_pii_errors
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
                 let summary_errs = recorded_summary_errors
                     .lock()
                     .map(|g| g.clone())
@@ -3385,6 +3785,18 @@ async fn cmd_relay(
                     bail!(
                         "close-time anti-body-tamper audit failed: {}",
                         audit_errors.join("; ")
+                    );
+                }
+                if !secret_leak_errs.is_empty() {
+                    bail!(
+                        "SECRET_LEAK_DETECTED: secret leak scanner refused turn(s): {}",
+                        secret_leak_errs.join("; ")
+                    );
+                }
+                if !pii_errs.is_empty() {
+                    bail!(
+                        "PII_GUARD_BLOCKED: PII guard refused turn(s): {}",
+                        pii_errs.join("; ")
                     );
                 }
                 if !summary_errs.is_empty() {
@@ -3549,6 +3961,7 @@ async fn cmd_run(
     nullifier_epoch: String,
     nullifier_db: Option<PathBuf>,
     enforce_unique_task_nullifier: bool,
+    allow_shared_google_consumer_project: bool,
     require_commit_before_decrypt: bool,
     policy_preset: Option<PolicyPreset>,
     allow_model: Vec<String>,
@@ -3592,11 +4005,12 @@ async fn cmd_run(
         Some(addr) => {
             if nullifier_db.is_some()
                 || enforce_unique_task_nullifier
+                || allow_shared_google_consumer_project
                 || require_commit_before_decrypt
                 || nullifier_epoch != "default-epoch-v1"
             {
                 eprintln!(
-                    "[run] NOTE: --nullifier-epoch / --nullifier-db / --enforce-unique-task-nullifier / --require-commit-before-decrypt only apply to the ephemeral in-process Verifier; configure them on the external verifier daemon at {addr}"
+                    "[run] NOTE: --nullifier-epoch / --nullifier-db / --enforce-unique-task-nullifier / --allow-shared-google-consumer-project / --require-commit-before-decrypt only apply to the ephemeral in-process Verifier; configure them on the external verifier daemon at {addr}"
                 );
             }
             if model_policy.is_some() {
@@ -3621,7 +4035,7 @@ async fn cmd_run(
             let kp = Arc::new(PqDualKeypair::generate()?);
             let vk = kp.verifying_key();
             let vk_path = out_dir.join("verifier.pqpub.json");
-            std::fs::write(&vk_path, serde_json::to_vec_pretty(&vk)?)
+            write_private_output_file(&vk_path, &serde_json::to_vec_pretty(&vk)?)
                 .with_context(|| format!("write ephemeral verifier pubkey to {}", vk_path.display()))?;
 
             let enforce_unique = enforce_unique_task_nullifier || nullifier_db.is_some();
@@ -3666,6 +4080,9 @@ async fn cmd_run(
                             let v_cfg = VerifierConfig::production(false)
                                 .with_nullifier_epoch(v_epoch.clone())
                                 .with_enforce_unique_task_nullifier(enforce_unique)
+                                .with_allow_shared_google_consumer_project(
+                                    allow_shared_google_consumer_project,
+                                )
                                 .with_nullifier_registry(v_registry.clone())
                                 .with_require_commit_before_decrypt(require_commit_before_decrypt)
                                 .with_model_policy(v_model_policy.clone())
@@ -3771,7 +4188,7 @@ async fn cmd_run(
     // Persist verifier pubkey in out_dir if external verifier was used without a local pubkey file.
     let final_vk_path = if saved_vk_path.is_empty() {
         let p = out_dir.join("verifier.pqpub.json");
-        std::fs::write(&p, serde_json::to_vec_pretty(&verifier_vk)?)
+        write_private_output_file(&p, &serde_json::to_vec_pretty(&verifier_vk)?)
             .with_context(|| format!("write verifier pubkey to {}", p.display()))?;
         p.display().to_string()
     } else {
@@ -3814,8 +4231,7 @@ async fn cmd_run(
         redact_summary_text,
         repo_commit_sha,
         local_audit_turns: Arc::new(StdMutex::new(BTreeMap::new())),
-        active_turn_count: Arc::new(AtomicUsize::new(0)),
-        pending_finalize_conns: Arc::new(StdMutex::new(BTreeSet::new())),
+        finalize_state: Arc::new(StdMutex::new(SummaryFinalizeState::default())),
         recorded_receipts: Some(recorded_receipts.clone()),
         recorded_summaries: Some(recorded_summaries.clone()),
         recorded_audits: Some(recorded_audits.clone()),
@@ -3875,9 +4291,15 @@ async fn cmd_run(
         let cert_dir = workspace
             .cert_dir()
             .context("Antigravity CleanWorkspace missing cert_dir")?;
-        let proxy = AgyLoopbackProxy::start(&upstream_host, relay_addr, cert_dir)
-            .await
-            .context("start AGY loopback HTTPS CONNECT proxy")?;
+        let proxy = AgyLoopbackProxy::start_with_pii_guard_and_errors(
+            &upstream_host,
+            relay_addr,
+            cert_dir,
+            relay_ctx_for_finalize.pii_guard.clone(),
+            Some(recorded_pii_errors.clone()),
+        )
+        .await
+        .context("start AGY loopback HTTPS CONNECT proxy")?;
         Some(proxy)
     } else {
         None
@@ -4447,28 +4869,28 @@ struct VerifyCliOutput {
 }
 
 fn load_verifying_key(path: &Path) -> Result<PqDualVerifyingKey> {
-    let bytes = std::fs::read(path)
+    let bytes = read_bounded_regular_file_nofollow(path, MAX_VERIFYING_KEY_FILE_BYTES)
         .with_context(|| format!("read verifier public key from {}", path.display()))?;
     serde_json::from_slice(&bytes)
         .with_context(|| format!("parse PqDualVerifyingKey JSON from {}", path.display()))
 }
 
 fn load_signed_receipt(path: &Path) -> Result<SignedReceipt> {
-    let bytes = std::fs::read(path)
+    let bytes = read_bounded_regular_file_nofollow(path, MAX_SIGNED_RECEIPT_FILE_BYTES)
         .with_context(|| format!("read signed receipt from {}", path.display()))?;
     serde_json::from_slice(&bytes)
         .with_context(|| format!("parse SignedReceipt JSON from {}", path.display()))
 }
 
 fn load_signed_summary_receipt(path: &Path) -> Result<SignedSummaryReceipt> {
-    let bytes = std::fs::read(path)
+    let bytes = read_bounded_regular_file_nofollow(path, MAX_SUMMARY_RECEIPT_FILE_BYTES)
         .with_context(|| format!("read signed summary receipt from {}", path.display()))?;
     serde_json::from_slice(&bytes)
         .with_context(|| format!("parse SignedSummaryReceipt JSON from {}", path.display()))
 }
 
 fn load_revealed_turns_bundle(path: &Path) -> Result<RevealedTurnsBundle> {
-    let bytes = std::fs::read(path)
+    let bytes = read_bounded_regular_file_nofollow(path, MAX_REVEALED_BUNDLE_FILE_BYTES)
         .with_context(|| format!("read revealed turns bundle from {}", path.display()))?;
     serde_json::from_slice(&bytes)
         .with_context(|| format!("parse RevealedTurnsBundle JSON from {}", path.display()))
@@ -4556,6 +4978,30 @@ fn cmd_verify(
 ) -> Result<()> {
     if receipt_path.is_none() && chain_paths.is_empty() && summary_receipt_path.is_none() {
         bail!("at least one of --receipt, --chain, or --summary-receipt is required");
+    }
+    let verify_input_paths: Vec<&Path> = receipt_path
+        .as_deref()
+        .into_iter()
+        .chain(summary_receipt_path.as_deref())
+        .chain(revealed_path.as_deref())
+        .chain(verifier_pubkey_path.as_deref())
+        .chain(chain_paths.iter().map(PathBuf::as_path))
+        .collect();
+    for (flag, maybe_out) in [
+        ("--summary", summary_out.as_deref()),
+        ("--request-body-out", request_body_out.as_deref()),
+    ] {
+        if let Some(out) = maybe_out {
+            for inp in &verify_input_paths {
+                if paths_refer_to_same_target(out, inp)? {
+                    bail!(
+                        "refusing to overwrite input file {} with {flag} {}",
+                        inp.display(),
+                        out.display()
+                    );
+                }
+            }
+        }
     }
     let tee_pin = parse_optional_tee_pin(tee_measurement.as_deref(), tee_backend)?;
     validate_optional_repo_commit_sha(expected_repo_commit_sha.as_deref())?;
@@ -4824,7 +5270,7 @@ fn cmd_verify(
     let json = serde_json::to_string_pretty(&output)?;
     println!("{json}");
     if let Some(p) = summary_out {
-        std::fs::write(&p, &json)?;
+        write_private_output_file(&p, json.as_bytes())?;
     }
 
     if !overall_ok {
@@ -6406,5 +6852,154 @@ mod tests {
             true,
         )
         .expect_err("--allow-output-forcing without active policy MUST fail closed");
+    }
+
+    #[test]
+    fn test_pass1_main_hardening_taint_decode_preview_symlink_and_cli_guards() {
+        // 1. [H-10 + H-11] SummaryFinalizeState single-mutex tainting & turn staging.
+        let mut st = SummaryFinalizeState::default();
+        assert!(!st.tainted_conns.contains(&7));
+        st.tainted_conns.insert(7);
+        assert!(st.tainted_conns.contains(&7));
+
+        // 2. [L-7] Multi-layer gzip + stacked zstd(gzip(payload)) pre-send secret scan decoding.
+        let inner = br#"{"note":"secret-token-xyz"}"#;
+        let gz = {
+            let mut out = Vec::new();
+            out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+            let len = inner.len() as u16;
+            out.push(0x01);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(inner);
+            let mut crc = 0xffff_ffffu32;
+            for &b in inner {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xedb8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            out.extend_from_slice(&(!crc).to_le_bytes());
+            out.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+            out
+        };
+        let decoded_gz = decode_body_for_pre_send_scan(Some("gzip"), &gz)
+            .expect("gzip pre-send decode must succeed");
+        assert_eq!(decoded_gz.as_slice(), inner);
+
+        let stacked = zstd::bulk::compress(&gz, 1).expect("zstd compress gzip payload");
+        let decoded_stacked = decode_body_for_pre_send_scan(Some("gzip, zstd"), &stacked)
+            .expect("stacked gzip, zstd pre-send decode must succeed");
+        assert_eq!(decoded_stacked.as_slice(), inner);
+
+        // Plaintext bytes pass through untouched.
+        assert_eq!(
+            decode_body_for_pre_send_scan(None, inner)
+                .expect("identity decode")
+                .as_slice(),
+            inner
+        );
+
+        // Unsupported encodings, corrupt streams, and >4 layers MUST fail closed even when pii-mode=off!
+        assert!(
+            decode_body_for_pre_send_scan(Some("br"), inner).is_err(),
+            "brotli Content-Encoding must fail closed"
+        );
+        assert!(
+            decode_body_for_pre_send_scan(Some("gzip"), b"not-valid-gzip").is_err(),
+            "corrupt gzip body must fail closed"
+        );
+        let mut five_layers = inner.to_vec();
+        for _ in 0..5 {
+            five_layers = zstd::bulk::compress(&five_layers, 1).expect("zstd layer");
+        }
+        assert!(
+            decode_body_for_pre_send_scan(None, &five_layers).is_err(),
+            ">4 stacked compression layers must fail closed"
+        );
+
+        // 3. [H-9] audit_receipt_response_before_write hard-blocks SSE-split leaks,
+        //    response_preview leaks, and response_body_decode_error.
+        let guard = PiiGuard::new(PiiMode::Scrub)
+            .with_forbidden_literals(vec!["ACME-LEAK-999".to_string()]);
+        let kp = PqDualKeypair::generate().expect("generate kp");
+        let make_receipt = |resp_b64: String, resp_preview: String| {
+            let mut rcpt = make_test_receipt(&kp, "POST /v1/messages HTTP/1.1", 1, false);
+            rcpt.payload.response_body_zstd_b64 = resp_b64;
+            rcpt.payload.response_text_preview = resp_preview;
+            SignedReceipt::sign(rcpt.payload, &kp).expect("re-sign receipt")
+        };
+
+        let sse_split = concat!(
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ACME-LE\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"AK-999\"}}\n\n"
+        );
+        let sse_zstd = zstd::bulk::compress(sse_split.as_bytes(), 1).expect("zstd sse");
+        let rcpt_sse = make_receipt(noldor::protocol::base64_encode(&sse_zstd), "ok".to_string());
+        let (blocks_sse, _) = audit_receipt_response_before_write(&guard, &rcpt_sse);
+        assert!(
+            blocks_sse.iter().any(|b| b.contains("forbidden_literal")),
+            "SSE-split forbidden literal MUST be hard-blocked: {blocks_sse:?}"
+        );
+
+        let clean_zstd = zstd::bulk::compress(b"clean", 1).expect("zstd clean");
+        let rcpt_preview = make_receipt(
+            noldor::protocol::base64_encode(&clean_zstd),
+            "leaked ACME-LEAK-999 in preview".to_string(),
+        );
+        let (blocks_preview, _) = audit_receipt_response_before_write(&guard, &rcpt_preview);
+        assert!(
+            blocks_preview
+                .iter()
+                .any(|b| b.contains("forbidden_literal")),
+            "preview forbidden literal MUST be hard-blocked: {blocks_preview:?}"
+        );
+
+        let rcpt_corrupt_b64 = make_receipt("!!!not-valid-base64!!!".to_string(), "ok".to_string());
+        let (blocks_corrupt, _) = audit_receipt_response_before_write(&guard, &rcpt_corrupt_b64);
+        assert!(
+            blocks_corrupt
+                .iter()
+                .any(|b| b == "response_body_decode_error"),
+            "corrupt compressed response body MUST be hard-blocked: {blocks_corrupt:?}"
+        );
+
+        // 4. [M-17] create_private_output_dir refuses symlinks; [L-16] --request-body-out requires --receipt.
+        #[cfg(unix)]
+        {
+            let base =
+                std::env::temp_dir().join(format!("noldor-main-pass1-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let real_dir = base.join("real");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            let sym_dir = base.join("sym");
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            assert!(
+                create_private_output_dir(&sym_dir).is_err(),
+                "create_private_output_dir must refuse symlink target"
+            );
+            assert!(
+                create_private_output_dir(&sym_dir.join(".")).is_err(),
+                "create_private_output_dir must refuse trailing `/.` symlink bypass"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        let parse_err = Cli::try_parse_from([
+            "noldor",
+            "verify",
+            "--summary-receipt",
+            "conn-001.summary.receipt.json",
+            "--request-body-out",
+            "req.bin",
+        ]);
+        assert!(
+            parse_err.is_err(),
+            "--request-body-out without --receipt MUST be rejected by clap"
+        );
     }
 }

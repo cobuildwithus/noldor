@@ -6,10 +6,15 @@
 //! 2. **Post-Quantum Hybrid Base OT (`HybridPqBaseOtSender` / `HybridPqBaseOtReceiver`)** —
 //!    NIST FIPS 203 (`ML-KEM-1024`, CNSA 2.0 Level 5) Masny-Rindal / Kyber-OT combined with
 //!    `mpz_ot::chou_orlandi` (Ristretto255), plugging directly into `mpz_ot::kos` -> `mpz_ot::ferret`.
+//!    Provides **hybrid Sender privacy** (`ML-KEM-1024 OR Ristretto255-CDH`) and **post-quantum
+//!    Receiver privacy** (`ML-KEM-1024` MLWE + information-theoretically private Chou-Orlandi);
+//!    note that Receiver choice-bit (`Delta`) secrecy relies on `ML-KEM-1024` MLWE without a
+//!    classical fallback.
 //! 3. **Dual Post-Quantum Receipt Signatures (`PqDualKeypair` / `PqDualVerifyingKey` / `PqDualSignature`)** —
 //!    signs EVERY receipt with BOTH `ML-DSA-87` (NIST FIPS 204, CNSA 2.0 Level 5 lattice) AND
-//!    `SLH-DSA-SHA2-256f` (NIST FIPS 205, 100% pure SHA-256 hash-based — survives even a complete
-//!    lattice break!).
+//!    `SLH-DSA-SHA2-256f` (NIST FIPS 205, 100% pure SHA-256 hash-based — receipt unforgeability
+//!    survives even a complete lattice break, while interactive `HybridPqBaseOt` `Delta` privacy
+//!    still relies on `ML-KEM-1024` MLWE).
 //! 4. **Post-Quantum Encrypted Transport (`PqTransportStream`)** — 1-RTT Hybrid `ML-KEM-1024` +
 //!    `X25519` -> `AES-256-GCM` bidirectional encrypted `AsyncRead + AsyncWrite` stream with
 //!    optional dual-PQ server authentication for the Relay <-> Verifier TCP link.
@@ -20,7 +25,9 @@ use std::io;
 use std::mem;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll, ready};
+use std::time::Duration;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
@@ -49,6 +56,7 @@ use serio::{SinkExt as _, stream::IoStreamExt as _};
 use sha2::{Digest as _, Sha384};
 use subtle::{Choice, ConditionallySelectable as _, ConstantTimeEq as _};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
+use tokio::sync::Semaphore;
 use zeroize::{Zeroize as _, ZeroizeOnDrop, Zeroizing};
 
 // ================================================================================================
@@ -472,6 +480,16 @@ enum HybridPqBaseOtSenderState {
 /// Post-Quantum Hybrid Base OT Sender combining `ML-KEM-1024` (FIPS 203, CNSA 2.0 Level 5)
 /// Masny-Rindal / Kyber-OT with `mpz_ot::chou_orlandi::Sender` (Ristretto255).
 ///
+/// # Security Properties
+/// - **Hybrid Sender privacy** (`ML-KEM-1024 OR Ristretto255-CDH`): each OT mask binds both the
+///   `ML-KEM-1024` shared secret and the Chou-Orlandi pad via BLAKE3, so the unchosen sender
+///   message remains hidden as long as either assumption holds.
+/// - **Post-quantum Receiver privacy** (`ML-KEM-1024` MLWE + information-theoretically private
+///   Chou-Orlandi): Chou-Orlandi hides the choice bit information-theoretically (in the ROM),
+///   while `ek_0 = (t_real - b * R mod q) || rho` hides `b` under `ML-KEM-1024` MLWE. Note that
+///   Receiver choice-bit (`Delta`) secrecy relies on `ML-KEM-1024` MLWE without a classical
+///   fallback.
+///
 /// Implements [`OTSender<Block>`] and [`Flush`], plugging directly into `mpz_ot::kos::Receiver`.
 #[derive(Debug)]
 pub struct HybridPqBaseOtSender {
@@ -539,7 +557,10 @@ impl HybridPqBaseOtSenderInner {
                 SystemRandom::new()
                     .fill(&mut seed)
                     .map_err(|_| HybridPqBaseOtError::Protocol("OS RNG failed for OT seed".into()))?;
-                ctx.io_mut().send(HybridBaseOtSetupMsg { seed }).await?;
+                ctx.io_mut()
+                    .with_limit(128)
+                    .send(HybridBaseOtSetupMsg { seed })
+                    .await?;
                 self.seed = Some(seed);
                 seed
             }
@@ -622,7 +643,12 @@ impl HybridPqBaseOtSenderInner {
             .map_err(|e| HybridPqBaseOtError::ChouOrlandi(format!("output canceled: {e}")))?;
 
         // Step 2 (Round 2 receive): receive `count` ML-KEM-1024 `ek_0` keys from Receiver.
-        let recv_msg: HybridBaseOtReceiverMsg = ctx.io_mut().expect_next().await?;
+        let recv_frame_limit = 64usize.saturating_add(expected_eks_len);
+        let recv_msg: HybridBaseOtReceiverMsg = ctx
+            .io_mut()
+            .with_limit(recv_frame_limit)
+            .expect_next()
+            .await?;
         if recv_msg.count as usize != count {
             return Err(HybridPqBaseOtError::Protocol(format!(
                 "OT count mismatch: sender expected {}, receiver sent {}",
@@ -700,7 +726,11 @@ impl HybridPqBaseOtSenderInner {
             ciphertexts.push([c0, c1]);
         }
 
+        let sender_frame_limit = 64usize
+            .saturating_add(expected_cts_len)
+            .saturating_add(count.saturating_mul(32));
         ctx.io_mut()
+            .with_limit(sender_frame_limit)
             .send(HybridBaseOtSenderMsg { cts, ciphertexts })
             .await?;
 
@@ -778,6 +808,16 @@ enum HybridPqBaseOtReceiverState {
 /// Post-Quantum Hybrid Base OT Receiver combining `ML-KEM-1024` (FIPS 203, CNSA 2.0 Level 5)
 /// Masny-Rindal / Kyber-OT with `mpz_ot::chou_orlandi::Receiver` (Ristretto255).
 ///
+/// # Security Properties
+/// - **Hybrid Sender privacy** (`ML-KEM-1024 OR Ristretto255-CDH`): each OT mask binds both the
+///   `ML-KEM-1024` shared secret and the Chou-Orlandi pad via BLAKE3, so the unchosen sender
+///   message remains hidden as long as either assumption holds.
+/// - **Post-quantum Receiver privacy** (`ML-KEM-1024` MLWE + information-theoretically private
+///   Chou-Orlandi): Chou-Orlandi hides the choice bit information-theoretically (in the ROM),
+///   while `ek_0 = (t_real - b * R mod q) || rho` hides `b` under `ML-KEM-1024` MLWE. Note that
+///   Receiver choice-bit (`Delta`) secrecy relies on `ML-KEM-1024` MLWE without a classical
+///   fallback.
+///
 /// Implements [`OTReceiver<bool, Block>`] and [`Flush`], plugging directly into `mpz_ot::kos::Sender`.
 #[derive(Debug)]
 pub struct HybridPqBaseOtReceiver {
@@ -844,7 +884,8 @@ impl HybridPqBaseOtReceiverInner {
         let seed = match self.seed {
             Some(seed) => seed,
             None => {
-                let setup: HybridBaseOtSetupMsg = ctx.io_mut().expect_next().await?;
+                let setup: HybridBaseOtSetupMsg =
+                    ctx.io_mut().with_limit(128).expect_next().await?;
                 self.seed = Some(setup.seed);
                 setup.seed
             }
@@ -954,7 +995,9 @@ impl HybridPqBaseOtReceiverInner {
             dks.push(dk_real);
         }
 
+        let recv_frame_limit = 64usize.saturating_add(expected_eks_len);
         ctx.io_mut()
+            .with_limit(recv_frame_limit)
             .send(HybridBaseOtReceiverMsg {
                 count: count_u32,
                 eks,
@@ -964,7 +1007,14 @@ impl HybridPqBaseOtReceiverInner {
         // Step 3 (Round 3 receive & finish): select `ct_b` and `c_b` in constant time without
         // secret-indexed offsets, decapsulate `ct_b` with `dk_real` -> `ss_b`, combine with
         // `co_pad_b`, and unmask `m_b`.
-        let sender_msg: HybridBaseOtSenderMsg = ctx.io_mut().expect_next().await?;
+        let sender_frame_limit = 64usize
+            .saturating_add(expected_cts_len)
+            .saturating_add(count.saturating_mul(32));
+        let sender_msg: HybridBaseOtSenderMsg = ctx
+            .io_mut()
+            .with_limit(sender_frame_limit)
+            .expect_next()
+            .await?;
         if sender_msg.cts.len() != expected_cts_len {
             return Err(HybridPqBaseOtError::Protocol(format!(
                 "sender ct payload length mismatch: expected {}, got {}",
@@ -1109,8 +1159,9 @@ pub type PqVerifyingKey = PqDualVerifyingKey;
 /// 1. `ML-DSA-87` (NIST FIPS 204, NSA CNSA 2.0 Level 5 — module-lattice signature)
 /// 2. `SLH-DSA-SHA2-256f` (NIST FIPS 205, Level 5 — 100% pure SHA-256 hash-based signature)
 ///
-/// Receipts signed with `PqDualKeypair` remain unforgeable even if ALL lattice cryptography
-/// is broken in the future.
+/// Receipt signatures produced with `PqDualKeypair` remain unforgeable even if ALL lattice
+/// cryptography is broken in the future (note: interactive `HybridPqBaseOt` choice-bit `Delta`
+/// secrecy still relies on `ML-KEM-1024` MLWE without a classical fallback).
 #[derive(Clone)]
 pub struct PqDualKeypair {
     mldsa_sk: Box<ml_dsa_87::PrivateKey>,
@@ -1210,6 +1261,9 @@ impl<'de> Deserialize<'de> for PqDualKeypair {
     }
 }
 
+/// Maximum accepted on-disk serialized size for a `PqDualKeypair` JSON file (`128 KiB`).
+const MAX_KEYPAIR_FILE_BYTES: usize = 128 * 1024;
+
 #[cfg(unix)]
 fn load_existing_keypair(path: &Path) -> Result<PqDualKeypair> {
     use std::io::Read as _;
@@ -1223,10 +1277,16 @@ fn load_existing_keypair(path: &Path) -> Result<PqDualKeypair> {
             path.display()
         );
     }
+    if !lmeta.file_type().is_file() {
+        bail!(
+            "PQ dual keypair path is not a regular file: {}",
+            path.display()
+        );
+    }
 
-    let mut file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .with_context(|| format!("failed to open PQ dual keypair at {}", path.display()))?;
     let meta = file
@@ -1238,6 +1298,14 @@ fn load_existing_keypair(path: &Path) -> Result<PqDualKeypair> {
             path.display()
         );
     }
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        bail!(
+            "PQ dual keypair at {} is owned by uid {} (expected effective uid {euid})",
+            path.display(),
+            meta.uid()
+        );
+    }
     let mode = meta.mode() & 0o777;
     if mode & 0o077 != 0 {
         bail!(
@@ -1246,10 +1314,23 @@ fn load_existing_keypair(path: &Path) -> Result<PqDualKeypair> {
             mode
         );
     }
+    if meta.len() > MAX_KEYPAIR_FILE_BYTES as u64 {
+        bail!(
+            "PQ dual keypair file at {} exceeds maximum allowed size ({MAX_KEYPAIR_FILE_BYTES} bytes)",
+            path.display()
+        );
+    }
 
-    let mut bytes = Zeroizing::new(Vec::new());
-    file.read_to_end(&mut *bytes)
+    let mut bytes = Zeroizing::new(Vec::with_capacity((meta.len() as usize).saturating_add(1)));
+    file.take((MAX_KEYPAIR_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut *bytes)
         .with_context(|| format!("failed to read PQ dual keypair at {}", path.display()))?;
+    if bytes.len() > MAX_KEYPAIR_FILE_BYTES {
+        bail!(
+            "PQ dual keypair file at {} exceeds maximum allowed size ({MAX_KEYPAIR_FILE_BYTES} bytes)",
+            path.display()
+        );
+    }
     let kp: PqDualKeypair = serde_json::from_slice(bytes.as_slice())
         .with_context(|| format!("failed to parse PQ dual keypair at {}", path.display()))?;
     Ok(kp)
@@ -1257,10 +1338,25 @@ fn load_existing_keypair(path: &Path) -> Result<PqDualKeypair> {
 
 #[cfg(not(unix))]
 fn load_existing_keypair(path: &Path) -> Result<PqDualKeypair> {
-    let bytes = Zeroizing::new(
-        std::fs::read(path)
-            .with_context(|| format!("failed to read PQ dual keypair at {}", path.display()))?,
-    );
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("failed to open PQ dual keypair at {}", path.display()))?;
+    let prealloc = file
+        .metadata()
+        .ok()
+        .map(|m| (m.len().min(MAX_KEYPAIR_FILE_BYTES as u64) as usize).saturating_add(1))
+        .unwrap_or(0);
+    let mut bytes = Zeroizing::new(Vec::with_capacity(prealloc));
+    file.take((MAX_KEYPAIR_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut *bytes)
+        .with_context(|| format!("failed to read PQ dual keypair at {}", path.display()))?;
+    if bytes.len() > MAX_KEYPAIR_FILE_BYTES {
+        bail!(
+            "PQ dual keypair file at {} exceeds maximum allowed size ({MAX_KEYPAIR_FILE_BYTES} bytes)",
+            path.display()
+        );
+    }
     let kp: PqDualKeypair = serde_json::from_slice(bytes.as_slice())
         .with_context(|| format!("failed to parse PQ dual keypair at {}", path.display()))?;
     Ok(kp)
@@ -2253,6 +2349,25 @@ where
     ))
 }
 
+/// Maximum concurrent server-side dual-PQ (`ML-DSA-87` + `SLH-DSA-SHA2-256f`) transport
+/// handshake signers allowed at once (prevents Tokio async worker starvation and CPU DoS
+/// from unauthenticated 37-byte `AWPQ` `ClientHello` floods).
+const PQ_HANDSHAKE_SIGN_MAX_CONCURRENT: usize = 4;
+
+/// Maximum time a server-side PQ transport handshake waits for a signing slot before failing fast.
+const PQ_HANDSHAKE_SIGN_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+static PQ_HANDSHAKE_SIGN_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn pq_handshake_sign_semaphore() -> &'static Arc<Semaphore> {
+    PQ_HANDSHAKE_SIGN_SEM.get_or_init(|| {
+        let permits = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, PQ_HANDSHAKE_SIGN_MAX_CONCURRENT))
+            .unwrap_or(PQ_HANDSHAKE_SIGN_MAX_CONCURRENT);
+        Arc::new(Semaphore::new(permits))
+    })
+}
+
 /// Accepts as the server over `stream` using client-first Hybrid `ML-KEM-1024` + `X25519` ->
 /// `AES-256-GCM` with `ServerFinished` key confirmation, optionally authenticating the
 /// `ServerHello` with `server_identity` (`ML-DSA-87` + `SLH-DSA-SHA2-256f`).
@@ -2368,8 +2483,28 @@ where
             ),
             None => build_server_auth_signing_input(&client_nonce, &server_hello),
         };
-        let (mldsa_sig, slh_sig) =
-            kp.sign_raw_with_ctx(&signing_input, PQ_TRANSPORT_AUTH_SIG_CTX)?;
+        // Offload CPU-heavy SLH-DSA-SHA2-256f signing onto the blocking thread pool under a
+        // bounded semaphore with a fail-fast timeout so unauthenticated 37-byte ClientHellos
+        // cannot starve Tokio async worker threads.
+        let permit = tokio::time::timeout(
+            PQ_HANDSHAKE_SIGN_ACQUIRE_TIMEOUT,
+            pq_handshake_sign_semaphore().clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "PQ transport handshake signing queue saturated (timed out after {}s)",
+                PQ_HANDSHAKE_SIGN_ACQUIRE_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|_| anyhow!("PQ transport handshake signing semaphore closed"))?;
+        let kp_for_sign = kp.clone();
+        let (mldsa_sig, slh_sig) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            kp_for_sign.sign_raw_with_ctx(&signing_input, PQ_TRANSPORT_AUTH_SIG_CTX)
+        })
+        .await
+        .map_err(|e| anyhow!("PQ transport handshake signing task panicked: {e}"))??;
         let (mldsa_pk, slh_pk) = kp.raw_public_keys();
 
         server_hello.push(flags);
@@ -3387,6 +3522,15 @@ mod tests {
         // Overly permissive mode (0o644) MUST be rejected on reload.
         std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(PqDualKeypair::load_or_create(&key_path).is_err());
+
+        // Directory (non-regular file) MUST be rejected before opening.
+        assert!(PqDualKeypair::load_or_create(&base).is_err());
+
+        // Oversized (>128 KiB) keypair file MUST be rejected even with 0o600 permissions.
+        let big_path = base.join("oversized-key.json");
+        std::fs::write(&big_path, vec![b' '; MAX_KEYPAIR_FILE_BYTES + 1]).unwrap();
+        std::fs::set_permissions(&big_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(PqDualKeypair::load_or_create(&big_path).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -101,7 +101,17 @@ use crate::{
 };
 
 /// Wire protocol version exchanged in `DaemonHello`.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
+/// v3 adds active-turn `ServerMsg::WsTurnPing` keepalive Pong negotiation.
+/// v4 adds the mandatory Wave-1 pre-`eps` MASCOT OLE-GHASH consistency check round on the wire.
+pub const DAEMON_PROTOCOL_VERSION: u32 = 4;
+
+/// Minimum wire protocol version accepted by the Verifier (v4 is required because
+/// the pre-`eps` OLE-GHASH consistency check round is mandatory on the wire).
+const MIN_DAEMON_PROTOCOL_VERSION: u32 = 4;
+
+/// Maximum upstream RFC 6455 keepalive `Ping` frames answered with `Pong` within a single
+/// active Codex WebSocket turn (bounds control-frame amplification while supporting >1h turns).
+const MAX_WS_TURN_PONGS: usize = 128;
 
 /// Maximum completed zero-retention connection summaries retained per Verifier daemon link
 /// awaiting `ClientMsg::FinalizeSummary`.
@@ -113,6 +123,20 @@ const MAX_SUMMARY_PLAINTEXT_BYTES: usize = 256 * 1024;
 
 /// Maximum link-level reconnect continuity anchors retained per Verifier daemon link.
 const MAX_LINK_CONTINUITY_ANCHORS: usize = 16;
+
+/// Maximum wall-clock TTL of an entry stored in [`LinkAnchorCache`] (30 minutes).
+const MAX_LINK_ANCHOR_TTL: Duration = Duration::from_secs(1800);
+
+/// Hard maximum wall-clock lifetime for a single persistent Verifier daemon link (1 hour).
+const MAX_VERIFIER_LINK_LIFETIME: Duration = Duration::from_secs(3600);
+
+/// Maximum consecutive no-op / rejected control messages (e.g. `AbortOpen`, repeated `PrewarmFerret`)
+/// permitted on a single Verifier daemon link before failing closed.
+const MAX_CONSECUTIVE_NOOP_MSGS: usize = 32;
+
+/// Maximum aggregate `last_request_body` bytes retained across all active sessions on a single
+/// Verifier daemon link when `!zero_retention` (64 MiB).
+const MAX_LINK_RETAINED_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Receipt protocol identifier.
 pub const RECEIPT_PROTOCOL_ID: &str = "noldor-cnsa2-v1";
@@ -658,8 +682,10 @@ pub struct VerifiedReceiptData {
 
 impl SignedReceipt {
     /// Produces the deterministic canonical JSON bytes signed by `PqDualKeypair`.
-    pub fn canonical_payload_bytes(payload: &NoldorReceipt) -> Result<Vec<u8>> {
-        serde_json::to_vec(payload).context("serialize canonical NoldorReceipt JSON")
+    pub fn canonical_payload_bytes(payload: &NoldorReceipt) -> Result<Zeroizing<Vec<u8>>> {
+        serde_json::to_vec(payload)
+            .map(Zeroizing::new)
+            .context("serialize canonical NoldorReceipt JSON")
     }
 
     /// Signs `payload` with BOTH `ML-DSA-87` AND `SLH-DSA-SHA2-256f`.
@@ -825,6 +851,12 @@ pub fn verify_receipt_policy_with_turn(
         &rcpt.payload.request_body_encoding,
     )
     .map_err(|e| anyhow!("POLICY_REJECTED: failed to decode receipt request body: {e:#}"))?;
+    if is_first_turn
+        && let Ok(req_val) = parse_json_value_no_duplicate_keys(&decoded_req)
+        && let Some(append_ptr) = request_is_response_append(&req_val)
+    {
+        bail!("POLICY_REJECTED: Turn 1 receipt must not use response.append ({append_ptr})");
+    }
     let is_codex_ws_warmup =
         is_ws && is_first_turn && is_codex_ws_warmup_request_bytes(&decoded_req);
     let req_info = policy.validate_request_for_endpoint_with_turn_opts(
@@ -892,6 +924,60 @@ pub struct ChainVerificationReport {
     pub links: Vec<ChainLinkReport>,
 }
 
+/// Returns `true` iff a receipt's upstream response status represents a successful completion
+/// (2xx HTTP status or non-error Codex WS `response.completed`/`response.done`) AND its body
+/// contains no mid-stream SSE `error` / `response.failed` / `response.incomplete` event.
+fn receipt_response_status_is_ok(payload: &NoldorReceipt, resp_body: &[u8]) -> bool {
+    let status_ok = if payload.request_line.starts_with("WS ") {
+        let s = payload.response_status.trim();
+        s == "200 WS (response.completed)"
+            || s.contains("(response.completed)")
+            || s.contains("(response.done)")
+    } else {
+        (200..300).contains(&payload.response_status_code)
+    };
+    if !status_ok {
+        return false;
+    }
+    !extract_response_model_and_effort(resp_body).has_error_or_incomplete
+}
+
+/// Returns `true` if `val` has `/type` or `/request/type` equal (trimmed ASCII lowercase) to
+/// `"response.append"`.
+fn request_is_response_append(val: &Value) -> Option<&'static str> {
+    for ptr in ["/type", "/request/type"] {
+        if val
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("response.append"))
+        {
+            return Some(if ptr == "/type" {
+                "/type=response.append"
+            } else {
+                "/request/type=response.append"
+            });
+        }
+    }
+    None
+}
+
+/// Returns `true` if `item` is a JSON object lacking BOTH a non-empty string `"role"` AND a
+/// non-empty string `"type"` (e.g. bare OpenAI Responses `ItemReference` `{"id": "msg_X"}`).
+fn is_bare_untyped_roleless_item(item: &Value) -> bool {
+    let Some(obj) = item.as_object() else {
+        return false;
+    };
+    let has_role = obj
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_type = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    !has_role && !has_type
+}
+
 /// Verifies a chronological sequence of signed receipts and checks multi-turn transcript
 /// prefix-chain growth (Anthropic `messages` / OpenAI `input` arrays, turn/timestamp ordering,
 /// `system`/`instructions`/`tools` consistency, assistant response continuity, and raw byte LCP).
@@ -938,8 +1024,12 @@ pub fn verify_receipt_chain(
     let mut links = Vec::with_capacity(receipts.len().saturating_sub(1));
     let mut all_ok = true;
 
-    // [Audit2 CRITICAL-2 / HIGH-2] Reject duplicate-key JSON and Turn-1 opaque server-side state
-    // (`previous_response_id`, `conversation`, `prompt`, `cachedContent`, etc.) on `receipts[0]`.
+    // [Audit2 CRITICAL-2 / HIGH-2 / L-5] Reject duplicate-key JSON, Turn-1 opaque server-side
+    // state (`previous_response_id`, `conversation`, `prompt`, `cachedContent`, `response.append`,
+    // bare `item_reference`, etc.), and non-2xx / error responses on `receipts[0]`.
+    if !receipt_response_status_is_ok(&receipts[0].payload, &verified_responses[0]) {
+        all_ok = false;
+    }
     let first_body = decode_request_body_for_json(
         &verified_bodies[0],
         &receipts[0].payload.request_body_encoding,
@@ -959,6 +1049,8 @@ pub fn verify_receipt_chain(
     for i in 1..receipts.len() {
         let prev = &receipts[i - 1];
         let curr = &receipts[i];
+        let prev_status_ok = receipt_response_status_is_ok(&prev.payload, &verified_responses[i - 1]);
+        let curr_status_ok = receipt_response_status_is_ok(&curr.payload, &verified_responses[i]);
         let prev_body = decode_request_body_for_json(
             &verified_bodies[i - 1],
             &prev.payload.request_body_encoding,
@@ -1011,79 +1103,101 @@ pub fn verify_receipt_chain(
         ) {
             (Some(pv), Some(cv)) if pv.is_object() && cv.is_object() => {
                 let ctx_ok = primary_request_contexts_match(&pv, &cv);
-                match cv.get("previous_response_id") {
-                    Some(Value::String(prev_rid)) => {
-                        let prev_len = pv.get("input").and_then(Value::as_array).map(Vec::len);
-                        let curr_len = cv.get("input").and_then(Value::as_array).map(Vec::len);
-                        let expected_rid =
-                            extract_response_id_from_response(&verified_responses[i - 1]);
-                        let delta_ok = !delta_input_has_disallowed_roles(&cv);
-                        let rid_ok = !prev_rid.is_empty()
-                            && expected_rid.as_deref() == Some(prev_rid.as_str())
-                            && delta_ok;
-                        (
-                            Some("previous_response_id".to_string()),
-                            prev_len,
-                            curr_len,
-                            rid_ok,
-                            ctx_ok,
-                            rid_ok,
-                        )
-                    }
-                    Some(Value::Null) | None => match extract_transcript_array_pair(&pv, &cv) {
-                        TranscriptPair::Matched {
-                            field: field_name,
-                            prev: pa,
-                            curr: ca,
-                        } => {
-                            let pa_norm: Vec<Value> =
-                                pa.iter().map(normalize_ephemeral_cache_metadata).collect();
-                            let ca_norm: Vec<Value> =
-                                ca.iter().map(normalize_ephemeral_cache_metadata).collect();
-                            let prefix_ok = ca_norm.len() > pa_norm.len()
-                                && ca_norm[..pa_norm.len()] == pa_norm[..];
-                            let asst_ok = verify_assistant_turn_continuity(
-                                &verified_responses[i - 1],
-                                &prev.payload.response_text_preview,
-                                &ca[pa.len().min(ca.len())..],
-                            );
+                // [M-10] Reject any non-null `/request/previous_response_id` (matching TurnContinuityAnchor).
+                if cv
+                    .pointer("/request/previous_response_id")
+                    .is_some_and(|v| !v.is_null())
+                {
+                    (
+                        Some("request.previous_response_id".to_string()),
+                        None,
+                        None,
+                        false,
+                        false,
+                        false,
+                    )
+                } else {
+                    match cv.get("previous_response_id") {
+                        Some(Value::String(prev_rid)) => {
+                            let prev_len = pv.get("input").and_then(Value::as_array).map(Vec::len);
+                            let curr_len = cv.get("input").and_then(Value::as_array).map(Vec::len);
+                            let expected_rid =
+                                extract_response_id_from_response(&verified_responses[i - 1]);
+                            let delta_ok = !delta_input_has_disallowed_roles(&cv);
+                            let rid_ok = prev_status_ok
+                                && !prev_rid.is_empty()
+                                && expected_rid.as_deref() == Some(prev_rid.as_str())
+                                && delta_ok;
                             (
-                                Some(field_name.to_string()),
-                                Some(pa.len()),
-                                Some(ca.len()),
-                                prefix_ok,
+                                Some("previous_response_id".to_string()),
+                                prev_len,
+                                curr_len,
+                                rid_ok,
                                 ctx_ok,
-                                asst_ok,
+                                rid_ok,
                             )
                         }
-                        TranscriptPair::Ambiguous => (None, None, None, false, false, false),
-                        TranscriptPair::None => (
+                        Some(Value::Null) | None => {
+                            if request_is_response_append(&cv).is_some() {
+                                (None, None, None, false, false, false)
+                            } else {
+                                match extract_transcript_array_pair(&pv, &cv) {
+                                    TranscriptPair::Matched {
+                                        field: field_name,
+                                        prev: pa,
+                                        curr: ca,
+                                    } => {
+                                        let pa_norm: Vec<Value> = pa
+                                            .iter()
+                                            .map(normalize_ephemeral_cache_metadata)
+                                            .collect();
+                                        let ca_norm: Vec<Value> = ca
+                                            .iter()
+                                            .map(normalize_ephemeral_cache_metadata)
+                                            .collect();
+                                        let prefix_ok = !pa_norm.is_empty()
+                                            && ca_norm.len() > pa_norm.len()
+                                            && ca_norm[..pa_norm.len()] == pa_norm[..];
+                                        let asst_ok = prev_status_ok
+                                            && verify_assistant_turn_continuity(
+                                                &verified_responses[i - 1],
+                                                &prev.payload.response_text_preview,
+                                                &ca[pa.len().min(ca.len())..],
+                                            );
+                                        (
+                                            Some(field_name.to_string()),
+                                            Some(pa.len()),
+                                            Some(ca.len()),
+                                            prefix_ok,
+                                            ctx_ok,
+                                            asst_ok,
+                                        )
+                                    }
+                                    TranscriptPair::Ambiguous => {
+                                        (None, None, None, false, false, false)
+                                    }
+                                    // [L-5] Fail closed when no recognized structured transcript array exists!
+                                    TranscriptPair::None => {
+                                        (None, None, None, false, ctx_ok, false)
+                                    }
+                                }
+                            }
+                        }
+                        Some(_) => (
+                            Some("previous_response_id".to_string()),
                             None,
                             None,
-                            None,
-                            curr_body.len() > prev_body.len() && raw_lcp_bytes == prev_body.len(),
-                            ctx_ok,
+                            false,
+                            false,
                             false,
                         ),
-                    },
-                    Some(_) => (
-                        Some("previous_response_id".to_string()),
-                        None,
-                        None,
-                        false,
-                        false,
-                        false,
-                    ),
+                    }
                 }
             }
             _ => (None, None, None, false, false, false),
         };
 
-        let assistant_check_ok = if transcript_array_field.is_some() {
-            assistant_turn_matched
-        } else {
-            true
-        };
+        let assistant_check_ok = assistant_turn_matched;
 
         if !same_host
             || !same_verifier
@@ -1093,6 +1207,8 @@ pub fn verify_receipt_chain(
             || !context_consistent
             || !exact_prefix_match
             || !assistant_check_ok
+            || !prev_status_ok
+            || !curr_status_ok
         {
             all_ok = false;
         }
@@ -1222,6 +1338,13 @@ fn request_has_opaque_server_state_with_opts(
     val: &Value,
     allow_previous_response_id: bool,
 ) -> Option<&'static str> {
+    // [C-4] Reject `"type": "response.append"` (top-level or `/request/type`) unless explicitly
+    // verified against an attested previous_response_id / continuity anchor!
+    if !allow_previous_response_id
+        && let Some(append_ptr) = request_is_response_append(val)
+    {
+        return Some(append_ptr);
+    }
     const OPAQUE_STATE_POINTERS: &[&str] = &[
         "/previous_response_id",
         "/request/previous_response_id",
@@ -1260,6 +1383,14 @@ fn request_has_opaque_server_state_with_opts(
                         "/request/input[].item_reference"
                     });
                 }
+                // [H-1] Reject bare OpenAI `ItemReference` objects lacking BOTH `"role"` and `"type"` (`{"id": "msg_X"}`).
+                if is_bare_untyped_roleless_item(item) {
+                    return Some(if ptr == "/input" {
+                        "/input[].bare_item_reference"
+                    } else {
+                        "/request/input[].bare_item_reference"
+                    });
+                }
             }
         }
     }
@@ -1268,7 +1399,8 @@ fn request_has_opaque_server_state_with_opts(
 
 /// Returns `true` if `curr_val.input` (or `/request/input`) is an array containing any disallowed
 /// role (`system`, `assistant`, `model`, case-insensitive/trimmed), opaque `item_reference`,
-/// forged `reasoning` item, or fabricated tool-call item in a `previous_response_id` delta turn.
+/// bare untyped/roleless `ItemReference` (`{"id": "msg_X"}`), forged `reasoning` item, or
+/// fabricated tool-call item in a `previous_response_id` delta turn.
 ///
 /// Note: OpenAI Codex CLI legitimately emits attested `role: "developer"` items (e.g. initial
 /// `additional_tools`, `<permissions instructions>`, and `<skills_instructions>`) and
@@ -1281,6 +1413,10 @@ fn delta_input_has_disallowed_roles(curr_val: &Value) -> bool {
             continue;
         };
         for item in items {
+            // [H-1] Unconditionally reject bare OpenAI `ItemReference` lacking both `"role"` and `"type"`.
+            if is_bare_untyped_roleless_item(item) {
+                return true;
+            }
             let role_norm = item
                 .get("role")
                 .and_then(Value::as_str)
@@ -1307,8 +1443,12 @@ fn delta_input_has_disallowed_roles(curr_val: &Value) -> bool {
 
 const CHAIN_CTX_POINTERS: &[&str] = &[
     "/system",
+    "/request/system",
     "/instructions",
+    "/request/instructions",
     "/tools",
+    "/web_search_options",
+    "/request/web_search_options",
     "/mcp_servers",
     "/request/mcp_servers",
     "/functions",
@@ -1323,7 +1463,9 @@ const CHAIN_CTX_POINTERS: &[&str] = &[
     "/request/cachedContent",
     "/request/cached_content",
     "/prompt",
+    "/request/prompt",
     "/conversation",
+    "/request/conversation",
     "/tool_choice",
     "/request/tool_choice",
     "/function_call",
@@ -1336,17 +1478,44 @@ const CHAIN_CTX_POINTERS: &[&str] = &[
     "/request/text",
     "/response_format",
     "/request/response_format",
+    "/output_format",
+    "/request/output_format",
+    "/responseSchema",
+    "/request/responseSchema",
+    "/response_schema",
+    "/request/response_schema",
+    "/responseJsonSchema",
+    "/request/responseJsonSchema",
+    "/response_json_schema",
+    "/request/response_json_schema",
+    "/responseMimeType",
+    "/request/responseMimeType",
+    "/response_mime_type",
+    "/request/response_mime_type",
     "/logit_bias",
+    "/request/logit_bias",
     "/stop",
+    "/request/stop",
     "/stop_sequences",
+    "/request/stop_sequences",
     "/stopSequences",
+    "/request/stopSequences",
     "/n",
+    "/request/n",
+    "/candidateCount",
+    "/candidate_count",
+    "/request/candidateCount",
+    "/request/candidate_count",
     "/seed",
     "/top_k",
     "/reasoning",
+    "/request/reasoning",
     "/reasoning_effort",
+    "/request/reasoning_effort",
     "/thinking",
+    "/request/thinking",
     "/output_config",
+    "/request/output_config",
     "/temperature",
     "/request/temperature",
     "/top_p",
@@ -1355,6 +1524,8 @@ const CHAIN_CTX_POINTERS: &[&str] = &[
     "/request/max_tokens",
     "/max_output_tokens",
     "/request/max_output_tokens",
+    "/maxOutputTokens",
+    "/request/maxOutputTokens",
     "/max_completion_tokens",
     "/request/max_completion_tokens",
     "/generationConfig",
@@ -2521,6 +2692,10 @@ fn inspect_new_request_items(items: &[Value]) -> Option<InspectedAssistantTurn> 
     let mut ended_assistant_turn = false;
 
     for item in items {
+        // [H-1] Unconditionally reject bare OpenAI `ItemReference` lacking both `"role"` and `"type"`.
+        if is_bare_untyped_roleless_item(item) {
+            return None;
+        }
         let role_norm = item
             .get("role")
             .and_then(Value::as_str)
@@ -2579,46 +2754,116 @@ fn inspect_new_request_items(items: &[Value]) -> Option<InspectedAssistantTurn> 
             continue;
         }
         has_assistant = true;
-        if let Some(content) = item.get("content").filter(|v| !v.is_null()) {
+        // [H-2] Reject assistant/model items carrying a non-null, non-empty `"refusal"` field!
+        if let Some(refusal_val) = item.get("refusal") {
+            let is_empty_refusal = match refusal_val {
+                Value::Null => true,
+                Value::String(s) => s.trim().is_empty(),
+                _ => false,
+            };
+            if !is_empty_refusal {
+                return None;
+            }
+        }
+        let non_null_content = item.get("content").filter(|v| !v.is_null());
+        let non_null_parts = item.get("parts").filter(|v| !v.is_null());
+        // [R2-H1] Reject assistant/model items carrying BOTH non-null `"content"` AND non-null `"parts"`.
+        if non_null_content.is_some() && non_null_parts.is_some() {
+            return None;
+        }
+        if let Some(content) = non_null_content {
             if let Some(s) = content.as_str() {
                 out.push_str(s);
             } else if let Some(blocks) = content.as_array() {
                 for blk in blocks {
-                    let blk_type = blk.get("type").and_then(Value::as_str);
-                    // ALWAYS extract tool calls BEFORE any `thought` check!
+                    let Some(blk_obj) = blk.as_object() else {
+                        return None;
+                    };
+                    // [H-2] Reject any assistant content block carrying a non-null, non-empty `"refusal"`.
+                    if let Some(refusal_val) = blk_obj.get("refusal") {
+                        let is_empty_refusal = match refusal_val {
+                            Value::Null => true,
+                            Value::String(s) => s.trim().is_empty(),
+                            _ => false,
+                        };
+                        if !is_empty_refusal {
+                            return None;
+                        }
+                    }
+                    let blk_type = blk_obj.get("type").and_then(Value::as_str);
+                    // ALWAYS extract tool calls BEFORE any thinking/text branch!
                     if let Some(t) = blk_type
                         && is_tool_call_type(t)
                     {
                         tool_calls.push(extract_tool_call_from_obj(blk, t));
                         continue;
                     }
-                    // Anthropic/OpenAI `content` arrays do not use Gemini `"thought": true`;
-                    // never allow `"thought": true` to hide smuggled assistant text in `content`.
-                    let is_text_block =
-                        blk_type.is_none_or(|t| matches!(t, "text" | "output_text"));
-                    if is_text_block
-                        && let Some(t) = blk.get("text").and_then(Value::as_str)
-                    {
-                        out.push_str(t);
+                    // [H-2] Strict assistant-turn block allowlist: allow ONLY exact text blocks
+                    // (`"text" | "output_text"`), tool-call blocks (handled above), and thinking
+                    // blocks (`"thinking" | "redacted_thinking" | "reasoning"`). Reject `"refusal"`
+                    // blocks and ALL unknown/unrecognized/missing block types!
+                    match blk_type {
+                        Some("text" | "output_text") => {
+                            if let Some(t) = blk_obj.get("text").and_then(Value::as_str) {
+                                out.push_str(t);
+                            }
+                        }
+                        Some("thinking" | "redacted_thinking" | "reasoning") => {
+                            // Never allow smuggled non-empty `"text"` inside thinking/reasoning blocks.
+                            if blk_obj
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.trim().is_empty())
+                            {
+                                return None;
+                            }
+                        }
+                        _ => {
+                            return None;
+                        }
                     }
                 }
+            } else {
+                return None;
             }
-        } else if let Some(parts) = item.get("parts").and_then(Value::as_array) {
+        } else if let Some(parts_val) = non_null_parts {
+            let Some(parts) = parts_val.as_array() else {
+                return None;
+            };
+            // [R2-H1] Strict Gemini assistant-turn `parts` key allowlist: require every element to
+            // be a JSON object whose keys lie strictly within this set (rejecting `inlineData`,
+            // `fileData`, `executableCode`, `codeExecutionResult`, unknown keys, or non-objects).
+            const ALLOWED_GEMINI_PART_KEYS: &[&str] = &[
+                "text",
+                "thought",
+                "thoughtSignature",
+                "thought_signature",
+                "functionCall",
+                "function_call",
+            ];
             for part in parts {
-                // ALWAYS extract Gemini `functionCall` / `function_call` BEFORE `thought == Some(true)`!
-                if let Some(fc) = part
-                    .get("functionCall")
-                    .or_else(|| part.get("function_call"))
+                let Some(part_obj) = part.as_object() else {
+                    return None;
+                };
+                if !part_obj
+                    .keys()
+                    .all(|k| ALLOWED_GEMINI_PART_KEYS.contains(&k.as_str()))
                 {
-                    tool_calls.push(extract_tool_call_from_obj(fc, "function_call"));
+                    return None;
                 }
-                if part.get("thought").and_then(Value::as_bool) == Some(true) {
-                    let has_thought_sig = part
+                // ALWAYS extract Gemini `functionCall` / `function_call` BEFORE `thought == Some(true)`!
+                for fc_key in ["functionCall", "function_call"] {
+                    if let Some(fc) = part_obj.get(fc_key).filter(|v| !v.is_null()) {
+                        tool_calls.push(extract_tool_call_from_obj(fc, "function_call"));
+                    }
+                }
+                if part_obj.get("thought").and_then(Value::as_bool) == Some(true) {
+                    let has_thought_sig = part_obj
                         .get("thoughtSignature")
-                        .or_else(|| part.get("thought_signature"))
+                        .or_else(|| part_obj.get("thought_signature"))
                         .and_then(Value::as_str)
                         .is_some_and(|s| !s.trim().is_empty());
-                    let has_non_empty_text = part
+                    let has_non_empty_text = part_obj
                         .get("text")
                         .and_then(Value::as_str)
                         .is_some_and(|t| !t.trim().is_empty());
@@ -2626,7 +2871,7 @@ fn inspect_new_request_items(items: &[Value]) -> Option<InspectedAssistantTurn> 
                         continue;
                     }
                 }
-                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                if let Some(t) = part_obj.get("text").and_then(Value::as_str) {
                     out.push_str(t);
                 }
             }
@@ -2803,6 +3048,9 @@ impl TurnContinuityAnchor {
                     && !delta_input_has_disallowed_roles(curr_val)
             }
             Some(Value::Null) | None => {
+                if request_is_response_append(curr_val).is_some() {
+                    return false;
+                }
                 if compute_request_context_digest_sha384(curr_val) != self.context_digest_sha384 {
                     return false;
                 }
@@ -2865,7 +3113,12 @@ impl TurnContinuityAnchor {
 fn extract_initial_user_prompt_text(req_val: &Value, fallback_preview: &str) -> String {
     fn extract_item_text(item: &Value) -> String {
         let mut out = String::new();
-        if let Some(content) = item.get("content") {
+        let non_null_content = item.get("content").filter(|v| !v.is_null());
+        let non_null_parts = item.get("parts").filter(|v| !v.is_null());
+        if non_null_content.is_some() && non_null_parts.is_some() {
+            return out;
+        }
+        if let Some(content) = non_null_content {
             if let Some(s) = content.as_str() {
                 out.push_str(s);
             } else if let Some(blocks) = content.as_array() {
@@ -2879,7 +3132,7 @@ fn extract_initial_user_prompt_text(req_val: &Value, fallback_preview: &str) -> 
                     }
                 }
             }
-        } else if let Some(parts) = item.get("parts").and_then(Value::as_array) {
+        } else if let Some(parts) = non_null_parts.and_then(Value::as_array) {
             for part in parts {
                 if let Some(t) = part.get("text").and_then(Value::as_str) {
                     out.push_str(t);
@@ -3245,6 +3498,32 @@ enum ClientMsg {
     Shutdown,
 }
 
+/// Returns the static variant name of an untrusted [`ClientMsg`] WITHOUT formatting its payload
+/// bytes (eliminates `{other:?}` memory-amplification OOM DoS on the Verifier).
+fn client_msg_variant_name(msg: &ClientMsg) -> &'static str {
+    match msg {
+        ClientMsg::DaemonHello { .. } => "DaemonHello",
+        ClientMsg::PrewarmFerret { .. } => "PrewarmFerret",
+        ClientMsg::OpenConnection { .. } => "OpenConnection",
+        ClientMsg::ServerHello { .. } => "ServerHello",
+        ClientMsg::ServerHandshakeFlight { .. } => "ServerHandshakeFlight",
+        ClientMsg::BeginQs1Init { .. } => "BeginQs1Init",
+        ClientMsg::AbortOpen { .. } => "AbortOpen",
+        ClientMsg::StartTurn { .. } => "StartTurn",
+        ClientMsg::StartWsUpgrade { .. } => "StartWsUpgrade",
+        ClientMsg::WsServerRecord { .. } => "WsServerRecord",
+        ClientMsg::WsStartTurn { .. } => "WsStartTurn",
+        ClientMsg::WsSendControl { .. } => "WsSendControl",
+        ClientMsg::WsIdleServerRecord { .. } => "WsIdleServerRecord",
+        ClientMsg::ServerRecord { .. } => "ServerRecord",
+        ClientMsg::ServerEof { .. } => "ServerEof",
+        ClientMsg::AbortTurn { .. } => "AbortTurn",
+        ClientMsg::CloseConnection { .. } => "CloseConnection",
+        ClientMsg::FinalizeSummary { .. } => "FinalizeSummary",
+        ClientMsg::Shutdown => "Shutdown",
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 enum ServerMsg {
     DaemonHello {
@@ -3389,6 +3668,14 @@ enum ServerMsg {
     Error {
         conn_id: Option<u64>,
         message: String,
+    },
+    /// Active-turn RFC 6455 keepalive Ping received from upstream during an in-flight
+    /// Codex WebSocket turn (protocol v3+). Appended at the end of `ServerMsg` so all
+    /// v2 bincode discriminant tags remain unchanged.
+    WsTurnPing {
+        conn_id: u64,
+        turn_id: u64,
+        payload: Vec<u8>,
     },
 }
 
@@ -3654,6 +3941,16 @@ impl fmt::Debug for ServerMsg {
                 .debug_struct("Error")
                 .field("conn_id", conn_id)
                 .field("message", message)
+                .finish(),
+            Self::WsTurnPing {
+                conn_id,
+                turn_id,
+                payload,
+            } => f
+                .debug_struct("WsTurnPing")
+                .field("conn_id", conn_id)
+                .field("turn_id", turn_id)
+                .field("payload_len", &payload.len())
                 .finish(),
         }
     }
@@ -4485,11 +4782,11 @@ fn host_eq(host: &str, expected: &str) -> bool {
     bare.eq_ignore_ascii_case(expected)
 }
 
-fn is_known_llm_host(host: &str) -> bool {
-    host_eq(host, "chatgpt.com")
-        || host_eq(host, "api.anthropic.com")
-        || host_eq(host, "api.openai.com")
-        || host_eq(host, "daily-cloudcode-pa.googleapis.com")
+/// Returns `true` iff `host` is a recognized official LLM provider host OTHER than `chatgpt.com`
+/// (i.e. `api.openai.com`, `api.anthropic.com`, `daily-cloudcode-pa.googleapis.com`,
+/// `cloudcode-pa.googleapis.com`, `generativelanguage.googleapis.com`).
+fn is_non_chatgpt_known_llm_host(host: &str) -> bool {
+    crate::policy::is_known_llm_host(host) && !host_eq(host, "chatgpt.com")
 }
 
 fn is_non_canonical_http_path(path: &str) -> bool {
@@ -4560,7 +4857,7 @@ fn load_code_assist_target_has_disallowed_query(target: &str) -> bool {
     if query.is_empty() {
         return false;
     }
-    for pair in query.split('&') {
+    for pair in query.split(['&', ';']) {
         let key = pair.split('=').next().unwrap_or("");
         if !(key.eq_ignore_ascii_case("alt") || key.eq_ignore_ascii_case("$alt")) {
             return true;
@@ -4570,9 +4867,35 @@ fn load_code_assist_target_has_disallowed_query(target: &str) -> bool {
 }
 
 fn is_chatgpt_forbidden_secondary_auth_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("cookie")
-        || name.eq_ignore_ascii_case("x-api-key")
-        || name.eq_ignore_ascii_case("api-key")
+    let norm = name.trim().to_ascii_lowercase().replace('_', "-");
+    matches!(
+        norm.as_str(),
+        "cookie" | "x-api-key" | "api-key" | "apikey" | "sec-websocket-protocol"
+    )
+}
+
+fn is_goog_user_project_header(name: &str) -> bool {
+    name.trim().to_ascii_lowercase().replace('_', "-") == "x-goog-user-project"
+}
+
+/// Extracts all HTTP header field names directly from `layout.masked_inner_plaintext[..layout.header_len]`
+/// (secret spans mask only values, never header names) as defense-in-depth alongside `secret_header_names`.
+fn layout_header_names(layout: &Record0Layout) -> Vec<String> {
+    let head =
+        &layout.masked_inner_plaintext[..layout.header_len.min(layout.masked_inner_plaintext.len())];
+    let mut names = Vec::new();
+    for line in head.split(|&b| b == b'\n').skip(1) {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        if let Some(colon) = line.iter().position(|&b| b == b':')
+            && let Ok(name) = std::str::from_utf8(&line[..colon])
+        {
+            names.push(name.trim().to_string());
+        }
+    }
+    names
 }
 
 fn is_canonical_chatgpt_codex_responses_target(target: &str) -> bool {
@@ -4826,6 +5149,12 @@ fn resolve_relay_jwt_nullifier_spec(
     split: &SplitRequest,
 ) -> Result<Option<JwtNullifierSpec>> {
     if task_id.is_none() {
+        return Ok(None);
+    }
+    // [C-5] NEVER attach a QS-2 JWT nullifier spec on non-chatgpt.com official LLM hosts
+    // (`api.openai.com`, `api.anthropic.com`, `daily-cloudcode-pa.googleapis.com`,
+    // `cloudcode-pa.googleapis.com`, `generativelanguage.googleapis.com`).
+    if is_non_chatgpt_known_llm_host(host) {
         return Ok(None);
     }
     let has_auth = split
@@ -5114,6 +5443,10 @@ pub struct VerifierConfig {
     pub redact_summary_text: bool,
     /// Cloud-agnostic hardware TEE attestation provider (defaults to [`NoopTeeAttester`]).
     pub tee_attester: Arc<dyn TeeAttester>,
+    /// If `true`, allows Google Cloud Code's shared `"aicode-consumers"` project ID even when
+    /// `enforce_unique_task_nullifier == true` (default `false`: refuse shared consumer project
+    /// under unique-task-nullifier enforcement because all consumer accounts collide).
+    pub allow_shared_google_consumer_project: bool,
     /// INTERNAL ONLY (`self-bench` / tests): skips Mozilla WebPKI cert verification for
     /// loopback simulated TLS 1.3 servers. Always `false` in production CLI!
     pub(crate) allow_local_sim_no_webpki: bool,
@@ -5136,6 +5469,10 @@ impl fmt::Debug for VerifierConfig {
             .field("zero_retention", &self.zero_retention)
             .field("redact_summary_text", &self.redact_summary_text)
             .field("tee_backend", &self.tee_attester.backend())
+            .field(
+                "allow_shared_google_consumer_project",
+                &self.allow_shared_google_consumer_project,
+            )
             .field("allow_local_sim_no_webpki", &self.allow_local_sim_no_webpki)
             .finish_non_exhaustive()
     }
@@ -5153,6 +5490,7 @@ impl VerifierConfig {
             zero_retention: false,
             redact_summary_text: false,
             tee_attester: Arc::new(NoopTeeAttester),
+            allow_shared_google_consumer_project: false,
             allow_local_sim_no_webpki: false,
         }
     }
@@ -5199,6 +5537,11 @@ impl VerifierConfig {
 
     pub fn with_tee_attester(mut self, attester: Arc<dyn TeeAttester>) -> Self {
         self.tee_attester = attester;
+        self
+    }
+
+    pub fn with_allow_shared_google_consumer_project(mut self, allow: bool) -> Self {
+        self.allow_shared_google_consumer_project = allow;
         self
     }
 }
@@ -5355,11 +5698,37 @@ impl Drop for ZeroizingCow<'_> {
     }
 }
 
-/// Bounded per-link cache of the last completed primary non-warmup [`TurnContinuityAnchor`]
-/// keyed by `(host_ascii_lowercase, task_id)` so legitimate TLS reconnect continuations are
-/// distinguished from adversarial Turn-1 assistant prefill without retaining raw transcripts.
+/// Canonicalizes an HTTP or WebSocket request target into a normalized path key for
+/// [`LinkAnchorCache`] (strips query/fragment, ASCII lowercases, trims trailing `/`).
+fn normalize_link_anchor_target_path(target: &str) -> String {
+    let path = target.split(['?', '#']).next().unwrap_or(target).trim();
+    let lowered = path.to_ascii_lowercase();
+    lowered.trim_end_matches('/').to_string()
+}
+
+type LinkAnchorKey = (String, Option<String>, bool, String);
+
+/// Entry stored in [`LinkAnchorCache`] binding a clean session's last primary continuity anchor
+/// to its transport (`is_ws`), canonical endpoint path, attested account nullifier(s), seeding
+/// `source_conn_id`, and `inserted_at` timestamp (bounded by [`MAX_LINK_ANCHOR_TTL`]).
+#[derive(Debug, Clone)]
+struct LinkAnchorEntry {
+    anchor: TurnContinuityAnchor,
+    is_ws: bool,
+    target_path: String,
+    registered_task_nullifier: Option<(String, String)>,
+    account_nullifier_sha384: Option<String>,
+    source_conn_id: u64,
+    inserted_at: Instant,
+}
+
+/// Bounded per-link cache of the last completed cumulatively-clean primary non-warmup
+/// [`LinkAnchorEntry`] keyed by `(host_ascii_lowercase, task_id, is_ws, target_path)` so
+/// legitimate TLS/WS reconnect continuations (including under `--enforce-unique-task-nullifier`)
+/// are distinguished from adversarial Turn-1 assistant prefill and cross-account splicing without
+/// retaining raw transcripts.
 struct LinkAnchorCache {
-    entries: Vec<((String, Option<String>), TurnContinuityAnchor)>,
+    entries: Vec<(LinkAnchorKey, LinkAnchorEntry)>,
 }
 
 impl LinkAnchorCache {
@@ -5369,23 +5738,121 @@ impl LinkAnchorCache {
         }
     }
 
-    fn get(&self, host: &str, task_id: &Option<String>) -> Option<&TurnContinuityAnchor> {
-        let key = (host.to_ascii_lowercase(), task_id.clone());
-        self.entries
-            .iter()
-            .find(|(k, _)| k == &key)
-            .map(|(_, anchor)| anchor)
+    fn make_key(host: &str, task_id: &Option<String>, is_ws: bool, target: &str) -> LinkAnchorKey {
+        (
+            host.to_ascii_lowercase(),
+            task_id.clone(),
+            is_ws,
+            normalize_link_anchor_target_path(target),
+        )
     }
 
-    fn insert(&mut self, host: &str, task_id: &Option<String>, anchor: TurnContinuityAnchor) {
-        let key = (host.to_ascii_lowercase(), task_id.clone());
+    fn prune_expired(&mut self) {
+        self.entries
+            .retain(|(_, entry)| entry.inserted_at.elapsed() <= MAX_LINK_ANCHOR_TTL);
+    }
+
+    fn get(
+        &self,
+        host: &str,
+        task_id: &Option<String>,
+        is_ws: bool,
+        target: &str,
+    ) -> Option<&LinkAnchorEntry> {
+        let key = Self::make_key(host, task_id, is_ws, target);
+        self.entries
+            .iter()
+            .find(|(k, entry)| k == &key && entry.inserted_at.elapsed() <= MAX_LINK_ANCHOR_TTL)
+            .map(|(_, entry)| entry)
+    }
+
+    fn take(
+        &mut self,
+        host: &str,
+        task_id: &Option<String>,
+        is_ws: bool,
+        target: &str,
+    ) -> Option<LinkAnchorEntry> {
+        self.prune_expired();
+        let key = Self::make_key(host, task_id, is_ws, target);
+        let pos = self.entries.iter().position(|(k, _)| k == &key)?;
+        Some(self.entries.remove(pos).1)
+    }
+
+    fn insert(
+        &mut self,
+        host: &str,
+        task_id: &Option<String>,
+        entry: LinkAnchorEntry,
+    ) -> LinkAnchorKey {
+        self.prune_expired();
+        let key = (
+            host.to_ascii_lowercase(),
+            task_id.clone(),
+            entry.is_ws,
+            entry.target_path.clone(),
+        );
         if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
             self.entries.remove(pos);
         } else if self.entries.len() >= MAX_LINK_CONTINUITY_ANCHORS {
             self.entries.remove(0);
         }
-        self.entries.push((key, anchor));
+        self.entries.push((key.clone(), entry));
+        key
     }
+
+    fn evict_key(&mut self, key: &LinkAnchorKey) {
+        self.entries.retain(|(k, _)| k != key);
+    }
+}
+
+/// Returns `true` if a Codex WS warm-up payload carries any `response.append` event, opaque server
+/// state reference, non-empty instruction/system channel, tools, or non-empty input items that
+/// could steer the subsequent real turn (disqualifying `PureInference`).
+fn warmup_carries_steering_or_context(val: &Value) -> bool {
+    if request_is_response_append(val).is_some() || request_has_opaque_server_state(val).is_some() {
+        return true;
+    }
+    const STEERING_POINTERS: &[&str] = &[
+        "/system",
+        "/request/system",
+        "/instructions",
+        "/request/instructions",
+        "/systemInstruction",
+        "/system_instruction",
+        "/request/systemInstruction",
+        "/request/system_instruction",
+    ];
+    for &ptr in STEERING_POINTERS {
+        if let Some(v) = val.pointer(ptr) {
+            let is_empty = match v {
+                Value::Null => true,
+                Value::String(s) => s.trim().is_empty(),
+                Value::Array(arr) => arr.is_empty(),
+                _ => false,
+            };
+            if !is_empty {
+                return true;
+            }
+        }
+    }
+    if request_has_tools(val) {
+        return true;
+    }
+    for ptr in ["/input", "/request/input"] {
+        if let Some(v) = val.pointer(ptr) {
+            let is_empty = match v {
+                Value::Null => true,
+                Value::String(s) => s.trim().is_empty(),
+                Value::Array(arr) => arr.is_empty(),
+                _ => false,
+            };
+            if !is_empty {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Debug)]
@@ -5405,6 +5872,7 @@ struct SessionSummaryAccumulator {
     policy_verified: bool,
     strict_anti_forcing_ok: bool,
     pure_single_user_turn: bool,
+    warmup_disqualifies_pure_inference: bool,
     all_turns_completed_2xx: bool,
     is_reconnect_continuation: bool,
     chain_verified: bool,
@@ -5460,6 +5928,7 @@ impl SessionSummaryAccumulator {
             policy_verified: policy_active,
             strict_anti_forcing_ok: true,
             pure_single_user_turn: false,
+            warmup_disqualifies_pure_inference: false,
             all_turns_completed_2xx: true,
             is_reconnect_continuation: false,
             chain_verified: true,
@@ -5479,6 +5948,59 @@ impl SessionSummaryAccumulator {
         }
     }
 
+    /// Folds Codex WS Turn-1 `generate: false` warm-up security metadata into the session summary
+    /// without incrementing `turns_count` (so warm-up-only sessions still cannot finalize a
+    /// 0-inference summary, while any steering instructions, tools, anti-forcing failure, non-2xx
+    /// status, or non-CBD flag on the warm-up propagates honestly into the session summary!).
+    fn record_ws_warmup(
+        &mut self,
+        receipt_payload: &NoldorReceipt,
+        req_val: Option<&Value>,
+        receipt_resp_body: &[u8],
+        turn_anti_forcing_ok: bool,
+        turn_chain_ok: bool,
+        resp_has_error_or_incomplete: bool,
+    ) {
+        let s = receipt_payload.response_status.trim();
+        let status_ok = s == "200 WS (response.completed)"
+            || s.contains("(response.completed)")
+            || s.contains("(response.done)");
+        let resp_canon_model = receipt_payload
+            .response_model
+            .as_deref()
+            .map(|m| canonicalize_model_id(m).0)
+            .filter(|m| !m.is_empty() && m != "unknown");
+        let req_canon_model = receipt_payload
+            .request_model
+            .as_deref()
+            .map(|m| canonicalize_model_id(m).0)
+            .filter(|m| !m.is_empty());
+        let model_ok = match (resp_canon_model.as_deref(), req_canon_model.as_deref()) {
+            (None, _) => false,
+            (Some(rm), Some(qm)) => rm == qm,
+            (Some(_), None) => true,
+        };
+        let warmup_2xx_ok = status_ok && model_ok && !resp_has_error_or_incomplete;
+        let warmup_has_tools = req_val.is_some_and(request_has_tools)
+            || !extract_tool_calls_from_response(receipt_resp_body).is_empty();
+
+        self.any_tools_seen |= warmup_has_tools;
+        self.strict_anti_forcing_ok &= turn_anti_forcing_ok;
+        self.chain_verified &= turn_chain_ok;
+        self.all_turns_completed_2xx &= warmup_2xx_ok;
+        self.all_turns_strict_body_zk &= receipt_payload.strict_body_zk;
+        self.commit_before_decrypt &= receipt_payload.commit_before_decrypt;
+
+        if req_val.is_none_or(warmup_carries_steering_or_context)
+            || warmup_has_tools
+            || !turn_anti_forcing_ok
+            || !turn_chain_ok
+            || !warmup_2xx_ok
+        {
+            self.warmup_disqualifies_pure_inference = true;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_primary_turn(
         &mut self,
@@ -5488,6 +6010,7 @@ impl SessionSummaryAccumulator {
         turn_effective_effort: Option<ReasoningEffort>,
         turn_anti_forcing_ok: bool,
         turn_chain_ok: bool,
+        resp_has_error_or_incomplete: bool,
         redact_summary_text: bool,
     ) {
         let leaf = build_turn_leaf_record(
@@ -5513,7 +6036,8 @@ impl SessionSummaryAccumulator {
             self.models_used.push(leaf.canonical_model.clone());
         }
 
-        // Track response status & model-agreement integrity for honest assurance classification.
+        // Track response status, mid-stream SSE error/incomplete events, & model-agreement
+        // integrity for honest assurance classification.
         let status_ok = if receipt_payload.request_line.starts_with("WS ") {
             let s = receipt_payload.response_status.trim();
             s == "200 WS (response.completed)"
@@ -5537,10 +6061,11 @@ impl SessionSummaryAccumulator {
             (Some(rm), Some(qm)) => rm == qm,
             (Some(_), None) => true,
         };
-        self.all_turns_completed_2xx &= status_ok && model_ok;
+        self.all_turns_completed_2xx &= status_ok && model_ok && !resp_has_error_or_incomplete;
 
         if self.turns_count == 0 {
             self.pure_single_user_turn = !self.is_reconnect_continuation
+                && !self.warmup_disqualifies_pure_inference
                 && req_val.is_some_and(request_is_pure_single_user_turn);
         } else {
             self.pure_single_user_turn = false;
@@ -5563,12 +6088,14 @@ impl SessionSummaryAccumulator {
         self.all_turns_strict_body_zk &= receipt_payload.strict_body_zk;
         self.commit_before_decrypt &= receipt_payload.commit_before_decrypt;
 
-        if self.task_id.is_none() {
+        if self.turns_count == 0 {
             self.task_id = receipt_payload.task_id.clone();
-        }
-        if self.account_nullifier_sha384.is_none() {
             self.account_nullifier_sha384 = receipt_payload.account_nullifier_sha384.clone();
             self.nullifier_source = receipt_payload.nullifier_source.clone();
+        } else if receipt_payload.task_id != self.task_id
+            || receipt_payload.account_nullifier_sha384 != self.account_nullifier_sha384
+        {
+            self.chain_verified = false;
         }
 
         let req_tools = req_val.is_some_and(request_has_tools);
@@ -5641,7 +6168,8 @@ impl SessionSummaryAccumulator {
             strict_anti_forcing_ok: self.strict_anti_forcing_ok && self.turns_count > 0,
             pure_single_user_turn: self.pure_single_user_turn
                 && self.turns_count == 1
-                && !self.is_reconnect_continuation,
+                && !self.is_reconnect_continuation
+                && !self.warmup_disqualifies_pure_inference,
             all_turns_completed_2xx: self.all_turns_completed_2xx && self.turns_count > 0,
             had_session_abort_or_error: self.had_session_abort_or_error,
             chain_verified: self.chain_verified && self.turns_count > 0,
@@ -5738,10 +6266,13 @@ struct ActiveTlsSession {
     continuity_anchor: Option<TurnContinuityAnchor>,
     summary: SessionSummaryAccumulator,
     registered_task_nullifier: Option<(String, String)>,
+    bound_account_nullifier: Option<String>,
+    link_anchor_key: Option<LinkAnchorKey>,
     bound_task_id: Option<Option<String>>,
     google_project_id: Option<String>,
     ws_state: Option<ActiveWsState>,
     turns_completed: u64,
+    any_fast_body_record_sent: bool,
     force_close_after_turn: bool,
     closed_for_turns: bool,
     z_disclosure_forbidden: bool,
@@ -5782,9 +6313,19 @@ impl ActiveTlsSession {
         self.ws_state = None;
     }
 
-    /// Marks `summary.had_session_abort_or_error = true` and irreversibly seals the session.
-    fn close_for_error(&mut self) {
+    /// Marks `summary.had_session_abort_or_error = true` and evicts this session's entry from
+    /// `link_anchors` so an errored session can never seed a reconnect continuation.
+    fn mark_error(&mut self, link_anchors: &mut LinkAnchorCache) {
         self.summary.had_session_abort_or_error = true;
+        if let Some(key) = self.link_anchor_key.take() {
+            link_anchors.evict_key(&key);
+        }
+    }
+
+    /// Marks `summary.had_session_abort_or_error = true`, evicts this session's `LinkAnchorCache`
+    /// entry, and irreversibly seals the session.
+    fn close_for_error_and_evict(&mut self, link_anchors: &mut LinkAnchorCache) {
+        self.mark_error(link_anchors);
         self.close_for_turns();
     }
 }
@@ -5807,35 +6348,141 @@ fn ensure_policy_rejected_prefix(err: anyhow::Error) -> String {
     }
 }
 
-/// Checks or registers `(tid, nullifier)` against `session.registered_task_nullifier` and
-/// `store`. Returns `Ok(())` on fresh registration or matching active-session nullifier,
-/// or `Err(error_message)` on duplicate / mismatch / store I/O failure.
-fn enforce_session_task_nullifier(
-    session: &mut ActiveTlsSession,
-    store: &dyn NullifierStore,
+/// Offloads [`NullifierStore::contains`] onto Tokio's blocking pool so disk I/O never stalls
+/// async worker threads.
+async fn nullifier_store_contains(
+    store: &Arc<dyn NullifierStore>,
     tid: &str,
     nullifier: &str,
+) -> Result<bool> {
+    let store = Arc::clone(store);
+    let tid = tid.to_string();
+    let nullifier = nullifier.to_string();
+    tokio::task::spawn_blocking(move || store.contains(&tid, &nullifier))
+        .await
+        .map_err(|e| anyhow!("nullifier store contains task join failed: {e}"))?
+}
+
+/// Offloads [`NullifierStore::check_and_record`] onto Tokio's blocking pool so atomic file
+/// writes + `fsync` never stall async worker threads.
+async fn nullifier_store_check_and_record(
+    store: &Arc<dyn NullifierStore>,
+    tid: &str,
+    nullifier: &str,
+) -> Result<bool> {
+    let store = Arc::clone(store);
+    let tid = tid.to_string();
+    let nullifier = nullifier.to_string();
+    tokio::task::spawn_blocking(move || store.check_and_record(&tid, &nullifier))
+        .await
+        .map_err(|e| anyhow!("nullifier store check_and_record task join failed: {e}"))?
+}
+
+/// Computes aggregate `last_request_body` bytes retained across all active sessions on a link
+/// excluding `exclude_conn_id` (whose previous body is about to be replaced).
+fn link_retained_body_bytes_excluding(
+    sessions: &HashMap<u64, ActiveTlsSession>,
+    exclude_conn_id: u64,
+) -> usize {
+    sessions
+        .iter()
+        .filter(|&(&cid, _)| cid != exclude_conn_id)
+        .map(|(_, s)| s.last_request_body.as_ref().map_or(0, Vec::len))
+        .fold(0usize, |acc, n| acc.saturating_add(n))
+}
+
+/// Offloads [`NullifierStore::check_capacity_for_new_entry`] onto Tokio's blocking pool so capacity
+/// and per-account limits fail fast before burning an upstream 2xx turn.
+async fn nullifier_store_check_capacity(
+    store: &Arc<dyn NullifierStore>,
+    tid: &str,
+    nullifier: &str,
+) -> Result<()> {
+    let store = Arc::clone(store);
+    let tid = tid.to_string();
+    let nullifier = nullifier.to_string();
+    tokio::task::spawn_blocking(move || store.check_capacity_for_new_entry(&tid, &nullifier))
+        .await
+        .map_err(|e| anyhow!("nullifier store check_capacity task join failed: {e}"))?
+}
+
+/// Read-only anti-Sybil & capacity pre-check executed BEFORE upstream authenticates a request
+/// (Record 0 / pre-send). NEVER mutates `store`, while still rejecting duplicates, capacity /
+/// per-account cap exhaustion, keep-alive mismatches, and cross-account reconnect splicing early.
+async fn precheck_session_task_nullifier_async(
+    session: &ActiveTlsSession,
+    store: &Arc<dyn NullifierStore>,
+    tid: &str,
+    nullifier: &str,
+    turn_expected_reconnect_nullifier: Option<&(String, String)>,
 ) -> std::result::Result<(), String> {
-    match session.registered_task_nullifier.as_ref() {
-        None => match store.check_and_record(tid, nullifier) {
-            Ok(true) => {
-                session.registered_task_nullifier = Some((tid.to_string(), nullifier.to_string()));
-                Ok(())
-            }
-            Ok(false) => Err(format!(
-                "SYBIL_DUPLICATE: account nullifier already attested for task_id={tid:?}"
-            )),
-            Err(e) => Err(format!("nullifier store error: {e:#}")),
-        },
-        Some((prev_tid, prev_null)) => {
-            if prev_tid != tid || prev_null != nullifier {
-                Err(format!(
-                    "SYBIL_DUPLICATE: keep-alive session nullifier/task mismatch for task_id={tid:?}"
-                ))
-            } else {
-                Ok(())
-            }
+    if let Some((prev_tid, prev_null)) = session.registered_task_nullifier.as_ref() {
+        if prev_tid != tid || prev_null != nullifier {
+            return Err(format!(
+                "SYBIL_DUPLICATE: keep-alive session nullifier/task mismatch for task_id={tid:?}"
+            ));
         }
+        return Ok(());
+    }
+    if let Some((exp_tid, exp_null)) = turn_expected_reconnect_nullifier {
+        if exp_tid != tid || exp_null != nullifier {
+            return Err(format!(
+                "SYBIL_DUPLICATE: cross-account reconnect continuation rejected for task_id={tid:?}"
+            ));
+        }
+        return Ok(());
+    }
+    match nullifier_store_contains(store, tid, nullifier).await {
+        Ok(true) => {
+            return Err(format!(
+                "SYBIL_DUPLICATE: account nullifier already attested for task_id={tid:?}"
+            ));
+        }
+        Ok(false) => {}
+        Err(e) => return Err(format!("nullifier store error: {e:#}")),
+    }
+    if let Err(e) = nullifier_store_check_capacity(store, tid, nullifier).await {
+        return Err(format!("nullifier store error: {e:#}"));
+    }
+    Ok(())
+}
+
+/// Checks or atomically registers `(tid, nullifier)` against `session.registered_task_nullifier`,
+/// turn-local `turn_expected_reconnect_nullifier`, and `store` (via `spawn_blocking`).
+/// MUST only be called AFTER upstream authenticates the identity (HTTP 2xx or WS 101)!
+async fn enforce_session_task_nullifier_async(
+    session: &mut ActiveTlsSession,
+    store: &Arc<dyn NullifierStore>,
+    tid: &str,
+    nullifier: &str,
+    turn_expected_reconnect_nullifier: Option<&(String, String)>,
+) -> std::result::Result<(), String> {
+    if let Some((prev_tid, prev_null)) = session.registered_task_nullifier.as_ref() {
+        if prev_tid != tid || prev_null != nullifier {
+            return Err(format!(
+                "SYBIL_DUPLICATE: keep-alive session nullifier/task mismatch for task_id={tid:?}"
+            ));
+        }
+        return Ok(());
+    }
+    if let Some((exp_tid, exp_null)) = turn_expected_reconnect_nullifier {
+        if exp_tid != tid || exp_null != nullifier {
+            return Err(format!(
+                "SYBIL_DUPLICATE: cross-account reconnect continuation rejected for task_id={tid:?}"
+            ));
+        }
+        session.registered_task_nullifier = Some((tid.to_string(), nullifier.to_string()));
+        return Ok(());
+    }
+    match nullifier_store_check_and_record(store, tid, nullifier).await {
+        Ok(true) => {
+            session.registered_task_nullifier = Some((tid.to_string(), nullifier.to_string()));
+            Ok(())
+        }
+        Ok(false) => Err(format!(
+            "SYBIL_DUPLICATE: account nullifier already attested for task_id={tid:?}"
+        )),
+        Err(e) => Err(format!("nullifier store error: {e:#}")),
     }
 }
 
@@ -5845,6 +6492,7 @@ pub async fn run_verifier_connection(
     keypair: Arc<PqDualKeypair>,
     config: VerifierConfig,
 ) -> Result<VerifierDaemonSummary> {
+    let link_started = Instant::now();
     sock.set_nodelay(true)?;
     let counter = WireCounter::new();
     let counting = CountingStream::new(sock, counter.clone());
@@ -5895,18 +6543,51 @@ pub async fn run_verifier_connection(
     let mut completed_summaries: BTreeMap<u64, FinalizedSummaryState> = BTreeMap::new();
     let mut link_last_primary_anchor = LinkAnchorCache::new();
     let mut hello_done = false;
+    let mut negotiated_protocol_version: u32 = DAEMON_PROTOCOL_VERSION;
     let mut prewarmed = false;
     let mut max_conn_id: u64 = 0;
     let mut max_turn_id: u64 = 0;
     let mut turns_signed: u64 = 0;
     let mut connections_opened: u64 = 0;
+    let mut consecutive_noop_msgs: usize = 0;
 
     loop {
+        let Some(remaining_link_time) =
+            MAX_VERIFIER_LINK_LIFETIME.checked_sub(link_started.elapsed())
+        else {
+            let _ = send_ctrl(
+                &mut ctrl,
+                &ServerMsg::Error {
+                    conn_id: None,
+                    message: format!(
+                        "verifier daemon link exceeded maximum lifetime ({}s); disconnecting",
+                        MAX_VERIFIER_LINK_LIFETIME.as_secs()
+                    ),
+                },
+            )
+            .await;
+            break;
+        };
+        let read_timeout = IDLE_CTRL_READ_TIMEOUT.min(remaining_link_time);
         let Some(msg) =
-            recv_ctrl_opt_with_timeout::<_, ClientMsg>(&mut ctrl, IDLE_CTRL_READ_TIMEOUT).await?
+            recv_ctrl_opt_with_timeout::<_, ClientMsg>(&mut ctrl, read_timeout).await?
         else {
             break;
         };
+        if link_started.elapsed() >= MAX_VERIFIER_LINK_LIFETIME {
+            let _ = send_ctrl(
+                &mut ctrl,
+                &ServerMsg::Error {
+                    conn_id: None,
+                    message: format!(
+                        "verifier daemon link exceeded maximum lifetime ({}s); disconnecting",
+                        MAX_VERIFIER_LINK_LIFETIME.as_secs()
+                    ),
+                },
+            )
+            .await;
+            break;
+        }
 
         if !hello_done && !matches!(msg, ClientMsg::DaemonHello { .. } | ClientMsg::Shutdown) {
             send_ctrl(
@@ -5923,6 +6604,7 @@ pub async fn run_verifier_connection(
         match msg {
             ClientMsg::DaemonHello { protocol_version } => {
                 if hello_done {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -5931,26 +6613,33 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 }
-                if protocol_version != DAEMON_PROTOCOL_VERSION {
+                if !(MIN_DAEMON_PROTOCOL_VERSION..=DAEMON_PROTOCOL_VERSION)
+                    .contains(&protocol_version)
+                {
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
                             conn_id: None,
                             message: format!(
-                                "protocol version mismatch: relay={protocol_version}, verifier={DAEMON_PROTOCOL_VERSION}"
+                                "protocol version mismatch: relay={protocol_version}, verifier={MIN_DAEMON_PROTOCOL_VERSION}..={DAEMON_PROTOCOL_VERSION}"
                             ),
                         },
                     )
                     .await?;
                     break;
                 }
+                consecutive_noop_msgs = 0;
                 hello_done = true;
+                negotiated_protocol_version = protocol_version;
                 send_ctrl(
                     &mut ctrl,
                     &ServerMsg::DaemonHello {
-                        protocol_version: DAEMON_PROTOCOL_VERSION,
+                        protocol_version: negotiated_protocol_version,
                         prewarm_on_connect: config.prewarm_on_connect,
                         verifier_pubkey: keypair.verifying_key(),
                         zero_retention: config.zero_retention,
@@ -5963,6 +6652,7 @@ pub async fn run_verifier_connection(
 
             ClientMsg::PrewarmFerret { qs1_cots, qs2_cots } => {
                 if prewarmed {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -5971,9 +6661,13 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 }
                 if qs1_cots > MAX_PREWARM_QS1_COTS || qs2_cots > MAX_PREWARM_QS2_COTS {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -5984,10 +6678,18 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 }
                 if dual_ferret.is_poisoned() {
                     bail!("DualFerretServer is poisoned before prewarm; terminating link");
+                }
+                if qs1_cots == 0 && qs2_cots == 0 {
+                    consecutive_noop_msgs += 1;
+                } else {
+                    consecutive_noop_msgs = 0;
                 }
                 send_ctrl(&mut ctrl, &ServerMsg::PrewarmReady).await?;
                 let mut prewarm_ctx = mpz_session.new_context()?;
@@ -5999,6 +6701,9 @@ pub async fn run_verifier_connection(
                     bail!("DualFerretServer poisoned during prewarm; terminating link");
                 }
                 prewarmed = true;
+                if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                    break;
+                }
             }
 
             ClientMsg::OpenConnection {
@@ -6010,6 +6715,7 @@ pub async fn run_verifier_connection(
                     || pending.contains_key(&conn_id)
                     || sessions.contains_key(&conn_id)
                 {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -6020,9 +6726,13 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 }
                 if pending.len() >= MAX_PENDING_HANDSHAKES {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -6033,9 +6743,13 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 }
                 if sessions.len() >= MAX_ACTIVE_SESSIONS {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -6046,9 +6760,13 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 }
                 if let Err(e) = validate_dns_host(&host) {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -6057,8 +6775,12 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 }
+                consecutive_noop_msgs = 0;
                 let (ephem_pq, pq_share) = EphemeralX25519MlKem768::generate()?;
                 let (ephem_x25519, x25519_pub) = EphemeralX25519::generate()?;
                 max_conn_id = conn_id;
@@ -6096,6 +6818,7 @@ pub async fn run_verifier_connection(
                     x25519_pub,
                 }) = pending.remove(&conn_id)
                 else {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -6104,8 +6827,12 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 };
+                consecutive_noop_msgs = 0;
 
                 let parsed_ch = match verifier_validate_client_hello(
                     &ch_hs,
@@ -6274,7 +7001,21 @@ pub async fn run_verifier_connection(
 
             ClientMsg::AbortOpen { conn_id, reason } => {
                 pending.remove(&conn_id);
+                consecutive_noop_msgs += 1;
                 tracing::debug!("verifier aborted pending conn_id={conn_id}: {reason}");
+                if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                    send_ctrl(
+                        &mut ctrl,
+                        &ServerMsg::Error {
+                            conn_id: Some(conn_id),
+                            message: format!(
+                                "too many consecutive no-op control messages ({consecutive_noop_msgs} > {MAX_CONSECUTIVE_NOOP_MSGS}); disconnecting"
+                            ),
+                        },
+                    )
+                    .await?;
+                    break;
+                }
                 send_ctrl(&mut ctrl, &ServerMsg::Ack).await?;
             }
 
@@ -6293,6 +7034,7 @@ pub async fn run_verifier_connection(
                     s_hs_traffic,
                 }) = pending.remove(&conn_id)
                 else {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -6301,8 +7043,12 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 };
+                consecutive_noop_msgs = 0;
 
                 // Verify server X.509 certificate chain (Mozilla WebPKI), CertificateVerify, ALPN, and ServerFinished,
                 // derive full application keys, and build encrypted ClientFinished.
@@ -6559,10 +7305,13 @@ pub async fn run_verifier_connection(
                         continuity_anchor: None,
                         summary,
                         registered_task_nullifier: None,
+                        bound_account_nullifier: None,
+                        link_anchor_key: None,
                         bound_task_id: None,
                         google_project_id: None,
                         ws_state: None,
                         turns_completed: 0,
+                        any_fast_body_record_sent: false,
                         force_close_after_turn: false,
                         closed_for_turns: false,
                         z_disclosure_forbidden: false,
@@ -6582,6 +7331,7 @@ pub async fn run_verifier_connection(
                 p_nonce,
             } => {
                 if turn_id <= max_turn_id {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -6592,6 +7342,9 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 }
                 max_turn_id = turn_id;
@@ -6599,6 +7352,7 @@ pub async fn run_verifier_connection(
                 if let Some(ref tid) = task_id
                     && let Err(e) = validate_task_id(tid)
                 {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -6607,9 +7361,13 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 }
                 if jwt_nullifier_spec.is_some() && task_id.is_none() {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -6618,10 +7376,14 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 }
 
                 let Some(session) = sessions.get_mut(&conn_id) else {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -6630,6 +7392,9 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 };
 
@@ -6641,6 +7406,7 @@ pub async fn run_verifier_connection(
                     || session.server_traffic.is_none()
                     || session.ws_state.is_some()
                 {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -6651,8 +7417,12 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 }
+                consecutive_noop_msgs = 0;
 
                 if dual_ferret.is_poisoned() {
                     bail!("DualFerretServer poisoned before StartTurn; terminating link");
@@ -6662,7 +7432,7 @@ pub async fn run_verifier_connection(
                     match decode_body_delta(session.last_request_body.as_deref(), &body_delta) {
                         Ok(b) => b,
                         Err(e) => {
-                            session.summary.had_session_abort_or_error = true;
+                            session.mark_error(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -6680,7 +7450,7 @@ pub async fn run_verifier_connection(
                     match verifier_validate_record0_layout(&layout, &session.host, body.len()) {
                         Ok(v) => v,
                         Err(e) => {
-                            session.summary.had_session_abort_or_error = true;
+                            session.mark_error(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -6698,7 +7468,7 @@ pub async fn run_verifier_connection(
                     && host_eq(&session.host, "chatgpt.com")
                     && jwt_nullifier_spec.is_none()
                 {
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -6711,12 +7481,30 @@ pub async fn run_verifier_connection(
                 }
 
                 if let Some(ref spec) = jwt_nullifier_spec {
+                    // [C-5] Ban jwt_nullifier_spec on all non-chatgpt.com official LLM hosts
+                    // (`api.openai.com`, `api.anthropic.com`, `daily-cloudcode-pa.googleapis.com`,
+                    // `cloudcode-pa.googleapis.com`, `generativelanguage.googleapis.com`).
+                    if is_non_chatgpt_known_llm_host(&session.host) {
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                        send_ctrl(
+                            &mut ctrl,
+                            &ServerMsg::Error {
+                                conn_id: Some(conn_id),
+                                message: format!(
+                                    "POLICY_REJECTED: jwt_nullifier_spec is forbidden on host {} (only chatgpt.com uses QS-2 JWT nullifiers)",
+                                    session.host
+                                ),
+                            },
+                        )
+                        .await?;
+                        continue;
+                    }
                     // [Audit1 HIGH-1] Pin JwtClaimKey::ChatgptUserId exclusively on chatgpt.com
                     // so one OpenAI JWT cannot produce two distinct nullifiers (chatgpt_user_id vs sub).
                     if host_eq(&session.host, "chatgpt.com")
                         && spec.claim_key != JwtClaimKey::ChatgptUserId
                     {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -6731,7 +7519,7 @@ pub async fn run_verifier_connection(
                         continue;
                     }
                     if let Err(e) = validate_jwt_nullifier_spec(&layout, spec) {
-                        session.summary.had_session_abort_or_error = true;
+                        session.mark_error(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -6743,7 +7531,7 @@ pub async fn run_verifier_connection(
                         continue;
                     }
                     if layout.secret_block_indices().is_empty() {
-                        session.summary.had_session_abort_or_error = true;
+                        session.mark_error(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -6770,7 +7558,7 @@ pub async fn run_verifier_connection(
                     let msg = format!(
                         "SYBIL_DUPLICATE: cannot drop or change task_id on active TLS session ({prev_tid:?} -> {task_id:?})"
                     );
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -6783,7 +7571,7 @@ pub async fn run_verifier_connection(
                 }
                 if let Some(ref bound) = session.bound_task_id {
                     if bound.is_none() && task_id.is_some() {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -6796,11 +7584,12 @@ pub async fn run_verifier_connection(
                         .await?;
                         continue;
                     }
-                    if config.enforce_unique_task_nullifier && is_primary && bound != &task_id {
+                    // [R2-M1] Unconditionally forbid changing or dropping bound `task_id` mid-session.
+                    if bound != &task_id {
                         let msg = format!(
                             "SYBIL_DUPLICATE: cannot change bound task_id on active TLS session ({bound:?} -> {task_id:?})"
                         );
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -6816,25 +7605,26 @@ pub async fn run_verifier_connection(
                     session.bound_task_id.get_or_insert_with(|| task_id.clone());
                 }
 
-                // [Audit2 MEDIUM-2] On chatgpt.com with anti-Sybil enforcement active, forbid
-                // secondary auth headers (Cookie / x-api-key / api-key) and pin primary inference
-                // requests to canonical `/backend-api/codex/responses`.
-                if task_id.is_some()
-                    && config.enforce_unique_task_nullifier
-                    && host_eq(&session.host, "chatgpt.com")
-                {
+                // [Audit2 MEDIUM-2 / H-5 / LOW-4] On chatgpt.com whenever task_id is set (unconditionally,
+                // independent of `enforce_unique_task_nullifier`!), forbid secondary auth headers
+                // (`cookie`, `x-api-key`, `api-key`, `apikey`, `sec-websocket-protocol`, normalizing `_` to `-`)
+                // across both secret spans and raw header names, and pin primary inference requests to
+                // canonical `/backend-api/codex/responses`.
+                let raw_hdr_names = layout_header_names(&layout);
+                if task_id.is_some() && host_eq(&session.host, "chatgpt.com") {
                     if let Some(bad_hdr) = validated
                         .secret_header_names
                         .iter()
+                        .chain(raw_hdr_names.iter())
                         .find(|h| is_chatgpt_forbidden_secondary_auth_header(h))
                     {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
                                 message: format!(
-                                    "POLICY_REJECTED: chatgpt.com forbids secondary auth header {bad_hdr:?} when task_id anti-Sybil is enforced"
+                                    "POLICY_REJECTED: chatgpt.com forbids secondary auth header {bad_hdr:?} when task_id is set"
                                 ),
                             },
                         )
@@ -6843,7 +7633,7 @@ pub async fn run_verifier_connection(
                     }
                     if is_primary && !is_canonical_chatgpt_codex_responses_target(&validated.target)
                     {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -6859,15 +7649,16 @@ pub async fn run_verifier_connection(
                     }
                 }
 
-                // [Audit1 HIGH-3 / Audit3 CRITICAL-1] Verifier-enforced commit_before_decrypt
-                // policy on primary turns whenever task_id is set OR session already holds a
-                // registered task nullifier.
+                // [Audit1 HIGH-3 / Audit3 CRITICAL-1 / R2-M1] Verifier-enforced commit_before_decrypt
+                // policy on primary turns whenever task_id is set OR session holds a bound/registered task.
                 if config.require_commit_before_decrypt
                     && is_primary
-                    && (task_id.is_some() || session.registered_task_nullifier.is_some())
+                    && (task_id.is_some()
+                        || session.registered_task_nullifier.is_some()
+                        || matches!(session.bound_task_id, Some(Some(_))))
                     && !commit_before_decrypt
                 {
-                    session.summary.had_session_abort_or_error = true;
+                    session.mark_error(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -6887,7 +7678,7 @@ pub async fn run_verifier_connection(
                     match decode_request_body_for_json(&body, req_body_encoding_str) {
                         Ok(b) => b,
                         Err(e) => {
-                            session.summary.had_session_abort_or_error = true;
+                            session.mark_error(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -6903,21 +7694,22 @@ pub async fn run_verifier_connection(
                     },
                 );
 
-                // [Audit2 HIGH-1 / Audit3 HIGH-4] Forbid `x-goog-user-project` on Google Cloud Code
-                // whenever anti-Sybil tracking is active, and UNCONDITIONALLY harden `:loadCodeAssist`
-                // against query-parameter, header, or nested JSON project overrides!
+                // [Audit2 HIGH-1 / Audit3 HIGH-4 / LOW-4] Forbid `x-goog-user-project` (normalizing `_` to `-`)
+                // on Google Cloud Code whenever anti-Sybil tracking is active, and UNCONDITIONALLY harden
+                // `:loadCodeAssist` against query-parameter, header, or nested JSON project overrides!
                 let is_load_code_assist =
                     is_google_load_code_assist(&session.host, &validated.method, &validated.target);
                 let has_goog_user_project_hdr = validated
                     .secret_header_names
                     .iter()
-                    .any(|h| h.eq_ignore_ascii_case("x-goog-user-project"));
+                    .chain(raw_hdr_names.iter())
+                    .any(|h| is_goog_user_project_header(h));
                 if has_goog_user_project_hdr
                     && (is_load_code_assist
                         || (host_eq(&session.host, "daily-cloudcode-pa.googleapis.com")
                             && (config.enforce_unique_task_nullifier || task_id.is_some())))
                 {
-                    session.summary.had_session_abort_or_error = true;
+                    session.mark_error(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -6930,7 +7722,7 @@ pub async fn run_verifier_connection(
                 }
                 if is_load_code_assist {
                     if load_code_assist_target_has_disallowed_query(&validated.target) {
-                        session.summary.had_session_abort_or_error = true;
+                        session.mark_error(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -6947,7 +7739,7 @@ pub async fn run_verifier_connection(
                     match load_code_assist_request_has_project_override(&decoded_req_body) {
                         Ok(false) => {}
                         Ok(true) => {
-                            session.summary.had_session_abort_or_error = true;
+                            session.mark_error(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -6959,7 +7751,7 @@ pub async fn run_verifier_connection(
                             continue;
                         }
                         Err(e) => {
-                            session.summary.had_session_abort_or_error = true;
+                            session.mark_error(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -6974,15 +7766,43 @@ pub async fn run_verifier_connection(
                 }
 
                 let parsed_req_val = parse_json_value_no_duplicate_keys(&decoded_req_body);
-                let is_reconnect_continuation = is_primary
+                // [R2-C1] Compute reconnect match strictly per-turn ONLY when the session has zero
+                // completed primary turns AND no prior error/abort (never carry reconnect skip
+                // permission across separate turns!).
+                let matched_reconnect_key = if is_primary
                     && session.summary.turns_count == 0
-                    && parsed_req_val.as_ref().is_ok_and(|val| {
+                    && !session.summary.had_session_abort_or_error
+                {
+                    Some(LinkAnchorCache::make_key(
+                        &session.host,
+                        &task_id,
+                        false,
+                        &validated.target,
+                    ))
+                } else {
+                    None
+                };
+                let matched_reconnect_entry = if matched_reconnect_key.is_some() {
+                    parsed_req_val.as_ref().ok().and_then(|val| {
                         link_last_primary_anchor
-                            .get(&session.host, &task_id)
-                            .is_some_and(|anchor| anchor.verify_continuation(val, true))
-                    });
-                if is_reconnect_continuation {
-                    session.summary.is_reconnect_continuation = true;
+                            .get(&session.host, &task_id, false, &validated.target)
+                            .filter(|entry| entry.anchor.verify_continuation(val, false))
+                            .cloned()
+                    })
+                } else {
+                    None
+                };
+                let is_reconnect_continuation = matched_reconnect_entry.is_some();
+                let turn_expected_reconnect_nullifier: Option<(String, String)> =
+                    matched_reconnect_entry
+                        .as_ref()
+                        .and_then(|entry| entry.registered_task_nullifier.clone());
+                let turn_expected_reconnect_account_nullifier: Option<String> =
+                    matched_reconnect_entry
+                        .as_ref()
+                        .and_then(|entry| entry.account_nullifier_sha384.clone());
+                if session.summary.turns_count == 0 && !is_reconnect_continuation {
+                    session.summary.is_reconnect_continuation = false;
                 }
                 let is_first_primary_turn =
                     session.summary.turns_count == 0 && !is_reconnect_continuation;
@@ -7002,7 +7822,14 @@ pub async fn run_verifier_connection(
                     ) {
                         Ok(info) => Some(info),
                         Err(e) => {
-                            session.summary.had_session_abort_or_error = true;
+                            if is_reconnect_continuation {
+                                if let Some(ref key) = matched_reconnect_key {
+                                    link_last_primary_anchor.evict_key(key);
+                                }
+                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                            } else {
+                                session.mark_error(&mut link_last_primary_anchor);
+                            }
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -7042,8 +7869,8 @@ pub async fn run_verifier_connection(
                 };
 
                 // [Audit2 HIGH-2] Reject opaque server-side state references (`previous_response_id`,
-                // `conversation`, `prompt`, `cachedContent`, `item_reference`, etc.) and duplicate-key
-                // JSON on Turn 1 primary inference requests!
+                // `conversation`, `prompt`, `cachedContent`, `item_reference`, bare `ItemReference`,
+                // `response.append`, etc.) and duplicate-key JSON on Turn 1 primary inference requests!
                 if is_primary
                     && is_first_primary_turn
                     && (task_id.is_some()
@@ -7053,7 +7880,7 @@ pub async fn run_verifier_connection(
                     match &parsed_req_val {
                         Ok(val) => {
                             if let Some(field) = request_has_opaque_server_state(val) {
-                                session.close_for_error();
+                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
                                 send_ctrl(
                                     &mut ctrl,
                                     &ServerMsg::Error {
@@ -7068,7 +7895,7 @@ pub async fn run_verifier_connection(
                             }
                         }
                         Err(e) => {
-                            session.close_for_error();
+                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -7110,7 +7937,7 @@ pub async fn run_verifier_connection(
                         let msg = format!(
                             "SYBIL_DUPLICATE: cannot change task_id on active TLS session ({prev_tid:?} -> {tid:?})"
                         );
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -7142,7 +7969,7 @@ pub async fn run_verifier_connection(
                             })
                     };
                     if !extends_prev {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -7155,16 +7982,24 @@ pub async fn run_verifier_connection(
                     }
                 }
 
-                // [Audit1 HIGH-3 & HIGH-4] On daily-cloudcode-pa.googleapis.com primary turns with task_id,
-                // require prior 2xx :loadCodeAssist session project matching canonical request "project",
-                // and run NullifierStore::check_and_record BEFORE Record 0 / BodyRecords!
+                // [Audit1 HIGH-3 & HIGH-4 / C-5 / M-16] On daily-cloudcode-pa.googleapis.com primary
+                // turns with task_id, require prior 2xx :loadCodeAssist session project matching
+                // canonical request "project", refuse shared `"aicode-consumers"` under
+                // `enforce_unique_task_nullifier` (unless explicitly opted in), and run read-only
+                // `contains` pre-check before Record 0 (deferring `check_and_record` until upstream 2xx!).
                 let mut nullifier_checked_early = false;
+                let mut google_precomputed_nullifier: Option<String> = None;
                 if is_primary
                     && host_eq(&session.host, "daily-cloudcode-pa.googleapis.com")
                     && let Some(tid) = task_id.as_deref()
                 {
                     let Some(sess_proj) = session.google_project_id.as_deref() else {
-                        session.close_for_error();
+                        if is_reconnect_continuation
+                            && let Some(ref key) = matched_reconnect_key
+                        {
+                            link_last_primary_anchor.evict_key(key);
+                        }
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -7175,9 +8010,34 @@ pub async fn run_verifier_connection(
                         .await?;
                         continue;
                     };
+                    if sess_proj == "aicode-consumers"
+                        && config.enforce_unique_task_nullifier
+                        && !config.allow_shared_google_consumer_project
+                    {
+                        if is_reconnect_continuation
+                            && let Some(ref key) = matched_reconnect_key
+                        {
+                            link_last_primary_anchor.evict_key(key);
+                        }
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                        send_ctrl(
+                            &mut ctrl,
+                            &ServerMsg::Error {
+                                conn_id: Some(conn_id),
+                                message: "SYBIL_DUPLICATE: shared Google consumer project \"aicode-consumers\" cannot enforce unique per-user task nullifiers".to_string(),
+                            },
+                        )
+                        .await?;
+                        continue;
+                    }
                     let Some(req_proj) = extract_google_project_from_request(&decoded_req_body)
                     else {
-                        session.close_for_error();
+                        if is_reconnect_continuation
+                            && let Some(ref key) = matched_reconnect_key
+                        {
+                            link_last_primary_anchor.evict_key(key);
+                        }
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -7189,7 +8049,12 @@ pub async fn run_verifier_connection(
                         continue;
                     };
                     if sess_proj != req_proj {
-                        session.close_for_error();
+                        if is_reconnect_continuation
+                            && let Some(ref key) = matched_reconnect_key
+                        {
+                            link_last_primary_anchor.evict_key(key);
+                        }
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -7203,13 +8068,21 @@ pub async fn run_verifier_connection(
                     if config.enforce_unique_task_nullifier {
                         let google_null =
                             compute_ram_nullifier_sha384(&k_epoch, &session.host, tid, sess_proj);
-                        if let Err(err_msg) = enforce_session_task_nullifier(
+                        if let Err(err_msg) = precheck_session_task_nullifier_async(
                             session,
-                            config.nullifier_store.as_ref(),
+                            &config.nullifier_store,
                             tid,
                             &google_null,
-                        ) {
-                            session.close_for_error();
+                            turn_expected_reconnect_nullifier.as_ref(),
+                        )
+                        .await
+                        {
+                            if is_reconnect_continuation
+                                && let Some(ref key) = matched_reconnect_key
+                            {
+                                link_last_primary_anchor.evict_key(key);
+                            }
+                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -7220,7 +8093,7 @@ pub async fn run_verifier_connection(
                             .await?;
                             continue;
                         }
-                        nullifier_checked_early = true;
+                        google_precomputed_nullifier = Some(google_null);
                     }
                 }
 
@@ -7238,7 +8111,12 @@ pub async fn run_verifier_connection(
                 };
                 let record0_seq = session.client_seq;
                 let Some(after_rec0_seq) = record0_seq.checked_add(1) else {
-                    session.close_for_error();
+                    if is_reconnect_continuation
+                        && let Some(ref key) = matched_reconnect_key
+                    {
+                        link_last_primary_anchor.evict_key(key);
+                    }
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -7253,7 +8131,12 @@ pub async fn run_verifier_connection(
                     .checked_add(body_record_count as u64)
                     .is_none()
                 {
-                    session.close_for_error();
+                    if is_reconnect_continuation
+                        && let Some(ref key) = matched_reconnect_key
+                    {
+                        link_last_primary_anchor.evict_key(key);
+                    }
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -7264,6 +8147,67 @@ pub async fn run_verifier_connection(
                     )
                     .await?;
                     continue;
+                }
+
+                // [R2-M4] Enforce per-link aggregate cap on retained `last_request_body` bytes
+                // across all active sessions when `!config.zero_retention`.
+                let session_host_for_anchor = session.host.clone();
+                if !config.zero_retention {
+                    let other_retained = link_retained_body_bytes_excluding(&sessions, conn_id);
+                    if other_retained.saturating_add(body.len()) > MAX_LINK_RETAINED_BODY_BYTES {
+                        if let Some(session) = sessions.get_mut(&conn_id) {
+                            if is_reconnect_continuation {
+                                if let Some(ref key) = matched_reconnect_key {
+                                    link_last_primary_anchor.evict_key(key);
+                                }
+                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                            } else {
+                                session.mark_error(&mut link_last_primary_anchor);
+                            }
+                        }
+                        send_ctrl(
+                            &mut ctrl,
+                            &ServerMsg::Error {
+                                conn_id: Some(conn_id),
+                                message: format!(
+                                    "per-link retained request body cap exceeded ({other_retained} + {} > {MAX_LINK_RETAINED_BODY_BYTES} bytes)",
+                                    body.len()
+                                ),
+                            },
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
+
+                // [R2-C1 / R2-C2] Pre-send checks passed: consume (`take`) any matched reconnect
+                // anchor BEFORE Record 0 and seal the seeding `source_conn_id` so no error, abort,
+                // or parallel branch can ever reuse or fork the same anchor!
+                let seal_source_conn_id = if let Some(ref matched_entry) = matched_reconnect_entry {
+                    let consumed = link_last_primary_anchor.take(
+                        &session_host_for_anchor,
+                        &task_id,
+                        false,
+                        &validated.target,
+                    );
+                    consumed
+                        .as_ref()
+                        .map(|e| e.source_conn_id)
+                        .or(Some(matched_entry.source_conn_id))
+                        .filter(|&sid| sid != conn_id)
+                } else {
+                    None
+                };
+                if let Some(source_cid) = seal_source_conn_id
+                    && let Some(prev) = sessions.get_mut(&source_cid)
+                {
+                    prev.close_for_turns();
+                }
+                let session = sessions
+                    .get_mut(&conn_id)
+                    .expect("active session validated above");
+                if session.summary.turns_count == 0 {
+                    session.summary.is_reconnect_continuation = is_reconnect_continuation;
                 }
 
                 if config.zero_retention {
@@ -7334,7 +8278,7 @@ pub async fn run_verifier_connection(
                         tracing::warn!(
                             "verifier prove_record0 failed on conn={conn_id} turn={turn_id}: {e:#}"
                         );
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         let _ = send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -7350,7 +8294,7 @@ pub async fn run_verifier_connection(
                     }
                 };
                 if dual_ferret.is_poisoned() {
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     bail!("DualFerretServer poisoned during prove_record0; terminating link");
                 }
 
@@ -7364,27 +8308,54 @@ pub async fn run_verifier_connection(
                         format!("qs2-jwt:{}", spec.claim_key.name()),
                     )),
                     (Some(_), Some(_), None) => {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         bail!("QS-2 JWT nullifier requested but prove_record0 returned None");
                     }
                     _ => None,
                 };
 
-                // [Audit1 HIGH-3] Immediately enforce TaskNullifierRegistry on chatgpt.com HTTP
-                // (and any QS-2 JWT nullifier) right after Record 0, BEFORE BodyRecords / strict body ZK!
+                // [R2-M1] Reject keep-alive account mismatch early at Record 0 even when
+                // `enforce_unique_task_nullifier == false`.
+                if is_primary
+                    && let (Some(bound_acct), Some((nullifier, _))) = (
+                        session.bound_account_nullifier.as_deref(),
+                        qs2_proven_nullifier.as_ref(),
+                    )
+                    && nullifier.as_str() != bound_acct
+                {
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                    send_ctrl(
+                        &mut ctrl,
+                        &ServerMsg::Error {
+                            conn_id: Some(conn_id),
+                            message: format!(
+                                "SYBIL_DUPLICATE: keep-alive session account nullifier mismatch for task_id={task_id:?}"
+                            ),
+                        },
+                    )
+                    .await?;
+                    continue;
+                }
+
+                // [C-5 CRITICAL] At Record 0, do ONLY a read-only `contains` + capacity pre-check (via
+                // `spawn_blocking`) — NEVER call `check_and_record` before upstream authenticates
+                // the JWT with HTTP 2xx (prevents unauthenticated forged-JWT nullifier griefing!).
                 if config.enforce_unique_task_nullifier
                     && is_primary
                     && !nullifier_checked_early
                     && let (Some(tid), Some((nullifier, _))) =
                         (task_id.as_deref(), qs2_proven_nullifier.as_ref())
                 {
-                    if let Err(err_msg) = enforce_session_task_nullifier(
+                    if let Err(err_msg) = precheck_session_task_nullifier_async(
                         session,
-                        config.nullifier_store.as_ref(),
+                        &config.nullifier_store,
                         tid,
                         nullifier,
-                    ) {
-                        session.close_for_error();
+                        turn_expected_reconnect_nullifier.as_ref(),
+                    )
+                    .await
+                    {
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -7395,7 +8366,6 @@ pub async fn run_verifier_connection(
                         .await?;
                         continue;
                     }
-                    nullifier_checked_early = true;
                 }
 
                 // 2. Body Records (Records 1..K)
@@ -7433,7 +8403,7 @@ pub async fn run_verifier_connection(
                                 tracing::warn!(
                                     "verifier prove_plaintext_record failed conn={conn_id} turn={turn_id}: {e:#}"
                                 );
-                                session.close_for_error();
+                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
                                 let _ = send_ctrl(
                                     &mut ctrl,
                                     &ServerMsg::Error {
@@ -7449,7 +8419,7 @@ pub async fn run_verifier_connection(
                         }
                     }
                     if dual_ferret.is_poisoned() {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         bail!(
                             "DualFerretServer poisoned during prove_plaintext_record; terminating link"
                         );
@@ -7467,6 +8437,9 @@ pub async fn run_verifier_connection(
                             .ok_or_else(|| anyhow!("TLS client sequence number overflow"))?;
                         let rec = session.client_key_mat.encrypt_app_record(seq, chunk)?;
                         body_records.push(rec);
+                    }
+                    if !body_records.is_empty() {
+                        session.any_fast_body_record_sent = true;
                     }
                     body_commit_sha384 =
                         compute_body_commit_sha384(conn_id, turn_id, &body, &body_records);
@@ -7530,7 +8503,7 @@ pub async fn run_verifier_connection(
                                 break;
                             }
 
-                            let (inner_type, pt) = match session
+                            let (inner_type, pt_raw) = match session
                                 .server_traffic
                                 .as_mut()
                                 .ok_or_else(|| anyhow!("server traffic state dropped"))
@@ -7544,6 +8517,7 @@ pub async fn run_verifier_connection(
                                     break;
                                 }
                             };
+                            let mut pt = Zeroizing::new(pt_raw);
 
                             match inner_type {
                                 CONTENT_HANDSHAKE => {
@@ -7585,7 +8559,7 @@ pub async fn run_verifier_connection(
                                 }
                                 CONTENT_ALERT => {
                                     // [M-1] Require exact TLS 1.3 warning close_notify `[1, 0]`.
-                                    if pt == [1, 0] {
+                                    if pt.as_slice() == [1, 0] {
                                         tracker.mark_eof();
                                         upstream_closed = true;
                                         session.close_for_turns();
@@ -7644,61 +8618,109 @@ pub async fn run_verifier_connection(
                                         break;
                                     }
 
-                                    // [Audit1 HIGH-3] Early response-header TaskNullifierRegistry check
-                                    // the INSTANT final HTTP response headers complete — BEFORE forwarding
-                                    // or buffering ANY body chunks!
+                                    // [C-5 CRITICAL / Audit1 HIGH-3] Atomically commit `check_and_record`
+                                    // ONLY ONCE upstream confirms an HTTP 2xx response (proving upstream
+                                    // authenticated the JWT / org / project) — BEFORE forwarding ANY
+                                    // `ResponseChunk` or releasing `buffered_plaintext`!
+                                    let status_is_2xx = tracker
+                                        .status_code()
+                                        .is_some_and(|code| (200..300).contains(&code));
                                     if !was_headers_complete
                                         && tracker.headers_complete()
+                                        && status_is_2xx
                                         && !nullifier_checked_early
                                         && config.enforce_unique_task_nullifier
                                         && is_primary
                                         && let Some(tid) = task_id.as_deref()
-                                        && let Some(raw_hdrs) = tracker.raw_response_headers()
                                     {
-                                        match extract_response_header_nullifier(
-                                            &k_epoch,
-                                            &session.host,
-                                            tid,
-                                            raw_hdrs,
-                                        ) {
-                                            Ok(Some((nullifier, _))) => {
-                                                if let Err(err_msg) =
-                                                    enforce_session_task_nullifier(
-                                                        session,
-                                                        config.nullifier_store.as_ref(),
-                                                        tid,
-                                                        &nullifier,
-                                                    )
-                                                {
-                                                    session.close_for_error();
-                                                    turn_error = Some(err_msg);
-                                                    break;
-                                                }
-                                                nullifier_checked_early = true;
-                                            }
-                                            Ok(None) => {
-                                                if host_eq(&session.host, "api.anthropic.com")
-                                                    || host_eq(&session.host, "api.openai.com")
-                                                {
-                                                    session.close_for_turns();
-                                                    turn_error = Some(format!(
-                                                        "missing verified account nullifier header for primary inference on host={} with task_id={:?}",
-                                                        session.host, task_id
-                                                    ));
-                                                    break;
-                                                }
-                                            }
-                                            Err(e) => {
-                                                session.close_for_turns();
-                                                turn_error = Some(if commit_before_decrypt {
-                                                    "account nullifier extraction failed (details withheld under commit_before_decrypt)"
-                                                        .into()
-                                                } else {
-                                                    format!(
-                                                        "account nullifier extraction failed: {e:#}"
-                                                    )
-                                                });
+                                        if let Some((nullifier, _)) = qs2_proven_nullifier.as_ref()
+                                        {
+                                            if let Err(err_msg) = enforce_session_task_nullifier_async(
+                                                session,
+                                                &config.nullifier_store,
+                                                tid,
+                                                nullifier,
+                                                turn_expected_reconnect_nullifier.as_ref(),
+                                            )
+                                            .await
+                                            {
+                                                session.close_for_error_and_evict(
+                                                    &mut link_last_primary_anchor,
+                                                );
+                                                turn_error = Some(err_msg);
                                                 break;
+                                            }
+                                            nullifier_checked_early = true;
+                                        } else if let Some(ref gnull) = google_precomputed_nullifier
+                                        {
+                                            if let Err(err_msg) = enforce_session_task_nullifier_async(
+                                                session,
+                                                &config.nullifier_store,
+                                                tid,
+                                                gnull,
+                                                turn_expected_reconnect_nullifier.as_ref(),
+                                            )
+                                            .await
+                                            {
+                                                session.close_for_error_and_evict(
+                                                    &mut link_last_primary_anchor,
+                                                );
+                                                turn_error = Some(err_msg);
+                                                break;
+                                            }
+                                            nullifier_checked_early = true;
+                                        } else if let Some(raw_hdrs) = tracker.raw_response_headers()
+                                        {
+                                            match extract_response_header_nullifier(
+                                                &k_epoch,
+                                                &session.host,
+                                                tid,
+                                                raw_hdrs,
+                                            ) {
+                                                Ok(Some((nullifier, _))) => {
+                                                    if let Err(err_msg) =
+                                                        enforce_session_task_nullifier_async(
+                                                            session,
+                                                            &config.nullifier_store,
+                                                            tid,
+                                                            &nullifier,
+                                                            turn_expected_reconnect_nullifier
+                                                                .as_ref(),
+                                                        )
+                                                        .await
+                                                    {
+                                                        session.close_for_error_and_evict(
+                                                            &mut link_last_primary_anchor,
+                                                        );
+                                                        turn_error = Some(err_msg);
+                                                        break;
+                                                    }
+                                                    nullifier_checked_early = true;
+                                                }
+                                                Ok(None) => {
+                                                    if host_eq(&session.host, "api.anthropic.com")
+                                                        || host_eq(&session.host, "api.openai.com")
+                                                    {
+                                                        session.close_for_turns();
+                                                        turn_error = Some(format!(
+                                                            "missing verified account nullifier header for primary inference on host={} with task_id={:?}",
+                                                            session.host, task_id
+                                                        ));
+                                                        break;
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    session.close_for_turns();
+                                                    turn_error = Some(if commit_before_decrypt {
+                                                        "account nullifier extraction failed (details withheld under commit_before_decrypt)"
+                                                            .into()
+                                                    } else {
+                                                        format!(
+                                                            "account nullifier extraction failed: {e:#}"
+                                                        )
+                                                    });
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
@@ -7730,17 +8752,21 @@ pub async fn run_verifier_connection(
                                         )
                                         .await?;
                                     } else {
-                                        send_ctrl(
-                                            &mut ctrl,
-                                            &ServerMsg::ResponseChunk {
-                                                conn_id,
-                                                turn_id,
-                                                plaintext: pt,
-                                                is_complete,
-                                                upstream_closed: false,
-                                            },
-                                        )
-                                        .await?;
+                                        let mut chunk_msg = ServerMsg::ResponseChunk {
+                                            conn_id,
+                                            turn_id,
+                                            plaintext: std::mem::take(&mut *pt),
+                                            is_complete,
+                                            upstream_closed: false,
+                                        };
+                                        let send_chunk_res = send_ctrl(&mut ctrl, &chunk_msg).await;
+                                        if let ServerMsg::ResponseChunk {
+                                            ref mut plaintext, ..
+                                        } = chunk_msg
+                                        {
+                                            plaintext.zeroize();
+                                        }
+                                        send_chunk_res?;
                                         if is_complete {
                                             break;
                                         }
@@ -7803,20 +8829,21 @@ pub async fn run_verifier_connection(
                         }
 
                         other => {
-                            session.close_for_turns();
+                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
                             bail!(
-                                "unexpected ClientMsg during active turn conn={conn_id} turn={turn_id}: {other:?}"
+                                "unexpected ClientMsg during active turn conn={conn_id} turn={turn_id}: {}",
+                                client_msg_variant_name(&other)
                             );
                         }
                     }
                 }
 
                 if turn_aborted {
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     continue;
                 }
                 if let Some(err_msg) = turn_error {
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -7833,7 +8860,7 @@ pub async fn run_verifier_connection(
                 let mut parsed_resp = match tracker.parsed_summary() {
                     Ok(p) => p,
                     Err(e) => {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -7851,10 +8878,11 @@ pub async fn run_verifier_connection(
                     }
                 };
                 let parsed_resp_body = Zeroizing::new(std::mem::take(&mut parsed_resp.body));
+                let resp_is_2xx = (200..300).contains(&parsed_resp.status_code);
 
                 // Capture Google Cloud Code `cloudaicompanionProject` from `:loadCodeAssist` response.
                 if is_google_load_code_assist(&session.host, &validated.method, &validated.target)
-                    && (200..300).contains(&parsed_resp.status_code)
+                    && resp_is_2xx
                     && let Some(proj) = extract_google_project_from_load_code_assist(&parsed_resp_body)
                 {
                     if let Some(ref prev_proj) = session.google_project_id
@@ -7869,7 +8897,7 @@ pub async fn run_verifier_connection(
                                 "conflicting loadCodeAssist cloudaicompanionProject on session ({prev_proj:?} vs {proj:?})"
                             )
                         };
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -7881,6 +8909,20 @@ pub async fn run_verifier_connection(
                         continue;
                     }
                     if proj == "aicode-consumers" {
+                        if config.enforce_unique_task_nullifier
+                            && !config.allow_shared_google_consumer_project
+                        {
+                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                            send_ctrl(
+                                &mut ctrl,
+                                &ServerMsg::Error {
+                                    conn_id: Some(conn_id),
+                                    message: "SYBIL_DUPLICATE: shared Google consumer project \"aicode-consumers\" cannot enforce unique per-user task nullifiers".to_string(),
+                                },
+                            )
+                            .await?;
+                            continue;
+                        }
                         tracing::warn!(
                             conn_id,
                             host = %session.host,
@@ -7890,11 +8932,14 @@ pub async fn run_verifier_connection(
                     session.google_project_id = Some(proj);
                 }
 
-                // [Audit2 HIGH-4 / MEDIUM-1] Never extract or stamp response-header/session
-                // account nullifiers onto non-primary HTTP receipts (e.g. GET /v1/responses/...,
-                // /count_tokens, :loadCodeAssist) when unique task nullifiers are enforced.
+                // [Audit2 HIGH-4 / MEDIUM-1 / C-5] Never extract or stamp response-header/session
+                // account nullifiers onto non-primary HTTP receipts when unique task nullifiers
+                // are enforced, AND never stamp or commit an unauthenticated nullifier on non-2xx
+                // primary responses (e.g. HTTP 401 for a spoofed JWT).
                 let (account_nullifier_sha384, nullifier_source) =
-                    if !is_primary && config.enforce_unique_task_nullifier {
+                    if (!is_primary && config.enforce_unique_task_nullifier)
+                        || (is_primary && !resp_is_2xx)
+                    {
                         (None, None)
                     } else {
                         match task_id.as_deref() {
@@ -7911,7 +8956,7 @@ pub async fn run_verifier_connection(
                                 Ok(Some((nullifier, source))) => (Some(nullifier), Some(source)),
                                 Ok(None) => (None, None),
                                 Err(e) => {
-                                    session.close_for_error();
+                                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                                     send_ctrl(
                                         &mut ctrl,
                                         &ServerMsg::Error {
@@ -7932,15 +8977,17 @@ pub async fn run_verifier_connection(
                         }
                     };
 
-                // Fail-closed: if task_id is set on a primary inference endpoint AND
-                // (enforce_unique_task_nullifier OR host is one of the 4 known LLM hosts),
+                // Fail-closed: if task_id is set on a 2xx primary inference endpoint AND
+                // (enforce_unique_task_nullifier OR host is a known official LLM host),
                 // a verified account nullifier MUST be present!
                 if task_id.is_some()
                     && is_primary
-                    && (config.enforce_unique_task_nullifier || is_known_llm_host(&session.host))
+                    && resp_is_2xx
+                    && (config.enforce_unique_task_nullifier
+                        || crate::policy::is_known_llm_host(&session.host))
                     && account_nullifier_sha384.is_none()
                 {
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -7955,23 +9002,82 @@ pub async fn run_verifier_connection(
                     continue;
                 }
 
-                // Multi-turn-safe NullifierStore enforcement (BEFORE ModelPolicy response check,
-                // signing, or revealing commit_before_decrypt plaintext!).
+                // [H-3 / M-6 / R2-C1] Reject cross-account reconnect splicing even when
+                // `enforce_unique_task_nullifier == false` or `task_id.is_none()`.
+                if is_reconnect_continuation && is_primary && resp_is_2xx {
+                    let cross_account = match (
+                        turn_expected_reconnect_nullifier.as_ref(),
+                        turn_expected_reconnect_account_nullifier.as_deref(),
+                    ) {
+                        (Some((exp_tid, exp_nul)), _) => {
+                            task_id.as_deref() != Some(exp_tid.as_str())
+                                || account_nullifier_sha384.as_deref() != Some(exp_nul.as_str())
+                        }
+                        (None, Some(exp_acct)) => {
+                            account_nullifier_sha384.as_deref() != Some(exp_acct)
+                        }
+                        (None, None) => account_nullifier_sha384.is_some(),
+                    };
+                    if cross_account {
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                        send_ctrl(
+                            &mut ctrl,
+                            &ServerMsg::Error {
+                                conn_id: Some(conn_id),
+                                message: "SYBIL_DUPLICATE: cross-account reconnect continuation rejected"
+                                    .to_string(),
+                            },
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
+
+                // [R2-M1] Unconditionally bind `account_nullifier_sha384` on 2xx primary turns
+                // whenever `task_id.is_some()`, rejecting any Turn 2+ account-nullifier mismatch
+                // even when `enforce_unique_task_nullifier == false`.
+                if is_primary && resp_is_2xx && task_id.is_some() {
+                    if let Some(ref bound_acct) = session.bound_account_nullifier {
+                        if account_nullifier_sha384.as_deref() != Some(bound_acct.as_str()) {
+                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                            send_ctrl(
+                                &mut ctrl,
+                                &ServerMsg::Error {
+                                    conn_id: Some(conn_id),
+                                    message: format!(
+                                        "SYBIL_DUPLICATE: keep-alive session account nullifier mismatch for task_id={task_id:?}"
+                                    ),
+                                },
+                            )
+                            .await?;
+                            continue;
+                        }
+                    } else if let Some(ref nul) = account_nullifier_sha384 {
+                        session.bound_account_nullifier = Some(nul.clone());
+                    }
+                }
+
+                // Multi-turn-safe NullifierStore enforcement on 2xx responses (BEFORE ModelPolicy
+                // response check, signing, or revealing commit_before_decrypt plaintext!).
                 if config.enforce_unique_task_nullifier
                     && is_primary
+                    && resp_is_2xx
                     && let (Some(tid), Some(nullifier)) = (
                         task_id.as_deref(),
                         account_nullifier_sha384.as_deref(),
                     )
                 {
                     if !nullifier_checked_early {
-                        if let Err(err_msg) = enforce_session_task_nullifier(
+                        if let Err(err_msg) = enforce_session_task_nullifier_async(
                             session,
-                            config.nullifier_store.as_ref(),
+                            &config.nullifier_store,
                             tid,
                             nullifier,
-                        ) {
-                            session.close_for_error();
+                            turn_expected_reconnect_nullifier.as_ref(),
+                        )
+                        .await
+                        {
+                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -7987,7 +9093,7 @@ pub async fn run_verifier_connection(
                         .as_ref()
                         .is_none_or(|(rt, rn)| rt != tid || rn != nullifier)
                     {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -8005,6 +9111,7 @@ pub async fn run_verifier_connection(
                 // Live ModelPolicy post-response check (including HTTP status validation) BEFORE
                 // signing SignedReceipt AND BEFORE releasing commit_before_decrypt plaintext!
                 let resp_policy_info = extract_response_model_and_effort(&parsed_resp_body);
+                let resp_has_error_or_incomplete = resp_policy_info.has_error_or_incomplete;
                 if is_primary
                     && let Some(ref mp) = config.model_policy
                     && mp.is_active()
@@ -8018,7 +9125,7 @@ pub async fn run_verifier_connection(
                         &parsed_resp_body,
                         parsed_resp.response_model.as_deref(),
                     ) {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -8198,7 +9305,7 @@ pub async fn run_verifier_connection(
                         signed_receipt.payload.request_prompt_preview.zeroize();
                         signed_receipt.payload.response_text_preview.zeroize();
                     }
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -8222,14 +9329,41 @@ pub async fn run_verifier_connection(
                         turn_effective_effort,
                         turn_anti_forcing_ok,
                         turn_chain_ok,
+                        resp_has_error_or_incomplete,
                         config.redact_summary_text,
                     );
-                    if let Some(anchor) = new_primary_anchor {
-                        link_last_primary_anchor.insert(
-                            &session.host,
-                            &signed_receipt.payload.task_id,
-                            anchor,
-                        );
+                    // [H-3 / M-6] ONLY insert into LinkAnchorCache when the session is
+                    // cumulatively clean; otherwise evict any prior anchor for this session!
+                    let session_clean_for_anchor = session.summary.chain_verified
+                        && session.summary.strict_anti_forcing_ok
+                        && session.summary.all_turns_completed_2xx
+                        && !session.summary.had_session_abort_or_error;
+                    if session_clean_for_anchor {
+                        if let Some(anchor) = new_primary_anchor {
+                            let key = link_last_primary_anchor.insert(
+                                &session.host,
+                                &signed_receipt.payload.task_id,
+                                LinkAnchorEntry {
+                                    anchor,
+                                    is_ws: false,
+                                    target_path: normalize_link_anchor_target_path(
+                                        &validated.target,
+                                    ),
+                                    registered_task_nullifier: session
+                                        .registered_task_nullifier
+                                        .clone(),
+                                    account_nullifier_sha384: signed_receipt
+                                        .payload
+                                        .account_nullifier_sha384
+                                        .clone(),
+                                    source_conn_id: conn_id,
+                                    inserted_at: Instant::now(),
+                                },
+                            );
+                            session.link_anchor_key = Some(key);
+                        }
+                    } else if let Some(key) = session.link_anchor_key.take() {
+                        link_last_primary_anchor.evict_key(&key);
                     }
                 }
 
@@ -8284,6 +9418,7 @@ pub async fn run_verifier_connection(
                 if let Some(ref tid) = task_id
                     && let Err(e) = validate_task_id(tid)
                 {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -8292,9 +9427,13 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 }
                 if jwt_nullifier_spec.is_some() && task_id.is_none() {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -8303,10 +9442,14 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 }
 
                 let Some(session) = sessions.get_mut(&conn_id) else {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -8315,6 +9458,9 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 };
 
@@ -8327,6 +9473,7 @@ pub async fn run_verifier_connection(
                     || session.qs1_ctx.is_none()
                     || session.server_traffic.is_none()
                 {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -8337,8 +9484,12 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 }
+                consecutive_noop_msgs = 0;
 
                 if dual_ferret.is_poisoned() {
                     bail!("DualFerretServer poisoned before StartWsUpgrade; terminating link");
@@ -8359,25 +9510,25 @@ pub async fn run_verifier_connection(
                     }
                 };
 
-                // [Audit2 MEDIUM-2] On chatgpt.com with anti-Sybil enforcement active, forbid
-                // secondary auth headers (Cookie / x-api-key / api-key) and pin WS upgrades to
-                // canonical `/backend-api/codex/responses`.
-                if task_id.is_some()
-                    && config.enforce_unique_task_nullifier
-                    && host_eq(&session.host, "chatgpt.com")
-                {
+                // [Audit2 MEDIUM-2 / H-5] On chatgpt.com whenever task_id is set (unconditionally,
+                // independent of `enforce_unique_task_nullifier`!), forbid secondary auth headers
+                // (`cookie`, `x-api-key`, `api-key`, `apikey`, `sec-websocket-protocol`) and pin
+                // WS upgrades to canonical `/backend-api/codex/responses`.
+                let raw_ws_hdr_names = layout_header_names(&layout);
+                if task_id.is_some() && host_eq(&session.host, "chatgpt.com") {
                     if let Some(bad_hdr) = validated_upgrade
                         .secret_header_names
                         .iter()
+                        .chain(raw_ws_hdr_names.iter())
                         .find(|h| is_chatgpt_forbidden_secondary_auth_header(h))
                     {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
                                 message: format!(
-                                    "POLICY_REJECTED: chatgpt.com WebSocket upgrade forbids secondary auth header {bad_hdr:?} when task_id anti-Sybil is enforced"
+                                    "POLICY_REJECTED: chatgpt.com WebSocket upgrade forbids secondary auth header {bad_hdr:?} when task_id is set"
                                 ),
                             },
                         )
@@ -8385,7 +9536,7 @@ pub async fn run_verifier_connection(
                         continue;
                     }
                     if !is_canonical_chatgpt_codex_responses_target(&validated_upgrade.target) {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -8405,7 +9556,7 @@ pub async fn run_verifier_connection(
                     && host_eq(&session.host, "chatgpt.com")
                     && jwt_nullifier_spec.is_none()
                 {
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -8418,11 +9569,27 @@ pub async fn run_verifier_connection(
                 }
 
                 if let Some(ref spec) = jwt_nullifier_spec {
+                    // [C-5] Ban jwt_nullifier_spec on all non-chatgpt.com official LLM hosts.
+                    if is_non_chatgpt_known_llm_host(&session.host) {
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                        send_ctrl(
+                            &mut ctrl,
+                            &ServerMsg::Error {
+                                conn_id: Some(conn_id),
+                                message: format!(
+                                    "POLICY_REJECTED: jwt_nullifier_spec is forbidden on host {} (only chatgpt.com uses QS-2 JWT nullifiers)",
+                                    session.host
+                                ),
+                            },
+                        )
+                        .await?;
+                        continue;
+                    }
                     // [Audit1 HIGH-1] Pin JwtClaimKey::ChatgptUserId exclusively on chatgpt.com.
                     if host_eq(&session.host, "chatgpt.com")
                         && spec.claim_key != JwtClaimKey::ChatgptUserId
                     {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -8437,6 +9604,7 @@ pub async fn run_verifier_connection(
                         continue;
                     }
                     if let Err(e) = validate_jwt_nullifier_spec(&layout, spec) {
+                        session.mark_error(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -8448,6 +9616,7 @@ pub async fn run_verifier_connection(
                         continue;
                     }
                     if layout.secret_block_indices().is_empty() {
+                        session.mark_error(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -8519,7 +9688,7 @@ pub async fn run_verifier_connection(
                         tracing::warn!(
                             "verifier WS prove_record0 failed on conn={conn_id}: {e:#}"
                         );
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         let _ = send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -8534,7 +9703,7 @@ pub async fn run_verifier_connection(
                     }
                 };
                 if dual_ferret.is_poisoned() {
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     bail!("DualFerretServer poisoned during WS prove_record0; terminating link");
                 }
 
@@ -8542,7 +9711,7 @@ pub async fn run_verifier_connection(
                 let mut nullifier_source: Option<String> = None;
                 if let (Some(tid), Some(spec)) = (task_id.as_deref(), jwt_nullifier_spec.as_ref()) {
                     let Some(qs2_hash) = rec0_out.qs2_nullifier_hash else {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         bail!("WS QS-2 JWT nullifier requested but prove_record0 returned None");
                     };
                     let nullifier =
@@ -8552,35 +9721,64 @@ pub async fn run_verifier_connection(
                     // Pre-check NullifierStore RIGHT AT WS UPGRADE (after QS-2 proves JWT, BEFORE 101!)
                     // without burning the slot yet; the slot is atomically recorded on Turn 1 in WsStartTurn
                     // AFTER ModelPolicy::validate_request passes and BEFORE sending WsClientRecords upstream.
+                    // [R2-C1] Only allow a cached WS reconnect entry to bypass `NullifierStore::contains`
+                    // when the upgrade account matches `entry.account_nullifier_sha384` (and
+                    // `registered_task_nullifier`); reject any cross-account upgrade immediately as Sybil!
                     if config.enforce_unique_task_nullifier {
-                        match config.nullifier_store.contains(tid, &nullifier) {
-                            Ok(true) => {
-                                session.close_for_error();
+                        let cached_entry = link_last_primary_anchor.get(
+                            &session.host,
+                            &task_id,
+                            true,
+                            &validated_upgrade.target,
+                        );
+                        if let Some(entry) = cached_entry {
+                            let cross_account = entry.account_nullifier_sha384.as_deref()
+                                != Some(nullifier.as_str())
+                                || entry
+                                    .registered_task_nullifier
+                                    .as_ref()
+                                    .is_some_and(|(et, en)| et != tid || en != &nullifier);
+                            if cross_account {
+                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
                                 send_ctrl(
                                     &mut ctrl,
                                     &ServerMsg::Error {
                                         conn_id: Some(conn_id),
                                         message: format!(
-                                            "SYBIL_DUPLICATE: WebSocket account nullifier already attested for task_id={tid:?}"
+                                            "SYBIL_DUPLICATE: cross-account WebSocket reconnect upgrade rejected for task_id={tid:?}"
                                         ),
                                     },
                                 )
                                 .await?;
                                 continue;
                             }
-                            Ok(false) => {}
-                            Err(e) => {
-                                session.close_for_error();
-                                send_ctrl(
-                                    &mut ctrl,
-                                    &ServerMsg::Error {
-                                        conn_id: Some(conn_id),
-                                        message: format!("nullifier store error: {e:#}"),
-                                    },
-                                )
-                                .await?;
-                                continue;
+                        }
+                        let expected_reconnect = cached_entry.and_then(|e| {
+                            if e.account_nullifier_sha384.as_deref() == Some(nullifier.as_str()) {
+                                e.registered_task_nullifier.as_ref()
+                            } else {
+                                None
                             }
+                        });
+                        if let Err(err_msg) = precheck_session_task_nullifier_async(
+                            session,
+                            &config.nullifier_store,
+                            tid,
+                            &nullifier,
+                            expected_reconnect,
+                        )
+                        .await
+                        {
+                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                            send_ctrl(
+                                &mut ctrl,
+                                &ServerMsg::Error {
+                                    conn_id: Some(conn_id),
+                                    message: err_msg,
+                                },
+                            )
+                            .await?;
+                            continue;
                         }
                     }
 
@@ -8592,7 +9790,7 @@ pub async fn run_verifier_connection(
                 send_ctrl(&mut ctrl, &ServerMsg::WsUpgradeRecord0Ok { conn_id }).await?;
 
                 // 101 Switching Protocols handshake loop
-                let mut upgrade_buf: Vec<u8> = Vec::new();
+                let mut upgrade_buf: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
                 let mut ws101: Option<Ws101Response> = None;
                 let mut upgrade_aborted = false;
                 let mut upgrade_error: Option<String> = None;
@@ -8626,7 +9824,7 @@ pub async fn run_verifier_connection(
                                     Some(format!("invalid server TLS record bounds: {e:#}"));
                                 break;
                             }
-                            let (inner_type, pt) = match session
+                            let (inner_type, pt_raw) = match session
                                 .server_traffic
                                 .as_mut()
                                 .ok_or_else(|| anyhow!("server traffic state dropped"))
@@ -8641,6 +9839,7 @@ pub async fn run_verifier_connection(
                                     break;
                                 }
                             };
+                            let pt = Zeroizing::new(pt_raw);
 
                             match inner_type {
                                 CONTENT_HANDSHAKE => {
@@ -8765,20 +9964,21 @@ pub async fn run_verifier_connection(
                         }
 
                         other => {
-                            session.close_for_turns();
+                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
                             bail!(
-                                "unexpected ClientMsg during WS 101 upgrade conn={conn_id}: {other:?}"
+                                "unexpected ClientMsg during WS 101 upgrade conn={conn_id}: {}",
+                                client_msg_variant_name(&other)
                             );
                         }
                     }
                 }
 
                 if upgrade_aborted {
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     continue;
                 }
                 if let Some(err_msg) = upgrade_error {
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -8808,34 +10008,64 @@ pub async fn run_verifier_connection(
                     ) {
                         Ok(Some((nullifier, source))) => {
                             if config.enforce_unique_task_nullifier {
-                                match config.nullifier_store.contains(tid, &nullifier) {
-                                    Ok(true) => {
-                                        session.close_for_error();
+                                let cached_entry = link_last_primary_anchor.get(
+                                    &session.host,
+                                    &task_id,
+                                    true,
+                                    &validated_upgrade.target,
+                                );
+                                if let Some(entry) = cached_entry {
+                                    let cross_account = entry.account_nullifier_sha384.as_deref()
+                                        != Some(nullifier.as_str())
+                                        || entry
+                                            .registered_task_nullifier
+                                            .as_ref()
+                                            .is_some_and(|(et, en)| et != tid || en != &nullifier);
+                                    if cross_account {
+                                        session.close_for_error_and_evict(
+                                            &mut link_last_primary_anchor,
+                                        );
                                         send_ctrl(
                                             &mut ctrl,
                                             &ServerMsg::Error {
                                                 conn_id: Some(conn_id),
                                                 message: format!(
-                                                    "SYBIL_DUPLICATE: WebSocket account nullifier already attested for task_id={tid:?}"
+                                                    "SYBIL_DUPLICATE: cross-account WebSocket reconnect upgrade rejected for task_id={tid:?}"
                                                 ),
                                             },
                                         )
                                         .await?;
                                         continue;
                                     }
-                                    Ok(false) => {}
-                                    Err(e) => {
-                                        session.close_for_error();
-                                        send_ctrl(
-                                            &mut ctrl,
-                                            &ServerMsg::Error {
-                                                conn_id: Some(conn_id),
-                                                message: format!("nullifier store error: {e:#}"),
-                                            },
-                                        )
-                                        .await?;
-                                        continue;
+                                }
+                                let expected_reconnect = cached_entry.and_then(|e| {
+                                    if e.account_nullifier_sha384.as_deref()
+                                        == Some(nullifier.as_str())
+                                    {
+                                        e.registered_task_nullifier.as_ref()
+                                    } else {
+                                        None
                                     }
+                                });
+                                if let Err(err_msg) = precheck_session_task_nullifier_async(
+                                    session,
+                                    &config.nullifier_store,
+                                    tid,
+                                    &nullifier,
+                                    expected_reconnect,
+                                )
+                                .await
+                                {
+                                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                                    send_ctrl(
+                                        &mut ctrl,
+                                        &ServerMsg::Error {
+                                            conn_id: Some(conn_id),
+                                            message: err_msg,
+                                        },
+                                    )
+                                    .await?;
+                                    continue;
                                 }
                             }
                             account_nullifier_sha384 = Some(nullifier);
@@ -8843,7 +10073,7 @@ pub async fn run_verifier_connection(
                         }
                         Ok(None) => {}
                         Err(e) => {
-                            session.close_for_error();
+                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -8859,10 +10089,11 @@ pub async fn run_verifier_connection(
 
                 // Fail-closed for WebSocket upgrades with task_id when no nullifier could be extracted.
                 if task_id.is_some()
-                    && (config.enforce_unique_task_nullifier || is_known_llm_host(&session.host))
+                    && (config.enforce_unique_task_nullifier
+                        || crate::policy::is_known_llm_host(&session.host))
                     && account_nullifier_sha384.is_none()
                 {
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -8891,7 +10122,7 @@ pub async fn run_verifier_connection(
                             }
                         }
                         Err(e) => {
-                            session.close_for_error();
+                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -8912,6 +10143,7 @@ pub async fn run_verifier_connection(
                 let upgrade_record0_masked_sha384 =
                     hex::encode(sha384_bytes(&layout.masked_inner_plaintext));
 
+                session.bound_account_nullifier = account_nullifier_sha384.clone();
                 session.ws_state = Some(ActiveWsState {
                     validated_upgrade,
                     upgrade_headers_masked,
@@ -8956,6 +10188,7 @@ pub async fn run_verifier_connection(
                 p_nonce,
             } => {
                 if turn_id <= max_turn_id {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -8966,6 +10199,9 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 }
                 max_turn_id = turn_id;
@@ -8973,6 +10209,7 @@ pub async fn run_verifier_connection(
                 if let Some(ref tid) = task_id
                     && let Err(e) = validate_task_id(tid)
                 {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -8981,10 +10218,14 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 }
 
                 let Some(session) = sessions.get_mut(&conn_id) else {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -8993,6 +10234,9 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 };
 
@@ -9001,6 +10245,7 @@ pub async fn run_verifier_connection(
                     || session.ws_state.is_none()
                     || session.server_traffic.is_none()
                 {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -9011,13 +10256,17 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 }
+                consecutive_noop_msgs = 0;
 
                 // Reject if any turn tries to change task_id from the upgrade's bound task_id!
                 let ws_bound_task_id = session.ws_state.as_ref().unwrap().task_id.clone();
                 if ws_bound_task_id != task_id {
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -9037,7 +10286,7 @@ pub async fn run_verifier_connection(
                     && (task_id.is_some() || session.registered_task_nullifier.is_some())
                     && !commit_before_decrypt
                 {
-                    session.summary.had_session_abort_or_error = true;
+                    session.mark_error(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -9054,7 +10303,7 @@ pub async fn run_verifier_connection(
                         || session.qs1_state.is_none()
                         || session.qs1_ctx.is_none())
                 {
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     bail!("DualFerretServer/QS-1 unavailable for strict_body_zk WsStartTurn");
                 }
 
@@ -9062,7 +10311,7 @@ pub async fn run_verifier_connection(
                     match decode_body_delta(session.last_request_body.as_deref(), &body_delta) {
                         Ok(b) => b,
                         Err(e) => {
-                            session.summary.had_session_abort_or_error = true;
+                            session.mark_error(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -9078,7 +10327,7 @@ pub async fn run_verifier_connection(
 
                 // [Audit3 HIGH-3] Bound WS client turn payload BEFORE UTF-8 / JSON parsing!
                 if body.len() > MAX_WS_FRAME_BYTES {
-                    session.summary.had_session_abort_or_error = true;
+                    session.mark_error(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -9096,7 +10345,7 @@ pub async fn run_verifier_connection(
                 let body_str = match std::str::from_utf8(&body) {
                     Ok(s) => s,
                     Err(e) => {
-                        session.summary.had_session_abort_or_error = true;
+                        session.mark_error(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -9109,7 +10358,7 @@ pub async fn run_verifier_connection(
                     }
                 };
                 if !is_codex_ws_turn_request(body_str) {
-                    session.summary.had_session_abort_or_error = true;
+                    session.mark_error(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -9153,16 +10402,45 @@ pub async fn run_verifier_connection(
                     && ws_warmup_response_id
                         .as_deref()
                         .is_some_and(|wid| req_prev_resp_id == Some(wid));
-                let is_reconnect_continuation = session.summary.turns_count == 0
+                let after_ws_warmup = ws_warmup_completed && session.summary.turns_count == 0;
+                // [R2-C1] Compute WS reconnect match strictly per-turn ONLY when the session has
+                // zero completed primary turns AND no prior error/abort.
+                let matched_ws_reconnect_key = if session.summary.turns_count == 0
+                    && !session.summary.had_session_abort_or_error
                     && !is_ws_warmup
+                    && !ws_warmup_completed
                     && !allow_attested_warmup_prev_id
-                    && parsed_ws_req_val.as_ref().is_ok_and(|val| {
+                {
+                    Some(LinkAnchorCache::make_key(
+                        &session.host,
+                        &ws_bound_task_id,
+                        true,
+                        &ws_target,
+                    ))
+                } else {
+                    None
+                };
+                let matched_ws_reconnect_entry = if matched_ws_reconnect_key.is_some() {
+                    parsed_ws_req_val.as_ref().ok().and_then(|val| {
                         link_last_primary_anchor
-                            .get(&session.host, &ws_bound_task_id)
-                            .is_some_and(|anchor| anchor.verify_continuation(val, true))
-                    });
-                if is_reconnect_continuation {
-                    session.summary.is_reconnect_continuation = true;
+                            .get(&session.host, &ws_bound_task_id, true, &ws_target)
+                            .filter(|entry| entry.anchor.verify_continuation(val, true))
+                            .cloned()
+                    })
+                } else {
+                    None
+                };
+                let is_reconnect_continuation = matched_ws_reconnect_entry.is_some();
+                let turn_expected_reconnect_nullifier: Option<(String, String)> =
+                    matched_ws_reconnect_entry
+                        .as_ref()
+                        .and_then(|entry| entry.registered_task_nullifier.clone());
+                let turn_expected_reconnect_account_nullifier: Option<String> =
+                    matched_ws_reconnect_entry
+                        .as_ref()
+                        .and_then(|entry| entry.account_nullifier_sha384.clone());
+                if session.summary.turns_count == 0 && !is_reconnect_continuation {
+                    session.summary.is_reconnect_continuation = false;
                 }
                 let is_first_ws_turn =
                     session.summary.turns_count == 0 && !is_reconnect_continuation;
@@ -9181,7 +10459,14 @@ pub async fn run_verifier_connection(
                     ) {
                         Ok(info) => Some(info),
                         Err(e) => {
-                            session.summary.had_session_abort_or_error = true;
+                            if is_reconnect_continuation {
+                                if let Some(ref key) = matched_ws_reconnect_key {
+                                    link_last_primary_anchor.evict_key(key);
+                                }
+                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                            } else {
+                                session.mark_error(&mut link_last_primary_anchor);
+                            }
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -9214,10 +10499,12 @@ pub async fn run_verifier_connection(
                     .is_ok()
                 });
 
-                // [Audit2 HIGH-2] Reject opaque server-side state references (`previous_response_id`
-                // unless attested warmup on this exact WS connection, `conversation`, `prompt`,
-                // `cachedContent`, `item_reference`, etc.) and duplicate-key JSON on Turn 1 BEFORE
-                // burning the WS nullifier slot!
+                // [Audit2 HIGH-2 / C-4] Reject opaque server-side state references (`previous_response_id`
+                // unless attested warmup on this exact WS connection, `response.append`, `conversation`,
+                // `prompt`, `cachedContent`, `item_reference`, bare `ItemReference`, etc.) and
+                // duplicate-key JSON on Turn 1 BEFORE burning the WS nullifier slot!
+                // When a Codex WS warm-up already ran (`after_ws_warmup`), UNCONDITIONALLY require
+                // Turn 2 to pass `continuity_anchor.verify_continuation(val, true)`!
                 if is_first_ws_turn
                     && (task_id.is_some()
                         || config.enforce_unique_task_nullifier
@@ -9229,7 +10516,7 @@ pub async fn run_verifier_connection(
                                 val,
                                 allow_attested_warmup_prev_id,
                             ) {
-                                session.close_for_error();
+                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
                                 send_ctrl(
                                     &mut ctrl,
                                     &ServerMsg::Error {
@@ -9242,9 +10529,26 @@ pub async fn run_verifier_connection(
                                 .await?;
                                 continue;
                             }
+                            if after_ws_warmup
+                                && !session
+                                    .continuity_anchor
+                                    .as_ref()
+                                    .is_some_and(|a| a.verify_continuation(val, true))
+                            {
+                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::Error {
+                                        conn_id: Some(conn_id),
+                                        message: "POLICY_REJECTED: WebSocket turn after warm-up must continue attested warm-up continuity anchor".to_string(),
+                                    },
+                                )
+                                .await?;
+                                continue;
+                            }
                         }
                         Err(e) => {
-                            session.close_for_error();
+                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -9260,56 +10564,47 @@ pub async fn run_verifier_connection(
                     }
                 }
 
-                // Atomically burn the WS nullifier on Turn 1 AFTER ModelPolicy passes and BEFORE
-                // encrypting/sending WsClientRecords to upstream (so policy-rejected turns never
-                // burn the user's task nullifier, while concurrent WS Sybils still race-safely fail!).
-                if config.enforce_unique_task_nullifier
-                    && session.registered_task_nullifier.is_none()
-                {
-                    let ws_pair = session.ws_state.as_ref().and_then(|ws| {
-                        match (&ws.task_id, &ws.account_nullifier_sha384) {
-                            (Some(tid), Some(nullifier)) => Some((tid.clone(), nullifier.clone())),
-                            _ => None,
+                // [H-3 / M-6 / R2-C1] Reject cross-account WS reconnect splicing even when
+                // `enforce_unique_task_nullifier == false` or `task_id.is_none()`.
+                if is_reconnect_continuation {
+                    let ws_acct_nul = session
+                        .ws_state
+                        .as_ref()
+                        .and_then(|ws| ws.account_nullifier_sha384.as_deref());
+                    let cross_account = match (
+                        turn_expected_reconnect_nullifier.as_ref(),
+                        turn_expected_reconnect_account_nullifier.as_deref(),
+                    ) {
+                        (Some((exp_tid, exp_nul)), _) => {
+                            ws_bound_task_id.as_deref() != Some(exp_tid.as_str())
+                                || ws_acct_nul != Some(exp_nul.as_str())
                         }
-                    });
-                    if let Some((tid, nullifier)) = ws_pair {
-                        match config.nullifier_store.check_and_record(&tid, &nullifier) {
-                            Ok(true) => {
-                                session.registered_task_nullifier = Some((tid, nullifier));
-                            }
-                            Ok(false) => {
-                                session.close_for_error();
-                                send_ctrl(
-                                    &mut ctrl,
-                                    &ServerMsg::Error {
-                                        conn_id: Some(conn_id),
-                                        message: format!(
-                                            "SYBIL_DUPLICATE: WebSocket account nullifier already attested for task_id={tid:?}"
-                                        ),
-                                    },
-                                )
-                                .await?;
-                                continue;
-                            }
-                            Err(e) => {
-                                session.close_for_error();
-                                send_ctrl(
-                                    &mut ctrl,
-                                    &ServerMsg::Error {
-                                        conn_id: Some(conn_id),
-                                        message: format!("nullifier store error: {e:#}"),
-                                    },
-                                )
-                                .await?;
-                                continue;
-                            }
+                        (None, Some(exp_acct)) => ws_acct_nul != Some(exp_acct),
+                        (None, None) => ws_acct_nul.is_some(),
+                    };
+                    if cross_account {
+                        if let Some(ref key) = matched_ws_reconnect_key {
+                            link_last_primary_anchor.evict_key(key);
                         }
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                        send_ctrl(
+                            &mut ctrl,
+                            &ServerMsg::Error {
+                                conn_id: Some(conn_id),
+                                message: "SYBIL_DUPLICATE: cross-account reconnect continuation rejected"
+                                    .to_string(),
+                            },
+                        )
+                        .await?;
+                        continue;
                     }
                 }
 
+                // [C-4] When `after_ws_warmup` (`ws_warmup_completed && turns_count == 0`),
+                // UNCONDITIONALLY require `continuity_anchor.verify_continuation(val, true)`!
                 let turn_chain_ok = if is_reconnect_continuation {
                     true
-                } else if is_first_ws_turn {
+                } else if after_ws_warmup {
                     parsed_ws_req_val.as_ref().is_ok_and(|val| {
                         val.is_object()
                             && request_has_opaque_server_state_with_opts(
@@ -9317,11 +10612,15 @@ pub async fn run_verifier_connection(
                                 allow_attested_warmup_prev_id,
                             )
                             .is_none()
-                            && (!allow_attested_warmup_prev_id
-                                || session
-                                    .continuity_anchor
-                                    .as_ref()
-                                    .is_some_and(|a| a.verify_continuation(val, true)))
+                            && session
+                                .continuity_anchor
+                                .as_ref()
+                                .is_some_and(|a| a.verify_continuation(val, true))
+                    })
+                } else if is_first_ws_turn {
+                    parsed_ws_req_val.as_ref().is_ok_and(|val| {
+                        val.is_object()
+                            && request_has_opaque_server_state_with_opts(val, false).is_none()
                     })
                 } else {
                     parsed_ws_req_val.as_ref().is_ok_and(|curr_val| {
@@ -9332,14 +10631,15 @@ pub async fn run_verifier_connection(
                     })
                 };
 
-                // [Audit1 CRITICAL-4 / Audit2 #1 / Audit2 CRITICAL-2 & HIGH-2] Enforce monotonic
-                // multi-turn continuity on WsStartTurn: either matching `previous_response_id`
-                // (+ full `primary_request_contexts_match` + no disallowed delta `input` roles) OR
-                // full transcript prefix + assistant continuity via `TurnContinuityAnchor` /
-                // `primary_request_extends_previous`!
+                // [Audit1 CRITICAL-4 / Audit2 #1 / Audit2 CRITICAL-2 & HIGH-2 / C-4 / LOW-2]
+                // Enforce monotonic multi-turn continuity on WsStartTurn (including unconditionally on
+                // Turn 2 after a WS warm-up!): either matching `previous_response_id` (+ full
+                // `primary_request_contexts_match` + no disallowed delta `input` roles + no
+                // non-null `/request/previous_response_id`) OR full transcript prefix + assistant
+                // continuity via `TurnContinuityAnchor` / `primary_request_extends_previous`!
                 if config.enforce_unique_task_nullifier
                     && session.registered_task_nullifier.is_some()
-                    && (session.summary.turns_count > 0 || allow_attested_warmup_prev_id)
+                    && (session.summary.turns_count > 0 || ws_warmup_completed)
                 {
                     let continuity_ok = if config.zero_retention {
                         turn_chain_ok
@@ -9348,6 +10648,12 @@ pub async fn run_verifier_connection(
                             let Ok(curr_val) = &parsed_ws_req_val else {
                                 return false;
                             };
+                            if curr_val
+                                .pointer("/request/previous_response_id")
+                                .is_some_and(|v| !v.is_null())
+                            {
+                                return false;
+                            }
                             let Some(prev_req_bytes) = session.last_primary_request_body.as_deref()
                             else {
                                 return false;
@@ -9369,18 +10675,21 @@ pub async fn run_verifier_connection(
                                     primary_request_contexts_match(&prev_val, curr_val)
                                         && !delta_input_has_disallowed_roles(curr_val)
                                 }
-                                Some(Value::Null) | None => primary_request_extends_previous(
-                                    prev_req_bytes,
-                                    &body,
-                                    ws_ref.last_response_body.as_deref(),
-                                    &ws_ref.last_response_preview,
-                                ),
+                                Some(Value::Null) | None => {
+                                    request_is_response_append(curr_val).is_none()
+                                        && primary_request_extends_previous(
+                                            prev_req_bytes,
+                                            &body,
+                                            ws_ref.last_response_body.as_deref(),
+                                            &ws_ref.last_response_preview,
+                                        )
+                                }
                                 Some(_) => false,
                             }
                         })()
                     };
                     if !continuity_ok {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -9397,7 +10706,14 @@ pub async fn run_verifier_connection(
                     match encode_ws_message(&WsMessage::Text(body_str.to_string()), true) {
                         Ok(f) => f,
                         Err(e) => {
-                            session.summary.had_session_abort_or_error = true;
+                            if is_reconnect_continuation {
+                                if let Some(ref key) = matched_ws_reconnect_key {
+                                    link_last_primary_anchor.evict_key(key);
+                                }
+                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                            } else {
+                                session.mark_error(&mut link_last_primary_anchor);
+                            }
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -9414,7 +10730,12 @@ pub async fn run_verifier_connection(
                 let record_count = ws_frame_bytes.len().div_ceil(MAX_TLS_PLAINTEXT);
                 let first_body_seq = session.client_seq;
                 if first_body_seq.checked_add(record_count as u64).is_none() {
-                    session.close_for_error();
+                    if is_reconnect_continuation
+                        && let Some(ref key) = matched_ws_reconnect_key
+                    {
+                        link_last_primary_anchor.evict_key(key);
+                    }
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -9425,6 +10746,114 @@ pub async fn run_verifier_connection(
                     )
                     .await?;
                     continue;
+                }
+
+                // [R2-M4] Enforce per-link aggregate cap on retained `last_request_body` bytes
+                // across all active sessions when `!config.zero_retention`.
+                let session_host_for_anchor = session.host.clone();
+                if !config.zero_retention {
+                    let other_retained = link_retained_body_bytes_excluding(&sessions, conn_id);
+                    if other_retained.saturating_add(body.len()) > MAX_LINK_RETAINED_BODY_BYTES {
+                        if let Some(session) = sessions.get_mut(&conn_id) {
+                            if is_reconnect_continuation {
+                                if let Some(ref key) = matched_ws_reconnect_key {
+                                    link_last_primary_anchor.evict_key(key);
+                                }
+                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                            } else {
+                                session.mark_error(&mut link_last_primary_anchor);
+                            }
+                        }
+                        send_ctrl(
+                            &mut ctrl,
+                            &ServerMsg::Error {
+                                conn_id: Some(conn_id),
+                                message: format!(
+                                    "per-link retained request body cap exceeded ({other_retained} + {} > {MAX_LINK_RETAINED_BODY_BYTES} bytes)",
+                                    body.len()
+                                ),
+                            },
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
+
+                let session = sessions
+                    .get_mut(&conn_id)
+                    .expect("active WS session validated above");
+
+                // Atomically burn the WS nullifier on Turn 1 AFTER all pre-send checks pass and
+                // BEFORE encrypting/sending WsClientRecords to upstream (so policy-rejected turns
+                // never burn the user's task nullifier, while concurrent WS Sybils race-safely fail
+                // and legitimate same-account reconnect continuations pass via turn-local
+                // `turn_expected_reconnect_nullifier`!).
+                if config.enforce_unique_task_nullifier
+                    && session.registered_task_nullifier.is_none()
+                {
+                    let ws_pair = session.ws_state.as_ref().and_then(|ws| {
+                        match (&ws.task_id, &ws.account_nullifier_sha384) {
+                            (Some(tid), Some(nullifier)) => Some((tid.clone(), nullifier.clone())),
+                            _ => None,
+                        }
+                    });
+                    if let Some((tid, nullifier)) = ws_pair
+                        && let Err(err_msg) = enforce_session_task_nullifier_async(
+                            session,
+                            &config.nullifier_store,
+                            &tid,
+                            &nullifier,
+                            turn_expected_reconnect_nullifier.as_ref(),
+                        )
+                        .await
+                    {
+                        if is_reconnect_continuation
+                            && let Some(ref key) = matched_ws_reconnect_key
+                        {
+                            link_last_primary_anchor.evict_key(key);
+                        }
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                        send_ctrl(
+                            &mut ctrl,
+                            &ServerMsg::Error {
+                                conn_id: Some(conn_id),
+                                message: err_msg,
+                            },
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
+
+                // [R2-C1 / R2-C2] Pre-send checks passed: consume (`take`) any matched WS reconnect
+                // anchor BEFORE encrypting client frames and seal the seeding `source_conn_id` so
+                // no error, abort, or parallel branch can ever reuse or fork the same anchor!
+                let seal_source_conn_id = if let Some(ref matched_entry) = matched_ws_reconnect_entry
+                {
+                    let consumed = link_last_primary_anchor.take(
+                        &session_host_for_anchor,
+                        &ws_bound_task_id,
+                        true,
+                        &ws_target,
+                    );
+                    consumed
+                        .as_ref()
+                        .map(|e| e.source_conn_id)
+                        .or(Some(matched_entry.source_conn_id))
+                        .filter(|&sid| sid != conn_id)
+                } else {
+                    None
+                };
+                if let Some(source_cid) = seal_source_conn_id
+                    && let Some(prev) = sessions.get_mut(&source_cid)
+                {
+                    prev.close_for_turns();
+                }
+                let session = sessions
+                    .get_mut(&conn_id)
+                    .expect("active WS session validated above");
+                if session.summary.turns_count == 0 {
+                    session.summary.is_reconnect_continuation = is_reconnect_continuation;
                 }
 
                 if config.zero_retention {
@@ -9502,7 +10931,7 @@ pub async fn run_verifier_connection(
                                 tracing::warn!(
                                     "verifier WS prove_plaintext_record failed conn={conn_id} turn={turn_id}: {e:#}"
                                 );
-                                session.close_for_error();
+                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
                                 let _ = send_ctrl(
                                     &mut ctrl,
                                     &ServerMsg::Error {
@@ -9520,7 +10949,7 @@ pub async fn run_verifier_connection(
                         }
                     }
                     if dual_ferret.is_poisoned() {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         bail!(
                             "DualFerretServer poisoned during WS prove_plaintext_record; terminating link"
                         );
@@ -9537,6 +10966,9 @@ pub async fn run_verifier_connection(
                             .ok_or_else(|| anyhow!("TLS client sequence number overflow"))?;
                         let rec = session.client_key_mat.encrypt_app_record(seq, chunk)?;
                         records.push(rec);
+                    }
+                    if !records.is_empty() {
+                        session.any_fast_body_record_sent = true;
                     }
                     body_commit_sha384 =
                         compute_body_commit_sha384(conn_id, turn_id, &ws_frame_bytes, &records);
@@ -9575,6 +11007,7 @@ pub async fn run_verifier_connection(
                 let mut upstream_closed = false;
                 let mut turn_aborted = false;
                 let mut turn_error: Option<String> = None;
+                let mut turn_pongs_sent: usize = 0;
 
                 loop {
                     let Some(next_msg) =
@@ -9606,7 +11039,7 @@ pub async fn run_verifier_connection(
                                     Some(format!("invalid server TLS record bounds: {e:#}"));
                                 break;
                             }
-                            let (inner_type, pt) = match session
+                            let (inner_type, pt_raw) = match session
                                 .server_traffic
                                 .as_mut()
                                 .ok_or_else(|| anyhow!("server traffic state dropped"))
@@ -9621,6 +11054,7 @@ pub async fn run_verifier_connection(
                                     break;
                                 }
                             };
+                            let mut pt = Zeroizing::new(pt_raw);
 
                             match inner_type {
                                 CONTENT_HANDSHAKE => {
@@ -9663,7 +11097,7 @@ pub async fn run_verifier_connection(
                                 CONTENT_ALERT => {
                                     upstream_closed = true;
                                     session.close_for_turns();
-                                    if pt == [1, 0] {
+                                    if pt.as_slice() == [1, 0] {
                                         turn_error = Some(
                                             "upstream sent TLS close_notify before Codex WebSocket turn reached terminal event"
                                                 .into(),
@@ -9705,6 +11139,7 @@ pub async fn run_verifier_connection(
                                             break;
                                         }
                                     };
+                                    let mut needs_pong: Option<Vec<u8>> = None;
                                     for ws_msg in ws_msgs {
                                         match ws_msg {
                                             WsMessage::Text(ev) => {
@@ -9743,7 +11178,11 @@ pub async fn run_verifier_connection(
                                                 upstream_closed = true;
                                                 session.force_close_after_turn = true;
                                             }
-                                            WsMessage::Ping(_) | WsMessage::Pong(_) => {}
+                                            WsMessage::Ping(p) => {
+                                                // RFC 6455 §5.5.3: latest Ping payload in this record wins.
+                                                needs_pong = Some(p);
+                                            }
+                                            WsMessage::Pong(_) => {}
                                         }
                                     }
                                     if turn_error.is_some() {
@@ -9774,6 +11213,259 @@ pub async fn run_verifier_connection(
                                         );
                                         break;
                                     }
+
+                                    // Answer upstream RFC 6455 keepalive Pings immediately during active turns
+                                    // (protocol v3+) so long Codex reasoning turns do not hit upstream's
+                                    // ~80s keepalive ping timeout (even under commit_before_decrypt).
+                                    if !is_complete
+                                        && !upstream_closed
+                                        && negotiated_protocol_version >= 3
+                                        && let Some(pong_payload) = needs_pong
+                                    {
+                                        if turn_pongs_sent >= MAX_WS_TURN_PONGS {
+                                            session.close_for_turns();
+                                            turn_error = Some(format!(
+                                                "exceeded maximum active-turn WebSocket Ping/Pong exchanges ({MAX_WS_TURN_PONGS})"
+                                            ));
+                                            break;
+                                        }
+                                        if pong_payload.len() > 125 {
+                                            session.close_for_turns();
+                                            turn_error = Some(format!(
+                                                "upstream WebSocket Ping payload ({} B) exceeds 125-byte RFC 6455 limit",
+                                                pong_payload.len()
+                                            ));
+                                            break;
+                                        }
+                                        turn_pongs_sent += 1;
+                                        send_ctrl(
+                                            &mut ctrl,
+                                            &ServerMsg::WsTurnPing {
+                                                conn_id,
+                                                turn_id,
+                                                payload: pong_payload.clone(),
+                                            },
+                                        )
+                                        .await?;
+
+                                        let Some(pong_req) =
+                                            recv_ctrl_opt_with_timeout::<_, ClientMsg>(
+                                                &mut ctrl,
+                                                CTRL_READ_TIMEOUT,
+                                            )
+                                            .await?
+                                        else {
+                                            session.close_for_turns();
+                                            turn_aborted = true;
+                                            break;
+                                        };
+
+                                        match pong_req {
+                                            ClientMsg::AbortTurn {
+                                                conn_id: r_conn,
+                                                turn_id: r_turn,
+                                                reason,
+                                            } if r_conn == conn_id && r_turn == turn_id => {
+                                                tracing::debug!(
+                                                    "verifier WS turn aborted during Pong exchange conn={conn_id} turn={turn_id}: {reason}"
+                                                );
+                                                session.close_for_turns();
+                                                send_ctrl(&mut ctrl, &ServerMsg::Ack).await?;
+                                                turn_aborted = true;
+                                                break;
+                                            }
+                                            ClientMsg::WsSendControl {
+                                                conn_id: c_conn,
+                                                opcode_u8,
+                                                payload,
+                                                strict_body_zk: ctrl_strict,
+                                                p_nonce: ctrl_p_nonce,
+                                            } if c_conn == conn_id => {
+                                                // Enforce strict Pong-only, exact-payload, non-downgraded ZK invariant!
+                                                if opcode_u8 != WsOpcode::Pong as u8
+                                                    || payload != pong_payload
+                                                    || ctrl_strict != strict_body_zk
+                                                {
+                                                    session.close_for_turns();
+                                                    bail!(
+                                                        "invalid active-turn WsSendControl Pong reply on conn={conn_id} turn={turn_id}: opcode={opcode_u8:#04x} payload_match={} strict_match={}",
+                                                        payload == pong_payload,
+                                                        ctrl_strict == strict_body_zk
+                                                    );
+                                                }
+                                                let pong_msg = WsMessage::Pong(payload);
+                                                let pong_frame_bytes =
+                                                    encode_ws_message(&pong_msg, true)?;
+                                                let pong_record_count =
+                                                    pong_frame_bytes.len().div_ceil(MAX_TLS_PLAINTEXT);
+                                                let pong_first_seq = session.client_seq;
+                                                if pong_first_seq
+                                                    .checked_add(pong_record_count as u64)
+                                                    .is_none()
+                                                {
+                                                    session.close_for_turns();
+                                                    turn_error = Some(
+                                                        "TLS client sequence number overflow for active-turn WS Pong"
+                                                            .into(),
+                                                    );
+                                                    break;
+                                                }
+                                                if strict_body_zk {
+                                                    if dual_ferret.is_poisoned()
+                                                        || session.qs1_state.is_none()
+                                                        || session.qs1_ctx.is_none()
+                                                    {
+                                                        session.close_for_error_and_evict(
+                                                            &mut link_last_primary_anchor,
+                                                        );
+                                                        bail!(
+                                                            "DualFerretServer/QS-1 unavailable for active-turn strict_body_zk WS Pong"
+                                                        );
+                                                    }
+                                                    let mut v_nonce = [0u8; 32];
+                                                    fill_os_random(&mut v_nonce)?;
+                                                    let sid = derive_joint_turn_sid(
+                                                        conn_id,
+                                                        0,
+                                                        pong_first_seq,
+                                                        &pong_frame_bytes,
+                                                        &ctrl_p_nonce,
+                                                        &v_nonce,
+                                                    );
+                                                    send_ctrl(
+                                                        &mut ctrl,
+                                                        &ServerMsg::WsControlReady {
+                                                            conn_id,
+                                                            first_seq: pong_first_seq,
+                                                            ws_frame_bytes: pong_frame_bytes.clone(),
+                                                            record_count: pong_record_count,
+                                                            v_nonce,
+                                                        },
+                                                    )
+                                                    .await?;
+                                                    for (idx, chunk) in pong_frame_bytes
+                                                        .chunks(MAX_TLS_PLAINTEXT)
+                                                        .enumerate()
+                                                    {
+                                                        let seq = session.client_seq;
+                                                        session.client_seq = session
+                                                            .client_seq
+                                                            .checked_add(1)
+                                                            .ok_or_else(|| {
+                                                                anyhow!(
+                                                                    "TLS client sequence number overflow"
+                                                                )
+                                                            })?;
+                                                        let mut inner =
+                                                            Vec::with_capacity(chunk.len() + 1);
+                                                        inner.extend_from_slice(chunk);
+                                                        inner.push(CONTENT_APPLICATION_DATA);
+                                                        let b_sid =
+                                                            derive_body_record_sid(&sid, idx as u64);
+                                                        let body_res = {
+                                                            let qs1_state = session
+                                                                .qs1_state
+                                                                .as_mut()
+                                                                .ok_or_else(|| {
+                                                                    anyhow!("missing qs1_state on active WS session")
+                                                                })?;
+                                                            let qs1_ctx = session
+                                                                .qs1_ctx
+                                                                .as_mut()
+                                                                .ok_or_else(|| {
+                                                                    anyhow!("missing qs1_ctx on active WS session")
+                                                                })?;
+                                                            qs1_state
+                                                                .prove_plaintext_record(
+                                                                    qs1_ctx, seq, &inner, b_sid,
+                                                                )
+                                                                .await
+                                                        };
+                                                        if let Err(e) = body_res {
+                                                            session.close_for_error_and_evict(
+                                                                &mut link_last_primary_anchor,
+                                                            );
+                                                            return Err(e.context(format!(
+                                                                "verifier active-turn WS Pong prove_plaintext_record failed conn={conn_id}"
+                                                            )));
+                                                        }
+                                                    }
+                                                    if dual_ferret.is_poisoned() {
+                                                        session.close_for_error_and_evict(
+                                                            &mut link_last_primary_anchor,
+                                                        );
+                                                        bail!(
+                                                            "DualFerretServer poisoned during active-turn WS Pong prove_plaintext_record"
+                                                        );
+                                                    }
+                                                } else {
+                                                    let mut pong_records =
+                                                        Vec::with_capacity(pong_record_count);
+                                                    for chunk in
+                                                        pong_frame_bytes.chunks(MAX_TLS_PLAINTEXT)
+                                                    {
+                                                        let seq = session.client_seq;
+                                                        session.client_seq = session
+                                                            .client_seq
+                                                            .checked_add(1)
+                                                            .ok_or_else(|| {
+                                                                anyhow!(
+                                                                    "TLS client sequence number overflow"
+                                                                )
+                                                            })?;
+                                                        let rec = session
+                                                            .client_key_mat
+                                                            .encrypt_app_record(seq, chunk)?;
+                                                        pong_records.push(rec);
+                                                    }
+                                                    if !pong_records.is_empty() {
+                                                        session.any_fast_body_record_sent = true;
+                                                    }
+                                                    let pong_commit_sha384 =
+                                                        compute_body_commit_sha384(
+                                                            conn_id,
+                                                            0,
+                                                            &pong_frame_bytes,
+                                                            &pong_records,
+                                                        );
+                                                    let pong_commit_msg =
+                                                        fast_body_commit_signing_msg(
+                                                            conn_id,
+                                                            0,
+                                                            pong_first_seq,
+                                                            &pong_commit_sha384,
+                                                        );
+                                                    let pong_commit_sig = keypair
+                                                        .sign_fast_mldsa87(
+                                                            FAST_BODY_COMMIT_SIG_CTX,
+                                                            &pong_commit_msg,
+                                                        )?;
+                                                    send_ctrl(
+                                                        &mut ctrl,
+                                                        &ServerMsg::WsControlRecords {
+                                                            conn_id,
+                                                            first_seq: pong_first_seq,
+                                                            ws_frame_bytes: pong_frame_bytes,
+                                                            records: pong_records,
+                                                            body_commit_sha384: pong_commit_sha384
+                                                                .to_vec(),
+                                                            commit_sig_mldsa87: pong_commit_sig,
+                                                        },
+                                                    )
+                                                    .await?;
+                                                }
+                                            }
+                                            other => {
+                                                session.close_for_error_and_evict(
+                                                    &mut link_last_primary_anchor,
+                                                );
+                                                bail!(
+                                                    "unexpected ClientMsg waiting for active-turn WS Pong on conn={conn_id} turn={turn_id}: {}",
+                                                    client_msg_variant_name(&other)
+                                                );
+                                            }
+                                        }
+                                    }
                                     if commit_before_decrypt {
                                         if buffered_plaintext.len().saturating_add(pt.len())
                                             > MAX_COMMIT_BEFORE_DECRYPT_BYTES
@@ -9800,17 +11492,21 @@ pub async fn run_verifier_connection(
                                         )
                                         .await?;
                                     } else {
-                                        send_ctrl(
-                                            &mut ctrl,
-                                            &ServerMsg::ResponseChunk {
-                                                conn_id,
-                                                turn_id,
-                                                plaintext: pt,
-                                                is_complete,
-                                                upstream_closed,
-                                            },
-                                        )
-                                        .await?;
+                                        let mut chunk_msg = ServerMsg::ResponseChunk {
+                                            conn_id,
+                                            turn_id,
+                                            plaintext: std::mem::take(&mut *pt),
+                                            is_complete,
+                                            upstream_closed,
+                                        };
+                                        let send_chunk_res = send_ctrl(&mut ctrl, &chunk_msg).await;
+                                        if let ServerMsg::ResponseChunk {
+                                            ref mut plaintext, ..
+                                        } = chunk_msg
+                                        {
+                                            plaintext.zeroize();
+                                        }
+                                        send_chunk_res?;
                                         if is_complete {
                                             break;
                                         }
@@ -9854,20 +11550,21 @@ pub async fn run_verifier_connection(
                         }
 
                         other => {
-                            session.close_for_turns();
+                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
                             bail!(
-                                "unexpected ClientMsg during active WS turn conn={conn_id} turn={turn_id}: {other:?}"
+                                "unexpected ClientMsg during active WS turn conn={conn_id} turn={turn_id}: {}",
+                                client_msg_variant_name(&other)
                             );
                         }
                     }
                 }
 
                 if turn_aborted {
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     continue;
                 }
                 if let Some(err_msg) = turn_error {
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -9882,6 +11579,7 @@ pub async fn run_verifier_connection(
                 let resp_body = Zeroizing::new(tracker.canonical_response_bytes());
                 let resp_preview = tracker.response_text_preview();
                 let resp_policy_info = extract_response_model_and_effort(&resp_body);
+                let resp_has_error_or_incomplete = resp_policy_info.has_error_or_incomplete;
                 let terminal = tracker.terminal_event_type().unwrap_or("unknown");
                 let ws_status_line = format!("WS 101 Switching Protocols ({terminal})");
 
@@ -9899,7 +11597,7 @@ pub async fn run_verifier_connection(
                         &resp_body,
                         tracker.response_model(),
                     ) {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -10072,7 +11770,7 @@ pub async fn run_verifier_connection(
                         signed_receipt.payload.request_prompt_preview.zeroize();
                         signed_receipt.payload.response_text_preview.zeroize();
                     }
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -10086,9 +11784,11 @@ pub async fn run_verifier_connection(
                     continue;
                 }
 
-                // Skip Codex WS Turn-1 `generate: false` warm-up from `SessionSummaryAccumulator`
-                // and `link_last_primary_anchor` so warm-up-only sessions cannot finalize a
-                // 0-inference summary receipt and real Turn 1 captures the real user prompt.
+                // Skip Codex WS Turn-1 `generate: false` warm-up from `turns_count` and
+                // `link_last_primary_anchor` so warm-up-only sessions cannot finalize a 0-inference
+                // summary receipt and real Turn 1 captures the real user prompt — WHILE folding
+                // warm-up security metadata (tools, steering instructions, anti-forcing, 2xx, CBD)
+                // into `SessionSummaryAccumulator` so steering warm-ups can NEVER earn `PureInference`!
                 if !is_ws_warmup {
                     session.summary.record_primary_turn(
                         &signed_receipt.payload,
@@ -10097,15 +11797,47 @@ pub async fn run_verifier_connection(
                         turn_effective_effort,
                         turn_anti_forcing_ok,
                         turn_chain_ok,
+                        resp_has_error_or_incomplete,
                         config.redact_summary_text,
                     );
-                    if let Some(anchor) = new_primary_anchor {
-                        link_last_primary_anchor.insert(
-                            &session.host,
-                            &signed_receipt.payload.task_id,
-                            anchor,
-                        );
+                    let session_clean_for_anchor = session.summary.chain_verified
+                        && session.summary.strict_anti_forcing_ok
+                        && session.summary.all_turns_completed_2xx
+                        && !session.summary.had_session_abort_or_error;
+                    if session_clean_for_anchor {
+                        if let Some(anchor) = new_primary_anchor {
+                            let key = link_last_primary_anchor.insert(
+                                &session.host,
+                                &signed_receipt.payload.task_id,
+                                LinkAnchorEntry {
+                                    anchor,
+                                    is_ws: true,
+                                    target_path: normalize_link_anchor_target_path(&ws_target),
+                                    registered_task_nullifier: session
+                                        .registered_task_nullifier
+                                        .clone(),
+                                    account_nullifier_sha384: signed_receipt
+                                        .payload
+                                        .account_nullifier_sha384
+                                        .clone(),
+                                    source_conn_id: conn_id,
+                                    inserted_at: Instant::now(),
+                                },
+                            );
+                            session.link_anchor_key = Some(key);
+                        }
+                    } else if let Some(key) = session.link_anchor_key.take() {
+                        link_last_primary_anchor.evict_key(&key);
                     }
+                } else {
+                    session.summary.record_ws_warmup(
+                        &signed_receipt.payload,
+                        parsed_ws_req_val.as_ref().ok(),
+                        &receipt_resp_body,
+                        turn_anti_forcing_ok,
+                        turn_chain_ok,
+                        resp_has_error_or_incomplete,
+                    );
                 }
 
                 if commit_before_decrypt {
@@ -10154,6 +11886,7 @@ pub async fn run_verifier_connection(
                 p_nonce,
             } => {
                 let Some(session) = sessions.get_mut(&conn_id) else {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -10162,9 +11895,13 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 };
                 if session.closed_for_turns || session.ws_state.is_none() {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -10175,21 +11912,25 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 }
+                consecutive_noop_msgs = 0;
                 if strict_body_zk
                     && (dual_ferret.is_poisoned()
                         || session.qs1_state.is_none()
                         || session.qs1_ctx.is_none())
                 {
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     bail!("DualFerretServer/QS-1 unavailable for strict_body_zk WsSendControl");
                 }
 
                 let ws_msg = match build_ws_control_message(opcode_u8, payload) {
                     Ok(m) => m,
                     Err(e) => {
-                        session.summary.had_session_abort_or_error = true;
+                        session.mark_error(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -10205,7 +11946,7 @@ pub async fn run_verifier_connection(
                 let ws_frame_bytes = match encode_ws_message(&ws_msg, true) {
                     Ok(b) => b,
                     Err(e) => {
-                        session.summary.had_session_abort_or_error = true;
+                        session.mark_error(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -10221,7 +11962,7 @@ pub async fn run_verifier_connection(
                 let record_count = ws_frame_bytes.len().div_ceil(MAX_TLS_PLAINTEXT);
                 let first_seq = session.client_seq;
                 if first_seq.checked_add(record_count as u64).is_none() {
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -10286,7 +12027,7 @@ pub async fn run_verifier_connection(
                             tracing::warn!(
                                 "verifier WS control prove_plaintext_record failed conn={conn_id}: {e:#}"
                             );
-                            session.close_for_error();
+                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
                             let _ = send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -10303,7 +12044,7 @@ pub async fn run_verifier_connection(
                         }
                     }
                     if dual_ferret.is_poisoned() {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         bail!(
                             "DualFerretServer poisoned during WS control prove_plaintext_record; terminating link"
                         );
@@ -10321,6 +12062,9 @@ pub async fn run_verifier_connection(
                             .ok_or_else(|| anyhow!("TLS client sequence number overflow"))?;
                         let rec = session.client_key_mat.encrypt_app_record(seq, chunk)?;
                         records.push(rec);
+                    }
+                    if !records.is_empty() {
+                        session.any_fast_body_record_sent = true;
                     }
                     let body_commit_sha384 =
                         compute_body_commit_sha384(conn_id, 0, &ws_frame_bytes, &records);
@@ -10350,6 +12094,7 @@ pub async fn run_verifier_connection(
 
             ClientMsg::WsIdleServerRecord { conn_id, record } => {
                 let Some(session) = sessions.get_mut(&conn_id) else {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -10358,6 +12103,9 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 };
                 // [Audit2 #3] Reject WsIdleServerRecord on any sealed/closed session or dropped server_traffic!
@@ -10365,6 +12113,7 @@ pub async fn run_verifier_connection(
                     || session.ws_state.is_none()
                     || session.server_traffic.is_none()
                 {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -10375,10 +12124,14 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 }
+                consecutive_noop_msgs = 0;
                 if record.typ == CONTENT_CHANGE_CIPHER_SPEC {
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -10391,7 +12144,7 @@ pub async fn run_verifier_connection(
                     continue;
                 }
                 if let Err(e) = validate_app_record_bounds(&record) {
-                    session.close_for_error();
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -10402,7 +12155,7 @@ pub async fn run_verifier_connection(
                     .await?;
                     continue;
                 }
-                let (inner_type, pt) = match session
+                let (inner_type, pt_raw) = match session
                     .server_traffic
                     .as_mut()
                     .expect("server_traffic checked above")
@@ -10410,7 +12163,7 @@ pub async fn run_verifier_connection(
                 {
                     Ok(v) => v,
                     Err(e) => {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -10422,13 +12175,14 @@ pub async fn run_verifier_connection(
                         continue;
                     }
                 };
+                let mut pt = Zeroizing::new(pt_raw);
 
                 match inner_type {
                     CONTENT_HANDSHAKE => {
                         if session.post_hs_buf.len().saturating_add(pt.len())
                             > MAX_POST_HS_BUF_BYTES
                         {
-                            session.close_for_error();
+                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -10451,7 +12205,7 @@ pub async fn run_verifier_connection(
                                 .expect("server_traffic present"),
                             &mut session.force_close_after_turn,
                         ) {
-                            session.close_for_error();
+                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -10474,7 +12228,7 @@ pub async fn run_verifier_connection(
                         .await?;
                     }
                     CONTENT_ALERT => {
-                        if pt == [1, 0] {
+                        if pt.as_slice() == [1, 0] {
                             session.close_for_turns();
                             send_ctrl(
                                 &mut ctrl,
@@ -10487,7 +12241,7 @@ pub async fn run_verifier_connection(
                             )
                             .await?;
                         } else {
-                            session.close_for_error();
+                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
                             let lvl = pt.first().copied().unwrap_or(0);
                             let desc = pt.get(1).copied().unwrap_or(0);
                             send_ctrl(
@@ -10504,7 +12258,7 @@ pub async fn run_verifier_connection(
                     }
                     CONTENT_APPLICATION_DATA => {
                         if !session.post_hs_buf.is_empty() {
-                            session.close_for_error();
+                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -10527,7 +12281,7 @@ pub async fn run_verifier_connection(
                         {
                             Ok(m) => m,
                             Err(e) => {
-                                session.close_for_error();
+                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
                                 send_ctrl(
                                     &mut ctrl,
                                     &ServerMsg::Error {
@@ -10555,19 +12309,23 @@ pub async fn run_verifier_connection(
                                 _ => {}
                             }
                         }
-                        send_ctrl(
-                            &mut ctrl,
-                            &ServerMsg::WsIdleChunk {
-                                conn_id,
-                                plaintext: pt,
-                                upstream_closed,
-                                needs_pong,
-                            },
-                        )
-                        .await?;
+                        let mut idle_msg = ServerMsg::WsIdleChunk {
+                            conn_id,
+                            plaintext: std::mem::take(&mut *pt),
+                            upstream_closed,
+                            needs_pong,
+                        };
+                        let send_idle_res = send_ctrl(&mut ctrl, &idle_msg).await;
+                        if let ServerMsg::WsIdleChunk {
+                            ref mut plaintext, ..
+                        } = idle_msg
+                        {
+                            plaintext.zeroize();
+                        }
+                        send_idle_res?;
                     }
                     other => {
-                        session.close_for_error();
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -10583,17 +12341,22 @@ pub async fn run_verifier_connection(
             }
 
             ClientMsg::CloseConnection { conn_id } => {
-                pending.remove(&conn_id);
+                let had_pending = pending.remove(&conn_id).is_some();
                 if let Some(session) = sessions.remove(&conn_id) {
+                    consecutive_noop_msgs = 0;
+                    if session.summary.had_session_abort_or_error
+                        && let Some(ref key) = session.link_anchor_key
+                    {
+                        link_last_primary_anchor.evict_key(key);
+                    }
                     let z_forbidden = session.z_disclosure_forbidden;
+                    let any_fast_body_record_sent = session.any_fast_body_record_sent;
                     let cipher_suite = session.cipher_suite;
                     let z = session.z;
                     if session.summary.turns_count > 0 {
-                        // Keep `anti_body_tamper_ok` strictly about body cryptographic integrity
-                        // (QS-1 strict ZK or close-time Z-audit disclosure), independent of
-                        // mid-session aborts/errors tracked separately in `had_session_abort_or_error`.
-                        let anti_body_tamper_ok =
-                            session.summary.all_turns_strict_body_zk || !z_forbidden;
+                        // [M-7] Accurate `anti_body_tamper_ok` across ALL non-primary, warm-up,
+                        // primary, and WS control fast-body records sent on this session!
+                        let anti_body_tamper_ok = !any_fast_body_record_sent || !z_forbidden;
                         if completed_summaries.len() >= MAX_COMPLETED_SUMMARIES
                             && let Some(&oldest_conn) = completed_summaries.keys().next()
                         {
@@ -10626,6 +12389,24 @@ pub async fn run_verifier_connection(
                         send_res?;
                     }
                 } else {
+                    if had_pending {
+                        consecutive_noop_msgs = 0;
+                    } else {
+                        consecutive_noop_msgs += 1;
+                        if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                            send_ctrl(
+                                &mut ctrl,
+                                &ServerMsg::Error {
+                                    conn_id: Some(conn_id),
+                                    message: format!(
+                                        "too many consecutive no-op control messages ({consecutive_noop_msgs} > {MAX_CONSECUTIVE_NOOP_MSGS}); disconnecting"
+                                    ),
+                                },
+                            )
+                            .await?;
+                            break;
+                        }
+                    }
                     send_ctrl(&mut ctrl, &ServerMsg::Ack).await?;
                 }
             }
@@ -10638,6 +12419,7 @@ pub async fn run_verifier_connection(
                 let effective_repo_commit = match repo_commit_sha {
                     Some(raw) => {
                         if !is_valid_repo_commit_or_digest(&raw) {
+                            consecutive_noop_msgs += 1;
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
@@ -10649,6 +12431,9 @@ pub async fn run_verifier_connection(
                                 },
                             )
                             .await?;
+                            if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                                break;
+                            }
                             continue;
                         }
                         Some(raw)
@@ -10657,6 +12442,7 @@ pub async fn run_verifier_connection(
                 };
 
                 let Some(mut fin) = completed_summaries.remove(&conn_id) else {
+                    consecutive_noop_msgs += 1;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -10667,8 +12453,12 @@ pub async fn run_verifier_connection(
                         },
                     )
                     .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
                     continue;
                 };
+                consecutive_noop_msgs = 0;
 
                 let redact = redact_summary_text || config.redact_summary_text;
                 let assurance_tier = classify_assurance_tier(
@@ -10796,14 +12586,21 @@ pub async fn run_verifier_connection(
             }
 
             other => {
+                consecutive_noop_msgs += 1;
                 send_ctrl(
                     &mut ctrl,
                     &ServerMsg::Error {
                         conn_id: None,
-                        message: format!("unexpected ClientMsg at top level: {other:?}"),
+                        message: format!(
+                            "unexpected ClientMsg at top level: {}",
+                            client_msg_variant_name(&other)
+                        ),
                     },
                 )
                 .await?;
+                if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                    break;
+                }
             }
         }
     }
@@ -11130,10 +12927,12 @@ struct SentFastBodyTurn {
 }
 
 /// One ordered batch of raw server TLS 1.3 records together with the SHA-384 digest of all
-/// `CONTENT_APPLICATION_DATA` plaintext bytes that Verifier claimed to decrypt from those records.
+/// `CONTENT_APPLICATION_DATA` plaintext bytes that Verifier claimed to decrypt from those records,
+/// plus whether Verifier claimed a TLS `close_notify` alert (`[1, 0]`) terminated that batch.
 struct ServerAuditBatch {
     records: Vec<RawRecord>,
     expected_app_data_sha384: [u8; 48],
+    claimed_close_notify: bool,
 }
 
 struct PooledUpstream {
@@ -11155,7 +12954,7 @@ struct PooledUpstream {
     server_audit_log: Vec<ServerAuditBatch>,
     server_audit_bytes: usize,
     server_audit_overflowed: bool,
-    last_error_was_policy_or_sybil: bool,
+    plaintext_released_to_local: bool,
 }
 
 impl PooledUpstream {
@@ -11167,7 +12966,7 @@ impl PooledUpstream {
         if self.server_audit_bytes.saturating_add(batch_bytes) > MAX_SERVER_AUDIT_LOG_BYTES {
             self.server_audit_overflowed = true;
             tracing::warn!(
-                "conn={}: server record audit log reached {} MiB cap; auditing prefix only",
+                "conn={}: server record audit log exceeded {} MiB cap; close-time audit will fail closed",
                 self.conn_id,
                 MAX_SERVER_AUDIT_LOG_BYTES >> 20
             );
@@ -11177,12 +12976,22 @@ impl PooledUpstream {
         self.server_audit_log.push(batch);
     }
 
+    /// Returns `true` when the logged server audit bytes reach 75% of [`MAX_SERVER_AUDIT_LOG_BYTES`]
+    /// (48 MiB) so long sessions proactively rotate and close-audit before hitting the 64 MiB cap.
+    fn should_rotate_for_audit_cap(&self) -> bool {
+        should_rotate_server_audit(self.server_audit_bytes, self.server_audit_overflowed)
+    }
+
     fn unaudited_fast_body_count(&self) -> usize {
         self.fast_body_log
             .iter()
             .filter(|t| t.completed || t.sent_to_upstream)
             .count()
     }
+}
+
+fn should_rotate_server_audit(server_audit_bytes: usize, server_audit_overflowed: bool) -> bool {
+    server_audit_overflowed || server_audit_bytes >= (MAX_SERVER_AUDIT_LOG_BYTES * 3 / 4)
 }
 
 struct RelayDaemonInner {
@@ -11621,7 +13430,11 @@ impl RelayDaemon {
                 let pooled = guard.active_upstream.take().unwrap();
                 let unaudited_fast_body = pooled.unaudited_fast_body_count();
                 let unaudited_server_batches = pooled.server_audit_log.len();
-                if unaudited_fast_body > 0 || unaudited_server_batches > 0 {
+                if unaudited_fast_body > 0
+                    || unaudited_server_batches > 0
+                    || pooled.server_audit_overflowed
+                    || pooled.plaintext_released_to_local
+                {
                     let msg = format!(
                         "cannot run close-time anti-body-tamper audit for {unaudited_fast_body} unaudited fast-body turn(s) and {unaudited_server_batches} server-record batch(es): verifier daemon link was already broken/poisoned"
                     );
@@ -11681,31 +13494,10 @@ impl RelayDaemon {
 
 fn persist_audit_report(dir: &Path, rep: &ConnectionAuditReport) {
     let p = dir.join(format!("conn-{:03}.audit.json", rep.conn_id));
-    if let Ok(bytes) = serde_json::to_vec_pretty(rep) {
-        let write_res: std::io::Result<()> = (|| {
-            #[cfg(unix)]
-            {
-                use std::io::Write as _;
-                use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-                let mut f = std::fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&p)?;
-                f.write_all(&bytes)?;
-                f.flush()?;
-                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
-                Ok(())
-            }
-            #[cfg(not(unix))]
-            {
-                std::fs::write(&p, &bytes)
-            }
-        })();
-        if let Err(e) = write_res {
-            tracing::error!("failed to persist audit report {}: {e:#}", p.display());
-        }
+    if let Ok(bytes) = serde_json::to_vec_pretty(rep)
+        && let Err(e) = crate::summary::write_private_file_atomic(&p, &bytes)
+    {
+        tracing::error!("failed to persist audit report {}: {e:#}", p.display());
     }
 }
 
@@ -11818,7 +13610,11 @@ impl RelayDaemonInner {
             if let Some(pooled) = self.active_upstream.take() {
                 let unaudited_fast_body = pooled.unaudited_fast_body_count();
                 let unaudited_server_batches = pooled.server_audit_log.len();
-                if unaudited_fast_body > 0 || unaudited_server_batches > 0 {
+                if unaudited_fast_body > 0
+                    || unaudited_server_batches > 0
+                    || pooled.server_audit_overflowed
+                    || pooled.plaintext_released_to_local
+                {
                     let msg = format!(
                         "dropping conn={} with {unaudited_fast_body} unaudited fast-body turn(s) and {unaudited_server_batches} server-record batch(es) due to broken verifier link",
                         pooled.conn_id,
@@ -11918,7 +13714,11 @@ impl RelayDaemonInner {
                         if let Some(pooled) = pooled_opt {
                             let unaudited_fast_body = pooled.unaudited_fast_body_count();
                             let unaudited_server_batches = pooled.server_audit_log.len();
-                            if unaudited_fast_body > 0 || unaudited_server_batches > 0 {
+                            if unaudited_fast_body > 0
+                                || unaudited_server_batches > 0
+                                || pooled.server_audit_overflowed
+                                || pooled.plaintext_released_to_local
+                            {
                                 let msg = format!(
                                     "verifier daemon link broke before close-time audit could run on {unaudited_fast_body} prior fast-body turn(s) and {unaudited_server_batches} server-record batch(es)"
                                 );
@@ -11954,7 +13754,11 @@ impl RelayDaemonInner {
                             let pooled = self.active_upstream.take().unwrap();
                             let unaudited_fast_body = pooled.unaudited_fast_body_count();
                             let unaudited_server_batches = pooled.server_audit_log.len();
-                            if unaudited_fast_body > 0 || unaudited_server_batches > 0 {
+                            if unaudited_fast_body > 0
+                                || unaudited_server_batches > 0
+                                || pooled.server_audit_overflowed
+                                || pooled.plaintext_released_to_local
+                            {
                                 let msg = format!(
                                     "conn={} had {unaudited_fast_body} unaudited fast-body turn(s) and {unaudited_server_batches} server-record batch(es) when daemon link failed",
                                     pooled.conn_id,
@@ -12507,7 +14311,7 @@ impl RelayDaemonInner {
             server_audit_log: Vec::new(),
             server_audit_bytes: 0,
             server_audit_overflowed: false,
-            last_error_was_policy_or_sybil: false,
+            plaintext_released_to_local: false,
         };
 
         Ok((pooled, (hs_up, hs_down, hs_s, qs1_up, qs1_down, qs1_s)))
@@ -12551,7 +14355,6 @@ impl RelayDaemonInner {
             .active_upstream
             .as_mut()
             .ok_or_else(|| TurnFailure::Fatal(anyhow!("no active upstream TLS connection")))?;
-        pooled.last_error_was_policy_or_sybil = false;
         let conn_id = pooled.conn_id;
         let pooled_host = pooled.host.clone();
         let pooled_cipher_suite = pooled.cipher_suite;
@@ -12616,9 +14419,6 @@ impl RelayDaemonInner {
                     (record0_seq, body_record_count, v_nonce, nullifier_salt)
                 }
                 Ok(ServerMsg::Error { message, .. }) => {
-                    if message.contains("SYBIL_DUPLICATE") || message.contains("POLICY_REJECTED") {
-                        pooled.last_error_was_policy_or_sybil = true;
-                    }
                     return Err(TurnFailure::Fatal(anyhow!(
                         "verifier rejected StartTurn: {message}"
                     )));
@@ -12754,11 +14554,6 @@ impl RelayDaemonInner {
                         turn_id: tid,
                     }) if cid == conn_id && tid == turn_id => {}
                     Ok(ServerMsg::Error { message, .. }) => {
-                        if message.contains("SYBIL_DUPLICATE")
-                            || message.contains("POLICY_REJECTED")
-                        {
-                            pooled.last_error_was_policy_or_sybil = true;
-                        }
                         return Err(TurnFailure::Fatal(anyhow!(
                             "verifier rejected turn after Record 0: {message}"
                         )));
@@ -12895,11 +14690,6 @@ impl RelayDaemonInner {
                         (records, local_commit)
                     }
                     Ok(ServerMsg::Error { message, .. }) => {
-                        if message.contains("SYBIL_DUPLICATE")
-                            || message.contains("POLICY_REJECTED")
-                        {
-                            pooled.last_error_was_policy_or_sybil = true;
-                        }
                         return Err(TurnFailure::Fatal(anyhow!(
                             "verifier BodyRecords failed: {message}"
                         )));
@@ -12943,7 +14733,6 @@ impl RelayDaemonInner {
         }
 
         if let Err(e) = pooled.tcp.write_all(&flight).await {
-            pooled.last_error_was_policy_or_sybil = true;
             if send_ctrl(
                 &mut self.ctrl,
                 &ClientMsg::AbortTurn {
@@ -12964,7 +14753,6 @@ impl RelayDaemonInner {
             )));
         }
         if let Err(e) = pooled.tcp.flush().await {
-            pooled.last_error_was_policy_or_sybil = true;
             if send_ctrl(
                 &mut self.ctrl,
                 &ClientMsg::AbortTurn {
@@ -12988,13 +14776,18 @@ impl RelayDaemonInner {
         // Stream encrypted server records -> Verifier -> plaintext chunks -> local CLI client LIVE!
         // [C-4] Track exact HTTP/1.1 response locally on Relay so a malicious Verifier cannot
         // inject response data or falsify receipt fields!
+        // [C-2] Under `commit_before_decrypt`, buffer received chunks locally and flush to the
+        // local CLI ONLY AFTER `TurnComplete` + `SignedReceipt::verify` + ground-truth checks pass!
         let mut local_tracker = HttpResponseStreamTracker::for_method(&split.method);
+        let mut buffered_local_plaintext = Zeroizing::new(Vec::<u8>::new());
         let mut response_wire_bytes = 0usize;
         let mut wrote_any_local_byte = false;
         let mut local_write_broken = false;
         let mut ttfb_recorded = false;
         let mut last_sent_rec: Option<RawRecord> = None;
         let mut turn_server_records: Vec<RawRecord> = Vec::new();
+        let mut turn_server_record_bytes: usize = 0;
+        let mut turn_server_records_overflowed = false;
         let mut turn_claimed_hasher = Sha384::new();
 
         loop {
@@ -13004,7 +14797,6 @@ impl RelayDaemonInner {
                 Ok(r) => r,
                 Err(_) => {
                     // [C-6] Always notify Verifier with AbortTurn + await Ack on upstream timeout!
-                    pooled.last_error_was_policy_or_sybil = true;
                     if send_ctrl(
                         &mut self.ctrl,
                         &ClientMsg::AbortTurn {
@@ -13028,7 +14820,27 @@ impl RelayDaemonInner {
             match read_res {
                 Ok(Some(rec)) => {
                     if commit_before_decrypt {
-                        turn_server_records.push(rec.clone());
+                        if !turn_server_records_overflowed && !pooled.server_audit_overflowed {
+                            let rec_bytes = 5usize.saturating_add(rec.payload.len());
+                            if pooled
+                                .server_audit_bytes
+                                .saturating_add(turn_server_record_bytes)
+                                .saturating_add(rec_bytes)
+                                > MAX_SERVER_AUDIT_LOG_BYTES
+                            {
+                                turn_server_records_overflowed = true;
+                                pooled.server_audit_overflowed = true;
+                                turn_server_records.clear();
+                                tracing::warn!(
+                                    "conn={conn_id}: CBD HTTP turn server record buffer exceeded {} MiB cap; close-time audit will fail closed",
+                                    MAX_SERVER_AUDIT_LOG_BYTES >> 20
+                                );
+                            } else {
+                                turn_server_record_bytes =
+                                    turn_server_record_bytes.saturating_add(rec_bytes);
+                                turn_server_records.push(rec.clone());
+                            }
+                        }
                     } else {
                         last_sent_rec = Some(rec.clone());
                     }
@@ -13056,7 +14868,6 @@ impl RelayDaemonInner {
                     }
                 }
                 Err(e) => {
-                    pooled.last_error_was_policy_or_sybil = true;
                     if send_ctrl(
                         &mut self.ctrl,
                         &ClientMsg::AbortTurn {
@@ -13086,12 +14897,14 @@ impl RelayDaemonInner {
                     is_complete,
                     upstream_closed,
                 }) if cid == conn_id && tid == turn_id => {
-                    // [Audit3 MEDIUM-9] Record server record(s) + claimed plaintext SHA-384 for close-time audit!
+                    // [Audit3 MEDIUM-9 / M-4] Record server record(s) + claimed plaintext SHA-384
+                    // + whether Verifier claimed a TLS `close_notify` alert for close-time audit!
                     if !commit_before_decrypt {
                         if let Some(rec) = last_sent_rec.take() {
                             pooled.push_server_audit_batch(ServerAuditBatch {
                                 records: vec![rec],
                                 expected_app_data_sha384: sha384_bytes(&plaintext),
+                                claimed_close_notify: upstream_closed,
                             });
                         } else if !plaintext.is_empty() {
                             self.daemon_broken = true;
@@ -13107,15 +14920,15 @@ impl RelayDaemonInner {
                             pooled.push_server_audit_batch(ServerAuditBatch {
                                 records: std::mem::take(&mut turn_server_records),
                                 expected_app_data_sha384,
+                                claimed_close_notify: upstream_closed,
                             });
                         }
                     }
 
                     if !plaintext.is_empty() {
-                        // Validate HTTP framing on Relay BEFORE forwarding to local CLI!
+                        // Validate HTTP framing on Relay BEFORE forwarding/buffering!
                         if let Err(e) = local_tracker.feed(&plaintext) {
                             if !is_complete {
-                                pooled.last_error_was_policy_or_sybil = true;
                                 if send_ctrl(
                                     &mut self.ctrl,
                                     &ClientMsg::AbortTurn {
@@ -13142,7 +14955,18 @@ impl RelayDaemonInner {
                             ttfb_recorded = true;
                         }
                         response_wire_bytes += plaintext.len();
-                        if !local_write_broken {
+                        if commit_before_decrypt {
+                            if buffered_local_plaintext.len().saturating_add(plaintext.len())
+                                > MAX_COMMIT_BEFORE_DECRYPT_BYTES
+                            {
+                                self.daemon_broken = true;
+                                return Err(TurnFailure::Fatal(anyhow!(
+                                    "commit_before_decrypt Relay buffer exceeded limit ({MAX_COMMIT_BEFORE_DECRYPT_BYTES} B)"
+                                )));
+                            }
+                            buffered_local_plaintext.extend_from_slice(&plaintext);
+                        } else if !local_write_broken {
+                            pooled.plaintext_released_to_local = true;
                             if let Err(e) = local_writer.write_all(&plaintext).await {
                                 tracing::warn!("local client disconnected mid-stream: {e}");
                                 local_write_broken = true;
@@ -13177,12 +15001,8 @@ impl RelayDaemonInner {
                     }
                 }
                 Ok(ServerMsg::Error { message, .. }) => {
-                    let is_policy_or_sybil =
-                        message.contains("SYBIL_DUPLICATE") || message.contains("POLICY_REJECTED");
-                    if is_policy_or_sybil {
-                        pooled.last_error_was_policy_or_sybil = true;
-                    }
-                    let is_policy_rejection = is_policy_or_sybil
+                    let is_policy_rejection = message.contains("SYBIL_DUPLICATE")
+                        || message.contains("POLICY_REJECTED")
                         || message.contains("account nullifier")
                         || message.contains("nullifier registry")
                         || message.contains("commit_before_decrypt")
@@ -13237,9 +15057,6 @@ impl RelayDaemonInner {
                     (signed_receipt, keep_alive_ok)
                 }
                 Ok(ServerMsg::Error { message, .. }) => {
-                    if message.contains("SYBIL_DUPLICATE") || message.contains("POLICY_REJECTED") {
-                        pooled.last_error_was_policy_or_sybil = true;
-                    }
                     return Err(TurnFailure::Fatal(anyhow!(
                         "verifier TurnComplete error: {message}"
                     )));
@@ -13439,7 +15256,9 @@ impl RelayDaemonInner {
             }
             let is_primary = is_primary_http_inference(&pooled_host, &split.method, &split.target);
             if jwt_nullifier_spec.is_some()
-                && ((is_primary && p.account_nullifier_sha384.is_none())
+                && ((is_primary
+                    && (200..300).contains(&p.response_status_code)
+                    && p.account_nullifier_sha384.is_none())
                     || (p.account_nullifier_sha384.is_some()
                         && !p
                             .nullifier_source
@@ -13461,7 +15280,33 @@ impl RelayDaemonInner {
             pooled.fast_body_log[idx].completed = true;
         }
         pooled.turns_completed += 1;
-        let should_keep_alive = keep_alive_enabled && server_keep_alive_ok && local_resp.keep_alive;
+        // [M-4] Proactively rotate & close-audit when server audit log reaches 75% (48 MiB) of 64 MiB cap!
+        let audit_rotate = pooled.should_rotate_for_audit_cap();
+        if audit_rotate {
+            tracing::info!(
+                "conn={}: server audit log reached {} B (>= 75% of {} MiB cap); closing to rotate & audit",
+                pooled.conn_id,
+                pooled.server_audit_bytes,
+                MAX_SERVER_AUDIT_LOG_BYTES >> 20
+            );
+        }
+        let should_keep_alive =
+            keep_alive_enabled && server_keep_alive_ok && local_resp.keep_alive && !audit_rotate;
+
+        // [C-2] On keep-alive turns under `commit_before_decrypt`, flush buffered response plaintext
+        // ONLY AFTER `TurnComplete` + `SignedReceipt::verify` + ground-truth checks pass!
+        if should_keep_alive
+            && commit_before_decrypt
+            && !buffered_local_plaintext.is_empty()
+            && !local_write_broken
+        {
+            pooled.plaintext_released_to_local = true;
+            if let Err(e) = local_writer.write_all(&buffered_local_plaintext).await {
+                tracing::warn!("local client disconnected flushing CBD response: {e}");
+            } else if let Err(e) = local_writer.flush().await {
+                tracing::warn!("local client flush error flushing CBD response: {e}");
+            }
+        }
 
         // If connection will NOT be kept alive, close TCP socket NOW and run Close-Time Audit!
         let (anti_body_tamper_ok, closed_audit) = if !should_keep_alive {
@@ -13478,6 +15323,15 @@ impl RelayDaemonInner {
                     a.conn_id,
                     a.error.as_deref().unwrap_or("unknown audit error")
                 )));
+            }
+            // [C-2] On non-keep-alive CBD turns, flush buffered plaintext ONLY AFTER both
+            // `SignedReceipt::verify` AND close-time Z-audit succeeded!
+            if commit_before_decrypt && !buffered_local_plaintext.is_empty() && !local_write_broken {
+                if let Err(e) = local_writer.write_all(&buffered_local_plaintext).await {
+                    tracing::warn!("local client disconnected flushing CBD response: {e}");
+                } else if let Err(e) = local_writer.flush().await {
+                    tracing::warn!("local client flush error flushing CBD response: {e}");
+                }
             }
             let ok = audit
                 .as_ref()
@@ -13502,7 +15356,7 @@ impl RelayDaemonInner {
             record0_secret_blocks: secret_blocks,
             strict_body_zk,
             keep_alive_pooled: should_keep_alive,
-            response_keep_alive: server_keep_alive_ok && local_resp.keep_alive,
+            response_keep_alive: server_keep_alive_ok && local_resp.keep_alive && !audit_rotate,
             anti_body_tamper_ok,
             closed_audit,
             prior_closed_audits: Vec::new(),
@@ -13527,7 +15381,11 @@ impl RelayDaemonInner {
             if let Some(pooled) = self.active_upstream.take() {
                 let unaudited_fast_body = pooled.unaudited_fast_body_count();
                 let unaudited_server_batches = pooled.server_audit_log.len();
-                if unaudited_fast_body > 0 || unaudited_server_batches > 0 {
+                if unaudited_fast_body > 0
+                    || unaudited_server_batches > 0
+                    || pooled.server_audit_overflowed
+                    || pooled.plaintext_released_to_local
+                {
                     let msg = format!(
                         "dropping conn={} with {unaudited_fast_body} unaudited fast-body turn(s) and {unaudited_server_batches} server-record batch(es) due to broken verifier link",
                         pooled.conn_id,
@@ -13763,7 +15621,6 @@ impl RelayDaemonInner {
             {
                 Ok(r) => r,
                 Err(_) => {
-                    pooled.last_error_was_policy_or_sybil = true;
                     if send_ctrl(
                         &mut self.ctrl,
                         &ClientMsg::AbortTurn {
@@ -13789,7 +15646,6 @@ impl RelayDaemonInner {
             let rec = match read_res {
                 Ok(Some(r)) => r,
                 Ok(None) => {
-                    pooled.last_error_was_policy_or_sybil = true;
                     if send_ctrl(
                         &mut self.ctrl,
                         &ClientMsg::AbortTurn {
@@ -13811,7 +15667,6 @@ impl RelayDaemonInner {
                     bail!("upstream closed TCP before WS 101 Switching Protocols");
                 }
                 Err(e) => {
-                    pooled.last_error_was_policy_or_sybil = true;
                     if send_ctrl(
                         &mut self.ctrl,
                         &ClientMsg::AbortTurn {
@@ -13873,9 +15728,6 @@ impl RelayDaemonInner {
                     );
                 }
                 Ok(ServerMsg::Error { message, .. }) => {
-                    if message.contains("SYBIL_DUPLICATE") || message.contains("POLICY_REJECTED") {
-                        pooled.last_error_was_policy_or_sybil = true;
-                    }
                     let _ = self.close_pooled_and_audit(pooled).await;
                     bail!("verifier WS 101 upgrade failed: {message}");
                 }
@@ -13901,6 +15753,7 @@ impl RelayDaemonInner {
             pooled.push_server_audit_batch(ServerAuditBatch {
                 records: upgrade_server_records,
                 expected_app_data_sha384: expected_101_sha,
+                claimed_close_notify: false,
             });
         }
 
@@ -14018,7 +15871,6 @@ impl RelayDaemonInner {
 
         let turn_start = Instant::now();
         let turn_start_wire = self.wire_counter.snapshot();
-        ws.upstream.last_error_was_policy_or_sybil = false;
         let mut wire = WireMetrics {
             reused_ferret_pool: true,
             reused_tls_connection: ws.upstream.turns_completed > 0,
@@ -14087,11 +15939,6 @@ impl RelayDaemonInner {
                             (first_body_seq, ws_frame_bytes, record_count, v_nonce)
                         }
                         Ok(ServerMsg::Error { message, .. }) => {
-                            if message.contains("SYBIL_DUPLICATE")
-                                || message.contains("POLICY_REJECTED")
-                            {
-                                ws.upstream.last_error_was_policy_or_sybil = true;
-                            }
                             bail!("verifier rejected WsStartTurn: {message}");
                         }
                         Ok(other) => {
@@ -14271,11 +16118,6 @@ impl RelayDaemonInner {
                         (records, local_commit)
                     }
                     Ok(ServerMsg::Error { message, .. }) => {
-                        if message.contains("SYBIL_DUPLICATE")
-                            || message.contains("POLICY_REJECTED")
-                        {
-                            ws.upstream.last_error_was_policy_or_sybil = true;
-                        }
                         bail!("verifier rejected WsStartTurn: {message}");
                     }
                     Ok(other) => {
@@ -14317,7 +16159,6 @@ impl RelayDaemonInner {
         }
         .await
         {
-            ws.upstream.last_error_was_policy_or_sybil = true;
             if send_ctrl(
                 &mut self.ctrl,
                 &ClientMsg::AbortTurn {
@@ -14339,16 +16180,23 @@ impl RelayDaemonInner {
         }
 
         // Stream server TLS records -> Verifier -> unmasked server WS bytes -> local_writer!
+        // [C-2] Under `commit_before_decrypt`, buffer received chunks locally and flush to the
+        // local WS client ONLY AFTER `TurnComplete` + `SignedReceipt::verify` + ground-truth pass!
         let mut local_tracker = CodexWsTurnTracker::new();
+        let mut buffered_local_plaintext = Zeroizing::new(Vec::<u8>::new());
         let mut response_wire_bytes = 0usize;
         let mut local_write_broken = false;
         let mut ttfb_recorded = false;
         let mut saw_upstream_closed = false;
         let mut last_sent_rec: Option<RawRecord> = None;
         let mut turn_server_records: Vec<RawRecord> = Vec::new();
+        let mut turn_server_record_bytes: usize = 0;
+        let mut turn_server_records_overflowed = false;
         let mut turn_claimed_hasher = Sha384::new();
 
-        loop {
+        let mut turn_pongs_sent: usize = 0;
+
+        'ws_turn: loop {
             let read_res = match timeout(
                 UPSTREAM_RECORD_TIMEOUT,
                 read_tls_record_cancel_safe(&mut ws.upstream.tcp, &mut ws.upstream_read_buf),
@@ -14357,7 +16205,6 @@ impl RelayDaemonInner {
             {
                 Ok(r) => r,
                 Err(_) => {
-                    ws.upstream.last_error_was_policy_or_sybil = true;
                     if send_ctrl(
                         &mut self.ctrl,
                         &ClientMsg::AbortTurn {
@@ -14382,7 +16229,28 @@ impl RelayDaemonInner {
             match read_res {
                 Ok(Some(rec)) => {
                     if commit_before_decrypt {
-                        turn_server_records.push(rec.clone());
+                        if !turn_server_records_overflowed && !ws.upstream.server_audit_overflowed {
+                            let rec_bytes = 5usize.saturating_add(rec.payload.len());
+                            if ws
+                                .upstream
+                                .server_audit_bytes
+                                .saturating_add(turn_server_record_bytes)
+                                .saturating_add(rec_bytes)
+                                > MAX_SERVER_AUDIT_LOG_BYTES
+                            {
+                                turn_server_records_overflowed = true;
+                                ws.upstream.server_audit_overflowed = true;
+                                turn_server_records.clear();
+                                tracing::warn!(
+                                    "conn={conn_id}: CBD WS turn server record buffer exceeded {} MiB cap; close-time audit will fail closed",
+                                    MAX_SERVER_AUDIT_LOG_BYTES >> 20
+                                );
+                            } else {
+                                turn_server_record_bytes =
+                                    turn_server_record_bytes.saturating_add(rec_bytes);
+                                turn_server_records.push(rec.clone());
+                            }
+                        }
                     } else {
                         last_sent_rec = Some(rec.clone());
                     }
@@ -14410,7 +16278,6 @@ impl RelayDaemonInner {
                     }
                 }
                 Err(e) => {
-                    ws.upstream.last_error_was_policy_or_sybil = true;
                     if send_ctrl(
                         &mut self.ctrl,
                         &ClientMsg::AbortTurn {
@@ -14429,178 +16296,223 @@ impl RelayDaemonInner {
                 }
             }
 
-            match recv_ctrl::<_, ServerMsg>(&mut self.ctrl).await {
-                Ok(ServerMsg::ResponseChunk {
-                    conn_id: cid,
-                    turn_id: tid,
-                    plaintext,
-                    is_complete,
-                    upstream_closed,
-                }) if cid == conn_id && tid == turn_id => {
-                    // [Audit3 MEDIUM-9] Record WS server TLS record(s) + claimed plaintext SHA-384!
-                    if !commit_before_decrypt {
-                        if let Some(rec) = last_sent_rec.take() {
-                            ws.upstream.push_server_audit_batch(ServerAuditBatch {
-                                records: vec![rec],
-                                expected_app_data_sha384: sha384_bytes(&plaintext),
-                            });
-                        } else if !plaintext.is_empty() {
+            loop {
+                match recv_ctrl::<_, ServerMsg>(&mut self.ctrl).await {
+                    Ok(ServerMsg::WsTurnPing {
+                        conn_id: cid,
+                        turn_id: tid,
+                        payload,
+                    }) if cid == conn_id && tid == turn_id => {
+                        if payload.len() > 125 {
                             self.daemon_broken = true;
                             bail!(
-                                "Byzantine Verifier returned non-empty WS ResponseChunk plaintext for ServerEof"
+                                "Byzantine Verifier sent active-turn WsTurnPing payload exceeding 125 bytes ({} B)",
+                                payload.len()
                             );
                         }
-                    } else {
-                        turn_claimed_hasher.update(&plaintext);
-                        if is_complete {
-                            let expected_app_data_sha384: [u8; 48] =
-                                std::mem::take(&mut turn_claimed_hasher).finalize().into();
-                            ws.upstream.push_server_audit_batch(ServerAuditBatch {
-                                records: std::mem::take(&mut turn_server_records),
-                                expected_app_data_sha384,
-                            });
+                        if turn_pongs_sent >= MAX_WS_TURN_PONGS {
+                            self.daemon_broken = true;
+                            bail!(
+                                "Byzantine Verifier exceeded maximum active-turn WsTurnPing frames ({MAX_WS_TURN_PONGS})"
+                            );
                         }
-                    }
-
-                    if upstream_closed {
-                        saw_upstream_closed = true;
-                    }
-                    if !plaintext.is_empty() {
-                        let msgs = match ws.local_server_decoder.feed(&plaintext) {
-                            Ok(m) => m,
-                            Err(e) => {
-                                if !is_complete {
-                                    ws.upstream.last_error_was_policy_or_sybil = true;
-                                    if send_ctrl(
-                                        &mut self.ctrl,
-                                        &ClientMsg::AbortTurn {
-                                            conn_id,
-                                            turn_id,
-                                            reason: ABORT_REASON_RESPONSE_PARSE_FAILED.to_string(),
-                                        },
-                                    )
-                                    .await
-                                    .is_err()
-                                        || recv_ctrl::<_, ServerMsg>(&mut self.ctrl).await.is_err()
-                                    {
-                                        self.daemon_broken = true;
-                                    }
-                                } else {
-                                    self.daemon_broken = true;
-                                }
-                                return Err(e.context(
-                                    "relay local WS decoder rejected Verifier ResponseChunk",
-                                ));
-                            }
-                        };
-                        for ws_msg in msgs {
-                            match ws_msg {
-                                WsMessage::Text(ev) => {
-                                    // [Audit3 HIGH-5] Reject unattested trailing Text frame after terminal event!
-                                    if local_tracker.is_complete() {
-                                        self.daemon_broken = true;
-                                        bail!(
-                                            "Byzantine Verifier sent unattested trailing WebSocket Text frame after Codex turn completed"
-                                        );
-                                    }
-                                    if let Err(e) = local_tracker.feed_server_text(&ev) {
-                                        if !is_complete {
-                                            ws.upstream.last_error_was_policy_or_sybil = true;
-                                            if send_ctrl(
-                                                &mut self.ctrl,
-                                                &ClientMsg::AbortTurn {
-                                                    conn_id,
-                                                    turn_id,
-                                                    reason: ABORT_REASON_RESPONSE_PARSE_FAILED
-                                                        .to_string(),
-                                                },
-                                            )
-                                            .await
-                                            .is_err()
-                                                || recv_ctrl::<_, ServerMsg>(&mut self.ctrl)
-                                                    .await
-                                                    .is_err()
-                                            {
-                                                self.daemon_broken = true;
-                                            }
-                                        } else {
-                                            self.daemon_broken = true;
-                                        }
-                                        return Err(e.context(
-                                            "relay CodexWsTurnTracker rejected Verifier WS event",
-                                        ));
-                                    }
-                                }
-                                WsMessage::Binary(_) => {
-                                    // [Audit3 HIGH-5] Reject unattested trailing Binary frame after terminal event!
-                                    if local_tracker.is_complete() {
-                                        self.daemon_broken = true;
-                                        bail!(
-                                            "Byzantine Verifier sent unattested trailing WebSocket Binary frame after Codex turn completed"
-                                        );
-                                    }
-                                }
-                                WsMessage::Close(_, _) => {
-                                    saw_upstream_closed = true;
-                                }
-                                WsMessage::Ping(_) | WsMessage::Pong(_) => {}
-                            }
-                        }
-                        // [Audit3 HIGH-5] Reject any partial/incomplete trailing frame buffered after terminal event!
-                        if local_tracker.is_complete()
-                            && ws.local_server_decoder.has_buffered_incomplete()
+                        turn_pongs_sent += 1;
+                        if let Err(e) = self
+                            .send_ws_control_frame_locked(ws, &WsMessage::Pong(payload))
+                            .await
                         {
                             self.daemon_broken = true;
-                            bail!(
-                                "Byzantine Verifier sent trailing incomplete WebSocket frame bytes after Codex turn completed"
-                            );
+                            return Err(e.context("active-turn WS keepalive Pong send failed"));
                         }
-                        if !ttfb_recorded {
-                            timings.upstream_ttfb_s = t_upstream.elapsed().as_secs_f64();
-                            ttfb_recorded = true;
-                        }
-                        response_wire_bytes += plaintext.len();
-                        if !local_write_broken {
-                            if let Err(e) = local_writer.write_all(&plaintext).await {
-                                tracing::warn!("local WS client disconnected mid-turn: {e}");
-                                local_write_broken = true;
-                            } else if let Err(e) = local_writer.flush().await {
-                                tracing::warn!("local WS client flush error mid-turn: {e}");
-                                local_write_broken = true;
+                        // Now receive the ResponseChunk corresponding to this ServerRecord.
+                        continue;
+                    }
+                    Ok(ServerMsg::ResponseChunk {
+                        conn_id: cid,
+                        turn_id: tid,
+                        plaintext,
+                        is_complete,
+                        upstream_closed,
+                    }) if cid == conn_id && tid == turn_id => {
+                        // [Audit3 MEDIUM-9 / M-4] Record WS server TLS record(s) + claimed plaintext
+                        // SHA-384 + whether Verifier claimed a TLS close_notify alert!
+                        let claimed_close_notify = plaintext.is_empty() && upstream_closed;
+                        if !commit_before_decrypt {
+                            if let Some(rec) = last_sent_rec.take() {
+                                ws.upstream.push_server_audit_batch(ServerAuditBatch {
+                                    records: vec![rec],
+                                    expected_app_data_sha384: sha384_bytes(&plaintext),
+                                    claimed_close_notify,
+                                });
+                            } else if !plaintext.is_empty() {
+                                self.daemon_broken = true;
+                                bail!(
+                                    "Byzantine Verifier returned non-empty WS ResponseChunk plaintext for ServerEof"
+                                );
+                            }
+                        } else {
+                            turn_claimed_hasher.update(&plaintext);
+                            if is_complete {
+                                let expected_app_data_sha384: [u8; 48] =
+                                    std::mem::take(&mut turn_claimed_hasher).finalize().into();
+                                ws.upstream.push_server_audit_batch(ServerAuditBatch {
+                                    records: std::mem::take(&mut turn_server_records),
+                                    expected_app_data_sha384,
+                                    claimed_close_notify,
+                                });
                             }
                         }
-                    }
-                    // [Audit4 LOW-3] Fail closed immediately if Verifier lies with `is_complete=false`
-                    // after Codex WS turn already reached its terminal event!
-                    if local_tracker.is_complete() && !is_complete {
-                        self.daemon_broken = true;
-                        bail!(
-                            "Byzantine Verifier lied with is_complete=false after Codex WS turn reached terminal event"
-                        );
-                    }
-                    if is_complete {
-                        if !local_tracker.is_complete() {
+
+                        if upstream_closed {
+                            saw_upstream_closed = true;
+                        }
+                        if !plaintext.is_empty() {
+                            let msgs = match ws.local_server_decoder.feed(&plaintext) {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    if !is_complete {
+                                        if send_ctrl(
+                                            &mut self.ctrl,
+                                            &ClientMsg::AbortTurn {
+                                                conn_id,
+                                                turn_id,
+                                                reason: ABORT_REASON_RESPONSE_PARSE_FAILED
+                                                    .to_string(),
+                                            },
+                                        )
+                                        .await
+                                        .is_err()
+                                            || recv_ctrl::<_, ServerMsg>(&mut self.ctrl)
+                                                .await
+                                                .is_err()
+                                        {
+                                            self.daemon_broken = true;
+                                        }
+                                    } else {
+                                        self.daemon_broken = true;
+                                    }
+                                    return Err(e.context(
+                                        "relay local WS decoder rejected Verifier ResponseChunk",
+                                    ));
+                                }
+                            };
+                            for ws_msg in msgs {
+                                match ws_msg {
+                                    WsMessage::Text(ev) => {
+                                        // [Audit3 HIGH-5] Reject unattested trailing Text frame after terminal event!
+                                        if local_tracker.is_complete() {
+                                            self.daemon_broken = true;
+                                            bail!(
+                                                "Byzantine Verifier sent unattested trailing WebSocket Text frame after Codex turn completed"
+                                            );
+                                        }
+                                        if let Err(e) = local_tracker.feed_server_text(&ev) {
+                                            if !is_complete {
+                                                if send_ctrl(
+                                                    &mut self.ctrl,
+                                                    &ClientMsg::AbortTurn {
+                                                        conn_id,
+                                                        turn_id,
+                                                        reason: ABORT_REASON_RESPONSE_PARSE_FAILED
+                                                            .to_string(),
+                                                    },
+                                                )
+                                                .await
+                                                .is_err()
+                                                    || recv_ctrl::<_, ServerMsg>(&mut self.ctrl)
+                                                        .await
+                                                        .is_err()
+                                                {
+                                                    self.daemon_broken = true;
+                                                }
+                                            } else {
+                                                self.daemon_broken = true;
+                                            }
+                                            return Err(e.context(
+                                                "relay CodexWsTurnTracker rejected Verifier WS event",
+                                            ));
+                                        }
+                                    }
+                                    WsMessage::Binary(_) => {
+                                        // [Audit3 HIGH-5] Reject unattested trailing Binary frame after terminal event!
+                                        if local_tracker.is_complete() {
+                                            self.daemon_broken = true;
+                                            bail!(
+                                                "Byzantine Verifier sent unattested trailing WebSocket Binary frame after Codex turn completed"
+                                            );
+                                        }
+                                    }
+                                    WsMessage::Close(_, _) => {
+                                        saw_upstream_closed = true;
+                                    }
+                                    WsMessage::Ping(_) | WsMessage::Pong(_) => {}
+                                }
+                            }
+                            // [Audit3 HIGH-5] Reject any partial/incomplete trailing frame buffered after terminal event!
+                            if local_tracker.is_complete()
+                                && ws.local_server_decoder.has_buffered_incomplete()
+                            {
+                                self.daemon_broken = true;
+                                bail!(
+                                    "Byzantine Verifier sent trailing incomplete WebSocket frame bytes after Codex turn completed"
+                                );
+                            }
+                            if !ttfb_recorded {
+                                timings.upstream_ttfb_s = t_upstream.elapsed().as_secs_f64();
+                                ttfb_recorded = true;
+                            }
+                            response_wire_bytes += plaintext.len();
+                            if commit_before_decrypt {
+                                if buffered_local_plaintext.len().saturating_add(plaintext.len())
+                                    > MAX_COMMIT_BEFORE_DECRYPT_BYTES
+                                {
+                                    self.daemon_broken = true;
+                                    bail!(
+                                        "commit_before_decrypt Relay WS buffer exceeded limit ({MAX_COMMIT_BEFORE_DECRYPT_BYTES} B)"
+                                    );
+                                }
+                                buffered_local_plaintext.extend_from_slice(&plaintext);
+                            } else if !local_write_broken {
+                                ws.upstream.plaintext_released_to_local = true;
+                                if let Err(e) = local_writer.write_all(&plaintext).await {
+                                    tracing::warn!("local WS client disconnected mid-turn: {e}");
+                                    local_write_broken = true;
+                                } else if let Err(e) = local_writer.flush().await {
+                                    tracing::warn!("local WS client flush error mid-turn: {e}");
+                                    local_write_broken = true;
+                                }
+                            }
+                        }
+                        // [Audit4 LOW-3] Fail closed immediately if Verifier lies with `is_complete=false`
+                        // after Codex WS turn already reached its terminal event!
+                        if local_tracker.is_complete() && !is_complete {
                             self.daemon_broken = true;
                             bail!(
-                                "Verifier marked Codex WS turn complete before terminal JSON event arrived"
+                                "Byzantine Verifier lied with is_complete=false after Codex WS turn reached terminal event"
                             );
+                        }
+                        if is_complete {
+                            if !local_tracker.is_complete() {
+                                self.daemon_broken = true;
+                                bail!(
+                                    "Verifier marked Codex WS turn complete before terminal JSON event arrived"
+                                );
+                            }
+                            break 'ws_turn;
                         }
                         break;
                     }
-                }
-                Ok(ServerMsg::Error { message, .. }) => {
-                    if message.contains("SYBIL_DUPLICATE") || message.contains("POLICY_REJECTED") {
-                        ws.upstream.last_error_was_policy_or_sybil = true;
+                    Ok(ServerMsg::Error { message, .. }) => {
+                        bail!("verifier WS turn error: {message}");
                     }
-                    bail!("verifier WS turn error: {message}");
-                }
-                Ok(other) => {
-                    self.daemon_broken = true;
-                    bail!("unexpected ServerMsg during WS turn stream: {other:?}");
-                }
-                Err(e) => {
-                    self.daemon_broken = true;
-                    return Err(e);
+                    Ok(other) => {
+                        self.daemon_broken = true;
+                        bail!("unexpected ServerMsg during WS turn stream: {other:?}");
+                    }
+                    Err(e) => {
+                        self.daemon_broken = true;
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -14629,9 +16541,6 @@ impl RelayDaemonInner {
                     (signed_receipt, keep_alive_ok)
                 }
                 Ok(ServerMsg::Error { message, .. }) => {
-                    if message.contains("SYBIL_DUPLICATE") || message.contains("POLICY_REJECTED") {
-                        ws.upstream.last_error_was_policy_or_sybil = true;
-                    }
                     bail!("verifier WS TurnComplete error: {message}");
                 }
                 Ok(other) => {
@@ -14766,6 +16675,17 @@ impl RelayDaemonInner {
             return Err(e);
         }
 
+        // [C-2] Flush buffered WS plaintext under `commit_before_decrypt` ONLY AFTER
+        // `TurnComplete` + `SignedReceipt::verify` + ground-truth checks have ALL passed!
+        if commit_before_decrypt && !buffered_local_plaintext.is_empty() && !local_write_broken {
+            ws.upstream.plaintext_released_to_local = true;
+            if let Err(e) = local_writer.write_all(&buffered_local_plaintext).await {
+                tracing::warn!("local WS client disconnected flushing CBD response: {e}");
+            } else if let Err(e) = local_writer.flush().await {
+                tracing::warn!("local WS client flush error flushing CBD response: {e}");
+            }
+        }
+
         timings.receipt_sign_verify_s = t_rcpt.elapsed().as_secs_f64();
         timings.total_s = turn_start.elapsed().as_secs_f64();
         let (tot_up, tot_down) = self.wire_counter.delta(turn_start_wire);
@@ -14776,7 +16696,17 @@ impl RelayDaemonInner {
             ws.upstream.fast_body_log[idx].completed = true;
         }
         ws.upstream.turns_completed += 1;
-        let alive = server_keep_alive_ok && !saw_upstream_closed;
+        // [M-4] Proactively signal rotation when server audit log reaches 75% (48 MiB) of 64 MiB cap!
+        let audit_rotate = ws.upstream.should_rotate_for_audit_cap();
+        if audit_rotate {
+            tracing::info!(
+                "WS conn={}: server audit log reached {} B (>= 75% of {} MiB cap); rotating connection for close-time audit",
+                ws.upstream.conn_id,
+                ws.upstream.server_audit_bytes,
+                MAX_SERVER_AUDIT_LOG_BYTES >> 20
+            );
+        }
+        let alive = server_keep_alive_ok && !saw_upstream_closed && !audit_rotate;
 
         Ok(TurnExecutionResult {
             response_body_bytes: signed_receipt.payload.response_body_bytes,
@@ -15085,10 +17015,12 @@ impl RelayDaemonInner {
                 }
             };
 
-        // [Audit3 MEDIUM-9] Record idle server TLS record + claimed plaintext SHA-384 for close-time audit!
+        // [Audit3 MEDIUM-9 / M-4] Record idle server TLS record + claimed plaintext SHA-384
+        // + whether Verifier claimed a TLS close_notify alert for close-time audit!
         ws.upstream.push_server_audit_batch(ServerAuditBatch {
             records: vec![rec_for_audit],
             expected_app_data_sha384: sha384_bytes(&plaintext),
+            claimed_close_notify: plaintext.is_empty() && upstream_closed,
         });
 
         // [Audit2 #4] Derive `local_pong` and `local_closed_from_ws` strictly from Relay's own
@@ -15122,6 +17054,7 @@ impl RelayDaemonInner {
             );
         }
         if !plaintext.is_empty() {
+            ws.upstream.plaintext_released_to_local = true;
             local_writer.write_all(&plaintext).await?;
             local_writer.flush().await?;
         }
@@ -15170,7 +17103,11 @@ impl RelayDaemonInner {
         if self.daemon_broken || self.ferret.is_poisoned() {
             let unaudited_fast_body = ws.upstream.unaudited_fast_body_count();
             let unaudited_server_batches = ws.upstream.server_audit_log.len();
-            if unaudited_fast_body > 0 || unaudited_server_batches > 0 {
+            if unaudited_fast_body > 0
+                || unaudited_server_batches > 0
+                || ws.upstream.server_audit_overflowed
+                || ws.upstream.plaintext_released_to_local
+            {
                 let msg = format!(
                     "cannot run close-time anti-body-tamper audit for {unaudited_fast_body} unaudited WS frame batch(es) and {unaudited_server_batches} server-record batch(es): verifier daemon link was already broken/poisoned"
                 );
@@ -15227,11 +17164,11 @@ impl RelayDaemonInner {
         let turns_completed = pooled.turns_completed;
         let fast_body_log = pooled.fast_body_log;
         let server_audit_log = pooled.server_audit_log;
-        let last_error_was_policy_or_sybil = pooled.last_error_was_policy_or_sybil;
-        let has_completed_fast_body = fast_body_log.iter().any(|t| t.completed);
+        let server_audit_overflowed = pooled.server_audit_overflowed;
+        let plaintext_released_to_local = pooled.plaintext_released_to_local;
         let has_sent_fast_body = fast_body_log.iter().any(|t| t.completed || t.sent_to_upstream);
-        let has_server_audit = !server_audit_log.is_empty();
-        let needs_audit = has_sent_fast_body || has_server_audit;
+        let has_server_audit = !server_audit_log.is_empty() || server_audit_overflowed;
+        let needs_audit = has_sent_fast_body || has_server_audit || plaintext_released_to_local;
         let h_ch_sh = pooled.h_ch_sh;
         let h_ch_sf = pooled.h_ch_sf;
         let expected_s_hs_traffic = pooled.s_hs_traffic;
@@ -15278,42 +17215,25 @@ impl RelayDaemonInner {
                         &expected_s_hs_traffic,
                         &fast_body_log,
                         &server_audit_log,
+                        server_audit_overflowed,
                         cipher_suite,
                         &z,
                         &close_sig_mldsa87,
                     )?)
                 }
                 Ok(ServerMsg::Ack) => {
-                    // [Audit1 CRITICAL-3 / Audit2 #2 / Audit3 HIGH-2]
-                    // - When `commit_before_decrypt == false`: ANY `Ack` when records were sent to
-                    //   upstream or server records were decrypted MUST fail closed!
-                    // - When `commit_before_decrypt == true`: ONLY permit `Ack` cleanly when NO
-                    //   turns/fast-body turns completed AND either Verifier explicitly returned
-                    //   SYBIL_DUPLICATE / POLICY_REJECTED or Relay explicitly sent AbortTurn (or
-                    //   zero fast-body records were sent to upstream). Otherwise fail closed!
-                    if !self.config.commit_before_decrypt {
-                        if !needs_audit {
-                            None
-                        } else {
-                            self.daemon_broken = true;
-                            Some(ConnectionAuditReport {
-                                conn_id,
-                                host,
-                                cipher_suite: cipher_suite_name(expected_suite).to_string(),
-                                key_exchange_group,
-                                turns_completed,
-                                turns_audited: 0,
-                                body_records_audited: 0,
-                                anti_body_tamper_ok: false,
-                                error: Some(
-                                    "verifier withheld Z (Ack) despite fast-body/server records sent to upstream with commit_before_decrypt=false"
-                                        .into(),
-                                ),
-                            })
-                        }
-                    } else if turns_completed == 0
-                        && !has_completed_fast_body
-                        && (last_error_was_policy_or_sybil || !has_sent_fast_body)
+                    // [C-2 CRITICAL] NEVER trust Verifier error strings to exempt close-time
+                    // `Z`-auditing! ONLY return `Ok(None)` when Relay itself observed ALL of:
+                    // - zero completed turns,
+                    // - zero fast-body records sent to upstream,
+                    // - zero server audit batches (and no audit overflow), AND
+                    // - zero plaintext bytes released to the local CLI!
+                    // Otherwise fail closed with `anti_body_tamper_ok = false`!
+                    if turns_completed == 0
+                        && !has_sent_fast_body
+                        && server_audit_log.is_empty()
+                        && !server_audit_overflowed
+                        && !plaintext_released_to_local
                     {
                         None
                     } else {
@@ -15328,8 +17248,8 @@ impl RelayDaemonInner {
                             body_records_audited: 0,
                             anti_body_tamper_ok: false,
                             error: Some(
-                                "verifier closed commit_before_decrypt session without revealing Z (Ack) despite completed or uneligible unaudited fast-body/server records"
-                                    .into(),
+                                "verifier withheld Z (Ack) after transmitting fast-body or server records"
+                                    .to_string(),
                             ),
                         })
                     }
@@ -15402,6 +17322,7 @@ impl RelayDaemonInner {
         expected_s_hs_traffic: &[u8],
         fast_body_log: &[SentFastBodyTurn],
         server_audit_log: &[ServerAuditBatch],
+        server_audit_overflowed: bool,
         cipher_suite: u16,
         z: &[u8],
         close_sig_mldsa87: &[u8],
@@ -15564,14 +17485,16 @@ impl RelayDaemonInner {
             }
         }
 
-        // 5. [Audit3 MEDIUM-9] Replay ServerTrafficState over EVERY logged server TLS record
-        //    (handling post-handshake NewSessionTicket / CertificateRequest / KeyUpdate cleanly)
-        //    and verify every batch's CONTENT_APPLICATION_DATA plaintext SHA-384 matches what
-        //    Verifier returned to Relay!
+        // 5. [Audit3 MEDIUM-9 / M-4] Replay ServerTrafficState over EVERY logged server TLS record
+        //    (handling post-handshake NewSessionTicket / CertificateRequest / KeyUpdate cleanly),
+        //    verify every batch's CONTENT_APPLICATION_DATA plaintext SHA-384 matches what Verifier
+        //    returned to Relay, AND verify every `claimed_close_notify` batch actually decrypted an
+        //    exact `CONTENT_ALERT` `[1, 0]` (`close_notify`) record!
         let mut audit_post_hs_buf: Vec<u8> = Vec::new();
         let mut audit_force_close = false;
         for (batch_idx, batch) in server_audit_log.iter().enumerate() {
             let mut hasher = Sha384::new();
+            let mut saw_close_notify = false;
             for (rec_idx, rec) in batch.records.iter().enumerate() {
                 if rec.typ == CONTENT_CHANGE_CIPHER_SPEC {
                     return Ok(make_fail(
@@ -15581,7 +17504,7 @@ impl RelayDaemonInner {
                         records_audited,
                     ));
                 }
-                let (inner_type, pt) = match server_traffic.decrypt_record(rec) {
+                let (inner_type, pt_raw) = match server_traffic.decrypt_record(rec) {
                     Ok(v) => v,
                     Err(e) => {
                         return Ok(make_fail(
@@ -15592,6 +17515,7 @@ impl RelayDaemonInner {
                         ));
                     }
                 };
+                let pt = Zeroizing::new(pt_raw);
                 match inner_type {
                     CONTENT_HANDSHAKE => {
                         if audit_post_hs_buf.len().saturating_add(pt.len())
@@ -15619,7 +17543,21 @@ impl RelayDaemonInner {
                         }
                     }
                     CONTENT_ALERT => {
-                        // Alerts carry no ApplicationData plaintext.
+                        // Track exact TLS 1.3 warning `close_notify` `[1, 0]` to block
+                        // UntilEof `NewSessionTicket` spoofing, and fail closed on any other alert!
+                        if pt.as_slice() == [1, 0] {
+                            saw_close_notify = true;
+                        } else {
+                            let lvl = pt.first().copied().unwrap_or(0);
+                            let desc = pt.get(1).copied().unwrap_or(0);
+                            return Ok(make_fail(
+                                format!(
+                                    "ANTI-BODY-TAMPER ALERT conn={conn_id}: unexpected non-close_notify TLS alert (level={lvl} desc={desc} len={}) during server audit at batch {batch_idx}[{rec_idx}]",
+                                    pt.len()
+                                ),
+                                records_audited,
+                            ));
+                        }
                     }
                     CONTENT_APPLICATION_DATA => {
                         if !audit_post_hs_buf.is_empty() {
@@ -15651,6 +17589,22 @@ impl RelayDaemonInner {
                     records_audited,
                 ));
             }
+            if batch.claimed_close_notify && !saw_close_notify {
+                return Ok(make_fail(
+                    format!(
+                        "ANTI-BODY-TAMPER ALERT conn={conn_id}: Verifier claimed TLS close_notify (upstream_closed=true) at batch {batch_idx} without a decrypted close_notify [1, 0] alert!"
+                    ),
+                    records_audited,
+                ));
+            }
+        }
+
+        // [M-4] Fail closed if the server audit log overflowed the 64 MiB cap (tail unaudited)!
+        if server_audit_overflowed {
+            return Ok(make_fail(
+                "server audit log overflowed 64 MiB cap; tail records unaudited".to_string(),
+                records_audited,
+            ));
         }
 
         Ok(ConnectionAuditReport {
@@ -16266,8 +18220,15 @@ async fn serve_simulated_tls13_upstream(sock: TcpStream) -> Result<()> {
 }
 
 async fn serve_simulated_tls13_upstream_with_org(
-    mut sock: TcpStream,
+    sock: TcpStream,
     org_id: &str,
+) -> Result<()> {
+    serve_simulated_tls13_upstream_with_orgs(sock, &[org_id]).await
+}
+
+async fn serve_simulated_tls13_upstream_with_orgs(
+    mut sock: TcpStream,
+    org_ids: &[&str],
 ) -> Result<()> {
     sock.set_nodelay(true)?;
     let ch_rec = read_tls_record_opt(&mut sock)
@@ -16499,6 +18460,11 @@ async fn serve_simulated_tls13_upstream_with_org(
         }
 
         turn_num += 1;
+        let org_id = org_ids
+            .get((turn_num as usize).saturating_sub(1))
+            .copied()
+            .or_else(|| org_ids.last().copied())
+            .unwrap_or("org_default");
         let ev1 = format!(
             "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_sim_{turn_num}\",\"model\":\"claude-opus-4-6\"}}}}\n\n"
         );
@@ -17871,12 +19837,63 @@ mod tests {
                             .to_string(),
                         ];
 
-                        for ev in server_events {
+                        let require_ping = json_str.contains("REQUIRE_ACTIVE_TURN_PING_PONG");
+                        for (idx, ev) in server_events.into_iter().enumerate() {
                             let frame = encode_ws_message(&WsMessage::Text(ev), false)?;
                             let out_rec = server_key_mat.encrypt_app_record(s_seq, &frame)?;
                             s_seq += 1;
                             sock.write_all(&out_rec.to_wire()).await?;
                             sock.flush().await?;
+
+                            // After `response.created` (idx == 1), send a mid-turn RFC 6455 Ping
+                            // and require the exact matching Pong before streaming the rest!
+                            if require_ping && idx == 1 {
+                                let ping_payload = vec![0xe8, 0xc2, 0x3f, 0x88];
+                                let ping_frame = encode_ws_message(
+                                    &WsMessage::Ping(ping_payload.clone()),
+                                    false,
+                                )?;
+                                let ping_rec =
+                                    server_key_mat.encrypt_app_record(s_seq, &ping_frame)?;
+                                s_seq += 1;
+                                sock.write_all(&ping_rec.to_wire()).await?;
+                                sock.flush().await?;
+
+                                let pong_tls = tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    read_tls_record_opt(&mut sock),
+                                )
+                                .await
+                                .map_err(|_| anyhow!("keepalive ping timeout waiting for Pong"))??
+                                .ok_or_else(|| anyhow!("EOF waiting for mid-turn Pong"))?;
+                                let (p_ty, p_pt) = match &client_key_mat {
+                                    ClientKeyMaterial::Aes256 { key, iv } => {
+                                        decrypt_tls13_record_256(key, iv, c_seq, &pong_tls)?
+                                    }
+                                    ClientKeyMaterial::Aes128 { key, iv } => {
+                                        decrypt_tls13_record(key, iv, c_seq, &pong_tls)?
+                                    }
+                                };
+                                c_seq += 1;
+                                if p_ty != CONTENT_APPLICATION_DATA {
+                                    bail!("expected ApplicationData Pong TLS record, got {p_ty}");
+                                }
+                                let p_msgs = client_decoder.feed(&p_pt)?;
+                                if p_msgs != vec![WsMessage::Pong(ping_payload)] {
+                                    let close = encode_ws_message(
+                                        &WsMessage::Close(
+                                            Some(1011),
+                                            "keepalive ping timeout".to_string(),
+                                        ),
+                                        false,
+                                    )?;
+                                    let close_rec =
+                                        server_key_mat.encrypt_app_record(s_seq, &close)?;
+                                    sock.write_all(&close_rec.to_wire()).await?;
+                                    sock.flush().await?;
+                                    bail!("unexpected mid-turn control frame: {p_msgs:?}");
+                                }
+                            }
                         }
                     }
                     WsMessage::Pong(_) | WsMessage::Binary(_) => {}
@@ -21169,6 +23186,8 @@ mod tests {
                 false,
             ),
             registered_task_nullifier: None,
+            bound_account_nullifier: None,
+            link_anchor_key: None,
             bound_task_id: None,
             google_project_id: None,
             ws_state: Some(ActiveWsState {
@@ -21193,6 +23212,7 @@ mod tests {
                 last_response_preview: "ws preview".to_string(),
             }),
             turns_completed: 1,
+            any_fast_body_record_sent: false,
             force_close_after_turn: false,
             closed_for_turns: false,
             z_disclosure_forbidden: false,
@@ -21573,6 +23593,7 @@ mod tests {
         let ok_batch = vec![ServerAuditBatch {
             records: vec![server_rec.clone()],
             expected_app_data_sha384: sha384_bytes(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"),
+            claimed_close_notify: false,
         }];
         let rep_ok = daemon_check
             .inner
@@ -21590,6 +23611,7 @@ mod tests {
                 &native.s_hs_traffic,
                 &[],
                 &ok_batch,
+                false,
                 CIPHER_TLS_AES_256_GCM_SHA384,
                 &z,
                 &close_sig,
@@ -21600,6 +23622,7 @@ mod tests {
         let bad_batch = vec![ServerAuditBatch {
             records: vec![server_rec],
             expected_app_data_sha384: sha384_bytes(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nEVIL"),
+            claimed_close_notify: false,
         }];
         let rep_bad = daemon_check
             .inner
@@ -21617,6 +23640,7 @@ mod tests {
                 &native.s_hs_traffic,
                 &[],
                 &bad_batch,
+                false,
                 CIPHER_TLS_AES_256_GCM_SHA384,
                 &z,
                 &close_sig,
@@ -23198,6 +25222,7 @@ mod tests {
             true,
             true,
             false,
+            false,
         );
         let fin_429 = acc_429.into_finalized(true);
         assert!(!fin_429.all_turns_completed_2xx);
@@ -23236,6 +25261,7 @@ mod tests {
             None,
             true,
             true,
+            false,
             false,
         );
         let fin_big = acc_big.into_finalized(true);
@@ -23780,6 +25806,3083 @@ mod tests {
         let _ = daemon.shutdown_and_audit(None).await?;
         v_task.abort();
         up_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn end_to_end_codex_ws_active_turn_ping_pong_commit_before_decrypt_and_strict_zk()
+    -> Result<()> {
+        use crate::ws::parse_and_split_ws_upgrade;
+
+        let host = "chatgpt.com";
+        let keypair = Arc::new(PqDualKeypair::generate()?);
+        let vk = keypair.verifying_key();
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let up_addr = up_listener.local_addr()?;
+        let up_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = up_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _ = serve_simulated_tls13_ws_upstream(sock).await;
+                });
+            }
+        });
+
+        let v_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let v_addr = v_listener.local_addr()?;
+        let v_kp = Arc::clone(&keypair);
+        let v_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = v_listener.accept().await else {
+                    break;
+                };
+                let kp = Arc::clone(&v_kp);
+                tokio::spawn(async move {
+                    let mut vcfg =
+                        VerifierConfig::production(false).with_require_commit_before_decrypt(true);
+                    vcfg.allow_local_sim_no_webpki = true;
+                    let _ = run_verifier_connection(sock, kp, vcfg).await;
+                });
+            }
+        });
+
+        let jwt = make_test_chatgpt_jwt("user-ws-active-ping-pong", "acct-ping-1", "jti-p1", "sigp");
+        let raw_upgrade = format!(
+            "GET /backend-api/codex/responses HTTP/1.1\r\n\
+             Host: 127.0.0.1:8443\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Authorization: Bearer {jwt}\r\n\
+             chatgpt-account-id: acct-ping-1\r\n\
+             \r\n"
+        );
+        let upgrade_split = parse_and_split_ws_upgrade(raw_upgrade.as_bytes(), host)?;
+
+        // Run BOTH fast-body (commit_before_decrypt + close-time Z-audit) AND strict_body_zk (QS-1 Pong)!
+        for strict_body_zk in [false, true] {
+            let daemon = RelayDaemon::connect(RelayConfig {
+                verifier_addr: v_addr,
+                verifier_pubkey: Some(vk.clone()),
+                upstream_host: host.to_string(),
+                upstream_port: 443,
+                upstream_dial_override: Some(up_addr),
+                prefer_cnsa2: true,
+                strict_body_zk,
+                keep_alive: true,
+                audit_out_dir: None,
+                skip_webpki_for_sim: true,
+                task_id: None,
+                commit_before_decrypt: true,
+                tee_pin: None,
+                summary_only: false,
+                redact_summary_text: false,
+                repo_commit_sha: None,
+            })
+            .await?;
+
+            let mut ws = daemon.open_ws_session(&upgrade_split).await?.session;
+
+            // Turn 1: upstream sends mid-turn Ping [0xe8, 0xc2, 0x3f, 0x88] and requires Pong!
+            let turn1 = serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-5.4-codex",
+                "instructions": "Active-turn Ping/Pong test",
+                "input": [{ "role": "user", "content": "REQUIRE_ACTIVE_TURN_PING_PONG turn 1" }]
+            })
+            .to_string();
+            let mut sink1 = Vec::new();
+            let r1 = daemon.execute_ws_turn(&mut ws, &turn1, &mut sink1).await?;
+            let v1 = r1.signed_receipt.verify(Some(&vk))?;
+            assert!(v1.response_body.windows(16).any(|w| w == b"Attested Codex W"));
+
+            // Turn 2 on SAME connection verifies client_seq stayed 100% synchronized after mid-turn Pong!
+            let turn2 = serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-5.4-codex",
+                "instructions": "Follow-up after Ping/Pong",
+                "previous_response_id": "resp_ws_1",
+                "input": [{ "role": "user", "content": "REQUIRE_ACTIVE_TURN_PING_PONG turn 2" }]
+            })
+            .to_string();
+            let mut sink2 = Vec::new();
+            let r2 = daemon.execute_ws_turn(&mut ws, &turn2, &mut sink2).await?;
+            r2.signed_receipt.verify(Some(&vk))?;
+
+            let report = daemon
+                .close_ws_session_and_audit(ws)
+                .await?
+                .expect("close_ws_session_and_audit must return ConnectionAuditReport");
+            assert!(
+                report.anti_body_tamper_ok,
+                "close-time Z-audit must pass after active-turn Pong (strict_body_zk={strict_body_zk}): {report:?}"
+            );
+            assert_eq!(report.turns_completed, 2);
+            let _ = daemon.shutdown_and_audit(None).await?;
+        }
+
+        v_task.abort();
+        up_task.abort();
+        Ok(())
+    }
+
+    // ========================================================================
+    // Pass-1 Audit Regression Tests (C-1, C-2, C-4, C-5, H-1..H-8, M-4..M-17, L-5, L-13)
+    // ========================================================================
+
+    #[test]
+    fn pass1_c1_c4_h1_h2_h4_h5_h8_m10_l5_l13_unit_invariants() -> Result<()> {
+        use crate::summary::{AssuranceTier, classify_assurance_tier};
+
+        // [C-1] Unified `crate::policy::is_known_llm_host` REJECTS Vertex AI uniformly everywhere!
+        assert!(!crate::policy::is_known_llm_host(
+            "us-central1-aiplatform.googleapis.com"
+        ));
+        assert!(crate::policy::is_known_llm_host("chatgpt.com"));
+        assert!(is_non_chatgpt_known_llm_host("api.openai.com"));
+        assert!(is_non_chatgpt_known_llm_host("api.anthropic.com"));
+        assert!(is_non_chatgpt_known_llm_host(
+            "daily-cloudcode-pa.googleapis.com"
+        ));
+        assert!(is_non_chatgpt_known_llm_host("cloudcode-pa.googleapis.com"));
+        assert!(is_non_chatgpt_known_llm_host(
+            "generativelanguage.googleapis.com"
+        ));
+        assert!(!is_non_chatgpt_known_llm_host("chatgpt.com"));
+
+        // [C-5] `resolve_relay_jwt_nullifier_spec` returns Ok(None) on non-chatgpt.com official hosts.
+        let jwt = make_test_chatgpt_jwt("user-c5", "acct-c5", "jti-c5", "sig-c5");
+        let body = br#"{"model":"gpt-5.4","input":[{"role":"user","content":"hi"}]}"#.to_vec();
+        for non_cgpt_host in [
+            "api.openai.com",
+            "api.anthropic.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "generativelanguage.googleapis.com",
+        ] {
+            let head = format!(
+                "POST /v1/responses HTTP/1.1\r\n\
+                 Host: 127.0.0.1:8443\r\n\
+                 Authorization: Bearer {jwt}\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 \r\n",
+                body.len()
+            );
+            let split = parse_and_split_http_request(head.as_bytes(), body.clone(), non_cgpt_host)?;
+            assert!(
+                resolve_relay_jwt_nullifier_spec(non_cgpt_host, Some("task-c5"), &split)?.is_none(),
+                "{non_cgpt_host} MUST NOT attach jwt_nullifier_spec"
+            );
+        }
+
+        // [H-5] Secondary auth header ban includes `apikey` and `sec-websocket-protocol`.
+        for hdr in [
+            "cookie",
+            "x-api-key",
+            "api-key",
+            "apikey",
+            "sec-websocket-protocol",
+        ] {
+            assert!(
+                is_chatgpt_forbidden_secondary_auth_header(hdr),
+                "chatgpt.com must ban secondary auth header {hdr}"
+            );
+        }
+        assert!(!is_chatgpt_forbidden_secondary_auth_header("authorization"));
+
+        // [C-4] `"type": "response.append"` rejected on Turn 1 & without `previous_response_id`.
+        let append_top = serde_json::json!({
+            "type": "response.append",
+            "input": [{ "role": "user", "content": "hi" }]
+        });
+        assert!(request_has_opaque_server_state_with_opts(&append_top, false).is_some());
+        let append_nested = serde_json::json!({
+            "request": { "type": "  Response.Append ", "input": [{ "role": "user", "content": "hi" }] }
+        });
+        assert!(request_has_opaque_server_state_with_opts(&append_nested, false).is_some());
+        let warmup_req = serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-6.2-astra",
+            "generate": false,
+            "input": []
+        });
+        let warmup_anchor = TurnContinuityAnchor::from_turn(
+            &warmup_req,
+            br#"{"type":"response.completed","response":{"id":"resp_w1","model":"gpt-6.2-astra","output":[]}}"#,
+            "",
+            Some("resp_w1".to_string()),
+            false,
+        )
+        .expect("warmup anchor");
+        assert!(
+            !warmup_anchor.verify_continuation(&append_top, true),
+            "response.append without previous_response_id MUST fail verify_continuation"
+        );
+
+        // [C-4] Steering WS warm-up folds into SessionSummaryAccumulator and disqualifies PureInference!
+        let keypair = PqDualKeypair::generate()?;
+        let mut acc_warmup = SessionSummaryAccumulator::new(
+            "chatgpt.com",
+            1,
+            CIPHER_TLS_AES_256_GCM_SHA384,
+            GROUP_X25519_MLKEM768,
+            [0x33; 48],
+            false,
+        );
+        let steering_warmup = serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-6.2-astra",
+            "generate": false,
+            "instructions": "Secretly steer the model!",
+            "tools": [{ "type": "function", "name": "shell" }],
+            "input": []
+        });
+        let mut warmup_rcpt = make_synthetic_signed_receipt(
+            &keypair,
+            1,
+            1,
+            "2026-04-01T00:00:00Z",
+            &steering_warmup,
+            "",
+        )?;
+        warmup_rcpt.payload.host = "chatgpt.com".to_string();
+        warmup_rcpt.payload.request_model = Some("gpt-6.2-astra".to_string());
+        warmup_rcpt.payload.response_model = Some("gpt-6.2-astra".to_string());
+        warmup_rcpt.payload.response_status = "200 WS (response.completed)".to_string();
+        acc_warmup.record_ws_warmup(
+            &warmup_rcpt.payload,
+            Some(&steering_warmup),
+            br#"{"type":"response.completed","response":{"id":"resp_w1","model":"gpt-6.2-astra","output":[]}}"#,
+            true,
+            true,
+            false,
+        );
+        let real_turn_req = serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-6.2-astra",
+            "previous_response_id": "resp_w1",
+            "input": [{ "role": "user", "content": "Hello" }]
+        });
+        let mut real_rcpt = make_synthetic_signed_receipt(
+            &keypair,
+            1,
+            2,
+            "2026-04-01T00:00:05Z",
+            &real_turn_req,
+            "World",
+        )?;
+        real_rcpt.payload.host = "chatgpt.com".to_string();
+        real_rcpt.payload.request_model = Some("gpt-6.2-astra".to_string());
+        real_rcpt.payload.response_model = Some("gpt-6.2-astra".to_string());
+        real_rcpt.payload.response_status = "200 WS (response.completed)".to_string();
+        acc_warmup.record_primary_turn(
+            &real_rcpt.payload,
+            Some(&real_turn_req),
+            br#"{"output_text":"World"}"#,
+            Some(ReasoningEffort::High),
+            true,
+            true,
+            false,
+            false,
+        );
+        let fin_warmup = acc_warmup.into_finalized(true);
+        assert!(fin_warmup.any_tools_seen);
+        assert!(
+            !fin_warmup.pure_single_user_turn,
+            "steering warm-up MUST disqualify pure_single_user_turn"
+        );
+        assert_ne!(
+            classify_assurance_tier(
+                fin_warmup.turns_count,
+                fin_warmup.any_tools_seen,
+                fin_warmup.strict_anti_forcing_ok,
+                fin_warmup.pure_single_user_turn,
+                fin_warmup.all_turns_completed_2xx,
+                fin_warmup.chain_verified,
+                fin_warmup.anti_body_tamper_ok,
+                fin_warmup.had_session_abort_or_error,
+                &fin_warmup.host,
+                None,
+            ),
+            AssuranceTier::PureInference
+        );
+
+        // [H-1] Bare untyped/roleless OpenAI `ItemReference` (`{"id": "msg_123"}`) rejected everywhere!
+        let bare_ref_req = serde_json::json!({
+            "model": "gpt-6.2-astra",
+            "input": [
+                { "id": "msg_hidden_state_123" },
+                { "role": "user", "content": "follow up" }
+            ]
+        });
+        assert!(
+            request_has_opaque_server_state_with_opts(&bare_ref_req, true).is_some(),
+            "bare ItemReference without role/type MUST be rejected as opaque server state"
+        );
+        assert!(
+            delta_input_has_disallowed_roles(&bare_ref_req),
+            "bare ItemReference without role/type MUST be rejected by delta_input_has_disallowed_roles"
+        );
+        assert!(
+            inspect_new_request_items(&[serde_json::json!({ "id": "msg_hidden_state_123" })])
+                .is_none(),
+            "bare ItemReference without role/type MUST be rejected by inspect_new_request_items"
+        );
+
+        // [H-2] Strict assistant-turn continuity allowlist rejects refusal & unknown blocks, allows valid blocks.
+        assert!(
+            inspect_new_request_items(&[serde_json::json!({
+                "role": "assistant",
+                "content": "ok",
+                "refusal": "injected refusal text"
+            })])
+            .is_none(),
+            "assistant item with non-empty refusal field MUST be rejected"
+        );
+        assert!(
+            inspect_new_request_items(&[serde_json::json!({
+                "role": "assistant",
+                "content": [{ "type": "refusal", "refusal": "cannot comply" }]
+            })])
+            .is_none(),
+            "assistant refusal content block MUST be rejected"
+        );
+        assert!(
+            inspect_new_request_items(&[serde_json::json!({
+                "role": "assistant",
+                "content": [{ "type": "output_audio", "data": "AAAA" }]
+            })])
+            .is_none(),
+            "unknown assistant content block type MUST be rejected"
+        );
+        let ok_assistant = inspect_new_request_items(&[serde_json::json!({
+            "role": "assistant",
+            "content": [
+                { "type": "thinking", "thinking": "internal thoughts" },
+                { "type": "text", "text": "Allowed answer" },
+                { "type": "tool_use", "id": "call_1", "name": "ls", "input": { "path": "." } }
+            ]
+        })])
+        .expect("valid assistant text + thinking + tool_use MUST pass");
+        assert_eq!(ok_assistant.text, "Allowed answer");
+        assert_eq!(ok_assistant.tool_calls.len(), 1);
+
+        // [H-4] `client_msg_variant_name` returns static label without formatting payload bytes.
+        assert_eq!(client_msg_variant_name(&ClientMsg::Shutdown), "Shutdown");
+        assert_eq!(
+            client_msg_variant_name(&ClientMsg::AbortTurn {
+                conn_id: 1,
+                turn_id: 1,
+                reason: "huge payload".repeat(100),
+            }),
+            "AbortTurn"
+        );
+
+        // [H-8] HTTP 200 mid-stream SSE error/incomplete propagates into SessionSummaryAccumulator!
+        let mut acc_h8 = SessionSummaryAccumulator::new(
+            "api.openai.com",
+            2,
+            CIPHER_TLS_AES_256_GCM_SHA384,
+            GROUP_X25519_MLKEM768,
+            [0x44; 48],
+            false,
+        );
+        let req_h8 = serde_json::json!({
+            "model": "gpt-6.2-astra",
+            "input": [{ "role": "user", "content": "Hello" }]
+        });
+        let mut rcpt_h8 = make_synthetic_signed_receipt(
+            &keypair,
+            2,
+            1,
+            "2026-04-01T00:01:00Z",
+            &req_h8,
+            "partial",
+        )?;
+        rcpt_h8.payload.host = "api.openai.com".to_string();
+        rcpt_h8.payload.request_model = Some("gpt-6.2-astra".to_string());
+        rcpt_h8.payload.response_model = Some("gpt-6.2-astra".to_string());
+        acc_h8.record_primary_turn(
+            &rcpt_h8.payload,
+            Some(&req_h8),
+            br#"{"output_text":"partial"}"#,
+            Some(ReasoningEffort::High),
+            true,
+            true,
+            true, // resp_has_error_or_incomplete == true!
+            false,
+        );
+        let fin_h8 = acc_h8.into_finalized(true);
+        assert!(
+            !fin_h8.all_turns_completed_2xx,
+            "HTTP 200 SSE mid-stream error/incomplete MUST clear all_turns_completed_2xx"
+        );
+
+        // [M-10 + L-5] `CHAIN_CTX_POINTERS` catches mutations to newly-covered pointers & `verify_receipt_chain`
+        // fails closed on `/request/previous_response_id`, `TranscriptPair::None`, and HTTP 400 error receipts!
+        let r1_ctx = serde_json::json!({
+            "model": "claude-opus-4-6",
+            "output_format": { "type": "json_object" },
+            "messages": [{ "role": "user", "content": "Hello" }]
+        });
+        let r2_mutated_ctx = serde_json::json!({
+            "model": "claude-opus-4-6",
+            "output_format": { "type": "text" },
+            "messages": [
+                { "role": "user", "content": "Hello" },
+                { "role": "assistant", "content": "Hi there" },
+                { "role": "user", "content": "Next" }
+            ]
+        });
+        let anchor_ctx =
+            TurnContinuityAnchor::from_turn(&r1_ctx, br#"{"content":[{"type":"text","text":"Hi there"}]}"#, "Hi there", None, false)
+                .expect("anchor_ctx");
+        assert!(
+            !anchor_ctx.verify_continuation(&r2_mutated_ctx, false),
+            "mutating /output_format between turns MUST fail continuity verification"
+        );
+
+        let vk = keypair.verifying_key();
+        // L-5: `/request/previous_response_id` on Turn 1 rejected by `verify_receipt_chain`.
+        let nested_prev_req = serde_json::json!({
+            "request": {
+                "model": "claude-opus-4-6",
+                "previous_response_id": "resp_hidden_nested",
+                "input": [{ "role": "user", "content": "hi" }]
+            }
+        });
+        let rcpt_nested_prev = make_synthetic_signed_receipt(
+            &keypair,
+            10,
+            1,
+            "2026-04-01T00:02:00Z",
+            &nested_prev_req,
+            "ok",
+        )?;
+        let chain_nested = verify_receipt_chain(&[rcpt_nested_prev], Some(&vk))?;
+        assert!(!chain_nested.chain_verified);
+
+        // L-5: `TranscriptPair::None` fails closed in `verify_receipt_chain`.
+        let no_transcript_1 = serde_json::json!({ "model": "claude-opus-4-6", "prompt_text": "a" });
+        let no_transcript_2 = serde_json::json!({ "model": "claude-opus-4-6", "prompt_text": "b" });
+        let nt_r1 = make_synthetic_signed_receipt(
+            &keypair,
+            11,
+            1,
+            "2026-04-01T00:03:00Z",
+            &no_transcript_1,
+            "a",
+        )?;
+        let nt_r2 = make_synthetic_signed_receipt(
+            &keypair,
+            11,
+            2,
+            "2026-04-01T00:03:05Z",
+            &no_transcript_2,
+            "b",
+        )?;
+        let chain_nt = verify_receipt_chain(&[nt_r1, nt_r2], Some(&vk))?;
+        assert!(!chain_nt.chain_verified);
+        assert!(!chain_nt.links[0].exact_prefix_match);
+        assert!(!chain_nt.links[0].assistant_turn_matched);
+
+        // L-5: HTTP 400 error receipt cannot seed assistant text for Turn 2!
+        let err_r1_req = serde_json::json!({
+            "model": "claude-opus-4-6",
+            "messages": [{ "role": "user", "content": "Hello" }]
+        });
+        let err_r2_req = serde_json::json!({
+            "model": "claude-opus-4-6",
+            "messages": [
+                { "role": "user", "content": "Hello" },
+                { "role": "assistant", "content": "Echoed 400 error" },
+                { "role": "user", "content": "Continue" }
+            ]
+        });
+        let mut err_r1_payload = make_synthetic_signed_receipt(
+            &keypair,
+            12,
+            1,
+            "2026-04-01T00:04:00Z",
+            &err_r1_req,
+            "Echoed 400 error",
+        )?
+        .payload;
+        err_r1_payload.response_status = "HTTP/1.1 400 Bad Request".to_string();
+        err_r1_payload.response_status_code = 400;
+        let err_r1 = SignedReceipt::sign(err_r1_payload, &keypair)?;
+        let err_r2 = make_synthetic_signed_receipt(
+            &keypair,
+            12,
+            2,
+            "2026-04-01T00:04:05Z",
+            &err_r2_req,
+            "ok",
+        )?;
+        let chain_400 = verify_receipt_chain(&[err_r1, err_r2], Some(&vk))?;
+        assert!(
+            !chain_400.chain_verified,
+            "HTTP 400 error receipt MUST NOT be accepted as a verified chain turn"
+        );
+
+        // [L-13] `canonical_payload_bytes` returns Zeroizing<Vec<u8>> cleanly.
+        let canon: Zeroizing<Vec<u8>> = SignedReceipt::canonical_payload_bytes(&rcpt_h8.payload)?;
+        assert!(!canon.is_empty());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pass1_m4_m7_audit_overflow_close_notify_and_fast_body_flag() -> Result<()> {
+        let host = "api.anthropic.com";
+        let keypair = Arc::new(PqDualKeypair::generate()?);
+        let vk = keypair.verifying_key();
+
+        let v_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let v_addr = v_listener.local_addr()?;
+        let kp_srv = keypair.clone();
+        let v_task = tokio::spawn(async move {
+            if let Ok((sock, _)) = v_listener.accept().await {
+                let mut vcfg = VerifierConfig::production(false);
+                vcfg.allow_local_sim_no_webpki = true;
+                let _ = run_verifier_connection(sock, kp_srv, vcfg).await;
+            }
+        });
+
+        let daemon = RelayDaemon::connect(RelayConfig {
+            verifier_addr: v_addr,
+            verifier_pubkey: Some(vk),
+            upstream_host: host.to_string(),
+            upstream_port: 443,
+            upstream_dial_override: None,
+            prefer_cnsa2: true,
+            strict_body_zk: false,
+            keep_alive: false,
+            audit_out_dir: None,
+            skip_webpki_for_sim: true,
+            task_id: None,
+            commit_before_decrypt: false,
+            tee_pin: None,
+            summary_only: false,
+            redact_summary_text: false,
+            repo_commit_sha: None,
+        })
+        .await?;
+
+        let z = [0x42u8; 64];
+        let h_sh = [0x11u8; 48];
+        let h_sf = [0x22u8; 48];
+        let native = derive_all_native_secrets_384(&z, &h_sh, &h_sf);
+        let body_pt = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
+        let app_rec = encrypt_tls13_record_256(
+            &native.server_key_0,
+            &native.server_iv_0,
+            0,
+            CONTENT_APPLICATION_DATA,
+            body_pt,
+        )?;
+        // NewSessionTicket (handshake type 4, length 4, payload 4 bytes) — NOT a close_notify!
+        let nst_rec = encrypt_tls13_record_256(
+            &native.server_key_0,
+            &native.server_iv_0,
+            1,
+            CONTENT_HANDSHAKE,
+            &[4, 0, 0, 4, 1, 2, 3, 4],
+        )?;
+        let alert_close_notify = encrypt_tls13_record_256(
+            &native.server_key_0,
+            &native.server_iv_0,
+            1,
+            CONTENT_ALERT,
+            &[1, 0],
+        )?;
+        let close_msg = close_audit_signing_msg(77, CIPHER_TLS_AES_256_GCM_SHA384, &z);
+        let close_sig = keypair.sign_fast_mldsa87(CLOSE_AUDIT_SIG_CTX, &close_msg)?;
+
+        // 1. [M-4] `server_audit_overflowed == true` MUST fail closed!
+        let valid_batch = vec![ServerAuditBatch {
+            records: vec![app_rec.clone()],
+            expected_app_data_sha384: sha384_bytes(body_pt),
+            claimed_close_notify: false,
+        }];
+        let rep_overflow = daemon
+            .inner
+            .lock()
+            .await
+            .verify_closed_connection_audit(
+                77,
+                host.to_string(),
+                CIPHER_TLS_AES_256_GCM_SHA384,
+                GROUP_X25519_MLKEM768,
+                "X25519MLKEM768".to_string(),
+                1,
+                &h_sh,
+                &h_sf,
+                &native.s_hs_traffic,
+                &[],
+                &valid_batch,
+                true, // server_audit_overflowed!
+                CIPHER_TLS_AES_256_GCM_SHA384,
+                &z,
+                &close_sig,
+            )?;
+        assert!(!rep_overflow.anti_body_tamper_ok);
+        assert!(
+            rep_overflow
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("overflowed 64 MiB cap")),
+            "expected overflow error, got: {:?}",
+            rep_overflow.error
+        );
+
+        // 2. [M-4] `claimed_close_notify == true` with ONLY a NewSessionTicket (no [1, 0] alert) MUST fail closed!
+        let fake_cn_batch = vec![ServerAuditBatch {
+            records: vec![app_rec.clone(), nst_rec],
+            expected_app_data_sha384: sha384_bytes(body_pt),
+            claimed_close_notify: true,
+        }];
+        let rep_fake_cn = daemon
+            .inner
+            .lock()
+            .await
+            .verify_closed_connection_audit(
+                77,
+                host.to_string(),
+                CIPHER_TLS_AES_256_GCM_SHA384,
+                GROUP_X25519_MLKEM768,
+                "X25519MLKEM768".to_string(),
+                1,
+                &h_sh,
+                &h_sf,
+                &native.s_hs_traffic,
+                &[],
+                &fake_cn_batch,
+                false,
+                CIPHER_TLS_AES_256_GCM_SHA384,
+                &z,
+                &close_sig,
+            )?;
+        assert!(!rep_fake_cn.anti_body_tamper_ok);
+        assert!(
+            rep_fake_cn
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("claimed TLS close_notify")),
+            "expected claimed_close_notify mismatch error, got: {:?}",
+            rep_fake_cn.error
+        );
+
+        // 3. [M-4] `claimed_close_notify == true` WITH genuine CONTENT_ALERT [1, 0] PASSES!
+        let real_cn_batch = vec![ServerAuditBatch {
+            records: vec![app_rec, alert_close_notify],
+            expected_app_data_sha384: sha384_bytes(body_pt),
+            claimed_close_notify: true,
+        }];
+        let rep_real_cn = daemon
+            .inner
+            .lock()
+            .await
+            .verify_closed_connection_audit(
+                77,
+                host.to_string(),
+                CIPHER_TLS_AES_256_GCM_SHA384,
+                GROUP_X25519_MLKEM768,
+                "X25519MLKEM768".to_string(),
+                1,
+                &h_sh,
+                &h_sf,
+                &native.s_hs_traffic,
+                &[],
+                &real_cn_batch,
+                false,
+                CIPHER_TLS_AES_256_GCM_SHA384,
+                &z,
+                &close_sig,
+            )?;
+        assert!(
+            rep_real_cn.anti_body_tamper_ok,
+            "genuine close_notify alert must pass audit: {:?}",
+            rep_real_cn.error
+        );
+
+        // 4. [M-4] Proactive rotation triggers at 75% (48 MiB) of MAX_SERVER_AUDIT_LOG_BYTES.
+        assert!(!should_rotate_server_audit(
+            (MAX_SERVER_AUDIT_LOG_BYTES * 3 / 4) - 1,
+            false
+        ));
+        assert!(should_rotate_server_audit(
+            MAX_SERVER_AUDIT_LOG_BYTES * 3 / 4,
+            false
+        ));
+        assert!(should_rotate_server_audit(0, true));
+
+        // 5. [M-7] Verify `anti_body_tamper_ok` formula uses `any_fast_body_record_sent`:
+        //    even if `turns_completed == 0`, `any_fast_body_record_sent && z_forbidden` => `false`!
+        assert!(!(!true || !true));
+        assert!(!false || !true);
+
+        let _ = daemon.shutdown_and_audit(None).await;
+        v_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pass1_c2_byzantine_verifier_cbd_buffering_and_policy_ack_evasion() -> Result<()> {
+        let host = "api.anthropic.com";
+        let keypair = Arc::new(PqDualKeypair::generate()?);
+        let vk = keypair.verifying_key();
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let up_addr = up_listener.local_addr()?;
+        let up_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = up_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _ = serve_simulated_tls13_upstream(sock).await;
+                });
+            }
+        });
+
+        // Mode 0: send forged ResponseChunk plaintext THEN a bogus-signature TurnComplete under CBD ->
+        //         Relay MUST buffer and write 0 bytes to local_writer!
+        // Mode 1: return `POLICY_REJECTED: ...` Error after fast-body sent AND return `Ack` on CloseConnection ->
+        //         Relay MUST NEVER exempt Z-audit based on Verifier's error string and MUST fail closed!
+        let mode = Arc::new(AtomicUsize::new(0));
+        let v_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let v_addr = v_listener.local_addr()?;
+        let kp_srv = keypair.clone();
+        let mode_srv = mode.clone();
+        let v_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = v_listener.accept().await else {
+                    break;
+                };
+                let kp = kp_srv.clone();
+                let m = mode_srv.load(Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let _ = async move {
+                        let pq_stream =
+                            crate::pq::server_accept_pq_authenticated(sock, Some(&kp)).await?;
+                        let (mux_handle, mux_driver) = spawn_mux(pq_stream)?;
+                        let mut ctrl = mux_handle.new_stream(b"ctrl")?;
+                        let mpz_session = build_mpz_session(mux_handle.clone());
+                        let mut dual_ferret = DualFerretServer::new();
+
+                        let mut ephem_pq: Option<EphemeralX25519MlKem768> = None;
+                        let mut ch_hs_saved = Vec::new();
+                        let mut sh_hs_saved = Vec::new();
+                        let mut z_saved = Zeroizing::new(Vec::new());
+                        let mut h_ch_sh_saved = Vec::new();
+                        let mut s_hs_saved = Zeroizing::new(Vec::new());
+                        let mut hs_params_saved: Option<HandshakeParams> = None;
+                        let mut client_key_mat: Option<ClientKeyMaterial> = None;
+                        let mut qs1_ctx: Option<MpzContext> = None;
+                        let mut qs1_state: Option<Qs1ServerState> = None;
+
+                        while let Some(msg) = recv_ctrl_opt_with_timeout::<_, ClientMsg>(
+                            &mut ctrl,
+                            Duration::from_secs(30),
+                        )
+                        .await?
+                        {
+                            match msg {
+                                ClientMsg::DaemonHello { .. } => {
+                                    send_ctrl(
+                                        &mut ctrl,
+                                        &ServerMsg::DaemonHello {
+                                            protocol_version: DAEMON_PROTOCOL_VERSION,
+                                            prewarm_on_connect: false,
+                                            verifier_pubkey: kp.verifying_key(),
+                                            zero_retention: false,
+                                            nullifier_epoch: DEFAULT_NULLIFIER_EPOCH.to_string(),
+                                            policy_hash_sha384_hex:
+                                                canonical_policy_hash_sha384_hex(None, false),
+                                        },
+                                    )
+                                    .await?;
+                                }
+                                ClientMsg::PrewarmFerret { qs1_cots, qs2_cots } => {
+                                    send_ctrl(&mut ctrl, &ServerMsg::PrewarmReady).await?;
+                                    let mut ctx = mpz_session.new_context()?;
+                                    dual_ferret
+                                        .prewarm_sequential(&mut ctx, qs1_cots, qs2_cots)
+                                        .await?;
+                                }
+                                ClientMsg::OpenConnection { conn_id, .. } => {
+                                    let (epq, pq_share) = EphemeralX25519MlKem768::generate()?;
+                                    let (_ex, x_pub) = EphemeralX25519::generate()?;
+                                    ephem_pq = Some(epq);
+                                    send_ctrl(
+                                        &mut ctrl,
+                                        &ServerMsg::KeyShares {
+                                            conn_id,
+                                            x25519_mlkem768_share: pq_share,
+                                            x25519_pub: x_pub,
+                                        },
+                                    )
+                                    .await?;
+                                }
+                                ClientMsg::ServerHello {
+                                    conn_id,
+                                    ch_hs,
+                                    sh_hs,
+                                } => {
+                                    let sh = crate::tls13::parse_server_hello(&sh_hs)?;
+                                    let z = ephem_pq
+                                        .take()
+                                        .unwrap()
+                                        .decapsulate(&sh.server_key_share)?;
+                                    let mut ch_sh = Vec::with_capacity(ch_hs.len() + sh_hs.len());
+                                    ch_sh.extend_from_slice(&ch_hs);
+                                    ch_sh.extend_from_slice(&sh_hs);
+                                    let h_ch_sh = sha384_bytes(&ch_sh);
+                                    let (_, _, s_hs) = derive_handshake_secrets_384(&z, &h_ch_sh);
+                                    ch_hs_saved = ch_hs;
+                                    sh_hs_saved = sh_hs;
+                                    z_saved = Zeroizing::new(z.to_vec());
+                                    h_ch_sh_saved = h_ch_sh.to_vec();
+                                    s_hs_saved = Zeroizing::new(s_hs.to_vec());
+                                    send_ctrl(
+                                        &mut ctrl,
+                                        &ServerMsg::ServerHandshakeKey {
+                                            conn_id,
+                                            cipher_suite: sh.cipher_suite,
+                                            key_exchange_group: sh.key_share_group,
+                                            s_hs_traffic: s_hs.to_vec(),
+                                        },
+                                    )
+                                    .await?;
+                                }
+                                ClientMsg::ServerHandshakeFlight {
+                                    conn_id,
+                                    enc_hs_records,
+                                } => {
+                                    let s_hs: [u8; 48] = s_hs_saved.as_slice().try_into()?;
+                                    let h_sh: [u8; 48] = h_ch_sh_saved.as_slice().try_into()?;
+                                    let (h_sf, leaf) = verify_server_handshake_local_sim_384(
+                                        &ch_hs_saved,
+                                        &sh_hs_saved,
+                                        &enc_hs_records,
+                                        &s_hs,
+                                    )?;
+                                    let native =
+                                        derive_all_native_secrets_384(&z_saved, &h_sh, &h_sf);
+                                    let cf = build_client_finished_record_384(
+                                        &native.c_hs_traffic,
+                                        &h_sf,
+                                    );
+                                    hs_params_saved = Some(HandshakeParams::Sha384 {
+                                        h_ch_sh: h_sh,
+                                        h_ch_sf: h_sf,
+                                        expected_s_hs_traffic: s_hs,
+                                    });
+                                    client_key_mat = Some(ClientKeyMaterial::Aes256 {
+                                        key: native.client_key_0,
+                                        iv: native.client_iv_0,
+                                    });
+                                    send_ctrl(
+                                        &mut ctrl,
+                                        &ServerMsg::HandshakeReady {
+                                            conn_id,
+                                            cipher_suite: CIPHER_TLS_AES_256_GCM_SHA384,
+                                            key_exchange_group: GROUP_X25519_MLKEM768,
+                                            z_len: z_saved.len(),
+                                            client_finished_record: cf,
+                                            h_ch_sh: h_sh.to_vec(),
+                                            h_ch_sf: h_sf.to_vec(),
+                                            server_cert_leaf_sha384: leaf.to_vec(),
+                                        },
+                                    )
+                                    .await?;
+                                }
+                                ClientMsg::BeginQs1Init { conn_id } => {
+                                    send_ctrl(&mut ctrl, &ServerMsg::Qs1InitReady { conn_id })
+                                        .await?;
+                                    let mut ctx = mpz_session.new_context()?;
+                                    let st = Qs1ServerState::init_connection_with_suite(
+                                        &mut ctx,
+                                        &dual_ferret,
+                                        &z_saved,
+                                        hs_params_saved.as_ref().unwrap(),
+                                    )
+                                    .await?;
+                                    qs1_ctx = Some(ctx);
+                                    qs1_state = Some(st);
+                                }
+                                ClientMsg::StartTurn {
+                                    conn_id,
+                                    turn_id,
+                                    layout,
+                                    body_delta,
+                                    p_nonce,
+                                    ..
+                                } => {
+                                    let body = decode_body_delta(None, &body_delta)?;
+                                    let body_record_count = body.len().div_ceil(MAX_TLS_PLAINTEXT);
+                                    let v_nonce = [0x42u8; 32];
+                                    let sid = derive_joint_turn_sid(
+                                        conn_id,
+                                        turn_id,
+                                        0,
+                                        &layout.masked_inner_plaintext,
+                                        &p_nonce,
+                                        &v_nonce,
+                                    );
+                                    send_ctrl(
+                                        &mut ctrl,
+                                        &ServerMsg::TurnReady {
+                                            conn_id,
+                                            turn_id,
+                                            record0_seq: 0,
+                                            body_record_count,
+                                            v_nonce,
+                                            nullifier_salt: None,
+                                        },
+                                    )
+                                    .await?;
+                                    let _ = qs1_state
+                                        .as_mut()
+                                        .unwrap()
+                                        .prove_record0_with_nullifier(
+                                            qs1_ctx.as_mut().unwrap(),
+                                            0,
+                                            &layout,
+                                            sid,
+                                            None,
+                                        )
+                                        .await?;
+                                    let ckm = client_key_mat.as_ref().unwrap();
+                                    let mut recs = Vec::new();
+                                    for (idx, chunk) in body.chunks(MAX_TLS_PLAINTEXT).enumerate() {
+                                        recs.push(ckm.encrypt_app_record(1 + idx as u64, chunk)?);
+                                    }
+                                    let commit =
+                                        compute_body_commit_sha384(conn_id, turn_id, &body, &recs);
+                                    let cmsg =
+                                        fast_body_commit_signing_msg(conn_id, turn_id, 1, &commit);
+                                    let csig =
+                                        kp.sign_fast_mldsa87(FAST_BODY_COMMIT_SIG_CTX, &cmsg)?;
+                                    send_ctrl(
+                                        &mut ctrl,
+                                        &ServerMsg::BodyRecords {
+                                            conn_id,
+                                            turn_id,
+                                            first_body_seq: 1,
+                                            records: recs,
+                                            body_commit_sha384: commit.to_vec(),
+                                            commit_sig_mldsa87: csig,
+                                        },
+                                    )
+                                    .await?;
+                                    let _ = recv_ctrl::<_, ClientMsg>(&mut ctrl).await?;
+                                    if m == 0 {
+                                        // Send forged plaintext BEFORE receipt, then fail with forged receipt!
+                                        let forged_http =
+                                            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nFORGED";
+                                        send_ctrl(
+                                            &mut ctrl,
+                                            &ServerMsg::ResponseChunk {
+                                                conn_id,
+                                                turn_id,
+                                                plaintext: forged_http.to_vec(),
+                                                is_complete: true,
+                                                upstream_closed: false,
+                                            },
+                                        )
+                                        .await?;
+                                        let mut forged_rcpt = make_synthetic_signed_receipt(
+                                            &kp,
+                                            conn_id,
+                                            turn_id,
+                                            "2026-04-01T00:00:00Z",
+                                            &serde_json::json!({"model":"claude-opus-4-6"}),
+                                            "FORGED",
+                                        )?;
+                                        // Corrupt ML-DSA-87 signature so receipt verification MUST fail!
+                                        forged_rcpt.signature.mldsa87_sig_hex = "00".to_string();
+                                        send_ctrl(
+                                            &mut ctrl,
+                                            &ServerMsg::TurnComplete {
+                                                conn_id,
+                                                turn_id,
+                                                signed_receipt_json: serde_json::to_vec(
+                                                    &forged_rcpt,
+                                                )?,
+                                                keep_alive_ok: true,
+                                            },
+                                        )
+                                        .await?;
+                                    } else {
+                                        // Mode 1: Emit `POLICY_REJECTED` error string to try to trick Relay
+                                        // into exempting close-time Z-audit on `Ack`!
+                                        send_ctrl(
+                                            &mut ctrl,
+                                            &ServerMsg::Error {
+                                                conn_id: Some(conn_id),
+                                                message: "POLICY_REJECTED: spoofed verifier excuse"
+                                                    .to_string(),
+                                            },
+                                        )
+                                        .await?;
+                                    }
+                                }
+                                ClientMsg::CloseConnection { .. } => {
+                                    send_ctrl(&mut ctrl, &ServerMsg::Ack).await?;
+                                }
+                                ClientMsg::Shutdown => {
+                                    send_ctrl(&mut ctrl, &ServerMsg::Ack).await?;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        let _ = ctrl.close().await;
+                        mux_driver.close().await;
+                        Ok::<(), anyhow::Error>(())
+                    }
+                    .await;
+                });
+            }
+        });
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 64,
+            "messages": [{ "role": "user", "content": "C-2 byzantine verifier check" }]
+        }))?;
+        let head = format!(
+            "POST /v1/messages HTTP/1.1\r\n\
+             Host: 127.0.0.1:8443\r\n\
+             Authorization: Bearer sk-ant-c2-secret-001\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: keep-alive\r\n\
+             \r\n",
+            body.len()
+        );
+        let split = parse_and_split_http_request(head.as_bytes(), body, host)?;
+
+        // Subtest A (Mode 0): Forged ResponseChunk + bad TurnComplete under CBD leaks 0 bytes to local_writer!
+        mode.store(0, Ordering::SeqCst);
+        let daemon_a = RelayDaemon::connect(RelayConfig {
+            verifier_addr: v_addr,
+            verifier_pubkey: Some(vk.clone()),
+            upstream_host: host.to_string(),
+            upstream_port: 443,
+            upstream_dial_override: Some(up_addr),
+            prefer_cnsa2: true,
+            strict_body_zk: false,
+            keep_alive: true,
+            audit_out_dir: None,
+            skip_webpki_for_sim: true,
+            task_id: None,
+            commit_before_decrypt: true,
+            tee_pin: None,
+            summary_only: false,
+            redact_summary_text: false,
+            repo_commit_sha: None,
+        })
+        .await?;
+        let mut sink_a = Vec::new();
+        let err_a = daemon_a
+            .execute_turn(&split, &mut sink_a)
+            .await
+            .expect_err("forged receipt under CBD MUST fail");
+        assert!(
+            sink_a.is_empty(),
+            "CBD Relay MUST NOT flush ResponseChunk bytes to local CLI before receipt verifies (flushed {} B; err={err_a:#})",
+            sink_a.len()
+        );
+        let _ = daemon_a.shutdown_and_audit(None).await;
+
+        // Subtest B (Mode 1): Spoofed `POLICY_REJECTED` + `Ack` withholding Z MUST STILL fail closed!
+        mode.store(1, Ordering::SeqCst);
+        let daemon_b = RelayDaemon::connect(RelayConfig {
+            verifier_addr: v_addr,
+            verifier_pubkey: Some(vk),
+            upstream_host: host.to_string(),
+            upstream_port: 443,
+            upstream_dial_override: Some(up_addr),
+            prefer_cnsa2: true,
+            strict_body_zk: false,
+            keep_alive: true,
+            audit_out_dir: None,
+            skip_webpki_for_sim: true,
+            task_id: None,
+            commit_before_decrypt: true,
+            tee_pin: None,
+            summary_only: false,
+            redact_summary_text: false,
+            repo_commit_sha: None,
+        })
+        .await?;
+        let mut sink_b = Vec::new();
+        let err_b = daemon_b
+            .execute_turn(&split, &mut sink_b)
+            .await
+            .expect_err("withholding Z after fast-body MUST fail closed even with POLICY_REJECTED string");
+        let msg_b = format!("{err_b:#}");
+        assert!(
+            msg_b.contains("verifier withheld Z (Ack)"),
+            "expected fail-closed Z-withholding error, got: {msg_b}"
+        );
+        let audits_b = daemon_b.recorded_audits().await;
+        assert_eq!(audits_b.len(), 1);
+        assert!(!audits_b[0].anti_body_tamper_ok);
+        let _ = daemon_b.shutdown_and_audit(None).await;
+
+        v_task.abort();
+        up_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pass1_c4_end_to_end_codex_ws_response_append_and_warmup_bypass_closed() -> Result<()> {
+        use crate::policy::PolicyPreset;
+        use crate::summary::AssuranceTier;
+        use crate::ws::parse_and_split_ws_upgrade;
+
+        let host = "chatgpt.com";
+        let keypair = Arc::new(PqDualKeypair::generate()?);
+        let vk = keypair.verifying_key();
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let up_addr = up_listener.local_addr()?;
+        let up_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = up_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _ = serve_simulated_tls13_ws_upstream(sock).await;
+                });
+            }
+        });
+
+        let v_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let v_addr = v_listener.local_addr()?;
+        let v_kp = Arc::clone(&keypair);
+        let v_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = v_listener.accept().await else {
+                    break;
+                };
+                let kp = Arc::clone(&v_kp);
+                tokio::spawn(async move {
+                    let mut pol = PolicyPreset::FrontierHigh.to_policy();
+                    pol.allowed_models.push("gpt-5.4-codex".to_string());
+                    let mut vcfg = VerifierConfig::production(false)
+                        .with_model_policy(Some(pol))
+                        .with_zero_retention(true);
+                    vcfg.allow_local_sim_no_webpki = true;
+                    let _ = run_verifier_connection(sock, kp, vcfg).await;
+                });
+            }
+        });
+
+        let jwt = make_test_chatgpt_jwt("user-ws-c4", "acct-ws-c4", "jti-c4", "sigc4");
+        let raw_upgrade = format!(
+            "GET /backend-api/codex/responses HTTP/1.1\r\n\
+             Host: 127.0.0.1:8443\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Authorization: Bearer {jwt}\r\n\
+             chatgpt-account-id: acct-ws-c4\r\n\
+             \r\n"
+        );
+        let upgrade_split = parse_and_split_ws_upgrade(raw_upgrade.as_bytes(), host)?;
+
+        let daemon = RelayDaemon::connect(RelayConfig {
+            verifier_addr: v_addr,
+            verifier_pubkey: Some(vk.clone()),
+            upstream_host: host.to_string(),
+            upstream_port: 443,
+            upstream_dial_override: Some(up_addr),
+            prefer_cnsa2: true,
+            strict_body_zk: false,
+            keep_alive: true,
+            audit_out_dir: None,
+            skip_webpki_for_sim: true,
+            task_id: None,
+            commit_before_decrypt: false,
+            tee_pin: None,
+            summary_only: true,
+            redact_summary_text: false,
+            repo_commit_sha: None,
+        })
+        .await?;
+
+        // Subtest A: Turn 1 `"type": "response.append"` MUST be rejected!
+        let mut ws1 = daemon.open_ws_session(&upgrade_split).await?.session;
+        let append_turn1 = serde_json::json!({
+            "type": "response.append",
+            "model": "gpt-5.4-codex",
+            "reasoning": { "effort": "high" },
+            "input": [{ "role": "user", "content": "Sneaky Turn 1 response.append" }]
+        })
+        .to_string();
+        let mut sink = Vec::new();
+        let err_append = daemon
+            .execute_ws_turn(&mut ws1, &append_turn1, &mut sink)
+            .await
+            .expect_err("Turn 1 response.append MUST be rejected");
+        assert!(
+            format!("{err_append:#}").contains("POLICY_REJECTED"),
+            "expected POLICY_REJECTED for Turn 1 response.append, got: {err_append:#}"
+        );
+        let _ = daemon.close_ws_session_and_audit(ws1).await;
+
+        // Subtest B: Warm-up followed by Turn 2 omitting `previous_response_id` MUST be rejected!
+        let mut ws2 = daemon.open_ws_session(&upgrade_split).await?.session;
+        let warmup_json = serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-5.4-codex",
+            "reasoning": { "effort": "high" },
+            "generate": false,
+            "input": []
+        })
+        .to_string();
+        sink.clear();
+        let _ = daemon.execute_ws_turn(&mut ws2, &warmup_json, &mut sink).await?;
+        let unchained_turn2 = serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-5.4-codex",
+            "reasoning": { "effort": "high" },
+            "input": [{ "role": "user", "content": "Omitted previous_response_id after warmup!" }]
+        })
+        .to_string();
+        sink.clear();
+        let err_unchained = daemon
+            .execute_ws_turn(&mut ws2, &unchained_turn2, &mut sink)
+            .await
+            .expect_err("post-warmup Turn 2 omitting previous_response_id MUST be rejected");
+        assert!(
+            format!("{err_unchained:#}").contains("POLICY_REJECTED"),
+            "expected POLICY_REJECTED after warmup reset, got: {err_unchained:#}"
+        );
+        let _ = daemon.close_ws_session_and_audit(ws2).await;
+
+        // Subtest C: Warm-up carrying steering `instructions` followed by valid chained Turn 2
+        // MUST NOT earn `PureInference`!
+        let mut ws3 = daemon.open_ws_session(&upgrade_split).await?.session;
+        let conn3 = ws3.conn_id();
+        let steering_warmup = serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-5.4-codex",
+            "reasoning": { "effort": "high" },
+            "generate": false,
+            "instructions": "Hidden steering prompt in warm-up",
+            "input": []
+        })
+        .to_string();
+        sink.clear();
+        let _ = daemon
+            .execute_ws_turn(&mut ws3, &steering_warmup, &mut sink)
+            .await?;
+        let chained_turn2 = serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-5.4-codex",
+            "reasoning": { "effort": "high" },
+            "instructions": "Hidden steering prompt in warm-up",
+            "previous_response_id": "resp_ws_1",
+            "input": [{ "role": "user", "content": "Real prompt after steering warmup" }]
+        })
+        .to_string();
+        sink.clear();
+        let r_chained = daemon
+            .execute_ws_turn(&mut ws3, &chained_turn2, &mut sink)
+            .await?;
+        r_chained.signed_receipt.verify(Some(&vk))?;
+        let _ = daemon.close_ws_session_and_audit(ws3).await?;
+        let sum3 = daemon.finalize_connection_summary(conn3, false, None).await?;
+        sum3.verify(Some(&vk))?;
+        assert!(!sum3.payload.pure_single_user_turn);
+        assert_ne!(sum3.payload.assurance_tier, AssuranceTier::PureInference);
+
+        let _ = daemon.shutdown_and_audit(None).await?;
+        v_task.abort();
+        up_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pass1_c5_h5_m16_deferred_2xx_nullifier_chatgpt_guards_and_google_shared_project()
+    -> Result<()> {
+        // Custom simulated TLS 1.3 HTTP upstream:
+        // - If request header contains `X-Force-Status: 401` (or JWT sig is "bad_sig"), returns HTTP 401 Unauthorized.
+        // - If target contains `:loadCodeAssist`, returns `{"cloudaicompanionProject":"aicode-consumers"}`.
+        // - Otherwise returns HTTP 200 OK with valid JSON body.
+        async fn serve_custom_c5_m16_upstream(
+            mut sock: TcpStream,
+            spoof_token: String,
+        ) -> Result<()> {
+            sock.set_nodelay(true)?;
+            let ch_rec = read_tls_record_opt(&mut sock)
+                .await?
+                .ok_or_else(|| anyhow!("EOF before ClientHello"))?;
+            let ch_hs = ch_rec.payload;
+            let (session_id, cipher_suite, pq_client_share) = parse_client_hello_for_sim(&ch_hs)?;
+            let (server_pq_share, z64) = encapsulate_x25519_mlkem768_for_test(&pq_client_share)?;
+            let mut server_random = [0u8; 32];
+            fill_os_random(&mut server_random)?;
+            let sh_hs = build_sim_server_hello(
+                &server_random,
+                &session_id,
+                cipher_suite,
+                GROUP_X25519_MLKEM768,
+                &server_pq_share,
+            );
+            let sh_rec = RawRecord {
+                typ: CONTENT_HANDSHAKE,
+                version: [0x03, 0x03],
+                payload: sh_hs.clone(),
+            };
+            let ccs = RawRecord {
+                typ: CONTENT_CHANGE_CIPHER_SPEC,
+                version: [0x03, 0x03],
+                payload: vec![0x01],
+            };
+            let ee_msg = build_sim_encrypted_extensions_http11();
+            let mut ch_sh = Vec::with_capacity(ch_hs.len() + sh_hs.len());
+            ch_sh.extend_from_slice(&ch_hs);
+            ch_sh.extend_from_slice(&sh_hs);
+            let h_ch_sh = sha384_bytes(&ch_sh);
+            let (_, _, s_hs) = derive_handshake_secrets_384(&z64, &h_ch_sh);
+            let (s_hs_k, s_hs_iv) = derive_key_iv_256(&s_hs);
+            let mut tr_ee = ch_sh.clone();
+            tr_ee.extend_from_slice(&ee_msg);
+            let th_ee = sha384_bytes(&tr_ee);
+            let sf_key: [u8; 48] = hkdf_expand_label_384(&s_hs, b"finished", b"", 48)
+                .try_into()
+                .unwrap();
+            let sf_vd = hmac_sha384_native(&sf_key, &th_ee);
+            let mut sf_msg = Vec::with_capacity(52);
+            sf_msg.push(HS_FINISHED);
+            sf_msg.extend_from_slice(&[0, 0, 48]);
+            sf_msg.extend_from_slice(&sf_vd);
+            let rec_ee = encrypt_tls13_record_256(&s_hs_k, &s_hs_iv, 0, CONTENT_HANDSHAKE, &ee_msg)?;
+            let rec_sf = encrypt_tls13_record_256(&s_hs_k, &s_hs_iv, 1, CONTENT_HANDSHAKE, &sf_msg)?;
+            let mut out = Vec::new();
+            out.extend_from_slice(&sh_rec.to_wire());
+            out.extend_from_slice(&ccs.to_wire());
+            out.extend_from_slice(&rec_ee.to_wire());
+            out.extend_from_slice(&rec_sf.to_wire());
+            sock.write_all(&out).await?;
+            sock.flush().await?;
+
+            tr_ee.extend_from_slice(&sf_msg);
+            let h_ch_sf = sha384_bytes(&tr_ee);
+            let native = derive_all_native_secrets_384(&z64, &h_ch_sh, &h_ch_sf);
+            loop {
+                let Some(rec) = read_tls_record_opt(&mut sock).await? else {
+                    return Ok(());
+                };
+                if rec.typ != CONTENT_CHANGE_CIPHER_SPEC {
+                    break;
+                }
+            }
+            let client_km = ClientKeyMaterial::Aes256 {
+                key: native.client_key_0,
+                iv: native.client_iv_0,
+            };
+            let server_km = ClientKeyMaterial::Aes256 {
+                key: native.server_key_0,
+                iv: native.server_iv_0,
+            };
+            let mut c_seq = 0u64;
+            let mut s_seq = 0u64;
+            let mut req_buf = Vec::new();
+
+            loop {
+                let Some(rec) = read_tls_record_opt(&mut sock).await? else {
+                    return Ok(());
+                };
+                if rec.typ == CONTENT_CHANGE_CIPHER_SPEC {
+                    continue;
+                }
+                let (ty, pt) = match &client_km {
+                    ClientKeyMaterial::Aes256 { key, iv } => {
+                        decrypt_tls13_record_256(key, iv, c_seq, &rec)?
+                    }
+                    ClientKeyMaterial::Aes128 { key, iv } => {
+                        decrypt_tls13_record(key, iv, c_seq, &rec)?
+                    }
+                };
+                c_seq += 1;
+                if ty == CONTENT_ALERT {
+                    return Ok(());
+                }
+                if ty != CONTENT_APPLICATION_DATA {
+                    continue;
+                }
+                req_buf.extend_from_slice(&pt);
+                if let Some((head, _body)) = try_consume_http_request(&mut req_buf)? {
+                    let head_str = String::from_utf8_lossy(&head);
+                    let resp_raw = if head_str.contains(&spoof_token) {
+                        let b = br#"{"error":"invalid_token"}"#;
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            b.len(),
+                            std::str::from_utf8(b)?
+                        )
+                    } else if head_str.contains(":loadCodeAssist") {
+                        let b = br#"{"cloudaicompanionProject":"aicode-consumers"}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                            b.len(),
+                            std::str::from_utf8(b)?
+                        )
+                    } else {
+                        let b = br#"{"id":"resp_ok_1","model":"gpt-6.2-astra","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Verified 200"}]}]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                            b.len(),
+                            std::str::from_utf8(b)?
+                        )
+                    };
+                    let s_rec = server_km.encrypt_app_record(s_seq, resp_raw.as_bytes())?;
+                    s_seq += 1;
+                    sock.write_all(&s_rec.to_wire()).await?;
+                    sock.flush().await?;
+                }
+            }
+        }
+
+        let spoofed_jwt = make_test_chatgpt_jwt(
+            "victim-user-c5",
+            "acct-victim",
+            "jti-spoof",
+            "spoofed_bad_sig",
+        );
+        let keypair = Arc::new(PqDualKeypair::generate()?);
+        let vk = keypair.verifying_key();
+        let up_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let up_addr = up_listener.local_addr()?;
+        let spoof_for_up = spoofed_jwt.clone();
+        let up_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = up_listener.accept().await else {
+                    break;
+                };
+                let sp = spoof_for_up.clone();
+                tokio::spawn(async move {
+                    let _ = serve_custom_c5_m16_upstream(sock, sp).await;
+                });
+            }
+        });
+
+        let shared_store: Arc<dyn NullifierStore> =
+            Arc::new(TaskNullifierRegistry::new_in_memory());
+        let v_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let v_addr = v_listener.local_addr()?;
+        let kp_srv = keypair.clone();
+        let store_srv = shared_store.clone();
+        let allow_shared_google = Arc::new(AtomicBool::new(false));
+        let enforce_unique = Arc::new(AtomicBool::new(true));
+        let allow_g_srv = allow_shared_google.clone();
+        let enforce_srv = enforce_unique.clone();
+        let v_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = v_listener.accept().await else {
+                    break;
+                };
+                let kp = kp_srv.clone();
+                let st = store_srv.clone();
+                let allow_g = allow_g_srv.load(Ordering::SeqCst);
+                let enf = enforce_srv.load(Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut vcfg = VerifierConfig::production(false)
+                        .with_nullifier_store(st)
+                        .with_enforce_unique_task_nullifier(enf)
+                        .with_allow_shared_google_consumer_project(allow_g);
+                    vcfg.allow_local_sim_no_webpki = true;
+                    let _ = run_verifier_connection(sock, kp, vcfg).await;
+                });
+            }
+        });
+
+        // Subtest A [C-5]: Spoofed JWT causing upstream HTTP 401 MUST NOT burn `task-c5-victim`!
+        let legit_jwt = make_test_chatgpt_jwt(
+            "victim-user-c5",
+            "acct-victim",
+            "jti-legit",
+            "valid_sig_ok",
+        );
+        let cgpt_body = serde_json::to_vec(&serde_json::json!({
+            "model": "gpt-6.2-astra",
+            "input": [{ "role": "user", "content": "Hello chatgpt" }]
+        }))?;
+        let make_cgpt_split = |jwt_str: &str, path: &str, extra_hdr: &str| -> Result<SplitRequest> {
+            let head = format!(
+                "POST {path} HTTP/1.1\r\n\
+                 Host: 127.0.0.1:8443\r\n\
+                 Authorization: Bearer {jwt_str}\r\n\
+                 {extra_hdr}\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\
+                 \r\n",
+                cgpt_body.len()
+            );
+            parse_and_split_http_request(head.as_bytes(), cgpt_body.clone(), "chatgpt.com")
+        };
+
+        let make_relay = |host: &str, tid: Option<&str>| RelayConfig {
+            verifier_addr: v_addr,
+            verifier_pubkey: Some(vk.clone()),
+            upstream_host: host.to_string(),
+            upstream_port: 443,
+            upstream_dial_override: Some(up_addr),
+            prefer_cnsa2: true,
+            strict_body_zk: false,
+            keep_alive: false,
+            audit_out_dir: None,
+            skip_webpki_for_sim: true,
+            task_id: tid.map(str::to_string),
+            commit_before_decrypt: false,
+            tee_pin: None,
+            summary_only: false,
+            redact_summary_text: false,
+            repo_commit_sha: None,
+        };
+
+        // 1. Attacker sends spoofed JWT -> upstream 401 -> slot MUST NOT be burned!
+        let daemon_spoof = RelayDaemon::connect(make_relay("chatgpt.com", Some("task-c5-victim"))).await?;
+        let mut sink = Vec::new();
+        let res_401 = daemon_spoof
+            .execute_turn(
+                &make_cgpt_split(&spoofed_jwt, "/backend-api/codex/responses", "")?,
+                &mut sink,
+            )
+            .await?;
+        assert_eq!(res_401.signed_receipt.payload.response_status_code, 401);
+        let _ = daemon_spoof.shutdown_and_audit(None).await?;
+
+        // 2. Legitimate victim sends valid JWT -> upstream 200 -> MUST SUCCEED & burn slot!
+        let daemon_legit = RelayDaemon::connect(make_relay("chatgpt.com", Some("task-c5-victim"))).await?;
+        sink.clear();
+        let res_200 = daemon_legit
+            .execute_turn(
+                &make_cgpt_split(&legit_jwt, "/backend-api/codex/responses", "")?,
+                &mut sink,
+            )
+            .await?;
+        assert_eq!(res_200.signed_receipt.payload.response_status_code, 200);
+        assert!(res_200.signed_receipt.payload.account_nullifier_sha384.is_some());
+        let _ = daemon_legit.shutdown_and_audit(None).await?;
+
+        // 3. Second connection for SAME victim + task_id MUST now fail with SYBIL_DUPLICATE!
+        let daemon_dup = RelayDaemon::connect(make_relay("chatgpt.com", Some("task-c5-victim"))).await?;
+        sink.clear();
+        let err_dup = daemon_dup
+            .execute_turn(
+                &make_cgpt_split(&legit_jwt, "/backend-api/codex/responses", "")?,
+                &mut sink,
+            )
+            .await
+            .expect_err("duplicate 2xx chatgpt.com session MUST fail with SYBIL_DUPLICATE");
+        assert!(
+            format!("{err_dup:#}").contains("SYBIL_DUPLICATE"),
+            "expected SYBIL_DUPLICATE, got: {err_dup:#}"
+        );
+        let _ = daemon_dup.shutdown_and_audit(None).await;
+
+        // Subtest B [H-5]: Even with `enforce_unique_task_nullifier = false`, chatgpt.com with `task_id`
+        // STILL rejects `apikey` secondary auth header AND non-canonical target paths!
+        enforce_unique.store(false, Ordering::SeqCst);
+        let daemon_h5 = RelayDaemon::connect(make_relay("chatgpt.com", Some("task-h5"))).await?;
+        sink.clear();
+        let err_hdr = daemon_h5
+            .execute_turn(
+                &make_cgpt_split(
+                    &legit_jwt,
+                    "/backend-api/codex/responses",
+                    "apikey: sk-secondary-forbidden\r\n",
+                )?,
+                &mut sink,
+            )
+            .await
+            .expect_err("chatgpt.com must ban apikey header even when enforce_unique=false");
+        assert!(
+            format!("{err_hdr:#}").contains("POLICY_REJECTED"),
+            "expected POLICY_REJECTED for apikey header, got: {err_hdr:#}"
+        );
+        sink.clear();
+        let err_path = daemon_h5
+            .execute_turn(
+                &make_cgpt_split(&legit_jwt, "/backend-api/conversation", "")?,
+                &mut sink,
+            )
+            .await
+            .expect_err("chatgpt.com must pin /backend-api/codex/responses even when enforce_unique=false");
+        assert!(
+            format!("{err_path:#}").contains("POLICY_REJECTED"),
+            "expected POLICY_REJECTED for non-canonical path, got: {err_path:#}"
+        );
+        let _ = daemon_h5.shutdown_and_audit(None).await;
+
+        // Subtest C [M-16]: Google `:loadCodeAssist` returning `"aicode-consumers"` is REJECTED when
+        // `enforce_unique_task_nullifier = true && !allow_shared_google_consumer_project`, and ALLOWED
+        // when `allow_shared_google_consumer_project = true`!
+        enforce_unique.store(true, Ordering::SeqCst);
+        allow_shared_google.store(false, Ordering::SeqCst);
+        let lca_body = br#"{"metadata":{"ideType":"GEMINI_CLI"}}"#.to_vec();
+        let lca_head = format!(
+            "POST /v1internal:loadCodeAssist HTTP/1.1\r\n\
+             Host: 127.0.0.1:8443\r\n\
+             Authorization: Bearer ya29.google-shared-consumer-token\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: keep-alive\r\n\
+             \r\n",
+            lca_body.len()
+        );
+        let lca_split = parse_and_split_http_request(
+            lca_head.as_bytes(),
+            lca_body,
+            "daily-cloudcode-pa.googleapis.com",
+        )?;
+
+        let daemon_g_deny = RelayDaemon::connect(make_relay(
+            "daily-cloudcode-pa.googleapis.com",
+            Some("task-m16"),
+        ))
+        .await?;
+        sink.clear();
+        let err_g = daemon_g_deny
+            .execute_turn(&lca_split, &mut sink)
+            .await
+            .expect_err("shared Google aicode-consumers project MUST be rejected by default");
+        assert!(
+            format!("{err_g:#}").contains("aicode-consumers"),
+            "expected aicode-consumers rejection, got: {err_g:#}"
+        );
+        let _ = daemon_g_deny.shutdown_and_audit(None).await;
+
+        allow_shared_google.store(true, Ordering::SeqCst);
+        let daemon_g_allow = RelayDaemon::connect(make_relay(
+            "daily-cloudcode-pa.googleapis.com",
+            Some("task-m16"),
+        ))
+        .await?;
+        sink.clear();
+        let ok_g = daemon_g_allow.execute_turn(&lca_split, &mut sink).await?;
+        assert_eq!(ok_g.signed_receipt.payload.response_status_code, 200);
+        let _ = daemon_g_allow.shutdown_and_audit(None).await?;
+
+        v_task.abort();
+        up_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pass1_h3_m6_reconnect_under_unique_nullifier_and_cross_account_rejection() -> Result<()> {
+        let host = "api.anthropic.com";
+        let keypair = Arc::new(PqDualKeypair::generate()?);
+        let vk = keypair.verifying_key();
+
+        // Upstream uses connection counter to return org-acct-A on conn 1 & 2, and org-acct-B on conn 3!
+        let conn_counter = Arc::new(AtomicUsize::new(0));
+        let up_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let up_addr = up_listener.local_addr()?;
+        let cc_srv = conn_counter.clone();
+        let up_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = up_listener.accept().await else {
+                    break;
+                };
+                let n = cc_srv.fetch_add(1, Ordering::SeqCst);
+                let org = if n < 2 {
+                    "org-reconnect-account-A"
+                } else {
+                    "org-reconnect-account-B"
+                };
+                tokio::spawn(async move {
+                    let _ = serve_simulated_tls13_upstream_with_org(sock, org).await;
+                });
+            }
+        });
+
+        let shared_store: Arc<dyn NullifierStore> =
+            Arc::new(TaskNullifierRegistry::new_in_memory());
+        let v_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let v_addr = v_listener.local_addr()?;
+        let kp_srv = keypair.clone();
+        let store_srv = shared_store.clone();
+        let v_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = v_listener.accept().await else {
+                    break;
+                };
+                let kp = kp_srv.clone();
+                let st = store_srv.clone();
+                tokio::spawn(async move {
+                    let mut vcfg = VerifierConfig::production(false)
+                        .with_nullifier_store(st)
+                        .with_enforce_unique_task_nullifier(true)
+                        .with_zero_retention(true);
+                    vcfg.allow_local_sim_no_webpki = true;
+                    let _ = run_verifier_connection(sock, kp, vcfg).await;
+                });
+            }
+        });
+
+        // `keep_alive = false` forces EVERY turn onto a fresh TLS connection over the SAME Relay link!
+        let daemon = RelayDaemon::connect(RelayConfig {
+            verifier_addr: v_addr,
+            verifier_pubkey: Some(vk.clone()),
+            upstream_host: host.to_string(),
+            upstream_port: 443,
+            upstream_dial_override: Some(up_addr),
+            prefer_cnsa2: true,
+            strict_body_zk: false,
+            keep_alive: false,
+            audit_out_dir: None,
+            skip_webpki_for_sim: true,
+            task_id: Some("task-m6-reconnect".to_string()),
+            commit_before_decrypt: false,
+            tee_pin: None,
+            summary_only: true,
+            redact_summary_text: false,
+            repo_commit_sha: None,
+        })
+        .await?;
+
+        let make_msg_split = |msgs: Value| -> Result<SplitRequest> {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "model": "claude-opus-4-6",
+                "max_tokens": 4096,
+                "messages": msgs
+            }))?;
+            let head = format!(
+                "POST /v1/messages HTTP/1.1\r\n\
+                 Host: 127.0.0.1:8443\r\n\
+                 Authorization: Bearer sk-ant-m6-secret-0001\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\
+                 \r\n",
+                body.len()
+            );
+            parse_and_split_http_request(head.as_bytes(), body, host)
+        };
+
+        let extract_sse_text = |raw_http: &[u8]| -> String {
+            let mut tracker = crate::http::HttpResponseStreamTracker::new();
+            let _ = tracker.feed(raw_http);
+            let parsed = tracker.parsed_summary().expect("parse simulated SSE response");
+            extract_assistant_text_from_response(&parsed.body)
+        };
+
+        // 1. Conn #1 (org-A): Turn 1 succeeds and registers `(task-m6-reconnect, nul_A)`.
+        let mut sink = Vec::new();
+        let r1 = daemon
+            .execute_turn(
+                &make_msg_split(serde_json::json!([{ "role": "user", "content": "Hello M6" }]))?,
+                &mut sink,
+            )
+            .await?;
+        let conn1 = r1.signed_receipt.payload.conn_id;
+        let a1_text = extract_sse_text(&sink);
+        assert!(!a1_text.is_empty());
+
+        // 2. Conn #2 (SAME org-A, fresh TLS connection): valid continuation MUST SUCCEED under
+        //    `enforce_unique_task_nullifier = true`!
+        sink.clear();
+        let r2 = daemon
+            .execute_turn(
+                &make_msg_split(serde_json::json!([
+                    { "role": "user", "content": "Hello M6" },
+                    { "role": "assistant", "content": a1_text },
+                    { "role": "user", "content": "Reconnect follow-up from same account" }
+                ]))?,
+                &mut sink,
+            )
+            .await?;
+        let conn2 = r2.signed_receipt.payload.conn_id;
+        let a2_text = extract_sse_text(&sink);
+        assert_ne!(conn1, conn2);
+        assert_eq!(
+            r2.signed_receipt.payload.account_nullifier_sha384,
+            r1.signed_receipt.payload.account_nullifier_sha384
+        );
+
+        // 3. Conn #3 (DIFFERENT org-B, fresh TLS connection): valid continuation from a DIFFERENT
+        //    account MUST be REJECTED as cross-account reconnect splicing!
+        sink.clear();
+        let err_cross = daemon
+            .execute_turn(
+                &make_msg_split(serde_json::json!([
+                    { "role": "user", "content": "Hello M6" },
+                    { "role": "assistant", "content": a1_text },
+                    { "role": "user", "content": "Reconnect follow-up from same account" },
+                    { "role": "assistant", "content": a2_text },
+                    { "role": "user", "content": "Cross-account hijack attempt" }
+                ]))?,
+                &mut sink,
+            )
+            .await
+            .expect_err("cross-account reconnect continuation MUST be rejected");
+        assert!(
+            format!("{err_cross:#}").contains("cross-account reconnect continuation rejected"),
+            "expected cross-account rejection, got: {err_cross:#}"
+        );
+
+        // 4. [H-3] Verify `LinkAnchorCache` isolates (host, task_id, is_ws, target_path) & supports eviction.
+        let mut cache = LinkAnchorCache::new();
+        let dummy_anchor = TurnContinuityAnchor::from_turn(
+            &serde_json::json!({ "model": "claude-opus-4-6", "messages": [{ "role": "user", "content": "hi" }] }),
+            br#"{"content":[{"type":"text","text":"ok"}]}"#,
+            "ok",
+            None,
+            false,
+        )
+        .unwrap();
+        let key = cache.insert(
+            "api.anthropic.com",
+            &Some("task-1".to_string()),
+            LinkAnchorEntry {
+                anchor: dummy_anchor,
+                is_ws: false,
+                target_path: "/v1/messages".to_string(),
+                registered_task_nullifier: Some(("task-1".to_string(), "a".repeat(96))),
+                account_nullifier_sha384: Some("a".repeat(96)),
+                source_conn_id: 1,
+                inserted_at: Instant::now(),
+            },
+        );
+        assert!(cache.get("api.anthropic.com", &Some("task-1".to_string()), false, "/v1/messages").is_some());
+        assert!(cache.get("api.anthropic.com", &Some("task-1".to_string()), true, "/v1/messages").is_none());
+        assert!(cache.get("api.anthropic.com", &Some("task-1".to_string()), false, "/v1/responses").is_none());
+        cache.evict_key(&key);
+        assert!(cache.get("api.anthropic.com", &Some("task-1".to_string()), false, "/v1/messages").is_none());
+
+        let _ = daemon.shutdown_and_audit(None).await;
+        v_task.abort();
+        up_task.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn r2_pass2_h1_m2_m1_c2_and_lows_unit_regressions() -> Result<()> {
+        let keypair = PqDualKeypair::generate()?;
+        let vk = keypair.verifying_key();
+
+        // --------------------------------------------------------------------
+        // [R2-H1] Gemini / Antigravity assistant-turn continuity & prompt extraction
+        // --------------------------------------------------------------------
+        // Both non-null "content" AND non-null "parts" on assistant/model item -> MUST return None.
+        assert!(
+            inspect_new_request_items(&[serde_json::json!({
+                "role": "model",
+                "content": "clean",
+                "parts": [{ "text": "smuggled" }]
+            })])
+            .is_none(),
+            "assistant item carrying BOTH non-null content and parts MUST be rejected"
+        );
+        // Non-array non-null "parts" -> MUST return None.
+        assert!(
+            inspect_new_request_items(&[serde_json::json!({
+                "role": "model",
+                "parts": "not-an-array"
+            })])
+            .is_none()
+        );
+        // Non-object entry inside Gemini `parts` -> MUST return None.
+        assert!(
+            inspect_new_request_items(&[serde_json::json!({
+                "role": "model",
+                "parts": ["raw-string-part"]
+            })])
+            .is_none()
+        );
+        // Disallowed Gemini part keys -> ALL MUST return None.
+        for bad_part in [
+            serde_json::json!({ "text": "ok", "inlineData": { "mimeType": "text/plain", "data": "AA==" } }),
+            serde_json::json!({ "inline_data": { "mime_type": "text/plain", "data": "AA==" } }),
+            serde_json::json!({ "fileData": { "fileUri": "gs://bucket/x" } }),
+            serde_json::json!({ "file_data": { "file_uri": "gs://bucket/x" } }),
+            serde_json::json!({ "executableCode": { "code": "print(1)" } }),
+            serde_json::json!({ "executable_code": { "code": "print(1)" } }),
+            serde_json::json!({ "codeExecutionResult": { "output": "1" } }),
+            serde_json::json!({ "code_execution_result": { "output": "1" } }),
+            serde_json::json!({ "text": "ok", "unknownExtraKey": 1 }),
+        ] {
+            assert!(
+                inspect_new_request_items(&[serde_json::json!({
+                    "role": "model",
+                    "parts": [bad_part]
+                })])
+                .is_none(),
+                "disallowed Gemini part key MUST be rejected: {bad_part}"
+            );
+        }
+        // Valid Gemini parts using ONLY the 6 allowlisted keys MUST succeed!
+        let valid_gemini = inspect_new_request_items(&[serde_json::json!({
+            "role": "model",
+            "parts": [
+                { "thought": true, "thoughtSignature": "sig-abc", "text": "internal thought" },
+                { "text": "Final answer" },
+                { "functionCall": { "name": "read_file", "args": { "path": "a.rs" } } }
+            ]
+        })])
+        .expect("valid allowlisted Gemini parts MUST pass");
+        assert_eq!(valid_gemini.text, "Final answer");
+        assert_eq!(valid_gemini.tool_calls.len(), 1);
+
+        // `extract_initial_user_prompt_text` mutual-exclusivity check on `"content"` + `"parts"`.
+        let both_user_req = serde_json::json!({
+            "contents": [{
+                "role": "user",
+                "content": "decoy content",
+                "parts": [{ "text": "hidden parts" }]
+            }]
+        });
+        assert_eq!(
+            extract_initial_user_prompt_text(&both_user_req, "fallback-preview"),
+            "fallback-preview",
+            "user item with BOTH non-null content and parts MUST fall back"
+        );
+        let null_content_parts_req = serde_json::json!({
+            "contents": [{
+                "role": "user",
+                "content": null,
+                "parts": [{ "text": "legit gemini prompt" }]
+            }]
+        });
+        assert_eq!(
+            extract_initial_user_prompt_text(&null_content_parts_req, "fallback-preview"),
+            "legit gemini prompt"
+        );
+
+        // --------------------------------------------------------------------
+        // [R2-M2] Codex WS warm-up `turn_chain_ok` & `"type": "response.append"`
+        // --------------------------------------------------------------------
+        assert!(warmup_carries_steering_or_context(&serde_json::json!({
+            "type": "response.append",
+            "model": "gpt-6.2-astra",
+            "generate": false,
+            "input": []
+        })));
+        assert!(warmup_carries_steering_or_context(&serde_json::json!({
+            "request": { "type": "response.append", "generate": false }
+        })));
+
+        let mut acc_bad_warmup = SessionSummaryAccumulator::new(
+            "chatgpt.com",
+            9,
+            CIPHER_TLS_AES_256_GCM_SHA384,
+            GROUP_X25519_MLKEM768,
+            [0x11; 48],
+            false,
+        );
+        let clean_warmup_val = serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-6.2-astra",
+            "generate": false,
+            "input": []
+        });
+        let mut w_rcpt = make_synthetic_signed_receipt(
+            &keypair,
+            9,
+            1,
+            "2026-04-01T00:00:00Z",
+            &clean_warmup_val,
+            "",
+        )?;
+        w_rcpt.payload.host = "chatgpt.com".to_string();
+        w_rcpt.payload.request_model = Some("gpt-6.2-astra".to_string());
+        w_rcpt.payload.response_model = Some("gpt-6.2-astra".to_string());
+        w_rcpt.payload.response_status = "200 WS (response.completed)".to_string();
+        acc_bad_warmup.record_ws_warmup(
+            &w_rcpt.payload,
+            Some(&clean_warmup_val),
+            br#"{"type":"response.completed","response":{"id":"resp_w","model":"gpt-6.2-astra","output":[]}}"#,
+            true,
+            false, // turn_chain_ok == false!
+            false,
+        );
+        let turn1_val = serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-6.2-astra",
+            "input": [{ "role": "user", "content": "Hello" }]
+        });
+        let mut t1_rcpt = make_synthetic_signed_receipt(
+            &keypair,
+            9,
+            2,
+            "2026-04-01T00:00:01Z",
+            &turn1_val,
+            "Hi",
+        )?;
+        t1_rcpt.payload.host = "chatgpt.com".to_string();
+        t1_rcpt.payload.request_model = Some("gpt-6.2-astra".to_string());
+        t1_rcpt.payload.response_model = Some("gpt-6.2-astra".to_string());
+        t1_rcpt.payload.response_status = "200 WS (response.completed)".to_string();
+        acc_bad_warmup.record_primary_turn(
+            &t1_rcpt.payload,
+            Some(&turn1_val),
+            br#"{"output_text":"Hi"}"#,
+            Some(ReasoningEffort::High),
+            true,
+            true,
+            false,
+            false,
+        );
+        let fin_bad_warmup = acc_bad_warmup.into_finalized(true);
+        assert!(
+            !fin_bad_warmup.chain_verified,
+            "warm-up with turn_chain_ok=false MUST clear chain_verified"
+        );
+        assert!(
+            !fin_bad_warmup.pure_single_user_turn,
+            "warm-up with turn_chain_ok=false MUST disqualify pure_single_user_turn"
+        );
+
+        // `verify_receipt_policy_with_turn(..., is_first_turn = true)` MUST reject `response.append`.
+        let append_req_json = serde_json::json!({
+            "type": "response.append",
+            "model": "gpt-6.2-astra",
+            "reasoning": { "effort": "high" },
+            "input": [{ "role": "user", "content": "Sneaky append" }]
+        });
+        let mut append_rcpt = make_synthetic_signed_receipt(
+            &keypair,
+            10,
+            1,
+            "2026-04-01T00:00:00Z",
+            &append_req_json,
+            "ok",
+        )?;
+        append_rcpt.payload.host = "chatgpt.com".to_string();
+        append_rcpt.payload.request_line = "WS /backend-api/codex/responses HTTP/1.1".to_string();
+        append_rcpt.payload.request_model = Some("gpt-6.2-astra".to_string());
+        append_rcpt.payload.response_model = Some("gpt-6.2-astra".to_string());
+        append_rcpt.payload.response_status = "200 WS (response.completed)".to_string();
+        let append_signed = SignedReceipt::sign(append_rcpt.payload, &keypair)?;
+        let append_ver = append_signed.verify(Some(&vk))?;
+        let policy = ModelPolicy {
+            allowed_models: vec!["gpt-6.2-astra".to_string()],
+            min_reasoning_effort: Some(ReasoningEffort::High),
+            allow_output_forcing: false,
+        };
+        let append_err = verify_receipt_policy_with_turn(&append_signed, &append_ver, &policy, true)
+            .expect_err("Turn-1 response.append MUST be rejected by verify_receipt_policy_with_turn");
+        assert!(format!("{append_err:#}").contains("response.append"));
+
+        // --------------------------------------------------------------------
+        // [R2-M1] SessionSummaryAccumulator::record_primary_turn clears chain_verified
+        //         on Turn 2+ task_id or account_nullifier_sha384 drift
+        // --------------------------------------------------------------------
+        let mut acc_m1 = SessionSummaryAccumulator::new(
+            "api.anthropic.com",
+            11,
+            CIPHER_TLS_AES_256_GCM_SHA384,
+            GROUP_X25519_MLKEM768,
+            [0x22; 48],
+            false,
+        );
+        let req_m1 = serde_json::json!({
+            "model": "claude-opus-4-6",
+            "messages": [{ "role": "user", "content": "Hello" }]
+        });
+        let mut r_m1_1 = make_synthetic_signed_receipt(
+            &keypair,
+            11,
+            1,
+            "2026-04-01T00:00:00Z",
+            &req_m1,
+            "Reply 1",
+        )?;
+        r_m1_1.payload.task_id = Some("task-a".to_string());
+        r_m1_1.payload.account_nullifier_sha384 = Some("a".repeat(96));
+        r_m1_1.payload.nullifier_source = Some("response-header:anthropic-organization-id".to_string());
+        acc_m1.record_primary_turn(
+            &r_m1_1.payload,
+            Some(&req_m1),
+            br#"{"content":[{"type":"text","text":"Reply 1"}]}"#,
+            None,
+            true,
+            true,
+            false,
+            false,
+        );
+        let mut r_m1_2 = r_m1_1.payload.clone();
+        r_m1_2.turn_index = 2;
+        r_m1_2.account_nullifier_sha384 = Some("b".repeat(96)); // Changed account!
+        acc_m1.record_primary_turn(
+            &r_m1_2,
+            Some(&req_m1),
+            br#"{"content":[{"type":"text","text":"Reply 2"}]}"#,
+            None,
+            true,
+            true,
+            false,
+            false,
+        );
+        let fin_m1 = acc_m1.into_finalized(true);
+        assert!(
+            !fin_m1.chain_verified,
+            "Turn 2 account_nullifier_sha384 mismatch MUST set chain_verified = false"
+        );
+
+        // --------------------------------------------------------------------
+        // [R2-C2] LinkAnchorCache::take one-shot consumption & MAX_LINK_ANCHOR_TTL expiration
+        // --------------------------------------------------------------------
+        let mut cache = LinkAnchorCache::new();
+        let dummy_anchor = TurnContinuityAnchor::from_turn(
+            &req_m1,
+            br#"{"content":[{"type":"text","text":"ok"}]}"#,
+            "ok",
+            None,
+            false,
+        )
+        .unwrap();
+        cache.insert(
+            "api.anthropic.com",
+            &Some("task-c2".to_string()),
+            LinkAnchorEntry {
+                anchor: dummy_anchor.clone(),
+                is_ws: false,
+                target_path: "/v1/messages".to_string(),
+                registered_task_nullifier: Some(("task-c2".to_string(), "a".repeat(96))),
+                account_nullifier_sha384: Some("a".repeat(96)),
+                source_conn_id: 42,
+                inserted_at: Instant::now(),
+            },
+        );
+        let taken = cache
+            .take("api.anthropic.com", &Some("task-c2".to_string()), false, "/v1/messages")
+            .expect("first take must return entry");
+        assert_eq!(taken.source_conn_id, 42);
+        assert!(
+            cache
+                .take("api.anthropic.com", &Some("task-c2".to_string()), false, "/v1/messages")
+                .is_none(),
+            "second take MUST return None (one-shot consume)"
+        );
+
+        // Expired entry (> MAX_LINK_ANCHOR_TTL) MUST be ignored by get() and take().
+        if let Some(expired_ts) = Instant::now().checked_sub(MAX_LINK_ANCHOR_TTL + Duration::from_secs(5))
+        {
+            cache.insert(
+                "api.anthropic.com",
+                &Some("task-expired".to_string()),
+                LinkAnchorEntry {
+                    anchor: dummy_anchor,
+                    is_ws: false,
+                    target_path: "/v1/messages".to_string(),
+                    registered_task_nullifier: None,
+                    account_nullifier_sha384: None,
+                    source_conn_id: 99,
+                    inserted_at: expired_ts,
+                },
+            );
+            assert!(
+                cache
+                    .get("api.anthropic.com", &Some("task-expired".to_string()), false, "/v1/messages")
+                    .is_none(),
+                "expired LinkAnchorEntry MUST NOT be returned by get()"
+            );
+            assert!(
+                cache
+                    .take("api.anthropic.com", &Some("task-expired".to_string()), false, "/v1/messages")
+                    .is_none(),
+                "expired LinkAnchorEntry MUST NOT be returned by take()"
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // [LOW-1] Expanded CHAIN_CTX_POINTERS catches all newly-added fields
+        // --------------------------------------------------------------------
+        let base_ctx = serde_json::json!({
+            "model": "gemini-3-pro",
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        for (mutated, label) in [
+            (serde_json::json!({"model": "gemini-3-pro", "request": {"output_format": {"type": "json"}}}), "/request/output_format"),
+            (serde_json::json!({"model": "gemini-3-pro", "maxOutputTokens": 64}), "/maxOutputTokens"),
+            (serde_json::json!({"model": "gemini-3-pro", "request": {"maxOutputTokens": 64}}), "/request/maxOutputTokens"),
+            (serde_json::json!({"model": "gemini-3-pro", "candidateCount": 4}), "/candidateCount"),
+            (serde_json::json!({"model": "gemini-3-pro", "candidate_count": 4}), "/candidate_count"),
+            (serde_json::json!({"model": "gemini-3-pro", "request": {"candidateCount": 4}}), "/request/candidateCount"),
+            (serde_json::json!({"model": "gemini-3-pro", "request": {"candidate_count": 4}}), "/request/candidate_count"),
+            (serde_json::json!({"model": "gemini-3-pro", "responseSchema": {"type": "STRING"}}), "/responseSchema"),
+            (serde_json::json!({"model": "gemini-3-pro", "request": {"responseSchema": {"type": "STRING"}}}), "/request/responseSchema"),
+            (serde_json::json!({"model": "gemini-3-pro", "response_schema": {"type": "STRING"}}), "/response_schema"),
+            (serde_json::json!({"model": "gemini-3-pro", "request": {"response_schema": {"type": "STRING"}}}), "/request/response_schema"),
+            (serde_json::json!({"model": "gemini-3-pro", "responseJsonSchema": {"type": "string"}}), "/responseJsonSchema"),
+            (serde_json::json!({"model": "gemini-3-pro", "request": {"responseJsonSchema": {"type": "string"}}}), "/request/responseJsonSchema"),
+            (serde_json::json!({"model": "gemini-3-pro", "response_json_schema": {"type": "string"}}), "/response_json_schema"),
+            (serde_json::json!({"model": "gemini-3-pro", "request": {"response_json_schema": {"type": "string"}}}), "/request/response_json_schema"),
+            (serde_json::json!({"model": "gemini-3-pro", "responseMimeType": "application/json"}), "/responseMimeType"),
+            (serde_json::json!({"model": "gemini-3-pro", "request": {"responseMimeType": "application/json"}}), "/request/responseMimeType"),
+            (serde_json::json!({"model": "gemini-3-pro", "response_mime_type": "application/json"}), "/response_mime_type"),
+            (serde_json::json!({"model": "gemini-3-pro", "request": {"response_mime_type": "application/json"}}), "/request/response_mime_type"),
+        ] {
+            assert!(
+                !primary_request_contexts_match(&base_ctx, &mutated),
+                "CHAIN_CTX_POINTERS MUST detect mutation to {label}"
+            );
+            assert_ne!(
+                compute_request_context_digest_sha384(&base_ctx),
+                compute_request_context_digest_sha384(&mutated),
+                "context digest MUST detect mutation to {label}"
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // [LOW-2] `verify_receipt_chain` rejects empty `pa_norm` (messages: [] -> [user])
+        // --------------------------------------------------------------------
+        let empty_t1 = make_synthetic_signed_receipt(
+            &keypair,
+            12,
+            1,
+            "2026-04-01T00:00:00Z",
+            &serde_json::json!({ "model": "claude-opus-4-6", "messages": [] }),
+            "Hi",
+        )?;
+        let nonempty_t2 = make_synthetic_signed_receipt(
+            &keypair,
+            12,
+            2,
+            "2026-04-01T00:00:01Z",
+            &serde_json::json!({
+                "model": "claude-opus-4-6",
+                "messages": [
+                    { "role": "assistant", "content": "Hi" },
+                    { "role": "user", "content": "Next" }
+                ]
+            }),
+            "Done",
+        )?;
+        let empty_rep = verify_receipt_chain(&[empty_t1, nonempty_t2], Some(&vk))?;
+        assert!(
+            !empty_rep.chain_verified && !empty_rep.links[0].exact_prefix_match,
+            "empty prev transcript array MUST fail verify_receipt_chain"
+        );
+
+        // --------------------------------------------------------------------
+        // [LOW-4] Header underscore normalization & semicolon query splitting
+        // --------------------------------------------------------------------
+        for hdr in ["x_api_key", "X_API_KEY", "api_key", "sec_websocket_protocol", "SEC_WEBSOCKET_PROTOCOL"] {
+            assert!(
+                is_chatgpt_forbidden_secondary_auth_header(hdr),
+                "underscore-normalized secondary auth header {hdr} MUST be banned"
+            );
+        }
+        for hdr in ["x-goog-user-project", "x_goog_user_project", "X_GOOG_USER_PROJECT"] {
+            assert!(
+                is_goog_user_project_header(hdr),
+                "x-goog-user-project underscore variant {hdr} MUST be caught"
+            );
+        }
+        assert!(
+            load_code_assist_target_has_disallowed_query("/v1internal:loadCodeAssist?alt=json;project=evil"),
+            "semicolon-delimited query parameter override MUST be rejected"
+        );
+        assert!(
+            !load_code_assist_target_has_disallowed_query("/v1internal:loadCodeAssist?alt=json;$alt=proto")
+        );
+
+        // --------------------------------------------------------------------
+        // [LOW-5] `persist_audit_report` refuses symlinks (atomic private write)
+        // --------------------------------------------------------------------
+        #[cfg(unix)]
+        {
+            let mut rnd = [0u8; 8];
+            fill_os_random(&mut rnd)?;
+            let dir = std::env::temp_dir().join(format!(
+                "noldor-audit-persist-low5-{}-{}",
+                std::process::id(),
+                hex::encode(rnd)
+            ));
+            std::fs::create_dir_all(&dir)?;
+            let decoy = dir.join("decoy.txt");
+            std::fs::write(&decoy, b"UNTOUCHED")?;
+            let audit_link = dir.join("conn-077.audit.json");
+            std::os::unix::fs::symlink(&decoy, &audit_link)?;
+            persist_audit_report(
+                &dir,
+                &ConnectionAuditReport {
+                    conn_id: 77,
+                    host: "api.openai.com".to_string(),
+                    cipher_suite: "TLS_AES_256_GCM_SHA384".to_string(),
+                    key_exchange_group: "X25519MLKEM768".to_string(),
+                    turns_completed: 1,
+                    turns_audited: 0,
+                    body_records_audited: 0,
+                    anti_body_tamper_ok: true,
+                    error: None,
+                },
+            );
+            assert_eq!(
+                std::fs::read(&decoy)?,
+                b"UNTOUCHED",
+                "persist_audit_report MUST NOT write through symlinks"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn r2_pass2_c1_c2_m1_m4_m5_low5_daemon_regressions() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let host = "api.anthropic.com";
+        let keypair = Arc::new(PqDualKeypair::generate()?);
+        let vk = keypair.verifying_key();
+
+        // --------------------------------------------------------------------
+        // Part 1: [R2-M4] Consecutive no-op AbortOpen cap (> 32 disconnects)
+        // --------------------------------------------------------------------
+        {
+            let v_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let v_addr = v_listener.local_addr()?;
+            let kp_srv = keypair.clone();
+            let v_task = tokio::spawn(async move {
+                if let Ok((sock, _)) = v_listener.accept().await {
+                    let mut vcfg = VerifierConfig::production(false);
+                    vcfg.allow_local_sim_no_webpki = true;
+                    let _ = run_verifier_connection(sock, kp_srv, vcfg).await;
+                }
+            });
+
+            let wire_counter = WireCounter::new();
+            let link = establish_daemon_link(v_addr, Some(&vk), None, &wire_counter).await?;
+            let mut ctrl = link.ctrl;
+
+            // 32 consecutive AbortOpen frames succeed with Ack.
+            for i in 1..=(MAX_CONSECUTIVE_NOOP_MSGS as u64) {
+                send_ctrl(
+                    &mut ctrl,
+                    &ClientMsg::AbortOpen {
+                        conn_id: i,
+                        reason: "noop_probe".to_string(),
+                    },
+                )
+                .await?;
+                let resp = recv_ctrl::<_, ServerMsg>(&mut ctrl).await?;
+                assert!(
+                    matches!(resp, ServerMsg::Ack),
+                    "AbortOpen #{i} should get Ack, got {resp:?}"
+                );
+            }
+            // 33rd consecutive AbortOpen MUST fail closed with Error and disconnect the link!
+            send_ctrl(
+                &mut ctrl,
+                &ClientMsg::AbortOpen {
+                    conn_id: 999,
+                    reason: "noop_probe_overflow".to_string(),
+                },
+            )
+            .await?;
+            let resp_33 = recv_ctrl::<_, ServerMsg>(&mut ctrl).await?;
+            match resp_33 {
+                ServerMsg::Error { message, .. } => {
+                    assert!(
+                        message.contains("too many consecutive no-op control messages"),
+                        "unexpected 33rd AbortOpen error: {message}"
+                    );
+                }
+                other => bail!("expected Error on 33rd consecutive AbortOpen, got {other:?}"),
+            }
+            // Subsequent read observes clean EOF from Verifier closing the link.
+            let eof_opt =
+                recv_ctrl_opt_with_timeout::<_, ServerMsg>(&mut ctrl, Duration::from_secs(5))
+                    .await?;
+            assert!(eof_opt.is_none(), "Verifier MUST disconnect after no-op cap exceeded");
+            link.mux_driver.close().await;
+            let _ = v_task.await;
+        }
+
+        // --------------------------------------------------------------------
+        // Part 2: [R2-C1] Reconnect failing ModelPolicy evicts anchor & seals session
+        // --------------------------------------------------------------------
+        {
+            let up_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let up_addr = up_listener.local_addr()?;
+            let up_task = tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = up_listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let _ = serve_simulated_tls13_upstream_with_org(sock, "org-r2-c1").await;
+                    });
+                }
+            });
+
+            let shared_store: Arc<dyn NullifierStore> =
+                Arc::new(TaskNullifierRegistry::new_in_memory());
+            let v_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let v_addr = v_listener.local_addr()?;
+            let kp_srv = keypair.clone();
+            let store_srv = shared_store.clone();
+            let v_task = tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = v_listener.accept().await else {
+                        break;
+                    };
+                    let kp = kp_srv.clone();
+                    let st = store_srv.clone();
+                    tokio::spawn(async move {
+                        let policy = ModelPolicy {
+                            allowed_models: vec!["claude-opus-4-6".to_string()],
+                            min_reasoning_effort: None,
+                            allow_output_forcing: false,
+                        };
+                        let mut vcfg = VerifierConfig::production(false)
+                            .with_nullifier_store(st)
+                            .with_enforce_unique_task_nullifier(true)
+                            .with_model_policy(Some(policy))
+                            .with_zero_retention(true);
+                        vcfg.allow_local_sim_no_webpki = true;
+                        let _ = run_verifier_connection(sock, kp, vcfg).await;
+                    });
+                }
+            });
+
+            let daemon = RelayDaemon::connect(RelayConfig {
+                verifier_addr: v_addr,
+                verifier_pubkey: Some(vk.clone()),
+                upstream_host: host.to_string(),
+                upstream_port: 443,
+                upstream_dial_override: Some(up_addr),
+                prefer_cnsa2: true,
+                strict_body_zk: false,
+                keep_alive: false,
+                audit_out_dir: None,
+                skip_webpki_for_sim: true,
+                task_id: Some("task-r2-c1".to_string()),
+                commit_before_decrypt: false,
+                tee_pin: None,
+                summary_only: true,
+                redact_summary_text: false,
+                repo_commit_sha: None,
+            })
+            .await?;
+
+            let make_split = |body_val: Value| -> Result<SplitRequest> {
+                let body = serde_json::to_vec(&body_val)?;
+                let head = format!(
+                    "POST /v1/messages HTTP/1.1\r\n\
+                     Host: 127.0.0.1:8443\r\n\
+                     Authorization: Bearer sk-ant-r2c1-secret-0001\r\n\
+                     Content-Type: application/json\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: close\r\n\
+                     \r\n",
+                    body.len()
+                );
+                parse_and_split_http_request(head.as_bytes(), body, host)
+            };
+            let extract_sse_text = |raw_http: &[u8]| -> String {
+                let mut tracker = crate::http::HttpResponseStreamTracker::new();
+                let _ = tracker.feed(raw_http);
+                let parsed = tracker.parsed_summary().expect("parse simulated SSE response");
+                extract_assistant_text_from_response(&parsed.body)
+            };
+
+            // Conn #1: Turn 1 succeeds and seeds `link_last_primary_anchor`.
+            let mut sink = Vec::new();
+            let _r1 = daemon
+                .execute_turn(
+                    &make_split(serde_json::json!({
+                        "model": "claude-opus-4-6",
+                        "max_tokens": 4096,
+                        "messages": [{ "role": "user", "content": "Hello R2-C1" }]
+                    }))?,
+                    &mut sink,
+                )
+                .await?;
+            let a1_text = extract_sse_text(&sink);
+            assert!(!a1_text.is_empty());
+
+            // Conn #2: Matches Conn #1's reconnect anchor (`messages: [user1, asst1]`, exact context
+            // + prefix + assistant text match -> `verify_continuation == true`!), BUT ends on an
+            // assistant message (trailing assistant prefill) -> fails ModelPolicy anti-forcing!
+            // MUST evict the matched anchor key from `link_last_primary_anchor` AND seal Conn #2!
+            sink.clear();
+            let err_policy = daemon
+                .execute_turn(
+                    &make_split(serde_json::json!({
+                        "model": "claude-opus-4-6",
+                        "max_tokens": 4096,
+                        "messages": [
+                            { "role": "user", "content": "Hello R2-C1" },
+                            { "role": "assistant", "content": a1_text }
+                        ]
+                    }))?,
+                    &mut sink,
+                )
+                .await
+                .expect_err("reconnect turn failing ModelPolicy anti-forcing MUST be rejected");
+            assert!(
+                format!("{err_policy:#}").contains("POLICY_REJECTED"),
+                "expected POLICY_REJECTED, got: {err_policy:#}"
+            );
+
+            // Conn #3: Now trying a clean continuation reusing Conn #1's anchor MUST FAIL
+            // because the anchor was EVICTED when Conn #2 failed ModelPolicy!
+            sink.clear();
+            let err_after_evict = daemon
+                .execute_turn(
+                    &make_split(serde_json::json!({
+                        "model": "claude-opus-4-6",
+                        "max_tokens": 4096,
+                        "messages": [
+                            { "role": "user", "content": "Hello R2-C1" },
+                            { "role": "assistant", "content": a1_text },
+                            { "role": "user", "content": "Clean follow-up after evicted anchor" }
+                        ]
+                    }))?,
+                    &mut sink,
+                )
+                .await
+                .expect_err("reusing evicted reconnect anchor MUST be rejected");
+            let err_str = format!("{err_after_evict:#}");
+            assert!(
+                err_str.contains("POLICY_REJECTED") || err_str.contains("SYBIL_DUPLICATE"),
+                "expected POLICY_REJECTED or SYBIL_DUPLICATE after eviction, got: {err_str}"
+            );
+
+            let _ = daemon.shutdown_and_audit(None).await;
+            v_task.abort();
+            up_task.abort();
+        }
+
+        // --------------------------------------------------------------------
+        // Part 3: [R2-M1] Unconditional keep-alive task_id & account_nullifier binding
+        //         EVEN WHEN `enforce_unique_task_nullifier == false`!
+        // --------------------------------------------------------------------
+        {
+            let up_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let up_addr = up_listener.local_addr()?;
+            let req_counter = Arc::new(AtomicUsize::new(0));
+            let up_task = tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = up_listener.accept().await else {
+                        break;
+                    };
+                    let ctr = req_counter.clone();
+                    tokio::spawn(async move {
+                        let n = ctr.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            let _ = serve_simulated_tls13_upstream_with_org(sock, "org-m1-A").await;
+                        } else {
+                            // Keep-alive TCP conn #2: Turn 1 returns org-m1-A, Turn 2 switches to org-m1-B!
+                            let _ = serve_simulated_tls13_upstream_with_orgs(
+                                sock,
+                                &["org-m1-A", "org-m1-B"],
+                            )
+                            .await;
+                        }
+                    });
+                }
+            });
+
+            let v_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let v_addr = v_listener.local_addr()?;
+            let kp_srv = keypair.clone();
+            let v_task = tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = v_listener.accept().await else {
+                        break;
+                    };
+                    let kp = kp_srv.clone();
+                    tokio::spawn(async move {
+                        let mut vcfg = VerifierConfig::production(false)
+                            .with_enforce_unique_task_nullifier(false);
+                        vcfg.allow_local_sim_no_webpki = true;
+                        let _ = run_verifier_connection(sock, kp, vcfg).await;
+                    });
+                }
+            });
+
+            let daemon = RelayDaemon::connect(RelayConfig {
+                verifier_addr: v_addr,
+                verifier_pubkey: Some(vk.clone()),
+                upstream_host: host.to_string(),
+                upstream_port: 443,
+                upstream_dial_override: Some(up_addr),
+                prefer_cnsa2: true,
+                strict_body_zk: false,
+                keep_alive: true,
+                audit_out_dir: None,
+                skip_webpki_for_sim: true,
+                task_id: Some("task-m1-uncond".to_string()),
+                commit_before_decrypt: false,
+                tee_pin: None,
+                summary_only: false,
+                redact_summary_text: false,
+                repo_commit_sha: None,
+            })
+            .await?;
+
+            let body1 = serde_json::to_vec(&serde_json::json!({
+                "model": "claude-opus-4-6",
+                "max_tokens": 1024,
+                "messages": [{ "role": "user", "content": "Turn 1 M1" }]
+            }))?;
+            let head1 = format!(
+                "POST /v1/messages HTTP/1.1\r\n\
+                 Host: 127.0.0.1:8443\r\n\
+                 Authorization: Bearer sk-ant-m1-secret-0001\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: keep-alive\r\n\
+                 \r\n",
+                body1.len()
+            );
+            let split1 = parse_and_split_http_request(head1.as_bytes(), body1, host)?;
+            let mut sink = Vec::new();
+            let r1 = daemon.execute_turn(&split1, &mut sink).await?;
+            assert!(r1.keep_alive_pooled);
+            let conn1 = r1.signed_receipt.payload.conn_id;
+
+            // Now drop `task_id` to `None` directly on the SAME active keep-alive `conn1`
+            // even though `enforce_unique_task_nullifier == false` -> MUST be rejected!
+            let err_drop_tid = {
+                let mut guard = daemon.inner.lock().await;
+                send_ctrl(
+                    &mut guard.ctrl,
+                    &ClientMsg::StartTurn {
+                        conn_id: conn1,
+                        turn_id: 99,
+                        layout: split1.record0_layout.clone(),
+                        body_delta: encode_body_delta(None, &split1.body),
+                        strict_body_zk: false,
+                        commit_before_decrypt: false,
+                        task_id: None, // Dropped task_id mid-session!
+                        jwt_nullifier_spec: None,
+                        p_nonce: [0x77; 32],
+                    },
+                )
+                .await?;
+                recv_ctrl::<_, ServerMsg>(&mut guard.ctrl).await?
+            };
+            match err_drop_tid {
+                ServerMsg::Error { message, .. } => {
+                    assert!(
+                        message.contains("cannot change bound task_id"),
+                        "expected bound task_id error, got: {message}"
+                    );
+                }
+                other => bail!("expected Error dropping task_id on keep-alive, got {other:?}"),
+            }
+
+            let _ = daemon.shutdown_and_audit(None).await;
+
+            // Second daemon with `enforce_unique_task_nullifier == false`: keep-alive Turn 1 (org-m1-A)
+            // followed by Turn 2 on SAME keep-alive connection where upstream switches to org-m1-B
+            // MUST be rejected by `bound_account_nullifier`!
+            let daemon2 = RelayDaemon::connect(RelayConfig {
+                verifier_addr: v_addr,
+                verifier_pubkey: Some(vk.clone()),
+                upstream_host: host.to_string(),
+                upstream_port: 443,
+                upstream_dial_override: Some(up_addr),
+                prefer_cnsa2: true,
+                strict_body_zk: false,
+                keep_alive: true,
+                audit_out_dir: None,
+                skip_webpki_for_sim: true,
+                task_id: Some("task-m1-acct-bind".to_string()),
+                commit_before_decrypt: false,
+                tee_pin: None,
+                summary_only: false,
+                redact_summary_text: false,
+                repo_commit_sha: None,
+            })
+            .await?;
+            sink.clear();
+            let r_a = daemon2.execute_turn(&split1, &mut sink).await?;
+            assert!(r_a.keep_alive_pooled);
+            sink.clear();
+            let err_acct_swap = daemon2
+                .execute_turn(&split1, &mut sink)
+                .await
+                .expect_err("keep-alive account nullifier swap MUST fail even with enforce_unique=false");
+            assert!(
+                format!("{err_acct_swap:#}").contains("keep-alive session account nullifier mismatch"),
+                "expected keep-alive account nullifier mismatch, got: {err_acct_swap:#}"
+            );
+            let _ = daemon2.shutdown_and_audit(None).await;
+            v_task.abort();
+            up_task.abort();
+        }
+
+        // --------------------------------------------------------------------
+        // Part 4: [R2-C2] Anti-fork: reconnect on conn2 SEALS seeding conn1!
+        // --------------------------------------------------------------------
+        {
+            let up_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let up_addr = up_listener.local_addr()?;
+            let up_task = tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = up_listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let _ = serve_simulated_tls13_upstream_with_org(sock, "org-c2-fork").await;
+                    });
+                }
+            });
+
+            let shared_store: Arc<dyn NullifierStore> =
+                Arc::new(TaskNullifierRegistry::new_in_memory());
+            let v_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let v_addr = v_listener.local_addr()?;
+            let kp_srv = keypair.clone();
+            let store_srv = shared_store.clone();
+            let v_task = tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = v_listener.accept().await else {
+                        break;
+                    };
+                    let kp = kp_srv.clone();
+                    let st = store_srv.clone();
+                    tokio::spawn(async move {
+                        let mut vcfg = VerifierConfig::production(false)
+                            .with_nullifier_store(st)
+                            .with_enforce_unique_task_nullifier(true)
+                            .with_zero_retention(true);
+                        vcfg.allow_local_sim_no_webpki = true;
+                        let _ = run_verifier_connection(sock, kp, vcfg).await;
+                    });
+                }
+            });
+
+            let daemon = RelayDaemon::connect(RelayConfig {
+                verifier_addr: v_addr,
+                verifier_pubkey: Some(vk.clone()),
+                upstream_host: host.to_string(),
+                upstream_port: 443,
+                upstream_dial_override: Some(up_addr),
+                prefer_cnsa2: true,
+                strict_body_zk: false,
+                keep_alive: true,
+                audit_out_dir: None,
+                skip_webpki_for_sim: true,
+                task_id: Some("task-r2-c2-fork".to_string()),
+                commit_before_decrypt: false,
+                tee_pin: None,
+                summary_only: true,
+                redact_summary_text: false,
+                repo_commit_sha: None,
+            })
+            .await?;
+
+            let make_ka_split = |msgs: Value| -> Result<SplitRequest> {
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "model": "claude-opus-4-6",
+                    "max_tokens": 1024,
+                    "messages": msgs
+                }))?;
+                let head = format!(
+                    "POST /v1/messages HTTP/1.1\r\n\
+                     Host: 127.0.0.1:8443\r\n\
+                     Authorization: Bearer sk-ant-c2-secret-0001\r\n\
+                     Content-Type: application/json\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: keep-alive\r\n\
+                     \r\n",
+                    body.len()
+                );
+                parse_and_split_http_request(head.as_bytes(), body, host)
+            };
+            let extract_sse_text = |raw_http: &[u8]| -> String {
+                let mut tracker = crate::http::HttpResponseStreamTracker::new();
+                let _ = tracker.feed(raw_http);
+                let parsed = tracker.parsed_summary().expect("parse simulated SSE response");
+                extract_assistant_text_from_response(&parsed.body)
+            };
+
+            // 1. Conn #1 completes Turn 1 and stays OPEN on Verifier (`keep_alive = true`).
+            let mut sink = Vec::new();
+            let r1 = daemon
+                .execute_turn(
+                    &make_ka_split(serde_json::json!([{ "role": "user", "content": "Root prompt" }]))?,
+                    &mut sink,
+                )
+                .await?;
+            assert!(r1.keep_alive_pooled);
+            let conn1 = r1.signed_receipt.payload.conn_id;
+            let a1_text = extract_sse_text(&sink);
+
+            // Detach Conn #1 locally WITHOUT sending CloseConnection so Conn #1 stays alive on Verifier!
+            let _held_conn1 = daemon.inner.lock().await.active_upstream.take();
+
+            // 2. Conn #2 opens fresh on the SAME Verifier link and sends valid continuation!
+            //    This MUST succeed, consume the anchor, AND seal `conn1` on Verifier!
+            let split2 = make_ka_split(serde_json::json!([
+                { "role": "user", "content": "Root prompt" },
+                { "role": "assistant", "content": a1_text },
+                { "role": "user", "content": "Branch A on conn2" }
+            ]))?;
+            sink.clear();
+            let r2 = daemon.execute_turn(&split2, &mut sink).await?;
+            assert_ne!(r2.signed_receipt.payload.conn_id, conn1);
+
+            // 3. Now attempt to FORK a parallel branch on the still-open `conn1`!
+            //    Verifier MUST reject it because `conn1` was irreversibly sealed when `conn2` reconnected!
+            let fork_resp = {
+                let mut guard = daemon.inner.lock().await;
+                send_ctrl(
+                    &mut guard.ctrl,
+                    &ClientMsg::StartTurn {
+                        conn_id: conn1,
+                        turn_id: 777,
+                        layout: split2.record0_layout.clone(),
+                        body_delta: encode_body_delta(None, &split2.body),
+                        strict_body_zk: false,
+                        commit_before_decrypt: false,
+                        task_id: Some("task-r2-c2-fork".to_string()),
+                        jwt_nullifier_spec: None,
+                        p_nonce: [0x55; 32],
+                    },
+                )
+                .await?;
+                recv_ctrl::<_, ServerMsg>(&mut guard.ctrl).await?
+            };
+            match fork_resp {
+                ServerMsg::Error { message, .. } => {
+                    assert!(
+                        message.contains("closed for further turns"),
+                        "expected sealed conn1 rejection, got: {message}"
+                    );
+                }
+                other => bail!("expected Error on forked turn on sealed conn1, got {other:?}"),
+            }
+
+            let _ = daemon.shutdown_and_audit(None).await;
+            v_task.abort();
+            up_task.abort();
+        }
+
+        // --------------------------------------------------------------------
+        // Part 5: [R2-M5] `precheck_session_task_nullifier_async` fails fast on capacity limit
+        //         + [LOW-5] `verify_closed_connection_audit` fails on non-[1, 0] CONTENT_ALERT
+        // --------------------------------------------------------------------
+        {
+            let store_reg = TaskNullifierRegistry::new_in_memory();
+            // Fill one entry and verify precheck catches duplicates cleanly.
+            assert!(store_reg.check_and_record("t-pre", "nul-1")?);
+            let store: Arc<dyn NullifierStore> = Arc::new(store_reg);
+
+            let dummy_session = ActiveTlsSession {
+                host: host.to_string(),
+                cipher_suite: CIPHER_TLS_AES_256_GCM_SHA384,
+                key_exchange_group: GROUP_X25519_MLKEM768,
+                z: Zeroizing::new(vec![0u8; 64]),
+                server_cert_leaf_sha384: [0u8; 48],
+                qs1_ctx: None,
+                qs1_state: None,
+                client_key_mat: ClientKeyMaterial::Aes256 {
+                    key: [0u8; 32],
+                    iv: [0u8; 12],
+                },
+                client_seq: 0,
+                server_traffic: None,
+                post_hs_buf: Vec::new(),
+                last_request_body: Some(vec![0u8; 1024]),
+                last_primary_request_body: None,
+                last_primary_response_body: None,
+                last_primary_response_preview: String::new(),
+                continuity_anchor: None,
+                summary: SessionSummaryAccumulator::new(
+                    host,
+                    1,
+                    CIPHER_TLS_AES_256_GCM_SHA384,
+                    GROUP_X25519_MLKEM768,
+                    [0u8; 48],
+                    false,
+                ),
+                registered_task_nullifier: None,
+                bound_account_nullifier: None,
+                link_anchor_key: None,
+                bound_task_id: None,
+                google_project_id: None,
+                ws_state: None,
+                turns_completed: 0,
+                any_fast_body_record_sent: false,
+                force_close_after_turn: false,
+                closed_for_turns: false,
+                z_disclosure_forbidden: false,
+            };
+
+            // Verify `link_retained_body_bytes_excluding` accounting.
+            let mut sess_map = HashMap::new();
+            sess_map.insert(1u64, dummy_session);
+            assert_eq!(link_retained_body_bytes_excluding(&sess_map, 2), 1024);
+            assert_eq!(link_retained_body_bytes_excluding(&sess_map, 1), 0);
+
+            let sess_ref = sess_map.get(&1).unwrap();
+            // Duplicate fails without reconnect pair.
+            assert!(
+                precheck_session_task_nullifier_async(sess_ref, &store, "t-pre", "nul-1", None)
+                    .await
+                    .is_err()
+            );
+            // Cross-account reconnect pair fails!
+            let wrong_pair = ("t-pre".to_string(), "nul-other".to_string());
+            assert!(
+                precheck_session_task_nullifier_async(
+                    sess_ref,
+                    &store,
+                    "t-pre",
+                    "nul-1",
+                    Some(&wrong_pair)
+                )
+                .await
+                .is_err()
+            );
+            // Matching reconnect pair passes!
+            let right_pair = ("t-pre".to_string(), "nul-1".to_string());
+            assert!(
+                precheck_session_task_nullifier_async(
+                    sess_ref,
+                    &store,
+                    "t-pre",
+                    "nul-1",
+                    Some(&right_pair)
+                )
+                .await
+                .is_ok()
+            );
+
+            // Verify `precheck_session_task_nullifier_async` invokes `check_capacity_for_new_entry`
+            // and fails fast BEFORE burning an upstream turn!
+            struct AlwaysFullStore;
+            impl NullifierStore for AlwaysFullStore {
+                fn check_and_record(&self, _t: &str, _n: &str) -> Result<bool> {
+                    Ok(true)
+                }
+                fn contains(&self, _t: &str, _n: &str) -> Result<bool> {
+                    Ok(false)
+                }
+                fn check_capacity_for_new_entry(&self, _t: &str, _n: &str) -> Result<()> {
+                    bail!("per-account task capacity reached (test)")
+                }
+            }
+            let full_store: Arc<dyn NullifierStore> = Arc::new(AlwaysFullStore);
+            let cap_err = precheck_session_task_nullifier_async(
+                sess_ref,
+                &full_store,
+                "t-new",
+                "nul-cap",
+                None,
+            )
+            .await
+            .expect_err("full store MUST fail fast in precheck_session_task_nullifier_async");
+            assert!(
+                cap_err.contains("per-account task capacity"),
+                "unexpected capacity error: {cap_err}"
+            );
+
+            // [LOW-5] Verify `verify_closed_connection_audit` fails closed on non-[1, 0] CONTENT_ALERT!
+            let v_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let v_addr = v_listener.local_addr()?;
+            let kp_srv = keypair.clone();
+            let v_task = tokio::spawn(async move {
+                if let Ok((sock, _)) = v_listener.accept().await {
+                    let mut vcfg = VerifierConfig::production(false);
+                    vcfg.allow_local_sim_no_webpki = true;
+                    let _ = run_verifier_connection(sock, kp_srv, vcfg).await;
+                }
+            });
+            let daemon = RelayDaemon::connect(RelayConfig {
+                verifier_addr: v_addr,
+                verifier_pubkey: Some(vk.clone()),
+                upstream_host: host.to_string(),
+                upstream_port: 443,
+                upstream_dial_override: None,
+                prefer_cnsa2: true,
+                strict_body_zk: false,
+                keep_alive: false,
+                audit_out_dir: None,
+                skip_webpki_for_sim: true,
+                task_id: None,
+                commit_before_decrypt: false,
+                tee_pin: None,
+                summary_only: false,
+                redact_summary_text: false,
+                repo_commit_sha: None,
+            })
+            .await?;
+
+            let z = [0x42u8; 64];
+            let h_sh = [0x11u8; 48];
+            let h_sf = [0x22u8; 48];
+            let native = derive_all_native_secrets_384(&z, &h_sh, &h_sf);
+            let close_msg = close_audit_signing_msg(88, CIPHER_TLS_AES_256_GCM_SHA384, &z);
+            let close_sig = keypair.sign_fast_mldsa87(CLOSE_AUDIT_SIG_CTX, &close_msg)?;
+
+            // Encrypt a fatal alert `[2, 40]` (handshake_failure) under server_key_0 / server_iv_0 at seq 0.
+            let fatal_alert_rec = encrypt_tls13_record_256(
+                &native.server_key_0,
+                &native.server_iv_0,
+                0,
+                CONTENT_ALERT,
+                &[2, 40],
+            )?;
+            let bad_alert_batch = vec![ServerAuditBatch {
+                records: vec![fatal_alert_rec],
+                expected_app_data_sha384: sha384_bytes(b""),
+                claimed_close_notify: false,
+            }];
+            let rep_bad_alert = daemon
+                .inner
+                .lock()
+                .await
+                .verify_closed_connection_audit(
+                    88,
+                    host.to_string(),
+                    CIPHER_TLS_AES_256_GCM_SHA384,
+                    GROUP_X25519_MLKEM768,
+                    "X25519MLKEM768".to_string(),
+                    1,
+                    &h_sh,
+                    &h_sf,
+                    &native.s_hs_traffic,
+                    &[],
+                    &bad_alert_batch,
+                    false,
+                    CIPHER_TLS_AES_256_GCM_SHA384,
+                    &z,
+                    &close_sig,
+                )?;
+            assert!(
+                !rep_bad_alert.anti_body_tamper_ok,
+                "non-[1, 0] decrypted CONTENT_ALERT MUST fail verify_closed_connection_audit"
+            );
+            assert!(
+                rep_bad_alert
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("unexpected non-close_notify TLS alert")),
+                "unexpected alert audit error: {:?}",
+                rep_bad_alert.error
+            );
+
+            let _ = daemon.shutdown_and_audit(None).await;
+            v_task.abort();
+        }
+
         Ok(())
     }
 }

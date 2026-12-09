@@ -5,6 +5,23 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-09
+
+Daemon Wire Protocol v4, active-turn WebSocket keepalive `Ping → Pong`, long-SSE deflate & Google `thinkingLevel: 100` support, mandatory pre-`eps` MASCOT OLE-GHASH consistency checks, deferred 2xx anti-Sybil nullifier recording, and multi-pass security hardening across all modules (265/265 release tests).
+
+### Breaking Changes
+- **Daemon Wire Protocol bumped `2 -> 4` (`DAEMON_PROTOCOL_VERSION = 4`, `MIN_DAEMON_PROTOCOL_VERSION = 4`):** Relays and Verifiers must both run `v0.3.0+` because the pre-`eps` MASCOT OLE-GHASH consistency round is mandatory on the wire. Existing `noldor-cnsa2-v1` and `noldor-cnsa2-summary-v1` receipts remain verifiable offline.
+- **Shared Google Consumer Project Nullifier Default (`--allow-shared-google-consumer-project`):** Under `--enforce-unique-task-nullifier`, shared Google `"aicode-consumers"` consumer projects are refused by default unless the Verifier explicitly opts in with `--allow-shared-google-consumer-project`.
+
+### Added & Fixed
+- **Active-Turn WebSocket `Ping → Pong` Keepalive (`src/protocol.rs`):** Added `ServerMsg::WsTurnPing` and strict exact-payload, Pong-only `ClientMsg::WsSendControl` negotiation mid-turn (capped at 128 Pongs/turn), unblocking multi-minute Codex WebSocket (`gpt-6.2-sol` / `gpt-6.2-astra` `xhigh`) turns under both `--commit-before-decrypt` (with full close-time Z-audit) and `--strict-body-zk` (QS-1 proofs).
+- **Long Streaming SSE Deflate Limit (`src/http.rs`, `src/sandbox.rs`):** Raised `MAX_EMPTY_DEFLATE_BLOCKS` from `1,024` to `262,144` so long Claude SSE `Z_SYNC_FLUSH` streams succeed while still failing closed on empty-block deflate bombs.
+- **Antigravity Numeric `thinkingLevel: 100` (`src/policy.rs`):** Mapped Antigravity's numeric `thinkingLevel: 100` to `ReasoningEffort::XHigh` (properly scoped to Google endpoints while continuing to reject all other numeric values).
+- **Cryptography, Anti-Sybil & Protocol Hardening (`src/vole_ghash.rs`, `src/zk_engine.rs`, `src/pq.rs`, `src/tls13.rs`, `src/jwt_nullifier.rs`, `src/protocol.rs`, `src/summary.rs`, `src/agy_proxy.rs`, `src/sandbox.rs`, `src/main.rs`):**
+  - Added mandatory pre-`eps` MASCOT OLE-GHASH consistency check round on the wire and PQ transport handshake concurrency/DoS limits.
+  - Deferred anti-Sybil nullifier recording until a 2xx primary turn succeeds (preventing failed/rejected attempts from burning account nullifiers), added anti-DoS caps and atomic hardened I/O on `TaskNullifierRegistry`, and offloaded blocking registry I/O to Tokio's blocking pool.
+  - Hardened OpenAI `ItemReference` rejection, `AgyLoopbackProxy` Route 1 keep-alive/write timeouts & `PiiGuard` enforcement, effort-only request-vs-response model binding, and `--summary-only` concurrent-turn tainting & warm-up metadata folding.
+
 ## [0.2.0] - 2026-12-08
 
 Zero-retention summary receipts (`noldor-cnsa2-summary-v1`), SHA-384 Merkle selective reveal (`noldor reveal`), sampling anti-forcing & full tool-call continuity lockdowns, honest 3-tier `AssuranceTier`, and cloud-agnostic hardware TEE attestation readiness (Intel TDX / AMD SEV-SNP / AWS Nitro). Hardened with a 4-way pre-release adversarial audit (Claude Opus + 3 parallel security auditors) and live 3-lab smoke verification across Codex WS, Claude Code, and Antigravity CLI.

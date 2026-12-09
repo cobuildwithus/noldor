@@ -57,7 +57,10 @@ const MAX_GZIP_MEMBERS: usize = 1024;
 const MAX_DEFLATE_BLOCKS: usize = 1_000_000;
 
 /// Maximum empty (zero-output) DEFLATE blocks allowed per gzip member.
-const MAX_EMPTY_DEFLATE_BLOCKS: usize = 1024;
+/// Streaming SSE responses compressed with per-chunk `Z_SYNC_FLUSH` (e.g. long
+/// Claude Opus `xhigh` turns) emit an empty stored block per SSE event; 262,144
+/// accommodates multi-minute streaming turns while still bounding empty-block bombs.
+const MAX_EMPTY_DEFLATE_BLOCKS: usize = 262_144;
 
 /// Maximum preview length (in Unicode scalar values) for request/response text summaries.
 const PREVIEW_MAX_CHARS: usize = 240;
@@ -112,8 +115,9 @@ const ALWAYS_SECRET_HEADER_SUBSTRINGS: &[&str] = &[
 /// (never revealed in plaintext to the Verifier or written into receipts).
 pub fn is_secret_request_header(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
+    let norm = n.replace('_', "-");
     if matches!(
-        n.as_str(),
+        norm.as_str(),
         "authorization"
             | "proxy-authorization"
             | "x-api-key"
@@ -136,7 +140,11 @@ pub fn is_secret_request_header(name: &str) -> bool {
             | "x-codex-thread-id"
             | "x-codex-window-id"
             | "x-codex-installation-id"
+            | "conversation-id"
+            | "x-conversation-id"
             | "x-client-request-id"
+            | "x-request-id"
+            | "x-trace-id"
             | "x-goog-request-params"
             | "x-anthropic-billing-header"
             | "from"
@@ -156,15 +164,18 @@ pub fn is_secret_request_header(name: &str) -> bool {
     ) {
         return true;
     }
-    if n.starts_with("x-stainless-") {
+    if norm.starts_with("x-stainless-") {
         return true;
     }
-    if ALWAYS_SECRET_HEADER_SUBSTRINGS.iter().any(|k| n.contains(k)) {
+    if ALWAYS_SECRET_HEADER_SUBSTRINGS
+        .iter()
+        .any(|k| norm.contains(k))
+    {
         return true;
     }
     // Rate-limit headers (e.g. `anthropic-ratelimit-tokens-remaining`) are ONLY exempt
     // from the `"token"` keyword when no other secret keyword matched above.
-    n.contains("token") && !n.contains("ratelimit")
+    norm.contains("token") && !norm.contains("ratelimit")
 }
 
 /// Returns `true` for masked request headers whose values are either low-entropy SDK runtime
@@ -208,8 +219,9 @@ pub fn is_body_mirrored_or_low_entropy_masked_header(name: &str) -> bool {
 /// Secret response header names redacted when building shareable/saved receipts.
 pub fn is_secret_response_header(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
+    let norm = n.replace('_', "-");
     if matches!(
-        n.as_str(),
+        norm.as_str(),
         "set-cookie"
             | "cookie"
             | "authorization"
@@ -253,13 +265,16 @@ pub fn is_secret_response_header(name: &str) -> bool {
     ) {
         return true;
     }
-    if n.starts_with("x-codex-") {
+    if norm.starts_with("x-codex-") {
         return true;
     }
-    if ALWAYS_SECRET_HEADER_SUBSTRINGS.iter().any(|k| n.contains(k)) {
+    if ALWAYS_SECRET_HEADER_SUBSTRINGS
+        .iter()
+        .any(|k| norm.contains(k))
+    {
         return true;
     }
-    n.contains("token") || n.contains("ratelimit") || n.contains("rate-limit")
+    norm.contains("token") || norm.contains("ratelimit") || norm.contains("rate-limit")
 }
 
 /// Extracts raw values of auth/identity response headers so post-turn secret-leak scanning
@@ -476,6 +491,9 @@ fn validate_request_target(target: &str) -> Result<()> {
     if !target.starts_with('/') || !target.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
         bail!("invalid HTTP origin-form request target: {target:?}");
     }
+    if target.contains('#') {
+        bail!("HTTP origin-form request target must not contain '#': {target:?}");
+    }
     let path = target.split_once('?').map_or(target, |(p, _)| p);
     if path.contains("//") {
         bail!("non-canonical HTTP request target path (duplicate '//'): {target:?}");
@@ -489,9 +507,10 @@ fn validate_request_target(target: &str) -> Result<()> {
     if path.split('/').any(|seg| seg == "." || seg == "..") {
         bail!("non-canonical HTTP request target path (dot segment): {target:?}");
     }
-    let lower_path = path.to_ascii_lowercase();
-    if lower_path.contains("%2e") || lower_path.contains("%2f") || lower_path.contains("%5c") {
-        bail!("non-canonical HTTP request target path (encoded traversal/separator): {target:?}");
+    if path.contains('%') {
+        bail!(
+            "non-canonical HTTP request target path (percent-encoding in path is forbidden): {target:?}"
+        );
     }
     Ok(())
 }
@@ -1183,6 +1202,13 @@ pub fn verifier_validate_record0_layout(
                 if line_spans.len() != 1 || line_spans[0].end != val_end {
                     bail!("Record 0 Authorization SecretSpan must cover the full credential after optional Bearer/Basic prefix");
                 }
+            } else if line_spans.len() != 1
+                || line_spans[0].start != val_start
+                || line_spans[0].end != val_end
+            {
+                bail!(
+                    "Record 0 secret header {name:?} must be masked by a single full-value SecretSpan"
+                );
             }
             continue;
         }
@@ -1317,7 +1343,7 @@ pub fn parse_and_split_http_request(
 
     let mut masked = Vec::with_capacity(raw_head.len().saturating_add(64));
     let mut secret_spans: Vec<SecretSpan> = Vec::new();
-    let mut secret_bytes: Vec<u8> = Vec::new();
+    let mut secret_bytes = Zeroizing::new(Vec::<u8>::new());
     let mut secret_header_names: Vec<String> = Vec::new();
     let mut content_encoding: Option<String> = None;
     let mut emitted_cl = false;
@@ -1464,7 +1490,7 @@ pub fn parse_and_split_http_request(
         target: parsed.target,
         host: upstream_host.to_string(),
         record0_layout,
-        secret_bytes,
+        secret_bytes: std::mem::take(&mut *secret_bytes),
         secret_header_names,
         body,
         content_encoding,
@@ -1899,6 +1925,22 @@ pub struct HttpResponseStreamTracker {
 impl Default for HttpResponseStreamTracker {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for HttpResponseStreamTracker {
+    fn drop(&mut self) {
+        self.raw.zeroize();
+        if let ResponseFraming::Chunked(ref mut st) = self.framing {
+            st.decoded_body.zeroize();
+        }
+        if let Some(ref mut sl) = self.status_line {
+            sl.zeroize();
+        }
+        for (k, v) in &mut self.headers {
+            k.zeroize();
+            v.zeroize();
+        }
     }
 }
 
@@ -2928,7 +2970,7 @@ fn parse_hex_u16(bytes: &[u8]) -> Option<u16> {
 }
 
 fn json_unescape_haystack(hay: &[u8]) -> Option<Vec<u8>> {
-    if find_sub(hay, b"\\u", 0).is_none() {
+    if !hay.contains(&b'\\') {
         return None;
     }
     let mut out = Vec::with_capacity(hay.len());
@@ -3080,6 +3122,20 @@ pub fn scan_for_secret_leaks(haystacks: &[(&str, &[u8])], secrets: &[&[u8]]) -> 
         json_then_percent: Option<Vec<u8>>,
     }
 
+    impl Drop for PreparedHaystack<'_> {
+        fn drop(&mut self) {
+            if let Some(ref mut v) = self.percent_decoded {
+                v.zeroize();
+            }
+            if let Some(ref mut v) = self.json_unescaped {
+                v.zeroize();
+            }
+            if let Some(ref mut v) = self.json_then_percent {
+                v.zeroize();
+            }
+        }
+    }
+
     let prepared_haystacks: Vec<PreparedHaystack<'_>> = haystacks
         .iter()
         .filter(|(_, hay)| !hay.is_empty())
@@ -3163,7 +3219,7 @@ pub fn scan_for_secret_leaks(haystacks: &[(&str, &[u8])], secrets: &[&[u8]]) -> 
         extract_embedded_api_key_needles(secret, &mut candidates);
 
         // 3. Add 16-byte slices for long candidates (>= 24 bytes).
-        let expanded_snapshot = candidates.clone();
+        let mut expanded_snapshot = candidates.clone();
         for cand in &expanded_snapshot {
             if cand.len() >= 24 {
                 for off in [0, cand.len() / 4, cand.len() / 2, cand.len() - 16] {
@@ -3172,6 +3228,9 @@ pub fn scan_for_secret_leaks(haystacks: &[(&str, &[u8])], secrets: &[&[u8]]) -> 
                     }
                 }
             }
+        }
+        for v in &mut expanded_snapshot {
+            v.zeroize();
         }
 
         // Always keep the full raw secret as a whole-string needle even for structured cookies,
@@ -3333,11 +3392,11 @@ pub fn scan_for_secret_leaks(haystacks: &[(&str, &[u8])], secrets: &[&[u8]]) -> 
 /// Computes the exact base64 substring of `[0; shift] || secret` whose 6-bit groups depend
 /// ONLY on bytes inside `secret` (independent of any surrounding prefix/suffix bytes).
 fn base64_invariant_core(secret: &[u8], shift: usize) -> Vec<u8> {
-    let mut padded = Vec::with_capacity(shift + secret.len());
+    let mut padded = Zeroizing::new(Vec::with_capacity(shift + secret.len()));
     padded.resize(shift, 0u8);
     padded.extend_from_slice(secret);
 
-    let full = base64_encode_standard(&padded);
+    let full = Zeroizing::new(base64_encode_standard(&padded));
     let start = match shift {
         0 => 0,
         1 => 2,
@@ -5715,5 +5774,259 @@ mod tests {
         let only_meta = br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"<system-reminder>internal metadata only</system-reminder>"}]}"#;
         let (_, p4) = parse_request_model_and_summary(only_meta, None);
         assert_eq!(p4, "");
+    }
+
+    #[test]
+    fn test_pass1_audit_http_fixes_m12_m13_m14_l1_l13() {
+        // [M-12] `json_unescape_haystack` catches `\/`-escaped Base64 secrets even without `\u`.
+        // `b"ab?cd?ef?gh?"` base64-encodes to `"YWI/Y2Q/ZWY/Z2g/"`.
+        let slash_b64_secret = b"ab?cd?ef?gh?";
+        let escaped_json_hay = br#"{"leak":"YWI\/Y2Q\/ZWY\/Z2g\/"}"#;
+        let hits = scan_for_secret_leaks(&[("resp", escaped_json_hay)], &[slash_b64_secret]);
+        assert!(
+            hits.iter().any(|h| h.contains("(json-unescaped)")),
+            "expected M-12 json-unescaped hit for \\/-escaped base64 secret, got {hits:?}"
+        );
+
+        // [M-13] Missing tracking headers & underscore normalization in `is_secret_request_header`.
+        for secret_hdr in [
+            "conversation_id",
+            "conversation-id",
+            "x-conversation-id",
+            "x_conversation_id",
+            "x-request-id",
+            "x_request_id",
+            "x-trace-id",
+            "x_trace_id",
+            "x-api_key",
+            "x_api_key",
+            "api_key",
+            "x_user_id",
+            "x_device_id",
+            "x_org_id",
+            "x_stainless_os",
+        ] {
+            assert!(
+                is_secret_request_header(secret_hdr),
+                "M-13: expected {secret_hdr:?} to be classified as a secret request header"
+            );
+        }
+
+        // [M-14] Non-Authorization secret headers require a single full-value SecretSpan.
+        let make_layout = |raw: &[u8], spans: Vec<SecretSpan>| -> Record0Layout {
+            let mut masked = raw.to_vec();
+            for s in &spans {
+                for b in &mut masked[s.start..s.end] {
+                    *b = 0;
+                }
+            }
+            let header_len = masked.len();
+            masked.push(CONTENT_APPLICATION_DATA);
+            Record0Layout {
+                header_len,
+                secret_spans: spans,
+                masked_inner_plaintext: masked,
+            }
+        };
+
+        let partial_key_raw = b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nx-api-key: sk-live-12345678\r\nContent-Length: 2\r\n\r\n";
+        let partial_start = find_sub(partial_key_raw, b"12345678", 0).unwrap();
+        let partial_layout = make_layout(
+            partial_key_raw,
+            vec![SecretSpan {
+                header_name: "x-api-key".into(),
+                start: partial_start,
+                end: partial_start + 8,
+            }],
+        );
+        let err = verifier_validate_record0_layout(&partial_layout, "api.anthropic.com", 2)
+            .expect_err("M-14: partial SecretSpan on x-api-key must be rejected");
+        assert!(
+            format!("{err:#}").contains("single full-value SecretSpan"),
+            "unexpected M-14 error: {err:#}"
+        );
+
+        // Two split spans covering the full value on a non-Authorization secret header must also fail.
+        let full_start = find_sub(partial_key_raw, b"sk-live-12345678", 0).unwrap();
+        let split_layout = make_layout(
+            partial_key_raw,
+            vec![
+                SecretSpan {
+                    header_name: "x-api-key".into(),
+                    start: full_start,
+                    end: full_start + 8,
+                },
+                SecretSpan {
+                    header_name: "x-api-key".into(),
+                    start: full_start + 8,
+                    end: full_start + 16,
+                },
+            ],
+        );
+        assert!(
+            verifier_validate_record0_layout(&split_layout, "api.anthropic.com", 2).is_err(),
+            "M-14: split multi-span SecretSpan on x-api-key must be rejected"
+        );
+
+        // [L-1] Reject `#` fragments in `validate_request_target` (both parser and verifier).
+        for frag_target in [
+            "/v1/messages#frag",
+            "/v1/messages?beta=true#frag",
+            "/#anything",
+        ] {
+            assert!(
+                validate_request_target(frag_target).is_err(),
+                "L-1: validate_request_target must reject {frag_target:?}"
+            );
+            let raw = format!(
+                "GET {frag_target} HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n"
+            );
+            assert!(
+                parse_and_split_http_request(raw.as_bytes(), Vec::new(), "api.anthropic.com")
+                    .is_err()
+            );
+            let layout = make_layout(raw.as_bytes(), vec![]);
+            assert!(verifier_validate_record0_layout(&layout, "api.anthropic.com", 0).is_err());
+        }
+
+        // [L-13] `HttpResponseStreamTracker` implements `Drop` to zeroize internal buffers.
+        assert!(std::mem::needs_drop::<HttpResponseStreamTracker>());
+        {
+            let mut tracker = HttpResponseStreamTracker::new();
+            tracker
+                .feed(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nSet-Cookie: sid=secret123\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                )
+                .unwrap();
+            assert!(tracker.is_complete());
+            // Explicit drop exercises zeroization of `raw`, `decoded_body`, `status_line`, and `headers`.
+            drop(tracker);
+        }
+    }
+
+    #[test]
+    fn test_inflate_raw_allows_long_sse_sync_flush_empty_blocks_and_caps_limit() {
+        // 2,500 non-final empty stored DEFLATE blocks (exceeds old 1,024 cap, mimics long Claude SSE Z_SYNC_FLUSH).
+        let mut raw = Vec::with_capacity(2500 * 5 + 8);
+        for _ in 0..2500 {
+            raw.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
+        }
+        // Final stored block with "ok" (BFINAL=1, BTYPE=00, LEN=2, NLEN=!2)
+        raw.extend_from_slice(&[0x01, 0x02, 0x00, 0xfd, 0xff, b'o', b'k']);
+        let mut out = Vec::new();
+        inflate_raw(&raw, &mut out, 1024).expect("2,500 Z_SYNC_FLUSH empty blocks must succeed");
+        assert_eq!(out, b"ok");
+
+        // Exceeding MAX_EMPTY_DEFLATE_BLOCKS must still fail closed.
+        let over_limit = MAX_EMPTY_DEFLATE_BLOCKS + 2;
+        let mut bomb = Vec::with_capacity(over_limit * 5 + 5);
+        for _ in 0..over_limit {
+            bomb.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
+        }
+        bomb.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+        let mut bomb_out = Vec::new();
+        let err = inflate_raw(&bomb, &mut bomb_out, 1024)
+            .expect_err("empty-block bomb above cap must fail");
+        assert!(err.to_string().contains("maximum empty block count"), "got: {err:#}");
+    }
+
+    #[test]
+    fn test_round2_pass2_http_percent_path_secret_response_underscores_and_zeroization() {
+        // [R2-H3] Reject ANY `%` in the path component (before `?`), while still allowing
+        // percent-encoding in the query string after `?`.
+        let encoded_path_targets = [
+            "/v1/%72esponses",
+            "/v1beta/%6dodels/gemini-4-neon:generateContent",
+            "/v1beta/models/foo%3AgenerateContent",
+            "/v1beta/models/gemini-4-neon%3agenerateContent",
+            "/v1beta/openai/%63hat/completions",
+            "/v1/messages%00",
+            "/v1/messages%20",
+            "/v1/messages%2",
+            "/v1/%252e%252e/messages",
+            "/%",
+        ];
+        for bad in encoded_path_targets {
+            assert!(
+                validate_request_target(bad).is_err(),
+                "R2-H3: validate_request_target must reject percent-encoded path {bad:?}"
+            );
+            let raw = format!("POST {bad} HTTP/1.1\r\nHost: api.openai.com\r\n\r\n");
+            assert!(
+                parse_and_split_http_request(raw.as_bytes(), Vec::new(), "api.openai.com").is_err(),
+                "R2-H3: parse_and_split_http_request must reject {bad:?}"
+            );
+            let mut masked = raw.into_bytes();
+            let header_len = masked.len();
+            masked.push(CONTENT_APPLICATION_DATA);
+            let layout = Record0Layout {
+                header_len,
+                secret_spans: vec![],
+                masked_inner_plaintext: masked,
+            };
+            assert!(
+                verifier_validate_record0_layout(&layout, "api.openai.com", 0).is_err(),
+                "R2-H3: verifier_validate_record0_layout must reject {bad:?}"
+            );
+        }
+
+        // Safe percent-encoding in query string after `?` remains permitted by validate_request_target.
+        assert!(validate_request_target("/v1/messages?beta=true&note=%72esponses").is_ok());
+
+        // [L-3] `is_secret_response_header` normalizes `_` to `-` BEFORE exact-match table.
+        for underscore_hdr in [
+            "set_cookie",
+            "cf_ray",
+            "x_oai_request_id",
+            "request_id",
+            "x_request_id",
+            "x_cloudaicompanion_trace_id",
+            "x_models_etag",
+            "report_to",
+            "sec_websocket_protocol",
+            "x_forwarded_for",
+            "cf_connecting_ip",
+            "true_client_ip",
+            "x_real_ip",
+            "x_client_ip",
+            "x_cloud_trace_context",
+            "sentry_trace",
+            "oai_device_id",
+            "x_goog_api_key",
+            "x_goog_user_project",
+            "x_codex_turn_state",
+        ] {
+            assert!(
+                is_secret_response_header(underscore_hdr),
+                "L-3: is_secret_response_header must classify underscore variant {underscore_hdr:?} as secret"
+            );
+        }
+
+        // [L-1] Error path in `parse_and_split_http_request` after collecting secret header bytes
+        // cleanly fails and drops `Zeroizing<Vec<u8>>`.
+        let secret_then_bad_hdr = concat!(
+            "POST /v1/messages HTTP/1.1\r\n",
+            "Host: api.anthropic.com\r\n",
+            "Authorization: Bearer sk-ant-secret-must-be-zeroized-on-err\r\n",
+            "Upgrade: h2c\r\n",
+            "Content-Length: 2\r\n",
+            "\r\n",
+        );
+        assert!(
+            parse_and_split_http_request(
+                secret_then_bad_hdr.as_bytes(),
+                b"{}".to_vec(),
+                "api.anthropic.com"
+            )
+            .is_err()
+        );
+
+        // [L-4] Exercise `base64_invariant_core` `Zeroizing` and `PreparedHaystack` `Drop`.
+        let sec = b"sk-ant-api03-ZeroizeInvariant99";
+        for shift in 0..3 {
+            assert!(!base64_invariant_core(sec, shift).is_empty());
+        }
+        let hay = br#"{"msg":"%73%6b\u002dclean"}"#;
+        assert!(scan_for_secret_leaks(&[("h", hay)], &[sec]).is_empty());
     }
 }

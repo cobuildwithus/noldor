@@ -7,21 +7,31 @@
 //! `x-codex-installation-id`) never leak into attested transcripts or reach the Verifier.
 
 use std::{
+    collections::BTreeMap,
     fmt, fs,
-    io::Write as _,
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
     str::FromStr,
     sync::OnceLock,
 };
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 
 use anyhow::{Context, Result, bail};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
+
+/// Maximum size (4 MiB) for copied or inspected credential files (`auth.json`,
+/// `.credentials.json`, `oauth_creds.json`, `google_accounts.json`).
+const MAX_CREDENTIAL_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum size (16 MiB) for local profile metadata files inspected for PII hints (`.claude.json`).
+const MAX_PII_HINT_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum decompressed request body size (64 MiB) enforced during `zstd`/`gzip` decoding
 /// to protect the relay against decompression bombs.
@@ -37,7 +47,9 @@ const MAX_GZIP_MEMBERS: usize = 1024;
 const MAX_DEFLATE_BLOCKS: usize = 1_000_000;
 
 /// Maximum empty (zero-output) DEFLATE blocks allowed per gzip member.
-const MAX_EMPTY_DEFLATE_BLOCKS: usize = 1024;
+/// Mirrors `src/http.rs` so long `Z_SYNC_FLUSH` streaming bodies pass local checks
+/// while still bounding empty-block deflate bombs.
+const MAX_EMPTY_DEFLATE_BLOCKS: usize = 262_144;
 
 /// Maximum recursion depth when unwrapping stringified JSON inside metadata/audit passes.
 const MAX_STRINGIFIED_JSON_DEPTH: usize = 4;
@@ -218,9 +230,13 @@ impl CleanWorkspace {
     /// - Creates a clean empty `workdir/` (`0o700`) inside the ephemeral sandbox root so
     ///   workspace `AGENTS.md` / `CLAUDE.md` / repository files never leak.
     /// - Creates a private `certs/` (`0o700`) directory inside `root` for the ephemeral
-    ///   loopback CA bundle (`ca-bundle.pem`), while leaving `codex_home` and `claude_home`
-    ///   unset so `agy` can read its Google OAuth credentials from the user's normal
-    ///   `$HOME` / Keychain.
+    ///   loopback CA bundle (`ca-bundle.pem`).
+    /// - Prepares an isolated `fake_home/` (`0o700`) inside `root` containing **only** the
+    ///   minimal OAuth/Keychain bootstrap artifacts needed by `agy` (e.g., macOS
+    ///   `Library/Application Support/Antigravity/credential-user-scope` + symlink to
+    ///   `Library/Keychains`, or file-based `.gemini/oauth_creds.json` /
+    ///   `credential-user-scope` on Linux) — never copying personal `~/.gemini/GEMINI.md`,
+    ///   `mcp_config.json`, `config.json`, skills, hooks, or conversation history.
     pub fn prepare_agy() -> Result<Self> {
         let mut ws = Self::prepare_empty()?;
 
@@ -228,6 +244,26 @@ impl CleanWorkspace {
         create_private_dir(&certs_dir)
             .with_context(|| format!("create isolated certs dir at {}", certs_dir.display()))?;
         ws.cert_dir = Some(certs_dir);
+
+        let fake_home = ws.root.join("fake_home");
+        create_private_dir(&fake_home)
+            .with_context(|| format!("create isolated agy fake_home at {}", fake_home.display()))?;
+        let xdg_config = ws.root.join("xdg_config");
+        create_private_dir(&xdg_config)
+            .with_context(|| format!("create isolated agy xdg_config at {}", xdg_config.display()))?;
+
+        let real_home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let real_xdg_config = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        stage_minimal_agy_auth(
+            real_home.as_deref(),
+            real_xdg_config.as_deref(),
+            &fake_home,
+            &xdg_config,
+        )?;
 
         Ok(ws)
     }
@@ -285,16 +321,46 @@ impl CleanWorkspace {
     }
 }
 
+fn is_real_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| {
+        let ft = meta.file_type();
+        !ft.is_symlink() && ft.is_dir()
+    })
+}
+
 impl Drop for CleanWorkspace {
     fn drop(&mut self) {
         if self.keep_on_drop {
             return;
         }
-        // Best-effort zero-overwrite of ALL regular files inside isolated `codex_home/` and
-        // `claude_home/` (catching refreshed tokens, `auth.json.tmp`, etc.) strictly inside
-        // `self.root` before unlinking and recursively deleting `self.root`.
-        best_effort_wipe_dir_files(&self.root.join("codex_home"), 0);
-        best_effort_wipe_dir_files(&self.root.join("claude_home"), 0);
+        // Unlink the macOS `Library/Keychains` symlink FIRST (verifying `fake_home` and
+        // `fake_home/Library` are real non-symlink directories so a compromised child cannot
+        // redirect `remove_file` outside `self.root`) before wiping regular files and
+        // recursively deleting `self.root`.
+        let fake_home = self.root.join("fake_home");
+        let fake_library = fake_home.join("Library");
+        if is_real_non_symlink_dir(&fake_home) && is_real_non_symlink_dir(&fake_library) {
+            let keychains_link = fake_library.join("Keychains");
+            if fs::symlink_metadata(&keychains_link)
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                let _ = fs::remove_file(&keychains_link);
+            }
+        }
+        // Best-effort zero-overwrite of ALL regular files inside isolated credential and
+        // runtime state dirs strictly inside `self.root` before recursively deleting `self.root`.
+        for subdir in [
+            "codex_home",
+            "claude_home",
+            "fake_home",
+            "xdg_config",
+            "xdg_data",
+            "xdg_state",
+            "xdg_cache",
+            "tmp",
+        ] {
+            best_effort_wipe_dir_files(&self.root.join(subdir), 0);
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -447,34 +513,250 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Safely reads a regular file (never following symlinks or blocking on FIFOs/devices)
+/// up to `max_bytes` into a zeroizing buffer, verifying `symlink_metadata`, `O_NOFOLLOW | O_NONBLOCK`,
+/// post-open `fstat`, `u64` length cap, and bounded `take(max_bytes + 1)`.
+fn read_bounded_regular_file_nofollow_zeroizing(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("stat file {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "refusing to read non-regular file or symlink {}",
+            path.display()
+        );
+    }
+    let max_u64 = max_bytes as u64;
+    if meta.len() > max_u64 {
+        bail!(
+            "file {} exceeds maximum allowed size ({} > {} bytes)",
+            path.display(),
+            meta.len(),
+            max_bytes
+        );
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("open file {}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .with_context(|| format!("fstat file {}", path.display()))?;
+    if !fmeta.file_type().is_file() {
+        bail!("refusing to read non-regular file {}", path.display());
+    }
+    if fmeta.len() > max_u64 {
+        bail!(
+            "file {} exceeds maximum allowed size ({} > {} bytes)",
+            path.display(),
+            fmeta.len(),
+            max_bytes
+        );
+    }
+    let mut buf = Zeroizing::new(Vec::new());
+    file.take(max_u64.saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("read file {}", path.display()))?;
+    if buf.len() > max_bytes {
+        bail!(
+            "file {} exceeded maximum allowed size ({} bytes) while reading",
+            path.display(),
+            max_bytes
+        );
+    }
+    Ok(buf)
+}
+
+fn zeroize_json_value(val: &mut Value) {
+    match val {
+        Value::String(s) => s.zeroize(),
+        Value::Array(items) => {
+            for item in items {
+                zeroize_json_value(item);
+            }
+        }
+        Value::Object(map) => {
+            let taken = std::mem::take(map);
+            for (mut k, mut v) in taken {
+                k.zeroize();
+                zeroize_json_value(&mut v);
+            }
+        }
+        _ => {}
+    }
+}
+
+struct ZeroizingJsonValue(Value);
+
+impl Drop for ZeroizingJsonValue {
+    fn drop(&mut self) {
+        zeroize_json_value(&mut self.0);
+    }
+}
+
 fn copy_private_file(src: &Path, dst: &Path) -> Result<()> {
-    let data = Zeroizing::new(
-        fs::read(src).with_context(|| format!("read credential file {}", src.display()))?,
-    );
+    let data = read_bounded_regular_file_nofollow_zeroizing(src, MAX_CREDENTIAL_FILE_BYTES)
+        .with_context(|| format!("read credential file {}", src.display()))?;
     write_private_file(dst, &data)
+}
+
+fn ensure_private_dir_chain(base: &Path, rel_components: &[&str]) -> Result<PathBuf> {
+    let mut cur = base.to_path_buf();
+    for comp in rel_components {
+        cur.push(comp);
+        if !cur.exists() {
+            create_private_dir(&cur)?;
+        }
+    }
+    Ok(cur)
+}
+
+fn copy_optional_private_regular_file_bounded(
+    src: &Path,
+    dst: &Path,
+    max_bytes: usize,
+) -> Result<bool> {
+    let meta = match fs::symlink_metadata(src) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(err).with_context(|| format!("stat auth file {}", src.display()));
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    let buf = read_bounded_regular_file_nofollow_zeroizing(src, max_bytes)
+        .with_context(|| format!("read auth file {}", src.display()))?;
+    write_private_file(dst, &buf)?;
+    Ok(true)
+}
+
+/// Stages ONLY the minimal credential bootstrap artifacts required for `agy` to authenticate
+/// inside an isolated `fake_home` / `xdg_config` sandbox — never copying `GEMINI.md`,
+/// `mcp_config.json`, `settings.json`, skills, hooks, or conversation history.
+fn stage_minimal_agy_auth(
+    real_home: Option<&Path>,
+    real_xdg_config: Option<&Path>,
+    fake_home: &Path,
+    xdg_config: &Path,
+) -> Result<()> {
+    let Some(home) = real_home else {
+        return Ok(());
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = real_xdg_config;
+        let _ = xdg_config;
+        let src_scope = home
+            .join("Library")
+            .join("Application Support")
+            .join("Antigravity")
+            .join("credential-user-scope");
+        if fs::symlink_metadata(&src_scope).is_ok_and(|m| m.file_type().is_file()) {
+            let dst_dir = ensure_private_dir_chain(
+                fake_home,
+                &["Library", "Application Support", "Antigravity"],
+            )?;
+            let _ = copy_optional_private_regular_file_bounded(
+                &src_scope,
+                &dst_dir.join("credential-user-scope"),
+                64 * 1024,
+            )?;
+        }
+
+        let src_keychains = home.join("Library").join("Keychains");
+        if fs::metadata(&src_keychains).is_ok_and(|m| m.is_dir()) {
+            let lib_dir = ensure_private_dir_chain(fake_home, &["Library"])?;
+            let link_path = lib_dir.join("Keychains");
+            if fs::symlink_metadata(&link_path).is_err() {
+                std::os::unix::fs::symlink(&src_keychains, &link_path).with_context(|| {
+                    format!(
+                        "symlink macOS Keychains dir into isolated agy fake_home at {}",
+                        link_path.display()
+                    )
+                })?;
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let scope_candidates = [
+            real_xdg_config.map(|p| p.join("Antigravity").join("credential-user-scope")),
+            Some(
+                home.join(".config")
+                    .join("Antigravity")
+                    .join("credential-user-scope"),
+            ),
+        ];
+        for src_scope in scope_candidates.into_iter().flatten() {
+            if fs::symlink_metadata(&src_scope).is_ok_and(|m| m.file_type().is_file()) {
+                let dst_xdg = ensure_private_dir_chain(xdg_config, &["Antigravity"])?;
+                let _ = copy_optional_private_regular_file_bounded(
+                    &src_scope,
+                    &dst_xdg.join("credential-user-scope"),
+                    64 * 1024,
+                )?;
+                let dst_cfg = ensure_private_dir_chain(fake_home, &[".config", "Antigravity"])?;
+                let _ = copy_optional_private_regular_file_bounded(
+                    &src_scope,
+                    &dst_cfg.join("credential-user-scope"),
+                    64 * 1024,
+                )?;
+                break;
+            }
+        }
+    }
+
+    // Also support file-based Gemini OAuth credentials when present, copying strictly the
+    // credential files and never `GEMINI.md`, `config/`, `antigravity/`, or `antigravity-cli/`.
+    for (name, limit) in [
+        ("oauth_creds.json", 1024 * 1024usize),
+        ("google_accounts.json", 256 * 1024usize),
+    ] {
+        let src = home.join(".gemini").join(name);
+        if fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_file()) {
+            let dst_dir = ensure_private_dir_chain(fake_home, &[".gemini"])?;
+            let _ = copy_optional_private_regular_file_bounded(&src, &dst_dir.join(name), limit)?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Copies Claude Code `.credentials.json` while retaining ONLY the `claudeAiOauth` key
 /// (stripping `mcpOAuth` third-party MCP server tokens and any extraneous keys).
-/// Fails closed if the source file is not a valid JSON object.
+/// Fails closed if the source file is not a bounded regular JSON object; recursively zeroizes
+/// all parsed/minimized JSON strings and keys on drop.
 fn copy_minimized_claude_credentials(src: &Path, dst: &Path) -> Result<()> {
-    let raw = Zeroizing::new(
-        fs::read(src).with_context(|| format!("read Claude credentials at {}", src.display()))?,
+    let raw = read_bounded_regular_file_nofollow_zeroizing(src, MAX_CREDENTIAL_FILE_BYTES)
+        .with_context(|| format!("read Claude credentials at {}", src.display()))?;
+    let mut parsed = ZeroizingJsonValue(
+        serde_json::from_slice::<Value>(&raw)
+            .with_context(|| format!("parse Claude credentials JSON at {}", src.display()))?,
     );
-    let mut parsed: Value = serde_json::from_slice(&raw)
-        .with_context(|| format!("parse Claude credentials JSON at {}", src.display()))?;
-    let Some(obj) = parsed.as_object_mut() else {
+    let Some(obj) = parsed.0.as_object_mut() else {
         bail!(
             "Claude credentials file {} must contain a top-level JSON object",
             src.display()
         );
     };
-    let mut minimized = serde_json::Map::new();
+    let mut minimized_map = serde_json::Map::new();
     if let Some(oauth) = obj.remove("claudeAiOauth") {
-        minimized.insert("claudeAiOauth".to_string(), oauth);
+        minimized_map.insert("claudeAiOauth".to_string(), oauth);
     }
+    let minimized = ZeroizingJsonValue(Value::Object(minimized_map));
     let encoded = Zeroizing::new(
-        serde_json::to_vec(&Value::Object(minimized))
+        serde_json::to_vec(&minimized.0)
             .context("serialize minimized Claude credentials JSON")?,
     );
     write_private_file(dst, &encoded)
@@ -487,7 +769,7 @@ fn best_effort_wipe_dir_files(dir: &Path, depth: usize) {
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return;
     };
-    if !meta.file_type().is_dir() {
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -500,7 +782,7 @@ fn best_effort_wipe_dir_files(dir: &Path, depth: usize) {
         };
         if entry_meta.file_type().is_file() {
             best_effort_wipe_file(&path);
-        } else if entry_meta.file_type().is_dir() {
+        } else if !entry_meta.file_type().is_symlink() && entry_meta.file_type().is_dir() {
             best_effort_wipe_dir_files(&path, depth + 1);
         }
     }
@@ -513,25 +795,49 @@ fn best_effort_wipe_file(path: &Path) {
     if !meta.file_type().is_file() {
         return;
     }
-    let len = meta.len() as usize;
-    if len > 0 {
+    // Never zero-fill hardlinks (`nlink > 1`) so an isolated sandbox can never overwrite host files.
+    #[cfg(unix)]
+    let safe_to_overwrite = meta.nlink() == 1;
+    #[cfg(not(unix))]
+    let safe_to_overwrite = true;
+
+    let len = meta.len();
+    if safe_to_overwrite && len > 0 {
         let mut opts = fs::OpenOptions::new();
         opts.write(true);
         #[cfg(unix)]
         {
-            opts.custom_flags(libc::O_NOFOLLOW);
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         if let Ok(mut file) = opts.open(path) {
-            let zeros = vec![0u8; len.min(64 * 1024)];
-            let mut remaining = len;
-            while remaining > 0 {
-                let n = remaining.min(zeros.len());
-                if file.write_all(&zeros[..n]).is_err() {
-                    break;
+            let verified = match file.metadata() {
+                Ok(fmeta) => {
+                    #[cfg(unix)]
+                    {
+                        fmeta.file_type().is_file()
+                            && fmeta.dev() == meta.dev()
+                            && fmeta.ino() == meta.ino()
+                            && fmeta.nlink() == 1
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        fmeta.file_type().is_file()
+                    }
                 }
-                remaining -= n;
+                Err(_) => false,
+            };
+            if verified {
+                let zeros = vec![0u8; (len.min(64 * 1024)) as usize];
+                let mut remaining = len;
+                while remaining > 0 {
+                    let n = (remaining.min(zeros.len() as u64)) as usize;
+                    if file.write_all(&zeros[..n]).is_err() {
+                        break;
+                    }
+                    remaining -= n as u64;
+                }
+                let _ = file.sync_all();
             }
-            let _ = file.sync_all();
         }
     }
     let _ = fs::remove_file(path);
@@ -897,12 +1203,52 @@ impl PiiGuard {
             push_unique(warnings, "email_in_metadata_or_system_reminder");
         }
 
-        // 7. Embedded secrets & credentials (raw and percent-decoded when `%` is present).
+        // 7. Embedded secrets & credentials, plus percent-decoded forbidden literals & emails
+        //    when `%` is present.
         for tag in detect_embedded_secrets(text) {
             push_unique(warnings, tag);
         }
         if text.contains('%') {
-            let decoded = percent_decode_lossy(text);
+            let decoded = percent_decode_for_scan(text);
+            if !self.forbidden_literals.is_empty() {
+                let decoded_lower = decoded.to_lowercase();
+                for (idx, lit) in self.forbidden_literals.iter().enumerate() {
+                    if !lit.is_empty() && decoded_lower.contains(&lit.to_lowercase()) {
+                        push_unique(warnings, format!("forbidden_literal[{idx}]"));
+                    }
+                }
+            }
+            if contains_user_email_marker(&decoded) {
+                push_unique(warnings, "userEmail_marker");
+            }
+            if contains_instruction_injection_marker(&decoded) {
+                push_unique(warnings, "instruction_file_leak");
+            }
+            if contains_user_rules_or_info_tag(&decoded) {
+                push_unique(warnings, "user_rules_block");
+            }
+            if contains_skills_tag_or_path(&decoded) {
+                push_unique(warnings, "skills_block");
+            }
+            if contains_artifacts_tag(&decoded) {
+                push_unique(warnings, "artifacts_block");
+            }
+            if self
+                .home_dir_prefixes
+                .iter()
+                .any(|home| contains_personal_home_path(&decoded, home))
+                || contains_generic_home_path(&decoded)
+            {
+                push_unique(warnings, "personal_home_path");
+            }
+            if contains_macos_temp_hash(&decoded) {
+                push_unique(warnings, "macos_temp_hash");
+            }
+            if contains_email_in_tagged_regions(&decoded)
+                || contains_git_or_config_email_line(&decoded)
+            {
+                push_unique(warnings, "email_in_metadata_or_system_reminder");
+            }
             for tag in detect_embedded_secrets(&decoded) {
                 push_unique(warnings, tag);
             }
@@ -919,7 +1265,7 @@ impl PiiGuard {
         match val {
             Value::String(s) => {
                 self.audit_string_into(s, warnings);
-                if in_metadata && contains_email_address(s) {
+                if in_metadata && contains_email_address_or_percent_decoded(s) {
                     push_unique(warnings, "email_in_metadata_or_system_reminder");
                 }
                 if string_json_depth < MAX_STRINGIFIED_JSON_DEPTH {
@@ -949,7 +1295,7 @@ impl PiiGuard {
             Value::Object(map) => {
                 for (k, v) in map {
                     self.audit_string_into(k, warnings);
-                    if in_metadata && contains_email_address(k) {
+                    if in_metadata && contains_email_address_or_percent_decoded(k) {
                         push_unique(warnings, "email_in_metadata_or_system_reminder");
                     }
                     let kl = k.to_ascii_lowercase();
@@ -958,7 +1304,7 @@ impl PiiGuard {
                         in_metadata || is_metadata_container_key(&kl) || email_key;
                     if email_key {
                         if let Value::String(s) = v {
-                            if contains_email_address(s) {
+                            if contains_email_address_or_percent_decoded(s) {
                                 push_unique(warnings, "email_in_metadata_or_system_reminder");
                             }
                         }
@@ -1173,30 +1519,121 @@ impl PiiGuard {
         }
 
         if !response_body.is_empty() {
-            let decoded_cow: std::borrow::Cow<'_, [u8]> = if response_body.starts_with(&ZSTD_MAGIC)
-            {
-                crate::http::zstd_decode_bounded(response_body, MAX_DECOMPRESSED_BODY_BYTES)
-                    .map(std::borrow::Cow::Owned)
-                    .unwrap_or(std::borrow::Cow::Borrowed(response_body))
-            } else if response_body.starts_with(&GZIP_MAGIC) {
-                gunzip_bounded(response_body, MAX_DECOMPRESSED_BODY_BYTES)
-                    .map(std::borrow::Cow::Owned)
-                    .unwrap_or(std::borrow::Cow::Borrowed(response_body))
-            } else {
-                std::borrow::Cow::Borrowed(response_body)
-            };
-            let bytes = decoded_cow.as_ref();
+            let decoded_cow: Option<std::borrow::Cow<'_, [u8]>> =
+                if response_body.starts_with(&ZSTD_MAGIC) {
+                    match crate::http::zstd_decode_bounded(
+                        response_body,
+                        MAX_DECOMPRESSED_BODY_BYTES,
+                    ) {
+                        Ok(decoded) => Some(std::borrow::Cow::Owned(decoded)),
+                        Err(_) => {
+                            push_unique(&mut warnings, "response_body_decode_error");
+                            None
+                        }
+                    }
+                } else if response_body.starts_with(&GZIP_MAGIC) {
+                    match gunzip_bounded(response_body, MAX_DECOMPRESSED_BODY_BYTES) {
+                        Ok(decoded) => Some(std::borrow::Cow::Owned(decoded)),
+                        Err(_) => {
+                            push_unique(&mut warnings, "response_body_decode_error");
+                            None
+                        }
+                    }
+                } else {
+                    Some(std::borrow::Cow::Borrowed(response_body))
+                };
 
-            for (idx, lit) in self.forbidden_literals.iter().enumerate() {
-                if !lit.is_empty() && bytes_contain_ignore_ascii_case(bytes, lit.as_bytes()) {
-                    push_unique(&mut warnings, format!("forbidden_literal[{idx}]"));
+            if let Some(decoded_cow) = decoded_cow {
+                let bytes = decoded_cow.as_ref();
+
+                for (idx, lit) in self.forbidden_literals.iter().enumerate() {
+                    if !lit.is_empty() && bytes_contain_ignore_ascii_case(bytes, lit.as_bytes()) {
+                        push_unique(&mut warnings, format!("forbidden_literal[{idx}]"));
+                    }
                 }
-            }
 
-            let text = String::from_utf8_lossy(bytes);
-            self.audit_response_text_into(&text, &mut warnings);
-            if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                self.audit_response_json_value(&val, 0, &mut warnings);
+                let text = String::from_utf8_lossy(bytes);
+                self.audit_response_text_into(&text, &mut warnings);
+                let mut channels: BTreeMap<StreamDeltaChannel, String> = BTreeMap::new();
+                if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                    self.audit_response_json_value(&val, 0, &mut warnings);
+                    if matches!(&val, Value::Array(_) | Value::Object(_)) {
+                        append_streamed_response_deltas(&val, &mut channels);
+                    }
+                } else {
+                    // Multi-chunk SSE (`data: {...}`, including multi-line `data:` events and
+                    // `data: [...]` arrays) or NDJSON (`{...}` / `[...]`) streaming response:
+                    // audit every JSON event individually AND reassemble streamed deltas per
+                    // keyed channel so interleaved choices/blocks/tool-calls never corrupt
+                    // BPE-split tokens or JSON unescaping of `partial_json`/`arguments`.
+                    let mut sse_data_lines: Vec<&str> = Vec::new();
+                    let flush_sse_event = |data_lines: &mut Vec<&str>,
+                                           channels: &mut BTreeMap<StreamDeltaChannel, String>,
+                                           warnings: &mut Vec<String>| {
+                        if data_lines.is_empty() {
+                            return;
+                        }
+                        let joined = data_lines.join("\n");
+                        let trimmed = joined.trim();
+                        if !trimmed.is_empty() && trimmed != "[DONE]" {
+                            if let Ok(event_val) = serde_json::from_str::<Value>(trimmed) {
+                                self.audit_response_json_value(&event_val, 0, warnings);
+                                append_streamed_response_deltas(&event_val, channels);
+                            } else if data_lines.len() > 1 {
+                                // Fallback for compact blank-line-free SSE streams where each
+                                // `data:` line holds its own standalone JSON event.
+                                for single in data_lines.iter() {
+                                    let s = single.trim();
+                                    if s.is_empty() || s == "[DONE]" {
+                                        continue;
+                                    }
+                                    if let Ok(event_val) = serde_json::from_str::<Value>(s) {
+                                        self.audit_response_json_value(&event_val, 0, warnings);
+                                        append_streamed_response_deltas(&event_val, channels);
+                                    }
+                                }
+                            }
+                        }
+                        data_lines.clear();
+                    };
+
+                    for raw_line in text.lines() {
+                        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                        if line.trim().is_empty() {
+                            flush_sse_event(&mut sse_data_lines, &mut channels, &mut warnings);
+                            continue;
+                        }
+                        let trimmed_start = line.trim_start();
+                        if let Some(rest) = trimmed_start.strip_prefix("data:") {
+                            let payload = rest.strip_prefix(' ').unwrap_or(rest);
+                            sse_data_lines.push(payload);
+                        } else if trimmed_start.starts_with('{') || trimmed_start.starts_with('[') {
+                            flush_sse_event(&mut sse_data_lines, &mut channels, &mut warnings);
+                            let candidate = trimmed_start.trim_end();
+                            if let Ok(event_val) = serde_json::from_str::<Value>(candidate) {
+                                self.audit_response_json_value(&event_val, 0, &mut warnings);
+                                append_streamed_response_deltas(&event_val, &mut channels);
+                            }
+                        }
+                    }
+                    flush_sse_event(&mut sse_data_lines, &mut channels, &mut warnings);
+                }
+
+                for (channel, buf) in &channels {
+                    if buf.is_empty() {
+                        continue;
+                    }
+                    self.audit_response_text_into(buf, &mut warnings);
+                    let trimmed = buf.trim_start();
+                    if channel.is_json_channel()
+                        || trimmed.starts_with('{')
+                        || trimmed.starts_with('[')
+                    {
+                        if let Ok(inner) = serde_json::from_str::<Value>(buf) {
+                            self.audit_response_json_value(&inner, 0, &mut warnings);
+                        }
+                    }
+                }
             }
         }
 
@@ -1228,7 +1665,27 @@ impl PiiGuard {
             push_unique(warnings, tag);
         }
         if text.contains('%') {
-            let decoded = percent_decode_lossy(text);
+            let decoded = percent_decode_for_scan(text);
+            if !self.forbidden_literals.is_empty() {
+                let decoded_lower = decoded.to_lowercase();
+                for (idx, lit) in self.forbidden_literals.iter().enumerate() {
+                    if !lit.is_empty() && decoded_lower.contains(&lit.to_lowercase()) {
+                        push_unique(warnings, format!("forbidden_literal[{idx}]"));
+                    }
+                }
+            }
+            if self
+                .home_dir_prefixes
+                .iter()
+                .any(|home| contains_personal_home_path(&decoded, home))
+            {
+                push_unique(warnings, "personal_home_path");
+            } else if contains_generic_home_path(&decoded) {
+                push_unique(warnings, "generic_home_path");
+            }
+            if contains_macos_temp_hash(&decoded) {
+                push_unique(warnings, "macos_temp_hash");
+            }
             for tag in detect_embedded_secrets(&decoded) {
                 push_unique(warnings, tag);
             }
@@ -2307,45 +2764,262 @@ pub fn validate_cli_model_arg(model: &str) -> Result<()> {
 
 /// Validates `--extra-arg` values passed to child CLIs (`claude`, `codex`, `agy`),
 /// rejecting flags or overrides that bypass sandbox isolation, routing, MCP restrictions,
-/// or permission boundaries.
+/// session persistence/resumption, or permission boundaries.
 pub fn validate_extra_args(provider: &str, extra_args: &[String]) -> Result<()> {
-    const FORBIDDEN_FLAGS: &[&str] = &[
-        "--setting-sources",
-        "--mcp-config",
-        "--add-dir",
-        "--dangerously-skip-permissions",
-        "--allow-dangerously-skip-permissions",
-        "--permission-mode",
-        "--plugin-dir",
-        "--plugin-url",
-        "--chrome",
-        "--ide",
-        "--cloud",
-        "--settings",
-        "--remote",
-        "--remote-control",
-        "--remote-agent",
-        "--trust",
-        "--dangerously-bypass-approvals-and-sandbox",
-        "--yolo",
-        "--approval-mode",
-        "--mode",
+    const COMMON_FORBIDDEN_FLAG_NAMES: &[&str] = &[
+        "setting-sources",
+        "mcp-config",
+        "add-dir",
+        "dangerously-skip-permissions",
+        "allow-dangerously-skip-permissions",
+        "permission-mode",
+        "plugin-dir",
+        "plugin-url",
+        "chrome",
+        "ide",
+        "cloud",
+        "settings",
+        "remote",
+        "remote-control",
+        "remote-agent",
+        "trust",
+        "dangerously-bypass-approvals-and-sandbox",
+        "yolo",
+        "approval-mode",
+        "mode",
+    ];
+    const CODEX_FORBIDDEN_LONG_FLAGS: &[&str] = &[
+        "--config",
+        "--cd",
+        "--sandbox",
+        "--ask-for-approval",
+        "--approve-for-me",
+        "--dangerously-bypass-hook-trust",
+        "--ignore-user-config",
+        "--oss",
+        "--local-provider",
+        "--profile",
+        "--image",
+        "--output-last-message",
+        "--full-auto",
+        "--enable",
+        "--disable",
+        "--output-schema",
+        "--ignore-rules",
+        "--worktree",
+        "--remote-auth-token-env",
+    ];
+    const CODEX_FORBIDDEN_SUBCOMMANDS: &[&str] = &["resume", "fork", "review"];
+    const CLAUDE_FORBIDDEN_LONG_FLAGS: &[&str] = &[
+        "--tools",
+        "--allowed-tools",
+        "--allowedtools",
+        "--disallowed-tools",
+        "--disallowedtools",
+        "--continue",
+        "--resume",
+        "--from-pr",
+        "--teleport",
+        "--bg",
+        "--background",
+        "--agents",
+        "--debug-file",
+        "--file",
+        "--system-prompt",
+        "--append-system-prompt",
+        "--system-prompt-file",
+        "--append-system-prompt-file",
+        "--brief",
+        "--agent",
+        "--environment",
+        "--desktop",
+        "--json-schema",
+        "--worktree",
+        "--tmux",
+        "--bare",
+        "--permission-prompts",
+        "--permission-prompt-tool",
+        "--session-id",
+        "--fork-session",
+    ];
+    const CLAUDE_FORBIDDEN_SUBCOMMANDS: &[&str] = &[
+        "mcp",
+        "plugin",
+        "plugins",
+        "doctor",
+        "import",
+        "purge",
+        "gateway",
+        "install",
+        "update",
+        "upgrade",
+        "ultrareview",
+        "setup-token",
+        "auth",
+        "agents",
+        "attach",
+        "logs",
+        "rm",
+        "respawn",
+        "stop",
+        "kill",
+    ];
+    const AGY_FORBIDDEN_FLAG_NAMES: &[&str] = &[
+        "sandbox",
+        "continue",
+        "c",
+        "resume",
+        "r",
+        "conversation",
+        "log-file",
+        "json-schema",
+        "output-schema",
+        "project",
+        "remote-agent",
+        "remote-control",
+        "mode",
+        "settings",
+        "disable-slash-commands",
+        "prompt-interactive",
+        "i",
+        "agent",
+        "new-project",
+        "print",
+        "prompt",
+        "p",
+    ];
+    const AGY_FORBIDDEN_SUBCOMMANDS: &[&str] = &[
+        "mcp",
+        "plugin",
+        "plugins",
+        "remote-control",
+        "mic-serve",
+        "acp",
+        "install",
+        "update",
+        "conversations",
+        "usage",
+        "agent",
+        "agents",
+    ];
+    // Known benign value-taking `agy` flags that may consume the immediately following
+    // argv token when specified without `=`. Any other non-flag token is rejected so Go's
+    // `flag` package can never stop flag parsing early or execute unintended subcommands.
+    const AGY_VALUE_TAKING_FLAG_NAMES: &[&str] = &[
+        "output-format",
+        "format",
+        "color",
+        "max-turns",
+        "model",
+        "effort",
+        "thinking",
+        "thinking-budget",
+        "thinking-level",
+        "temperature",
+        "max-tokens",
+        "timeout",
     ];
     const FORBIDDEN_SUBSTRINGS: &[&str] = &["danger-full-access", "openai_base_url"];
+
+    let provider_lower = provider.trim().to_ascii_lowercase();
+    let is_codex = provider_lower == "codex";
+    let is_claude = provider_lower == "claude";
+    let is_agy = provider_lower == "agy" || provider_lower == "antigravity";
+
+    let mut agy_expect_flag_value = false;
 
     for arg in extra_args {
         if arg.contains('\0') {
             bail!("extra CLI argument for provider {provider:?} must not contain NUL bytes");
         }
         let trimmed = arg.trim();
+        if trimmed == "--" {
+            bail!(
+                "disallowed extra CLI argument {arg:?} for provider {provider:?} (\"--\" terminates option parsing)"
+            );
+        }
         let lower = trimmed.to_ascii_lowercase();
-        for flag in FORBIDDEN_FLAGS {
-            if lower == *flag || lower.starts_with(&format!("{flag}=")) {
+        let flag_name_lower = lower.split_once('=').map_or(lower.as_str(), |(k, _)| k);
+
+        // Common `--<flag>` / `--<flag>=...` check across all providers.
+        if let Some(long_name) = flag_name_lower.strip_prefix("--") {
+            if COMMON_FORBIDDEN_FLAG_NAMES.contains(&long_name) {
                 bail!(
                     "disallowed extra CLI argument {arg:?} for provider {provider:?} (overrides sandbox isolation or permissions)"
                 );
             }
         }
+
+        if is_codex {
+            let short_cluster = flag_name_lower
+                .strip_prefix('-')
+                .filter(|s| !s.starts_with('-'));
+            let is_codex_short = short_cluster.is_some_and(|cluster| {
+                cluster
+                    .bytes()
+                    .any(|b| matches!(b, b'c' | b's' | b'p' | b'i' | b'o' | b'a'))
+            });
+            if is_codex_short || CODEX_FORBIDDEN_LONG_FLAGS.contains(&flag_name_lower) {
+                bail!(
+                    "disallowed extra CLI argument {arg:?} for provider {provider:?} (overrides Codex sandbox, config, working dir, or I/O isolation)"
+                );
+            }
+            if !trimmed.starts_with('-') && CODEX_FORBIDDEN_SUBCOMMANDS.contains(&lower.as_str()) {
+                bail!(
+                    "disallowed extra CLI subcommand token {arg:?} for provider {provider:?}"
+                );
+            }
+        } else if is_claude {
+            let short_cluster = flag_name_lower
+                .strip_prefix('-')
+                .filter(|s| !s.starts_with('-'));
+            let is_claude_short = short_cluster.is_some_and(|cluster| {
+                cluster.bytes().any(|b| matches!(b, b'c' | b'r' | b'w'))
+            });
+            if is_claude_short || CLAUDE_FORBIDDEN_LONG_FLAGS.contains(&flag_name_lower) {
+                bail!(
+                    "disallowed extra CLI argument {arg:?} for provider {provider:?} (overrides Claude tool, session, prompt, or file isolation)"
+                );
+            }
+            if !trimmed.starts_with('-') && CLAUDE_FORBIDDEN_SUBCOMMANDS.contains(&lower.as_str()) {
+                bail!(
+                    "disallowed extra CLI subcommand token {arg:?} for provider {provider:?}"
+                );
+            }
+        } else if is_agy {
+            // Go's `flag` package accepts both `-flag` and `--flag` (but treats bare `"-"` as a
+            // positional argument), and stops parsing flags at the first non-flag positional token.
+            if trimmed != "-"
+                && let Some(norm_name) = flag_name_lower
+                    .strip_prefix("--")
+                    .or_else(|| flag_name_lower.strip_prefix('-'))
+            {
+                if norm_name.is_empty()
+                    || norm_name.starts_with('-')
+                    || COMMON_FORBIDDEN_FLAG_NAMES.contains(&norm_name)
+                    || AGY_FORBIDDEN_FLAG_NAMES.contains(&norm_name)
+                {
+                    bail!(
+                        "disallowed extra CLI argument {arg:?} for provider {provider:?} (overrides Antigravity sandbox, session, or permission isolation)"
+                    );
+                }
+                agy_expect_flag_value =
+                    !trimmed.contains('=') && AGY_VALUE_TAKING_FLAG_NAMES.contains(&norm_name);
+            } else {
+                if AGY_FORBIDDEN_SUBCOMMANDS.contains(&lower.as_str()) {
+                    bail!(
+                        "disallowed extra CLI subcommand token {arg:?} for provider {provider:?}"
+                    );
+                }
+                if !agy_expect_flag_value {
+                    bail!(
+                        "disallowed bare positional extra CLI argument {arg:?} for provider {provider:?} (use --flag=value or place only after a value-taking flag)"
+                    );
+                }
+                agy_expect_flag_value = false;
+            }
+        }
+
         for needle in FORBIDDEN_SUBSTRINGS {
             if lower.contains(needle) {
                 bail!(
@@ -2358,8 +3032,9 @@ pub fn validate_extra_args(provider: &str, extra_args: &[String]) -> Result<()> 
 }
 
 /// Collects local machine and profile PII hints (non-generic hostname, plus any email /
-/// `accountUuid` / `chatgpt_account_id` / `userID` found in `source_profile/.claude.json` or
-/// `source_profile/auth.json` JWT payload) so callers can auto-seed [`PiiGuard::with_forbidden_literals`].
+/// `accountUuid` / `chatgpt_account_id` / `userID` / Google account ID found in
+/// `source_profile/.claude.json`, `source_profile/auth.json`, or `~/.gemini/google_accounts.json`
+/// and `~/.gemini/oauth_creds.json`) so callers can auto-seed [`PiiGuard::with_forbidden_literals`].
 ///
 /// Best-effort and never fails if files or fields are absent.
 pub fn collect_local_pii_hints(source_profile: Option<&Path>) -> Vec<String> {
@@ -2378,12 +3053,17 @@ pub fn collect_local_pii_hints(source_profile: Option<&Path>) -> Vec<String> {
         }
     }
 
-    // 2. Candidate `.claude.json` and `auth.json` paths.
+    // 2. Candidate `.claude.json`, `auth.json`, and `~/.gemini/{google_accounts,oauth_creds}.json` paths.
     let mut claude_json_paths = Vec::new();
     let mut codex_auth_paths = Vec::new();
+    let mut gemini_paths = Vec::new();
     if let Some(dir) = source_profile {
         claude_json_paths.push(dir.join(".claude.json"));
         codex_auth_paths.push(dir.join("auth.json"));
+        gemini_paths.push(dir.join("google_accounts.json"));
+        gemini_paths.push(dir.join("oauth_creds.json"));
+        gemini_paths.push(dir.join(".gemini").join("google_accounts.json"));
+        gemini_paths.push(dir.join(".gemini").join("oauth_creds.json"));
     } else {
         if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
             claude_json_paths.push(PathBuf::from(dir).join(".claude.json"));
@@ -2393,6 +3073,8 @@ pub fn collect_local_pii_hints(source_profile: Option<&Path>) -> Vec<String> {
             claude_json_paths.push(h.join(".claude.json"));
             claude_json_paths.push(h.join(".claude").join(".claude.json"));
             codex_auth_paths.push(h.join(".codex").join("auth.json"));
+            gemini_paths.push(h.join(".gemini").join("google_accounts.json"));
+            gemini_paths.push(h.join(".gemini").join("oauth_creds.json"));
         }
         if let Some(dir) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
             codex_auth_paths.push(PathBuf::from(dir).join("auth.json"));
@@ -2404,6 +3086,9 @@ pub fn collect_local_pii_hints(source_profile: Option<&Path>) -> Vec<String> {
     }
     for path in codex_auth_paths {
         extract_codex_auth_pii_hints(&path, &mut hints);
+    }
+    for path in gemini_paths {
+        extract_gemini_pii_hints(&path, &mut hints);
     }
 
     hints
@@ -2473,13 +3158,14 @@ fn push_pii_hint_value(hints: &mut Vec<String>, val: &str, min_len: usize) {
 }
 
 fn extract_claude_json_pii_hints(path: &Path, hints: &mut Vec<String>) {
-    let Ok(bytes) = fs::read(path).map(Zeroizing::new) else {
+    let Ok(bytes) = read_bounded_regular_file_nofollow_zeroizing(path, MAX_PII_HINT_FILE_BYTES)
+    else {
         return;
     };
-    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes).map(ZeroizingJsonValue) else {
         return;
     };
-    if let Some(obj) = val.as_object() {
+    if let Some(obj) = val.0.as_object() {
         for key in ["email", "emailAddress", "userEmail"] {
             if let Some(s) = obj.get(key).and_then(Value::as_str) {
                 if contains_email_address(s) {
@@ -2522,13 +3208,14 @@ fn extract_claude_json_pii_hints(path: &Path, hints: &mut Vec<String>) {
 }
 
 fn extract_codex_auth_pii_hints(path: &Path, hints: &mut Vec<String>) {
-    let Ok(bytes) = fs::read(path).map(Zeroizing::new) else {
+    let Ok(bytes) = read_bounded_regular_file_nofollow_zeroizing(path, MAX_CREDENTIAL_FILE_BYTES)
+    else {
         return;
     };
-    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes).map(ZeroizingJsonValue) else {
         return;
     };
-    let Some(obj) = val.as_object() else {
+    let Some(obj) = val.0.as_object() else {
         return;
     };
 
@@ -2576,10 +3263,106 @@ fn extract_codex_auth_pii_hints(path: &Path, hints: &mut Vec<String>) {
         let Some(decoded) = base64_decode_loose(payload_b64).map(Zeroizing::new) else {
             continue;
         };
-        let Ok(claims) = serde_json::from_slice::<Value>(&decoded) else {
+        let Ok(claims) = serde_json::from_slice::<Value>(&decoded).map(ZeroizingJsonValue) else {
             continue;
         };
-        extract_jwt_claim_pii_hints(&claims, hints);
+        extract_jwt_claim_pii_hints(&claims.0, hints);
+    }
+}
+
+fn extract_gemini_pii_hints(path: &Path, hints: &mut Vec<String>) {
+    let Ok(bytes) = read_bounded_regular_file_nofollow_zeroizing(path, MAX_CREDENTIAL_FILE_BYTES)
+    else {
+        return;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes).map(ZeroizingJsonValue) else {
+        return;
+    };
+    extract_gemini_json_value_pii_hints(&val.0, 0, hints);
+}
+
+fn extract_gemini_json_value_pii_hints(val: &Value, depth: usize, hints: &mut Vec<String>) {
+    if depth > 6 {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            if contains_email_address(s) {
+                push_pii_hint_value(hints, s, 5);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                extract_gemini_json_value_pii_hints(item, depth + 1, hints);
+            }
+        }
+        Value::Object(obj) => {
+            for key in [
+                "active",
+                "email",
+                "emailAddress",
+                "userEmail",
+                "user_email",
+                "account",
+            ] {
+                if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                    if contains_email_address(s) {
+                        push_pii_hint_value(hints, s, 5);
+                    }
+                }
+            }
+            if let Some(old_list) = obj.get("old").and_then(Value::as_array) {
+                for item in old_list {
+                    if let Some(s) = item.as_str() {
+                        if contains_email_address(s) {
+                            push_pii_hint_value(hints, s, 5);
+                        }
+                    }
+                }
+            }
+            for key in [
+                "account_id",
+                "accountId",
+                "account_uuid",
+                "accountUuid",
+                "user_id",
+                "userId",
+                "google_account_id",
+                "sub",
+            ] {
+                if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                    push_pii_hint_value(hints, s, 8);
+                }
+            }
+            for key in ["id_token", "access_token"] {
+                if let Some(jwt) = obj.get(key).and_then(Value::as_str) {
+                    let mut parts = jwt.split('.');
+                    let _hdr = parts.next();
+                    let Some(payload_b64) = parts.next() else {
+                        continue;
+                    };
+                    if parts.next().is_none() {
+                        continue;
+                    }
+                    let Some(decoded) = base64_decode_loose(payload_b64).map(Zeroizing::new) else {
+                        continue;
+                    };
+                    let Ok(claims) =
+                        serde_json::from_slice::<Value>(&decoded).map(ZeroizingJsonValue)
+                    else {
+                        continue;
+                    };
+                    extract_jwt_claim_pii_hints(&claims.0, hints);
+                    if let Some(sub) = claims.0.get("sub").and_then(Value::as_str) {
+                        push_pii_hint_value(hints, sub, 8);
+                    }
+                }
+            }
+            if let Some(accounts) = obj.get("accounts") {
+                extract_gemini_json_value_pii_hints(accounts, depth + 1, hints);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2790,10 +3573,7 @@ pub fn build_codex_command_with_options(
         cmd.arg("exec");
         cmd.arg("--ephemeral");
         cmd.arg("--skip-git-repo-check");
-        let caller_set_sandbox = extra_args.iter().any(|a| {
-            a == "-s" || a == "--sandbox" || a.starts_with("--sandbox=") || a.starts_with("-s=")
-        });
-        if !allow_tools && !caller_set_sandbox {
+        if !allow_tools {
             cmd.args(["-s", "read-only"]);
         }
     }
@@ -2857,7 +3637,7 @@ pub fn build_agy_command_with_options(
     let mut cmd = tokio::process::Command::new("agy");
     cmd.current_dir(workspace.workdir());
 
-    configure_allowlisted_sandbox_env(&mut cmd, workspace, "agy", true, &[]);
+    configure_allowlisted_sandbox_env(&mut cmd, workspace, "agy", false, &[]);
 
     cmd.env("HTTPS_PROXY", proxy_url);
     cmd.env("HTTP_PROXY", proxy_url);
@@ -2866,7 +3646,7 @@ pub fn build_agy_command_with_options(
     cmd.env("no_proxy", "127.0.0.1,localhost");
 
     cmd.arg("--disable-slash-commands");
-    if !allow_tools && !extra_args.iter().any(|a| a == "--sandbox") {
+    if !allow_tools {
         cmd.arg("--sandbox");
     }
 
@@ -2878,11 +3658,11 @@ pub fn build_agy_command_with_options(
         cmd.arg(format!("--model={m}"));
     }
 
-    cmd.args(extra_args);
-
     if let Some(p) = prompt {
         cmd.arg(format!("-p={p}"));
     }
+
+    cmd.args(extra_args);
 
     cmd
 }
@@ -3169,7 +3949,7 @@ fn looks_like_json(bytes: &[u8]) -> bool {
 /// Pure-Rust bounded RFC 1952 (gzip) + RFC 1951 (DEFLATE) decompressor.
 /// Handles stored, fixed, and dynamic Huffman blocks, multi-member streams with isolated
 /// member windows, FEXTRA/FNAME/FCOMMENT/FHCRC, and IEEE CRC-32 + ISIZE verification.
-fn gunzip_bounded(data: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+pub fn gunzip_bounded(data: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
     let mut pos = 0usize;
     let mut all_out = Vec::new();
     let mut member_count = 0usize;
@@ -3678,7 +4458,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode_lossy(input: &str) -> String {
+fn percent_decode_for_scan(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -3694,6 +4474,259 @@ fn percent_decode_lossy(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    percent_decode_for_scan(input)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum StreamDeltaChannel {
+    /// OpenAI Responses API string `delta`, keyed by event `type`, `item_id`, `output_index`, `content_index`.
+    ResponsesDelta {
+        kind: String,
+        item_key: String,
+        output_index: u64,
+        content_index: u64,
+    },
+    /// Anthropic content block text (`content_block.text` / `delta.text`), keyed by block `index`.
+    AnthropicText(u64),
+    /// Anthropic content block thinking (`content_block.thinking` / `delta.thinking`), keyed by block `index`.
+    AnthropicThinking(u64),
+    /// Anthropic tool call `partial_json` (`delta.partial_json`), keyed by block `index`.
+    AnthropicPartialJson(u64),
+    /// OpenAI Chat Completions `choices[].delta.content`, keyed by choice `index`.
+    OpenAiChoiceContent(u64),
+    /// OpenAI Chat Completions `choices[].delta.reasoning_content` / `reasoning`, keyed by choice `index`.
+    OpenAiChoiceReasoning(u64),
+    /// OpenAI Chat Completions `choices[].delta.tool_calls[].function.arguments`, keyed by `(choice_idx, tool_call_idx)`.
+    OpenAiChoiceToolArgs(u64, u64),
+    /// OpenAI Chat Completions legacy `choices[].delta.function_call.arguments`, keyed by choice `index`.
+    OpenAiChoiceLegacyFuncArgs(u64),
+    /// Gemini / Cloud Code `candidates[].content.parts[].text`, keyed by `(cand_idx, is_thought)`.
+    GeminiCandidateText(u64, bool),
+}
+
+impl StreamDeltaChannel {
+    fn is_json_channel(&self) -> bool {
+        matches!(
+            self,
+            Self::AnthropicPartialJson(_)
+                | Self::OpenAiChoiceToolArgs(_, _)
+                | Self::OpenAiChoiceLegacyFuncArgs(_)
+        )
+    }
+}
+
+fn push_delta_channel(
+    channels: &mut BTreeMap<StreamDeltaChannel, String>,
+    channel: StreamDeltaChannel,
+    chunk: &str,
+) {
+    if !chunk.is_empty() {
+        channels.entry(channel).or_default().push_str(chunk);
+    }
+}
+
+fn append_gemini_candidates_text(
+    obj: &serde_json::Map<String, Value>,
+    channels: &mut BTreeMap<StreamDeltaChannel, String>,
+) {
+    if let Some(candidates) = obj.get("candidates").and_then(Value::as_array) {
+        for (cand_pos, cand) in candidates.iter().enumerate() {
+            let cand_idx = cand
+                .get("index")
+                .and_then(Value::as_u64)
+                .unwrap_or(cand_pos as u64);
+            if let Some(parts) = cand
+                .get("content")
+                .and_then(|c| c.get("parts"))
+                .and_then(Value::as_array)
+            {
+                for part in parts {
+                    if let Some(t) = part.get("text").and_then(Value::as_str) {
+                        let is_thought =
+                            part.get("thought").and_then(Value::as_bool).unwrap_or(false);
+                        push_delta_channel(
+                            channels,
+                            StreamDeltaChannel::GeminiCandidateText(cand_idx, is_thought),
+                            t,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extracts incremental streamed text/JSON deltas from a single Anthropic, OpenAI Responses,
+/// OpenAI Chat Completions, or Gemini / Cloud Code SSE/NDJSON event (including `Value::Array`
+/// batches) into separate keyed reassembly channels so interleaved blocks/choices/tool calls
+/// never corrupt BPE-split tokens or JSON unescaping.
+fn append_streamed_response_deltas(
+    event: &Value,
+    channels: &mut BTreeMap<StreamDeltaChannel, String>,
+) {
+    append_streamed_response_deltas_inner(event, channels, 0);
+}
+
+fn append_streamed_response_deltas_inner(
+    event: &Value,
+    channels: &mut BTreeMap<StreamDeltaChannel, String>,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    match event {
+        Value::Array(items) => {
+            for item in items {
+                append_streamed_response_deltas_inner(item, channels, depth + 1);
+            }
+            return;
+        }
+        Value::Object(_) => {}
+        _ => return,
+    }
+    let Some(obj) = event.as_object() else {
+        return;
+    };
+
+    let block_idx = obj.get("index").and_then(Value::as_u64).unwrap_or(0);
+
+    // Anthropic `content_block_delta` (`delta.text`, `delta.thinking`, `delta.partial_json`)
+    // AND OpenAI Responses API (`delta` as string).
+    if let Some(delta) = obj.get("delta") {
+        match delta {
+            Value::String(s) => {
+                let kind = obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let item_key = obj
+                    .get("item_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let output_index = obj.get("output_index").and_then(Value::as_u64).unwrap_or(0);
+                let content_index = obj
+                    .get("content_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                push_delta_channel(
+                    channels,
+                    StreamDeltaChannel::ResponsesDelta {
+                        kind,
+                        item_key,
+                        output_index,
+                        content_index,
+                    },
+                    s,
+                );
+            }
+            Value::Object(dmap) => {
+                if let Some(s) = dmap.get("text").and_then(Value::as_str) {
+                    push_delta_channel(channels, StreamDeltaChannel::AnthropicText(block_idx), s);
+                }
+                if let Some(s) = dmap.get("thinking").and_then(Value::as_str) {
+                    push_delta_channel(
+                        channels,
+                        StreamDeltaChannel::AnthropicThinking(block_idx),
+                        s,
+                    );
+                }
+                if let Some(s) = dmap.get("partial_json").and_then(Value::as_str) {
+                    push_delta_channel(
+                        channels,
+                        StreamDeltaChannel::AnthropicPartialJson(block_idx),
+                        s,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Anthropic `content_block_start` (`content_block.text`, `content_block.thinking`).
+    if let Some(cb) = obj.get("content_block").and_then(Value::as_object) {
+        if let Some(s) = cb.get("text").and_then(Value::as_str) {
+            push_delta_channel(channels, StreamDeltaChannel::AnthropicText(block_idx), s);
+        }
+        if let Some(s) = cb.get("thinking").and_then(Value::as_str) {
+            push_delta_channel(
+                channels,
+                StreamDeltaChannel::AnthropicThinking(block_idx),
+                s,
+            );
+        }
+    }
+
+    // OpenAI Chat Completions (`choices[].delta.content`, `choices[].delta.reasoning_content`,
+    // `choices[].delta.reasoning`, `choices[].delta.tool_calls[].function.arguments`,
+    // `choices[].delta.function_call.arguments`).
+    if let Some(choices) = obj.get("choices").and_then(Value::as_array) {
+        for (choice_pos, choice) in choices.iter().enumerate() {
+            let choice_idx = choice
+                .get("index")
+                .and_then(Value::as_u64)
+                .unwrap_or(choice_pos as u64);
+            if let Some(dmap) = choice.get("delta").and_then(Value::as_object) {
+                if let Some(s) = dmap.get("content").and_then(Value::as_str) {
+                    push_delta_channel(
+                        channels,
+                        StreamDeltaChannel::OpenAiChoiceContent(choice_idx),
+                        s,
+                    );
+                }
+                for rkey in ["reasoning_content", "reasoning"] {
+                    if let Some(s) = dmap.get(rkey).and_then(Value::as_str) {
+                        push_delta_channel(
+                            channels,
+                            StreamDeltaChannel::OpenAiChoiceReasoning(choice_idx),
+                            s,
+                        );
+                    }
+                }
+                if let Some(tool_calls) = dmap.get("tool_calls").and_then(Value::as_array) {
+                    for (tc_pos, tc) in tool_calls.iter().enumerate() {
+                        let tc_idx = tc
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(tc_pos as u64);
+                        if let Some(args) = tc
+                            .get("function")
+                            .and_then(|f| f.get("arguments"))
+                            .and_then(Value::as_str)
+                        {
+                            push_delta_channel(
+                                channels,
+                                StreamDeltaChannel::OpenAiChoiceToolArgs(choice_idx, tc_idx),
+                                args,
+                            );
+                        }
+                    }
+                }
+                if let Some(args) = dmap
+                    .get("function_call")
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(Value::as_str)
+                {
+                    push_delta_channel(
+                        channels,
+                        StreamDeltaChannel::OpenAiChoiceLegacyFuncArgs(choice_idx),
+                        args,
+                    );
+                }
+            }
+        }
+    }
+
+    // Gemini (`candidates[].content.parts[].text`) & Cloud Code (`response.candidates[].content.parts[].text`).
+    append_gemini_candidates_text(obj, channels);
+    if let Some(resp_obj) = obj.get("response").and_then(Value::as_object) {
+        append_gemini_candidates_text(resp_obj, channels);
+    }
 }
 
 fn bytes_contain_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
@@ -3783,6 +4816,7 @@ fn has_hard_fail_residual(warnings: &[String]) -> bool {
             || w == "artifacts_block"
             || w == "macos_temp_hash"
             || w == "unparseable_turn_metadata"
+            || w == "response_body_decode_error"
     })
 }
 
@@ -3855,12 +4889,33 @@ fn find_tag_start(text: &str, tag_prefix: &str) -> Option<usize> {
     None
 }
 
+fn is_rule_close_boundary(b: Option<u8>) -> bool {
+    match b {
+        None => true,
+        Some(c) => c == b'>' || c == b'[' || c == b'/' || c.is_ascii_whitespace(),
+    }
+}
+
+fn contains_rule_close_tag(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = find_ascii_ignore_case(&text[offset..], "</rule") {
+        let after = offset + rel + "</rule".len();
+        if is_rule_close_boundary(bytes.get(after).copied()) {
+            return true;
+        }
+        offset = after;
+    }
+    false
+}
+
 fn contains_user_rules_or_info_tag(text: &str) -> bool {
     find_tag_start(text, "<user_rules").is_some()
         || find_tag_start(text, "</user_rules").is_some()
         || find_tag_start(text, "<user_information").is_some()
         || find_tag_start(text, "</user_information").is_some()
         || contains_ascii_ignore_case(text, "<rule[")
+        || contains_rule_close_tag(text)
 }
 
 fn contains_skills_tag_or_path(text: &str) -> bool {
@@ -3873,166 +4928,422 @@ fn contains_artifacts_tag(text: &str) -> bool {
     find_tag_start(text, "<artifacts").is_some() || find_tag_start(text, "</artifacts").is_some()
 }
 
+/// Returns `true` if the tag starting at `bytes[lt..]` starts on its own line (only ASCII
+/// horizontal whitespace/CR before it since the preceding `\n`, or start of string).
+fn is_line_anchored_open(bytes: &[u8], lt: usize) -> bool {
+    let mut i = lt;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b'\n' => return true,
+            b' ' | b'\t' | b'\r' => continue,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Returns `true` if the closing tag at `bytes[lt..end]` stands alone on its line
+/// (only ASCII horizontal whitespace/CR before it since the preceding `\n`, and followed by
+/// EOF, ASCII whitespace, or an adjacent `<` tag such as `</user_rules><user_information>`).
+/// Scans backwards only through whitespace for amortized O(1) cost.
+fn is_line_anchored_close(bytes: &[u8], lt: usize, end: usize) -> bool {
+    let after_ok =
+        end >= bytes.len() || matches!(bytes[end], b'\n' | b'\r' | b' ' | b'\t' | b'<');
+    if !after_ok {
+        return false;
+    }
+    is_line_anchored_open(bytes, lt)
+}
+
 /// Finds the matching closing tag for an opened `<tag_name ...>` block starting at `inner_start`,
-/// preferring a balanced depth-aware close (and when an embedded prose mention of `</tag_name>`
-/// is followed later by a line-anchored closing `</tag_name>`, extending through the outermost
-/// line-anchored closing tag so embedded mentions never leak the tail of private rules/skills).
+/// scanning `<` byte positions linearly in a single O(N) pass.
+///
+/// Tracks nested `<tag_name>` depth until `depth` reaches `0` (`first_close`). If `first_close`
+/// was an embedded prose mention inside private rules/skills and is followed by a line-anchored
+/// closing `</tag_name>` before any new opening `<tag_name`, extends through that line-anchored
+/// closing tag; stops immediately once a new non-nested opening `<tag_name` appears at `depth == 0`
+/// so benign text between separate blocks is never swallowed and multi-block scans remain O(N).
 fn find_matching_close_tag(text: &str, inner_start: usize, tag_name: &str) -> Option<(usize, usize)> {
-    let open_prefix = format!("<{tag_name}");
-    let close_prefix = format!("</{tag_name}");
     let bytes = text.as_bytes();
+    let tag_bytes = tag_name.as_bytes();
+    let tag_len = tag_bytes.len();
     let mut cursor = inner_start;
     let mut depth = 1usize;
     let mut first_close: Option<(usize, usize)> = None;
     let mut last_line_anchored_close: Option<(usize, usize)> = None;
 
-    while cursor < text.len() {
-        let next_open = find_tag_start(&text[cursor..], &open_prefix).map(|r| cursor + r);
-        let next_close = find_tag_start(&text[cursor..], &close_prefix).map(|r| cursor + r);
-        match (next_open, next_close) {
-            (Some(o), Some(c)) if o < c => {
-                let after_name = o + open_prefix.len();
-                let (end, self_close) = if let Some(rel_gt) = text[after_name..].find('>') {
+    while cursor < bytes.len() {
+        let Some(rel_lt) = bytes[cursor..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        let lt = cursor + rel_lt;
+
+        // Check closing tag `</tag_name` with valid tag-name boundary.
+        if lt + 2 + tag_len <= bytes.len()
+            && bytes[lt + 1] == b'/'
+            && bytes[lt + 2..lt + 2 + tag_len].eq_ignore_ascii_case(tag_bytes)
+            && is_tag_name_boundary(bytes.get(lt + 2 + tag_len).copied())
+        {
+            let after_name = lt + 2 + tag_len;
+            let end = bytes[after_name..]
+                .iter()
+                .position(|&b| b == b'>')
+                .map_or(bytes.len(), |r| after_name + r + 1);
+            if depth > 1 {
+                depth -= 1;
+            } else {
+                depth = 0;
+                if first_close.is_none() {
+                    first_close = Some((lt, end));
+                }
+                if is_line_anchored_close(bytes, lt, end) {
+                    last_line_anchored_close = Some((lt, end));
+                }
+            }
+            cursor = end;
+            continue;
+        }
+
+        // Check opening tag `<tag_name` with valid tag-name boundary.
+        if lt + 1 + tag_len <= bytes.len()
+            && bytes[lt + 1..lt + 1 + tag_len].eq_ignore_ascii_case(tag_bytes)
+            && is_tag_name_boundary(bytes.get(lt + 1 + tag_len).copied())
+        {
+            // Once depth has reached 0, a new opening `<tag_name` begins a separate sibling block:
+            // stop extending `last_line_anchored_close` immediately.
+            if depth == 0 {
+                break;
+            }
+            let after_name = lt + 1 + tag_len;
+            let (end, self_close) =
+                if let Some(rel_gt) = bytes[after_name..].iter().position(|&b| b == b'>') {
                     let gt = after_name + rel_gt;
                     (gt + 1, text[after_name..gt].trim_end().ends_with('/'))
                 } else {
-                    (text.len(), false)
+                    (bytes.len(), false)
                 };
-                if !self_close {
-                    depth += 1;
-                }
-                cursor = end;
+            if !self_close {
+                depth += 1;
             }
-            (_, Some(c)) => {
-                let after_name = c + close_prefix.len();
-                let end = if let Some(rel_gt) = text[after_name..].find('>') {
-                    after_name + rel_gt + 1
-                } else {
-                    text.len()
-                };
-                if depth > 1 {
-                    depth -= 1;
-                } else {
-                    if first_close.is_none() {
-                        first_close = Some((c, end));
-                    }
-                    let line_start = text[..c].rfind('\n').map_or(0, |i| i + 1);
-                    let before_on_line = text[line_start..c].trim();
-                    let after_ok = end >= bytes.len()
-                        || matches!(bytes[end], b'\n' | b'\r' | b' ' | b'\t');
-                    if before_on_line.is_empty() && after_ok {
-                        last_line_anchored_close = Some((c, end));
-                    }
-                }
-                cursor = end;
-            }
-            _ => break,
+            cursor = end;
+            continue;
         }
+
+        cursor = lt + 1;
     }
 
     last_line_anchored_close.or(first_close)
 }
 
-/// Unconditionally removes every `<tag_name ...>...</tag_name>` block (and any orphaned
-/// opening/closing `<tag_name` or `</tag_name>` tags) regardless of inner content.
+#[derive(Debug, Clone, Copy)]
+enum BlockTagKind {
+    Open {
+        self_closing: bool,
+        line_anchored: bool,
+    },
+    Close {
+        line_anchored: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BlockTagToken {
+    start: usize,
+    end: usize,
+    kind: BlockTagKind,
+}
+
+fn tokenize_named_xml_tags(text: &str, tag_name: &str) -> Vec<BlockTagToken> {
+    let bytes = text.as_bytes();
+    let tag_bytes = tag_name.as_bytes();
+    let tag_len = tag_bytes.len();
+    let mut tokens = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() {
+        let Some(rel_lt) = bytes[cursor..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        let lt = cursor + rel_lt;
+
+        // Closing `</tag_name...>`
+        if lt + 2 + tag_len <= bytes.len()
+            && bytes[lt + 1] == b'/'
+            && bytes[lt + 2..lt + 2 + tag_len].eq_ignore_ascii_case(tag_bytes)
+            && is_tag_name_boundary(bytes.get(lt + 2 + tag_len).copied())
+        {
+            let after_name = lt + 2 + tag_len;
+            let end = bytes[after_name..]
+                .iter()
+                .position(|&b| b == b'>')
+                .map_or(bytes.len(), |r| after_name + r + 1);
+            tokens.push(BlockTagToken {
+                start: lt,
+                end,
+                kind: BlockTagKind::Close {
+                    line_anchored: is_line_anchored_close(bytes, lt, end),
+                },
+            });
+            cursor = end;
+            continue;
+        }
+
+        // Opening `<tag_name...>`
+        if lt + 1 + tag_len <= bytes.len()
+            && bytes[lt + 1..lt + 1 + tag_len].eq_ignore_ascii_case(tag_bytes)
+            && is_tag_name_boundary(bytes.get(lt + 1 + tag_len).copied())
+        {
+            let after_name = lt + 1 + tag_len;
+            let (end, self_closing) =
+                if let Some(rel_gt) = bytes[after_name..].iter().position(|&b| b == b'>') {
+                    let gt = after_name + rel_gt;
+                    (gt + 1, text[after_name..gt].trim_end().ends_with('/'))
+                } else {
+                    (bytes.len(), false)
+                };
+            tokens.push(BlockTagToken {
+                start: lt,
+                end,
+                kind: BlockTagKind::Open {
+                    self_closing,
+                    line_anchored: is_line_anchored_open(bytes, lt),
+                },
+            });
+            cursor = end;
+            continue;
+        }
+
+        cursor = lt + 1;
+    }
+
+    tokens
+}
+
+fn tokenize_rule_tags(text: &str) -> Vec<BlockTagToken> {
+    let bytes = text.as_bytes();
+    let mut tokens = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() {
+        let Some(rel_lt) = bytes[cursor..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        let lt = cursor + rel_lt;
+
+        // Opening `<rule[...]`
+        if lt + 6 <= bytes.len() && bytes[lt..lt + 6].eq_ignore_ascii_case(b"<rule[") {
+            let after_prefix = lt + 6;
+            let (end, self_closing) =
+                if let Some(rel_gt) = bytes[after_prefix..].iter().position(|&b| b == b'>') {
+                    let gt = after_prefix + rel_gt;
+                    (gt + 1, text[after_prefix..gt].trim_end().ends_with('/'))
+                } else {
+                    (bytes.len(), false)
+                };
+            tokens.push(BlockTagToken {
+                start: lt,
+                end,
+                kind: BlockTagKind::Open {
+                    self_closing,
+                    line_anchored: is_line_anchored_open(bytes, lt),
+                },
+            });
+            cursor = end;
+            continue;
+        }
+
+        // Closing `</rule>`, `</rule[...]>`, or `</rule >` (with optional whitespace before `>`/`[`)
+        if lt + 6 <= bytes.len()
+            && bytes[lt..lt + 6].eq_ignore_ascii_case(b"</rule")
+            && is_rule_close_boundary(bytes.get(lt + 6).copied())
+        {
+            let after_rule = lt + 6;
+            let end = bytes[after_rule..]
+                .iter()
+                .position(|&b| b == b'>')
+                .map_or(bytes.len(), |r| after_rule + r + 1);
+            tokens.push(BlockTagToken {
+                start: lt,
+                end,
+                kind: BlockTagKind::Close {
+                    line_anchored: is_line_anchored_close(bytes, lt, end),
+                },
+            });
+            cursor = end;
+            continue;
+        }
+
+        cursor = lt + 1;
+    }
+
+    tokens
+}
+
+/// Strictly O(N) unconditional block stripper operating on pre-tokenized open/close XML tags.
+///
+/// Tracks nesting depth and, when a block's initial close is non-line-anchored, extends stripping
+/// through any subsequent closing tag that appears before an intervening line-anchored opener
+/// (using `no_extend_until` so balanced repeated blocks stay O(N)).
+///
+/// When `strip_orphan_closes_when_safe` is `true`, orphaned closing tags are stripped ONLY if
+/// Pass 1 did not close any block at a non-line-anchored (or self-closing) boundary; otherwise
+/// surviving orphaned closing tags are intentionally preserved so post-scrub
+/// `audit_for_residual_pii` fails closed instead of silently leaking content.
+fn strip_tokenized_blocks_unconditionally(
+    text: &str,
+    tokens: &[BlockTagToken],
+    label: &str,
+    scrubbed: &mut Vec<String>,
+    strip_orphan_closes_when_safe: bool,
+) -> (String, bool) {
+    if tokens.is_empty() {
+        return (text.to_string(), false);
+    }
+
+    let mut stripped_spans: Vec<(usize, usize)> = Vec::new();
+    let mut orphan_close_spans: Vec<(usize, usize)> = Vec::new();
+    let mut had_non_line_anchored_close = false;
+    let mut no_extend_until = 0usize;
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        match tokens[i].kind {
+            BlockTagKind::Close { .. } => {
+                orphan_close_spans.push((tokens[i].start, tokens[i].end));
+                i += 1;
+            }
+            BlockTagKind::Open {
+                self_closing: true, ..
+            } => {
+                stripped_spans.push((tokens[i].start, tokens[i].end));
+                had_non_line_anchored_close = true;
+                i += 1;
+            }
+            BlockTagKind::Open {
+                self_closing: false,
+                ..
+            } => {
+                let open_start = tokens[i].start;
+                let mut depth = 1usize;
+                let mut first_close: Option<(usize, usize, bool)> = None;
+                let mut extended_close: Option<(usize, usize, bool)> = None;
+                let mut j = i + 1;
+
+                while j < tokens.len() {
+                    match tokens[j].kind {
+                        BlockTagKind::Close { line_anchored } => {
+                            if depth > 1 {
+                                depth -= 1;
+                            } else if depth == 1 {
+                                depth = 0;
+                                if first_close.is_none() {
+                                    first_close = Some((j, tokens[j].end, line_anchored));
+                                }
+                                if line_anchored {
+                                    extended_close = Some((j, tokens[j].end, true));
+                                }
+                                if !line_anchored && j < no_extend_until {
+                                    break;
+                                }
+                            } else {
+                                // Extra unmatched closing tag at `depth == 0` with no intervening
+                                // line-anchored opener: extend if line-anchored OR if `first_close`
+                                // was non-line-anchored.
+                                if line_anchored
+                                    || !first_close.is_some_and(|(_, _, anchored)| anchored)
+                                {
+                                    extended_close = Some((j, tokens[j].end, line_anchored));
+                                }
+                            }
+                        }
+                        BlockTagKind::Open {
+                            self_closing,
+                            line_anchored,
+                        } => {
+                            if depth == 0 {
+                                if line_anchored
+                                    || first_close.is_some_and(|(_, _, anchored)| anchored)
+                                {
+                                    break;
+                                }
+                                if !self_closing {
+                                    depth += 1;
+                                }
+                            } else if !self_closing {
+                                depth += 1;
+                            }
+                        }
+                    }
+                    j += 1;
+                }
+
+                if first_close.is_some() && extended_close.is_none() && depth == 0 {
+                    no_extend_until = no_extend_until.max(j);
+                }
+
+                match extended_close.or(first_close) {
+                    Some((close_idx, close_end, close_anchored)) => {
+                        if !close_anchored {
+                            had_non_line_anchored_close = true;
+                        }
+                        stripped_spans.push((open_start, close_end));
+                        i = close_idx + 1;
+                    }
+                    None => {
+                        stripped_spans.push((open_start, text.len()));
+                        i = tokens.len();
+                    }
+                }
+            }
+        }
+    }
+
+    if strip_orphan_closes_when_safe
+        && !had_non_line_anchored_close
+        && !orphan_close_spans.is_empty()
+    {
+        stripped_spans.extend(orphan_close_spans);
+        stripped_spans.sort_unstable_by_key(|&(start, _)| start);
+    }
+
+    if stripped_spans.is_empty() {
+        return (text.to_string(), false);
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    for (start, end) in stripped_spans {
+        if start >= pos {
+            out.push_str(&text[pos..start]);
+            pos = end;
+            push_unique(scrubbed, label);
+        }
+    }
+    out.push_str(&text[pos..]);
+    (collapse_excess_blank_lines(&out), true)
+}
+
+/// Unconditionally removes every `<tag_name ...>...</tag_name>` block (and safe orphaned closing
+/// `</tag_name>` tags when no block ended on a non-line-anchored boundary) in O(N) time.
 fn strip_tagged_blocks_unconditionally(
     text: &str,
     tag_name: &str,
     label: &str,
     scrubbed: &mut Vec<String>,
 ) -> (String, bool) {
-    let open_prefix = format!("<{tag_name}");
-    let close_prefix = format!("</{tag_name}");
-
-    let mut current = text.to_string();
-    let mut changed = false;
-
-    // 1. Strip paired or unclosed opening `<tag_name ...>...</tag_name>` blocks.
-    loop {
-        let Some(open_start) = find_tag_start(&current, &open_prefix) else {
-            break;
-        };
-        let after_open_name = open_start + open_prefix.len();
-        let (inner_start, is_self_closing) =
-            if let Some(rel_gt) = current[after_open_name..].find('>') {
-                let gt_pos = after_open_name + rel_gt;
-                let self_close = current[after_open_name..gt_pos].trim_end().ends_with('/');
-                (gt_pos + 1, self_close)
-            } else {
-                (current.len(), false)
-            };
-
-        let block_end = if is_self_closing {
-            inner_start
-        } else if let Some((_, close_end)) = find_matching_close_tag(&current, inner_start, tag_name)
-        {
-            close_end
-        } else {
-            current.len()
-        };
-
-        let mut next = String::with_capacity(current.len() - (block_end - open_start));
-        next.push_str(&current[..open_start]);
-        next.push_str(&current[block_end..]);
-        current = next;
-        push_unique(scrubbed, label);
-        changed = true;
-    }
-
-    // 2. Strip any orphaned `</tag_name>` closing tags.
-    loop {
-        let Some(close_start) = find_tag_start(&current, &close_prefix) else {
-            break;
-        };
-        let after_close_name = close_start + close_prefix.len();
-        let close_end = if let Some(rel_gt) = current[after_close_name..].find('>') {
-            after_close_name + rel_gt + 1
-        } else {
-            current.len()
-        };
-        let mut next = String::with_capacity(current.len() - (close_end - close_start));
-        next.push_str(&current[..close_start]);
-        next.push_str(&current[close_end..]);
-        current = next;
-        push_unique(scrubbed, label);
-        changed = true;
-    }
-
-    if changed {
-        current = collapse_excess_blank_lines(&current);
-    }
-    (current, changed)
+    let tokens = tokenize_named_xml_tags(text, tag_name);
+    strip_tokenized_blocks_unconditionally(text, &tokens, label, scrubbed, true)
 }
 
-/// Unconditionally strips standalone `<RULE[...]>...</RULE>` blocks.
+/// Unconditionally strips standalone `<RULE[...]>...</RULE>` / `</RULE[...]>` / `</RULE >` blocks
+/// with nesting-depth tracking and line-anchored close extension in O(N) time.
+///
+/// Leaves standalone orphaned `</RULE[...]>` / `</RULE>` tags intact so post-scrub
+/// `audit_for_residual_pii` fails closed instead of silently leaking truncated rule content.
 fn strip_rule_blocks(text: &str, scrubbed: &mut Vec<String>) -> (String, bool) {
-    let mut current = text.to_string();
-    let mut changed = false;
-    loop {
-        let Some(open_start) = find_ascii_ignore_case(&current, "<rule[") else {
-            break;
-        };
-        let after_open = current[open_start..]
-            .find('>')
-            .map_or(current.len(), |r| open_start + r + 1);
-        let block_end = if let Some(rel_close) =
-            find_ascii_ignore_case(&current[after_open..], "</rule>")
-        {
-            after_open + rel_close + "</rule>".len()
-        } else {
-            current.len()
-        };
-        let mut next = String::with_capacity(current.len() - (block_end - open_start));
-        next.push_str(&current[..open_start]);
-        next.push_str(&current[block_end..]);
-        current = next;
-        push_unique(scrubbed, "user_rules_block");
-        changed = true;
-    }
-    if changed {
-        current = collapse_excess_blank_lines(&current);
-    }
-    (current, changed)
+    let tokens = tokenize_rule_tags(text);
+    strip_tokenized_blocks_unconditionally(text, &tokens, "user_rules_block", scrubbed, false)
 }
 
 fn contains_user_email_marker(text: &str) -> bool {
@@ -4217,38 +5528,89 @@ fn scrub_tagged_blocks(
     (collapse_excess_blank_lines(&out), true)
 }
 
-/// Strips Codex `AGENTS.md` injected blocks (`# AGENTS.md instructions for ... <INSTRUCTIONS>...</INSTRUCTIONS>`
-/// and `<user_instructions>...</user_instructions>` / `<instructions>...</instructions>`).
-fn scrub_codex_agents_md_blocks(text: &str, scrubbed: &mut Vec<String>) -> (String, bool) {
-    let mut current = text.to_string();
-    let mut changed = false;
-
-    // 1. `# AGENTS.md instructions ... <INSTRUCTIONS>...</INSTRUCTIONS>`
-    const AGENTS_HDR: &str = "# agents.md instructions";
-    loop {
-        let Some(hdr_start) = find_ascii_ignore_case(&current, AGENTS_HDR) else {
+/// Single-pass helper for `scrub_codex_agents_md_blocks`: scans `<` linearly from `search_from`
+/// to find the first `<instructions` or `</instructions` tag and returns the end offset of the
+/// Codex AGENTS.md block.
+fn find_codex_agents_block_end(text: &str, search_from: usize) -> usize {
+    const TAG: &[u8] = b"instructions";
+    let bytes = text.as_bytes();
+    let mut cursor = search_from;
+    while cursor < bytes.len() {
+        let Some(rel_lt) = bytes[cursor..].iter().position(|&b| b == b'<') else {
             break;
         };
-        let search_from = hdr_start + AGENTS_HDR.len();
-        let end = if let Some((_, close_end)) =
-            find_matching_close_tag(&current, search_from, "instructions")
+        let lt = cursor + rel_lt;
+        if lt + 2 + TAG.len() <= bytes.len()
+            && bytes[lt + 1] == b'/'
+            && bytes[lt + 2..lt + 2 + TAG.len()].eq_ignore_ascii_case(TAG)
+            && is_tag_name_boundary(bytes.get(lt + 2 + TAG.len()).copied())
         {
-            close_end
-        } else {
-            current.len()
-        };
-        let mut next = String::with_capacity(current.len() - (end - hdr_start));
-        next.push_str(&current[..hdr_start]);
-        next.push_str(&current[end..]);
-        current = next;
-        push_unique(scrubbed, "codex:agents-md-instructions");
-        changed = true;
+            return find_matching_close_tag(text, lt, "instructions")
+                .map_or(text.len(), |(_, close_end)| close_end);
+        }
+        if lt + 1 + TAG.len() <= bytes.len()
+            && bytes[lt + 1..lt + 1 + TAG.len()].eq_ignore_ascii_case(TAG)
+            && is_tag_name_boundary(bytes.get(lt + 1 + TAG.len()).copied())
+        {
+            let after_name = lt + 1 + TAG.len();
+            let (inner_start, self_close) =
+                if let Some(rel_gt) = bytes[after_name..].iter().position(|&b| b == b'>') {
+                    let gt = after_name + rel_gt;
+                    (gt + 1, text[after_name..gt].trim_end().ends_with('/'))
+                } else {
+                    (text.len(), false)
+                };
+            return if self_close {
+                inner_start
+            } else {
+                find_matching_close_tag(text, inner_start, "instructions")
+                    .map_or(text.len(), |(_, close_end)| close_end)
+            };
+        }
+        cursor = lt + 1;
     }
+    text.len()
+}
+
+/// Strips Codex `AGENTS.md` injected blocks (`# AGENTS.md instructions for ... <INSTRUCTIONS>...</INSTRUCTIONS>`
+/// and `<user_instructions>...</user_instructions>` / `<instructions>...</instructions>`) in O(N) time.
+fn scrub_codex_agents_md_blocks(text: &str, scrubbed: &mut Vec<String>) -> (String, bool) {
+    let mut changed = false;
+
+    // 1. Single-pass strip of `# AGENTS.md instructions ... <INSTRUCTIONS>...</INSTRUCTIONS>`
+    const AGENTS_HDR: &str = "# agents.md instructions";
+    let after_agents: std::borrow::Cow<'_, str> = {
+        let mut out = String::new();
+        let mut pos = 0usize;
+        let mut pass_changed = false;
+
+        while let Some(rel_hdr) = find_ascii_ignore_case(&text[pos..], AGENTS_HDR) {
+            let hdr_start = pos + rel_hdr;
+            let search_from = hdr_start + AGENTS_HDR.len();
+            let end = find_codex_agents_block_end(text, search_from);
+
+            if !pass_changed {
+                out.reserve(text.len());
+                pass_changed = true;
+            }
+            out.push_str(&text[pos..hdr_start]);
+            pos = end;
+            push_unique(scrubbed, "codex:agents-md-instructions");
+            changed = true;
+        }
+
+        if pass_changed {
+            out.push_str(&text[pos..]);
+            std::borrow::Cow::Owned(out)
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        }
+    };
 
     // 2. `<user_instructions>...</user_instructions>` containing personal instructions or emails.
-    let (after_ui, ui_changed) = scrub_tagged_blocks(&current, "user_instructions", true, scrubbed);
+    let (mut current, ui_changed) =
+        scrub_tagged_blocks(after_agents.as_ref(), "user_instructions", true, scrubbed);
     if ui_changed {
-        current = after_ui;
         changed = true;
     }
 
@@ -4265,35 +5627,47 @@ fn scrub_codex_agents_md_blocks(text: &str, scrubbed: &mut Vec<String>) -> (Stri
     (current, changed)
 }
 
-/// Finds the earliest explicit structural boundary tag after a standalone
-/// `Contents of .../CLAUDE.md` (or `AGENTS.md` / `instructions.md`) header so multi-paragraph
-/// markdown instruction files separated by `\n\n` are stripped completely rather than
-/// leaking subsequent paragraphs.
-fn find_standalone_instruction_block_end(rest: &str) -> usize {
-    const SENTINEL_TAGS: &[&str] = &[
-        "<user_query>",
-        "<user_prompt>",
-        "<user_message>",
-        "<system-reminder>",
-        "</system-reminder>",
-        "</instructions>",
-        "</user_instructions>",
-    ];
+const STANDALONE_INSTRUCTION_SENTINEL_TAGS: &[&str] = &[
+    "<user_query>",
+    "<user_prompt>",
+    "<user_message>",
+    "<system-reminder>",
+    "</system-reminder>",
+    "</instructions>",
+    "</user_instructions>",
+];
 
+/// Finds the earliest explicit structural boundary tag at or after `from` after a standalone
+/// `Contents of .../CLAUDE.md` (or `AGENTS.md` / `instructions.md`) header, caching each
+/// sentinel's next hit across loop iterations so repeated headers remain strictly O(N).
+fn find_standalone_instruction_block_end_cached(
+    text: &str,
+    from: usize,
+    cache: &mut [Option<Option<usize>>; STANDALONE_INSTRUCTION_SENTINEL_TAGS.len()],
+) -> usize {
     let mut earliest: Option<usize> = None;
-    for tag in SENTINEL_TAGS {
-        if let Some(pos) = find_ascii_ignore_case(rest, tag) {
+    for (idx, tag) in STANDALONE_INSTRUCTION_SENTINEL_TAGS.iter().enumerate() {
+        let hit = match cache[idx] {
+            Some(None) => None,
+            Some(Some(abs_pos)) if abs_pos >= from => Some(abs_pos),
+            _ => {
+                let found = find_ascii_ignore_case(&text[from..], tag).map(|rel| from + rel);
+                cache[idx] = Some(found);
+                found
+            }
+        };
+        if let Some(abs_pos) = hit {
             earliest = Some(match earliest {
-                Some(cur) => cur.min(pos),
-                None => pos,
+                Some(cur) => cur.min(abs_pos),
+                None => abs_pos,
             });
         }
     }
-    earliest.unwrap_or(rest.len())
+    earliest.unwrap_or(text.len())
 }
 
 /// Strips standalone `Contents of /.../CLAUDE.md` or `Contents of /.../AGENTS.md` sections
-/// that appear outside `<system-reminder>` wrappers.
+/// that appear outside `<system-reminder>` wrappers in strictly O(N) time.
 fn scrub_standalone_contents_of_instructions(
     text: &str,
     scrubbed: &mut Vec<String>,
@@ -4301,6 +5675,8 @@ fn scrub_standalone_contents_of_instructions(
     let mut out = String::with_capacity(text.len());
     let mut pos = 0usize;
     let mut changed = false;
+    let mut sentinel_cache: [Option<Option<usize>>; STANDALONE_INSTRUCTION_SENTINEL_TAGS.len()] =
+        [None; STANDALONE_INSTRUCTION_SENTINEL_TAGS.len()];
 
     while let Some(rel) = find_ascii_ignore_case(&text[pos..], "contents of ") {
         let start = pos + rel;
@@ -4333,8 +5709,8 @@ fn scrub_standalone_contents_of_instructions(
 
         // Drop all paragraphs of the instruction file through end-of-block or the next
         // explicit structural sentinel tag (never stopping prematurely at the first `\n\n`).
-        let rest = &text[line_end..];
-        let drop_end = line_end + find_standalone_instruction_block_end(rest);
+        let drop_end =
+            find_standalone_instruction_block_end_cached(text, line_end, &mut sentinel_cache);
         pos = drop_end;
         push_unique(scrubbed, "instruction-file-contents");
         changed = true;
@@ -4565,32 +5941,73 @@ fn is_sandbox_temp_path(tail: &str) -> bool {
 }
 
 /// Builds the encoded variants of `home_prefix` to detect and replace:
-/// - Plain path (`/Users/alice`) -> `/workspace`
+/// - Plain path (`/Users/alice`, and `%20` space-encoded `/Users/Alice%20Smith`) -> `/workspace`
 /// - JSON-escaped slashes (`\/Users\/alice`) -> `/workspace`
-/// - Full URL-encoded slashes (`%2FUsers%2Falice`) -> `%2Fworkspace`
-/// - Partial URL-encoded slashes (`/Users%2Falice`) -> `/workspace`
+/// - Full URL-encoded slashes & spaces (`%2FUsers%2Falice`, `%2FUsers%2FAlice%20Smith`) -> `%2Fworkspace`
+/// - Partial URL-encoded slashes & spaces (`/Users%2Falice`, `/Users%2FAlice%20Smith`) -> `/workspace`
+/// - Hyphen-slugified path when `home_prefix` has >= 2 segments (`-Users-alice`) -> `-workspace`
 fn home_prefix_variants(home_prefix: &str, replacement: &str) -> Vec<(String, String)> {
-    let mut variants = Vec::with_capacity(4);
-    variants.push((home_prefix.to_string(), replacement.to_string()));
+    let mut variants: Vec<(String, String)> = Vec::with_capacity(10);
+    let mut push_variant = |pat: String, rep: String| {
+        if !variants.iter().any(|(existing, _)| existing == &pat) {
+            variants.push((pat, rep));
+        }
+    };
+
+    push_variant(home_prefix.to_string(), replacement.to_string());
+    let has_space = home_prefix.contains(' ');
+    if has_space {
+        push_variant(home_prefix.replace(' ', "%20"), replacement.to_string());
+    }
     if home_prefix.contains('/') {
         let json_escaped = home_prefix.replace('/', "\\/");
-        variants.push((json_escaped, replacement.to_string()));
+        push_variant(json_escaped, replacement.to_string());
 
         let double_json_escaped = home_prefix.replace('/', "\\\\/");
-        variants.push((double_json_escaped, replacement.to_string()));
+        push_variant(double_json_escaped, replacement.to_string());
 
-        let url_encoded = home_prefix.replace('/', "%2F");
         let url_replacement = replacement.replace('/', "%2F");
-        variants.push((url_encoded, url_replacement));
+        if has_space {
+            let url_encoded_spaces = home_prefix.replace(' ', "%20").replace('/', "%2F");
+            push_variant(url_encoded_spaces, url_replacement.clone());
+        }
+        let url_encoded = home_prefix.replace('/', "%2F");
+        push_variant(url_encoded, url_replacement);
 
         if let Some(rest) = home_prefix.strip_prefix('/') {
             if rest.contains('/') {
+                if has_space {
+                    let partial_url_spaces =
+                        format!("/{}", rest.replace(' ', "%20").replace('/', "%2F"));
+                    push_variant(partial_url_spaces, replacement.to_string());
+                }
                 let partial_url = format!("/{}", rest.replace('/', "%2F"));
-                variants.push((partial_url, replacement.to_string()));
+                push_variant(partial_url, replacement.to_string());
             }
+        }
+
+        let non_empty_segments = home_prefix.split('/').filter(|s| !s.is_empty()).count();
+        if non_empty_segments >= 2 {
+            let slug = home_prefix.replace('/', "-");
+            let slug_replacement = replacement.replace('/', "-");
+            push_variant(slug, slug_replacement);
         }
     }
     variants
+}
+
+fn is_slug_home_pattern(pattern: &str) -> bool {
+    pattern.starts_with('-')
+        && !pattern.contains('/')
+        && !pattern.contains('\\')
+        && !pattern.contains('%')
+}
+
+fn is_home_path_boundary_for_pattern(bytes: &[u8], after: usize, is_slug: bool) -> bool {
+    if is_slug && bytes.get(after) == Some(&b'-') {
+        return true;
+    }
+    is_home_path_boundary_at(bytes, after)
 }
 
 fn contains_personal_home_path(text: &str, home_prefix: &str) -> bool {
@@ -4599,10 +6016,11 @@ fn contains_personal_home_path(text: &str, home_prefix: &str) -> bool {
     }
     let bytes = text.as_bytes();
     for (variant, _) in home_prefix_variants(home_prefix, SANITIZED_WORKSPACE_PREFIX) {
+        let is_slug = is_slug_home_pattern(&variant);
         let mut offset = 0usize;
         while let Some((rel_start, rel_end)) = find_pattern_ignore_case(&text[offset..], &variant) {
             let after = offset + rel_end;
-            if is_home_path_boundary_at(bytes, after) {
+            if is_home_path_boundary_for_pattern(bytes, after, is_slug) {
                 return true;
             }
             offset = (offset + rel_start + 1).max(after);
@@ -4622,6 +6040,7 @@ fn replace_personal_home_path_single(
     if pattern.is_empty() {
         return (text.to_string(), false);
     }
+    let is_slug = is_slug_home_pattern(pattern);
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut pos = 0usize;
@@ -4631,7 +6050,7 @@ fn replace_personal_home_path_single(
     while let Some((rel_start, rel_end)) = find_pattern_ignore_case(&text[search..], pattern) {
         let start = search + rel_start;
         let after = search + rel_end;
-        if is_home_path_boundary_at(bytes, after) {
+        if is_home_path_boundary_for_pattern(bytes, after, is_slug) {
             out.push_str(&text[pos..start]);
             out.push_str(replacement);
             pos = after;
@@ -4679,71 +6098,103 @@ fn is_generic_home_exempt_user(user: &str) -> bool {
     )
 }
 
-fn find_next_generic_home_span(text: &str, start_from: usize) -> Option<(usize, usize)> {
-    const PREFIXES: &[&str] = &[
-        "\\/Users\\/",
-        "\\/home\\/",
-        "\\\\/Users\\\\/",
-        "\\\\/home\\\\/",
-        "/Users/",
-        "/home/",
-        "C:\\\\Users\\\\",
-        "C:\\Users\\",
-    ];
+const GENERIC_HOME_PREFIXES: &[&str] = &[
+    "\\/Users\\/",
+    "\\/home\\/",
+    "\\\\/Users\\\\/",
+    "\\\\/home\\\\/",
+    "/Users/",
+    "/home/",
+    "C:\\\\Users\\\\",
+    "C:\\Users\\",
+];
+
+fn find_next_generic_home_span_for_prefix(
+    text: &str,
+    prefix: &str,
+    start_from: usize,
+) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
-    let mut best: Option<(usize, usize)> = None;
-    for prefix in PREFIXES {
-        let mut search = start_from;
-        while let Some(rel) = find_ascii_ignore_case(&text[search..], prefix) {
-            let start = search + rel;
-            // Ensure leading boundary (don't match inside `/api/v1/users/123` or `foo/home/bar`).
-            let leading_ok = if prefix.starts_with('/') {
-                start == 0
-                    || !matches!(
-                        bytes[start - 1],
-                        b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'/'
-                    )
-            } else {
-                true
-            };
-            let user_start = start + prefix.len();
-            if leading_ok && user_start < bytes.len() {
-                let mut user_end = user_start;
-                while user_end < bytes.len() && is_path_username_byte(bytes[user_end]) {
-                    user_end += 1;
-                }
-                // Trim trailing sentence period if not followed by username char.
-                while user_end > user_start && bytes[user_end - 1] == b'.' {
-                    user_end -= 1;
-                }
-                let user = &text[user_start..user_end];
-                if !user.is_empty()
-                    && !is_generic_home_exempt_user(user)
-                    && is_home_path_boundary_at(bytes, user_end)
-                {
-                    let cand = (start, user_end);
-                    best = Some(match best {
-                        Some(b) if b.0 <= cand.0 => b,
-                        _ => cand,
-                    });
-                    break;
-                }
+    let mut search = start_from;
+    while let Some(rel) = find_ascii_ignore_case(&text[search..], prefix) {
+        let start = search + rel;
+        // Ensure leading boundary (don't match inside `/api/v1/users/123` or `foo/home/bar`),
+        // while explicitly allowing `file://` and RFC 8089 `file://localhost` immediately
+        // before `/Users/...` or `/home/...`.
+        let leading_ok = if prefix.starts_with('/') {
+            start == 0
+                || !matches!(
+                    bytes[start - 1],
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'/'
+                )
+                || (start >= 7 && bytes[start - 7..start].eq_ignore_ascii_case(b"file://"))
+                || (start >= 16
+                    && bytes[start - 16..start].eq_ignore_ascii_case(b"file://localhost"))
+        } else {
+            true
+        };
+        let user_start = start + prefix.len();
+        if leading_ok && user_start < bytes.len() {
+            let mut user_end = user_start;
+            while user_end < bytes.len() && is_path_username_byte(bytes[user_end]) {
+                user_end += 1;
             }
-            search = user_start;
+            // Trim trailing sentence period if not followed by username char.
+            while user_end > user_start && bytes[user_end - 1] == b'.' {
+                user_end -= 1;
+            }
+            let user = &text[user_start..user_end];
+            if !user.is_empty()
+                && !is_generic_home_exempt_user(user)
+                && is_home_path_boundary_at(bytes, user_end)
+            {
+                return Some((start, user_end));
+            }
+        }
+        search = user_start;
+    }
+    None
+}
+
+fn find_next_generic_home_span_cached(
+    text: &str,
+    start_from: usize,
+    cache: &mut [Option<Option<(usize, usize)>>; GENERIC_HOME_PREFIXES.len()],
+) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, prefix) in GENERIC_HOME_PREFIXES.iter().enumerate() {
+        let cand = match cache[idx] {
+            Some(None) => None,
+            Some(Some(span)) if span.0 >= start_from => Some(span),
+            _ => {
+                let found = find_next_generic_home_span_for_prefix(text, prefix, start_from);
+                cache[idx] = Some(found);
+                found
+            }
+        };
+        if let Some(span) = cand {
+            best = Some(match best {
+                Some(b) if b.0 <= span.0 => b,
+                _ => span,
+            });
         }
     }
     best
 }
 
 fn contains_generic_home_path(text: &str) -> bool {
-    find_next_generic_home_span(text, 0).is_some()
+    GENERIC_HOME_PREFIXES
+        .iter()
+        .any(|prefix| find_next_generic_home_span_for_prefix(text, prefix, 0).is_some())
 }
 
 fn replace_generic_home_paths(text: &str, replacement: &str) -> (String, bool) {
     let mut out = String::with_capacity(text.len());
     let mut pos = 0usize;
     let mut changed = false;
-    while let Some((start, end)) = find_next_generic_home_span(text, pos) {
+    let mut cache: [Option<Option<(usize, usize)>>; GENERIC_HOME_PREFIXES.len()] =
+        [None; GENERIC_HOME_PREFIXES.len()];
+    while let Some((start, end)) = find_next_generic_home_span_cached(text, pos, &mut cache) {
         out.push_str(&text[pos..start]);
         out.push_str(replacement);
         pos = end;
@@ -4756,99 +6207,177 @@ fn replace_generic_home_paths(text: &str, replacement: &str) -> (String, bool) {
     (out, true)
 }
 
-/// Finds macOS persistent per-user temp paths:
+const MACOS_TEMP_SLASH_PREFIXES: &[&str] = &["/private/var/folders/", "/var/folders/"];
+const MACOS_TEMP_SLUG_PREFIXES: &[&str] = &["-private-var-folders-", "-var-folders-"];
+const MACOS_TEMP_PREFIX_COUNT: usize = 4;
+
+fn find_next_macos_slash_span_for_prefix(
+    text: &str,
+    prefix: &str,
+    start_from: usize,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut search = start_from;
+    while let Some(rel) = find_ascii_ignore_case(&text[search..], prefix) {
+        let start = search + rel;
+        let after_pfx = start + prefix.len();
+        // Expect `<2-char>/<hash>/<1-char [A-Za-z0-9]>` without unbounded `split('/')` scans.
+        if after_pfx + 3 < bytes.len()
+            && bytes[after_pfx].is_ascii_alphanumeric()
+            && bytes[after_pfx + 1].is_ascii_alphanumeric()
+            && bytes[after_pfx + 2] == b'/'
+        {
+            let s2_start = after_pfx + 3;
+            let mut s2_end = s2_start;
+            while s2_end < bytes.len()
+                && (bytes[s2_end].is_ascii_alphanumeric() || bytes[s2_end] == b'_')
+            {
+                s2_end += 1;
+            }
+            let s2_len = s2_end - s2_start;
+            if s2_len >= 8 && bytes.get(s2_end) == Some(&b'/') {
+                let s3_start = s2_end + 1;
+                let s3_is_one_char_seg = bytes
+                    .get(s3_start)
+                    .is_some_and(|b| b.is_ascii_alphanumeric())
+                    && bytes.get(s3_start + 1).is_none_or(|&b| {
+                        !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    });
+                if s3_is_one_char_seg {
+                    let mut end = s3_start + 1;
+                    if bytes.get(end) == Some(&b'/') {
+                        let rest_start = end + 1;
+                        let mut seg_end = rest_start;
+                        while seg_end < bytes.len()
+                            && !bytes[seg_end].is_ascii_whitespace()
+                            && !matches!(
+                                bytes[seg_end],
+                                b'/' | b'"'
+                                    | b'\''
+                                    | b'`'
+                                    | b'<'
+                                    | b'>'
+                                    | b','
+                                    | b';'
+                                    | b')'
+                                    | b']'
+                                    | b'}'
+                            )
+                        {
+                            seg_end += 1;
+                        }
+                        let seg = &text[rest_start..seg_end];
+                        if seg.starts_with("noldor-sandbox-") || seg.starts_with("w-") {
+                            end = seg_end;
+                        }
+                    }
+                    return Some((start, end.min(text.len())));
+                }
+            }
+        }
+        search = after_pfx;
+    }
+    None
+}
+
+fn find_next_macos_slug_span_for_prefix(
+    text: &str,
+    prefix: &str,
+    start_from: usize,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut search = start_from;
+    while let Some(rel) = find_ascii_ignore_case(&text[search..], prefix) {
+        let start = search + rel;
+        let after_pfx = start + prefix.len();
+        let mut end = after_pfx;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_'))
+        {
+            end += 1;
+        }
+        let slug = &text[after_pfx..end];
+        let mut slug_parts = slug.split('-');
+        let sp1 = slug_parts.next().unwrap_or("");
+        let sp2 = slug_parts.next().unwrap_or("");
+        let sp3 = slug_parts.next().unwrap_or("");
+        let structured_slug = sp1.len() == 2
+            && sp1.bytes().all(|b| b.is_ascii_alphanumeric())
+            && sp2.len() >= 8
+            && sp2.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && sp3.len() == 1
+            && sp3.as_bytes()[0].is_ascii_alphanumeric();
+        if slug.len() >= 13
+            && (structured_slug
+                || contains_ascii_ignore_case(slug, "-t-")
+                || contains_ascii_ignore_case(slug, "-c-")
+                || contains_ascii_ignore_case(slug, "-0-"))
+        {
+            return Some((start, end));
+        }
+        search = after_pfx;
+    }
+    None
+}
+
+/// Finds macOS persistent per-user temp paths with per-prefix next-hit caching for O(N) scanning:
 /// - `/private/var/folders/<2>/<hash>/T...`
 /// - `/var/folders/<2>/<hash>/T...`
 /// - Claude's hyphen-slugified `-private-var-folders-<2>-<hash>-T-...`
-fn find_next_macos_temp_hash_span(text: &str, start_from: usize) -> Option<(usize, usize)> {
-    const SLASH_PREFIXES: &[&str] = &["/private/var/folders/", "/var/folders/"];
-    const SLUG_PREFIXES: &[&str] = &["-private-var-folders-", "-var-folders-"];
-    let bytes = text.as_bytes();
+fn find_next_macos_temp_hash_span_cached(
+    text: &str,
+    start_from: usize,
+    cache: &mut [Option<Option<(usize, usize)>>; MACOS_TEMP_PREFIX_COUNT],
+) -> Option<(usize, usize)> {
     let mut best: Option<(usize, usize)> = None;
-
-    for prefix in SLASH_PREFIXES {
-        let mut search = start_from;
-        while let Some(rel) = find_ascii_ignore_case(&text[search..], prefix) {
-            let start = search + rel;
-            let after_pfx = start + prefix.len();
-            // Expect `<2-char>/<hash>/T` (optionally followed by `/<sandbox-seg>`)
-            let tail = &text[after_pfx..];
-            let mut segs = tail.split('/');
-            let s1 = segs.next().unwrap_or("");
-            let s2 = segs.next().unwrap_or("");
-            let s3 = segs.next().unwrap_or("");
-            if s1.len() == 2
-                && s1.bytes().all(|b| b.is_ascii_alphanumeric())
-                && s2.len() >= 8
-                && s2.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                && (s3 == "T" || s3.starts_with('T'))
-            {
-                // Advance to end of the `/T` (and optional sandbox dir `/noldor-sandbox-...` or `/w-...`).
-                let mut end = after_pfx + s1.len() + 1 + s2.len() + 1 + 1; // through `/T`
-                if bytes.get(end) == Some(&b'/') {
-                    let rest_start = end + 1;
-                    let mut seg_end = rest_start;
-                    while seg_end < bytes.len()
-                        && !bytes[seg_end].is_ascii_whitespace()
-                        && !matches!(
-                            bytes[seg_end],
-                            b'/' | b'"' | b'\'' | b'`' | b'<' | b'>' | b',' | b';' | b')' | b']' | b'}'
-                        )
-                    {
-                        seg_end += 1;
-                    }
-                    let seg = &text[rest_start..seg_end];
-                    if seg.starts_with("noldor-sandbox-") || seg.starts_with("w-") {
-                        end = seg_end;
-                    }
-                }
-                let cand = (start, end.min(text.len()));
-                best = Some(match best {
-                    Some(b) if b.0 <= cand.0 => b,
-                    _ => cand,
-                });
-                break;
+    for idx in 0..MACOS_TEMP_PREFIX_COUNT {
+        let cand = match cache[idx] {
+            Some(None) => None,
+            Some(Some(span)) if span.0 >= start_from => Some(span),
+            _ => {
+                let found = if idx < MACOS_TEMP_SLASH_PREFIXES.len() {
+                    find_next_macos_slash_span_for_prefix(
+                        text,
+                        MACOS_TEMP_SLASH_PREFIXES[idx],
+                        start_from,
+                    )
+                } else {
+                    find_next_macos_slug_span_for_prefix(
+                        text,
+                        MACOS_TEMP_SLUG_PREFIXES[idx - MACOS_TEMP_SLASH_PREFIXES.len()],
+                        start_from,
+                    )
+                };
+                cache[idx] = Some(found);
+                found
             }
-            search = after_pfx;
+        };
+        if let Some(span) = cand {
+            best = Some(match best {
+                Some(b) if b.0 <= span.0 => b,
+                _ => span,
+            });
         }
     }
-
-    for prefix in SLUG_PREFIXES {
-        let mut search = start_from;
-        while let Some(rel) = find_ascii_ignore_case(&text[search..], prefix) {
-            let start = search + rel;
-            let after_pfx = start + prefix.len();
-            let mut end = after_pfx;
-            while end < bytes.len()
-                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_'))
-            {
-                end += 1;
-            }
-            let slug = &text[after_pfx..end];
-            if slug.len() >= 14 && contains_ascii_ignore_case(slug, "-t-") {
-                let cand = (start, end);
-                best = Some(match best {
-                    Some(b) if b.0 <= cand.0 => b,
-                    _ => cand,
-                });
-                break;
-            }
-            search = after_pfx;
-        }
-    }
-
     best
 }
 
 fn contains_macos_temp_hash(text: &str) -> bool {
-    find_next_macos_temp_hash_span(text, 0).is_some()
+    MACOS_TEMP_SLASH_PREFIXES
+        .iter()
+        .any(|p| find_next_macos_slash_span_for_prefix(text, p, 0).is_some())
+        || MACOS_TEMP_SLUG_PREFIXES
+            .iter()
+            .any(|p| find_next_macos_slug_span_for_prefix(text, p, 0).is_some())
 }
 
 fn replace_macos_temp_hashes(text: &str, replacement: &str) -> (String, bool) {
     let mut out = String::with_capacity(text.len());
     let mut pos = 0usize;
     let mut changed = false;
-    while let Some((start, end)) = find_next_macos_temp_hash_span(text, pos) {
+    let mut cache: [Option<Option<(usize, usize)>>; MACOS_TEMP_PREFIX_COUNT] =
+        [None; MACOS_TEMP_PREFIX_COUNT];
+    while let Some((start, end)) = find_next_macos_temp_hash_span_cached(text, pos, &mut cache) {
         out.push_str(&text[pos..start]);
         if text.as_bytes().get(start) == Some(&b'-') {
             out.push_str("-workspace");
@@ -5221,6 +6750,11 @@ fn find_email_spans(text: &str) -> Vec<(usize, usize)> {
 
 fn contains_email_address(text: &str) -> bool {
     !find_email_spans(text).is_empty()
+}
+
+fn contains_email_address_or_percent_decoded(text: &str) -> bool {
+    contains_email_address(text)
+        || (text.contains('%') && contains_email_address(&percent_decode_for_scan(text)))
 }
 
 fn redact_emails(text: &str) -> (String, bool) {
@@ -5935,9 +7469,9 @@ mod tests {
                 "--disable-slash-commands".to_string(),
                 "--sandbox".to_string(),
                 "--model=gemini-3.1-pro".to_string(),
+                "-p=What is 2+2?".to_string(),
                 "--verbose".to_string(),
                 "--max-turns=3".to_string(),
-                "-p=What is 2+2?".to_string(),
             ]
         );
 
@@ -5977,6 +7511,17 @@ mod tests {
 
         // PATH is always set to the isolated bin dir + system dirs, never cleared to None.
         assert!(astd.get_envs().any(|(k, v)| k == "PATH" && v.is_some()));
+        // `agy` runs with isolated HOME / USER / LOGNAME inside the sandbox root so personal
+        // `~/.gemini/GEMINI.md`, MCP configs, skills, and OS username are never exposed.
+        assert!(astd.get_envs().any(|(k, v)| {
+            k == "HOME" && v == Some(agy_ws.root().join("fake_home").as_os_str())
+        }));
+        assert!(astd.get_envs().any(|(k, v)| {
+            k == "USER" && v.and_then(|x| x.to_str()) == Some("sandbox")
+        }));
+        assert!(astd.get_envs().any(|(k, v)| {
+            k == "LOGNAME" && v.and_then(|x| x.to_str()) == Some("sandbox")
+        }));
 
         // Verify optional model / prompt / extra_args omission (default `allow_tools=false` includes `--sandbox`).
         let minimal_cmd =
@@ -6980,5 +8525,1056 @@ mod tests {
             "best_effort_wipe_file must never overwrite symlink targets"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_h9_response_audit_sse_ndjson_reassembly_and_decode_error() {
+        let guard = PiiGuard::new(PiiMode::Scrub)
+            .with_home_dir_prefix(Some("/Users/alice".to_string()))
+            .with_forbidden_literals(vec!["top-secret-canary-42".to_string()]);
+
+        // 1. Corrupt zstd and corrupt gzip responses MUST fail closed with `response_body_decode_error`.
+        let corrupt_zstd = b"\x28\xb5\x2f\xfd\xff\xff\xff\xff";
+        let w_zstd = guard.audit_response_for_receipt(corrupt_zstd, &[]);
+        assert!(
+            w_zstd.contains(&"response_body_decode_error".to_string()),
+            "corrupt zstd must emit response_body_decode_error, got: {w_zstd:?}"
+        );
+
+        let corrupt_gzip = b"\x1f\x8b\x08\x00not-a-valid-deflate-stream";
+        let w_gzip = guard.audit_response_for_receipt(corrupt_gzip, &[]);
+        assert!(
+            w_gzip.contains(&"response_body_decode_error".to_string()),
+            "corrupt gzip must emit response_body_decode_error, got: {w_gzip:?}"
+        );
+
+        // 2. Anthropic SSE: BPE-split secret (`sk-ant-api03-...`) across `delta.text` chunks,
+        //    plus `$HOME` split across `delta.thinking` and forbidden literal across `delta.partial_json`.
+        let anthropic_sse = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"Key: sk-an\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"t-api03-ABCDEF\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"GHIJKLMNOP123456\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\" /Users/al\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"ice/notes \"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"v\\\":\\\"top-secret-\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"canary-42\\\"}\"}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let w_anth = guard.audit_response_for_receipt(anthropic_sse.as_bytes(), &[]);
+        assert!(
+            w_anth.contains(&"secret:anthropic_api_key".to_string()),
+            "Anthropic SSE split secret must be caught: {w_anth:?}"
+        );
+        assert!(
+            w_anth.contains(&"personal_home_path".to_string()),
+            "Anthropic SSE split $HOME must be caught: {w_anth:?}"
+        );
+        assert!(
+            w_anth.contains(&"forbidden_literal[0]".to_string()),
+            "Anthropic SSE split forbidden literal must be caught: {w_anth:?}"
+        );
+
+        // 3. OpenAI Responses API SSE (`delta` string) with split AWS key `AKIA...`.
+        let oai_resp_sse = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"AWS=AKI\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"AIOSFODNN\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"7EXAMPLE\"}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let w_oai_resp = guard.audit_response_for_receipt(oai_resp_sse.as_bytes(), &[]);
+        assert!(
+            w_oai_resp.contains(&"secret:aws_access_key".to_string()),
+            "OpenAI Responses SSE split AKIA key must be caught: {w_oai_resp:?}"
+        );
+
+        // 4. OpenAI Chat Completions SSE (`choices[].delta.content`, `reasoning_content`, `tool_calls[].function.arguments`).
+        let oai_chat_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"/private/var/fold\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ers/ab/cdef1234567890ghij/T/x \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"top-secret-\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"canary-42 \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"p\\\":\\\"/Users/al\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"ice/proj\\\"}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let w_oai_chat = guard.audit_response_for_receipt(oai_chat_sse.as_bytes(), &[]);
+        assert!(w_oai_chat.contains(&"macos_temp_hash".to_string()));
+        assert!(w_oai_chat.contains(&"forbidden_literal[0]".to_string()));
+        assert!(w_oai_chat.contains(&"personal_home_path".to_string()));
+
+        // 5. Gemini / Cloud Code NDJSON (`candidates[].content.parts[].text` & `response.candidates...`).
+        let gemini_ndjson = concat!(
+            "{\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"/Users/al\"}]}}]}}\n",
+            "{\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ice/secret \"}]}}]}}\n",
+            "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"top-secret-\"}]}}]}\n",
+            "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"canary-42\"}]}}]}\n",
+        );
+        let w_gem = guard.audit_response_for_receipt(gemini_ndjson.as_bytes(), &[]);
+        assert!(w_gem.contains(&"personal_home_path".to_string()));
+        assert!(w_gem.contains(&"forbidden_literal[0]".to_string()));
+    }
+
+    #[test]
+    fn test_h12_xml_scrubber_linear_performance_and_tag_boundaries() {
+        // 1. Tag-boundary precision: benign text between two `<system-reminder>` blocks MUST NOT
+        //    be swallowed, AND embedded inline `</system-reminder>` followed by a line-anchored
+        //    closing `</system-reminder>` still scrubs the full block.
+        let two_blocks = "<system-reminder>first</system-reminder>\nKeep this benign text!\n<system-reminder>\n# userEmail: alice@example.com\nSafe reminder.\n</system-reminder>";
+        let mut scrubbed = Vec::new();
+        let (out, changed) = scrub_tagged_blocks(two_blocks, "system-reminder", true, &mut scrubbed);
+        assert!(changed);
+        assert!(
+            out.contains("Keep this benign text!"),
+            "benign text between two <system-reminder> blocks must not be swallowed: {out:?}"
+        );
+        assert!(!out.contains("alice@example.com"));
+        assert!(out.contains("Safe reminder."));
+
+        // Inline `alice@example.com` after an inline closing tag is NOT skipped by email detector
+        // when inside an embedded-prose block, AND is NOT swallowed when outside between two blocks.
+        let outside_between = "<system-reminder>ok</system-reminder> alice@example.com <system-reminder>\nbenign\n</system-reminder>";
+        assert!(
+            !contains_email_in_tagged_block(outside_between, "system-reminder"),
+            "email strictly between two separate <system-reminder> blocks is outside both blocks"
+        );
+        let inside_embedded = "<system-reminder>\nDo not emit </system-reminder> inline: alice@example.com\n</system-reminder>";
+        assert!(
+            contains_email_in_tagged_block(inside_embedded, "system-reminder"),
+            "email after embedded inline </system-reminder> before line-anchored close MUST be caught"
+        );
+
+        // Two `<user_rules>` blocks with benign text in between preserve the benign text.
+        let two_rules = "<user_rules>\nRule 1 mentions </user_rules> inline.\nSecret 1.\n</user_rules>\nBenign user question?\n<user_rules>\nSecret 2.\n</user_rules>";
+        let mut s2 = Vec::new();
+        let (out_rules, rules_changed) =
+            strip_tagged_blocks_unconditionally(two_rules, "user_rules", "user_rules_block", &mut s2);
+        assert!(rules_changed);
+        assert_eq!(out_rules, "Benign user question?");
+
+        // Codex `# AGENTS.md instructions ... <INSTRUCTIONS>...</INSTRUCTIONS>` followed by benign
+        // text preserves the trailing benign text.
+        let codex_text = "# AGENTS.md instructions for /Users/alice\n\n<INSTRUCTIONS>\nSecret rule\n</INSTRUCTIONS>\nActual user prompt!";
+        let mut s3 = Vec::new();
+        let (out_codex, codex_changed) = scrub_codex_agents_md_blocks(codex_text, &mut s3);
+        assert!(codex_changed);
+        assert!(!out_codex.contains("Secret rule"));
+        assert_eq!(out_codex, "Actual user prompt!");
+
+        // 2. Anti-DoS O(N) regression check: 5,000 repeated blocks must complete cleanly & fast.
+        let many_blocks = "<user_rules>secret</user_rules>keep ".repeat(5_000);
+        let mut s4 = Vec::new();
+        let (out_many, many_changed) = strip_tagged_blocks_unconditionally(
+            &many_blocks,
+            "user_rules",
+            "user_rules_block",
+            &mut s4,
+        );
+        assert!(many_changed);
+        assert!(!out_many.contains("secret"));
+        assert!(!out_many.contains("user_rules"));
+        assert!(out_many.starts_with("keep keep"));
+
+        let many_rules = "<RULE[a]>secret</RULE[a]>ok ".repeat(5_000);
+        let mut s5 = Vec::new();
+        let (out_rule_many, rule_many_changed) = strip_rule_blocks(&many_rules, &mut s5);
+        assert!(rule_many_changed);
+        assert!(!out_rule_many.contains("secret"));
+        assert!(out_rule_many.starts_with("ok ok"));
+    }
+
+    #[test]
+    fn test_m15_validate_extra_args_provider_hardening() {
+        // Allowed benign flags remain permitted across all 3 providers.
+        let allowed = [
+            "--output-format",
+            "--output-format=json",
+            "--verbose",
+            "--color",
+            "--color=never",
+            "--json",
+            "--max-turns",
+            "--max-turns=3",
+        ];
+        for provider in ["codex", "claude", "agy"] {
+            let args: Vec<String> = allowed.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                validate_extra_args(provider, &args).is_ok(),
+                "benign flags must remain allowed for {provider}"
+            );
+        }
+
+        // Codex forbidden flags (short, long, and `=...` forms).
+        for bad in [
+            "-c",
+            "-c=foo=bar",
+            "--config",
+            "--config=foo=bar",
+            "-C",
+            "-C=/etc",
+            "--cd",
+            "--cd=/etc",
+            "-s",
+            "-s=workspace-write",
+            "--sandbox",
+            "--sandbox=read-only",
+            "--approve-for-me",
+            "--dangerously-bypass-hook-trust",
+            "--ignore-user-config",
+            "--oss",
+            "--local-provider",
+            "--local-provider=ollama",
+            "-p",
+            "--profile",
+            "--profile=personal",
+            "-i",
+            "--image",
+            "--image=/tmp/a.png",
+            "-o",
+            "--output-last-message",
+            "--output-last-message=/tmp/out.txt",
+        ] {
+            assert!(
+                validate_extra_args("codex", &[bad.to_string()]).is_err(),
+                "codex MUST reject {bad:?}"
+            );
+        }
+
+        // Claude forbidden flags.
+        for bad in [
+            "--tools",
+            "--tools=Bash",
+            "--allowed-tools",
+            "--allowed-tools=Bash",
+            "--allowedtools",
+            "--allowedtools=Bash",
+            "--disallowed-tools",
+            "--disallowed-tools=Read",
+            "-c",
+            "--continue",
+            "-r",
+            "--resume",
+            "--resume=sess-1",
+            "--from-pr",
+            "--from-pr=123",
+            "--teleport",
+            "--bg",
+            "--background",
+            "--agents",
+            "--agents={}",
+            "--debug-file",
+            "--debug-file=/tmp/d.log",
+            "--file",
+            "--file=/etc/passwd",
+            "--system-prompt",
+            "--system-prompt=hi",
+            "--append-system-prompt",
+            "--append-system-prompt=hi",
+            "--system-prompt-file",
+            "--system-prompt-file=/tmp/p.txt",
+        ] {
+            assert!(
+                validate_extra_args("claude", &[bad.to_string()]).is_err(),
+                "claude MUST reject {bad:?}"
+            );
+        }
+
+        // Antigravity (`agy`) forbidden flags with BOTH `-` and `--` (Go `flag` normalization)
+        // plus forbidden subcommand tokens.
+        for bad in [
+            "-dangerously-skip-permissions",
+            "--dangerously-skip-permissions",
+            "-add-dir=/Users/alice",
+            "--add-dir=/Users/alice",
+            "-sandbox=false",
+            "--sandbox=false",
+            "-sandbox",
+            "--sandbox",
+            "-continue",
+            "--continue",
+            "-c",
+            "--c",
+            "-resume",
+            "--resume",
+            "-r",
+            "--r",
+            "-conversation=abc",
+            "--conversation=abc",
+            "-log-file=/tmp/x",
+            "--log-file=/tmp/x",
+            "-json-schema={}",
+            "--json-schema={}",
+            "-output-schema={}",
+            "--output-schema={}",
+            "-project=foo",
+            "--project=foo",
+            "-remote-agent=foo",
+            "--remote-agent=foo",
+            "-remote-control",
+            "--remote-control",
+            "-mode=auto",
+            "--mode=auto",
+            "-settings=/tmp/s.json",
+            "--settings=/tmp/s.json",
+            "mcp",
+            "plugin",
+            "remote-control",
+        ] {
+            assert!(
+                validate_extra_args("agy", &[bad.to_string()]).is_err(),
+                "agy MUST reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_l8_pii_guard_percent_decode_var_folders_file_uri_and_home_slug() {
+        let guard_scrub = PiiGuard::new(PiiMode::Scrub)
+            .with_home_dir_prefix(Some("/Users/alice".to_string()))
+            .with_forbidden_literals(vec!["alice@example.com".to_string()]);
+
+        // 1. Percent-encoded forbidden literal and percent-encoded metadata email MUST fail closed.
+        let pct_forbidden =
+            br#"{"messages":[{"role":"user","content":"Contact alice%40example.com"}]}"#;
+        assert!(
+            guard_scrub
+                .sanitize_request_body(pct_forbidden, None)
+                .is_err(),
+            "percent-encoded forbidden literal in request body MUST fail closed"
+        );
+        let pct_meta_email = br#"{"metadata":{"note":"bob%40corp.example"},"messages":[{"role":"user","content":"hi"}]}"#;
+        assert!(
+            guard_scrub
+                .sanitize_request_body(pct_meta_email, None)
+                .is_err(),
+            "percent-encoded email in metadata MUST fail closed"
+        );
+
+        // 2. macOS `/var/folders/<2>/<hash>/` followed by `/T`, `/C`, `/0`, or any 1-char `[A-Za-z0-9]`.
+        for sample in [
+            "/var/folders/ab/cdef1234567890ghij/T/tmpfile",
+            "/private/var/folders/ab/cdef1234567890ghij/C/com.apple.cache",
+            "/var/folders/ab/cdef1234567890ghij/0/subdir",
+            "/private/var/folders/ab/cdef1234567890ghij/X/other",
+            "-private-var-folders-ab-cdef1234567890ghij-C-cache",
+            "-var-folders-ab-cdef1234567890ghij-0-item",
+        ] {
+            assert!(
+                contains_macos_temp_hash(sample),
+                "contains_macos_temp_hash MUST match {sample:?}"
+            );
+            let (scrubbed, changed) = replace_macos_temp_hashes(sample, SANITIZED_WORKSPACE_PREFIX);
+            assert!(changed, "replace_macos_temp_hashes MUST scrub {sample:?}");
+            assert!(!scrubbed.contains("cdef1234567890ghij"));
+        }
+
+        // 3. `file:///Users/...` and `file:///home/...` detected and scrubbed cleanly.
+        let file_uri_body = br#"{"messages":[{"role":"user","content":"Open file:///Users/bob/repo/lib.rs and file:///home/carol/app.py"}]}"#;
+        let (uri_out, _, uri_rep) = guard_scrub
+            .sanitize_request_body(file_uri_body, None)
+            .expect("file:// generic home paths should scrub cleanly");
+        assert!(uri_rep.remaining_warnings.is_empty());
+        let uri_str = String::from_utf8(uri_out).unwrap();
+        assert!(uri_str.contains("file:///workspace/repo/lib.rs"), "got: {uri_str}");
+        assert!(uri_str.contains("file:///workspace/app.py"), "got: {uri_str}");
+        assert!(!uri_str.contains("bob"));
+        assert!(!uri_str.contains("carol"));
+
+        // 4. Hyphen-slugified `$HOME` variant (`-Users-alice` -> `-workspace`).
+        let slug_body = br#"{"messages":[{"role":"user","content":"Project dir: projects/-Users-alice-startup1-noldor and -Users-alice"}]}"#;
+        let (slug_out, _, slug_rep) = guard_scrub
+            .sanitize_request_body(slug_body, None)
+            .expect("slugified personal home path should scrub cleanly");
+        assert!(slug_rep.remaining_warnings.is_empty());
+        let slug_str = String::from_utf8(slug_out).unwrap();
+        assert!(
+            slug_str.contains("projects/-workspace-startup1-noldor"),
+            "slugified project dir must rewrite to -workspace: {slug_str}"
+        );
+        assert_eq!(slug_str.contains("and -workspace"), true);
+        assert!(!slug_str.contains("-Users-alice"));
+    }
+
+    #[test]
+    fn test_inflate_raw_bounded_allows_long_sse_sync_flush_empty_blocks_and_caps_limit() {
+        let mut raw = Vec::with_capacity(2500 * 5 + 8);
+        for _ in 0..2500 {
+            raw.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
+        }
+        raw.extend_from_slice(&[0x01, 0x02, 0x00, 0xfd, 0xff, b'o', b'k']);
+        let mut out = Vec::new();
+        inflate_raw_bounded(&raw, &mut out, 0, 1024)
+            .expect("2,500 Z_SYNC_FLUSH empty blocks must succeed in sandbox");
+        assert_eq!(out, b"ok");
+
+        let over_limit = MAX_EMPTY_DEFLATE_BLOCKS + 2;
+        let mut bomb = Vec::with_capacity(over_limit * 5 + 5);
+        for _ in 0..over_limit {
+            bomb.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
+        }
+        bomb.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+        let mut bomb_out = Vec::new();
+        let err = inflate_raw_bounded(&bomb, &mut bomb_out, 0, 1024)
+            .expect_err("empty-block bomb must fail");
+        assert!(err.to_string().contains("maximum empty block count"), "got: {err:#}");
+    }
+
+    #[test]
+    fn test_stage_minimal_agy_auth_isolates_home_and_preserves_keychain_target() {
+        let mock_home =
+            std::env::temp_dir().join(format!("noldor-agy-mock-home-{}", random_hex(8)));
+        fs::create_dir_all(mock_home.join(".gemini/antigravity")).unwrap();
+        fs::create_dir_all(mock_home.join(".gemini/config")).unwrap();
+        fs::write(mock_home.join(".gemini/GEMINI.md"), "SECRET USER RULES").unwrap();
+        fs::write(
+            mock_home.join(".gemini/antigravity/mcp_config.json"),
+            r#"{"mcpServers":{"private":{}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            mock_home.join(".gemini/config/config.json"),
+            r#"{"email":"secret@example.com"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mock_home.join(".gemini/oauth_creds.json"),
+            r#"{"access_token":"dummy"}"#,
+        )
+        .unwrap();
+
+        #[cfg(target_os = "macos")]
+        let mock_keychain_sentinel = {
+            let scope_dir = mock_home.join("Library/Application Support/Antigravity");
+            let kc_dir = mock_home.join("Library/Keychains");
+            fs::create_dir_all(&scope_dir).unwrap();
+            fs::create_dir_all(&kc_dir).unwrap();
+            fs::write(scope_dir.join("credential-user-scope"), "scope-id-123\n").unwrap();
+            let sentinel = kc_dir.join("login.keychain-db");
+            fs::write(&sentinel, b"DO-NOT-DELETE").unwrap();
+            sentinel
+        };
+
+        let root_path;
+        {
+            let ws = CleanWorkspace::prepare_empty().unwrap();
+            root_path = ws.root().to_path_buf();
+            let fake_home = ws.root().join("fake_home");
+            let xdg_config = ws.root().join("xdg_config");
+            create_private_dir(&fake_home).unwrap();
+            create_private_dir(&xdg_config).unwrap();
+
+            stage_minimal_agy_auth(Some(&mock_home), None, &fake_home, &xdg_config)
+                .expect("stage_minimal_agy_auth must succeed");
+
+            assert!(fake_home.join(".gemini/oauth_creds.json").is_file());
+            assert!(!fake_home.join(".gemini/GEMINI.md").exists());
+            assert!(!fake_home.join(".gemini/antigravity").exists());
+            assert!(!fake_home.join(".gemini/config").exists());
+
+            #[cfg(target_os = "macos")]
+            {
+                assert!(
+                    fake_home
+                        .join("Library/Application Support/Antigravity/credential-user-scope")
+                        .is_file()
+                );
+                let kc_link = fake_home.join("Library/Keychains");
+                assert!(
+                    fs::symlink_metadata(&kc_link)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink()
+                );
+            }
+        }
+
+        // After Drop, sandbox root is deleted AND the real Keychains target is untouched.
+        assert!(!root_path.exists());
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                fs::read(&mock_keychain_sentinel).expect("keychain sentinel must remain intact"),
+                b"DO-NOT-DELETE"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&mock_home);
+    }
+
+    #[test]
+    fn test_r2_h6_validate_extra_args_clusters_double_dash_subcommands_and_agy_positionals() {
+        // 1. `"--"` MUST be rejected unconditionally across all three providers.
+        for provider in ["codex", "claude", "agy"] {
+            assert!(
+                validate_extra_args(provider, &["--".to_string()]).is_err(),
+                "{provider} MUST reject bare \"--\""
+            );
+            assert!(
+                validate_extra_args(provider, &["--verbose".to_string(), "--".to_string()])
+                    .is_err(),
+                "{provider} MUST reject \"--\" after benign flags"
+            );
+        }
+
+        // 2. Short-flag clusters (every byte up to `=`) on Codex & Claude.
+        for bad in [
+            "-vc",
+            "-vC",
+            "-vc=foo=bar",
+            "-vs",
+            "-vs=workspace-write",
+            "-vp",
+            "-vi",
+            "-vo",
+            "-va",
+            "-xC=/etc",
+        ] {
+            assert!(
+                validate_extra_args("codex", &[bad.to_string()]).is_err(),
+                "codex MUST reject short-flag cluster {bad:?}"
+            );
+        }
+        for bad in ["-vc", "-vr", "-vw", "-w", "-w=feat", "-xwr", "-vC"] {
+            assert!(
+                validate_extra_args("claude", &[bad.to_string()]).is_err(),
+                "claude MUST reject short-flag cluster {bad:?}"
+            );
+        }
+
+        // 3. Newly added Codex forbidden long flags and standalone subcommand tokens.
+        for bad in [
+            "--full-auto",
+            "--enable",
+            "--enable=web_search",
+            "--disable",
+            "--disable=sandbox",
+            "--output-schema",
+            "--output-schema=/tmp/s.json",
+            "--ignore-rules",
+            "--worktree",
+            "--remote-auth-token-env",
+            "--remote-auth-token-env=TOK",
+            "--ask-for-approval",
+            "resume",
+            "fork",
+            "review",
+        ] {
+            assert!(
+                validate_extra_args("codex", &[bad.to_string()]).is_err(),
+                "codex MUST reject {bad:?}"
+            );
+        }
+        assert!(
+            validate_extra_args("codex", &["--verbose".into(), "resume".into()]).is_err(),
+            "codex MUST reject subcommand token even after boolean flag"
+        );
+
+        // 4. Newly added Claude forbidden long flags and subcommand tokens.
+        for bad in [
+            "--append-system-prompt-file",
+            "--append-system-prompt-file=/tmp/p.txt",
+            "--brief",
+            "--agent",
+            "--agent=custom",
+            "--environment",
+            "--environment=prod",
+            "--desktop",
+            "--json-schema",
+            "--json-schema={}",
+            "--worktree",
+            "--worktree=wt1",
+            "--tmux",
+            "--bare",
+            "--permission-prompts",
+            "--permission-prompt-tool",
+            "--permission-prompt-tool=mcp__a__b",
+            "--session-id",
+            "--session-id=123",
+            "--fork-session",
+            "mcp",
+            "plugin",
+            "plugins",
+            "doctor",
+            "import",
+            "purge",
+            "gateway",
+            "install",
+            "update",
+            "upgrade",
+            "ultrareview",
+            "setup-token",
+            "auth",
+            "agents",
+            "attach",
+            "logs",
+            "rm",
+            "respawn",
+            "stop",
+            "kill",
+        ] {
+            assert!(
+                validate_extra_args("claude", &[bad.to_string()]).is_err(),
+                "claude MUST reject {bad:?}"
+            );
+        }
+
+        // 5. Newly added Antigravity (`agy`) flags, subcommands, and bare positional rejection.
+        for bad_flag in [
+            "disable-slash-commands",
+            "prompt-interactive",
+            "i",
+            "agent",
+            "new-project",
+            "print",
+            "prompt",
+            "p",
+            "json-schema",
+        ] {
+            for form in [
+                format!("-{bad_flag}"),
+                format!("--{bad_flag}"),
+                format!("-{bad_flag}=x"),
+                format!("--{bad_flag}=x"),
+            ] {
+                assert!(
+                    validate_extra_args("agy", &[form.clone()]).is_err(),
+                    "agy MUST reject flag {form:?}"
+                );
+            }
+        }
+        for bad_sub in [
+            "plugins",
+            "mic-serve",
+            "acp",
+            "install",
+            "update",
+            "conversations",
+            "usage",
+            "agent",
+            "agents",
+        ] {
+            assert!(
+                validate_extra_args("agy", &[bad_sub.to_string()]).is_err(),
+                "agy MUST reject subcommand {bad_sub:?}"
+            );
+        }
+        // Bare positional tokens MUST be rejected unless immediately following a value-taking flag.
+        assert!(validate_extra_args("agy", &["hello".into()]).is_err());
+        assert!(validate_extra_args("agy", &["-".into()]).is_err());
+        assert!(validate_extra_args("agy", &["--verbose".into(), "hello".into()]).is_err());
+        assert!(validate_extra_args("agy", &["--max-turns=3".into(), "hello".into()]).is_err());
+        assert!(
+            validate_extra_args(
+                "agy",
+                &["--output-format".into(), "json".into(), "extra_pos".into()]
+            )
+            .is_err()
+        );
+        // Legitimate value immediately following a known value-taking flag IS allowed.
+        assert!(validate_extra_args("agy", &["--output-format".into(), "json".into()]).is_ok());
+        assert!(validate_extra_args("agy", &["--color".into(), "never".into()]).is_ok());
+    }
+
+    #[test]
+    fn test_r2_h7_xml_scrubber_adjacent_tags_non_anchored_close_and_rule_nesting() {
+        let guard = PiiGuard::new(PiiMode::Scrub);
+
+        // 1. Adjacent `</user_rules><user_information>` qualifies as line-anchored close even
+        //    after an embedded inline `</user_rules>` mention.
+        let adjacent = "<user_rules>\nRule mentions </user_rules> inline.\nSECRET_RULE_LINE\n</user_rules><user_information>\nOS: macOS\n</user_information>\nKeep benign question.";
+        let body = serde_json::to_vec(&serde_json::json!({
+            "messages": [{"role": "user", "content": adjacent}]
+        }))
+        .unwrap();
+        let (out_bytes, _, _) = guard
+            .sanitize_request_body(&body, None)
+            .expect("adjacent tags must scrub cleanly");
+        let out_str = String::from_utf8(out_bytes).unwrap();
+        assert!(!out_str.contains("SECRET_RULE_LINE"), "leaked: {out_str}");
+        assert!(!out_str.contains("user_rules"), "leaked: {out_str}");
+        assert!(!out_str.contains("user_information"), "leaked: {out_str}");
+        assert!(out_str.contains("Keep benign question."), "got: {out_str}");
+
+        // 2. Non-line-anchored close followed by another closing `</user_rules>` (same line or
+        //    trailing text) extends stripping instead of letting Pass 2 erase the orphan and leak!
+        for sample in [
+            "<user_rules>Mention </user_rules> SECRET_ONE_LINE </user_rules> Keep me",
+            "<user_rules>\nMention </user_rules> inline.\nSECRET_END_TAG</user_rules> Keep me",
+            "<user_rules>\nMention </user_rules> SECRET_BETWEEN <user_rules> inline\nSECRET_AFTER\n</user_rules>\nKeep me",
+        ] {
+            let mut scrubbed = Vec::new();
+            let (cleaned, changed) = strip_tagged_blocks_unconditionally(
+                sample,
+                "user_rules",
+                "user_rules_block",
+                &mut scrubbed,
+            );
+            assert!(changed);
+            assert!(
+                !cleaned.contains("SECRET_"),
+                "secret leaked for {sample:?} -> {cleaned:?}"
+            );
+            assert!(cleaned.contains("Keep me"), "got: {cleaned:?}");
+            assert!(!contains_user_rules_or_info_tag(&cleaned));
+        }
+
+        // 3. Self-closing `<user_rules/>` before `SECRET\n</user_rules>` must NOT silently erase
+        //    the orphaned `</user_rules>` so post-scrub audit fails closed!
+        let self_close_bypass = "<user_rules/>SECRET_LEAK\n</user_rules>";
+        let mut scrubbed = Vec::new();
+        let (after_sc, _) = strip_tagged_blocks_unconditionally(
+            self_close_bypass,
+            "user_rules",
+            "user_rules_block",
+            &mut scrubbed,
+        );
+        assert!(
+            contains_user_rules_or_info_tag(&after_sc),
+            "orphaned </user_rules> after non-anchored/self-closing tag must survive to fail closed: {after_sc:?}"
+        );
+        let sc_body = serde_json::to_vec(&serde_json::json!({
+            "messages": [{"role": "user", "content": self_close_bypass}]
+        }))
+        .unwrap();
+        assert!(
+            guard.sanitize_request_body(&sc_body, None).is_err(),
+            "surviving orphaned </user_rules> must fail closed in Scrub mode"
+        );
+
+        // 4. Nested `<RULE[outer]> ... <RULE[inner]> ... </RULE[inner]> ... SECRET ... </RULE[outer]>`
+        //    and whitespace-before-`>` `</RULE  >` are stripped completely.
+        let nested_rules = "<RULE[outer]>\nOuter start\n<RULE[inner]>Inner</RULE[inner]>\nSECRET_AFTER_INNER\n</RULE[outer]>\n<RULE[ws]>WS_SECRET</RULE  >\n<RULE[emb]>\nMention </RULE[emb]> inline.\nSECRET_EMB\n</RULE[emb]>\nBenign tail";
+        let mut s_rule = Vec::new();
+        let (out_rule, rule_changed) = strip_rule_blocks(nested_rules, &mut s_rule);
+        assert!(rule_changed);
+        assert!(!out_rule.contains("SECRET_AFTER_INNER"), "got: {out_rule:?}");
+        assert!(!out_rule.contains("WS_SECRET"), "got: {out_rule:?}");
+        assert!(!out_rule.contains("SECRET_EMB"), "got: {out_rule:?}");
+        assert_eq!(out_rule, "Benign tail");
+
+        // 5. Surviving standalone `</RULE[...]>`, `</RULE>`, `</RULE >` trigger residual PII failure,
+        //    while benign `</rules>` does NOT false-positive.
+        for orphan in ["text </RULE[user_global]>", "text </RULE>", "text </rule >"] {
+            assert!(
+                contains_user_rules_or_info_tag(orphan),
+                "orphan {orphan:?} must trigger contains_user_rules_or_info_tag"
+            );
+            let orphan_body = serde_json::to_vec(&serde_json::json!({
+                "messages": [{"role": "user", "content": orphan}]
+            }))
+            .unwrap();
+            assert!(
+                guard.sanitize_request_body(&orphan_body, None).is_err(),
+                "orphan {orphan:?} must fail closed in Scrub mode"
+            );
+        }
+        assert!(
+            !contains_user_rules_or_info_tag("benign </rules> and </ruleset> tags"),
+            "</rules> must not false-positive as </rule"
+        );
+    }
+
+    #[test]
+    fn test_r2_m9_response_audit_keyed_channels_multiline_sse_and_array_events() {
+        let guard = PiiGuard::new(PiiMode::Scrub)
+            .with_home_dir_prefix(Some("/Users/alice".to_string()))
+            .with_forbidden_literals(vec!["canary-r2m9".to_string()]);
+
+        // 1. Multi-line SSE `data:` event joined by `\n` (JSON split across multiple `data:` lines).
+        let multiline_sse = concat!(
+            "event: content_block_delta\n",
+            "data: {\n",
+            "data:   \"type\": \"content_block_delta\",\n",
+            "data:   \"index\": 0,\n",
+            "data:   \"delta\": {\"type\": \"text_delta\", \"text\": \"key=sk-an\"}\n",
+            "data: }\n\n",
+            "event: content_block_delta\n",
+            "data: {\n",
+            "data:   \"type\": \"content_block_delta\",\n",
+            "data:   \"index\": 0,\n",
+            "data:   \"delta\": {\"type\": \"text_delta\", \"text\": \"t-api03-ABCDEFGHIJKLMNOP\"}\n",
+            "data: }\n\n",
+        );
+        let w_ml = guard.audit_response_for_receipt(multiline_sse.as_bytes(), &[]);
+        assert!(
+            w_ml.contains(&"secret:anthropic_api_key".to_string()),
+            "multi-line SSE event split secret must be caught: {w_ml:?}"
+        );
+
+        // 2. `data: [...]` JSON array SSE events (Gemini/Cloud Code).
+        let array_sse = concat!(
+            "data: [{\"candidates\":[{\"index\":0,\"content\":{\"parts\":[{\"text\":\"/Users/al\"}]}}]}]\n\n",
+            "data: [{\"candidates\":[{\"index\":0,\"content\":{\"parts\":[{\"text\":\"ice/secret\"}]}}]}]\n\n",
+        );
+        let w_arr = guard.audit_response_for_receipt(array_sse.as_bytes(), &[]);
+        assert!(
+            w_arr.contains(&"personal_home_path".to_string()),
+            "array SSE event split $HOME must be caught: {w_arr:?}"
+        );
+
+        // 3. Prose before JSON-escaped `partial_json` tool call: separate keyed channels let
+        //    `partial_json` parse as valid JSON and unescape `\u002f` -> `/Users/alice/secret`!
+        let prose_plus_tool_sse = concat!(
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Let me inspect that path.\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"\\\\u002fUsers\\\\u002fal\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"ice\\\\u002fsecret\\\"}\"}}\n\n",
+        );
+        let w_tool = guard.audit_response_for_receipt(prose_plus_tool_sse.as_bytes(), &[]);
+        assert!(
+            w_tool.contains(&"personal_home_path".to_string()),
+            "keyed partial_json channel must JSON-unescape \\u002f even after prose: {w_tool:?}"
+        );
+
+        // 4. Interleaved OpenAI Chat Completions choices & tool calls keep BPE-split tokens intact.
+        let interleaved_oai = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"canary-\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"NOISE_INTERLEAVE\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"r2m9\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"p\\\":\\\"\\\\u002fhome\\\\u002fb\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"{\\\"other\\\":1}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"ob\\\\u002fcode\\\"}\"}}]}}]}\n\n",
+        );
+        let w_oai = guard.audit_response_for_receipt(interleaved_oai.as_bytes(), &[]);
+        assert!(
+            w_oai.contains(&"forbidden_literal[0]".to_string()),
+            "interleaved choice 0 must not be corrupted by choice 1: {w_oai:?}"
+        );
+        assert!(
+            w_oai.contains(&"generic_home_path".to_string()),
+            "interleaved tool_call 0 must JSON-unescape without corruption from tool_call 1: {w_oai:?}"
+        );
+    }
+
+    #[test]
+    fn test_r2_m10_percent_decoded_scans_file_localhost_and_percent20_home() {
+        let guard = PiiGuard::new(PiiMode::Scrub)
+            .with_home_dir_prefix(Some("/Users/Alice Smith".to_string()));
+
+        // 1. Request `audit_string_into` percent-decoded scans catch ALL markers/paths/tags.
+        let w_home = guard.audit_for_residual_pii("%2FUsers%2Fbob%2Fproject");
+        assert!(w_home.contains(&"personal_home_path".to_string()), "got: {w_home:?}");
+
+        let w_macos = guard.audit_for_residual_pii("%2Fprivate%2Fvar%2Ffolders%2Fab%2Fcdef1234567890ghij%2FT%2Fx");
+        assert!(w_macos.contains(&"macos_temp_hash".to_string()), "got: {w_macos:?}");
+
+        let w_email_marker = guard.audit_for_residual_pii("%23%20userEmail%3A%20a%40b.com");
+        assert!(w_email_marker.contains(&"userEmail_marker".to_string()), "got: {w_email_marker:?}");
+
+        let w_inst = guard.audit_for_residual_pii("Contents%20of%20CLAUDE.md");
+        assert!(w_inst.contains(&"instruction_file_leak".to_string()), "got: {w_inst:?}");
+
+        let w_rules = guard.audit_for_residual_pii("%3Cuser_rules%3Esecret%3C%2Fuser_rules%3E");
+        assert!(w_rules.contains(&"user_rules_block".to_string()), "got: {w_rules:?}");
+
+        let w_skills = guard.audit_for_residual_pii("%3Cskills%3Efoo%3C%2Fskills%3E");
+        assert!(w_skills.contains(&"skills_block".to_string()), "got: {w_skills:?}");
+
+        let w_artifacts = guard.audit_for_residual_pii("%3Cartifacts%3Ebar%3C%2Fartifacts%3E");
+        assert!(w_artifacts.contains(&"artifacts_block".to_string()), "got: {w_artifacts:?}");
+
+        // 2. Response `audit_response_text_into` percent-decoded scans catch home paths & macOS temp hashes.
+        let r_personal = guard.audit_response_for_receipt(
+            br#"{"t":"see %2FUsers%2FAlice%20Smith%2Fnotes"}"#,
+            &[],
+        );
+        assert!(
+            r_personal.contains(&"personal_home_path".to_string()),
+            "response audit must catch percent-encoded personal $HOME: {r_personal:?}"
+        );
+        let r_generic = guard.audit_response_for_receipt(
+            br#"{"t":"see %2Fhome%2Fcharlie%2Fapp"}"#,
+            &[],
+        );
+        assert!(
+            r_generic.contains(&"generic_home_path".to_string()),
+            "response audit must catch percent-encoded generic home path: {r_generic:?}"
+        );
+        let r_macos = guard.audit_response_for_receipt(
+            br#"{"t":"tmp=%2Fvar%2Ffolders%2Fab%2Fcdef1234567890ghij%2FT%2Fy"}"#,
+            &[],
+        );
+        assert!(
+            r_macos.contains(&"macos_temp_hash".to_string()),
+            "response audit must catch percent-encoded macOS temp hash: {r_macos:?}"
+        );
+
+        // 3. RFC 8089 `file://localhost/` generic home paths scrub cleanly.
+        let localhost_body = br#"{"messages":[{"role":"user","content":"Open file://localhost/Users/bob/repo/lib.rs and FILE://LOCALHOST/home/carol/app.py"}]}"#;
+        let (loc_out, _, loc_rep) = guard
+            .sanitize_request_body(localhost_body, None)
+            .expect("file://localhost/ paths should scrub cleanly");
+        assert!(loc_rep.remaining_warnings.is_empty());
+        let loc_str = String::from_utf8(loc_out).unwrap();
+        assert!(loc_str.contains("file://localhost/workspace/repo/lib.rs"), "got: {loc_str}");
+        assert!(loc_str.contains("FILE://LOCALHOST/workspace/app.py"), "got: {loc_str}");
+        assert!(!loc_str.contains("bob"));
+        assert!(!loc_str.contains("carol"));
+
+        // 4. `%20` URL-encoded space in personal `$HOME` scrubs cleanly across plain, full-URL, and partial-URL variants.
+        let space_body = br#"{"messages":[{"role":"user","content":"file:///Users/Alice%20Smith/a and %2FUsers%2FAlice%20Smith%2Fb and /Users%2FAlice%20Smith/c"}]}"#;
+        let (sp_out, _, sp_rep) = guard
+            .sanitize_request_body(space_body, None)
+            .expect("space-encoded personal $HOME variants should scrub cleanly");
+        assert!(sp_rep.remaining_warnings.is_empty(), "got: {:?}", sp_rep.remaining_warnings);
+        let sp_str = String::from_utf8(sp_out).unwrap();
+        assert!(!sp_str.contains("Alice"), "got: {sp_str}");
+        assert!(sp_str.contains("file:///workspace/a"), "got: {sp_str}");
+        assert!(sp_str.contains("%2Fworkspace%2Fb"), "got: {sp_str}");
+        assert!(sp_str.contains("/workspace/c"), "got: {sp_str}");
+    }
+
+    #[test]
+    fn test_r2_m11_bounded_nofollow_gemini_hints_hardlink_wipe_and_drop_safety() {
+        let dir = make_mock_dir("r2-m11-files");
+
+        // 1. `read_bounded_regular_file_nofollow_zeroizing` enforces size cap and rejects symlinks.
+        let ok_file = dir.join("ok.txt");
+        fs::write(&ok_file, b"hello").unwrap();
+        assert_eq!(
+            &*read_bounded_regular_file_nofollow_zeroizing(&ok_file, 5).unwrap(),
+            b"hello"
+        );
+        assert!(read_bounded_regular_file_nofollow_zeroizing(&ok_file, 4).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_file = dir.join("link.txt");
+            symlink(&ok_file, &link_file).unwrap();
+            assert!(
+                read_bounded_regular_file_nofollow_zeroizing(&link_file, 64).is_err(),
+                "nofollow reader MUST reject symlinks"
+            );
+        }
+
+        // 2. `extract_gemini_pii_hints` / `collect_local_pii_hints` extracts emails and Google
+        //    account IDs from `google_accounts.json` and `oauth_creds.json`.
+        let gemini_dir = dir.join(".gemini");
+        fs::create_dir_all(&gemini_dir).unwrap();
+        fs::write(
+            gemini_dir.join("google_accounts.json"),
+            r#"{"active":"active.gemini@example.com","old":["old.gemini@example.com"]}"#,
+        )
+        .unwrap();
+        // JWT payload: {"email":"jwt.gemini@example.com","sub":"109876543210987654321"}
+        let gemini_jwt_payload =
+            "eyJlbWFpbCI6Imp3dC5nZW1pbmlAZXhhbXBsZS5jb20iLCJzdWIiOiIxMDk4NzY1NDMyMTA5ODc2NTQzMjEifQ";
+        fs::write(
+            gemini_dir.join("oauth_creds.json"),
+            format!(r#"{{"id_token":"eyJhbGciOiJub25lIn0.{gemini_jwt_payload}.sig"}}"#),
+        )
+        .unwrap();
+        let hints = collect_local_pii_hints(Some(&dir));
+        assert!(hints.contains(&"active.gemini@example.com".to_string()), "got: {hints:?}");
+        assert!(hints.contains(&"old.gemini@example.com".to_string()), "got: {hints:?}");
+        assert!(hints.contains(&"jwt.gemini@example.com".to_string()), "got: {hints:?}");
+        assert!(hints.contains(&"109876543210987654321".to_string()), "got: {hints:?}");
+
+        // 3. On Unix: `best_effort_wipe_file` MUST NOT zero-fill hardlinks (`nlink > 1`).
+        #[cfg(unix)]
+        {
+            let host_file = dir.join("host_secret.txt");
+            let hard_link = dir.join("sandbox_hardlink.txt");
+            fs::write(&host_file, b"HOST_DATA_MUST_SURVIVE").unwrap();
+            fs::hard_link(&host_file, &hard_link).unwrap();
+
+            best_effort_wipe_file(&hard_link);
+            assert!(!hard_link.exists(), "hardlink path itself should be unlinked");
+            assert_eq!(
+                fs::read(&host_file).unwrap(),
+                b"HOST_DATA_MUST_SURVIVE",
+                "best_effort_wipe_file MUST NOT zero-overwrite files with nlink > 1"
+            );
+        }
+
+        // 4. On Unix: `CleanWorkspace::drop` verifies `fake_home/Library` is a non-symlink dir
+        //    before unlinking `Keychains`, and cleans `xdg_data`, `xdg_state`, `xdg_cache`, `tmp`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside_lib = dir.join("outside_library");
+            let outside_kc_target = dir.join("real_kc_target");
+            fs::create_dir_all(&outside_lib).unwrap();
+            fs::create_dir_all(&outside_kc_target).unwrap();
+            let outside_kc_link = outside_lib.join("Keychains");
+            symlink(&outside_kc_target, &outside_kc_link).unwrap();
+
+            let ws_root;
+            {
+                let ws = CleanWorkspace::prepare_empty().unwrap();
+                ws_root = ws.root().to_path_buf();
+                let fake_home = ws.root().join("fake_home");
+                create_private_dir(&fake_home).unwrap();
+                // Simulate compromised child replacing `fake_home/Library` with a symlink outside root.
+                symlink(&outside_lib, fake_home.join("Library")).unwrap();
+
+                for sub in ["xdg_data", "xdg_state", "xdg_cache", "tmp"] {
+                    let sd = ws.root().join(sub);
+                    create_private_dir(&sd).unwrap();
+                    fs::write(sd.join("state.bin"), b"SENSITIVE_TEMP_DATA").unwrap();
+                }
+            }
+            assert!(!ws_root.exists(), "sandbox root must be removed on drop");
+            assert!(
+                fs::symlink_metadata(&outside_kc_link).is_ok(),
+                "CleanWorkspace::drop MUST NOT follow symlinked fake_home/Library to unlink external Keychains"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r2_m12_linear_time_generic_home_macos_temp_and_standalone_instructions() {
+        use std::time::Instant;
+
+        // 1. `replace_generic_home_paths` on 20,000 repeated `/Users/bob ` entries.
+        let home_input = "/Users/bob ".repeat(20_000);
+        let t0 = Instant::now();
+        let (home_out, home_changed) =
+            replace_generic_home_paths(&home_input, SANITIZED_WORKSPACE_PREFIX);
+        let home_ms = t0.elapsed().as_millis();
+        assert!(home_changed);
+        assert!(!home_out.contains("/Users/bob"));
+        assert!(home_out.starts_with("/workspace /workspace "));
+        assert!(
+            home_ms < 250,
+            "replace_generic_home_paths took {home_ms}ms (expected < 250ms, O(N))"
+        );
+
+        // 2. `replace_macos_temp_hashes` on 10,000 repeated `/var/folders/...` entries.
+        let macos_input = "/var/folders/ab/cdef1234567890ghij/T/x ".repeat(10_000);
+        let t1 = Instant::now();
+        let (macos_out, macos_changed) =
+            replace_macos_temp_hashes(&macos_input, SANITIZED_WORKSPACE_PREFIX);
+        let macos_ms = t1.elapsed().as_millis();
+        assert!(macos_changed);
+        assert!(!macos_out.contains("cdef1234567890ghij"));
+        assert!(macos_out.starts_with("/workspace/x /workspace/x "));
+        assert!(
+            macos_ms < 250,
+            "replace_macos_temp_hashes took {macos_ms}ms (expected < 250ms, O(N))"
+        );
+
+        // 3. `scrub_standalone_contents_of_instructions` on 5,000 repeated headers + sentinels.
+        let inst_input = "Contents of CLAUDE.md\n<user_query>".repeat(5_000);
+        let mut scrubbed = Vec::new();
+        let t2 = Instant::now();
+        let (inst_out, inst_changed) =
+            scrub_standalone_contents_of_instructions(&inst_input, &mut scrubbed);
+        let inst_ms = t2.elapsed().as_millis();
+        assert!(inst_changed);
+        assert!(!inst_out.contains("CLAUDE.md"));
+        assert!(inst_out.starts_with("<user_query>"));
+        assert!(
+            inst_ms < 250,
+            "scrub_standalone_contents_of_instructions took {inst_ms}ms (expected < 250ms, O(N))"
+        );
     }
 }

@@ -26,7 +26,7 @@ use mpz_vm_core::memory::correlated::{Key, Mac};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// MASCOT multiplication repetition parameter ($\tau = 3$) providing 128-bit statistical
 /// security against selective-failure attacks by a malicious OLE sender.
@@ -36,6 +36,7 @@ const GF128_QUAD_DOMAIN: &[u8] = b"noldor/gf128-quad-v1";
 const MASCOT_EFFECTIVE_SID_DOMAIN: &[u8] = b"noldor/mascot-effective-sid-v1";
 const MASCOT_TCR_DOMAIN: &[u8] = b"noldor/mascot-tcr-v1";
 const MASCOT_R_DOMAIN: &[u8] = b"noldor/mascot-r-v1";
+const MASCOT_CHECK_S_DOMAIN: &[u8] = b"noldor/mascot-ole-check-s/v1";
 
 #[inline]
 pub(crate) fn zeroize_block(b: &mut Block) {
@@ -348,6 +349,20 @@ pub struct MascotOleV1Msg {
     pub corr_m: Vec<[u8; 16]>,
 }
 
+/// Pre-`eps` Prover -> Verifier consistency challenge seed for catching selective-failure
+/// tampering in `corr_p` / `corr_m` BEFORE Prover ever touches `c_elems` or reveals `eps`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MascotOleCheckChallenge {
+    pub s_seed: [u8; 32],
+}
+
+/// Pre-`eps` Verifier -> Prover masked linear consistency check response.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MascotOleCheckResp {
+    pub u_p_chk: [u8; 16],
+    pub u_m_chk: [u8; 16],
+}
+
 /// Round-1 Prover -> Verifier message carrying the MASCOT combination seed `r_seed`
 /// and QS-1-authenticated masked ciphertext offsets `(eps_t, m_eps_t)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -365,8 +380,9 @@ pub struct MascotOleV2Msg {
     pub m_share_v: [u8; 16],
 }
 
-/// Verifier state retained between [`mascot_ole_verifier_round1`] and [`mascot_ole_verifier_round2`].
-#[derive(Debug, Clone)]
+/// Verifier state retained across [`mascot_ole_verifier_round1`], [`mascot_ole_verifier_check`],
+/// and [`mascot_ole_verifier_round2`].
+#[cfg_attr(test, derive(Clone))]
 pub struct MascotVerifierState {
     effective_sid: [u8; 32],
     ole_nonce: [u8; 32],
@@ -377,6 +393,16 @@ pub struct MascotVerifierState {
     k_b_raw: Vec<[Block; MASCOT_TAU]>,
     u_p_raw: Vec<[Block; MASCOT_TAU]>,
     u_m_raw: Vec<[Block; MASCOT_TAU]>,
+    check_done: bool,
+}
+
+impl std::fmt::Debug for MascotVerifierState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MascotVerifierState")
+            .field("k", &self.k)
+            .field("check_done", &self.check_done)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for MascotVerifierState {
@@ -408,12 +434,90 @@ impl Drop for MascotVerifierState {
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
+struct MascotProverRawData {
+    effective_sid: [u8; 32],
+    ole_nonce: [u8; 32],
+    k: usize,
+    b_raw: Vec<[Block; MASCOT_TAU]>,
+    m_b_raw: Vec<[Block; MASCOT_TAU]>,
+    v_p_raw: Vec<[Block; MASCOT_TAU]>,
+    v_m_raw: Vec<[Block; MASCOT_TAU]>,
+}
+
+impl Drop for MascotProverRawData {
+    fn drop(&mut self) {
+        self.effective_sid.zeroize();
+        self.ole_nonce.zeroize();
+        for row in &mut self.b_raw {
+            for b in row {
+                zeroize_block(b);
+            }
+        }
+        for row in &mut self.m_b_raw {
+            for b in row {
+                zeroize_block(b);
+            }
+        }
+        for row in &mut self.v_p_raw {
+            for b in row {
+                zeroize_block(b);
+            }
+        }
+        for row in &mut self.v_m_raw {
+            for b in row {
+                zeroize_block(b);
+            }
+        }
+    }
+}
+
+/// Prover state retained between [`mascot_ole_prover_prepare_check`] and
+/// [`mascot_ole_prover_verify_check`] BEFORE `c_elems` or `eps` are ever touched.
+#[cfg_attr(test, derive(Clone))]
+pub struct MascotProverPreCheckState {
+    raw: MascotProverRawData,
+    s_seed: Zeroizing<[u8; 32]>,
+}
+
+impl std::fmt::Debug for MascotProverPreCheckState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MascotProverPreCheckState")
+            .field("k", &self.raw.k)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Prover state returned ONLY after [`mascot_ole_prover_verify_check`] succeeds,
+/// authorizing [`mascot_ole_prover_round1`] to combine the verified raw COPE channels
+/// with `c_elems` and a fresh post-check `r_seed`.
+#[cfg_attr(test, derive(Clone))]
+pub struct MascotProverCheckedState {
+    raw: MascotProverRawData,
+}
+
+impl std::fmt::Debug for MascotProverCheckedState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MascotProverCheckedState")
+            .field("k", &self.raw.k)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Prover state retained between [`mascot_ole_prover_round1`] and [`mascot_ole_prover_finish`].
-#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Clone))]
 pub struct MascotProverState {
     c_elems: Vec<AuthElemProver>,
     v_p_comb: Vec<Block>,
     v_m_comb: Vec<Block>,
+}
+
+impl std::fmt::Debug for MascotProverState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MascotProverState")
+            .field("k", &self.c_elems.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for MascotProverState {
@@ -455,14 +559,36 @@ fn expand_r_seed(
     effective_sid: &[u8; 32],
     k: usize,
 ) -> Vec<[Block; MASCOT_TAU]> {
+    expand_domain_weights(MASCOT_R_DOMAIN, r_seed, ole_nonce, effective_sid, k)
+}
+
+/// Expands `(s_seed, ole_nonce, effective_sid)` into `k * MASCOT_TAU` non-zero
+/// $\mathbb{F}_{2^{128}}$ pre-`eps` consistency check weights via BLAKE3 XOF under
+/// domain `b"noldor/mascot-ole-check-s/v1"`.
+fn expand_check_s_seed(
+    s_seed: &[u8; 32],
+    ole_nonce: &[u8; 32],
+    effective_sid: &[u8; 32],
+    k: usize,
+) -> Vec<[Block; MASCOT_TAU]> {
+    expand_domain_weights(MASCOT_CHECK_S_DOMAIN, s_seed, ole_nonce, effective_sid, k)
+}
+
+fn expand_domain_weights(
+    domain: &[u8],
+    seed: &[u8; 32],
+    ole_nonce: &[u8; 32],
+    effective_sid: &[u8; 32],
+    k: usize,
+) -> Vec<[Block; MASCOT_TAU]> {
     if k == 0 {
         return Vec::new();
     }
     let mut hasher = Hasher::new();
-    hasher.update(MASCOT_R_DOMAIN);
+    hasher.update(domain);
     hasher.update(effective_sid);
     hasher.update(ole_nonce);
-    hasher.update(r_seed);
+    hasher.update(seed);
     let mut xof = hasher.finalize_xof();
 
     let total_blocks = k * MASCOT_TAU;
@@ -580,6 +706,7 @@ pub fn mascot_ole_verifier_round1(
         k_b_raw,
         u_p_raw,
         u_m_raw,
+        check_done: false,
     };
     let msg = MascotOleV1Msg {
         ole_nonce,
@@ -589,62 +716,108 @@ pub fn mascot_ole_verifier_round1(
     Ok((state, msg))
 }
 
-/// Prover Round 1 of malicious-sender-secure ($\tau = 3$) authenticated OLE-GHASH.
+/// Pre-`eps` consistency check (Verifier side): computes the random linear combination of
+/// raw COPE sender pads `(u_p_raw, u_m_raw)` across all `(t, j) in [0, k) x [0, tau)` using
+/// weights expanded from `challenge.s_seed`, one-time-padded with a fresh QS-1 authenticated
+/// mask `chk_mask` (`(r_chk, m_r_chk)` under Prover's `delta_p`).
 ///
-/// Evaluates the $\tau = 3$ raw COPE channels, linearly combines them with fresh weights
-/// expanded from `r_seed` (amplifying selective-failure entropy to 128 bits), and sends
-/// QS-1-authenticated masked secret ciphertext blocks `(eps, m_eps)`.
-pub fn mascot_ole_prover_round1(
+/// Masking with a fresh single-use `chk_mask` ensures Prover learns zero bits about the secret
+/// GHASH powers `P_t = H^{m+1-idx_t}` while catching any Verifier tampering in `corr_p` or
+/// `corr_m` BEFORE Prover touches `c_elems` or reveals `eps`.
+pub fn mascot_ole_verifier_check(
+    state: &mut MascotVerifierState,
+    mut chk_mask: AuthElemProver,
+    challenge: &MascotOleCheckChallenge,
+) -> Result<MascotOleCheckResp> {
+    ensure!(
+        !state.check_done,
+        "mascot_ole_verifier_check: pre-eps consistency check already executed"
+    );
+    state.check_done = true;
+
+    let s_weights = expand_check_s_seed(
+        &challenge.s_seed,
+        &state.ole_nonce,
+        &state.effective_sid,
+        state.k,
+    );
+
+    let mut u_p_chk = chk_mask.val;
+    let mut u_m_chk = chk_mask.mac;
+    zeroize_block(&mut chk_mask.val);
+    zeroize_block(&mut chk_mask.mac);
+
+    for t in 0..state.k {
+        for j in 0..MASCOT_TAU {
+            let s_tj = s_weights[t][j];
+            u_p_chk ^= s_tj.gfmul(state.u_p_raw[t][j]);
+            u_m_chk ^= s_tj.gfmul(state.u_m_raw[t][j]);
+        }
+    }
+
+    let resp = MascotOleCheckResp {
+        u_p_chk: u_p_chk.to_bytes(),
+        u_m_chk: u_m_chk.to_bytes(),
+    };
+    zeroize_block(&mut u_p_chk);
+    zeroize_block(&mut u_m_chk);
+    Ok(resp)
+}
+
+/// Prover pre-`eps` step 1 of malicious-sender-secure ($\tau = 3$) authenticated OLE-GHASH.
+///
+/// Evaluates the $\tau = 3$ raw COPE channels `(b_raw, m_b_raw, v_p_raw, v_m_raw)` from `v1`
+/// **without** touching `c_elems` or computing `eps`, and emits a fresh consistency challenge
+/// [`MascotOleCheckChallenge`] carrying `s_seed`.
+pub fn mascot_ole_prover_prepare_check(
     sid: &[u8; 32],
+    k: usize,
     rcot_choices: &[bool],
     rcot_msgs: &[Block],
-    c_elems: &[AuthElemProver],
     v1: &MascotOleV1Msg,
-    r_seed: [u8; 32],
-) -> Result<(MascotProverState, MascotOleP1Msg)> {
-    let k = c_elems.len();
+    s_seed: [u8; 32],
+) -> Result<(MascotProverPreCheckState, MascotOleCheckChallenge)> {
     ensure!(
         k <= u32::MAX as usize,
-        "mascot_ole_prover_round1: too many secret blocks ({k})"
+        "mascot_ole_prover_prepare_check: too many secret blocks ({k})"
     );
     let expected_ots = k
         .checked_mul(MASCOT_TAU)
         .and_then(|n| n.checked_mul(128))
-        .ok_or_else(|| anyhow::anyhow!("mascot_ole_prover_round1: OT count overflow"))?;
+        .ok_or_else(|| anyhow::anyhow!("mascot_ole_prover_prepare_check: OT count overflow"))?;
     ensure!(
         rcot_choices.len() == expected_ots,
-        "mascot_ole_prover_round1: expected {expected_ots} RCOT choices, got {}",
+        "mascot_ole_prover_prepare_check: expected {expected_ots} RCOT choices, got {}",
         rcot_choices.len()
     );
     ensure!(
         rcot_msgs.len() == expected_ots,
-        "mascot_ole_prover_round1: expected {expected_ots} RCOT msgs, got {}",
+        "mascot_ole_prover_prepare_check: expected {expected_ots} RCOT msgs, got {}",
         rcot_msgs.len()
     );
     ensure!(
         v1.corr_p.len() == expected_ots,
-        "mascot_ole_prover_round1: expected {expected_ots} corr_p entries, got {}",
+        "mascot_ole_prover_prepare_check: expected {expected_ots} corr_p entries, got {}",
         v1.corr_p.len()
     );
     ensure!(
         v1.corr_m.len() == expected_ots,
-        "mascot_ole_prover_round1: expected {expected_ots} corr_m entries, got {}",
+        "mascot_ole_prover_prepare_check: expected {expected_ots} corr_m entries, got {}",
         v1.corr_m.len()
     );
 
     let effective_sid = derive_effective_sid(sid, &v1.ole_nonce);
-    let r_weights = expand_r_seed(&r_seed, &v1.ole_nonce, &effective_sid, k);
 
-    let mut v_p_comb = Vec::with_capacity(k);
-    let mut v_m_comb = Vec::with_capacity(k);
-    let mut eps = Vec::with_capacity(k);
-    let mut m_eps = Vec::with_capacity(k);
+    let mut b_raw = Vec::with_capacity(k);
+    let mut m_b_raw = Vec::with_capacity(k);
+    let mut v_p_raw = Vec::with_capacity(k);
+    let mut v_m_raw = Vec::with_capacity(k);
 
-    for (t, c_elem) in c_elems.iter().enumerate() {
-        let mut b_t = Block::ZERO;
-        let mut m_b_t = Block::ZERO;
-        let mut vp_t = Block::ZERO;
-        let mut vm_t = Block::ZERO;
+    for t in 0..k {
+        let mut b_t = [Block::ZERO; MASCOT_TAU];
+        let mut m_b_t = [Block::ZERO; MASCOT_TAU];
+        let mut vp_t = [Block::ZERO; MASCOT_TAU];
+        let mut vm_t = [Block::ZERO; MASCOT_TAU];
 
         for j in 0..MASCOT_TAU {
             let base = (t * MASCOT_TAU + j) * 128;
@@ -661,7 +834,7 @@ pub fn mascot_ole_prover_round1(
                 .try_into()
                 .expect("slice length is 128");
 
-            let (b_raw, m_b_raw) = pack_rcot_block_receiver(choices_slice, msgs_slice);
+            let (b_tj, m_b_tj) = pack_rcot_block_receiver(choices_slice, msgs_slice);
 
             let mut v_p = Block::ZERO;
             let mut v_m = Block::ZERO;
@@ -687,17 +860,136 @@ pub fn mascot_ole_prover_round1(
                 v_m ^= pad_b_m ^ Block::new(masked_m);
             }
 
+            b_t[j] = b_tj;
+            m_b_t[j] = m_b_tj;
+            vp_t[j] = v_p;
+            vm_t[j] = v_m;
+        }
+
+        b_raw.push(b_t);
+        m_b_raw.push(m_b_t);
+        v_p_raw.push(vp_t);
+        v_m_raw.push(vm_t);
+    }
+
+    let pre = MascotProverPreCheckState {
+        raw: MascotProverRawData {
+            effective_sid,
+            ole_nonce: v1.ole_nonce,
+            k,
+            b_raw,
+            m_b_raw,
+            v_p_raw,
+            v_m_raw,
+        },
+        s_seed: Zeroizing::new(s_seed),
+    };
+    let challenge = MascotOleCheckChallenge { s_seed };
+    Ok((pre, challenge))
+}
+
+/// Prover pre-`eps` step 2 of malicious-sender-secure ($\tau = 3$) authenticated OLE-GHASH.
+///
+/// Verifies Verifier's [`MascotOleCheckResp`] against Prover's QS-2 MAC keys
+/// `(k_chk_mask, k_p_elems, delta_p)` BEFORE Prover ever draws `r_seed`, touches `c_elems`,
+/// or reveals `eps`. Aborts immediately on any `corr_p` / `corr_m` selective-failure tampering.
+pub fn mascot_ole_prover_verify_check(
+    pre: MascotProverPreCheckState,
+    mut k_chk_mask: AuthElemVerifier,
+    k_p_elems: &[AuthElemVerifier],
+    delta_p: Block,
+    resp: &MascotOleCheckResp,
+) -> Result<MascotProverCheckedState> {
+    ensure!(
+        !ct_block_eq(delta_p, Block::ZERO),
+        "mascot_ole_prover_verify_check: delta_p must be non-zero"
+    );
+    let MascotProverPreCheckState { raw, s_seed } = pre;
+    ensure!(
+        k_p_elems.len() == raw.k,
+        "mascot_ole_prover_verify_check: k_p_elems len {} != expected {}",
+        k_p_elems.len(),
+        raw.k
+    );
+
+    let s_weights = expand_check_s_seed(&s_seed, &raw.ole_nonce, &raw.effective_sid, raw.k);
+
+    let mut t_chk = Block::new(resp.u_p_chk);
+    let mut m_chk = Block::new(resp.u_m_chk);
+    let mut k_chk = k_chk_mask.key;
+    zeroize_block(&mut k_chk_mask.key);
+
+    for t in 0..raw.k {
+        for j in 0..MASCOT_TAU {
+            let s_tj = s_weights[t][j];
+            t_chk ^= s_tj.gfmul(raw.v_p_raw[t][j]);
+            m_chk ^= s_tj.gfmul(raw.v_m_raw[t][j]);
+            k_chk ^= s_tj.gfmul(k_p_elems[t].key.gfmul(raw.b_raw[t][j]));
+        }
+    }
+
+    let mut expected_m_chk = k_chk ^ t_chk.gfmul(delta_p);
+    let ok = ct_block_eq(m_chk, expected_m_chk);
+    zeroize_block(&mut t_chk);
+    zeroize_block(&mut m_chk);
+    zeroize_block(&mut k_chk);
+    zeroize_block(&mut expected_m_chk);
+
+    if !ok {
+        bail!(
+            "mascot_ole_prover_verify_check: pre-eps QS-2 MAC consistency check failed (selective-failure attack detected)"
+        );
+    }
+
+    Ok(MascotProverCheckedState { raw })
+}
+
+/// Prover Round 1 of malicious-sender-secure ($\tau = 3$) authenticated OLE-GHASH.
+///
+/// Consumes a verified [`MascotProverCheckedState`] (guaranteed to have passed the pre-`eps`
+/// consistency check), linearly combines the $\tau = 3$ raw COPE channels with fresh post-check
+/// weights expanded from `r_seed` (amplifying selective-failure entropy to 128 bits), and sends
+/// QS-1-authenticated masked secret ciphertext blocks `(eps, m_eps)`.
+pub fn mascot_ole_prover_round1(
+    checked: MascotProverCheckedState,
+    c_elems: &[AuthElemProver],
+    r_seed: [u8; 32],
+) -> Result<(MascotProverState, MascotOleP1Msg)> {
+    let raw = checked.raw;
+    let k = c_elems.len();
+    ensure!(
+        k == raw.k,
+        "mascot_ole_prover_round1: c_elems len {k} != expected {}",
+        raw.k
+    );
+
+    let r_weights = expand_r_seed(&r_seed, &raw.ole_nonce, &raw.effective_sid, k);
+
+    let mut v_p_comb = Vec::with_capacity(k);
+    let mut v_m_comb = Vec::with_capacity(k);
+    let mut eps = Vec::with_capacity(k);
+    let mut m_eps = Vec::with_capacity(k);
+
+    for (t, c_elem) in c_elems.iter().enumerate() {
+        let mut b_t = Block::ZERO;
+        let mut m_b_t = Block::ZERO;
+        let mut vp_t = Block::ZERO;
+        let mut vm_t = Block::ZERO;
+
+        for j in 0..MASCOT_TAU {
             let r_tj = r_weights[t][j];
-            b_t ^= r_tj.gfmul(b_raw);
-            m_b_t ^= r_tj.gfmul(m_b_raw);
-            vp_t ^= r_tj.gfmul(v_p);
-            vm_t ^= r_tj.gfmul(v_m);
+            b_t ^= r_tj.gfmul(raw.b_raw[t][j]);
+            m_b_t ^= r_tj.gfmul(raw.m_b_raw[t][j]);
+            vp_t ^= r_tj.gfmul(raw.v_p_raw[t][j]);
+            vm_t ^= r_tj.gfmul(raw.v_m_raw[t][j]);
         }
 
         v_p_comb.push(vp_t);
         v_m_comb.push(vm_t);
         eps.push((c_elem.val ^ b_t).to_bytes());
         m_eps.push((c_elem.mac ^ m_b_t).to_bytes());
+        zeroize_block(&mut b_t);
+        zeroize_block(&mut m_b_t);
     }
 
     let state = MascotProverState {
@@ -719,6 +1011,10 @@ pub fn mascot_ole_verifier_round2(
     k_c_elems: &[AuthElemVerifier],
     msg: &MascotOleP1Msg,
 ) -> Result<MascotOleV2Msg> {
+    ensure!(
+        state.check_done,
+        "mascot_ole_verifier_round2: pre-eps consistency check must run before round2"
+    );
     ensure!(
         k_c_elems.len() == state.k,
         "mascot_ole_verifier_round2: k_c_elems len {} != expected {}",
@@ -759,19 +1055,31 @@ pub fn mascot_ole_verifier_round2(
         let m_eps_t = Block::new(msg.m_eps[t]);
 
         // Critical soundness check: binds `eps_t ^ b_t` to the QS-1 authenticated ciphertext block `C_t`.
-        let expected_m_eps = (k_c_elems[t].key ^ k_b_t) ^ eps_t.gfmul(state.delta_v);
-        if !ct_block_eq(m_eps_t, expected_m_eps) {
+        let mut expected_m_eps = (k_c_elems[t].key ^ k_b_t) ^ eps_t.gfmul(state.delta_v);
+        let mac_ok = ct_block_eq(m_eps_t, expected_m_eps);
+        zeroize_block(&mut expected_m_eps);
+        zeroize_block(&mut k_b_t);
+        if !mac_ok {
+            zeroize_block(&mut u_p_comb);
+            zeroize_block(&mut u_m_comb);
+            zeroize_block(&mut t_share_v);
+            zeroize_block(&mut m_share_v);
             bail!("mascot_ole_verifier_round2: QS-1 MAC check failed on eps[{t}]");
         }
 
         t_share_v ^= state.p_elems[t].val.gfmul(eps_t) ^ u_p_comb;
         m_share_v ^= state.p_elems[t].mac.gfmul(eps_t) ^ u_m_comb;
+        zeroize_block(&mut u_p_comb);
+        zeroize_block(&mut u_m_comb);
     }
 
-    Ok(MascotOleV2Msg {
+    let out = MascotOleV2Msg {
         t_share_v: t_share_v.to_bytes(),
         m_share_v: m_share_v.to_bytes(),
-    })
+    };
+    zeroize_block(&mut t_share_v);
+    zeroize_block(&mut m_share_v);
+    Ok(out)
 }
 
 /// Prover finish step of malicious-sender-secure ($\tau = 3$) authenticated OLE-GHASH.
@@ -781,7 +1089,7 @@ pub fn mascot_ole_verifier_round2(
 /// `corr_p`, `corr_m`, `t_share_v`, or `m_share_v` before returning the 16-byte GCM tag.
 pub fn mascot_ole_prover_finish(
     state: MascotProverState,
-    k_t_pub: AuthElemVerifier,
+    mut k_t_pub: AuthElemVerifier,
     k_p_elems: &[AuthElemVerifier],
     delta_p: Block,
     v2: &MascotOleV2Msg,
@@ -800,6 +1108,7 @@ pub fn mascot_ole_prover_finish(
     let mut t0 = Block::new(v2.t_share_v);
     let mut m_t0 = Block::new(v2.m_share_v);
     let mut k_t0 = k_t_pub.key;
+    zeroize_block(&mut k_t_pub.key);
 
     for t in 0..state.c_elems.len() {
         t0 ^= state.v_p_comb[t];
@@ -808,12 +1117,18 @@ pub fn mascot_ole_prover_finish(
     }
 
     // Critical preventive check: catches any selective-failure or tag-tampering attack by Verifier.
-    let expected_m_t0 = k_t0 ^ t0.gfmul(delta_p);
-    if !ct_block_eq(m_t0, expected_m_t0) {
+    let mut expected_m_t0 = k_t0 ^ t0.gfmul(delta_p);
+    let ok = ct_block_eq(m_t0, expected_m_t0);
+    let tag_bytes = ghash_block_to_bytes(t0);
+    zeroize_block(&mut t0);
+    zeroize_block(&mut m_t0);
+    zeroize_block(&mut k_t0);
+    zeroize_block(&mut expected_m_t0);
+    if !ok {
         bail!("mascot_ole_prover_finish: QS-2 preventive MAC check failed on GCM tag");
     }
 
-    Ok(ghash_block_to_bytes(t0))
+    Ok(tag_bytes)
 }
 
 #[cfg(test)]
@@ -1511,20 +1826,46 @@ mod tests {
             rcot_choices.push(ch);
             rcot_msgs.push(msg);
         }
+        let s_seed: [u8; 32] = rng.random();
         let r_seed: [u8; 32] = rng.random();
+        let chk_val = Block::new(rng.random());
+        let (chk_mask_v, k_chk_mask_p) = make_auth_pair(&mut rng, chk_val, delta_p);
 
-        // --- Honest execution ---
-        let (v_state, v1_msg) =
+        // --- Honest execution (with pre-eps random linear consistency check) ---
+        let (mut v_state, v1_msg) =
             mascot_ole_verifier_round1(&sid, delta_v, &rcot_keys, t_pub_v, &p_elems_v).unwrap();
-        let (p_state, p1_msg) = mascot_ole_prover_round1(
+        let v_state_before_check = v_state.clone();
+        let (pre_state, chk_chal) = mascot_ole_prover_prepare_check(
             &sid,
+            k,
             &rcot_choices,
             &rcot_msgs,
-            &c_elems_p,
             &v1_msg,
-            r_seed,
+            s_seed,
         )
         .unwrap();
+        let chk_resp = mascot_ole_verifier_check(&mut v_state, chk_mask_v, &chk_chal).unwrap();
+        // Calling verifier_check a second time on the same state MUST be rejected (no mask reuse).
+        assert!(
+            mascot_ole_verifier_check(&mut v_state, chk_mask_v, &chk_chal).is_err(),
+            "verifier_check must reject duplicate execution on the same state"
+        );
+        let checked_state = mascot_ole_prover_verify_check(
+            pre_state.clone(),
+            k_chk_mask_p,
+            &k_p_elems_p,
+            delta_p,
+            &chk_resp,
+        )
+        .unwrap();
+        let (p_state, p1_msg) =
+            mascot_ole_prover_round1(checked_state.clone(), &c_elems_p, r_seed).unwrap();
+        // Calling verifier_round2 without running verifier_check MUST be rejected.
+        assert!(
+            mascot_ole_verifier_round2(v_state_before_check.clone(), &k_c_elems_v, &p1_msg)
+                .is_err(),
+            "verifier_round2 must reject state that has not executed pre-eps check"
+        );
         let v2_msg = mascot_ole_verifier_round2(v_state.clone(), &k_c_elems_v, &p1_msg).unwrap();
         let computed_tag =
             mascot_ole_prover_finish(p_state.clone(), k_t_pub_p, &k_p_elems_p, delta_p, &v2_msg)
@@ -1535,6 +1876,21 @@ mod tests {
             "honest MASCOT authenticated OLE-GHASH tag must match Aes128Gcm byte-for-byte"
         );
 
+        // L-12: Redacted Debug formatting must never leak secret correlation/state fields.
+        let v_dbg = format!("{v_state:?}");
+        let p_dbg = format!("{p_state:?}");
+        let pre_dbg = format!("{pre_state:?}");
+        let chk_dbg = format!("{checked_state:?}");
+        for dbg in [&v_dbg, &p_dbg, &pre_dbg, &chk_dbg] {
+            assert!(dbg.contains(".."), "Debug output must be non-exhaustive: {dbg}");
+            assert!(!dbg.contains("delta_v"));
+            assert!(!dbg.contains("c_elems"));
+            assert!(!dbg.contains("p_elems"));
+            assert!(!dbg.contains("t_pub"));
+            assert!(!dbg.contains("u_p_raw"));
+            assert!(!dbg.contains("v_p_comb"));
+        }
+
         // --- Tamper test 1: malicious Prover flips 1 bit in eps[3] (CRLF smuggling attempt) ---
         let mut bad_p1 = p1_msg.clone();
         bad_p1.eps[3][0] ^= 0x01;
@@ -1543,30 +1899,31 @@ mod tests {
             "verifier_round2 must reject 1-bit flip in eps[3]"
         );
 
-        // --- Tamper test 2: malicious Verifier flips 1 bit in corr_p[0] (selective-failure attack) ---
+        // --- Tamper test 2: malicious Verifier flips 1 bit in corr_p[0] (caught BEFORE eps!) ---
         let mut bad_v1 = v1_msg.clone();
         bad_v1.corr_p[0][0] ^= 0x01;
-        let (bad_p_state, bad_p1_from_v1) = mascot_ole_prover_round1(
+        let (bad_pre, bad_chal) = mascot_ole_prover_prepare_check(
             &sid,
+            k,
             &rcot_choices,
             &rcot_msgs,
-            &c_elems_p,
             &bad_v1,
-            r_seed,
+            s_seed,
         )
         .unwrap();
-        let v2_after_bad_v1 =
-            mascot_ole_verifier_round2(v_state.clone(), &k_c_elems_v, &bad_p1_from_v1).unwrap();
+        let mut v_state_for_bad = v_state_before_check.clone();
+        let bad_resp =
+            mascot_ole_verifier_check(&mut v_state_for_bad, chk_mask_v, &bad_chal).unwrap();
         assert!(
-            mascot_ole_prover_finish(
-                bad_p_state,
-                k_t_pub_p,
+            mascot_ole_prover_verify_check(
+                bad_pre,
+                k_chk_mask_p,
                 &k_p_elems_p,
                 delta_p,
-                &v2_after_bad_v1,
+                &bad_resp,
             )
             .is_err(),
-            "prover_finish must reject 1-bit flip in corr_p[0]"
+            "prover_verify_check must reject 1-bit flip in corr_p[0] BEFORE eps is ever generated"
         );
 
         // --- Tamper test 3: malicious Verifier flips 1 bit in t_share_v ---
@@ -1596,18 +1953,28 @@ mod tests {
         );
         let mut bad_nonce_v1 = v1_msg.clone();
         bad_nonce_v1.ole_nonce[0] ^= 0x01;
-        let (_, bad_p1_nonce) = mascot_ole_prover_round1(
+        let (bad_nonce_pre, bad_nonce_chal) = mascot_ole_prover_prepare_check(
             &sid,
+            k,
             &rcot_choices,
             &rcot_msgs,
-            &c_elems_p,
             &bad_nonce_v1,
-            r_seed,
+            s_seed,
         )
         .unwrap();
+        let mut v_state_nonce = v_state_before_check;
+        let bad_nonce_resp =
+            mascot_ole_verifier_check(&mut v_state_nonce, chk_mask_v, &bad_nonce_chal).unwrap();
         assert!(
-            mascot_ole_verifier_round2(v_state.clone(), &k_c_elems_v, &bad_p1_nonce).is_err(),
-            "verifier_round2 must reject mismatched ole_nonce (r_seed weights diverge)"
+            mascot_ole_prover_verify_check(
+                bad_nonce_pre,
+                k_chk_mask_p,
+                &k_p_elems_p,
+                delta_p,
+                &bad_nonce_resp,
+            )
+            .is_err(),
+            "prover_verify_check must reject mismatched ole_nonce (tcr_hash & s_seed weights diverge)"
         );
 
         // --- Edge case: k = 0 secret blocks ---
@@ -1630,13 +1997,147 @@ mod tests {
             m,
         )
         .unwrap();
-        let (vs0, v1_0) =
+        let (mut vs0, v1_0) =
             mascot_ole_verifier_round1(&sid, delta_v, &[], t_pub_all_v, &[]).unwrap();
-        let (ps0, p1_0) =
-            mascot_ole_prover_round1(&sid, &[], &[], &[], &v1_0, r_seed).unwrap();
+        let (pre0, chal0) =
+            mascot_ole_prover_prepare_check(&sid, 0, &[], &[], &v1_0, s_seed).unwrap();
+        let chk_val_0 = Block::new(rng.random());
+        let (chk_mask_0_v, k_chk_mask_0_p) = make_auth_pair(&mut rng, chk_val_0, delta_p);
+        let resp0 = mascot_ole_verifier_check(&mut vs0, chk_mask_0_v, &chal0).unwrap();
+        let checked0 =
+            mascot_ole_prover_verify_check(pre0, k_chk_mask_0_p, &[], delta_p, &resp0).unwrap();
+        let (ps0, p1_0) = mascot_ole_prover_round1(checked0, &[], r_seed).unwrap();
         let v2_0 = mascot_ole_verifier_round2(vs0, &[], &p1_0).unwrap();
         let tag_0 = mascot_ole_prover_finish(ps0, k_t_pub_all_p, &[], delta_p, &v2_0).unwrap();
         assert_eq!(tag_0, expected_tag);
+    }
+
+    // ------------------------------------------------------------------------
+    // Test 5 (C-3 Regression): Malicious Verifier selective-failure oracle
+    //         (M'_{P_t} = M_{P_t} ^ e across all tau = 3 instances) MUST abort
+    //         at pre-eps check for BOTH right guess (G == C_t) and wrong guess
+    //         (G != C_t) across 20/20 independent runs BEFORE eps is generated.
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn test_mascot_ole_blocks_verifier_selective_failure_oracle_before_eps() {
+        let mut rng = StdRng::seed_from_u64(0x5eed_c300);
+        let k = 4usize;
+
+        for iter in 0..20usize {
+            let sid: [u8; 32] = rng.random();
+            let delta_v = Delta::random(&mut rng).into_inner();
+            let delta_p = Delta::random(&mut rng).into_inner();
+
+            let t_pub_val = Block::new(rng.random());
+            let (t_pub_v, _k_t_pub_p) = make_auth_pair(&mut rng, t_pub_val, delta_p);
+            let chk_mask_val = Block::new(rng.random());
+            let (chk_mask_v, k_chk_mask_p) = make_auth_pair(&mut rng, chk_mask_val, delta_p);
+
+            let mut p_elems_v = Vec::with_capacity(k);
+            let mut k_p_elems_p = Vec::with_capacity(k);
+            let mut c_elems_p = Vec::with_capacity(k);
+            for _ in 0..k {
+                let p_val = Block::new(rng.random());
+                let (pv, kp) = make_auth_pair(&mut rng, p_val, delta_p);
+                p_elems_v.push(pv);
+                k_p_elems_p.push(kp);
+                let c_val = Block::new(rng.random());
+                let (cp, _kc) = make_auth_pair(&mut rng, c_val, delta_v);
+                c_elems_p.push(cp);
+            }
+
+            // Malicious Verifier mounts the exact C-3 selective-failure attack:
+            // substitute M'_{P_t} = M_{P_t} ^ e across ALL tau = 3 instances in corr_m.
+            let target_t = iter % k;
+            let mut e_bytes: [u8; 16] = rng.random();
+            if e_bytes == [0u8; 16] {
+                e_bytes[0] = 1;
+            }
+            let e = Block::new(e_bytes);
+
+            let mut tampered_p_elems_v = p_elems_v.clone();
+            tampered_p_elems_v[target_t].mac ^= e;
+
+            let total_ots = k * MASCOT_TAU * 128;
+            let mut rcot_keys = Vec::with_capacity(total_ots);
+            let mut rcot_choices = Vec::with_capacity(total_ots);
+            let mut rcot_msgs = Vec::with_capacity(total_ots);
+            for _ in 0..total_ots {
+                let k0 = Block::new(rng.random());
+                let ch: bool = rng.random();
+                let msg = if ch { k0 ^ delta_v } else { k0 };
+                rcot_keys.push(k0);
+                rcot_choices.push(ch);
+                rcot_msgs.push(msg);
+            }
+
+            let (mut bad_v_state, bad_v1_msg) = mascot_ole_verifier_round1(
+                &sid,
+                delta_v,
+                &rcot_keys,
+                t_pub_v,
+                &tampered_p_elems_v,
+            )
+            .unwrap();
+
+            let s_seed: [u8; 32] = rng.random();
+            let (pre_state, chk_chal) = mascot_ole_prover_prepare_check(
+                &sid,
+                k,
+                &rcot_choices,
+                &rcot_msgs,
+                &bad_v1_msg,
+                s_seed,
+            )
+            .unwrap();
+
+            // Honest check response computed by malicious Verifier from tampered v1_msg.
+            let base_resp =
+                mascot_ole_verifier_check(&mut bad_v_state, chk_mask_v, &chk_chal).unwrap();
+
+            // Case A (right guess G == C_t) and Case B (wrong guess G != C_t):
+            // test both unmodified base_resp AND maliciously compensating u_m_chk by e * G.
+            let right_guess = c_elems_p[target_t].val;
+            let wrong_guess = c_elems_p[target_t].val ^ Block::ONE;
+
+            for (label, guess) in [("right_guess", right_guess), ("wrong_guess", wrong_guess)] {
+                // 1. Unmodified check response (attack intends to inject e * G into round-2 m_share_v).
+                let err_unmod = mascot_ole_prover_verify_check(
+                    pre_state.clone(),
+                    k_chk_mask_p,
+                    &k_p_elems_p,
+                    delta_p,
+                    &base_resp,
+                )
+                .unwrap_err();
+                assert!(
+                    err_unmod
+                        .to_string()
+                        .contains("pre-eps QS-2 MAC consistency check failed"),
+                    "iter {iter} ({label}, unmodified): expected pre-eps abort before eps, got {err_unmod}"
+                );
+
+                // 2. Malicious Verifier tries XORing e * G into u_m_chk in the check response itself.
+                let mut compensated_resp = base_resp;
+                let adj = Block::new(compensated_resp.u_m_chk) ^ e.gfmul(guess);
+                compensated_resp.u_m_chk = adj.to_bytes();
+                let err_comp = mascot_ole_prover_verify_check(
+                    pre_state.clone(),
+                    k_chk_mask_p,
+                    &k_p_elems_p,
+                    delta_p,
+                    &compensated_resp,
+                )
+                .unwrap_err();
+                assert!(
+                    err_comp
+                        .to_string()
+                        .contains("pre-eps QS-2 MAC consistency check failed"),
+                    "iter {iter} ({label}, compensated): expected pre-eps abort before eps, got {err_comp}"
+                );
+            }
+        }
     }
 
     #[test]

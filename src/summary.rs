@@ -158,7 +158,9 @@ pub fn is_valid_repo_commit_or_digest(s: &str) -> bool {
 /// - `PureInference` iff `turns_count == 1 && !any_tools_seen && strict_anti_forcing_ok &&
 ///   pure_single_user_turn && all_turns_completed_2xx && chain_verified && anti_body_tamper_ok &&
 ///   !had_session_abort_or_error && crate::policy::is_known_llm_host(host)`
-/// - Else `PinnedSandbox` iff `turns_count > 0 && chain_verified && anti_body_tamper_ok &&
+/// - Else `PinnedSandbox` iff `turns_count > 0 && strict_anti_forcing_ok &&
+///   all_turns_completed_2xx && !had_session_abort_or_error && chain_verified &&
+///   anti_body_tamper_ok && crate::policy::is_known_llm_host(host) &&
 ///   repo_commit_sha.is_some_and(is_valid_repo_commit_or_digest)`
 /// - Else `ApiProvenance`.
 #[allow(clippy::too_many_arguments)]
@@ -186,8 +188,12 @@ pub fn classify_assurance_tier(
     {
         AssuranceTier::PureInference
     } else if turns_count > 0
+        && strict_anti_forcing_ok
+        && all_turns_completed_2xx
+        && !had_session_abort_or_error
         && chain_verified
         && anti_body_tamper_ok
+        && crate::policy::is_known_llm_host(host)
         && repo_commit_sha.is_some_and(is_valid_repo_commit_or_digest)
     {
         AssuranceTier::PinnedSandbox
@@ -618,6 +624,22 @@ impl SignedSummaryReceipt {
         if !self.payload.chain_verified {
             bail!("summary receipt failed transcript chain check (chain_verified=false)");
         }
+        if self.payload.account_nullifier_sha384.is_some()
+            && (self
+                .payload
+                .task_id
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+                || self
+                    .payload
+                    .nullifier_source
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty()))
+        {
+            bail!(
+                "summary receipt includes account_nullifier_sha384 without required task_id and nullifier_source"
+            );
+        }
 
         match self.payload.assurance_tier {
             AssuranceTier::PureInference => {
@@ -642,16 +664,25 @@ impl SignedSummaryReceipt {
                 }
             }
             AssuranceTier::PinnedSandbox => {
-                if !self
-                    .payload
-                    .repo_commit_sha
-                    .as_deref()
-                    .is_some_and(is_valid_repo_commit_or_digest)
-                {
+                let pinned_ok = self.payload.strict_anti_forcing_ok
+                    && self.payload.all_turns_completed_2xx
+                    && !self.payload.had_session_abort_or_error
+                    && crate::policy::is_known_llm_host(&self.payload.host)
+                    && self
+                        .payload
+                        .repo_commit_sha
+                        .as_deref()
+                        .is_some_and(is_valid_repo_commit_or_digest);
+                if !pinned_ok {
                     bail!(
-                        "summary receipt claims PinnedSandbox tier without a valid repo_commit_sha \
-                         or OCI digest: {:?}",
-                        self.payload.repo_commit_sha
+                        "summary receipt claims PinnedSandbox tier but violates tier invariants \
+                         (strict_anti_forcing_ok={}, all_turns_completed_2xx={}, \
+                         had_session_abort_or_error={}, host={:?}, repo_commit_sha={:?})",
+                        self.payload.strict_anti_forcing_ok,
+                        self.payload.all_turns_completed_2xx,
+                        self.payload.had_session_abort_or_error,
+                        self.payload.host,
+                        self.payload.repo_commit_sha,
                     );
                 }
             }
@@ -900,17 +931,17 @@ pub struct RevealedTurnsBundle {
     pub revealed_turns: Vec<RevealedTurn>,
 }
 
-/// Selectively reveals turns from a decrypted [`LocalAuditArchive`] with Merkle inclusion proofs
-/// anchored to `summary.payload.transcript_merkle_root_sha384`.
+/// Verifies that a decrypted [`LocalAuditArchive`]'s turn leaves match `summary`'s session
+/// metadata and signed SHA-384 Merkle root **without** decompressing any turn request or response
+/// bodies.
 ///
-/// - If `turn_indices` is empty, reveals ALL turns in archive order.
-/// - Otherwise reveals the turns whose `leaf.turn_index` matches each requested index (deduplicating
-///   duplicate requests while failing if any requested `turn_index` is absent).
-pub fn reveal_turns_from_archive(
+/// Validates protocol/schema versions, `conn_id`, case-insensitive `host`, non-empty turns
+/// matching `summary.payload.turns_count`, unique `turn_index` values, and constant-time equality
+/// against `summary.payload.transcript_merkle_root_sha384`.
+pub fn verify_archive_merkle_root(
     summary: &SignedSummaryReceipt,
     archive: &LocalAuditArchive,
-    turn_indices: &[u64],
-) -> Result<RevealedTurnsBundle> {
+) -> Result<()> {
     if summary.payload.protocol != SUMMARY_RECEIPT_PROTOCOL {
         bail!(
             "unsupported summary receipt protocol {:?} (expected {:?})",
@@ -940,7 +971,7 @@ pub fn reveal_turns_from_archive(
         );
     }
     if archive.turns.is_empty() {
-        bail!("cannot reveal turns from an empty LocalAuditArchive");
+        bail!("LocalAuditArchive contains no turns");
     }
     if archive.turns.len() != summary.payload.turns_count {
         bail!(
@@ -950,20 +981,52 @@ pub fn reveal_turns_from_archive(
         );
     }
 
+    let expected_root = decode_sha384_hex(&summary.payload.transcript_merkle_root_sha384)
+        .context("invalid transcript_merkle_root_sha384 in summary receipt")?;
+
+    let mut seen_turn_indices = HashSet::with_capacity(archive.turns.len());
+    let mut leaves = Vec::with_capacity(archive.turns.len());
+    for entry in &archive.turns {
+        if !seen_turn_indices.insert(entry.leaf.turn_index) {
+            bail!(
+                "duplicate turn_index {} in LocalAuditArchive",
+                entry.leaf.turn_index
+            );
+        }
+        leaves.push(compute_turn_leaf_sha384(&entry.leaf));
+    }
+
+    let computed_root = compute_merkle_root_sha384(&leaves);
+    if !bool::from(computed_root.ct_eq(&expected_root)) {
+        bail!(
+            "LocalAuditArchive Merkle root {} does not match summary receipt transcript_merkle_root_sha384 {}",
+            hex::encode(computed_root),
+            summary.payload.transcript_merkle_root_sha384
+        );
+    }
+
+    Ok(())
+}
+
+/// Selectively reveals turns from a decrypted [`LocalAuditArchive`] with Merkle inclusion proofs
+/// anchored to `summary.payload.transcript_merkle_root_sha384`.
+///
+/// - If `turn_indices` is empty, reveals ALL turns in archive order.
+/// - Otherwise reveals the turns whose `leaf.turn_index` matches each requested index (deduplicating
+///   duplicate requests while failing if any requested `turn_index` is absent).
+pub fn reveal_turns_from_archive(
+    summary: &SignedSummaryReceipt,
+    archive: &LocalAuditArchive,
+    turn_indices: &[u64],
+) -> Result<RevealedTurnsBundle> {
+    verify_archive_merkle_root(summary, archive)?;
+
     let leaves: Vec<[u8; 48]> = archive
         .turns
         .iter()
         .map(|entry| compute_turn_leaf_sha384(&entry.leaf))
         .collect();
-    let computed_root = compute_merkle_root_sha384(&leaves);
-    let computed_root_hex = hex::encode(computed_root);
-    if computed_root_hex != summary.payload.transcript_merkle_root_sha384 {
-        bail!(
-            "LocalAuditArchive Merkle root {} does not match summary receipt transcript_merkle_root_sha384 {}",
-            computed_root_hex,
-            summary.payload.transcript_merkle_root_sha384
-        );
-    }
+    let computed_root_hex = summary.payload.transcript_merkle_root_sha384.clone();
 
     let selected_positions: Vec<usize> = if turn_indices.is_empty() {
         (0..archive.turns.len()).collect()
@@ -1347,7 +1410,36 @@ pub fn paths_refer_to_same_target(a: &Path, b: &Path) -> Result<bool> {
 
     let (parent_a, name_a) = split_canonical_parent_and_name(a)?;
     let (parent_b, name_b) = split_canonical_parent_and_name(b)?;
-    Ok(parent_a == parent_b && name_a == name_b)
+    if parent_a != parent_b {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            if !parent_a
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&parent_b.to_string_lossy())
+            {
+                return Ok(false);
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            return Ok(false);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        Ok(match (name_a, name_b) {
+            (Some(na), Some(nb)) => na
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&nb.to_string_lossy()),
+            (None, None) => true,
+            _ => false,
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Ok(name_a == name_b)
+    }
 }
 
 fn validate_private_write_target(path: &Path, label: &str) -> Result<()> {
@@ -1386,6 +1478,33 @@ struct StagedPrivateFile {
 
 impl StagedPrivateFile {
     fn commit(mut self, target: &Path, label: &str) -> Result<()> {
+        #[cfg(unix)]
+        let parent_dir = {
+            let parent = match target.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            match fs::File::open(parent) {
+                Ok(dir) => Some(dir),
+                Err(err)
+                    if err.kind() == io::ErrorKind::PermissionDenied
+                        || err.kind() == io::ErrorKind::NotFound
+                        || err.raw_os_error() == Some(libc::EACCES)
+                        || err.raw_os_error() == Some(libc::ENOENT) =>
+                {
+                    None
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to open parent directory {} before committing {label}",
+                            parent.display()
+                        )
+                    });
+                }
+            }
+        };
+
         fs::rename(&self.tmp_path, target).with_context(|| {
             format!(
                 "failed to atomically move {label} from {} to {}",
@@ -1394,6 +1513,12 @@ impl StagedPrivateFile {
             )
         })?;
         self.committed = true;
+
+        #[cfg(unix)]
+        if let Some(dir) = parent_dir {
+            let _ = dir.sync_all();
+        }
+
         Ok(())
     }
 }
@@ -1871,8 +1996,8 @@ mod tests {
             classify_assurance_tier(
                 1,
                 false,
-                false,
                 true,
+                false,
                 true,
                 true,
                 true,
@@ -1882,7 +2007,54 @@ mod tests {
             ),
             AssuranceTier::PinnedSandbox
         );
-        // Unknown host CANNOT be PureInference, even with 1 turn & no tools.
+        // Output forcing (`strict_anti_forcing_ok=false`), non-2xx turns, or session abort/error
+        // CANNOT claim PinnedSandbox even with a valid commit digest.
+        assert_eq!(
+            classify_assurance_tier(
+                1,
+                false,
+                false,
+                true,
+                true,
+                true,
+                true,
+                false,
+                "api.openai.com",
+                Some(valid_oci_sha384.as_str())
+            ),
+            AssuranceTier::ApiProvenance
+        );
+        assert_eq!(
+            classify_assurance_tier(
+                2,
+                true,
+                true,
+                false,
+                false,
+                true,
+                true,
+                false,
+                "api.openai.com",
+                Some(valid_sha1)
+            ),
+            AssuranceTier::ApiProvenance
+        );
+        assert_eq!(
+            classify_assurance_tier(
+                2,
+                true,
+                true,
+                false,
+                true,
+                true,
+                true,
+                true,
+                "api.openai.com",
+                Some(valid_sha1)
+            ),
+            AssuranceTier::ApiProvenance
+        );
+        // Unknown host CANNOT be PureInference OR PinnedSandbox, even with 1 turn, no tools, & valid commit.
         assert_eq!(
             classify_assurance_tier(
                 1,
@@ -1896,7 +2068,7 @@ mod tests {
                 "evil.example.com",
                 Some(valid_sha256)
             ),
-            AssuranceTier::PinnedSandbox
+            AssuranceTier::ApiProvenance
         );
         // Non-2xx, non-single-user turn, or session abort/error CANNOT be PureInference.
         assert_eq!(
@@ -2822,5 +2994,275 @@ mod tests {
         let err = verify_revealed_turns(&summary, &overfull, Some(&vk))
             .expect_err("overfull revealed_turns MUST fail");
         assert!(format!("{err:#}").contains("exceeding summary receipt turns_count"));
+    }
+
+    #[test]
+    fn test_m5_verify_archive_merkle_root_leaf_only_and_rejections() {
+        let kp = PqDualKeypair::generate().expect("generate keypair");
+
+        let e1 = make_turn_entry(1, b"{\"msg\":\"one\"}", b"{\"out\":\"1\"}");
+        let e2 = make_turn_entry(2, b"{\"msg\":\"two\"}", b"{\"out\":\"2\"}");
+        let leaves = vec![
+            compute_turn_leaf_sha384(&e1.leaf),
+            compute_turn_leaf_sha384(&e2.leaf),
+        ];
+        let root = compute_merkle_root_sha384(&leaves);
+        let summary =
+            SignedSummaryReceipt::sign(make_sample_summary(2, root, None, None), &kp).unwrap();
+
+        // Corrupt compressed body payloads intentionally to prove verify_archive_merkle_root
+        // NEVER decompresses request or response bodies.
+        let mut leaf_only_archive = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "API.OPENAI.COM".to_string(),
+            conn_id: summary.payload.conn_id,
+            turns: vec![e1.clone(), e2.clone()],
+        };
+        leaf_only_archive.turns[0].request_body_zstd_b64 = "!!!not-base64-or-zstd!!!".to_string();
+        leaf_only_archive.turns[1].response_body_zstd_b64 = "!!!not-base64-or-zstd!!!".to_string();
+
+        verify_archive_merkle_root(&summary, &leaf_only_archive)
+            .expect("leaf-only Merkle root check must succeed without decompressing bodies");
+
+        // Wrong summary protocol rejected.
+        let mut bad_proto = summary.clone();
+        bad_proto.payload.protocol = "noldor-other-v1".to_string();
+        assert!(verify_archive_merkle_root(&bad_proto, &leaf_only_archive).is_err());
+
+        // Wrong archive version rejected.
+        let mut bad_ver = leaf_only_archive.clone();
+        bad_ver.version = LOCAL_AUDIT_ARCHIVE_VERSION + 1;
+        assert!(verify_archive_merkle_root(&summary, &bad_ver).is_err());
+
+        // Mismatched conn_id rejected.
+        let mut bad_conn = leaf_only_archive.clone();
+        bad_conn.conn_id += 1;
+        assert!(verify_archive_merkle_root(&summary, &bad_conn).is_err());
+
+        // Mismatched host rejected.
+        let mut bad_host = leaf_only_archive.clone();
+        bad_host.host = "api.anthropic.com".to_string();
+        assert!(verify_archive_merkle_root(&summary, &bad_host).is_err());
+
+        // Empty archive rejected.
+        let mut empty_archive = leaf_only_archive.clone();
+        empty_archive.turns.clear();
+        assert!(verify_archive_merkle_root(&summary, &empty_archive).is_err());
+
+        // Turn count mismatch rejected.
+        let mut short_archive = leaf_only_archive.clone();
+        short_archive.turns.pop();
+        assert!(verify_archive_merkle_root(&summary, &short_archive).is_err());
+
+        // Duplicate turn_index rejected (even if Merkle root matches those duplicate leaves!).
+        let mut dup_e2 = e2;
+        dup_e2.leaf.turn_index = e1.leaf.turn_index;
+        let dup_leaves = vec![
+            compute_turn_leaf_sha384(&e1.leaf),
+            compute_turn_leaf_sha384(&dup_e2.leaf),
+        ];
+        let dup_root = compute_merkle_root_sha384(&dup_leaves);
+        let dup_summary =
+            SignedSummaryReceipt::sign(make_sample_summary(2, dup_root, None, None), &kp).unwrap();
+        let dup_archive = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: dup_summary.payload.conn_id,
+            turns: vec![e1, dup_e2],
+        };
+        let err = verify_archive_merkle_root(&dup_summary, &dup_archive)
+            .expect_err("duplicate turn_index MUST be rejected");
+        assert!(format!("{err:#}").contains("duplicate turn_index"));
+
+        // Tampered leaf / mismatched Merkle root rejected.
+        let mut bad_leaf_archive = leaf_only_archive;
+        bad_leaf_archive.turns[0].leaf.canonical_model = "tampered-model".to_string();
+        assert!(verify_archive_merkle_root(&summary, &bad_leaf_archive).is_err());
+    }
+
+    #[test]
+    fn test_l15_pinned_sandbox_nullifier_binding_and_case_insensitive_paths() {
+        let kp = PqDualKeypair::generate().expect("generate keypair");
+        let vk = kp.verifying_key();
+
+        let entry = make_turn_entry(1, b"{\"input\":\"hi\"}", b"{\"output\":\"ok\"}");
+        let root = compute_merkle_root_sha384(&[compute_turn_leaf_sha384(&entry.leaf)]);
+        let valid_sha1 = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+
+        let mut base_pinned = make_sample_summary(2, root, None, None);
+        base_pinned.assurance_tier = AssuranceTier::PinnedSandbox;
+        base_pinned.repo_commit_sha = Some(valid_sha1.to_string());
+        assert!(
+            SignedSummaryReceipt::sign(base_pinned.clone(), &kp)
+                .unwrap()
+                .verify(Some(&vk))
+                .is_ok()
+        );
+
+        // PinnedSandbox MUST fail verify() if non-2xx, aborted, or anti-forcing failed.
+        let mut non_2xx_pinned = base_pinned.clone();
+        non_2xx_pinned.all_turns_completed_2xx = false;
+        assert!(
+            SignedSummaryReceipt::sign(non_2xx_pinned, &kp)
+                .unwrap()
+                .verify(Some(&vk))
+                .is_err()
+        );
+
+        let mut aborted_pinned = base_pinned.clone();
+        aborted_pinned.had_session_abort_or_error = true;
+        assert!(
+            SignedSummaryReceipt::sign(aborted_pinned, &kp)
+                .unwrap()
+                .verify(Some(&vk))
+                .is_err()
+        );
+
+        let mut forced_pinned = base_pinned.clone();
+        forced_pinned.strict_anti_forcing_ok = false;
+        assert!(
+            SignedSummaryReceipt::sign(forced_pinned, &kp)
+                .unwrap()
+                .verify(Some(&vk))
+                .is_err()
+        );
+
+        // account_nullifier_sha384 requires BOTH task_id and nullifier_source in verify().
+        let mut missing_task_id = base_pinned.clone();
+        missing_task_id.task_id = None;
+        assert!(
+            SignedSummaryReceipt::sign(missing_task_id, &kp)
+                .unwrap()
+                .verify(Some(&vk))
+                .is_err()
+        );
+
+        let mut missing_source = base_pinned.clone();
+        missing_source.nullifier_source = None;
+        assert!(
+            SignedSummaryReceipt::sign(missing_source, &kp)
+                .unwrap()
+                .verify(Some(&vk))
+                .is_err()
+        );
+
+        // Receipt with account_nullifier_sha384=None and task_id/nullifier_source=None passes.
+        let mut no_nullifier = base_pinned;
+        no_nullifier.account_nullifier_sha384 = None;
+        no_nullifier.task_id = None;
+        no_nullifier.nullifier_source = None;
+        assert!(
+            SignedSummaryReceipt::sign(no_nullifier, &kp)
+                .unwrap()
+                .verify(Some(&vk))
+                .is_ok()
+        );
+
+        // Case-insensitive collision detection on macOS/Windows prevents audit.enc vs AUDIT.ENC clobber.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let dir = TestTempDir::new("l15-case-collision");
+            let lower = dir.path().join("audit.enc");
+            let upper = dir.path().join("AUDIT.ENC");
+            assert!(paths_refer_to_same_target(&lower, &upper).unwrap());
+            let archive = LocalAuditArchive {
+                version: LOCAL_AUDIT_ARCHIVE_VERSION,
+                host: "api.openai.com".to_string(),
+                conn_id: 7,
+                turns: vec![entry],
+            };
+            assert!(
+                write_encrypted_audit_files(&archive, &lower, &upper).is_err(),
+                "audit.enc vs AUDIT.ENC must be rejected on macOS/Windows"
+            );
+        }
+    }
+
+    #[test]
+    fn test_r2_m3_pinned_sandbox_requires_known_llm_host_and_reveal_dedup() {
+        let kp = PqDualKeypair::generate().expect("generate keypair");
+        let vk = kp.verifying_key();
+
+        let e1 = make_turn_entry(1, b"{\"input\":\"a\"}", b"{\"output\":\"b\"}");
+        let e2 = make_turn_entry(2, b"{\"input\":\"c\"}", b"{\"output\":\"d\"}");
+        let leaves = vec![
+            compute_turn_leaf_sha384(&e1.leaf),
+            compute_turn_leaf_sha384(&e2.leaf),
+        ];
+        let root = compute_merkle_root_sha384(&leaves);
+        let valid_sha1 = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+
+        // 1. Unknown host + valid commit MUST downgrade to ApiProvenance in classify_assurance_tier.
+        assert_eq!(
+            classify_assurance_tier(
+                2,
+                true,
+                true,
+                false,
+                true,
+                true,
+                true,
+                false,
+                "attacker-proxy.example.com",
+                Some(valid_sha1),
+            ),
+            AssuranceTier::ApiProvenance
+        );
+        // Known LLM host + valid commit earns PinnedSandbox.
+        assert_eq!(
+            classify_assurance_tier(
+                2,
+                true,
+                true,
+                false,
+                true,
+                true,
+                true,
+                false,
+                "api.anthropic.com",
+                Some(valid_sha1),
+            ),
+            AssuranceTier::PinnedSandbox
+        );
+
+        // 2. SignedSummaryReceipt::verify MUST reject PinnedSandbox claiming an unknown host!
+        let mut spoofed_pinned = make_sample_summary(2, root, None, None);
+        spoofed_pinned.host = "attacker-proxy.example.com".to_string();
+        spoofed_pinned.assurance_tier = AssuranceTier::PinnedSandbox;
+        spoofed_pinned.repo_commit_sha = Some(valid_sha1.to_string());
+        let err = SignedSummaryReceipt::sign(spoofed_pinned, &kp)
+            .unwrap()
+            .verify(Some(&vk))
+            .expect_err("PinnedSandbox with unknown host MUST fail verify()");
+        assert!(format!("{err:#}").contains("PinnedSandbox"));
+
+        // 3. reveal_turns_from_archive delegates to verify_archive_merkle_root and rejects
+        //    duplicate turn_index even when Merkle root matches those duplicate leaves.
+        let mut dup_e2 = e2;
+        dup_e2.leaf.turn_index = e1.leaf.turn_index;
+        let dup_leaves = vec![
+            compute_turn_leaf_sha384(&e1.leaf),
+            compute_turn_leaf_sha384(&dup_e2.leaf),
+        ];
+        let dup_root = compute_merkle_root_sha384(&dup_leaves);
+        let dup_summary =
+            SignedSummaryReceipt::sign(make_sample_summary(2, dup_root, None, None), &kp).unwrap();
+        let dup_archive = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: dup_summary.payload.conn_id,
+            turns: vec![e1, dup_e2],
+        };
+        let dup_err = reveal_turns_from_archive(&dup_summary, &dup_archive, &[1])
+            .expect_err("reveal_turns_from_archive MUST reject duplicate turn_index");
+        assert!(format!("{dup_err:#}").contains("duplicate turn_index"));
+
+        // 4. StagedPrivateFile::commit atomically replaces files cleanly (parent FD opened pre-rename).
+        let dir = TestTempDir::new("r2-commit-preopen");
+        let p = dir.path().join("private.dat");
+        write_private_file_atomic(&p, b"v1").expect("write v1");
+        assert_eq!(fs::read(&p).unwrap(), b"v1");
+        write_private_file_atomic(&p, b"v2-atomic").expect("write v2");
+        assert_eq!(fs::read(&p).unwrap(), b"v2-atomic");
     }
 }

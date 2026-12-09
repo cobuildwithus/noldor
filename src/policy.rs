@@ -356,6 +356,8 @@ pub struct ExtractedResponsePolicyInfo {
     pub raw_model: Option<String>,
     pub canonical_model: Option<String>,
     pub echoed_effort: Option<ReasoningEffort>,
+    pub has_error_or_incomplete: bool,
+    pub error_reason: Option<String>,
 }
 
 impl ModelPolicy {
@@ -654,6 +656,20 @@ impl ModelPolicy {
 
         let mut scan = inspect_response_body(response_body)?;
 
+        if self.is_active()
+            && let Some(ref reason) = scan.info.error_reason
+        {
+            bail!(
+                "POLICY_REJECTED: upstream response body reported error/incomplete state ({reason})"
+            );
+        }
+
+        if self.is_active() && scan.parsed_json_events == 0 {
+            bail!(
+                "POLICY_REJECTED: upstream response body contained no valid JSON response events"
+            );
+        }
+
         if scan.info.raw_model.is_none()
             && let Some(hint) = response_model_hint.map(str::trim).filter(|s| !s.is_empty())
         {
@@ -681,18 +697,8 @@ impl ModelPolicy {
                     self.allowed_models
                 );
             }
-            if let Some(qm) = req_info.canonical_model.as_deref()
-                && rm != qm
-            {
-                bail!(
-                    "POLICY_REJECTED: upstream response model {:?} (canonical {:?}) does not match requested canonical model {:?}",
-                    scan.info.raw_model,
-                    rm,
-                    qm
-                );
-            }
 
-            // Ensure every model reported across multi-event SSE/NDJSON responses agrees and is allowed.
+            // Ensure every model reported across multi-event SSE/NDJSON responses is allowed.
             for obs_raw in &scan.observed_raw_models {
                 let (obs_canonical, _) = canonicalize_model_id(obs_raw);
                 if obs_canonical.is_empty() || !self.allows_canonical_model(&obs_canonical) {
@@ -703,15 +709,60 @@ impl ModelPolicy {
                         self.allowed_models
                     );
                 }
-                if let Some(qm) = req_info.canonical_model.as_deref()
-                    && obs_canonical != qm
+            }
+        }
+
+        // Whenever any policy constraint is active (including effort-only policies without a model
+        // allowlist), verify that:
+        // 1. All reported response model(s) across the stream canonicalize to a single consistent
+        //    non-empty model (even when `req_info.canonical_model` is `None`).
+        // 2. When `req_info.canonical_model` is present, all reported response model(s) agree with it.
+        if self.is_active() {
+            let mut consistent_obs_canonical: Option<(String, &str)> = None;
+            for obs_raw in &scan.observed_raw_models {
+                let (obs_canonical, _) = canonicalize_model_id(obs_raw);
+                if obs_canonical.is_empty() {
+                    bail!(
+                        "POLICY_REJECTED: upstream response reported malformed model {:?} (canonicalized to empty)",
+                        obs_raw
+                    );
+                }
+                if let Some((ref first_canon, first_raw)) = consistent_obs_canonical {
+                    if *first_canon != obs_canonical {
+                        bail!(
+                            "POLICY_REJECTED: upstream response stream swapped model from {:?} (canonical {:?}) to {:?} (canonical {:?})",
+                            first_raw,
+                            first_canon,
+                            obs_raw,
+                            obs_canonical
+                        );
+                    }
+                } else {
+                    consistent_obs_canonical = Some((obs_canonical, obs_raw.as_str()));
+                }
+            }
+
+            if let Some(qm) = req_info.canonical_model.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(rm) = scan.info.canonical_model.as_deref().filter(|s| !s.is_empty())
+                    && rm != qm
                 {
                     bail!(
-                        "POLICY_REJECTED: upstream response stream substituted model {:?} (canonical {:?}) for requested canonical model {:?}",
-                        obs_raw,
-                        obs_canonical,
+                        "POLICY_REJECTED: upstream response model {:?} (canonical {:?}) does not match requested canonical model {:?}",
+                        scan.info.raw_model,
+                        rm,
                         qm
                     );
+                }
+                for obs_raw in &scan.observed_raw_models {
+                    let (obs_canonical, _) = canonicalize_model_id(obs_raw);
+                    if obs_canonical != qm {
+                        bail!(
+                            "POLICY_REJECTED: upstream response stream substituted model {:?} (canonical {:?}) for requested canonical model {:?}",
+                            obs_raw,
+                            obs_canonical,
+                            qm
+                        );
+                    }
                 }
             }
         }
@@ -788,6 +839,12 @@ pub fn canonicalize_model_id(raw: &str) -> (String, Option<ReasoningEffort>) {
         if let Some(base) = s.strip_suffix(suffix)
             && !base.is_empty()
         {
+            // Preserve distinct model names whose official ID ends in `-codex-max`
+            // (e.g. `gpt-5.1-codex-max`), where `-max` is part of the model name rather
+            // than an effort tier suffix.
+            if suffix == "-max" && base.ends_with("-codex") {
+                continue;
+            }
             s = base;
             tier_effort = Some(effort);
             break;
@@ -889,7 +946,11 @@ fn parse_effort_field(val: &Value, field_name: &str) -> Result<ReasoningEffort> 
     }
 }
 
-fn parse_google_thinking_level(val: &Value, field_name: &str) -> Result<ReasoningEffort> {
+fn parse_google_thinking_level(
+    val: &Value,
+    field_name: &str,
+    allow_numeric_100: bool,
+) -> Result<ReasoningEffort> {
     match val {
         Value::Null => Ok(ReasoningEffort::None),
         Value::String(s) => {
@@ -900,6 +961,11 @@ fn parse_google_thinking_level(val: &Value, field_name: &str) -> Result<Reasonin
                 .unwrap_or(lowered.as_str());
             ReasoningEffort::from_str(normalized)
                 .with_context(|| format!("invalid {field_name} {:?}", s))
+        }
+        // Antigravity (`agy`) emits numeric `thinkingLevel: 100` strictly for `gemini-*` models
+        // on `GoogleCloudCode` (`daily-cloudcode-pa.googleapis.com` / `cloudcode-pa.googleapis.com`).
+        Value::Number(n) if allow_numeric_100 && n.as_u64() == Some(100) => {
+            Ok(ReasoningEffort::XHigh)
         }
         other => bail!("invalid non-string {field_name}: {other}"),
     }
@@ -953,21 +1019,8 @@ fn normalize_host(host: &str) -> String {
         .to_string()
 }
 
-fn is_vertex_aiplatform_host(normalized_host: &str) -> bool {
-    const SUFFIX: &str = "-aiplatform.googleapis.com";
-    let Some(prefix) = normalized_host.strip_suffix(SUFFIX) else {
-        return false;
-    };
-    !prefix.is_empty()
-        && !prefix.starts_with('-')
-        && !prefix.ends_with('-')
-        && prefix
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
 /// Returns `true` iff `host` is a recognized first-party LLM API provider host
-/// (Anthropic, OpenAI / ChatGPT Codex, Google Cloud Code PA / Generative Language / Vertex AI).
+/// (Anthropic, OpenAI / ChatGPT Codex, Google Cloud Code PA / Generative Language).
 pub fn is_known_llm_host(host: &str) -> bool {
     let h = normalize_host(host);
     matches!(
@@ -978,22 +1031,28 @@ pub fn is_known_llm_host(host: &str) -> bool {
             | "daily-cloudcode-pa.googleapis.com"
             | "cloudcode-pa.googleapis.com"
             | "generativelanguage.googleapis.com"
-    ) || is_vertex_aiplatform_host(&h)
+    )
 }
 
 /// Returns `true` iff `host` is an authorized first-party provider endpoint for `canonical_model`.
 ///
-/// Fails closed against attacker-controlled domains and cross-provider host/model mismatches:
-/// - `claude-*` -> `api.anthropic.com`
+/// Fails closed against attacker-controlled domains, Vertex custom-container endpoints, and
+/// cross-provider host/model mismatches:
+/// - `claude-*` -> `api.anthropic.com` | `daily-cloudcode-pa.googleapis.com` | `cloudcode-pa.googleapis.com`
 /// - `gpt-*` / `o1*` / `o3*` / `o4*` / `codex-*` / `chatgpt-*` -> `api.openai.com` | `chatgpt.com`
 /// - `gemini-*` -> `daily-cloudcode-pa.googleapis.com` | `cloudcode-pa.googleapis.com` |
-///   `generativelanguage.googleapis.com` | `<region>-aiplatform.googleapis.com`
+///   `generativelanguage.googleapis.com`
 /// - Any other model prefix -> requires [`is_known_llm_host`].
 pub fn host_matches_canonical_model_provider(host: &str, canonical_model: &str) -> bool {
     let h = normalize_host(host);
     let m = canonical_model.trim().to_ascii_lowercase();
     if m.starts_with("claude-") {
-        h == "api.anthropic.com"
+        matches!(
+            h.as_str(),
+            "api.anthropic.com"
+                | "daily-cloudcode-pa.googleapis.com"
+                | "cloudcode-pa.googleapis.com"
+        )
     } else if m.starts_with("gpt-")
         || m.starts_with("o1")
         || m.starts_with("o3")
@@ -1008,24 +1067,112 @@ pub fn host_matches_canonical_model_provider(host: &str, canonical_model: &str) 
             "daily-cloudcode-pa.googleapis.com"
                 | "cloudcode-pa.googleapis.com"
                 | "generativelanguage.googleapis.com"
-        ) || is_vertex_aiplatform_host(&h)
+        )
     } else {
         is_known_llm_host(&h)
     }
 }
 
-fn normalize_target_path(target: &str) -> String {
-    let trimmed = target.trim();
-    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    let lowered = without_query.to_ascii_lowercase();
-    lowered.trim_end_matches('/').to_string()
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
-fn openai_scope_for_target(target: Option<&str>) -> RequestProviderScope {
-    let Some(raw_target) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+/// Strictly extracts and percent-decodes the path component of an HTTP request target
+/// (defense-in-depth against path-routing differentials).
+///
+/// Rejects empty/non-origin-form paths, `#` fragments, raw control/non-ASCII bytes,
+/// malformed `%` sequences, percent-encoded control/non-ASCII/separator/dot bytes
+/// (`< 0x21`, `>= 0x7F`, `/`, `\`, `;`, `?`, `#`, `.`, `%`), `//`, `\`, `;`, and `.`/`..` segments.
+fn decode_target_path(target: &str) -> Result<String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('/') {
+        bail!("POLICY_REJECTED: invalid request target path: {target:?}");
+    }
+    if trimmed.contains('#') {
+        bail!("POLICY_REJECTED: request target must not contain '#': {target:?}");
+    }
+    let raw_path = trimmed.split_once('?').map_or(trimmed, |(p, _)| p);
+    let bytes = raw_path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !(0x21..=0x7e).contains(&b) {
+            bail!("POLICY_REJECTED: invalid byte {b:#04x} in request target path: {target:?}");
+        }
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                bail!(
+                    "POLICY_REJECTED: malformed percent-encoding in request target path: {target:?}"
+                );
+            }
+            let hi = hex_nibble(bytes[i + 1]).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "POLICY_REJECTED: malformed percent-encoding in request target path: {target:?}"
+                )
+            })?;
+            let lo = hex_nibble(bytes[i + 2]).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "POLICY_REJECTED: malformed percent-encoding in request target path: {target:?}"
+                )
+            })?;
+            let dec = (hi << 4) | lo;
+            if !(0x21..=0x7e).contains(&dec)
+                || matches!(dec, b'/' | b'\\' | b';' | b'?' | b'#' | b'.' | b'%')
+            {
+                bail!(
+                    "POLICY_REJECTED: disallowed percent-encoded byte {dec:#04x} in request target path: {target:?}"
+                );
+            }
+            decoded.push(dec);
+            i += 3;
+        } else {
+            decoded.push(b);
+            i += 1;
+        }
+    }
+    let path = String::from_utf8(decoded).expect("ASCII decoded target path");
+    if path.contains("//") || path.contains('\\') || path.contains(';') {
+        bail!("POLICY_REJECTED: non-canonical request target path: {target:?}");
+    }
+    if path.split('/').any(|seg| seg == "." || seg == "..") {
+        bail!("POLICY_REJECTED: dot segment in request target path: {target:?}");
+    }
+    Ok(path)
+}
+
+fn normalize_target_path(target: &str) -> Result<String> {
+    let decoded = decode_target_path(target)?;
+    Ok(decoded.to_ascii_lowercase().trim_end_matches('/').to_string())
+}
+
+fn is_generativelanguage_host(host: Option<&str>) -> bool {
+    host.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|raw_host| {
+            let normalized = normalize_host(raw_host);
+            normalized == "generativelanguage.googleapis.com"
+                || normalized.ends_with("-generativelanguage.googleapis.com")
+                || normalized.ends_with(".generativelanguage.googleapis.com")
+        })
+}
+
+fn is_generativelanguage_openai_compat_path(normalized_path: &str) -> bool {
+    normalized_path.contains("/openai/")
+        || normalized_path == "/chat/completions"
+        || normalized_path.ends_with("/chat/completions")
+        || normalized_path.contains("/chat/completions/")
+}
+
+fn openai_scope_for_normalized_path(normalized_path: Option<&str>) -> RequestProviderScope {
+    let Some(path) = normalized_path else {
         return RequestProviderScope::OpenAiGeneric;
     };
-    let path = normalize_target_path(raw_target);
     if path == "/responses" || path.ends_with("/responses") || path.contains("/responses/") {
         RequestProviderScope::OpenAiResponses
     } else if path == "/chat/completions"
@@ -1040,7 +1187,7 @@ fn openai_scope_for_target(target: Option<&str>) -> RequestProviderScope {
 
 fn resolve_request_provider_scope(
     host: Option<&str>,
-    target: Option<&str>,
+    normalized_target_path: Option<&str>,
     canonical_model: Option<&str>,
 ) -> RequestProviderScope {
     if let Some(raw_host) = host.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1049,7 +1196,7 @@ fn resolve_request_provider_scope(
             return RequestProviderScope::Anthropic;
         }
         if normalized == "chatgpt.com" || normalized == "api.openai.com" {
-            return openai_scope_for_target(target);
+            return openai_scope_for_normalized_path(normalized_target_path);
         }
         if normalized == "daily-cloudcode-pa.googleapis.com"
             || normalized == "cloudcode-pa.googleapis.com"
@@ -1061,8 +1208,10 @@ fn resolve_request_provider_scope(
         if normalized == "generativelanguage.googleapis.com"
             || normalized.ends_with("-generativelanguage.googleapis.com")
             || normalized.ends_with(".generativelanguage.googleapis.com")
-            || is_vertex_aiplatform_host(&normalized)
         {
+            if normalized_target_path.is_some_and(is_generativelanguage_openai_compat_path) {
+                return RequestProviderScope::OpenAiChatCompletions;
+            }
             return RequestProviderScope::GoogleGeneric;
         }
     }
@@ -1078,9 +1227,12 @@ fn resolve_request_provider_scope(
             || model.starts_with("codex-")
             || model.starts_with("chatgpt-")
         {
-            return openai_scope_for_target(target);
+            return openai_scope_for_normalized_path(normalized_target_path);
         }
         if model.starts_with("gemini-") {
+            if normalized_target_path.is_some_and(is_generativelanguage_openai_compat_path) {
+                return RequestProviderScope::OpenAiChatCompletions;
+            }
             return RequestProviderScope::GoogleGeneric;
         }
     }
@@ -1201,6 +1353,7 @@ fn extract_google_thinking_config(
     val: &Value,
     pointers: &[&str],
     effort_signals: &mut Vec<(String, ReasoningEffort)>,
+    allow_numeric_100: bool,
 ) -> Result<()> {
     for &ptr in pointers {
         let Some(tc) = val.pointer(ptr) else {
@@ -1218,6 +1371,7 @@ fn extract_google_thinking_config(
                         let eff = parse_google_thinking_level(
                             lvl_val,
                             "thinkingConfig.thinkingLevel",
+                            allow_numeric_100,
                         )?;
                         effort_signals.push(("thinkingConfig.thinkingLevel".to_string(), eff));
                         had_level_or_budget = true;
@@ -1298,6 +1452,98 @@ pub fn extract_request_model_and_effort_for_endpoint(
     extract_request_model_and_effort_from_value(host, target, &val)
 }
 
+fn has_non_empty_extra_body(val: &Value) -> Option<&'static str> {
+    for ptr in ["/extra_body", "/request/extra_body"] {
+        if let Some(v) = val.pointer(ptr) {
+            let is_empty = match v {
+                Value::Null => true,
+                Value::Object(map) => map.is_empty(),
+                _ => false,
+            };
+            if !is_empty {
+                return Some(ptr);
+            }
+        }
+    }
+    None
+}
+
+fn has_response_append_type(req_val: &Value) -> Option<&'static str> {
+    for ptr in ["/type", "/request/type"] {
+        if let Some(ty) = req_val.pointer(ptr).and_then(Value::as_str)
+            && ty.trim().eq_ignore_ascii_case("response.append")
+        {
+            return Some(ptr);
+        }
+    }
+    None
+}
+
+fn has_background_mode(req_val: &Value) -> Option<&'static str> {
+    for ptr in ["/background", "/request/background"] {
+        if let Some(v) = req_val.pointer(ptr) {
+            match v {
+                Value::Null | Value::Bool(false) => {}
+                _ => return Some(ptr),
+            }
+        }
+    }
+    None
+}
+
+fn extract_google_url_path_model(decoded_path: &str) -> Result<String> {
+    let lower = decoded_path.to_ascii_lowercase();
+    if lower.contains("/tunedmodels/") || lower.ends_with("/tunedmodels") {
+        bail!(
+            "POLICY_REJECTED: Google /tunedModels/ endpoints are forbidden: {:?}",
+            decoded_path
+        );
+    }
+    if lower.matches("/models/").count() > 1 {
+        bail!(
+            "POLICY_REJECTED: duplicate /models/ segment in Google request path: {:?}",
+            decoded_path
+        );
+    }
+
+    let rest = decoded_path
+        .strip_prefix("/v1/models/")
+        .or_else(|| decoded_path.strip_prefix("/v1alpha/models/"))
+        .or_else(|| decoded_path.strip_prefix("/v1beta/models/"))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "POLICY_REJECTED: unsupported Google Generative Language path {:?}; expected /v1[alpha|beta]/models/<model>:(generateContent|streamGenerateContent)",
+                decoded_path
+            )
+        })?;
+    if rest.contains('/') {
+        bail!(
+            "POLICY_REJECTED: unexpected extra path segment in Google Generative Language path {:?}",
+            decoded_path
+        );
+    }
+    let Some((model, rpc)) = rest.split_once(':') else {
+        bail!(
+            "POLICY_REJECTED: missing :generateContent or :streamGenerateContent RPC suffix in Google path {:?}",
+            decoded_path
+        );
+    };
+    if model.is_empty() || rpc.contains(':') {
+        bail!(
+            "POLICY_REJECTED: malformed model/RPC in Google Generative Language path {:?}",
+            decoded_path
+        );
+    }
+    if rpc != "generateContent" && rpc != "streamGenerateContent" {
+        bail!(
+            "POLICY_REJECTED: unsupported Google Generative Language RPC suffix {:?} in path {:?}; only :generateContent and :streamGenerateContent are permitted",
+            rpc,
+            decoded_path
+        );
+    }
+    Ok(model.to_string())
+}
+
 fn extract_request_model_and_effort_from_value(
     host: Option<&str>,
     target: Option<&str>,
@@ -1307,6 +1553,22 @@ fn extract_request_model_and_effort_from_value(
         bail!("request JSON body must be a JSON object");
     }
 
+    // Unconditionally reject non-null, non-empty pass-through `extra_body` channels across all scopes.
+    if let Some(ptr) = has_non_empty_extra_body(val) {
+        bail!(
+            "POLICY_REJECTED: uninspected pass-through channel {ptr} is forbidden"
+        );
+    }
+
+    // Strictly validate and percent-decode target path (defense-in-depth against path differentials).
+    let decoded_target_path = match target {
+        Some(raw_target) => Some(decode_target_path(raw_target)?),
+        None => None,
+    };
+    let normalized_target_path = decoded_target_path
+        .as_deref()
+        .map(|p| p.to_ascii_lowercase().trim_end_matches('/').to_string());
+
     let mut model_tier_signals: Vec<(String, ReasoningEffort)> = Vec::new();
     let mut effort_signals: Vec<(String, ReasoningEffort)> = Vec::new();
 
@@ -1314,41 +1576,103 @@ fn extract_request_model_and_effort_from_value(
     let top_model = extract_optional_model_str(val.get("model"), "model")?;
     let nested_model = extract_optional_model_str(val.pointer("/request/model"), "/request/model")?;
 
-    let (raw_model, canonical_model) = match (top_model, nested_model) {
+    let (mut raw_model, mut canonical_model, body_tier) = match (top_model, nested_model) {
         (Some(m1), Some(m2)) => {
             let (c1, t1) = canonicalize_model_id(m1);
             let (c2, t2) = canonicalize_model_id(m2);
-            if c1 != c2 {
+            if c1 != c2 || t1 != t2 {
                 bail!(
-                    "POLICY_REJECTED: conflicting request model fields: top-level {:?} (canonical {:?}) vs /request/model {:?} (canonical {:?})",
+                    "POLICY_REJECTED: conflicting request model or reasoning tier suffix between top-level model ({:?}, canonical {:?}, tier {:?}) and request.model ({:?}, canonical {:?}, tier {:?})",
                     m1,
                     c1,
+                    t1,
                     m2,
-                    c2
+                    c2,
+                    t2
                 );
             }
             if let Some(e1) = t1 {
                 model_tier_signals.push(("model_tier_suffix".to_string(), e1));
             }
-            if let Some(e2) = t2
-                && t2 != t1
-            {
-                model_tier_signals.push(("request.model_tier_suffix".to_string(), e2));
-            }
-            (Some(m1.to_string()), (!c1.is_empty()).then_some(c1))
+            (Some(m1.to_string()), (!c1.is_empty()).then_some(c1), t1)
         }
         (Some(m), None) | (None, Some(m)) => {
             let (c, tier) = canonicalize_model_id(m);
             if let Some(e) = tier {
                 model_tier_signals.push(("model_tier_suffix".to_string(), e));
             }
-            (Some(m.to_string()), (!c.is_empty()).then_some(c))
+            (Some(m.to_string()), (!c.is_empty()).then_some(c), tier)
         }
-        (None, None) => (None, None),
+        (None, None) => (None, None, None),
     };
 
     // 2. Provider/endpoint-scoped effort extraction.
-    let scope = resolve_request_provider_scope(host, target, canonical_model.as_deref());
+    let scope = resolve_request_provider_scope(
+        host,
+        normalized_target_path.as_deref(),
+        canonical_model.as_deref(),
+    );
+
+    if is_generativelanguage_host(host)
+        && normalized_target_path
+            .as_deref()
+            .is_some_and(|p| p.contains("/tunedmodels/") || p.ends_with("/tunedmodels"))
+    {
+        bail!(
+            "POLICY_REJECTED: Google /tunedModels/ endpoints are forbidden: {:?}",
+            decoded_target_path
+        );
+    }
+
+    // On `GoogleGeneric` (non-OpenAI-compat `generativelanguage.googleapis.com`), the URL path
+    // strictly binds the served model and RPC method — NEVER fall back to a JSON body `model`
+    // when `target.is_some()`.
+    if scope == RequestProviderScope::GoogleGeneric
+        && let Some(decoded_path) = decoded_target_path.as_deref()
+    {
+        let url_model = extract_google_url_path_model(decoded_path)?;
+        let (url_canon, url_tier) = canonicalize_model_id(&url_model);
+        if url_canon.is_empty() {
+            bail!(
+                "POLICY_REJECTED: Google URL path model {:?} canonicalized to empty",
+                url_model
+            );
+        }
+        if let Some(body_canon) = canonical_model.as_deref() {
+            if url_canon != body_canon || url_tier != body_tier {
+                bail!(
+                    "POLICY_REJECTED: conflicting request model between URL path ({:?}, canonical {:?}, tier {:?}) and JSON body ({:?}, canonical {:?}, tier {:?})",
+                    url_model,
+                    url_canon,
+                    url_tier,
+                    raw_model,
+                    body_canon,
+                    body_tier
+                );
+            }
+        } else if raw_model.is_some() {
+            bail!(
+                "POLICY_REJECTED: conflicting request model between URL path ({:?}, canonical {:?}) and malformed JSON body model ({:?})",
+                url_model,
+                url_canon,
+                raw_model
+            );
+        } else {
+            if let Some(e) = url_tier {
+                model_tier_signals.push(("url_model_tier_suffix".to_string(), e));
+            }
+            raw_model = Some(url_model);
+            canonical_model = Some(url_canon);
+        }
+    }
+
+    let is_gemini_model = canonical_model
+        .as_deref()
+        .is_some_and(|m| m.starts_with("gemini-"));
+    let is_claude_model = canonical_model
+        .as_deref()
+        .is_some_and(|m| m.starts_with("claude-"));
+
     match scope {
         RequestProviderScope::Anthropic => {
             extract_anthropic_effort(val, &mut effort_signals)?;
@@ -1360,6 +1684,17 @@ fn extract_request_model_and_effort_from_value(
             let has_re = extract_openai_reasoning_effort(val, &mut effort_signals)?;
             if has_re {
                 extract_openai_reasoning(val, &mut effort_signals)?;
+                // On `generativelanguage.googleapis.com` OpenAI-compat routes, also inspect
+                // `GOOGLE_THINKING_CONFIG_POINTERS` strictly as downgrade checks once
+                // `reasoning_effort` is present (decoy `generationConfig` NEVER proves effort alone).
+                if is_generativelanguage_host(host) || (host.is_none() && is_gemini_model) {
+                    extract_google_thinking_config(
+                        val,
+                        GOOGLE_THINKING_CONFIG_POINTERS,
+                        &mut effort_signals,
+                        false,
+                    )?;
+                }
             }
         }
         RequestProviderScope::OpenAiGeneric => {
@@ -1371,13 +1706,27 @@ fn extract_request_model_and_effort_from_value(
                 val,
                 GOOGLE_CLOUDCODE_THINKING_CONFIG_POINTERS,
                 &mut effort_signals,
+                is_gemini_model,
             )?;
+            // On `GoogleCloudCode` with `claude-*`, also run Anthropic effort checks as
+            // downgrade-only checks (on both top-level and `/request`) so conflicting
+            // `thinking: {type: "disabled"}` or `output_config: {effort: "low"}` is caught
+            // while never allowing decoy Anthropic fields to prove effort without `thinkingConfig`.
+            if is_claude_model && !effort_signals.is_empty() {
+                extract_anthropic_effort(val, &mut effort_signals)?;
+                if let Some(req_obj) = val.get("request")
+                    && req_obj.is_object()
+                {
+                    extract_anthropic_effort(req_obj, &mut effort_signals)?;
+                }
+            }
         }
         RequestProviderScope::GoogleGeneric => {
             extract_google_thinking_config(
                 val,
                 GOOGLE_THINKING_CONFIG_POINTERS,
                 &mut effort_signals,
+                false,
             )?;
         }
         RequestProviderScope::Unknown => {
@@ -1388,19 +1737,22 @@ fn extract_request_model_and_effort_from_value(
                 val,
                 GOOGLE_THINKING_CONFIG_POINTERS,
                 &mut effort_signals,
+                false,
             )?;
         }
     }
 
-    // Only Google and Unknown scopes accept model tier suffixes as standalone effort proofs.
-    // On OpenAI / Anthropic, tier suffixes can never fabricate effort on their own, but if a
-    // provider-native signal is present, we still include any suffix so downgrades are caught.
-    let tier_suffix_can_prove_effort = matches!(
-        scope,
-        RequestProviderScope::GoogleCloudCode
-            | RequestProviderScope::GoogleGeneric
-            | RequestProviderScope::Unknown
-    );
+    // Only GoogleCloudCode (`daily-cloudcode-pa.googleapis.com` / `cloudcode-pa.googleapis.com`)
+    // for `gemini-*` models and Unknown scopes accept model tier suffixes as standalone effort
+    // proofs. On OpenAI, Anthropic, `GoogleCloudCode` for `claude-*`, and
+    // `generativelanguage.googleapis.com` (`GoogleGeneric`), tier suffixes can never fabricate
+    // effort on their own, but if a provider-native signal is present, we still include any
+    // suffix so downgrades are caught.
+    let tier_suffix_can_prove_effort = match scope {
+        RequestProviderScope::GoogleCloudCode => is_gemini_model,
+        RequestProviderScope::Unknown => true,
+        _ => false,
+    };
     if tier_suffix_can_prove_effort || !effort_signals.is_empty() {
         effort_signals.extend(model_tier_signals);
     }
@@ -1461,6 +1813,18 @@ fn is_codex_ws_warmup_shape(host: Option<&str>, target: Option<&str>, req_val: &
     if !req_val.is_object() {
         return false;
     }
+    for ptr in ["/type", "/request/type"] {
+        if let Some(v) = req_val.pointer(ptr) {
+            match v {
+                Value::Null => {}
+                Value::String(s) if s.trim().eq_ignore_ascii_case("response.create") => {}
+                _ => return false,
+            }
+        }
+    }
+    if has_non_empty_extra_body(req_val).is_some() || has_background_mode(req_val).is_some() {
+        return false;
+    }
     let generate_is_false = matches!(req_val.get("generate"), Some(Value::Bool(false)))
         && !matches!(req_val.pointer("/request/generate"), Some(Value::Bool(false)));
     if !generate_is_false
@@ -1469,12 +1833,23 @@ fn is_codex_ws_warmup_shape(host: Option<&str>, target: Option<&str>, req_val: &
     {
         return false;
     }
+    let normalized_target = match target {
+        Some(raw_target) => match normalize_target_path(raw_target) {
+            Ok(p) => Some(p),
+            Err(_) => return false,
+        },
+        None => None,
+    };
     let canonical_model = req_val
         .get("model")
         .and_then(Value::as_str)
         .map(|m| canonicalize_model_id(m).0)
         .filter(|m| !m.is_empty());
-    let scope = resolve_request_provider_scope(host, target, canonical_model.as_deref());
+    let scope = resolve_request_provider_scope(
+        host,
+        normalized_target.as_deref(),
+        canonical_model.as_deref(),
+    );
     matches!(
         scope,
         RequestProviderScope::OpenAiResponses
@@ -1517,6 +1892,8 @@ fn item_type_lowercase(item: &Value) -> Option<String> {
 fn is_disallowed_trailing_input_type(ty: &str) -> bool {
     ty == "item_reference"
         || ty == "reasoning"
+        || ty == "compaction"
+        || ty == "compaction_summary"
         || ty == "tool_use"
         || ty == "function_call"
         || ty.ends_with("_call")
@@ -1563,10 +1940,46 @@ fn check_openai_input_prefill(
         other => bail!("POLICY_REJECTED: invalid non-string/non-array {ptr} payload ({other})"),
     };
 
-    // Unconditionally on ALL turns (Turn 1 AND Turn 2+): reject any `item_reference`.
+    // Unconditionally on ALL turns (Turn 1 AND Turn 2+): reject any `item_reference`
+    // (explicit `"type": "item_reference"` OR bare `{"id": "msg_X"}` object with neither a
+    // non-empty string `"role"` nor a non-empty string `"type"`), any opaque `"compaction"` /
+    // `"compaction_summary"` item, and any non-`"reasoning"` item carrying non-null `"encrypted_content"`.
     for item in items {
-        if item_type_lowercase(item).as_deref() == Some("item_reference") {
+        let ty_lower = item_type_lowercase(item);
+        if ty_lower.as_deref() == Some("item_reference") {
             bail!("POLICY_REJECTED: opaque item_reference in {ptr} is forbidden");
+        }
+        if matches!(
+            ty_lower.as_deref(),
+            Some("compaction" | "compaction_summary")
+        ) {
+            bail!(
+                "POLICY_REJECTED: opaque {} item in {ptr} is forbidden",
+                ty_lower.as_deref().unwrap_or("compaction")
+            );
+        }
+        if let Some(obj) = item.as_object() {
+            if ty_lower.as_deref() != Some("reasoning")
+                && obj.get("encrypted_content").is_some_and(|v| !v.is_null())
+            {
+                bail!(
+                    "POLICY_REJECTED: opaque encrypted_content on non-reasoning item (type={:?}) in {ptr} is forbidden",
+                    ty_lower
+                );
+            }
+            let has_non_empty_role = obj
+                .get("role")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_non_empty_type = obj
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_non_empty_role && !has_non_empty_type {
+                bail!(
+                    "POLICY_REJECTED: opaque bare item_reference (missing both \"role\" and \"type\") in {ptr} is forbidden"
+                );
+            }
         }
     }
 
@@ -1634,6 +2047,72 @@ fn check_openai_input_prefill(
     Ok(())
 }
 
+fn is_non_forcing_tool_choice(val: &Value) -> bool {
+    match val {
+        Value::Null => true,
+        Value::String(s) => {
+            let mode = s.trim();
+            mode.eq_ignore_ascii_case("auto") || mode.eq_ignore_ascii_case("none")
+        }
+        Value::Object(map) if map.is_empty() => true,
+        Value::Object(map) => {
+            map.keys()
+                .all(|k| k == "type" || k == "disable_parallel_tool_use")
+                && map.get("type").and_then(Value::as_str).is_some_and(|t| {
+                    let t = t.trim();
+                    t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("none")
+                })
+                && map
+                    .get("disable_parallel_tool_use")
+                    .is_none_or(|v| v.is_boolean() || v.is_null())
+        }
+        _ => false,
+    }
+}
+
+fn is_non_forcing_google_tool_config(val: &Value) -> bool {
+    match val {
+        Value::Null => true,
+        Value::Object(map) if map.is_empty() => true,
+        Value::Object(map) => {
+            if !map
+                .keys()
+                .all(|k| k == "functionCallingConfig" || k == "function_calling_config")
+            {
+                return false;
+            }
+            for fcc in map.values() {
+                match fcc {
+                    Value::Null => {}
+                    Value::Object(fcc_map) if fcc_map.is_empty() => {}
+                    Value::Object(fcc_map) => {
+                        if !fcc_map.keys().all(|k| k == "mode") {
+                            return false;
+                        }
+                        if let Some(mode_val) = fcc_map.get("mode") {
+                            match mode_val {
+                                Value::Null => {}
+                                Value::String(m) => {
+                                    let m = m.trim();
+                                    if !m.eq_ignore_ascii_case("auto")
+                                        && !m.eq_ignore_ascii_case("none")
+                                    {
+                                        return false;
+                                    }
+                                }
+                                _ => return false,
+                            }
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Validates a decoded primary LLM inference request JSON object against sampling anti-forcing
 /// and reasoning-starvation lockdowns.
 ///
@@ -1675,6 +2154,19 @@ pub fn validate_request_anti_forcing_with_options(
 ) -> Result<()> {
     if !req_val.is_object() {
         bail!("POLICY_REJECTED: request JSON body must be a JSON object");
+    }
+
+    // 0. Uninspected pass-through `extra_body`, async `background` execution, and Turn-1 `response.append`.
+    if let Some(ptr) = has_non_empty_extra_body(req_val) {
+        bail!("POLICY_REJECTED: uninspected pass-through channel {ptr} is forbidden");
+    }
+    if let Some(ptr) = has_background_mode(req_val) {
+        bail!("POLICY_REJECTED: background async execution via {ptr} is forbidden");
+    }
+    if is_first_turn
+        && let Some(ptr) = has_response_append_type(req_val)
+    {
+        bail!("POLICY_REJECTED: Turn-1 {ptr}=\"response.append\" is forbidden (opaque prior state)");
     }
 
     // 1. `logit_bias`: reject if present, non-null, and non-empty object.
@@ -1841,6 +2333,63 @@ pub fn validate_request_anti_forcing_with_options(
                         "POLICY_REJECTED: invalid non-integer max_tokens/max_output_tokens ({v}) at {ptr}"
                     );
                 }
+            }
+        }
+    }
+
+    // 7b. Forced tool/function calling modes (`tool_choice`, `function_call`, Google `toolConfig`):
+    //     block output forcing via required/forced tool-argument schemas while allowing benign
+    //     `"auto"` / `"none"` modes used by Codex, Claude Code, and Antigravity.
+    for ptr in [
+        "/tool_choice",
+        "/request/tool_choice",
+        "/function_call",
+        "/request/function_call",
+    ] {
+        if let Some(v) = req_val.pointer(ptr)
+            && !is_non_forcing_tool_choice(v)
+        {
+            bail!(
+                "POLICY_REJECTED: forced tool/function choice via {ptr} is forbidden (only \"auto\", \"none\", or omitted is permitted)"
+            );
+        }
+    }
+
+    for ptr in [
+        "/toolConfig",
+        "/tool_config",
+        "/request/toolConfig",
+        "/request/tool_config",
+    ] {
+        if let Some(v) = req_val.pointer(ptr)
+            && !is_non_forcing_google_tool_config(v)
+        {
+            bail!(
+                "POLICY_REJECTED: forced tool configuration via {ptr} is forbidden (only AUTO/NONE without allowedFunctionNames is permitted)"
+            );
+        }
+    }
+
+    // 7c. Opaque server-state channels (`conversation`, `prompt`, `cachedContent`):
+    //     unconditionally rejected on ALL turns to prevent hidden server-side state/prompts.
+    for ptr in [
+        "/conversation",
+        "/request/conversation",
+        "/prompt",
+        "/request/prompt",
+        "/cachedContent",
+        "/cached_content",
+        "/request/cachedContent",
+        "/request/cached_content",
+    ] {
+        if let Some(v) = req_val.pointer(ptr) {
+            let is_empty = match v {
+                Value::Null => true,
+                Value::String(s) => s.is_empty(),
+                _ => false,
+            };
+            if !is_empty {
+                bail!("POLICY_REJECTED: opaque server-state channel {ptr} is forbidden");
             }
         }
     }
@@ -2049,10 +2598,7 @@ fn is_pure_text_content_value(val: &Value) -> bool {
                 let Some(ty) = obj.get("type").and_then(Value::as_str) else {
                     return false;
                 };
-                let ty_trimmed = ty.trim();
-                if !ty_trimmed.eq_ignore_ascii_case("text")
-                    && !ty_trimmed.eq_ignore_ascii_case("input_text")
-                {
+                if !matches!(ty, "text" | "input_text") {
                     return false;
                 }
                 if !obj
@@ -2114,10 +2660,24 @@ pub fn request_is_pure_single_user_turn(req_val: &Value) -> bool {
         return false;
     }
 
+    for ptr in ["/type", "/request/type"] {
+        if let Some(v) = req_val.pointer(ptr) {
+            match v {
+                Value::Null => {}
+                Value::String(s) if s.trim().eq_ignore_ascii_case("response.create") => {}
+                _ => return false,
+            }
+        }
+    }
+
     if ["/generate", "/request/generate"]
         .iter()
         .any(|&ptr| matches!(req_val.pointer(ptr), Some(Value::Bool(false))))
     {
+        return false;
+    }
+
+    if has_non_empty_extra_body(req_val).is_some() || has_background_mode(req_val).is_some() {
         return false;
     }
 
@@ -2363,6 +2923,7 @@ struct ResponseScan {
     info: ExtractedResponsePolicyInfo,
     observed_raw_models: Vec<String>,
     observed_tier_efforts: Vec<ReasoningEffort>,
+    parsed_json_events: usize,
 }
 
 fn record_echoed_effort(echoed_effort: &mut Option<ReasoningEffort>, eff: ReasoningEffort) {
@@ -2372,13 +2933,197 @@ fn record_echoed_effort(echoed_effort: &mut Option<ReasoningEffort>, eff: Reason
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inspect_response_value(
     val: &Value,
     raw_model: &mut Option<String>,
     echoed_effort: &mut Option<ReasoningEffort>,
     observed_raw_models: &mut Vec<String>,
     observed_tier_efforts: &mut Vec<ReasoningEffort>,
+    error_event: &mut Option<String>,
+    pending_incomplete_status: &mut Option<String>,
+    parsed_json_events: &mut usize,
 ) -> Result<()> {
+    if val.is_object() {
+        *parsed_json_events = parsed_json_events.saturating_add(1);
+    }
+
+    let ev_type = val.get("type").and_then(Value::as_str).map(str::trim);
+    let is_completed_event = ev_type.is_some_and(|ty| {
+        ty.eq_ignore_ascii_case("response.completed") || ty.eq_ignore_ascii_case("response.done")
+    });
+
+    if error_event.is_none()
+        && let Some(ty) = ev_type
+        && (ty.eq_ignore_ascii_case("error")
+            || ty.eq_ignore_ascii_case("response.failed")
+            || ty.eq_ignore_ascii_case("response.incomplete"))
+    {
+        *error_event = Some(format!("type={ty:?}"));
+    }
+
+    // OpenAI / Responses status checks: hard error statuses (`failed`/`incomplete`/`cancelled`)
+    // always fail immediately; `queued`/`in_progress` fail immediately if paired with a terminal
+    // completion event, or persist as `pending_incomplete_status` unless cleared by a subsequent
+    // terminal `"completed"` event.
+    let mut saw_in_progress_or_queued = false;
+    let mut saw_completed_status = false;
+    for ptr in ["/response/status", "/status"] {
+        if let Some(st) = val.pointer(ptr).and_then(Value::as_str).map(str::trim) {
+            if st.eq_ignore_ascii_case("failed")
+                || st.eq_ignore_ascii_case("incomplete")
+                || st.eq_ignore_ascii_case("cancelled")
+            {
+                if error_event.is_none() {
+                    *error_event = Some(format!("{ptr}={st:?}"));
+                }
+            } else if st.eq_ignore_ascii_case("queued") || st.eq_ignore_ascii_case("in_progress") {
+                saw_in_progress_or_queued = true;
+                if is_completed_event {
+                    if error_event.is_none() {
+                        *error_event = Some(format!("{ptr}={st:?}"));
+                    }
+                } else {
+                    *pending_incomplete_status = Some(format!("{ptr}={st:?}"));
+                }
+            } else if st.eq_ignore_ascii_case("completed") {
+                saw_completed_status = true;
+            }
+        }
+    }
+    if (is_completed_event || saw_completed_status) && !saw_in_progress_or_queued {
+        *pending_incomplete_status = None;
+    }
+
+    if error_event.is_none() {
+        for ptr in ["/error", "/response/error"] {
+            if let Some(v) = val.pointer(ptr)
+                && !v.is_null()
+            {
+                *error_event = Some(format!("non-null {ptr}"));
+                break;
+            }
+        }
+    }
+
+    // Google `promptFeedback.blockReason` / `prompt_feedback.block_reason`.
+    if error_event.is_none() {
+        for ptr in [
+            "/promptFeedback/blockReason",
+            "/prompt_feedback/block_reason",
+            "/promptFeedback/block_reason",
+            "/prompt_feedback/blockReason",
+            "/response/promptFeedback/blockReason",
+            "/response/prompt_feedback/block_reason",
+            "/response/promptFeedback/block_reason",
+            "/response/prompt_feedback/blockReason",
+        ] {
+            if let Some(v) = val.pointer(ptr) {
+                match v {
+                    Value::Null => {}
+                    Value::String(s) => {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty()
+                            && !trimmed.eq_ignore_ascii_case("BLOCK_REASON_UNSPECIFIED")
+                        {
+                            *error_event = Some(format!("{ptr}={trimmed:?}"));
+                            break;
+                        }
+                    }
+                    other => {
+                        *error_event = Some(format!("{ptr}={other}"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Google `candidates[*].finishReason` / `finish_reason`.
+    if error_event.is_none() {
+        for cand_ptr in ["/candidates", "/response/candidates"] {
+            if error_event.is_some() {
+                break;
+            }
+            if let Some(Value::Array(cands)) = val.pointer(cand_ptr) {
+                for (idx, cand) in cands.iter().enumerate() {
+                    if error_event.is_some() {
+                        break;
+                    }
+                    for key in ["finishReason", "finish_reason"] {
+                        if let Some(v) = cand.get(key) {
+                            match v {
+                                Value::Null => {}
+                                Value::String(s) => {
+                                    let trimmed = s.trim();
+                                    if !trimmed.is_empty() {
+                                        let upper = trimmed.to_ascii_uppercase();
+                                        if upper != "STOP" && upper != "FINISH_REASON_UNSPECIFIED" {
+                                            *error_event =
+                                                Some(format!("{cand_ptr}/{idx}/{key}={trimmed:?}"));
+                                            break;
+                                        }
+                                    }
+                                }
+                                other => {
+                                    *error_event = Some(format!("{cand_ptr}/{idx}/{key}={other}"));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Anthropic `stop_reason` truncation / refusal / context-window overflow.
+    if error_event.is_none() {
+        for ptr in ["/stop_reason", "/delta/stop_reason", "/message/stop_reason"] {
+            if let Some(sr) = val.pointer(ptr).and_then(Value::as_str).map(str::trim)
+                && (sr.eq_ignore_ascii_case("max_tokens")
+                    || sr.eq_ignore_ascii_case("refusal")
+                    || sr.eq_ignore_ascii_case("model_context_window_exceeded"))
+            {
+                *error_event = Some(format!("{ptr}={sr:?}"));
+                break;
+            }
+        }
+    }
+
+    // OpenAI Chat Completions `choices[*].finish_reason` and `choices[*].(message|delta).refusal`.
+    if error_event.is_none()
+        && let Some(Value::Array(choices)) = val.get("choices")
+    {
+        for (idx, choice) in choices.iter().enumerate() {
+            if error_event.is_some() {
+                break;
+            }
+            if let Some(fr) = choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                && (fr.eq_ignore_ascii_case("length") || fr.eq_ignore_ascii_case("content_filter"))
+            {
+                *error_event = Some(format!("/choices/{idx}/finish_reason={fr:?}"));
+                break;
+            }
+            for ref_ptr in ["/message/refusal", "/delta/refusal"] {
+                if let Some(v) = choice.pointer(ref_ptr) {
+                    let is_empty = match v {
+                        Value::Null => true,
+                        Value::String(s) => s.trim().is_empty(),
+                        _ => false,
+                    };
+                    if !is_empty {
+                        *error_event = Some(format!("/choices/{idx}{ref_ptr} non-empty refusal"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     let mut picked_primary = false;
     for &ptr in RESPONSE_MODEL_POINTERS {
         if let Some(s) = val
@@ -2464,12 +3209,16 @@ fn inspect_response_value(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inspect_response_value_or_array(
     val: &Value,
     raw_model: &mut Option<String>,
     echoed_effort: &mut Option<ReasoningEffort>,
     observed_raw_models: &mut Vec<String>,
     observed_tier_efforts: &mut Vec<ReasoningEffort>,
+    error_event: &mut Option<String>,
+    pending_incomplete_status: &mut Option<String>,
+    parsed_json_events: &mut usize,
 ) -> Result<()> {
     match val {
         Value::Array(items) => {
@@ -2480,6 +3229,9 @@ fn inspect_response_value_or_array(
                     echoed_effort,
                     observed_raw_models,
                     observed_tier_efforts,
+                    error_event,
+                    pending_incomplete_status,
+                    parsed_json_events,
                 )?;
             }
         }
@@ -2490,6 +3242,9 @@ fn inspect_response_value_or_array(
                 echoed_effort,
                 observed_raw_models,
                 observed_tier_efforts,
+                error_event,
+                pending_incomplete_status,
+                parsed_json_events,
             )?;
         }
     }
@@ -2506,17 +3261,22 @@ fn inspect_response_body(response_body: &[u8]) -> Result<ResponseScan> {
     let mut echoed_effort: Option<ReasoningEffort> = None;
     let mut observed_raw_models: Vec<String> = Vec::new();
     let mut observed_tier_efforts: Vec<ReasoningEffort> = Vec::new();
+    let mut error_event: Option<String> = None;
+    let mut pending_incomplete_status: Option<String> = None;
+    let mut parsed_json_events: usize = 0;
 
     if response_body.is_empty() {
         return Ok(ResponseScan {
             info: ExtractedResponsePolicyInfo::default(),
             observed_raw_models,
             observed_tier_efforts,
+            parsed_json_events,
         });
     }
 
     let text = String::from_utf8_lossy(response_body);
-    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    let stripped_bom = text.trim_start_matches('\u{feff}');
+    let trimmed = stripped_bom.trim();
 
     match parse_json_str_no_duplicate_keys(trimmed) {
         Ok(val) => {
@@ -2526,44 +3286,191 @@ fn inspect_response_body(response_body: &[u8]) -> Result<ResponseScan> {
                 &mut echoed_effort,
                 &mut observed_raw_models,
                 &mut observed_tier_efforts,
+                &mut error_event,
+                &mut pending_incomplete_status,
+                &mut parsed_json_events,
             )?;
         }
         Err(err) if is_strict_json_security_error(&err) => {
             bail!("POLICY_REJECTED: {err:#}");
         }
         Err(_) => {
-            // Parse SSE (`data: {...}` / `data: [{...}]`) and NDJSON (lines starting with `{` or `[`).
-            for line in trimmed.lines() {
-                let line = line.trim();
-                let json_candidate = if let Some(rest) = line.strip_prefix("data:") {
-                    let payload = rest.trim();
-                    if payload.is_empty() || payload == "[DONE]" {
-                        continue;
+            // Parse SSE (including multi-line `data:` events and `event:` names) and NDJSON lines.
+            let mut sse_data_lines: Vec<&str> = Vec::new();
+            let flush_sse_event = |sse_data_lines: &mut Vec<&str>,
+                                   raw_model: &mut Option<String>,
+                                   echoed_effort: &mut Option<ReasoningEffort>,
+                                   observed_raw_models: &mut Vec<String>,
+                                   observed_tier_efforts: &mut Vec<ReasoningEffort>,
+                                   error_event: &mut Option<String>,
+                                   pending_incomplete_status: &mut Option<String>,
+                                   parsed_json_events: &mut usize|
+             -> Result<()> {
+                if sse_data_lines.is_empty() {
+                    return Ok(());
+                }
+                let joined = sse_data_lines.join("\n");
+                let payload = joined.trim();
+                if !payload.is_empty() && payload != "[DONE]" {
+                    match parse_json_str_no_duplicate_keys(payload) {
+                        Ok(val) => {
+                            inspect_response_value_or_array(
+                                &val,
+                                raw_model,
+                                echoed_effort,
+                                observed_raw_models,
+                                observed_tier_efforts,
+                                error_event,
+                                pending_incomplete_status,
+                                parsed_json_events,
+                            )?;
+                        }
+                        Err(err) if is_strict_json_security_error(&err) => {
+                            bail!("POLICY_REJECTED: {err:#}");
+                        }
+                        Err(join_err) => {
+                            // If multiple consecutive `data:` lines appeared without a separating
+                            // blank line (compact single-line JSON events), accept ONLY if EVERY
+                            // non-empty, non-`[DONE]` line parses strictly as valid JSON.
+                            let mut parsed_compact_lines: Vec<Value> = Vec::new();
+                            let mut compact_ok = sse_data_lines.len() > 1;
+                            if compact_ok {
+                                for &raw_line in sse_data_lines.iter() {
+                                    let p = raw_line.trim();
+                                    if p.is_empty() || p == "[DONE]" {
+                                        continue;
+                                    }
+                                    match parse_json_str_no_duplicate_keys(p) {
+                                        Ok(v) => parsed_compact_lines.push(v),
+                                        Err(e) if is_strict_json_security_error(&e) => {
+                                            bail!("POLICY_REJECTED: {e:#}");
+                                        }
+                                        Err(_) => {
+                                            compact_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if compact_ok && !parsed_compact_lines.is_empty() {
+                                for v in &parsed_compact_lines {
+                                    inspect_response_value_or_array(
+                                        v,
+                                        raw_model,
+                                        echoed_effort,
+                                        observed_raw_models,
+                                        observed_tier_efforts,
+                                        error_event,
+                                        pending_incomplete_status,
+                                        parsed_json_events,
+                                    )?;
+                                }
+                            } else if error_event.is_none() {
+                                *error_event =
+                                    Some(format!("unparseable SSE data event: {join_err:#}"));
+                            }
+                        }
                     }
-                    payload
-                } else if line.starts_with('{') || line.starts_with('[') {
-                    line
-                } else {
-                    continue;
-                };
+                }
+                sse_data_lines.clear();
+                Ok(())
+            };
 
-                match parse_json_str_no_duplicate_keys(json_candidate) {
-                    Ok(val) => {
-                        inspect_response_value_or_array(
-                            &val,
-                            &mut raw_model,
-                            &mut echoed_effort,
-                            &mut observed_raw_models,
-                            &mut observed_tier_efforts,
-                        )?;
+            for raw_line in stripped_bom.lines() {
+                let trimmed_line = raw_line.trim();
+                if trimmed_line.is_empty() {
+                    flush_sse_event(
+                        &mut sse_data_lines,
+                        &mut raw_model,
+                        &mut echoed_effort,
+                        &mut observed_raw_models,
+                        &mut observed_tier_efforts,
+                        &mut error_event,
+                        &mut pending_incomplete_status,
+                        &mut parsed_json_events,
+                    )?;
+                    continue;
+                }
+
+                let leading = raw_line.trim_start();
+                if let Some(rest) = leading.strip_prefix("event:") {
+                    let ev_name = rest.trim().to_ascii_lowercase();
+                    if matches!(
+                        ev_name.as_str(),
+                        "error" | "response.failed" | "response.incomplete"
+                    ) && error_event.is_none()
+                    {
+                        error_event = Some(format!("SSE event={ev_name:?}"));
                     }
-                    Err(err) if is_strict_json_security_error(&err) => {
-                        bail!("POLICY_REJECTED: {err:#}");
+                    continue;
+                }
+                if let Some(rest) = leading.strip_prefix("data:") {
+                    let data_val = rest.strip_prefix(' ').unwrap_or(rest);
+                    sse_data_lines.push(data_val);
+                    continue;
+                }
+                if leading.starts_with(':')
+                    || leading.starts_with("id:")
+                    || leading.starts_with("retry:")
+                {
+                    continue;
+                }
+
+                if trimmed_line.starts_with('{') || trimmed_line.starts_with('[') {
+                    flush_sse_event(
+                        &mut sse_data_lines,
+                        &mut raw_model,
+                        &mut echoed_effort,
+                        &mut observed_raw_models,
+                        &mut observed_tier_efforts,
+                        &mut error_event,
+                        &mut pending_incomplete_status,
+                        &mut parsed_json_events,
+                    )?;
+                    match parse_json_str_no_duplicate_keys(trimmed_line) {
+                        Ok(val) => {
+                            inspect_response_value_or_array(
+                                &val,
+                                &mut raw_model,
+                                &mut echoed_effort,
+                                &mut observed_raw_models,
+                                &mut observed_tier_efforts,
+                                &mut error_event,
+                                &mut pending_incomplete_status,
+                                &mut parsed_json_events,
+                            )?;
+                        }
+                        Err(err) if is_strict_json_security_error(&err) => {
+                            bail!("POLICY_REJECTED: {err:#}");
+                        }
+                        Err(err) => {
+                            if error_event.is_none() {
+                                error_event =
+                                    Some(format!("unparseable JSON event line: {err:#}"));
+                            }
+                        }
                     }
-                    Err(_) => {}
                 }
             }
+
+            // Flush any trailing SSE event at EOF without a final blank line.
+            flush_sse_event(
+                &mut sse_data_lines,
+                &mut raw_model,
+                &mut echoed_effort,
+                &mut observed_raw_models,
+                &mut observed_tier_efforts,
+                &mut error_event,
+                &mut pending_incomplete_status,
+                &mut parsed_json_events,
+            )?;
         }
+    }
+
+    if error_event.is_none()
+        && let Some(pending) = pending_incomplete_status
+    {
+        error_event = Some(pending);
     }
 
     let canonical_model = raw_model
@@ -2571,23 +3478,36 @@ fn inspect_response_body(response_body: &[u8]) -> Result<ResponseScan> {
         .map(|m| canonicalize_model_id(m).0)
         .filter(|c| !c.is_empty());
 
+    let has_error_or_incomplete = error_event.is_some();
+
     Ok(ResponseScan {
         info: ExtractedResponsePolicyInfo {
             raw_model,
             canonical_model,
             echoed_effort,
+            has_error_or_incomplete,
+            error_reason: error_event,
         },
         observed_raw_models,
         observed_tier_efforts,
+        parsed_json_events,
     })
 }
 
 /// Best-effort extraction of served model and echoed reasoning effort from an attested upstream
 /// response body (single JSON object/array, SSE `data: {...}`, or NDJSON `{...}` lines).
+///
+/// Fails closed on strict parse/validation errors by reporting `has_error_or_incomplete: true`
+/// with the underlying error reason.
 pub fn extract_response_model_and_effort(response_body: &[u8]) -> ExtractedResponsePolicyInfo {
-    inspect_response_body(response_body)
-        .map(|scan| scan.info)
-        .unwrap_or_default()
+    match inspect_response_body(response_body) {
+        Ok(scan) => scan.info,
+        Err(err) => ExtractedResponsePolicyInfo {
+            has_error_or_incomplete: true,
+            error_reason: Some(format!("{err:#}")),
+            ..Default::default()
+        },
+    }
 }
 
 #[cfg(test)]
@@ -4114,7 +5034,7 @@ mod tests {
 
     #[test]
     fn test_known_llm_host_and_provider_model_binding() {
-        // Known LLM hosts (including case, whitespace, trailing FQDN dot, numeric port, Vertex AI regions).
+        // Known LLM hosts (strictly the 6 official first-party hosts; NO Vertex AI custom containers).
         for ok_host in [
             "api.anthropic.com",
             "  API.ANTHROPIC.COM.  ",
@@ -4125,9 +5045,6 @@ mod tests {
             "daily-cloudcode-pa.googleapis.com",
             "cloudcode-pa.googleapis.com",
             "generativelanguage.googleapis.com",
-            "us-central1-aiplatform.googleapis.com",
-            "europe-west4-aiplatform.googleapis.com",
-            "global-aiplatform.googleapis.com.",
         ] {
             assert!(
                 is_known_llm_host(ok_host),
@@ -4135,7 +5052,7 @@ mod tests {
             );
         }
 
-        // Unknown / attacker-controlled / malformed hosts MUST fail closed.
+        // Unknown / attacker-controlled / Vertex AI custom-container / malformed hosts MUST fail closed.
         for bad_host in [
             "",
             "   ",
@@ -4144,6 +5061,9 @@ mod tests {
             "127.0.0.1",
             "api.openai.com.evil.com",
             "evil.api.anthropic.com",
+            "us-central1-aiplatform.googleapis.com",
+            "europe-west4-aiplatform.googleapis.com",
+            "global-aiplatform.googleapis.com.",
             "-aiplatform.googleapis.com",
             "--aiplatform.googleapis.com",
             "aiplatform.googleapis.com",
@@ -4153,27 +5073,38 @@ mod tests {
         ] {
             assert!(
                 !is_known_llm_host(bad_host),
-                "expected untrusted/malformed host {bad_host:?} to be rejected"
+                "expected untrusted/Vertex/malformed host {bad_host:?} to be rejected"
             );
         }
 
         // Host-to-model provider binding.
-        assert!(host_matches_canonical_model_provider(
+        for claude_host in [
             "api.anthropic.com",
-            "claude-opus-5-5"
-        ));
-        assert!(host_matches_canonical_model_provider(
             "API.ANTHROPIC.COM.",
-            "CLAUDE-FABLE-5-2"
-        ));
-        assert!(!host_matches_canonical_model_provider(
+            "daily-cloudcode-pa.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+        ] {
+            assert!(
+                host_matches_canonical_model_provider(claude_host, "claude-opus-5-5"),
+                "expected claude-opus-5-5 to be allowed on {claude_host:?}"
+            );
+            assert!(
+                host_matches_canonical_model_provider(claude_host, "CLAUDE-FABLE-5-2"),
+                "expected CLAUDE-FABLE-5-2 to be allowed on {claude_host:?}"
+            );
+        }
+        for bad_claude_host in [
             "api.openai.com",
-            "claude-opus-5-5"
-        ));
-        assert!(!host_matches_canonical_model_provider(
+            "chatgpt.com",
+            "generativelanguage.googleapis.com",
+            "us-central1-aiplatform.googleapis.com",
             "evil.attacker.com",
-            "claude-opus-5-5"
-        ));
+        ] {
+            assert!(
+                !host_matches_canonical_model_provider(bad_claude_host, "claude-opus-5-5"),
+                "expected claude-opus-5-5 to be rejected on {bad_claude_host:?}"
+            );
+        }
 
         for openai_model in [
             "gpt-6.2-astra",
@@ -4209,33 +5140,36 @@ mod tests {
             "daily-cloudcode-pa.googleapis.com",
             "cloudcode-pa.googleapis.com",
             "generativelanguage.googleapis.com",
-            "us-central1-aiplatform.googleapis.com",
         ] {
             assert!(host_matches_canonical_model_provider(
                 google_host,
                 "gemini-4-neon"
             ));
         }
-        assert!(!host_matches_canonical_model_provider(
+        for bad_gemini_host in [
+            "us-central1-aiplatform.googleapis.com",
+            "europe-west4-aiplatform.googleapis.com",
             "api.openai.com",
-            "gemini-4-neon"
-        ));
-        assert!(!host_matches_canonical_model_provider(
             "api.anthropic.com",
-            "gemini-4-neon"
-        ));
-        assert!(!host_matches_canonical_model_provider(
             "evil.attacker.com",
-            "gemini-4-neon"
-        ));
+        ] {
+            assert!(
+                !host_matches_canonical_model_provider(bad_gemini_host, "gemini-4-neon"),
+                "expected gemini-4-neon to be rejected on {bad_gemini_host:?}"
+            );
+        }
 
-        // Unknown model prefix still requires a known LLM host (fails closed against self-hosted domains).
+        // Unknown model prefix still requires a known LLM host (fails closed against self-hosted & Vertex domains).
         assert!(host_matches_canonical_model_provider(
             "api.openai.com",
             "custom-frontier-1"
         ));
         assert!(!host_matches_canonical_model_provider(
             "evil.attacker.com",
+            "custom-frontier-1"
+        ));
+        assert!(!host_matches_canonical_model_provider(
+            "us-central1-aiplatform.googleapis.com",
             "custom-frontier-1"
         ));
 
@@ -4258,13 +5192,37 @@ mod tests {
                 .is_ok()
         );
 
+        // [C-1] Vertex AI custom-container host MUST be REJECTED end-to-end!
         let vertex_gemini_req = br#"{"model":"gemini-4-neon","generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+        let vertex_err = policy
+            .validate_request_for_endpoint(
+                Some("us-central1-aiplatform.googleapis.com"),
+                Some("/v1/projects/p/locations/us-central1/publishers/google/models/gemini-4-neon:streamGenerateContent"),
+                vertex_gemini_req,
+            )
+            .expect_err("Vertex AI host MUST be rejected to prevent custom-container PureInference forgery");
+        assert!(
+            vertex_err.to_string().contains("POLICY_REJECTED"),
+            "unexpected Vertex error: {vertex_err:#}"
+        );
+
+        // [H-7] Antigravity Cloud Code PA serving `claude-opus-5-5` MUST be ACCEPTED!
+        let agy_claude_req = br#"{"project":"proj-1","model":"claude-opus-5-5","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":16000,"includeThoughts":true}}}}"#;
+        let agy_info = policy
+            .validate_request_for_endpoint(
+                Some("daily-cloudcode-pa.googleapis.com"),
+                Some("/v1internal:streamGenerateContent?alt=sse"),
+                agy_claude_req,
+            )
+            .expect("Antigravity daily-cloudcode-pa claude-opus-5-5 must be accepted");
+        assert_eq!(agy_info.canonical_model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(agy_info.effective_effort, Some(ReasoningEffort::High));
         assert!(
             policy
                 .validate_request_for_endpoint(
-                    Some("us-central1-aiplatform.googleapis.com"),
-                    Some("/v1/projects/p/locations/us-central1/publishers/google/models/gemini-4-neon:streamGenerateContent"),
-                    vertex_gemini_req,
+                    Some("cloudcode-pa.googleapis.com"),
+                    Some("/v1internal:streamGenerateContent?alt=sse"),
+                    agy_claude_req,
                 )
                 .is_ok()
         );
@@ -4846,5 +5804,1275 @@ mod tests {
             false,
         )
         .expect_err("additional_tools with assistant role MUST be rejected on Turn 1");
+    }
+
+    #[test]
+    fn test_h6_google_tier_mismatch_url_vs_body_and_generativelanguage_no_suffix_proof() {
+        let policy = PolicyPreset::FrontierHigh.to_policy();
+
+        // 1. Top-level `model` vs `/request/model` reasoning tier suffix mismatch MUST fail closed.
+        for bad_tier_pair in [
+            br#"{"model":"gemini-4-neon-high","request":{"model":"gemini-4-neon-low","generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}"#.as_slice(),
+            br#"{"model":"gemini-4-neon-high","request":{"model":"gemini-4-neon","generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}"#.as_slice(),
+            br#"{"model":"gemini-4-neon","request":{"model":"gemini-4-neon-high","generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}"#.as_slice(),
+        ] {
+            let err = policy
+                .validate_request_for_endpoint(
+                    Some("daily-cloudcode-pa.googleapis.com"),
+                    Some("/v1internal:streamGenerateContent"),
+                    bad_tier_pair,
+                )
+                .expect_err("conflicting top-level vs /request/model tier suffix must fail");
+            assert!(
+                err.to_string().contains("POLICY_REJECTED"),
+                "unexpected error: {err:#}"
+            );
+        }
+
+        // Matching canonical model AND matching tier suffix is accepted.
+        let matching_pair = br#"{"model":"gemini-4-neon-high","request":{"model":"models/gemini-4-neon-high","contents":[{"role":"user","parts":[{"text":"hi"}]}]}}"#;
+        let ok_cc = policy
+            .validate_request_for_endpoint(
+                Some("daily-cloudcode-pa.googleapis.com"),
+                Some("/v1internal:streamGenerateContent"),
+                matching_pair,
+            )
+            .expect("GoogleCloudCode matching model + tier suffix must pass");
+        assert_eq!(ok_cc.canonical_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(ok_cc.effective_effort, Some(ReasoningEffort::High));
+
+        // 2. `generativelanguage.googleapis.com` (`GoogleGeneric`): `-high` suffix alone MUST NOT prove effort!
+        let suffix_only_body = br#"{"model":"gemini-4-neon-high","contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+        let gen_info = extract_request_model_and_effort_for_endpoint(
+            Some("generativelanguage.googleapis.com"),
+            Some("/v1beta/models/gemini-4-neon-high:generateContent"),
+            suffix_only_body,
+        )
+        .unwrap();
+        assert_eq!(gen_info.effective_effort, None);
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("generativelanguage.googleapis.com"),
+                    Some("/v1beta/models/gemini-4-neon-high:generateContent"),
+                    suffix_only_body,
+                )
+                .is_err()
+        );
+
+        // Even when body omits `model`, URL `-high` suffix alone CANNOT prove effort on `generativelanguage.googleapis.com`.
+        let no_model_no_tc = br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("generativelanguage.googleapis.com"),
+                    Some("/v1beta/models/gemini-4-neon-high:generateContent"),
+                    no_model_no_tc,
+                )
+                .is_err()
+        );
+
+        // 3. `generativelanguage.googleapis.com`: body omits `model`, URL supplies model + explicit thinkingConfig -> ACCEPTED!
+        let no_model_with_tc = br#"{"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+        let url_ok = policy
+            .validate_request_for_endpoint(
+                Some("generativelanguage.googleapis.com"),
+                Some("/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"),
+                no_model_with_tc,
+            )
+            .expect("generativelanguage URL-path model + explicit thinkingLevel must pass");
+        assert_eq!(url_ok.canonical_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(url_ok.effective_effort, Some(ReasoningEffort::High));
+
+        // URL specifies disallowed model when body omits `model` -> REJECTED!
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("generativelanguage.googleapis.com"),
+                    Some("/v1beta/models/gemini-2.5-flash:generateContent"),
+                    no_model_with_tc,
+                )
+                .is_err()
+        );
+
+        // URL specifies `-low` downgrade when body omits `model` and has `thinkingLevel: "HIGH"` -> REJECTED!
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("generativelanguage.googleapis.com"),
+                    Some("/v1beta/models/gemini-4-neon-low:generateContent"),
+                    no_model_with_tc,
+                )
+                .is_err()
+        );
+
+        // 4. `generativelanguage.googleapis.com`: URL-vs-body model OR tier mismatch MUST be REJECTED!
+        let body_neon_with_tc = br#"{"model":"gemini-4-neon","generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+        let mismatch_err = policy
+            .validate_request_for_endpoint(
+                Some("generativelanguage.googleapis.com"),
+                Some("/v1beta/models/gemini-2.5-flash:generateContent"),
+                body_neon_with_tc,
+            )
+            .expect_err("URL model vs body model mismatch must be rejected");
+        assert!(mismatch_err.to_string().contains("POLICY_REJECTED"));
+
+        let body_neon_high_with_tc = br#"{"model":"gemini-4-neon-high","generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+        let tier_mismatch_err = policy
+            .validate_request_for_endpoint(
+                Some("generativelanguage.googleapis.com"),
+                Some("/v1beta/models/gemini-4-neon:generateContent"),
+                body_neon_high_with_tc,
+            )
+            .expect_err("URL tier vs body tier mismatch must be rejected");
+        assert!(tier_mismatch_err.to_string().contains("POLICY_REJECTED"));
+
+        // Matching URL + body model passes.
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("generativelanguage.googleapis.com"),
+                    Some("/v1beta/models/gemini-4-neon:generateContent"),
+                    body_neon_with_tc,
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_h8_http_200_mid_stream_error_and_incomplete_response_detection() {
+        let policy = PolicyPreset::FrontierHigh.to_policy();
+        let claude_req = br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#;
+        let claude_req_info = policy.validate_request(claude_req).unwrap();
+        let codex_req = br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#;
+        let codex_req_info = policy.validate_request(codex_req).unwrap();
+
+        // 1. Mid-stream HTTP 200 OK Anthropic SSE error after valid message_start.
+        let anth_midstream_err = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-opus-5-5\"}}\n\n",
+            "event: error\n",
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
+        );
+        let extracted = extract_response_model_and_effort(anth_midstream_err.as_bytes());
+        assert!(extracted.has_error_or_incomplete);
+        assert!(extracted.error_reason.is_some());
+        let err = policy
+            .validate_response_with_status(
+                &claude_req_info,
+                Some("HTTP/1.1 200 OK"),
+                anth_midstream_err.as_bytes(),
+                None,
+            )
+            .expect_err("HTTP 200 mid-stream SSE error must be rejected");
+        assert!(err.to_string().contains("POLICY_REJECTED"));
+
+        // 2. OpenAI HTTP 200 SSE `response.failed`, `response.incomplete`, status=failed/incomplete/cancelled,
+        //    and non-null `/error` or `/response/error`.
+        let error_bodies: &[&[u8]] = &[
+            b"data: {\"type\":\"response.failed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            b"data: {\"type\":\"response.incomplete\",\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            b"data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"failed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            b"data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"incomplete\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            b"data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"cancelled\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            br#"{"model":"gpt-6.2-astra","status":"incomplete","reasoning":{"effort":"high"}}"#,
+            br#"{"model":"gpt-6.2-astra","error":{"code":"server_error","message":"boom"},"reasoning":{"effort":"high"}}"#,
+            br#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","error":{"code":"rate_limit"},"reasoning":{"effort":"high"}}}"#,
+            b"data: [{\"error\":{\"code\":429,\"message\":\"quota exceeded\"}}]\n\n",
+        ];
+        for body in error_bodies {
+            let info = extract_response_model_and_effort(body);
+            assert!(
+                info.has_error_or_incomplete && info.error_reason.is_some(),
+                "expected has_error_or_incomplete=true for {}",
+                String::from_utf8_lossy(body)
+            );
+            let err = policy
+                .validate_response_with_status(&codex_req_info, Some("HTTP/1.1 200 OK"), body, None)
+                .expect_err(&format!(
+                    "expected POLICY_REJECTED for error/incomplete response {}",
+                    String::from_utf8_lossy(body)
+                ));
+            assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+        }
+
+        // 3. Normal successful response with `"error": null` and `"status": "completed"` MUST pass!
+        let healthy = br#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","status":"completed","error":null,"reasoning":{"effort":"high"}}}"#;
+        let ok_info = extract_response_model_and_effort(healthy);
+        assert!(!ok_info.has_error_or_incomplete);
+        assert_eq!(ok_info.error_reason, None);
+        assert!(
+            policy
+                .validate_response_with_status(&codex_req_info, Some("HTTP/1.1 200 OK"), healthy, None)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_h1_bare_openai_item_reference_rejected_on_all_turns() {
+        for bad_item in [
+            serde_json::json!({"id": "msg_secret_1"}),
+            serde_json::json!({"id": "rs_secret_2", "type": null}),
+            serde_json::json!({"id": "rs_secret_3", "type": ""}),
+            serde_json::json!({"id": "rs_secret_4", "role": ""}),
+            serde_json::json!({"id": "rs_secret_5", "role": "   ", "type": null}),
+        ] {
+            for is_first_turn in [true, false] {
+                let req_top = serde_json::json!({
+                    "model": "gpt-6.2-astra",
+                    "reasoning": {"effort": "high"},
+                    "input": [
+                        {"role": "user", "content": "hi"},
+                        bad_item.clone(),
+                        {"role": "user", "content": "continue"}
+                    ]
+                });
+                let err = validate_request_anti_forcing(
+                    "api.openai.com",
+                    "/v1/responses",
+                    &req_top,
+                    is_first_turn,
+                    false,
+                )
+                .expect_err(&format!(
+                    "expected bare ItemReference {bad_item} to be rejected on is_first_turn={is_first_turn}"
+                ));
+                assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+
+                let req_nested = serde_json::json!({
+                    "model": "gpt-6.2-astra",
+                    "reasoning": {"effort": "high"},
+                    "request": {
+                        "input": [
+                            {"role": "user", "content": "hi"},
+                            bad_item.clone(),
+                            {"role": "user", "content": "continue"}
+                        ]
+                    }
+                });
+                assert!(
+                    validate_request_anti_forcing(
+                        "api.openai.com",
+                        "/v1/responses",
+                        &req_nested,
+                        is_first_turn,
+                        false,
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_c4_and_l17_pure_single_user_turn_response_append_and_exact_block_type() {
+        // [C-4] `type: "response.create"` and `type: null` allowed; `response.append` and any other type rejected!
+        assert!(request_is_pure_single_user_turn(&serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-6.2-astra",
+            "input": "hello"
+        })));
+        assert!(request_is_pure_single_user_turn(&serde_json::json!({
+            "type": null,
+            "model": "gpt-6.2-astra",
+            "input": "hello"
+        })));
+        for bad_type_req in [
+            serde_json::json!({"type": "response.append", "model": "gpt-6.2-astra", "input": "hello"}),
+            serde_json::json!({"type": "RESPONSE.APPEND", "model": "gpt-6.2-astra", "input": "hello"}),
+            serde_json::json!({"type": "session.update", "model": "gpt-6.2-astra", "input": "hello"}),
+            serde_json::json!({"type": "", "model": "gpt-6.2-astra", "input": "hello"}),
+            serde_json::json!({"type": 42, "model": "gpt-6.2-astra", "input": "hello"}),
+            serde_json::json!({"request": {"type": "response.append", "input": "hello"}}),
+        ] {
+            assert!(
+                !request_is_pure_single_user_turn(&bad_type_req),
+                "expected non-response.create type to fail pure single user turn: {bad_type_req}"
+            );
+        }
+
+        // [L-17] Require exact lowercase `"text"` / `"input_text"` matching protocol.rs.
+        for bad_case_type in ["TEXT", "Text", "INPUT_TEXT", "Input_Text", " text ", " input_text"] {
+            let req = serde_json::json!({
+                "model": "claude-opus-5-5",
+                "messages": [{"role": "user", "content": [{"type": bad_case_type, "text": "hi"}]}]
+            });
+            assert!(
+                !request_is_pure_single_user_turn(&req),
+                "non-exact block type {bad_case_type:?} MUST NOT qualify for PureInference"
+            );
+        }
+    }
+
+    #[test]
+    fn test_m8_and_m9_anti_forcing_forced_tool_choice_tool_config_and_opaque_server_state() {
+        let policy = PolicyPreset::FrontierHigh.to_policy();
+
+        // [M-8] Benign non-forcing tool modes across Codex, Claude Code, and Antigravity MUST pass.
+        for benign in [
+            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "tool_choice": "auto", "input": [{"role": "user", "content": "hi"}]}),
+            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "tool_choice": "none", "function_call": "AUTO", "input": [{"role": "user", "content": "hi"}]}),
+            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "tool_choice": null, "function_call": {}, "input": [{"role": "user", "content": "hi"}]}),
+            serde_json::json!({"model": "claude-opus-5-5", "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}, "tool_choice": {"type": "auto", "disable_parallel_tool_use": true}, "messages": [{"role": "user", "content": "hi"}]}),
+            serde_json::json!({"model": "claude-opus-5-5", "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}, "tool_choice": {"type": "none"}, "messages": [{"role": "user", "content": "hi"}]}),
+            serde_json::json!({"model": "gemini-4-neon-high", "request": {"toolConfig": {"functionCallingConfig": {"mode": "AUTO"}}, "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}}),
+            serde_json::json!({"model": "gemini-4-neon-high", "request": {"tool_config": {"function_calling_config": {"mode": "none"}}, "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}}),
+            serde_json::json!({"model": "gemini-4-neon-high", "toolConfig": {}, "request": {"generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}}),
+        ] {
+            let bytes = serde_json::to_vec(&benign).unwrap();
+            assert!(
+                policy.validate_request(&bytes).is_ok(),
+                "expected benign tool_choice/toolConfig request to pass: {benign}"
+            );
+        }
+
+        // [M-8] Forced tool_choice / function_call / toolConfig modes MUST be rejected!
+        for forced in [
+            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "tool_choice": "required"}),
+            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "tool_choice": "any"}),
+            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "tool_choice": "my_tool"}),
+            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "tool_choice": {"type": "function", "name": "emit_answer"}}),
+            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "x"}]}}),
+            serde_json::json!({"model": "claude-opus-5-5", "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}, "tool_choice": {"type": "tool", "name": "emit_answer"}}),
+            serde_json::json!({"model": "claude-opus-5-5", "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}, "tool_choice": {"type": "any"}}),
+            serde_json::json!({"model": "claude-opus-5-5", "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}, "tool_choice": {"type": "auto", "allowed_tools": ["emit_answer"]}}),
+            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "function_call": "required"}),
+            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "function_call": {"name": "emit_answer"}}),
+            serde_json::json!({"model": "gemini-4-neon-high", "request": {"tool_choice": "required", "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}}),
+            serde_json::json!({"model": "gemini-4-neon-high", "request": {"toolConfig": {"functionCallingConfig": {"mode": "ANY"}}, "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}}),
+            serde_json::json!({"model": "gemini-4-neon-high", "request": {"tool_config": {"function_calling_config": {"mode": "AUTO", "allowed_function_names": ["emit"]}}, "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}}),
+            serde_json::json!({"model": "gemini-4-neon-high", "toolConfig": {"functionCallingConfig": {"mode": "NONE", "allowedFunctionNames": ["emit"]}}, "request": {"generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}}),
+            serde_json::json!({"model": "gemini-4-neon-high", "toolConfig": {"functionCallingConfig": {"mode": "VALIDATED"}}, "request": {"generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}}),
+        ] {
+            let bytes = serde_json::to_vec(&forced).unwrap();
+            let err = policy
+                .validate_request(&bytes)
+                .expect_err(&format!("expected forced tool mode to be rejected: {forced}"));
+            assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+        }
+
+        // [M-9] Opaque server-state channels MUST be rejected unconditionally on Turn 1 AND Turn 2+!
+        for opaque in [
+            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "conversation": "conv_123"}),
+            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "request": {"conversation": "conv_123"}}),
+            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "prompt": {"id": "pmpt_123"}}),
+            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "request": {"prompt": "hidden"}}),
+            serde_json::json!({"model": "gemini-4-neon-high", "cachedContent": "cachedContents/123", "request": {"generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}}),
+            serde_json::json!({"model": "gemini-4-neon-high", "cached_content": "cachedContents/123", "request": {"generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}}),
+            serde_json::json!({"model": "gemini-4-neon-high", "request": {"cachedContent": "cachedContents/123", "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}}),
+            serde_json::json!({"model": "gemini-4-neon-high", "request": {"cached_content": "cachedContents/123", "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}}),
+        ] {
+            for is_first_turn in [true, false] {
+                let err = validate_request_anti_forcing(
+                    "api.openai.com",
+                    "/v1/responses",
+                    &opaque,
+                    is_first_turn,
+                    false,
+                )
+                .expect_err(&format!(
+                    "expected opaque server-state channel to be rejected (turn1={is_first_turn}): {opaque}"
+                ));
+                assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+            }
+        }
+
+        // Null / empty string server-state channels remain permitted.
+        let empty_opaque = serde_json::json!({
+            "model": "gpt-6.2-astra",
+            "reasoning": {"effort": "high"},
+            "conversation": null,
+            "prompt": "",
+            "cachedContent": null,
+            "cached_content": "",
+            "input": [{"role": "user", "content": "hi"}]
+        });
+        assert!(
+            validate_request_anti_forcing("api.openai.com", "/v1/responses", &empty_opaque, true, false)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_m11_effort_only_policy_enforces_request_vs_response_model_agreement() {
+        let effort_only = ModelPolicy {
+            allowed_models: Vec::new(),
+            min_reasoning_effort: Some(ReasoningEffort::High),
+            allow_output_forcing: false,
+        };
+        assert!(effort_only.is_active());
+
+        let req = br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hello"}"#;
+        let req_info = effort_only.validate_request(req).unwrap();
+
+        // Matching model passes.
+        let ok_resp = br#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}}"#;
+        assert!(
+            effort_only
+                .validate_response_with_status(&req_info, Some("HTTP/1.1 200 OK"), ok_resp, None)
+                .is_ok()
+        );
+
+        // Omitted model still passes when `allowed_models` is empty.
+        let no_model_resp = br#"{"type":"response.completed","response":{"reasoning":{"effort":"high"}}}"#;
+        assert!(
+            effort_only
+                .validate_response_with_status(&req_info, Some("HTTP/1.1 200 OK"), no_model_resp, None)
+                .is_ok()
+        );
+
+        // Substituted response model MUST fail closed even with empty `allowed_models`!
+        let swapped_resp = br#"{"type":"response.completed","response":{"model":"gpt-5-mini","reasoning":{"effort":"high"}}}"#;
+        let err = effort_only
+            .validate_response_with_status(&req_info, Some("HTTP/1.1 200 OK"), swapped_resp, None)
+            .expect_err("effort-only policy must reject substituted response model");
+        assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+
+        // Multi-event stream where an earlier event reports a substituted model MUST also fail closed!
+        let stream_swap = concat!(
+            "{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-5-mini\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+            "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n"
+        );
+        let err = effort_only
+            .validate_response_with_status(
+                &req_info,
+                Some("HTTP/1.1 200 OK"),
+                stream_swap.as_bytes(),
+                None,
+            )
+            .expect_err("effort-only policy must reject mid-stream model substitution");
+        assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+    }
+
+    #[test]
+    fn test_google_thinking_level_numeric_100_xhigh_and_rejects_other_numbers() {
+        assert_eq!(
+            parse_google_thinking_level(&serde_json::json!(100), "thinkingLevel", true).unwrap(),
+            ReasoningEffort::XHigh
+        );
+        assert!(
+            parse_google_thinking_level(&serde_json::json!(100), "thinkingLevel", false).is_err(),
+            "numeric thinkingLevel 100 must be rejected when allow_numeric_100 == false"
+        );
+        for bad in [
+            serde_json::json!(0),
+            serde_json::json!(50),
+            serde_json::json!(99),
+            serde_json::json!(101),
+            serde_json::json!(-100),
+            serde_json::json!(100.0),
+        ] {
+            assert!(
+                parse_google_thinking_level(&bad, "thinkingLevel", true).is_err(),
+                "numeric thinkingLevel {bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_r2_h2_generativelanguage_openai_compat_and_extra_body_rejection() {
+        let policy = PolicyPreset::FrontierHigh.to_policy();
+        let relaxed = policy.clone().with_allow_output_forcing(true);
+
+        // 1. `generativelanguage.googleapis.com/v1beta/openai/chat/completions` routes to OpenAiChatCompletions.
+        let valid_compat = br#"{"model":"gemini-4-neon","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#;
+        let ok = policy
+            .validate_request_for_endpoint(
+                Some("generativelanguage.googleapis.com"),
+                Some("/v1beta/openai/chat/completions"),
+                valid_compat,
+            )
+            .expect("generativelanguage OpenAI-compat chat/completions with reasoning_effort=high must pass");
+        assert_eq!(ok.canonical_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(ok.effective_effort, Some(ReasoningEffort::High));
+
+        // Decoy `generationConfig.thinkingConfig` WITHOUT `reasoning_effort` MUST NEVER prove effort!
+        let decoy_gc = br#"{"model":"gemini-4-neon","generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}},"messages":[{"role":"user","content":"hi"}]}"#;
+        let decoy_info = extract_request_model_and_effort_for_endpoint(
+            Some("generativelanguage.googleapis.com"),
+            Some("/v1beta/openai/chat/completions"),
+            decoy_gc,
+        )
+        .unwrap();
+        assert_eq!(decoy_info.effective_effort, None);
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("generativelanguage.googleapis.com"),
+                    Some("/v1beta/openai/chat/completions"),
+                    decoy_gc,
+                )
+                .is_err()
+        );
+        // Same via percent-encoded `/v1beta/%6fpenai/%63hat/completions` (defense-in-depth)!
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("generativelanguage.googleapis.com"),
+                    Some("/v1beta/%6fpenai/%63hat/completions"),
+                    decoy_gc,
+                )
+                .is_err()
+        );
+        // Decoy Responses-style `reasoning: {effort: "high"}` without `reasoning_effort` also fails!
+        let decoy_reasoning = br#"{"model":"gemini-4-neon","reasoning":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}"#;
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("generativelanguage.googleapis.com"),
+                    Some("/v1beta/openai/chat/completions"),
+                    decoy_reasoning,
+                )
+                .is_err()
+        );
+
+        // Downgrade-only `generationConfig` mixed with `reasoning_effort: "high"` IS caught!
+        for downgrade in [
+            br#"{"model":"gemini-4-neon","reasoning_effort":"high","generationConfig":{"thinkingConfig":{"thinkingBudget":0}}}"#.as_slice(),
+            br#"{"model":"gemini-4-neon","reasoning_effort":"high","generationConfig":{"thinkingConfig":{"thinkingLevel":"LOW"}}}"#.as_slice(),
+            br#"{"model":"gemini-4-neon","reasoning_effort":"high","generationConfig":{"thinkingConfig":{"thinkingLevel":100}}}"#.as_slice(),
+        ] {
+            assert!(
+                policy
+                    .validate_request_for_endpoint(
+                        Some("generativelanguage.googleapis.com"),
+                        Some("/v1beta/openai/chat/completions"),
+                        downgrade,
+                    )
+                    .is_err(),
+                "expected downgrade/invalid thinkingConfig rejection for {}",
+                String::from_utf8_lossy(downgrade)
+            );
+        }
+
+        // 2. Unconditional rejection of non-null, non-empty `/extra_body` and `/request/extra_body`.
+        for bad_extra in [
+            serde_json::json!({"model":"gemini-4-neon","reasoning_effort":"high","extra_body":{"google":{"thinking_config":{"thinking_budget":0}}},"messages":[{"role":"user","content":"hi"}]}),
+            serde_json::json!({"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"request":{"extra_body":{"reasoning":{"effort":"none"}}},"input":"hi"}),
+            serde_json::json!({"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"extra_body":"opaque","input":"hi"}),
+            serde_json::json!({"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"extra_body":[],"input":"hi"}),
+            serde_json::json!({"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"extra_body":true,"input":"hi"}),
+        ] {
+            let bytes = serde_json::to_vec(&bad_extra).unwrap();
+            let err1 = extract_request_model_and_effort_for_endpoint(
+                Some("generativelanguage.googleapis.com"),
+                Some("/v1beta/openai/chat/completions"),
+                &bytes,
+            )
+            .expect_err(&format!("extract must reject extra_body: {bad_extra}"));
+            assert!(err1.to_string().contains("POLICY_REJECTED"), "got: {err1:#}");
+
+            // Even with `allow_output_forcing: true`, `extra_body` MUST still be rejected!
+            let err2 = relaxed
+                .validate_request(&bytes)
+                .expect_err(&format!("relaxed policy must reject extra_body: {bad_extra}"));
+            assert!(err2.to_string().contains("POLICY_REJECTED"), "got: {err2:#}");
+
+            let err3 = validate_request_anti_forcing(
+                "generativelanguage.googleapis.com",
+                "/v1beta/openai/chat/completions",
+                &bad_extra,
+                true,
+                false,
+            )
+            .expect_err(&format!("anti-forcing must reject extra_body: {bad_extra}"));
+            assert!(err3.to_string().contains("POLICY_REJECTED"), "got: {err3:#}");
+
+            assert!(
+                !request_is_pure_single_user_turn(&bad_extra),
+                "pure single user turn must reject extra_body: {bad_extra}"
+            );
+        }
+
+        // Null and empty-object `{}` `extra_body` remain permitted.
+        for ok_extra in [
+            serde_json::json!({"model":"gemini-4-neon","reasoning_effort":"high","extra_body":null,"messages":[{"role":"user","content":"hi"}]}),
+            serde_json::json!({"model":"gemini-4-neon","reasoning_effort":"high","extra_body":{},"request":{"extra_body":{}},"messages":[{"role":"user","content":"hi"}]}),
+        ] {
+            let bytes = serde_json::to_vec(&ok_extra).unwrap();
+            assert!(
+                policy
+                    .validate_request_for_endpoint(
+                        Some("generativelanguage.googleapis.com"),
+                        Some("/v1beta/openai/chat/completions"),
+                        &bytes,
+                    )
+                    .is_ok()
+            );
+            assert!(request_is_pure_single_user_turn(&ok_extra));
+        }
+    }
+
+    #[test]
+    fn test_r2_h3_and_opus_m5_percent_path_decoding_tuned_models_and_strict_google_generic() {
+        let policy = PolicyPreset::FrontierHigh.to_policy();
+
+        // 1. Defense-in-depth percent-decoding in `normalize_target_path` / `extract_request_model_and_effort_for_endpoint`.
+        assert_eq!(normalize_target_path("/v1/%72esponses").unwrap(), "/v1/responses");
+        assert_eq!(
+            normalize_target_path("/v1beta/%6dodels/gemini-4-neon%3AgenerateContent").unwrap(),
+            "/v1beta/models/gemini-4-neon:generatecontent"
+        );
+
+        // Encoded `/v1/%72esponses` still routes to `OpenAiResponses` (so `reasoning_effort`-only FAILS!).
+        let re_only = br#"{"model":"gpt-6.2-astra","reasoning_effort":"high"}"#;
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("api.openai.com"),
+                    Some("/v1/%72esponses"),
+                    re_only,
+                )
+                .is_err()
+        );
+
+        // Encoded `/v1beta/%6dodels/gemini-2.5-flash:generateContent` or `...%3AgenerateContent`
+        // catches URL-vs-body model mismatch even if called directly without http.rs!
+        let body_neon_tc = br#"{"model":"gemini-4-neon","generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+        for encoded_mismatch in [
+            "/v1beta/%6dodels/gemini-2.5-flash:generateContent",
+            "/v1beta/models/gemini-2.5-flash%3AgenerateContent",
+        ] {
+            let err = policy
+                .validate_request_for_endpoint(
+                    Some("generativelanguage.googleapis.com"),
+                    Some(encoded_mismatch),
+                    body_neon_tc,
+                )
+                .expect_err(&format!("expected mismatch rejection for {encoded_mismatch}"));
+            assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+        }
+
+        // Malformed `%`, decoded control/non-ASCII bytes, and decoded `/`, `\`, `;`, `?`, `#`, `.`, `%` MUST fail closed!
+        for bad_path in [
+            "/v1/responses%2",
+            "/v1/responses%ZZ",
+            "/v1/%00responses",
+            "/v1/%20responses",
+            "/v1/%7fresponses",
+            "/v1/%80responses",
+            "/v1%2fresponses",
+            "/v1%5cresponses",
+            "/v1/responses%3bfoo=1",
+            "/v1/responses%3fx=1",
+            "/v1/responses%23frag",
+            "/v1/%2e%2e/responses",
+            "/v1/%252e/responses",
+            "/v1/responses#frag",
+            "/v1//responses",
+            "/v1/../responses",
+            "",
+        ] {
+            assert!(
+                normalize_target_path(bad_path).is_err(),
+                "normalize_target_path must fail closed for {bad_path:?}"
+            );
+            let err = policy
+                .validate_request_for_endpoint(
+                    Some("api.openai.com"),
+                    Some(bad_path),
+                    br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#,
+                )
+                .expect_err(&format!("validate_request must fail closed for bad target {bad_path:?}"));
+            assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+        }
+
+        // 2. Strict `GoogleGeneric` URL path binding: reject `/tunedModels/`, duplicate `/models/`,
+        //    non-matching versions/RPCs, and NEVER fall back to JSON body `model`!
+        let bad_google_paths = [
+            "/v1beta/tunedModels/my-tuned-model:generateContent",
+            "/v1beta/TUNEDMODELS/my-tuned-model:streamGenerateContent",
+            "/v1beta/tunedModels/foo/models/gemini-4-neon:generateContent",
+            "/v1beta/tunedModels/foo/openai/chat/completions",
+            "/v1beta/models/gemini-4-neon/models/gemini-2.5-flash:generateContent",
+            "/v1beta/models/gemini-4-neon:batchGenerateContent",
+            "/v1beta/models/gemini-4-neon:countTokens",
+            "/v1beta/models/gemini-4-neon",
+            "/v1beta/models/:generateContent",
+            "/v1beta/models/gemini-4-neon:generateContent:extra",
+            "/v1beta/models/gemini-4-neon:generateContent/",
+            "/v1beta/cachedContents",
+            "/v2/models/gemini-4-neon:generateContent",
+            "/v1beta/MODELS/gemini-4-neon:generateContent",
+            "/v1beta/models/gemini-4-neon:GENERATECONTENT",
+            "/models/gemini-4-neon:generateContent",
+        ];
+        for bad_path in bad_google_paths {
+            let err = policy
+                .validate_request_for_endpoint(
+                    Some("generativelanguage.googleapis.com"),
+                    Some(bad_path),
+                    body_neon_tc,
+                )
+                .expect_err(&format!(
+                    "GoogleGeneric must reject non-conforming path {bad_path:?} without falling back to body model"
+                ));
+            assert!(
+                err.to_string().contains("POLICY_REJECTED"),
+                "unexpected error for {bad_path:?}: {err:#}"
+            );
+        }
+
+        // Valid `GoogleGeneric` paths across v1 / v1alpha / v1beta + generateContent / streamGenerateContent PASS!
+        for ok_path in [
+            "/v1/models/gemini-4-neon:generateContent",
+            "/v1alpha/models/gemini-4-neon:streamGenerateContent?alt=sse",
+            "/v1beta/models/gemini-4-neon:generateContent",
+            "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+        ] {
+            assert!(
+                policy
+                    .validate_request_for_endpoint(
+                        Some("generativelanguage.googleapis.com"),
+                        Some(ok_path),
+                        body_neon_tc,
+                    )
+                    .is_ok(),
+                "expected valid GoogleGeneric path {ok_path:?} to pass"
+            );
+        }
+    }
+
+    #[test]
+    fn test_r2_h4_opus_l8_l9_http_200_sse_multiline_errors_provider_states_and_fail_closed_extract() {
+        let policy = PolicyPreset::FrontierHigh.to_policy();
+        let codex_req = policy
+            .validate_request(br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#)
+            .unwrap();
+        let claude_req = policy
+            .validate_request(br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#)
+            .unwrap();
+        let gemini_req = policy
+            .validate_request(br#"{"model":"gemini-4-neon","generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}"#)
+            .unwrap();
+
+        // 1. Multi-line SSE event assembly catches split JSON errors AND effort downgrades,
+        //    while accepting legitimate multi-line JSON responses!
+        let multiline_ok = concat!(
+            "data: {\n",
+            "data:   \"type\": \"response.completed\",\n",
+            "data:   \"response\": {\n",
+            "data:     \"model\": \"gpt-6.2-astra\",\n",
+            "data:     \"status\": \"completed\",\n",
+            "data:     \"reasoning\": {\"effort\": \"high\"}\n",
+            "data:   }\n",
+            "data: }\n\n"
+        );
+        let ok = policy
+            .validate_response_with_status(&codex_req, Some("HTTP/1.1 200 OK"), multiline_ok.as_bytes(), None)
+            .expect("valid multi-line SSE JSON must pass");
+        assert_eq!(ok.canonical_model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(ok.echoed_effort, Some(ReasoningEffort::High));
+
+        let multiline_err = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\n",
+            "data: {\n",
+            "data:   \"type\": \"error\",\n",
+            "data:   \"error\": {\"message\": \"overloaded\"}\n",
+            "data: }\n\n"
+        );
+        assert!(extract_response_model_and_effort(multiline_err.as_bytes()).has_error_or_incomplete);
+        assert!(
+            policy
+                .validate_response_with_status(&claude_req, Some("HTTP/1.1 200 OK"), multiline_err.as_bytes(), None)
+                .is_err()
+        );
+
+        let multiline_downgrade = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "data: {\n",
+            "data:   \"type\": \"response.completed\",\n",
+            "data:   \"response\": {\n",
+            "data:     \"model\": \"gpt-6.2-astra\",\n",
+            "data:     \"status\": \"completed\",\n",
+            "data:     \"reasoning\": {\"effort\": \"low\"}\n",
+            "data:   }\n",
+            "data: }\n"
+        );
+        assert!(
+            policy
+                .validate_response_with_status(&codex_req, Some("HTTP/1.1 200 OK"), multiline_downgrade.as_bytes(), None)
+                .is_err()
+        );
+
+        // 2. SSE `event: error` / `response.failed` / `response.incomplete` flagged immediately even if
+        //    `data:` is non-JSON, empty, or omits `"type"`/`"error"`.
+        for bad_ev_sse in [
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\nevent: error\ndata: upstream died\n\n",
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\nevent: error\ndata: {\"message\":\"overloaded\"}\n\n",
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\nevent: response.failed\ndata:\n\n",
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\nevent: RESPONSE.INCOMPLETE\ndata: {}\n\n",
+            // Unparseable non-empty `data:` (without `[DONE]`) MUST flag error instead of silently ignoring!
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\ndata: {\"truncated\": true\n\n",
+        ] {
+            let info = extract_response_model_and_effort(bad_ev_sse.as_bytes());
+            assert!(
+                info.has_error_or_incomplete && info.error_reason.is_some(),
+                "expected error detection for SSE: {bad_ev_sse:?}"
+            );
+            assert!(
+                policy
+                    .validate_response_with_status(&claude_req, Some("HTTP/1.1 200 OK"), bad_ev_sse.as_bytes(), None)
+                    .is_err(),
+                "expected POLICY_REJECTED for SSE: {bad_ev_sse:?}"
+            );
+        }
+
+        // 3. OpenAI Responses `queued` / `in_progress` rejected unless completed by a subsequent `response.completed`.
+        for incomplete_openai in [
+            br#"{"model":"gpt-6.2-astra","status":"queued","reasoning":{"effort":"high"}}"#.as_slice(),
+            br#"{"model":"gpt-6.2-astra","status":"in_progress","reasoning":{"effort":"high"}}"#.as_slice(),
+            b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            b"data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+        ] {
+            assert!(extract_response_model_and_effort(incomplete_openai).has_error_or_incomplete);
+            assert!(
+                policy
+                    .validate_response_with_status(&codex_req, Some("HTTP/1.1 200 OK"), incomplete_openai, None)
+                    .is_err()
+            );
+        }
+        // Normal streaming OpenAI Responses (`in_progress` followed by `response.completed` `completed`) MUST pass!
+        let healthy_stream = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert!(!extract_response_model_and_effort(healthy_stream.as_bytes()).has_error_or_incomplete);
+        assert!(
+            policy
+                .validate_response_with_status(&codex_req, Some("HTTP/1.1 200 OK"), healthy_stream.as_bytes(), None)
+                .is_ok()
+        );
+
+        // 4. Google `promptFeedback.blockReason` and `candidates[*].finishReason`.
+        for bad_google in [
+            br#"{"modelVersion":"gemini-4-neon","promptFeedback":{"blockReason":"SAFETY"}}"#.as_slice(),
+            br#"{"modelVersion":"gemini-4-neon","prompt_feedback":{"block_reason":"PROHIBITED_CONTENT"}}"#,
+            br#"{"response":{"modelVersion":"gemini-4-neon","promptFeedback":{"blockReason":"OTHER"}}}"#,
+            br#"{"response":{"modelVersion":"gemini-4-neon","prompt_feedback":{"block_reason":"BLOCKLIST"}}}"#,
+            br#"{"modelVersion":"gemini-4-neon","candidates":[{"finishReason":"MAX_TOKENS"}]}"#,
+            br#"{"modelVersion":"gemini-4-neon","candidates":[{"finish_reason":"SAFETY"}]}"#,
+            br#"{"response":{"modelVersion":"gemini-4-neon","candidates":[{"finishReason":"STOP"},{"finishReason":"RECITATION"}]}}"#,
+            br#"{"response":{"modelVersion":"gemini-4-neon","candidates":[{"finish_reason":"MALFORMED_FUNCTION_CALL"}]}}"#,
+        ] {
+            assert!(
+                extract_response_model_and_effort(bad_google).has_error_or_incomplete,
+                "expected Google error detection for {}",
+                String::from_utf8_lossy(bad_google)
+            );
+            assert!(
+                policy
+                    .validate_response_with_status(&gemini_req, Some("HTTP/1.1 200 OK"), bad_google, None)
+                    .is_err()
+            );
+        }
+        for ok_google in [
+            br#"{"modelVersion":"gemini-4-neon","promptFeedback":{"blockReason":"BLOCK_REASON_UNSPECIFIED"},"candidates":[{"finishReason":"STOP"}]}"#.as_slice(),
+            br#"{"response":{"modelVersion":"gemini-4-neon","candidates":[{"finish_reason":"FINISH_REASON_UNSPECIFIED"},{"finishReason":null}]}}"#,
+        ] {
+            assert!(!extract_response_model_and_effort(ok_google).has_error_or_incomplete);
+            assert!(
+                policy
+                    .validate_response_with_status(&gemini_req, Some("HTTP/1.1 200 OK"), ok_google, None)
+                    .is_ok()
+            );
+        }
+
+        // 5. Anthropic `stop_reason` truncation / refusal / context-window overflow.
+        for bad_anth in [
+            br#"{"model":"claude-opus-5-5","stop_reason":"max_tokens"}"#.as_slice(),
+            br#"{"model":"claude-opus-5-5","stop_reason":"refusal"}"#,
+            br#"{"model":"claude-opus-5-5","stop_reason":"model_context_window_exceeded"}"#,
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n",
+            br#"{"type":"message_start","message":{"model":"claude-opus-5-5","stop_reason":"max_tokens"}}"#,
+        ] {
+            assert!(extract_response_model_and_effort(bad_anth).has_error_or_incomplete);
+            assert!(
+                policy
+                    .validate_response_with_status(&claude_req, Some("HTTP/1.1 200 OK"), bad_anth, None)
+                    .is_err()
+            );
+        }
+        for ok_anth in [
+            br#"{"model":"claude-opus-5-5","stop_reason":"end_turn"}"#.as_slice(),
+            br#"{"model":"claude-opus-5-5","stop_reason":"tool_use"}"#,
+            br#"{"model":"claude-opus-5-5","stop_reason":"stop_sequence"}"#,
+        ] {
+            assert!(!extract_response_model_and_effort(ok_anth).has_error_or_incomplete);
+            assert!(
+                policy
+                    .validate_response_with_status(&claude_req, Some("HTTP/1.1 200 OK"), ok_anth, None)
+                    .is_ok()
+            );
+        }
+
+        // 6. OpenAI Chat Completions `choices[*].finish_reason` and `choices[*].message.refusal`.
+        for bad_chat in [
+            br#"{"model":"gpt-6.2-astra","choices":[{"finish_reason":"length","message":{"content":"partial","refusal":null}}]}"#.as_slice(),
+            br#"{"model":"gpt-6.2-astra","choices":[{"finish_reason":"content_filter","message":{"content":""}}]}"#,
+            br#"{"model":"gpt-6.2-astra","choices":[{"finish_reason":"stop","message":{"content":null,"refusal":"I cannot help with that."}}]}"#,
+            br#"{"model":"gpt-6.2-astra","choices":[{"finish_reason":null,"delta":{"refusal":"Sorry"}}]}"#,
+        ] {
+            assert!(extract_response_model_and_effort(bad_chat).has_error_or_incomplete);
+            assert!(
+                policy
+                    .validate_response_with_status(&codex_req, Some("HTTP/1.1 200 OK"), bad_chat, None)
+                    .is_err()
+            );
+        }
+        let ok_chat = br#"{"model":"gpt-6.2-astra","choices":[{"finish_reason":"stop","message":{"content":"done","refusal":null}}]}"#;
+        assert!(!extract_response_model_and_effort(ok_chat).has_error_or_incomplete);
+        assert!(
+            policy
+                .validate_response_with_status(&codex_req, Some("HTTP/1.1 200 OK"), ok_chat, None)
+                .is_ok()
+        );
+
+        // 7. `extract_response_model_and_effort` fails closed on `Err` (duplicate keys / invalid echoed effort).
+        for err_body in [
+            br#"{"model":"gpt-5-mini","model":"gpt-6.2-astra"}"#.as_slice(),
+            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"bogus_tier"}}"#,
+        ] {
+            let info = extract_response_model_and_effort(err_body);
+            assert!(
+                info.has_error_or_incomplete && info.error_reason.is_some(),
+                "extract_response_model_and_effort must fail closed on Err for {}",
+                String::from_utf8_lossy(err_body)
+            );
+        }
+    }
+
+    #[test]
+    fn test_r2_m6_cloudcode_claude_scoping_and_numeric_thinking_level_100() {
+        let policy = PolicyPreset::FrontierHigh.to_policy();
+
+        // 1. Real Antigravity CLI `agy --model claude-opus-5-5 --reasoning-effort high` payload MUST PASS!
+        let real_agy_claude = br#"{"model":"claude-opus-5-5-high","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}}}}"#;
+        let ok = policy
+            .validate_request_for_endpoint(
+                Some("daily-cloudcode-pa.googleapis.com"),
+                Some("/v1internal:streamGenerateContent?alt=sse"),
+                real_agy_claude,
+            )
+            .expect("real agy claude-opus-5-5-high with thinkingLevel=HIGH must pass");
+        assert_eq!(ok.canonical_model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(ok.effective_effort, Some(ReasoningEffort::High));
+
+        // 2. `claude-opus-5-5-high` WITHOUT `thinkingConfig` on CloudCode MUST FAIL!
+        let claude_suffix_only = br#"{"model":"claude-opus-5-5-high","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}"#;
+        let suffix_info = extract_request_model_and_effort_for_endpoint(
+            Some("daily-cloudcode-pa.googleapis.com"),
+            Some("/v1internal:streamGenerateContent?alt=sse"),
+            claude_suffix_only,
+        )
+        .unwrap();
+        assert_eq!(suffix_info.effective_effort, None);
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("daily-cloudcode-pa.googleapis.com"),
+                    Some("/v1internal:streamGenerateContent?alt=sse"),
+                    claude_suffix_only,
+                )
+                .is_err()
+        );
+
+        // Decoy Anthropic `thinking` / `output_config` WITHOUT `thinkingConfig` on CloudCode MUST FAIL!
+        let decoy_anth_on_cc = br#"{"model":"claude-opus-5-5-high","thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"request":{"contents":[]}}"#;
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("daily-cloudcode-pa.googleapis.com"),
+                    Some("/v1internal:streamGenerateContent?alt=sse"),
+                    decoy_anth_on_cc,
+                )
+                .is_err()
+        );
+
+        // 3. Conflicting Anthropic downgrade signals on CloudCode `claude-*` (top-level or `/request`) MUST FAIL!
+        for conflicting_cc_claude in [
+            br#"{"model":"claude-opus-5-5-high","thinking":{"type":"disabled"},"request":{"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}"#.as_slice(),
+            br#"{"model":"claude-opus-5-5-high","request":{"thinking":{"type":"disabled"},"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}"#,
+            br#"{"model":"claude-opus-5-5-high","output_config":{"effort":"low"},"request":{"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}"#,
+            br#"{"model":"claude-opus-5-5-high","request":{"output_config":{"effort":"low"},"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}"#,
+            br#"{"model":"claude-opus-5-5-high","request":{"thinking":{"type":"enabled","budget_tokens":1024},"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}"#,
+        ] {
+            let err = policy
+                .validate_request_for_endpoint(
+                    Some("daily-cloudcode-pa.googleapis.com"),
+                    Some("/v1internal:streamGenerateContent?alt=sse"),
+                    conflicting_cc_claude,
+                )
+                .expect_err(&format!(
+                    "expected Anthropic downgrade check to catch {}",
+                    String::from_utf8_lossy(conflicting_cc_claude)
+                ));
+            assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+        }
+
+        // 4. Numeric `thinkingLevel: 100` (`XHigh`) allowed ONLY on `GoogleCloudCode` + `gemini-*`!
+        let agy_gemini_100 = br#"{"model":"gemini-4-neon-xhigh","request":{"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":100}}}}"#;
+        let ok_100 = policy
+            .validate_request_for_endpoint(
+                Some("daily-cloudcode-pa.googleapis.com"),
+                Some("/v1internal:streamGenerateContent?alt=sse"),
+                agy_gemini_100,
+            )
+            .expect("CloudCode gemini-* with thinkingLevel: 100 must pass as XHigh");
+        assert_eq!(ok_100.effective_effort, Some(ReasoningEffort::XHigh));
+
+        // Rejected on `GoogleCloudCode` + `claude-*`!
+        let agy_claude_100 = br#"{"model":"claude-opus-5-5-xhigh","request":{"generationConfig":{"thinkingConfig":{"thinkingLevel":100}}}}"#;
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("daily-cloudcode-pa.googleapis.com"),
+                    Some("/v1internal:streamGenerateContent?alt=sse"),
+                    agy_claude_100,
+                )
+                .is_err()
+        );
+
+        // Rejected on `GoogleGeneric` (`generativelanguage.googleapis.com`) even for `gemini-*`!
+        let gen_gemini_100 = br#"{"model":"gemini-4-neon","generationConfig":{"thinkingConfig":{"thinkingLevel":100}}}"#;
+        assert!(
+            policy
+                .validate_request_for_endpoint(
+                    Some("generativelanguage.googleapis.com"),
+                    Some("/v1beta/models/gemini-4-neon:generateContent"),
+                    gen_gemini_100,
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_r2_m7_turn1_response_append_background_and_compaction_encrypted_content() {
+        // 1. `"type": "response.append"` rejected in warmup shape AND on Turn 1, allowed on Turn 2+.
+        for append_req in [
+            serde_json::json!({"type":"response.append","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"generate":false,"input":[]}),
+            serde_json::json!({"type":"RESPONSE.APPEND","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":[{"role":"user","content":"hi"}]}),
+            serde_json::json!({"request":{"type":"response.append"},"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":[{"role":"user","content":"hi"}]}),
+        ] {
+            assert!(
+                !is_codex_ws_warmup_request(&append_req),
+                "response.append must never match warmup shape: {append_req}"
+            );
+            let err = validate_request_anti_forcing(
+                "chatgpt.com",
+                "/backend-api/codex/responses",
+                &append_req,
+                true,
+                false,
+            )
+            .expect_err(&format!("Turn-1 response.append must be rejected: {append_req}"));
+            assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+        }
+        let turn2_append = serde_json::json!({
+            "type": "response.append",
+            "model": "gpt-6.2-astra",
+            "reasoning": {"effort": "high"},
+            "input": [{"role": "user", "content": "follow-up"}]
+        });
+        assert!(
+            validate_request_anti_forcing(
+                "chatgpt.com",
+                "/backend-api/codex/responses",
+                &turn2_append,
+                false,
+                false,
+            )
+            .is_ok()
+        );
+
+        // 2. `"background": true` (and non-bool/non-null) rejected on ALL turns, pure single turn, and warmup!
+        for bg_req in [
+            serde_json::json!({"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"background":true,"input":"hi"}),
+            serde_json::json!({"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"request":{"background":true},"input":"hi"}),
+            serde_json::json!({"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"background":"true","input":"hi"}),
+            serde_json::json!({"model":"gpt-6.2-astra","generate":false,"background":true,"input":[]}),
+        ] {
+            assert!(!is_codex_ws_warmup_request(&bg_req));
+            assert!(!request_is_pure_single_user_turn(&bg_req));
+            for is_first_turn in [true, false] {
+                let err = validate_request_anti_forcing(
+                    "api.openai.com",
+                    "/v1/responses",
+                    &bg_req,
+                    is_first_turn,
+                    false,
+                )
+                .expect_err(&format!(
+                    "background=true must be rejected (turn1={is_first_turn}): {bg_req}"
+                ));
+                assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+            }
+        }
+        let bg_false = serde_json::json!({
+            "model": "gpt-6.2-astra",
+            "reasoning": {"effort": "high"},
+            "background": false,
+            "input": "hi"
+        });
+        assert!(request_is_pure_single_user_turn(&bg_false));
+        assert!(
+            validate_request_anti_forcing("api.openai.com", "/v1/responses", &bg_false, true, false)
+                .is_ok()
+        );
+
+        // 3. Unconditionally reject `"compaction"`, `"compaction_summary"`, and non-`"reasoning"`
+        //    items carrying non-null `"encrypted_content"` on ALL turns!
+        assert!(is_disallowed_trailing_input_type("compaction"));
+        assert!(is_disallowed_trailing_input_type("compaction_summary"));
+        for bad_item in [
+            serde_json::json!({"type": "compaction", "encrypted_content": "gAAAAABopaque"}),
+            serde_json::json!({"type": "COMPACTION", "summary": "hidden"}),
+            serde_json::json!({"type": "compaction_summary", "encrypted_content": "gAAAAABopaque"}),
+            serde_json::json!({"type": "message", "role": "user", "content": "hi", "encrypted_content": "gAAAAABopaque"}),
+            serde_json::json!({"role": "assistant", "content": "ok", "encrypted_content": "gAAAAABopaque"}),
+            serde_json::json!({"type": "function_call_output", "call_id": "c1", "output": "ok", "encrypted_content": "gAAAAABopaque"}),
+        ] {
+            for is_first_turn in [true, false] {
+                let req = serde_json::json!({
+                    "model": "gpt-6.2-astra",
+                    "reasoning": {"effort": "high"},
+                    "input": [
+                        {"role": "user", "content": "hi"},
+                        bad_item.clone(),
+                        {"role": "user", "content": "continue"}
+                    ]
+                });
+                let err = validate_request_anti_forcing(
+                    "api.openai.com",
+                    "/v1/responses",
+                    &req,
+                    is_first_turn,
+                    false,
+                )
+                .expect_err(&format!(
+                    "expected compaction/encrypted_content rejection (turn1={is_first_turn}): {bad_item}"
+                ));
+                assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+            }
+        }
+
+        // Turn-2+ non-trailing `"reasoning"` item WITH `"encrypted_content"` STILL PASSES (real Codex multi-turn)!
+        let valid_turn2_reasoning = serde_json::json!({
+            "model": "gpt-6.2-astra",
+            "reasoning": {"effort": "high"},
+            "input": [
+                {"role": "user", "content": "hi"},
+                {"type": "reasoning", "summary": [{"text": "thought"}], "encrypted_content": "gAAAAABreal_reasoning"},
+                {"role": "assistant", "content": "answer"},
+                {"role": "user", "content": "next"}
+            ]
+        });
+        assert!(
+            validate_request_anti_forcing(
+                "chatgpt.com",
+                "/backend-api/codex/responses",
+                &valid_turn2_reasoning,
+                false,
+                false,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_r2_m8_effort_only_policy_empty_non_json_and_unrequested_model_swap() {
+        let effort_only = ModelPolicy {
+            allowed_models: Vec::new(),
+            min_reasoning_effort: Some(ReasoningEffort::High),
+            allow_output_forcing: false,
+        };
+        let req_info_with_model = effort_only
+            .validate_request(br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#)
+            .unwrap();
+        let req_info_no_model = ExtractedRequestPolicyInfo {
+            raw_model: None,
+            canonical_model: None,
+            effective_effort: Some(ReasoningEffort::High),
+            effort_signals: vec![("reasoning.effort".into(), ReasoningEffort::High)],
+        };
+
+        // 1. Empty / non-JSON / scalar / empty-array / DONE-only HTTP 200 responses MUST fail closed!
+        for empty_or_non_json in [
+            b"".as_slice(),
+            b"   \r\n  ",
+            b"OK",
+            b"<html><body>200 OK</body></html>",
+            b"[]",
+            b"null",
+            b"123",
+            b"\"hello\"",
+            b"data: [DONE]\n\n",
+            b": keep-alive\n\n",
+        ] {
+            for (req_info, hint) in [
+                (&req_info_with_model, None),
+                (&req_info_with_model, Some("gpt-6.2-astra")),
+                (&req_info_no_model, None),
+            ] {
+                let err = effort_only
+                    .validate_response_with_status(
+                        req_info,
+                        Some("HTTP/1.1 200 OK"),
+                        empty_or_non_json,
+                        hint,
+                    )
+                    .expect_err(&format!(
+                        "effort-only policy must reject empty/non-JSON body {:?} (hint={hint:?})",
+                        String::from_utf8_lossy(empty_or_non_json)
+                    ));
+                assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+            }
+        }
+
+        // 2. Even when `req_info.canonical_model` is `None`, mid-stream model swaps and malformed
+        //    models MUST fail closed!
+        let mid_stream_swap = concat!(
+            "{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+            "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5-mini\",\"reasoning\":{\"effort\":\"high\"}}}\n"
+        );
+        let err = effort_only
+            .validate_response_with_status(
+                &req_info_no_model,
+                Some("HTTP/1.1 200 OK"),
+                mid_stream_swap.as_bytes(),
+                None,
+            )
+            .expect_err("effort-only policy with req_info.canonical_model=None must reject mid-stream swap");
+        assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+
+        let malformed_model = br#"{"model":"models/","reasoning":{"effort":"high"}}"#;
+        let err = effort_only
+            .validate_response_with_status(
+                &req_info_no_model,
+                Some("HTTP/1.1 200 OK"),
+                malformed_model,
+                None,
+            )
+            .expect_err("malformed response model canonicalizing to empty must be rejected");
+        assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
+
+        // Consistent snapshot variants across stream with `req_info.canonical_model == None` PASS!
+        let consistent_stream = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"message\":{\"model\":\"claude-opus-5-5-20261101\"}}\n\n"
+        );
+        assert!(
+            effort_only
+                .validate_response_with_status(
+                    &req_info_no_model,
+                    Some("HTTP/1.1 200 OK"),
+                    consistent_stream.as_bytes(),
+                    None,
+                )
+                .is_ok()
+        );
     }
 }
