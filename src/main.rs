@@ -46,14 +46,14 @@ use tracing::warn;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use noldor::{
-    agy_proxy::{AgyLoopbackProxy, DEFAULT_AGY_UPSTREAM_HOST},
+    agy_proxy::{AgyLoopbackProxy, CredentialHeadRecorder, DEFAULT_AGY_UPSTREAM_HOST},
     http::{
-        HttpRequestReadError, SplitRequest, TypedSecretSlice,
+        HttpRequestReadError, SplitRequest, TypedSecretSlice, extract_secret_response_headers_raw,
         is_body_mirrored_or_low_entropy_masked_header, is_secret_request_header,
         parse_and_split_http_request, read_http_request_with_expect, scan_for_typed_secret_leaks,
         zstd_decode_bounded,
     },
-    jwt_nullifier::TaskNullifierRegistry,
+    jwt_nullifier::{TaskNullifierRegistry, registry_sidecar_lock_path},
     policy::{
         ModelPolicy, PolicyPreset, ReasoningEffort, canonical_policy_hash_sha384_hex,
         canonicalize_model_id, host_matches_canonical_model_provider,
@@ -68,7 +68,6 @@ use noldor::{
         is_eligible_primary_generation_route, is_eligible_primary_ws_generation_route,
         is_primary_http_inference, local_request_has_upgrade, local_request_path,
         local_request_wants_close, peak_rss_mb, run_self_bench, run_verifier_connection,
-        scan_pre_send_request_for_own_secrets,
         scan_pre_send_request_for_own_secrets_with_typed_extra,
         scan_turn_for_secret_leaks_with_typed_extra, verify_receipt_policy_with_turn_opts,
     },
@@ -82,14 +81,13 @@ use noldor::{
         AssuranceTier, LOCAL_AUDIT_ARCHIVE_VERSION, LocalAuditArchive, LocalAuditTurnEntry,
         MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES, MAX_AUDIT_ARCHIVE_PLAINTEXT_BYTES,
         MAX_SUMMARY_RECEIPT_FILE_BYTES, RevealedTurnsBundle, SignedSummaryReceipt,
-        create_dir_all_private_durable, decrypt_audit_archive, encrypt_audit_archive,
-        generate_audit_key, generation_bundle_sibling_paths, generation_manifest_and_lock_paths,
+        collect_bundle_protected_paths, create_dir_all_private_durable, decrypt_audit_archive,
+        dir_is_case_sensitive_for_path, encrypt_audit_archive, generate_audit_key,
         is_valid_repo_commit_or_digest, parse_revealed_turns_bundle_bounded,
         paths_refer_to_same_target, persist_summary_and_audit_bundle_atomic,
         read_bounded_regular_file_nofollow, read_verified_generation_bundle,
-        read_verified_summary_receipt, reveal_turns_from_archive, standalone_audit_lock_path,
-        standalone_audit_tx_path, verify_archive_merkle_root, verify_revealed_turns,
-        write_private_file_atomic,
+        read_verified_summary_receipt, reveal_turns_from_archive, verify_archive_merkle_root,
+        verify_revealed_turns, write_private_file_atomic,
     },
     tee::{TeeBackend, TeePolicyPin, compute_tee_key_binding_hex, verify_tee_attestation_pin},
     tls13::RawRecord,
@@ -98,6 +96,12 @@ use noldor::{
         WsMessage, WsStreamDecoder, encode_ws_message, is_codex_ws_turn_request,
         is_websocket_upgrade_request, parse_and_split_ws_upgrade,
     },
+};
+
+#[cfg(test)]
+use noldor::summary::{
+    generation_bundle_sibling_paths, generation_manifest_and_lock_paths, standalone_audit_lock_path,
+    standalone_audit_tx_path,
 };
 
 /// Maximum concurrent Relay daemon connections accepted by `noldor verifier`.
@@ -772,12 +776,6 @@ fn format_model_policy(policy: Option<&ModelPolicy>) -> String {
     }
 }
 
-fn sidecar_lock_path(db_path: &Path) -> PathBuf {
-    let mut os = db_path.as_os_str().to_os_string();
-    os.push(".lock");
-    PathBuf::from(os)
-}
-
 fn validate_distinct_paths(labeled_paths: &[(&str, &Path)]) -> Result<()> {
     for i in 0..labeled_paths.len() {
         let (label_a, path_a) = labeled_paths[i];
@@ -841,7 +839,9 @@ fn validate_verifier_path_config(
                 .unwrap_or_else(|| pubkey_path_for_keyfile_os(key_file)),
         )
     };
-    let lock_path = nullifier_db.map(sidecar_lock_path);
+    // [R12-NS-M2] Derive the exact canonical sidecar lock path shared with `TaskNullifierRegistry`,
+    // rejecting directory-form / trailing-slash DB paths BEFORE creating keypairs or publishing pubkeys.
+    let lock_path = nullifier_db.map(registry_sidecar_lock_path).transpose()?;
 
     // Check pairwise target aliasing across ALL effective paths BEFORE loading, creating, or
     // writing any file — including `key_file` even in `--ephemeral-key` mode so `--pubkey-out`
@@ -870,7 +870,7 @@ fn validate_verifier_pubkey_not_aliasing_registry(
     key_file: &Path,
     nullifier_db: Option<&Path>,
 ) -> Result<()> {
-    let lock_path = nullifier_db.map(sidecar_lock_path);
+    let lock_path = nullifier_db.map(registry_sidecar_lock_path).transpose()?;
     let mut labeled: Vec<(&str, &Path)> = vec![
         ("--key-file", key_file),
         ("--pubkey-out", pub_out_path),
@@ -969,6 +969,7 @@ fn is_generated_relay_output_filename_with_case(
     false
 }
 
+#[cfg(test)]
 fn is_generated_relay_output_filename(file_name: &str, prefix: &str) -> bool {
     is_generated_relay_output_filename_with_case(
         file_name,
@@ -977,7 +978,11 @@ fn is_generated_relay_output_filename(file_name: &str, prefix: &str) -> bool {
     )
 }
 
-fn paths_match_case_insensitive_in_same_dir(a: &Path, b: &Path) -> Result<bool> {
+fn paths_match_case_insensitive_in_same_dir_with_sensitivity(
+    a: &Path,
+    b: &Path,
+    case_sensitive_override: Option<bool>,
+) -> Result<bool> {
     let (Some(name_a), Some(name_b)) = (a.file_name(), b.file_name()) else {
         return Ok(false);
     };
@@ -992,7 +997,20 @@ fn paths_match_case_insensitive_in_same_dir(a: &Path, b: &Path) -> Result<bool> 
     if !paths_refer_to_same_target(parent_a, parent_b)? {
         return Ok(false);
     }
+    // [R12-NS-L3] Gate the case-insensitive fallback on the actual volume case-sensitivity so
+    // case-sensitive APFS volumes on macOS do NOT reject distinct files differing only in case.
+    let is_case_sensitive = case_sensitive_override.unwrap_or_else(|| {
+        dir_is_case_sensitive_for_path(parent_a) && dir_is_case_sensitive_for_path(parent_b)
+    });
+    if is_case_sensitive {
+        return Ok(false);
+    }
     Ok(name_a.to_string_lossy().to_lowercase() == name_b.to_string_lossy().to_lowercase())
+}
+
+#[cfg(test)]
+fn paths_match_case_insensitive_in_same_dir(a: &Path, b: &Path) -> Result<bool> {
+    paths_match_case_insensitive_in_same_dir_with_sensitivity(a, b, Some(false))
 }
 
 fn validate_protected_inputs_against_generated_outputs(
@@ -1000,11 +1018,12 @@ fn validate_protected_inputs_against_generated_outputs(
     prefix: &str,
     protected_inputs: &[(&str, &Path)],
 ) -> Result<()> {
+    let case_insensitive_out = !dir_is_case_sensitive_for_path(out_dir);
     for &(label, input_path) in protected_inputs {
         let Some(fname) = input_path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if !is_generated_relay_output_filename(fname, prefix) {
+        if !is_generated_relay_output_filename_with_case(fname, prefix, case_insensitive_out) {
             continue;
         }
         let parent = input_path
@@ -1024,15 +1043,19 @@ fn validate_protected_inputs_against_generated_outputs(
     Ok(())
 }
 
-fn ensure_not_protected_input_path(
+fn ensure_not_protected_input_path_with_case_override(
     protected_inputs: &[PathBuf],
     dest_path: &Path,
     label: &str,
+    case_sensitive_override: Option<bool>,
 ) -> Result<()> {
     for protected in protected_inputs {
         let same = paths_refer_to_same_target(dest_path, protected)?
-            || (cfg!(any(target_os = "macos", target_os = "windows"))
-                && paths_match_case_insensitive_in_same_dir(dest_path, protected)?);
+            || paths_match_case_insensitive_in_same_dir_with_sensitivity(
+                dest_path,
+                protected,
+                case_sensitive_override,
+            )?;
         if same {
             bail!(
                 "refusing to overwrite protected input path {} when writing {label} ({})",
@@ -1042,6 +1065,14 @@ fn ensure_not_protected_input_path(
         }
     }
     Ok(())
+}
+
+fn ensure_not_protected_input_path(
+    protected_inputs: &[PathBuf],
+    dest_path: &Path,
+    label: &str,
+) -> Result<()> {
+    ensure_not_protected_input_path_with_case_override(protected_inputs, dest_path, label, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2221,13 +2252,20 @@ const MAX_RUN_TRACKED_CREDENTIAL_BYTES: usize = 256 * 1024;
 /// forcing receipt, summary, and child-stream publication to fail closed (`[R11-SC-H1]`).
 const RUN_CREDENTIAL_TRACKER_OVERFLOW_TAG: &str = "secret:run_credential_tracker_overflow";
 
+/// Hard-block audit tag emitted whenever credential capture failed (malformed/partial HTTP head,
+/// unsupported `Expect`, request split failure, AGY proxy head inspection failure, or incomplete
+/// response audit), forcing pre-send, receipt, summary, and child-stream publication to fail
+/// closed (`[R12-SC-H1]`).
+const RUN_CREDENTIAL_CAPTURE_INCOMPLETE_TAG: &str = "secret:run_credential_capture_incomplete";
+
 /// Zeroizing point-in-time snapshot of [`RunCredentialTracker`] so concurrent HTTP/WS receipt,
 /// summary, and pre-send audits never hold the tracker mutex across zstd decompression or scanning
-/// (`[R11-SC-H1]`).
+/// (`[R11-SC-H1 / R12-SC-H1 / R12-SC-H3]`).
 #[derive(Default)]
 struct RunCredentialSnapshot {
     entries: Vec<(String, Zeroizing<Vec<u8>>)>,
     overflowed: bool,
+    incomplete_capture: bool,
 }
 
 impl Drop for RunCredentialSnapshot {
@@ -2254,20 +2292,31 @@ impl RunCredentialSnapshot {
     fn is_overflowed(&self) -> bool {
         self.overflowed
     }
+
+    fn is_incomplete_capture(&self) -> bool {
+        self.incomplete_capture
+    }
+
+    fn is_incomplete(&self) -> bool {
+        self.overflowed || self.incomplete_capture
+    }
 }
 
 /// Bounded, zeroizing per-run collector of typed turn credentials (`(normalized_header_name, raw_bytes)`)
-/// seen across HTTP requests/responses (including refused routes) and WebSocket upgrades/turns
-/// (`[R10-SC-H2 / R11-SC-H1 / R11-SC-H2]`).
+/// seen across HTTP requests/responses (including refused routes and AGY loopback proxy traffic)
+/// and WebSocket upgrades/turns (`[R10-SC-H2 / R11-SC-H1 / R11-SC-H2 / R12-SC-H1 / R12-SC-H4]`).
 ///
 /// If either the distinct-entry cap (`256`) or cumulative byte cap (`256 KiB`) is exceeded,
-/// `overflowed` is latched permanently so receipt, summary, and child-stream publication fail
-/// closed instead of releasing artifacts that may echo untracked opaque credentials.
+/// `overflowed` is latched permanently; if any request/response head fails credential capture or
+/// a malformed/unsupported-expectation request is observed, `incomplete_capture` is latched
+/// permanently. Either latch forces pre-send, receipt, summary, and child-stream publication to
+/// fail closed instead of transmitting or releasing artifacts with incomplete credential history.
 #[derive(Default)]
 struct RunCredentialTracker {
     entries: Vec<(String, Zeroizing<Vec<u8>>)>,
     total_bytes: usize,
     overflowed: bool,
+    incomplete_capture: bool,
 }
 
 impl Drop for RunCredentialTracker {
@@ -2307,6 +2356,10 @@ impl RunCredentialTracker {
             .push((norm_hdr, Zeroizing::new(value.to_vec())));
     }
 
+    fn mark_incomplete_capture(&mut self) {
+        self.incomplete_capture = true;
+    }
+
     fn typed_slices(&self) -> Vec<TypedSecretSlice<'_>> {
         self.entries
             .iter()
@@ -2325,11 +2378,20 @@ impl RunCredentialTracker {
                 .map(|(h, v)| (h.clone(), Zeroizing::new(v.as_slice().to_vec())))
                 .collect(),
             overflowed: self.overflowed,
+            incomplete_capture: self.incomplete_capture,
         }
     }
 
     fn is_overflowed(&self) -> bool {
         self.overflowed
+    }
+
+    fn is_incomplete_capture(&self) -> bool {
+        self.incomplete_capture
+    }
+
+    fn is_incomplete(&self) -> bool {
+        self.overflowed || self.incomplete_capture
     }
 
     fn clear_and_zeroize(&mut self) {
@@ -2362,11 +2424,13 @@ fn merge_typed_secret_slices<'a>(
 }
 
 /// Audits a Verifier-signed receipt before writing using BOTH the current turn's typed credentials
-/// AND the full bounded [`RunCredentialSnapshot`] accumulated across earlier turns (`[R11-SC-H1]`).
+/// AND the full bounded [`RunCredentialSnapshot`] accumulated across earlier turns
+/// (`[R11-SC-H1 / R12-SC-H1]`).
 ///
-/// Fails closed by adding [`RUN_CREDENTIAL_TRACKER_OVERFLOW_TAG`] to `hard_blocks` whenever the
-/// run credential tracker overflowed its bound so earlier opaque credentials can never escape into
-/// later receipts after rotation.
+/// Fails closed by adding [`RUN_CREDENTIAL_TRACKER_OVERFLOW_TAG`] or
+/// [`RUN_CREDENTIAL_CAPTURE_INCOMPLETE_TAG`] to `hard_blocks` whenever the run credential tracker
+/// overflowed its bound or credential capture was incomplete so earlier opaque credentials can
+/// never escape into later receipts.
 fn audit_receipt_response_before_write_with_run_history(
     pii_guard: &PiiGuard,
     receipt: &SignedReceipt,
@@ -2384,12 +2448,20 @@ fn audit_receipt_response_before_write_with_run_history(
     {
         hard_blocks.push(RUN_CREDENTIAL_TRACKER_OVERFLOW_TAG.to_string());
     }
+    if cred_history.is_incomplete_capture()
+        && !hard_blocks
+            .iter()
+            .any(|t| t == RUN_CREDENTIAL_CAPTURE_INCOMPLETE_TAG)
+    {
+        hard_blocks.push(RUN_CREDENTIAL_CAPTURE_INCOMPLETE_TAG.to_string());
+    }
     (hard_blocks, soft_warnings)
 }
 
 /// Scans serialized receipt, metadata, Record 0 template, and decompressed embedded request/response
 /// bodies against current-turn credentials AND the bounded [`RunCredentialSnapshot`] accumulated
-/// across earlier turns, failing closed on tracker overflow (`[R11-SC-H1]`).
+/// across earlier turns, failing closed on tracker overflow or incomplete capture
+/// (`[R11-SC-H1 / R12-SC-H1]`).
 fn scan_turn_for_secret_leaks_with_run_history(
     split: &SplitRequest,
     receipt_json: &[u8],
@@ -2410,6 +2482,12 @@ fn scan_turn_for_secret_leaks_with_run_history(
         report
             .leaks
             .push(RUN_CREDENTIAL_TRACKER_OVERFLOW_TAG.to_string());
+    }
+    if cred_history.is_incomplete_capture() {
+        report.hits = report.hits.saturating_add(1);
+        report
+            .leaks
+            .push(RUN_CREDENTIAL_CAPTURE_INCOMPLETE_TAG.to_string());
     }
     report
 }
@@ -2546,9 +2624,162 @@ fn extract_typed_request_credentials_from_raw_head(
     Ok(extracted)
 }
 
+/// Strictly parses a raw HTTP/1.1 response head block (`HTTP/1.1 200 OK\r\n...\r\n\r\n`, including
+/// interim `1xx` / `101` heads) and extracts all credential/auth response header values via
+/// [`extract_secret_response_headers_raw`] (`[R12-SC-H4]`).
+fn extract_typed_response_credentials_from_raw_head(
+    raw_head: &[u8],
+) -> Result<Vec<(String, Zeroizing<Vec<u8>>)>> {
+    if raw_head.len() < 4 {
+        bail!("raw HTTP response head truncated before header terminator");
+    }
+    let Some(term_pos) = raw_head.windows(4).position(|w| w == b"\r\n\r\n") else {
+        bail!("raw HTTP response head missing CRLFCRLF terminator");
+    };
+    if term_pos + 4 != raw_head.len() {
+        bail!("raw HTTP response head contains trailing bytes after CRLFCRLF terminator");
+    }
+    let head_body = &raw_head[..term_pos];
+    let mut lines: Vec<&[u8]> = Vec::new();
+    let mut start = 0usize;
+    while start <= head_body.len() {
+        if let Some(rel) = head_body[start..].windows(2).position(|w| w == b"\r\n") {
+            lines.push(&head_body[start..start + rel]);
+            start += rel + 2;
+        } else {
+            lines.push(&head_body[start..]);
+            break;
+        }
+    }
+    let Some((&status_line, header_lines)) = lines.split_first() else {
+        bail!("empty HTTP response head");
+    };
+    if status_line.is_empty()
+        || status_line
+            .iter()
+            .any(|&b| b != b'\t' && !(0x20..=0x7e).contains(&b) && b < 0x80)
+    {
+        bail!("malformed HTTP response status line bytes");
+    }
+    if !status_line.starts_with(b"HTTP/") {
+        bail!("malformed HTTP response status line version prefix");
+    }
+    let Some(sp1) = status_line.iter().position(|&b| b == b' ') else {
+        bail!("malformed HTTP response status line missing space");
+    };
+    if sp1 <= 5
+        || status_line.len() < sp1 + 4
+        || !status_line[sp1 + 1..sp1 + 4]
+            .iter()
+            .all(|b| b.is_ascii_digit())
+        || (status_line.len() > sp1 + 4 && status_line[sp1 + 4] != b' ')
+    {
+        bail!("invalid HTTP response status code");
+    }
+
+    let mut raw_headers: Vec<(&str, &[u8])> = Vec::with_capacity(header_lines.len());
+    for &line in header_lines {
+        if line.is_empty() {
+            bail!("unexpected blank line inside HTTP response header block");
+        }
+        if line.contains(&b'\r') || line.contains(&b'\n') {
+            bail!("bare CR or LF inside HTTP response header line");
+        }
+        if matches!(line.first(), Some(b' ' | b'\t')) {
+            bail!("obsolete HTTP response header line folding (obs-fold) rejected");
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            bail!("HTTP response header line missing colon separator");
+        };
+        let name_bytes = &line[..colon];
+        if name_bytes.is_empty() || !name_bytes.iter().all(|&b| is_raw_http_tchar(b)) {
+            bail!("invalid HTTP response header field name token");
+        }
+        let val_bytes = trim_raw_http_ows(&line[colon + 1..]);
+        if val_bytes
+            .iter()
+            .any(|&b| b != b'\t' && !(0x20..=0x7e).contains(&b) && b < 0x80)
+        {
+            bail!("invalid control byte in HTTP response header field value");
+        }
+        let name_str = std::str::from_utf8(name_bytes).context("HTTP response header name UTF-8")?;
+        raw_headers.push((name_str, val_bytes));
+    }
+
+    Ok(extract_secret_response_headers_raw(raw_headers)
+        .into_iter()
+        .map(|(h, v)| (h, Zeroizing::new(v)))
+        .collect())
+}
+
+/// Builds a fail-closed [`CredentialHeadRecorder`] for [`AgyLoopbackProxy`] bound to the run's
+/// shared [`RunCredentialTracker`] and `any_incomplete_response_audit` latch (`[R12-SC-H4]`).
+///
+/// - When `!is_response`: parses client request heads with
+///   [`extract_typed_request_credentials_from_raw_head`] and records all typed credentials BEFORE
+///   routing direct control-plane, OAuth, or relayed traffic.
+/// - When `is_response`: parses upstream response heads with
+///   [`extract_typed_response_credentials_from_raw_head`] and records secret response headers
+///   (`Set-Cookie`, `Authorization`, `Proxy-Authenticate`, `WWW-Authenticate`, `DPoP`, etc.)
+///   BEFORE forwarding downstream.
+/// - On parse failure, tracker overflow, or pre-existing incomplete capture: permanently latches
+///   incomplete capture + `any_incomplete_response_audit` and returns `Err(_)` fail-closed so the
+///   proxy aborts the exchange without transmitting unrecorded traffic.
+fn build_agy_proxy_credential_recorder(
+    run_credentials: Arc<StdMutex<RunCredentialTracker>>,
+    any_incomplete_response_audit: Arc<AtomicBool>,
+) -> CredentialHeadRecorder {
+    Arc::new(move |raw_head: &[u8], is_response: bool| -> Result<()> {
+        let creds_res = if is_response {
+            extract_typed_response_credentials_from_raw_head(raw_head)
+        } else {
+            extract_typed_request_credentials_from_raw_head(raw_head)
+        };
+        let creds = match creds_res {
+            Ok(c) => c,
+            Err(err) => {
+                latch_incomplete_credential_capture_into(
+                    &run_credentials,
+                    &any_incomplete_response_audit,
+                );
+                return Err(err);
+            }
+        };
+        let slices: Vec<TypedSecretSlice<'_>> = creds
+            .iter()
+            .map(|(h, v)| TypedSecretSlice {
+                header_name: h.as_str(),
+                value: v.as_slice(),
+            })
+            .collect();
+        let incomplete = match run_credentials.lock() {
+            Ok(mut g) => {
+                if !slices.is_empty() {
+                    g.record_typed_slices(&slices);
+                }
+                g.is_incomplete()
+            }
+            Err(mut poison) => {
+                let g = poison.get_mut();
+                g.overflowed = true;
+                g.incomplete_capture = true;
+                true
+            }
+        };
+        if incomplete {
+            any_incomplete_response_audit.store(true, Ordering::SeqCst);
+            bail!(
+                "run credential tracker overflowed or incomplete during AGY proxy {} head inspection",
+                if is_response { "response" } else { "request" }
+            );
+        }
+        Ok(())
+    })
+}
+
 /// Outbound WebSocket control-frame pre-send rejection category shared across client Ping/Pong,
-/// client Close reasons, and automatic server-initiated `WsIdleAction::NeedsPong` replies
-/// (`[R10-SC-H3 / R11-SC-M4]`).
+/// client Close reasons, idle server-initiated `WsIdleAction::NeedsPong` replies, and active-turn
+/// automatic Pong replies (`[R10-SC-H3 / R11-SC-M4 / R12-SC-M1]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WsControlPreSendBlock {
     Pii(String),
@@ -2560,8 +2791,9 @@ enum WsControlPreSendBlock {
 
 /// Runs BOTH outbound PII auditing (`PiiGuard::audit_ws_control_payload`) AND pre-send own-secret
 /// scanning (`scan_pre_send_request_for_own_secrets_with_typed_extra`) against upgrade request
-/// credentials, `101` upgrade-response credentials, AND accumulated run credential history
-/// (`[R11-SC-M4]`).
+/// credentials, `101` upgrade-response credentials, AND accumulated run credential history,
+/// failing closed on tracker overflow or incomplete capture EVEN for empty control payloads
+/// (`[R11-SC-M4 / R12-SC-H1 / R12-SC-H3 / R12-SC-M1]`).
 fn check_ws_control_payload_pre_send(
     pii_guard: &PiiGuard,
     split: &SplitRequest,
@@ -2583,10 +2815,10 @@ fn check_ws_control_payload_pre_send(
                 "{payload_label} pre-send secret leak check blocked: {} leak(s): {:?}",
                 scan.hits, scan.leaks
             ),
-            tracker_overflowed: cred_history.is_overflowed(),
+            tracker_overflowed: cred_history.is_incomplete(),
         });
     }
-    if cred_history.is_overflowed() && !payload.is_empty() {
+    if cred_history.is_overflowed() {
         return Err(WsControlPreSendBlock::SecretLeak {
             message: format!(
                 "{payload_label} pre-send secret leak check blocked: run credential tracker overflowed its bounded capacity"
@@ -2594,32 +2826,244 @@ fn check_ws_control_payload_pre_send(
             tracker_overflowed: true,
         });
     }
+    if cred_history.is_incomplete_capture() {
+        return Err(WsControlPreSendBlock::SecretLeak {
+            message: format!(
+                "{payload_label} pre-send secret leak check blocked: run credential capture is incomplete"
+            ),
+            tracker_overflowed: true,
+        });
+    }
     Ok(())
+}
+
+/// Scans an HTTP request or WebSocket upgrade (`split.record0_layout.masked_inner_plaintext` AND
+/// optional `decoded_body`) against current-turn secrets AND historical [`RunCredentialSnapshot`],
+/// failing closed whenever the credential snapshot is overflowed or incomplete
+/// (`[R12-SC-H1 / R12-SC-H2 / R12-SC-H3]`).
+fn scan_request_pre_send_with_run_history(
+    split: &SplitRequest,
+    decoded_body: &[u8],
+    cred_history: &RunCredentialSnapshot,
+) -> SecretScanReport {
+    let history_slices = cred_history.typed_slices();
+    let mut report = scan_pre_send_request_for_own_secrets_with_typed_extra(
+        split,
+        decoded_body,
+        &history_slices,
+    );
+    if cred_history.is_overflowed() {
+        report.hits = report.hits.saturating_add(1);
+        report
+            .leaks
+            .push(RUN_CREDENTIAL_TRACKER_OVERFLOW_TAG.to_string());
+    }
+    if cred_history.is_incomplete_capture() {
+        report.hits = report.hits.saturating_add(1);
+        report
+            .leaks
+            .push(RUN_CREDENTIAL_CAPTURE_INCOMPLETE_TAG.to_string());
+    }
+    report
 }
 
 /// Scans an outgoing WebSocket payload (turn JSON, Ping/Pong control payload, or Close reason)
 /// BEFORE sending upstream against BOTH the upgrade request's own secrets (`split`) AND typed
 /// extra credentials (e.g. `101 Switching Protocols` response secrets + accumulated run credential
-/// history, `[R10-SC-H3 / R11-SC-H1]`).
+/// history, `[R10-SC-H3 / R11-SC-H1 / R12-SC-H2]`).
 fn scan_ws_pre_send_payload_for_own_secrets(
     split: &SplitRequest,
-    payload_label: &str,
+    _payload_label: &str,
     payload: &[u8],
     upgrade_response_secrets: &[TypedSecretSlice<'_>],
 ) -> SecretScanReport {
-    let mut report = scan_pre_send_request_for_own_secrets(split, payload, &[]);
-    if !upgrade_response_secrets.is_empty() && !payload.is_empty() {
-        let extra_leaks =
-            scan_for_typed_secret_leaks(&[(payload_label, payload)], upgrade_response_secrets);
-        report.secrets_checked = report
-            .secrets_checked
-            .saturating_add(upgrade_response_secrets.len());
-        if !extra_leaks.is_empty() {
-            report.hits = report.hits.saturating_add(extra_leaks.len());
-            report.leaks.extend(extra_leaks);
-        }
+    scan_pre_send_request_for_own_secrets_with_typed_extra(split, payload, upgrade_response_secrets)
+}
+
+/// Scans an outgoing WebSocket application turn payload against upgrade request secrets,
+/// `101` upgrade-response secrets, AND historical [`RunCredentialSnapshot`], failing closed when
+/// the credential snapshot is overflowed or incomplete (`[R12-SC-H1 / R12-SC-H3]`).
+fn scan_ws_turn_pre_send_with_run_history(
+    split: &SplitRequest,
+    payload: &[u8],
+    upgrade_response_secrets: &[TypedSecretSlice<'_>],
+    cred_history: &RunCredentialSnapshot,
+) -> SecretScanReport {
+    let history_slices = cred_history.typed_slices();
+    let combined_extra = merge_typed_secret_slices(&[upgrade_response_secrets, &history_slices]);
+    let mut report = scan_ws_pre_send_payload_for_own_secrets(
+        split,
+        "ws_turn_payload",
+        payload,
+        &combined_extra,
+    );
+    if cred_history.is_overflowed() {
+        report.hits = report.hits.saturating_add(1);
+        report
+            .leaks
+            .push(RUN_CREDENTIAL_TRACKER_OVERFLOW_TAG.to_string());
+    }
+    if cred_history.is_incomplete_capture() {
+        report.hits = report.hits.saturating_add(1);
+        report
+            .leaks
+            .push(RUN_CREDENTIAL_CAPTURE_INCOMPLETE_TAG.to_string());
     }
     report
+}
+
+/// Maximum local HTTP/1.1 request head size (16 KiB, matching `noldor::http::MAX_HEADER_BYTES`).
+const LOCAL_RELAY_MAX_HTTP_HEADER_BYTES: usize = 16384;
+
+/// Zeroizing bidirectional stream wrapper that replays an already-read HTTP request head prefix
+/// before delegating subsequent reads (request body) and all writes (`100 Continue`) to `inner`
+/// (`[R12-SC-H1]`).
+struct PrefixedAsyncStream<'a, S> {
+    prefix: Zeroizing<Vec<u8>>,
+    pos: usize,
+    inner: &'a mut S,
+}
+
+impl<'a, S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PrefixedAsyncStream<'a, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let avail = &self.prefix[self.pos..];
+            let n = avail.len().min(buf.remaining());
+            buf.put_slice(&avail[..n]);
+            self.pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<'a, S: AsyncWrite + Unpin> AsyncWrite for PrefixedAsyncStream<'a, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut *self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Reads ONLY an HTTP/1.1 request head (up to `\r\n\r\n`, strictly bounded to
+/// [`LOCAL_RELAY_MAX_HTTP_HEADER_BYTES`] with zero over-read into the body) into caller-owned
+/// `raw_head` so even async cancellation mid-head can detect partial unread credentials
+/// (`[R12-SC-H1]`).
+async fn read_local_http_head_into<R: tokio::io::AsyncRead + Unpin>(
+    r: &mut R,
+    raw_head: &mut Zeroizing<Vec<u8>>,
+    idle_timeout: Option<Duration>,
+) -> std::result::Result<bool, HttpRequestReadError> {
+    use tokio::io::AsyncReadExt as _;
+    raw_head.clear();
+    let mut byte = [0u8; 1];
+    loop {
+        let read_res = match idle_timeout {
+            Some(limit) => match timeout(limit, r.read(&mut byte)).await {
+                Ok(Ok(n)) => Ok(n),
+                Ok(Err(err)) => Err(HttpRequestReadError::Io(err)),
+                Err(_) => Err(HttpRequestReadError::IdleTimeout),
+            },
+            None => r.read(&mut byte).await.map_err(HttpRequestReadError::Io),
+        };
+        let n = read_res?;
+        if n == 0 {
+            if raw_head.is_empty() {
+                return Ok(false);
+            }
+            return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                "EOF before HTTP header terminator"
+            )));
+        }
+        raw_head.push(byte[0]);
+        if raw_head.len() >= 4 && &raw_head[raw_head.len() - 4..] == b"\r\n\r\n" {
+            return Ok(true);
+        }
+        if raw_head.len() >= LOCAL_RELAY_MAX_HTTP_HEADER_BYTES {
+            return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                "HTTP request headers exceed {LOCAL_RELAY_MAX_HTTP_HEADER_BYTES} bytes"
+            )));
+        }
+    }
+}
+
+/// Reads one local HTTP/1.1 request head FIRST, immediately captures its typed credentials into
+/// `tracker` BEFORE sending `100 Continue` or reading the request body, and only then delegates
+/// strict header validation + body reading to [`read_http_request_with_expect`] (`[R12-SC-H1]`).
+///
+/// Guarantees:
+/// - A body timeout, body EOF, or body I/O error NEVER discards credentials from an already-read
+///   head.
+/// - Any partial-head failure, malformed request, unsupported `Expect`, or credential capture /
+///   overflow failure permanently latches BOTH `tracker.incomplete_capture` (or `overflowed`) AND
+///   `any_incomplete`.
+async fn read_and_capture_local_http_request_with_expect<
+    S: tokio::io::AsyncRead + AsyncWrite + Unpin,
+>(
+    stream: &mut S,
+    partial_head: &mut Zeroizing<Vec<u8>>,
+    tracker: &StdMutex<RunCredentialTracker>,
+    any_incomplete: &AtomicBool,
+    idle_read_timeout: Option<Duration>,
+    interim_write_timeout: Option<Duration>,
+) -> std::result::Result<Option<(Vec<u8>, Vec<u8>)>, HttpRequestReadError> {
+    match read_local_http_head_into(stream, partial_head, idle_read_timeout).await {
+        Ok(false) => return Ok(None),
+        Ok(true) => {}
+        Err(err) => {
+            if !partial_head.is_empty()
+                || matches!(
+                    err,
+                    HttpRequestReadError::Malformed(_) | HttpRequestReadError::ExpectationFailed
+                )
+            {
+                latch_incomplete_credential_capture_into(tracker, any_incomplete);
+            }
+            partial_head.zeroize();
+            partial_head.clear();
+            return Err(err);
+        }
+    }
+
+    // Immediately record request credentials from the arrived head BEFORE reading any body bytes!
+    capture_request_head_credentials_into(tracker, any_incomplete, partial_head.as_slice());
+
+    let head_prefix = Zeroizing::new(std::mem::take(&mut **partial_head));
+    let mut prefixed = PrefixedAsyncStream {
+        prefix: head_prefix,
+        pos: 0,
+        inner: stream,
+    };
+    let req_res =
+        read_http_request_with_expect(&mut prefixed, idle_read_timeout, interim_write_timeout)
+            .await;
+    drop(prefixed);
+    if let Err(ref err) = req_res
+        && matches!(
+            err,
+            HttpRequestReadError::Malformed(_) | HttpRequestReadError::ExpectationFailed
+        )
+    {
+        latch_incomplete_credential_capture_into(tracker, any_incomplete);
+    }
+    req_res
 }
 
 /// Fails closed at relay shutdown whenever any streamed response turn failed or was interrupted
@@ -3418,46 +3862,80 @@ fn record_receipt_write_error(ctx: &RelayServerContext, message: &str) {
     }
 }
 
+/// Permanently latches incomplete credential capture into BOTH `tracker` AND `any_incomplete` so
+/// pre-send checks, receipt writing, summary/bundle publication, and child-stream publication ALL
+/// fail closed (`[R12-SC-H1]`).
+fn latch_incomplete_credential_capture_into(
+    tracker: &StdMutex<RunCredentialTracker>,
+    any_incomplete: &AtomicBool,
+) {
+    match tracker.lock() {
+        Ok(mut g) => g.mark_incomplete_capture(),
+        Err(mut poison) => {
+            let g = poison.get_mut();
+            g.overflowed = true;
+            g.incomplete_capture = true;
+        }
+    }
+    any_incomplete.store(true, Ordering::SeqCst);
+}
+
+fn latch_incomplete_credential_capture(ctx: &RelayServerContext) {
+    latch_incomplete_credential_capture_into(
+        &ctx.run_credentials,
+        &ctx.any_incomplete_response_audit,
+    );
+}
+
 /// Records typed turn credentials into `ctx.run_credentials` and returns `true` iff the bounded
-/// tracker is overflowed (latching `ctx.any_incomplete_response_audit` fail-closed on overflow or
-/// mutex poison, `[R11-SC-H1]`).
+/// tracker is overflowed or incomplete (latching `ctx.any_incomplete_response_audit` fail-closed
+/// on overflow, incomplete capture, or mutex poison, `[R11-SC-H1 / R12-SC-H1]`).
 fn record_run_typed_credentials(
     ctx: &RelayServerContext,
     slices: &[TypedSecretSlice<'_>],
 ) -> bool {
-    let overflowed = match ctx.run_credentials.lock() {
+    let incomplete = match ctx.run_credentials.lock() {
         Ok(mut g) => {
             if !slices.is_empty() {
                 g.record_typed_slices(slices);
             }
-            g.is_overflowed()
+            g.is_incomplete()
         }
         Err(mut poison) => {
-            poison.get_mut().overflowed = true;
+            let g = poison.get_mut();
+            g.overflowed = true;
+            g.incomplete_capture = true;
             true
         }
     };
-    if overflowed {
+    if incomplete {
         ctx.any_incomplete_response_audit
             .store(true, Ordering::SeqCst);
     }
-    overflowed
+    incomplete
 }
 
-/// Takes a zeroizing point-in-time snapshot of `ctx.run_credentials` (latching incomplete audit
-/// and returning an overflowed snapshot if the mutex was poisoned, `[R11-SC-H1]`).
+/// Takes a zeroizing point-in-time snapshot of `ctx.run_credentials` (propagating both
+/// `ctx.any_incomplete_response_audit` and tracker overflow/incomplete capture fail-closed so
+/// pre-send, receipt, and summary gates all consult the same latch, `[R11-SC-H1 / R12-SC-H1]`).
 fn snapshot_run_credentials(ctx: &RelayServerContext) -> RunCredentialSnapshot {
-    let snap = match ctx.run_credentials.lock() {
+    let mut snap = match ctx.run_credentials.lock() {
         Ok(g) => g.snapshot(),
         Err(mut poison) => {
-            poison.get_mut().overflowed = true;
+            let g = poison.get_mut();
+            g.overflowed = true;
+            g.incomplete_capture = true;
             RunCredentialSnapshot {
                 entries: Vec::new(),
                 overflowed: true,
+                incomplete_capture: true,
             }
         }
     };
-    if snap.is_overflowed() {
+    if ctx.any_incomplete_response_audit.load(Ordering::SeqCst) {
+        snap.incomplete_capture = true;
+    }
+    if snap.is_incomplete() {
         ctx.any_incomplete_response_audit
             .store(true, Ordering::SeqCst);
     }
@@ -3478,43 +3956,30 @@ fn capture_request_head_credentials_into(
                     value: v.as_slice(),
                 })
                 .collect();
-            let overflowed = match tracker.lock() {
+            let incomplete = match tracker.lock() {
                 Ok(mut g) => {
                     if !slices.is_empty() {
                         g.record_typed_slices(&slices);
                     }
-                    g.is_overflowed()
+                    g.is_incomplete()
                 }
                 Err(mut poison) => {
-                    poison.get_mut().overflowed = true;
+                    let g = poison.get_mut();
+                    g.overflowed = true;
+                    g.incomplete_capture = true;
                     true
                 }
             };
-            if overflowed {
+            if incomplete {
                 any_incomplete.store(true, Ordering::SeqCst);
             }
-            !overflowed
+            !incomplete
         }
         Err(_) => {
-            any_incomplete.store(true, Ordering::SeqCst);
+            latch_incomplete_credential_capture_into(tracker, any_incomplete);
             false
         }
     }
-}
-
-/// Captures typed request credentials from `raw_head` BEFORE any route/origin/upgrade/PII/split
-/// rejection (`[R11-SC-H2]`). If `raw_head` cannot be parsed cleanly or the bounded tracker
-/// overflows, permanently latches `ctx.any_incomplete_response_audit` fail-closed so child output
-/// and subsequent publication cannot release unrecorded credentials.
-fn capture_request_head_credentials_or_latch_incomplete(
-    ctx: &RelayServerContext,
-    raw_head: &[u8],
-) -> bool {
-    capture_request_head_credentials_into(
-        &ctx.run_credentials,
-        &ctx.any_incomplete_response_audit,
-        raw_head,
-    )
 }
 
 fn persist_audit_report_file_with_protected(
@@ -3672,11 +4137,13 @@ impl AuditPersistWorker {
         out_dir: PathBuf,
         protected_input_paths: Arc<Vec<PathBuf>>,
         receipt_write_errors: Arc<StdMutex<BoundedErrorLog>>,
+        out_dir_lock: Arc<OutDirExclusiveLock>,
     ) -> Self {
         Self::spawn_with_capacity(
             out_dir,
             protected_input_paths,
             receipt_write_errors,
+            out_dir_lock,
             AUDIT_PERSIST_QUEUE_CAPACITY,
         )
     }
@@ -3685,7 +4152,27 @@ impl AuditPersistWorker {
         out_dir: PathBuf,
         protected_input_paths: Arc<Vec<PathBuf>>,
         receipt_write_errors: Arc<StdMutex<BoundedErrorLog>>,
+        out_dir_lock: Arc<OutDirExclusiveLock>,
         capacity: usize,
+    ) -> Self {
+        Self::spawn_inner(
+            out_dir,
+            protected_input_paths,
+            receipt_write_errors,
+            out_dir_lock,
+            capacity,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn spawn_inner(
+        out_dir: PathBuf,
+        protected_input_paths: Arc<Vec<PathBuf>>,
+        receipt_write_errors: Arc<StdMutex<BoundedErrorLog>>,
+        out_dir_lock: Arc<OutDirExclusiveLock>,
+        capacity: usize,
+        #[cfg(test)] before_write_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let (tx, mut rx) = mpsc::channel::<AuditPersistJob>(capacity.max(1));
         let persist_errors: Arc<StdMutex<BoundedErrorLog>> =
@@ -3696,7 +4183,19 @@ impl AuditPersistWorker {
             while let Some(job) = rx.recv().await {
                 let out_dir_c = out_dir.clone();
                 let protected_c = protected_input_paths.clone();
+                // [R12-SC-M2] Move a cloned `Arc<OutDirExclusiveLock>` into EVERY `spawn_blocking`
+                // write closure so even if `finish_with_deadline` times out and aborts this async
+                // receiver task, the blocking filesystem write continues holding the directory lock
+                // until completion.
+                let lock_guard = Arc::clone(&out_dir_lock);
+                #[cfg(test)]
+                let hook_c = before_write_hook.clone();
                 let write_res = tokio::task::spawn_blocking(move || {
+                    let _out_dir_lock = lock_guard;
+                    #[cfg(test)]
+                    if let Some(ref hook) = hook_c {
+                        hook();
+                    }
                     persist_daemon_audit_reports_collecting_errors(
                         &out_dir_c,
                         &protected_c,
@@ -4070,7 +4569,7 @@ fn audit_summary_receipt_text_before_write(
 /// Audits a `SignedSummaryReceipt` (including `initial_prompt_text`, `final_output_text`, AND
 /// serialized summary JSON) against `pii_guard` AND the full bounded [`RunCredentialSnapshot`]
 /// accumulated across the run (even when `PiiMode::Off`), failing closed whenever the credential
-/// tracker overflowed its capacity (`[R11-SC-H1]`).
+/// tracker overflowed its capacity or credential capture was incomplete (`[R11-SC-H1 / R12-SC-H1]`).
 fn audit_summary_receipt_before_write_with_run_history(
     pii_guard: &PiiGuard,
     summary_receipt: &SignedSummaryReceipt,
@@ -4079,6 +4578,9 @@ fn audit_summary_receipt_before_write_with_run_history(
     let mut hard_blocks = Vec::new();
     if cred_history.is_overflowed() {
         hard_blocks.push(RUN_CREDENTIAL_TRACKER_OVERFLOW_TAG.to_string());
+    }
+    if cred_history.is_incomplete_capture() {
+        hard_blocks.push(RUN_CREDENTIAL_CAPTURE_INCOMPLETE_TAG.to_string());
     }
     let history_slices = cred_history.typed_slices();
     let has_secrets = history_slices.iter().any(|s| s.value.len() >= 6);
@@ -4216,7 +4718,7 @@ async fn finalize_and_persist_summary_for_conn(ctx: &RelayServerContext, conn_id
         &summary_receipt,
         &cred_snapshot,
     );
-    let summary_tracker_overflowed = cred_snapshot.is_overflowed();
+    let summary_tracker_incomplete = cred_snapshot.is_incomplete();
     drop(cred_snapshot);
     if !summary_pii_blocks.is_empty() {
         let msg = format!(
@@ -4224,7 +4726,9 @@ async fn finalize_and_persist_summary_for_conn(ctx: &RelayServerContext, conn_id
             summary_pii_blocks
         );
         let is_secret_tag = |t: &String| {
-            t.contains("secret:turn_credential:") || t == RUN_CREDENTIAL_TRACKER_OVERFLOW_TAG
+            t.contains("secret:turn_credential:")
+                || t == RUN_CREDENTIAL_TRACKER_OVERFLOW_TAG
+                || t == RUN_CREDENTIAL_CAPTURE_INCOMPLETE_TAG
         };
         if summary_pii_blocks.iter().any(is_secret_tag) {
             record_secret_leak_error(ctx, &msg);
@@ -4232,7 +4736,7 @@ async fn finalize_and_persist_summary_for_conn(ctx: &RelayServerContext, conn_id
         if summary_pii_blocks.iter().any(|t| !is_secret_tag(t)) {
             record_pii_error(ctx, &msg);
         }
-        if summary_tracker_overflowed {
+        if summary_tracker_incomplete {
             ctx.any_incomplete_response_audit
                 .store(true, Ordering::SeqCst);
         }
@@ -4553,8 +5057,7 @@ async fn handle_local_ws_socket(
     let mut split = match split_res {
         Ok(s) => s,
         Err(e) => {
-            ctx.any_incomplete_response_audit
-                .store(true, Ordering::SeqCst);
+            latch_incomplete_credential_capture(&ctx);
             warn!("[relay ws] {peer}: WebSocket upgrade split failed: {e:#}");
             write_json_http_error(
                 &mut local_sock,
@@ -4568,10 +5071,21 @@ async fn handle_local_ws_socket(
     };
     record_run_typed_credentials(&ctx, &split.credential_typed_secret_slices());
 
-    // Pre-send own-secret check on the WS upgrade Record 0 masked header BEFORE dialing Verifier/upstream.
-    let pre_upgrade_scan = scan_pre_send_request_for_own_secrets(&split, &[], &[]);
-    if pre_upgrade_scan.hits > 0 {
+    // [R12-SC-H1 / R12-SC-H2 / R12-SC-H3] Pre-send own-secret check on the WS upgrade Record 0
+    // masked head against BOTH current-turn secrets AND historical `RunCredentialSnapshot`,
+    // failing closed whenever the tracker overflowed or credential capture is incomplete BEFORE
+    // dialing Verifier/upstream.
+    let pre_upgrade_cred_snapshot = snapshot_run_credentials(&ctx);
+    let pre_upgrade_scan =
+        scan_request_pre_send_with_run_history(&split, &[], &pre_upgrade_cred_snapshot);
+    let pre_upgrade_incomplete = pre_upgrade_cred_snapshot.is_incomplete();
+    drop(pre_upgrade_cred_snapshot);
+    if pre_upgrade_scan.hits > 0 || pre_upgrade_incomplete {
         split.secret_bytes.zeroize();
+        if pre_upgrade_incomplete {
+            ctx.any_incomplete_response_audit
+                .store(true, Ordering::SeqCst);
+        }
         let msg = format!(
             "WS upgrade pre-send secret leak check blocked: {} leak(s): {:?}",
             pre_upgrade_scan.hits, pre_upgrade_scan.leaks
@@ -4582,7 +5096,7 @@ async fn handle_local_ws_socket(
             &mut local_sock,
             "403 Forbidden",
             "secret_leak_blocked",
-            "refused to transmit request containing leaked secret header material",
+            "refused to transmit request containing leaked secret header material or incomplete credential tracking",
         )
         .await;
         return;
@@ -4741,43 +5255,58 @@ async fn handle_local_ws_socket(
                         }
                     };
 
-                    // [R10-SC-H3 / R11-SC-H1] Pre-send own-secret scan: refuse BEFORE sending if
-                    // the WS JSON message echoes any secret credential from the upgrade request
-                    // headers, the upstream `101 Switching Protocols` response (e.g. Set-Cookie),
-                    // or any earlier turn in the bounded run credential history.
+                    // [R10-SC-H3 / R11-SC-H1 / R12-SC-H1 / R12-SC-H3] Pre-send own-secret scan:
+                    // refuse BEFORE sending if the WS JSON message echoes any secret credential
+                    // from the upgrade request headers, the upstream `101 Switching Protocols`
+                    // response (e.g. Set-Cookie), or any earlier turn in the bounded run
+                    // credential history, OR if the tracker overflowed / credential capture is
+                    // incomplete!
                     let upgrade_resp_secrets = ws_session.upgrade_response_typed_secret_slices();
                     let pre_ws_cred_snapshot = snapshot_run_credentials(&ctx);
-                    let pre_ws_history_secrets = pre_ws_cred_snapshot.typed_slices();
-                    let pre_ws_combined_extra = merge_typed_secret_slices(&[
-                        &upgrade_resp_secrets,
-                        &pre_ws_history_secrets,
-                    ]);
-                    let pre_ws_scan = scan_ws_pre_send_payload_for_own_secrets(
+                    let pre_ws_scan = scan_ws_turn_pre_send_with_run_history(
                         &split,
-                        "ws_turn_payload",
                         sanitized_str.as_bytes(),
-                        &pre_ws_combined_extra,
+                        &upgrade_resp_secrets,
+                        &pre_ws_cred_snapshot,
                     );
-                    drop(pre_ws_combined_extra);
-                    drop(pre_ws_history_secrets);
+                    let pre_ws_incomplete = pre_ws_cred_snapshot.is_incomplete();
                     drop(pre_ws_cred_snapshot);
                     drop(upgrade_resp_secrets);
-                    if pre_ws_scan.hits > 0 {
+                    if pre_ws_scan.hits > 0 || pre_ws_incomplete {
+                        if pre_ws_incomplete {
+                            ctx.any_incomplete_response_audit
+                                .store(true, Ordering::SeqCst);
+                        }
                         let msg = format!(
                             "WS conn={ws_conn_id} pre-send secret leak check blocked: {} leak(s): {:?}",
                             pre_ws_scan.hits, pre_ws_scan.leaks
                         );
                         record_secret_leak_error(&ctx, &msg);
+                        taint_summary_conn(&ctx, ws_conn_id, &msg);
                         warn!("[relay ws conn={ws_conn_id}] {peer}: {msg}");
-                        let close_msg =
-                            WsMessage::Close(Some(1008), "secret_leak_blocked".to_string());
-                        let _ = ctx
-                            .daemon
-                            .send_ws_control_frame(&mut ws_session, &close_msg)
-                            .await;
+                        if !pre_ws_incomplete {
+                            let close_msg =
+                                WsMessage::Close(Some(1008), "secret_leak_blocked".to_string());
+                            let _ = ctx
+                                .daemon
+                                .send_ws_control_frame(&mut ws_session, &close_msg)
+                                .await;
+                        }
                         send_local_ws_close(&mut local_sock, 1008, "secret_leak_blocked").await;
                         break;
                     }
+
+                    // [R12-SC-M1] Snapshot immutable `101` upgrade-response secrets in a zeroizing
+                    // buffer before borrowing `&mut ws_session` so active-turn (and deferred-idle)
+                    // automatic RFC 6455 Pongs run through the EXACT same
+                    // `check_ws_control_payload_pre_send` guard as idle Pongs & client controls!
+                    let active_turn_upgrade_resp_secrets: Vec<(String, Zeroizing<Vec<u8>>)> =
+                        ws_session
+                            .upgrade_response_typed_secret_slices()
+                            .into_iter()
+                            .map(|s| (s.header_name.to_string(), Zeroizing::new(s.value.to_vec())))
+                            .collect();
+                    let mut active_pong_block_reason: Option<&'static str> = None;
 
                     let ws_active_turn_guard = ActiveTurnGuard::enter_for_conn(&ctx, ws_conn_id);
                     let ws_response_audit_guard = ResponseAuditGuard::enter(&ctx);
@@ -4788,10 +5317,67 @@ async fn handle_local_ws_socket(
                         };
                         let r = ctx
                             .daemon
-                            .execute_ws_turn(&mut ws_session, &sanitized_str, &mut tracked)
+                            .execute_ws_turn_with_pong_guard(
+                                &mut ws_session,
+                                &sanitized_str,
+                                &mut tracked,
+                                |ping_payload| {
+                                    let upgrade_resp_slices: Vec<TypedSecretSlice<'_>> =
+                                        active_turn_upgrade_resp_secrets
+                                            .iter()
+                                            .map(|(h, v)| TypedSecretSlice {
+                                                header_name: h.as_str(),
+                                                value: v.as_slice(),
+                                            })
+                                            .collect();
+                                    let cred_snapshot = snapshot_run_credentials(&ctx);
+                                    let pre_check = check_ws_control_payload_pre_send(
+                                        &ctx.pii_guard,
+                                        &split,
+                                        "ws_active_turn_auto_pong_payload",
+                                        ping_payload,
+                                        &upgrade_resp_slices,
+                                        &cred_snapshot,
+                                    );
+                                    drop(cred_snapshot);
+                                    drop(upgrade_resp_slices);
+                                    match pre_check {
+                                        Ok(()) => Ok(()),
+                                        Err(WsControlPreSendBlock::Pii(err_msg)) => {
+                                            record_pii_error(&ctx, &err_msg);
+                                            taint_summary_conn(&ctx, ws_conn_id, &err_msg);
+                                            warn!(
+                                                "[relay ws conn={ws_conn_id}] {peer}: PII guard refused active-turn automatic WS Pong: {err_msg}"
+                                            );
+                                            active_pong_block_reason = Some("pii_guard_blocked");
+                                            bail!(
+                                                "active-turn automatic WS Pong refused by PII guard: {err_msg}"
+                                            );
+                                        }
+                                        Err(WsControlPreSendBlock::SecretLeak {
+                                            message,
+                                            tracker_overflowed,
+                                        }) => {
+                                            if tracker_overflowed {
+                                                ctx.any_incomplete_response_audit
+                                                    .store(true, Ordering::SeqCst);
+                                            }
+                                            let msg = format!("WS conn={ws_conn_id} {message}");
+                                            record_secret_leak_error(&ctx, &msg);
+                                            taint_summary_conn(&ctx, ws_conn_id, &msg);
+                                            warn!("[relay ws conn={ws_conn_id}] {peer}: {msg}");
+                                            active_pong_block_reason = Some("secret_leak_blocked");
+                                            bail!(
+                                                "active-turn automatic WS Pong refused by secret guard: {msg}"
+                                            );
+                                        }
+                                    }
+                                },
+                            )
                             .await;
                         (r, tracked.wrote_any())
                     };
+                    drop(active_turn_upgrade_resp_secrets);
 
                     match turn_res {
                         Ok(mut res) => {
@@ -4935,7 +5521,7 @@ async fn handle_local_ws_socket(
                                 }
                             }
                             if !resp_hard_blocks.is_empty() {
-                                let tracker_overflowed = cred_snapshot.is_overflowed();
+                                let tracker_incomplete = cred_snapshot.is_incomplete();
                                 drop(cred_snapshot);
                                 res.response_secret_values.zeroize();
                                 res.response_secret_headers.clear();
@@ -4946,6 +5532,7 @@ async fn handle_local_ws_socket(
                                 let is_secret_tag = |t: &String| {
                                     t.starts_with("secret:turn_credential:")
                                         || t == RUN_CREDENTIAL_TRACKER_OVERFLOW_TAG
+                                        || t == RUN_CREDENTIAL_CAPTURE_INCOMPLETE_TAG
                                 };
                                 if resp_hard_blocks.iter().any(is_secret_tag) {
                                     record_secret_leak_error(&ctx, &msg);
@@ -4953,7 +5540,7 @@ async fn handle_local_ws_socket(
                                 if resp_hard_blocks.iter().any(|t| !is_secret_tag(t)) {
                                     record_pii_error(&ctx, &msg);
                                 }
-                                if tracker_overflowed {
+                                if tracker_incomplete {
                                     ctx.any_incomplete_response_audit
                                         .store(true, Ordering::SeqCst);
                                 }
@@ -4985,13 +5572,13 @@ async fn handle_local_ws_socket(
                                 &cred_snapshot,
                             );
                             drop(extra_typed_secrets);
-                            let tracker_overflowed = cred_snapshot.is_overflowed();
+                            let tracker_incomplete = cred_snapshot.is_incomplete();
                             drop(cred_snapshot);
                             res.response_secret_values.zeroize();
                             res.response_secret_headers.clear();
 
-                            if secret_scan.hits > 0 {
-                                if tracker_overflowed {
+                            if secret_scan.hits > 0 || tracker_incomplete {
+                                if tracker_incomplete {
                                     ctx.any_incomplete_response_audit
                                         .store(true, Ordering::SeqCst);
                                 }
@@ -5196,7 +5783,9 @@ async fn handle_local_ws_socket(
                                 record_policy_error(&ctx, &err_msg);
                             }
                             if !wrote_any {
-                                if is_sybil {
+                                if let Some(pong_reason) = active_pong_block_reason {
+                                    send_local_ws_close(&mut local_sock, 1008, pong_reason).await;
+                                } else if is_sybil {
                                     send_local_ws_close(&mut local_sock, 1008, "sybil_duplicate")
                                         .await;
                                 } else if is_policy {
@@ -5259,12 +5848,14 @@ async fn handle_local_ws_socket(
                             record_secret_leak_error(&ctx, &msg);
                             taint_summary_conn(&ctx, ws_conn_id, &msg);
                             warn!("[relay ws conn={ws_conn_id}] {peer}: {msg}");
-                            let close_msg =
-                                WsMessage::Close(Some(1008), "secret_leak_blocked".to_string());
-                            let _ = ctx
-                                .daemon
-                                .send_ws_control_frame(&mut ws_session, &close_msg)
-                                .await;
+                            if !tracker_overflowed {
+                                let close_msg =
+                                    WsMessage::Close(Some(1008), "secret_leak_blocked".to_string());
+                                let _ = ctx
+                                    .daemon
+                                    .send_ws_control_frame(&mut ws_session, &close_msg)
+                                    .await;
+                            }
                             send_local_ws_close(&mut local_sock, 1008, "secret_leak_blocked").await;
                             break;
                         }
@@ -5321,12 +5912,14 @@ async fn handle_local_ws_socket(
                             record_secret_leak_error(&ctx, &msg);
                             taint_summary_conn(&ctx, ws_conn_id, &msg);
                             warn!("[relay ws conn={ws_conn_id}] {peer}: {msg}");
-                            let sanitized_close =
-                                WsMessage::Close(Some(1008), "secret_leak_blocked".to_string());
-                            let _ = ctx
-                                .daemon
-                                .send_ws_control_frame(&mut ws_session, &sanitized_close)
-                                .await;
+                            if !tracker_overflowed {
+                                let sanitized_close =
+                                    WsMessage::Close(Some(1008), "secret_leak_blocked".to_string());
+                                let _ = ctx
+                                    .daemon
+                                    .send_ws_control_frame(&mut ws_session, &sanitized_close)
+                                    .await;
+                            }
                             send_local_ws_close(&mut local_sock, 1008, "secret_leak_blocked").await;
                             break;
                         }
@@ -5428,14 +6021,16 @@ async fn handle_local_ws_socket(
                                     record_secret_leak_error(&ctx, &msg);
                                     taint_summary_conn(&ctx, ws_conn_id, &msg);
                                     warn!("[relay ws conn={ws_conn_id}] {peer}: {msg}");
-                                    let close_msg = WsMessage::Close(
-                                        Some(1008),
-                                        "secret_leak_blocked".to_string(),
-                                    );
-                                    let _ = ctx
-                                        .daemon
-                                        .send_ws_control_frame(&mut ws_session, &close_msg)
-                                        .await;
+                                    if !tracker_overflowed {
+                                        let close_msg = WsMessage::Close(
+                                            Some(1008),
+                                            "secret_leak_blocked".to_string(),
+                                        );
+                                        let _ = ctx
+                                            .daemon
+                                            .send_ws_control_frame(&mut ws_session, &close_msg)
+                                            .await;
+                                    }
                                     send_local_ws_close(
                                         &mut local_sock,
                                         1008,
@@ -5576,21 +6171,30 @@ async fn handle_local_relay_socket(
 ) {
     // Support HTTP/1.1 keep-alive on the local CLI socket AND across separate sockets!
     loop {
+        // [R12-SC-H1] Pre-reserve a zeroizing head buffer OUTSIDE `tokio::select!` and read the
+        // HTTP head FIRST so credentials are captured into `ctx.run_credentials` BEFORE reading
+        // any body bytes (and even shutdown cancellation or I/O timeout mid-head latches
+        // incomplete capture fail-closed across pre-send, receipt, summary, and child-output gates).
+        let mut partial_head = Zeroizing::new(Vec::with_capacity(LOCAL_RELAY_MAX_HTTP_HEADER_BYTES));
         let (mut raw_head, body) = tokio::select! {
             _ = ctx.wait_for_shutdown() => {
+                if !partial_head.is_empty() {
+                    latch_incomplete_credential_capture(&ctx);
+                }
                 let _ = local_sock.shutdown().await;
                 break;
             }
-            req_res = read_http_request_with_expect(
+            req_res = read_and_capture_local_http_request_with_expect(
                 &mut local_sock,
+                &mut partial_head,
+                &ctx.run_credentials,
+                &ctx.any_incomplete_response_audit,
                 Some(LOCAL_RELAY_HTTP_IDLE_READ_TIMEOUT),
                 Some(LOCAL_RELAY_HTTP_INTERIM_WRITE_TIMEOUT),
             ) => match req_res {
                 Ok(Some(req)) => req,
                 Ok(None) => break,
                 Err(HttpRequestReadError::ExpectationFailed) => {
-                    ctx.any_incomplete_response_audit
-                        .store(true, Ordering::SeqCst);
                     warn!("[relay] {peer}: unsupported HTTP Expect header; returning 417 Expectation Failed");
                     write_json_http_error(
                         &mut local_sock,
@@ -5607,21 +6211,12 @@ async fn handle_local_relay_socket(
                     break;
                 }
                 Err(e) => {
-                    if matches!(e, HttpRequestReadError::Malformed(_)) {
-                        ctx.any_incomplete_response_audit
-                            .store(true, Ordering::SeqCst);
-                    }
                     warn!("[relay] {peer}: local HTTP read error ({}): {e:#}", e.reason_code());
                     break;
                 }
             },
         };
-
-        // [R11-SC-H2] Capture typed request credentials from `raw_head` BEFORE any Origin check,
-        // refused-route 404, WS/HTTP upgrade rejection, PII rejection, or split error. If the
-        // head cannot be parsed cleanly or the bounded tracker overflows, latch incomplete child
-        // output auditing fail-closed so unrecorded credentials can never escape in diagnostics.
-        capture_request_head_credentials_or_latch_incomplete(&ctx, &raw_head);
+        drop(partial_head);
 
         let local_wants_close = local_request_wants_close(&raw_head);
         let req_path = local_request_path(&raw_head);
@@ -5706,8 +6301,7 @@ async fn handle_local_relay_socket(
         let mut split = match split_res {
             Ok(s) => s,
             Err(e) => {
-                ctx.any_incomplete_response_audit
-                    .store(true, Ordering::SeqCst);
+                latch_incomplete_credential_capture(&ctx);
                 warn!("[relay] {peer}: HTTP split failed: {e:#}");
                 write_json_http_error(
                     &mut local_sock,
@@ -5721,9 +6315,10 @@ async fn handle_local_relay_socket(
         };
         record_run_typed_credentials(&ctx, &split.credential_typed_secret_slices());
 
-        // Pre-send own-secret body scan: refuse BEFORE sending to Verifier/upstream if Record 0
-        // masked headers or the request body echoes any secret credential from this turn's headers
-        // or accumulated run credential history (`[R11-SC-H1]`).
+        // [R11-SC-H1 / R12-SC-H1 / R12-SC-H2 / R12-SC-H3] Pre-send own-secret head + body scan:
+        // refuse BEFORE sending to Verifier/upstream if Record 0 masked headers or the request
+        // body echoes any secret credential from this turn's headers or accumulated run credential
+        // history, OR if the credential tracker overflowed / capture is incomplete.
         let pre_send_decoded = match decode_body_for_pre_send_scan(
             pre_send_content_encoding.as_deref(),
             &split.body,
@@ -5745,17 +6340,20 @@ async fn handle_local_relay_socket(
             }
         };
         let pre_send_cred_snapshot = snapshot_run_credentials(&ctx);
-        let pre_send_run_secrets = pre_send_cred_snapshot.typed_slices();
-        let pre_send_scan = scan_pre_send_request_for_own_secrets_with_typed_extra(
+        let pre_send_scan = scan_request_pre_send_with_run_history(
             &split,
             pre_send_decoded.as_slice(),
-            &pre_send_run_secrets,
+            &pre_send_cred_snapshot,
         );
-        drop(pre_send_run_secrets);
+        let pre_send_incomplete = pre_send_cred_snapshot.is_incomplete();
         drop(pre_send_cred_snapshot);
         drop(pre_send_decoded);
-        if pre_send_scan.hits > 0 {
+        if pre_send_scan.hits > 0 || pre_send_incomplete {
             split.secret_bytes.zeroize();
+            if pre_send_incomplete {
+                ctx.any_incomplete_response_audit
+                    .store(true, Ordering::SeqCst);
+            }
             let msg = format!(
                 "HTTP pre-send secret leak check blocked: {} leak(s): {:?}",
                 pre_send_scan.hits, pre_send_scan.leaks
@@ -5766,7 +6364,7 @@ async fn handle_local_relay_socket(
                 &mut local_sock,
                 "403 Forbidden",
                 "secret_leak_blocked",
-                "refused to transmit request containing leaked secret header material",
+                "refused to transmit request containing leaked secret header material or incomplete credential tracking",
             )
             .await;
             break;
@@ -5903,7 +6501,7 @@ async fn handle_local_relay_socket(
                     }
                 }
                 if !resp_hard_blocks.is_empty() {
-                    let tracker_overflowed = cred_snapshot.is_overflowed();
+                    let tracker_incomplete = cred_snapshot.is_incomplete();
                     drop(cred_snapshot);
                     res.response_secret_values.zeroize();
                     res.response_secret_headers.clear();
@@ -5915,6 +6513,7 @@ async fn handle_local_relay_socket(
                     let is_secret_tag = |t: &String| {
                         t.starts_with("secret:turn_credential:")
                             || t == RUN_CREDENTIAL_TRACKER_OVERFLOW_TAG
+                            || t == RUN_CREDENTIAL_CAPTURE_INCOMPLETE_TAG
                     };
                     if resp_hard_blocks.iter().any(is_secret_tag) {
                         record_secret_leak_error(&ctx, &msg);
@@ -5922,7 +6521,7 @@ async fn handle_local_relay_socket(
                     if resp_hard_blocks.iter().any(|t| !is_secret_tag(t)) {
                         record_pii_error(&ctx, &msg);
                     }
-                    if tracker_overflowed {
+                    if tracker_incomplete {
                         ctx.any_incomplete_response_audit
                             .store(true, Ordering::SeqCst);
                     }
@@ -5958,14 +6557,14 @@ async fn handle_local_relay_socket(
                     &cred_snapshot,
                 );
                 drop(extra_typed_secrets);
-                let tracker_overflowed = cred_snapshot.is_overflowed();
+                let tracker_incomplete = cred_snapshot.is_incomplete();
                 drop(cred_snapshot);
                 res.response_secret_values.zeroize();
                 res.response_secret_headers.clear();
                 split.secret_bytes.zeroize();
 
-                if secret_scan.hits > 0 {
-                    if tracker_overflowed {
+                if secret_scan.hits > 0 || tracker_incomplete {
+                    if tracker_incomplete {
                         ctx.any_incomplete_response_audit
                             .store(true, Ordering::SeqCst);
                     }
@@ -6316,10 +6915,11 @@ async fn cmd_relay(
 
     create_private_output_dir(&out_dir)?;
 
-    // [R9-SC-H4] Acquire the same exclusive non-blocking `.noldor-run.lock` as `noldor run`
-    // BEFORE writing any receipts, audits, or summary bundles, and hold it through shutdown
-    // persistence so standalone `relay` can never overwrite an active `run`'s receipts.
-    let _out_dir_lock = acquire_out_dir_exclusive_lock(&out_dir)?;
+    // [R9-SC-H4 / R12-SC-M2] Acquire the same exclusive non-blocking `.noldor-run.lock` as
+    // `noldor run` BEFORE writing any receipts, audits, or summary bundles, wrap in `Arc`, and
+    // share ownership with `AuditPersistWorker`'s `spawn_blocking` closures so the lock stays held
+    // until every in-flight blocking filesystem write completes even on shutdown timeout.
+    let out_dir_lock = Arc::new(acquire_out_dir_exclusive_lock(&out_dir)?);
 
     let pinned_vk = validate_verifier_pinning(
         verifier,
@@ -6458,6 +7058,7 @@ async fn cmd_relay(
         out_dir.clone(),
         protected_input_paths,
         recorded_receipt_write_errors.clone(),
+        Arc::clone(&out_dir_lock),
     );
     let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_LOCAL_RELAY_CONNS));
     let mut conn_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
@@ -6572,10 +7173,12 @@ async fn cmd_relay(
                     .await;
                 {
                     let mut tracked_creds = run_credentials.lock().unwrap_or_else(|mut poison| {
-                        poison.get_mut().overflowed = true;
+                        let g = poison.get_mut();
+                        g.overflowed = true;
+                        g.incomplete_capture = true;
                         poison.into_inner()
                     });
-                    if tracked_creds.is_overflowed() {
+                    if tracked_creds.is_incomplete() {
                         any_incomplete_response_audit.store(true, Ordering::SeqCst);
                     }
                     tracked_creds.clear_and_zeroize();
@@ -6700,8 +7303,10 @@ async fn cmd_relay(
         }
     }
 
-    // Release exclusive output-directory lock only AFTER shutdown persistence completes (`[R9-SC-H4]`).
-    drop(_out_dir_lock);
+    // Release this task's `Arc<OutDirExclusiveLock>` handle only AFTER shutdown persistence completes
+    // (`[R9-SC-H4 / R12-SC-M2]`); any timed-out in-flight `spawn_blocking` audit write still holds
+    // its own `Arc` clone until the blocking write finishes.
+    drop(out_dir_lock);
 
     Ok(())
 }
@@ -6870,7 +7475,7 @@ fn audit_child_streams_after_run_with_capture_status(
             }),
             child_secret_leak_error: None,
             child_pii_error: None,
-            credential_tracker_overflow_blocked: tracked_credentials.is_overflowed(),
+            credential_tracker_overflow_blocked: tracked_credentials.is_incomplete(),
             stream_capture_incomplete_blocked: capture_incomplete,
             stream_capture_incomplete_reason: capture_incomplete_reason,
         };
@@ -6898,9 +7503,11 @@ fn audit_child_streams_after_run_with_capture_status(
     drop(typed_creds);
 
     let overflow_blocked = tracked_credentials.is_overflowed();
+    let incomplete_capture_blocked = tracked_credentials.is_incomplete_capture();
     let has_child_block = !stdout_hard_tags.is_empty()
         || !stderr_hard_tags.is_empty()
         || overflow_blocked
+        || incomplete_capture_blocked
         || capture_incomplete;
 
     if has_child_block {
@@ -6960,6 +7567,9 @@ fn audit_child_streams_after_run_with_capture_status(
                 "run credential tracker overflowed its bounded capacity".to_string(),
             );
         }
+        if incomplete_capture_blocked {
+            reason_parts.push("run credential capture was incomplete".to_string());
+        }
         if let Some(ref cap_reason) = capture_incomplete_reason {
             reason_parts.push(cap_reason.clone());
         }
@@ -6972,7 +7582,7 @@ fn audit_child_streams_after_run_with_capture_status(
                 .then(|| reason_parts.join("; ")),
             child_secret_leak_error,
             child_pii_error,
-            credential_tracker_overflow_blocked: overflow_blocked,
+            credential_tracker_overflow_blocked: overflow_blocked || incomplete_capture_blocked,
             stream_capture_incomplete_blocked: capture_incomplete,
             stream_capture_incomplete_reason: capture_incomplete_reason,
         };
@@ -7145,11 +7755,14 @@ fn zeroize_json_value_main(val: &mut serde_json::Value) {
     }
 }
 
-/// Inspects a Codex `auth.json` file via a bounded nofollow read and returns `true` ONLY when it
-/// contains ChatGPT OAuth tokens (e.g. `auth_mode == "chatgpt"` or a recognized nonempty OAuth
-/// token field `access_token` / `id_token` / `refresh_token` under `tokens`, `[R11-SC-L12]`),
-/// returning `false` when it contains only `OPENAI_API_KEY`, `auth_mode == "apikey"`, metadata
-/// such as `tokens.account_id` alone, or is absent.
+/// Inspects a Codex `auth.json` file via a bounded nofollow read and returns `true` ONLY when:
+/// 1. Any non-null `auth_mode` field EXACTLY matches a supported ChatGPT OAuth mode
+///    (`"chatgpt"`, `"chatgpt_oauth"`, or `"oauth"` — NOT arbitrary `chatgpt*` prefixes,
+///    `[R12-SC-L1]`), AND
+/// 2. `tokens` contains a recognized nonempty OAuth token field (`access_token`, `id_token`, or
+///    `refresh_token`, `[R11-SC-L12 / R12-SC-L1]`),
+/// returning `false` when it contains only `OPENAI_API_KEY`, `auth_mode == "apikey"`, an
+/// unrecognized/malformed `auth_mode`, metadata such as `tokens.account_id` alone, or is absent.
 fn codex_auth_json_uses_chatgpt_oauth(auth_path: &Path) -> bool {
     let Ok(raw) = read_bounded_regular_file_nofollow(auth_path, MAX_CODEX_AUTH_JSON_BYTES) else {
         return false;
@@ -7159,16 +7772,17 @@ fn codex_auth_json_uses_chatgpt_oauth(auth_path: &Path) -> bool {
         return false;
     };
     let uses_chatgpt = val.as_object().is_some_and(|obj| {
-        if let Some(mode) = obj
-            .get("auth_mode")
-            .and_then(serde_json::Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
+        if let Some(mode_val) = obj.get("auth_mode")
+            && !mode_val.is_null()
         {
-            if matches!(mode.as_str(), "apikey" | "api_key" | "openai_api_key") {
+            let Some(mode) = mode_val
+                .as_str()
+                .map(|s| s.trim().to_ascii_lowercase())
+            else {
                 return false;
-            }
-            if mode == "chatgpt" || mode.starts_with("chatgpt") {
-                return true;
+            };
+            if !matches!(mode.as_str(), "chatgpt" | "chatgpt_oauth" | "oauth") {
+                return false;
             }
         }
         obj.get("tokens")
@@ -7325,18 +7939,16 @@ fn verify_run_receipts_incremental(
             }
         }
 
-        // Release decompressed request/response bodies immediately after per-turn verification.
-        drop(verified_data);
-
-        // [R10-SC-M7] Stream `&rcpt` directly into the O(1)-receipt chain verifier and drop the
-        // encoded `SignedReceipt` immediately before loading the next receipt.
+        // [R10-SC-M7 / R12-SC-L3] Reuse the already-authenticated `verified_data` directly in the
+        // O(1)-receipt chain verifier (zero duplicate Dual-PQ signature verification or zstd
+        // decoding!) and drop `rcpt` immediately before loading the next receipt.
         if is_primary {
-            primary_chain.push(&rcpt)?;
+            primary_chain.push_verified(&rcpt, verified_data)?;
             primary_chain_count += 1;
         } else if !seen_any_primary
             && let Some(ref mut fc) = fallback_chain
         {
-            match fc.push(&rcpt) {
+            match fc.push_verified(&rcpt, verified_data) {
                 Ok(()) => {
                     fallback_chain_count += 1;
                 }
@@ -7345,6 +7957,8 @@ fn verify_run_receipts_incremental(
                     fallback_chain = None;
                 }
             }
+        } else {
+            drop(verified_data);
         }
         drop(rcpt);
     }
@@ -7898,9 +8512,44 @@ async fn read_bounded_and_drain<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-/// Checks close-time anti-body-tamper audit coverage for `--summary-only` sessions, waiving the
-/// close-time audit report ONLY when the signed summary attests `strict_body_zk_all_turns == Some(true)`
-/// and rejecting any mismatch when local `--strict-body-zk` was requested.
+/// Checks close-time anti-body-tamper audit coverage for one `--summary-only` summary receipt,
+/// waiving the close-time audit report ONLY when the signed summary attests
+/// `strict_body_zk_all_turns == Some(true)` and rejecting any mismatch when local
+/// `--strict-body-zk` was requested (`[R12-SC-M6]`).
+fn verify_required_summary_audit_coverage_one(
+    sum_path: &Path,
+    sum_rcpt: &SignedSummaryReceipt,
+    audits: &[ConnectionAuditReport],
+    requested_strict_body_zk: bool,
+    errs: &mut Vec<String>,
+) {
+    if !sum_rcpt.payload.anti_body_tamper_ok {
+        errs.push(format!(
+            "summary receipt {} reported anti_body_tamper_ok=false",
+            sum_path.display()
+        ));
+    }
+    let signed_strict_all = sum_rcpt.payload.strict_body_zk_all_turns == Some(true);
+    if requested_strict_body_zk && !signed_strict_all {
+        errs.push(format!(
+            "summary receipt {} reported strict_body_zk_all_turns={:?} despite requested --strict-body-zk",
+            sum_path.display(),
+            sum_rcpt.payload.strict_body_zk_all_turns
+        ));
+    }
+    if !signed_strict_all
+        && !audits
+            .iter()
+            .any(|a| a.conn_id == sum_rcpt.payload.conn_id && a.anti_body_tamper_ok)
+    {
+        errs.push(format!(
+            "missing close-time anti-body-tamper audit report for summary receipt conn_id={} (signed strict_body_zk_all_turns={:?})",
+            sum_rcpt.payload.conn_id, sum_rcpt.payload.strict_body_zk_all_turns
+        ));
+    }
+}
+
+#[cfg(test)]
 fn verify_required_summary_audit_coverage(
     loaded_summaries: &[(PathBuf, SignedSummaryReceipt)],
     audits: &[ConnectionAuditReport],
@@ -7908,32 +8557,101 @@ fn verify_required_summary_audit_coverage(
 ) -> Vec<String> {
     let mut errs = Vec::new();
     for (sum_path, sum_rcpt) in loaded_summaries {
-        if !sum_rcpt.payload.anti_body_tamper_ok {
-            errs.push(format!(
-                "summary receipt {} reported anti_body_tamper_ok=false",
-                sum_path.display()
-            ));
-        }
-        let signed_strict_all = sum_rcpt.payload.strict_body_zk_all_turns == Some(true);
-        if requested_strict_body_zk && !signed_strict_all {
-            errs.push(format!(
-                "summary receipt {} reported strict_body_zk_all_turns={:?} despite requested --strict-body-zk",
-                sum_path.display(),
-                sum_rcpt.payload.strict_body_zk_all_turns
-            ));
-        }
-        if !signed_strict_all
-            && !audits
-                .iter()
-                .any(|a| a.conn_id == sum_rcpt.payload.conn_id && a.anti_body_tamper_ok)
-        {
-            errs.push(format!(
-                "missing close-time anti-body-tamper audit report for summary receipt conn_id={} (signed strict_body_zk_all_turns={:?})",
-                sum_rcpt.payload.conn_id, sum_rcpt.payload.strict_body_zk_all_turns
-            ));
-        }
+        verify_required_summary_audit_coverage_one(
+            sum_path,
+            sum_rcpt,
+            audits,
+            requested_strict_body_zk,
+            &mut errs,
+        );
     }
     errs
+}
+
+struct IncrementalRunSummaryVerification {
+    summary_receipt_files: Vec<String>,
+    audit_archive_files: Vec<String>,
+    summaries_count: usize,
+    total_turns_count: usize,
+    all_chain_verified: bool,
+    policy_checked_any: bool,
+    audit_errors: Vec<String>,
+}
+
+/// Streams generated `--summary-only` summary receipts ONE AT A TIME in `O(1)` receipt memory
+/// (`[R12-SC-M6]`): loads and Dual-PQ verifies each summary receipt, checks audit coverage and
+/// optional `ModelPolicy`, accumulates lightweight counts/flags/metadata, and drops the full
+/// `SignedSummaryReceipt` (including prompt & output text) immediately before loading the next.
+#[allow(clippy::too_many_arguments)]
+fn verify_run_summaries_incremental(
+    summary_entries: &[(u64, PathBuf, PathBuf, PathBuf)],
+    verifier_vk: &PqDualVerifyingKey,
+    audits: &[ConnectionAuditReport],
+    strict_body_zk: bool,
+    effective_summary_only: bool,
+    model_policy: Option<&ModelPolicy>,
+    account_nullifiers: &mut Vec<String>,
+    request_reasoning_efforts: &mut Vec<String>,
+    policy_errs: &mut BoundedErrorLog,
+) -> Result<IncrementalRunSummaryVerification> {
+    let mut summary_receipt_files: Vec<String> = Vec::with_capacity(summary_entries.len());
+    let mut audit_archive_files: Vec<String> = Vec::with_capacity(summary_entries.len());
+    let mut summaries_count = 0usize;
+    let mut total_turns_count = 0usize;
+    let mut all_chain_verified = true;
+    let mut policy_checked_any = false;
+    let mut audit_errors: Vec<String> = Vec::new();
+
+    for (_, sum_path, enc_path, _) in summary_entries {
+        let (_resolved_sum_path, sum_rcpt) = load_signed_summary_receipt(sum_path)?;
+        sum_rcpt
+            .verify(Some(verifier_vk))
+            .with_context(|| format!("verify generated summary receipt {}", sum_path.display()))?;
+        if let Some(ref nul) = sum_rcpt.payload.account_nullifier_sha384
+            && !account_nullifiers.contains(nul)
+        {
+            account_nullifiers.push(nul.clone());
+        }
+        if let Some(ref eff) = sum_rcpt.payload.min_reasoning_effort
+            && !request_reasoning_efforts.contains(eff)
+        {
+            request_reasoning_efforts.push(eff.clone());
+        }
+        verify_required_summary_audit_coverage_one(
+            sum_path,
+            &sum_rcpt,
+            audits,
+            strict_body_zk,
+            &mut audit_errors,
+        );
+        if effective_summary_only
+            && let Some(mp) = model_policy
+        {
+            policy_checked_any = true;
+            if let Err(e) = verify_summary_receipt_policy(&sum_rcpt, mp) {
+                policy_errs.record(format!(
+                    "offline summary policy check failed for {}: {e:#}",
+                    sum_path.display()
+                ));
+            }
+        }
+        all_chain_verified &= sum_rcpt.payload.chain_verified;
+        summaries_count = summaries_count.saturating_add(1);
+        total_turns_count = total_turns_count.saturating_add(sum_rcpt.payload.turns_count);
+        summary_receipt_files.push(sum_path.display().to_string());
+        audit_archive_files.push(enc_path.display().to_string());
+        drop(sum_rcpt);
+    }
+
+    Ok(IncrementalRunSummaryVerification {
+        summary_receipt_files,
+        audit_archive_files,
+        summaries_count,
+        total_turns_count,
+        all_chain_verified,
+        policy_checked_any,
+        audit_errors,
+    })
 }
 
 fn is_primary_inference_receipt(rcpt: &SignedReceipt) -> bool {
@@ -8388,12 +9106,20 @@ async fn cmd_run(
         let cert_dir = workspace
             .cert_dir()
             .context("Antigravity CleanWorkspace missing cert_dir")?;
-        let proxy = AgyLoopbackProxy::start_with_pii_guard_and_errors(
+        // [R12-SC-H4] Wire AGY loopback proxy request & response head credential capture directly
+        // into the run's shared `RunCredentialTracker` and `any_incomplete_response_audit` latch
+        // so direct control-plane and inspected OAuth credentials can NEVER bypass leak checks.
+        let agy_credential_recorder = build_agy_proxy_credential_recorder(
+            run_credentials.clone(),
+            any_incomplete_response_audit.clone(),
+        );
+        let proxy = AgyLoopbackProxy::start_with_pii_guard_and_credentials(
             &upstream_host,
             relay_addr,
             cert_dir,
             relay_ctx_for_finalize.pii_guard.clone(),
             Some(agy_proxy_pii_errors.clone()),
+            Some(agy_credential_recorder),
         )
         .await
         .context("start AGY loopback HTTPS CONNECT proxy")?;
@@ -8845,57 +9571,34 @@ async fn cmd_run(
     let required_audit_conn_ids = inc_verify.required_audit_conn_ids;
     let chain_report = inc_verify.chain_report;
 
-    let mut summary_receipt_files: Vec<String> = Vec::with_capacity(summary_entries.len());
-    let mut audit_archive_files: Vec<String> = Vec::with_capacity(summary_entries.len());
-    let mut loaded_summaries: Vec<(PathBuf, SignedSummaryReceipt)> =
-        Vec::with_capacity(summary_entries.len());
-
-    for (_, sum_path, enc_path, _) in &summary_entries {
-        let (_resolved_sum_path, sum_rcpt) = load_signed_summary_receipt(sum_path)?;
-        sum_rcpt
-            .verify(Some(&verifier_vk))
-            .with_context(|| format!("verify generated summary receipt {}", sum_path.display()))?;
-        if let Some(ref nul) = sum_rcpt.payload.account_nullifier_sha384
-            && !account_nullifiers.contains(nul)
-        {
-            account_nullifiers.push(nul.clone());
-        }
-        if let Some(ref eff) = sum_rcpt.payload.min_reasoning_effort
-            && !request_reasoning_efforts.contains(eff)
-        {
-            request_reasoning_efforts.push(eff.clone());
-        }
-        summary_receipt_files.push(sum_path.display().to_string());
-        audit_archive_files.push(enc_path.display().to_string());
-        loaded_summaries.push((sum_path.clone(), sum_rcpt));
-    }
+    // [R12-SC-M6] Stream generated summary receipts one at a time without retaining full
+    // `SignedSummaryReceipt` prompt/output payloads across connections.
+    let sum_verify = verify_run_summaries_incremental(
+        &summary_entries,
+        &verifier_vk,
+        &audits,
+        strict_body_zk,
+        effective_summary_only,
+        model_policy.as_ref(),
+        &mut account_nullifiers,
+        &mut request_reasoning_efforts,
+        &mut policy_errs,
+    )?;
+    let summary_receipt_files = sum_verify.summary_receipt_files;
+    let audit_archive_files = sum_verify.audit_archive_files;
 
     if let Err(coverage_errs) =
         verify_required_audit_coverage_for_conn_ids(&required_audit_conn_ids, &audits)
     {
         audit_errors.extend(coverage_errs);
     }
-    audit_errors.extend(verify_required_summary_audit_coverage(
-        &loaded_summaries,
-        &audits,
-        strict_body_zk,
-    ));
+    audit_errors.extend(sum_verify.audit_errors);
     let anti_body_tamper_ok =
         audit_errors.is_empty() && audits.iter().all(|a| a.anti_body_tamper_ok);
 
-    let policy_verified = if let Some(ref mp) = model_policy {
+    let policy_verified = if model_policy.is_some() {
         let checked_any = if effective_summary_only {
-            let mut sum_checked = false;
-            for (sum_path, sum_rcpt) in &loaded_summaries {
-                sum_checked = true;
-                if let Err(e) = verify_summary_receipt_policy(sum_rcpt, mp) {
-                    policy_errs.record(format!(
-                        "offline summary policy check failed for {}: {e:#}",
-                        sum_path.display()
-                    ));
-                }
-            }
-            sum_checked
+            sum_verify.policy_checked_any
         } else {
             inc_verify.policy_checked_any
         };
@@ -8910,20 +9613,15 @@ async fn cmd_run(
         .as_ref()
         .map(|c| c.chain_verified)
         .unwrap_or(true)
-        && loaded_summaries
-            .iter()
-            .all(|(_, s)| s.payload.chain_verified);
+        && sum_verify.all_chain_verified;
 
     let produced_any = if effective_summary_only {
-        !loaded_summaries.is_empty()
+        sum_verify.summaries_count > 0
     } else {
         total_receipts_count > 0
     };
     let receipts_count = if effective_summary_only {
-        loaded_summaries
-            .iter()
-            .map(|(_, s)| s.payload.turns_count)
-            .sum()
+        sum_verify.total_turns_count
     } else {
         total_receipts_count
     };
@@ -8931,17 +9629,20 @@ async fn cmd_run(
     let mut has_incomplete_response_audit = incomplete_response_audits.load(Ordering::SeqCst) > 0
         || any_incomplete_response_audit.load(Ordering::SeqCst);
 
-    // [R9-SC-H1 / R10-SC-H1 / R10-SC-H2 / R11-SC-H1 / R11-SC-M3] Jointly audit BOTH captured
-    // child CLI stdout AND stderr against `pii_guard`, all bounded typed turn credentials (even
-    // under `--pii-mode off`), AND BOTH streams' capture integrity (truncation, read error, EOF)
-    // BEFORE deciding what to publish; ANY hard block, tracker overflow, or incomplete capture on
-    // EITHER stream suppresses AND zeroizes BOTH `cli_output` AND child stderr fail-closed!
+    // [R9-SC-H1 / R10-SC-H1 / R10-SC-H2 / R11-SC-H1 / R11-SC-M3 / R12-SC-H1] Jointly audit BOTH
+    // captured child CLI stdout AND stderr against `pii_guard`, all bounded typed turn credentials
+    // (even under `--pii-mode off`), AND BOTH streams' capture integrity (truncation, read error,
+    // EOF) BEFORE deciding what to publish; ANY hard block, tracker overflow, incomplete
+    // credential capture, or incomplete stream capture suppresses AND zeroizes BOTH `cli_output`
+    // AND child stderr fail-closed!
     let audited_child = {
         let mut tracked_creds = run_credentials.lock().unwrap_or_else(|mut poison| {
-            poison.get_mut().overflowed = true;
+            let g = poison.get_mut();
+            g.overflowed = true;
+            g.incomplete_capture = true;
             poison.into_inner()
         });
-        if tracked_creds.is_overflowed() {
+        if tracked_creds.is_incomplete() {
             has_incomplete_response_audit = true;
         }
         let res = audit_child_streams_after_run_with_capture_status(
@@ -9337,10 +10038,12 @@ fn verify_offline_chain_streaming(
                 *single_verifier_pubkey = Some(rcpt.verifier_pubkey.clone());
             }
         }
+        // [R12-SC-L3] Verify Dual-PQ signature + zstd bodies strictly ONCE per receipt and reuse
+        // the authenticated `VerifiedReceiptData` for BOTH `ModelPolicy` and `push_verified`!
+        let verified = rcpt
+            .verify(pinned_vk)
+            .with_context(|| format!("verify chain receipt {}", p.display()))?;
         if let Some(mp) = model_policy {
-            let verified = rcpt
-                .verify(pinned_vk)
-                .with_context(|| format!("verify chain receipt {}", p.display()))?;
             let is_first_inference = idx == 0 || (idx == 1 && prev_was_codex_ws_warmup);
             let allow_attested_warmup_prev_id = idx == 1 && prev_was_codex_ws_warmup;
             verify_receipt_policy_with_turn_opts(
@@ -9355,9 +10058,8 @@ fn verify_offline_chain_streaming(
                 prev_was_codex_ws_warmup = rcpt.payload.request_line.starts_with("WS ")
                     && is_codex_ws_warmup_request_bytes(&verified.request_body);
             }
-            drop(verified);
         }
-        streaming.push(&rcpt)?;
+        streaming.push_verified(&rcpt, verified)?;
         if !standalone_matched_in_chain
             && let (Some(target), Some(target_canonical)) =
                 (standalone_target, target_canonical_payload.as_ref())
@@ -9402,37 +10104,31 @@ fn cmd_verify(
     if receipt_path.is_none() && chain_paths.is_empty() && summary_receipt_path.is_none() {
         bail!("at least one of --receipt, --chain, or --summary-receipt is required");
     }
-    let mut extra_verify_inputs: Vec<PathBuf> = Vec::new();
+    // [R12-SC-M3 / R12-NS-M10] Protect ALL supplied inputs PLUS one unified bundle protection set
+    // covering BOTH direct-generation layouts (parent `.gen.json`/`.gen.lock` sidecars + case
+    // aliases) AND top-level compatibility layouts (compatibility `audit.enc`/`audit.key`/sidecars
+    // + active-generation siblings) before writing `--summary` or `--request-body-out`.
+    let mut verify_protected_inputs: Vec<PathBuf> = receipt_path
+        .iter()
+        .chain(summary_receipt_path.iter())
+        .chain(revealed_path.iter())
+        .chain(verifier_pubkey_path.iter())
+        .chain(chain_paths.iter())
+        .cloned()
+        .collect();
     if let Some(sp) = summary_receipt_path.as_deref() {
-        extra_verify_inputs.extend(generation_bundle_sibling_paths(sp));
-        if let Some((manifest_path, lock_path)) = generation_manifest_and_lock_paths(sp) {
-            extra_verify_inputs.push(manifest_path);
-            extra_verify_inputs.push(lock_path);
+        for p in collect_bundle_protected_paths(sp, sp, None, None) {
+            if !verify_protected_inputs.contains(&p) {
+                verify_protected_inputs.push(p);
+            }
         }
     }
-    let verify_input_paths: Vec<&Path> = receipt_path
-        .as_deref()
-        .into_iter()
-        .chain(summary_receipt_path.as_deref())
-        .chain(revealed_path.as_deref())
-        .chain(verifier_pubkey_path.as_deref())
-        .chain(chain_paths.iter().map(PathBuf::as_path))
-        .chain(extra_verify_inputs.iter().map(PathBuf::as_path))
-        .collect();
     for (flag, maybe_out) in [
         ("--summary", summary_out.as_deref()),
         ("--request-body-out", request_body_out.as_deref()),
     ] {
         if let Some(out) = maybe_out {
-            for inp in &verify_input_paths {
-                if paths_refer_to_same_target(out, inp)? {
-                    bail!(
-                        "refusing to overwrite input file {} with {flag} {}",
-                        inp.display(),
-                        out.display()
-                    );
-                }
-            }
+            ensure_not_protected_input_path(&verify_protected_inputs, out, flag)?;
         }
     }
     if let (Some(sum_out), Some(req_out)) = (summary_out.as_deref(), request_body_out.as_deref())
@@ -9568,29 +10264,13 @@ fn cmd_verify(
 
     let summary_receipt_report = if let Some(path) = &summary_receipt_path {
         let (resolved_summary_path, sum_rcpt) = load_signed_summary_receipt(path)?;
-        // [R10-SC-M2 / R10-NS-M2 / R11-SC-M5 / R11-NS-M9] Protect the manifest-resolved
-        // active-generation summary receipt path AND ALL sibling artifacts in the active
-        // generation directory (`audit.enc`, `audit.key`, plus any sidecars derived from them)
-        // against BOTH `--summary` and `--request-body-out` writes before emitting output files.
-        let mut resolved_summary_protected = vec![resolved_summary_path.clone()];
-        let resolved_siblings = generation_bundle_sibling_paths(&resolved_summary_path);
-        for sibling in &resolved_siblings {
-            resolved_summary_protected.push(sibling.clone());
-            if sibling.file_name().and_then(|n| n.to_str()) == Some("audit.enc") {
-                if let Ok(lock_p) = standalone_audit_lock_path(sibling) {
-                    resolved_summary_protected.push(lock_p);
-                }
-                if let Ok(tx_p) = standalone_audit_tx_path(sibling) {
-                    resolved_summary_protected.push(tx_p);
-                }
-            }
-        }
-        if let Some((manifest_path, lock_path)) =
-            generation_manifest_and_lock_paths(&resolved_summary_path)
-        {
-            resolved_summary_protected.push(manifest_path);
-            resolved_summary_protected.push(lock_path);
-        }
+        // [R10-SC-M2 / R10-NS-M2 / R11-SC-M5 / R11-NS-M9 / R12-SC-M3 / R12-NS-M10] Protect the
+        // complete unified bundle set across BOTH direct-generation AND top-level compatibility
+        // layouts (including case aliases, parent manifest/lock sidecars, compatibility
+        // `audit.enc`/`audit.key` + sidecars, and active-generation siblings) against BOTH
+        // `--summary` and `--request-body-out` writes before emitting output files.
+        let resolved_summary_protected =
+            collect_bundle_protected_paths(path, &resolved_summary_path, None, None);
         for (flag, maybe_out) in [
             ("--summary", summary_out.as_deref()),
             ("--request-body-out", request_body_out.as_deref()),
@@ -9799,28 +10479,16 @@ fn cmd_reveal(
         );
     }
 
-    // [R8-SC-M12 / R8-NS-L14 / R9-SC-M9 / R11-NS-M9] Protect all supplied input paths PLUS the
-    // generation manifest, generation siblings, writer lockfile, standalone ciphertext lock &
-    // rotation transaction marker sidecars, and sibling `.noldor-run.lock` from being overwritten
-    // by `--out`.
-    let mut initial_protected = vec![
-        audit_key_path.clone(),
-        audit_log_path.clone(),
-        summary_receipt_path.clone(),
-    ];
-    initial_protected.extend(generation_bundle_sibling_paths(&summary_receipt_path));
-    if let Some((manifest_path, lock_path)) =
-        generation_manifest_and_lock_paths(&summary_receipt_path)
-    {
-        initial_protected.push(manifest_path);
-        initial_protected.push(lock_path);
-    }
-    if let Ok(enc_lock_path) = standalone_audit_lock_path(&audit_log_path) {
-        initial_protected.push(enc_lock_path);
-    }
-    if let Ok(enc_tx_path) = standalone_audit_tx_path(&audit_log_path) {
-        initial_protected.push(enc_tx_path);
-    }
+    // [R8-SC-M12 / R8-NS-L14 / R9-SC-M9 / R11-NS-M9 / R12-SC-M3 / R12-NS-M10] Protect one
+    // unified bundle set covering BOTH direct-generation AND top-level compatibility layouts
+    // (including parent `.gen.json`/`.gen.lock` sidecars, compatibility `audit.enc`/`audit.key`,
+    // standalone `.lock`/`.tx.json` sidecars, case aliases, and `.noldor-run.lock`) from `--out`.
+    let mut initial_protected = collect_bundle_protected_paths(
+        &summary_receipt_path,
+        &summary_receipt_path,
+        Some(&audit_log_path),
+        Some(&audit_key_path),
+    );
     let initial_parent = summary_receipt_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -9835,23 +10503,21 @@ fn cmd_reveal(
         read_verified_generation_bundle(&summary_receipt_path, &audit_log_path, &audit_key_path)
             .context("read verified atomic generation bundle for reveal")?;
 
-    let mut resolved_protected = vec![
-        bundle_files.key_path.clone(),
-        bundle_files.enc_path.clone(),
-        bundle_files.summary_path.clone(),
-    ];
-    resolved_protected.extend(generation_bundle_sibling_paths(&bundle_files.summary_path));
-    if let Some((manifest_path, lock_path)) =
-        generation_manifest_and_lock_paths(&bundle_files.summary_path)
-    {
-        resolved_protected.push(manifest_path);
-        resolved_protected.push(lock_path);
-    }
-    if let Ok(enc_lock_path) = standalone_audit_lock_path(&bundle_files.enc_path) {
-        resolved_protected.push(enc_lock_path);
-    }
-    if let Ok(enc_tx_path) = standalone_audit_tx_path(&bundle_files.enc_path) {
-        resolved_protected.push(enc_tx_path);
+    let mut resolved_protected = collect_bundle_protected_paths(
+        &summary_receipt_path,
+        &bundle_files.summary_path,
+        Some(&bundle_files.enc_path),
+        Some(&bundle_files.key_path),
+    );
+    for p in collect_bundle_protected_paths(
+        &summary_receipt_path,
+        &bundle_files.summary_path,
+        Some(&audit_log_path),
+        Some(&audit_key_path),
+    ) {
+        if !resolved_protected.contains(&p) {
+            resolved_protected.push(p);
+        }
     }
     let resolved_parent = bundle_files
         .summary_path
@@ -11656,7 +12322,7 @@ mod tests {
         let key = base.join("verifier.pqkey.json");
         let pubk = base.join("verifier.pqpub.json");
         let db = base.join("nullifiers.json");
-        let db_lock = sidecar_lock_path(&db);
+        let db_lock = registry_sidecar_lock_path(&db).expect("canonical registry lock path");
 
         // 1. cmd_verifier: --ephemeral-key + --nullifier-db MUST fail closed.
         let err = validate_verifier_path_config(&key, true, Some(&pubk), Some(&db))
@@ -13734,7 +14400,7 @@ mod tests {
                 Some("r9-epoch"),
             )
             .expect("open nullifier registry");
-            let lock_path = sidecar_lock_path(&db_path);
+            let lock_path = registry_sidecar_lock_path(&db_path).expect("canonical registry lock path");
             let sym_alias = reg_dir.join("pubkey_symlink_to_lock.json");
             std::os::unix::fs::symlink(&lock_path, &sym_alias).expect("symlink to registry lock");
             assert!(
@@ -15116,10 +15782,13 @@ mod tests {
             let write_errs = Arc::new(StdMutex::new(BoundedErrorLog::default()));
             let protected_path = persist_dir.join("conn-099.audit.json");
             write_private_output_file(&protected_path, b"PROTECTED_DO_NOT_OVERWRITE").unwrap();
+            let worker_lock =
+                Arc::new(acquire_out_dir_exclusive_lock(&persist_dir).expect("acquire lock"));
             let mut worker = AuditPersistWorker::spawn_with_capacity(
                 persist_dir.clone(),
                 Arc::new(vec![protected_path.clone()]),
                 write_errs.clone(),
+                Arc::clone(&worker_lock),
                 1,
             );
             let make_audit = |cid: u64| ConnectionAuditReport {
@@ -15316,6 +15985,1028 @@ mod tests {
                 assert!(
                     codex_auth_json_uses_chatgpt_oauth(&p),
                     "recognized nonempty OAuth field {field} must return true"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn r12_main_cli_hardening_all_defects() {
+        use noldor::protocol::base64_encode;
+        use noldor::summary::{
+            NoldorSummaryReceipt, TurnLeafRecord, compute_merkle_root_sha384,
+            compute_turn_leaf_sha384,
+        };
+        use sha2::{Digest as _, Sha384};
+        use tokio::io::AsyncWriteExt as _;
+
+        let base = std::env::temp_dir().join(format!("noldor-r12-main-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        create_private_output_dir(&base).expect("create r12 base dir");
+
+        let kp = PqDualKeypair::generate().expect("generate kp");
+        let vk = kp.verifying_key();
+        let vk_path = base.join("verifier.pqpub.json");
+        write_private_output_file(&vk_path, &serde_json::to_vec(&vk).expect("ser vk"))
+            .expect("write vk");
+
+        let make_test_summary = |conn_id: u64,
+                                 turns_count: usize,
+                                 strict_all: Option<bool>,
+                                 chain_verified: bool,
+                                 anti_body_tamper_ok: bool,
+                                 model: &str,
+                                 final_text: Option<String>|
+         -> SignedSummaryReceipt {
+            let prompt_sha = hex::encode(Sha384::digest(b"hello"));
+            let output_sha = hex::encode(Sha384::digest(
+                final_text.as_deref().unwrap_or("").as_bytes(),
+            ));
+            SignedSummaryReceipt::sign(
+                NoldorSummaryReceipt {
+                    protocol: noldor::summary::SUMMARY_RECEIPT_PROTOCOL.to_string(),
+                    noldor_version: env!("CARGO_PKG_VERSION").to_string(),
+                    assurance_tier: if turns_count == 1 {
+                        AssuranceTier::PureInference
+                    } else {
+                        AssuranceTier::ApiProvenance
+                    },
+                    host: "api.anthropic.com".to_string(),
+                    conn_id,
+                    timestamp_start_utc: "2026-12-10T00:00:00Z".to_string(),
+                    timestamp_end_utc: "2026-12-10T00:00:01Z".to_string(),
+                    tls_version: "TLSv1.3".to_string(),
+                    cipher_suite: "TLS_AES_256_GCM_SHA384".to_string(),
+                    key_exchange_group: "X25519MLKEM768".to_string(),
+                    base_ot: "noldor-pq-mlkem1024-base-ot-v1".to_string(),
+                    signature_scheme: "ML-DSA-87 + SLH-DSA-SHA2-256f".to_string(),
+                    server_cert_leaf_sha384: "0".repeat(96),
+                    turns_count,
+                    models_used: vec![model.to_string()],
+                    min_reasoning_effort: Some("high".to_string()),
+                    policy_verified: true,
+                    strict_anti_forcing_ok: true,
+                    pure_single_user_turn: turns_count == 1,
+                    all_turns_completed_2xx: true,
+                    had_session_abort_or_error: false,
+                    chain_verified,
+                    anti_body_tamper_ok,
+                    anti_body_tamper_mode: Some(if strict_all == Some(true) {
+                        "preventive-zk".to_string()
+                    } else {
+                        "relay-attested-close-audit".to_string()
+                    }),
+                    strict_body_zk_all_turns: strict_all,
+                    tools_seen: Some(false),
+                    commit_before_decrypt: true,
+                    verifier_require_commit_before_decrypt: true,
+                    zero_retention: true,
+                    task_id: Some(format!("r12-conn-{conn_id}")),
+                    account_nullifier_sha384: Some(format!("{conn_id:096x}")),
+                    nullifier_source: Some("api-key-sha384".to_string()),
+                    initial_prompt_sha384: prompt_sha,
+                    initial_prompt_text: Some("hello".to_string()),
+                    final_output_sha384: output_sha,
+                    final_output_text: final_text,
+                    transcript_merkle_root_sha384: hex::encode(compute_merkle_root_sha384(&[])),
+                    repo_commit_sha: None,
+                    tee_attestation: None,
+                },
+                &kp,
+            )
+            .expect("sign test summary")
+        };
+
+        // 1. [R12-SC-H1] Immediate HTTP credential capture on head arrival (surviving body
+        //    timeout / I/O error) AND propagation of incomplete capture to receipt, summary,
+        //    and child-stream publication gates!
+        {
+            let guard_off = PiiGuard::new(PiiMode::Off);
+            let tracker_mu = StdMutex::new(RunCredentialTracker::default());
+            let incomplete = AtomicBool::new(false);
+
+            // (a) Valid head with opaque credential followed by body timeout: credential MUST be
+            //     captured immediately before body read fails!
+            let (mut client_w, mut server_s) = tokio::io::duplex(4096);
+            let body_timeout_tok = concat!("tok_", "r12_body_timeout_opaque_1111");
+            let head_only_req = format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer {body_timeout_tok}\r\nContent-Length: 500\r\n\r\n"
+            );
+            client_w
+                .write_all(head_only_req.as_bytes())
+                .await
+                .expect("write head only");
+            // Keep `client_w` open without writing the 500-byte body so body read times out!
+            let mut partial = Zeroizing::new(Vec::with_capacity(LOCAL_RELAY_MAX_HTTP_HEADER_BYTES));
+            let err = read_and_capture_local_http_request_with_expect(
+                &mut server_s,
+                &mut partial,
+                &tracker_mu,
+                &incomplete,
+                Some(Duration::from_millis(60)),
+                Some(Duration::from_millis(60)),
+            )
+            .await
+            .expect_err("stalled body MUST return IdleTimeout");
+            assert!(matches!(err, HttpRequestReadError::IdleTimeout));
+            drop(client_w);
+
+            // Even though the body timed out, the head credential MUST already be recorded and
+            // block child stdout/stderr!
+            let tracked = tracker_mu.lock().unwrap();
+            let mut out_buf = format!("output echoing {body_timeout_tok}").into_bytes();
+            let mut err_buf = b"ok".to_vec();
+            let child_res = audit_child_streams_after_run_with_capture_status(
+                &guard_off,
+                &tracked,
+                &mut out_buf,
+                &mut err_buf,
+                ChildStreamCaptureStatus::complete(),
+                ChildStreamCaptureStatus::complete(),
+                false,
+                false,
+                incomplete.load(Ordering::SeqCst),
+            );
+            assert!(
+                child_res.cli_output.is_none() && child_res.child_secret_leak_error.is_some(),
+                "head credential from body-timed-out request MUST block child output"
+            );
+            drop(tracked);
+
+            // (b) Unsupported `Expect` header MUST latch incomplete_capture across ALL publication
+            //     gates: receipt write audit, receipt secret scan, summary publication, and child!
+            let exp_tracker = StdMutex::new(RunCredentialTracker::default());
+            let exp_incomplete = AtomicBool::new(false);
+            let (mut exp_w, mut exp_s) = tokio::io::duplex(4096);
+            exp_w
+                .write_all(
+                    b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nExpect: unsupported-token\r\nContent-Length: 2\r\n\r\n{}",
+                )
+                .await
+                .unwrap();
+            let mut exp_partial =
+                Zeroizing::new(Vec::with_capacity(LOCAL_RELAY_MAX_HTTP_HEADER_BYTES));
+            let exp_err = read_and_capture_local_http_request_with_expect(
+                &mut exp_s,
+                &mut exp_partial,
+                &exp_tracker,
+                &exp_incomplete,
+                Some(Duration::from_secs(1)),
+                Some(Duration::from_secs(1)),
+            )
+            .await
+            .expect_err("unsupported Expect MUST fail");
+            assert!(matches!(exp_err, HttpRequestReadError::ExpectationFailed));
+            assert!(exp_incomplete.load(Ordering::SeqCst));
+
+            let snap = exp_tracker.lock().unwrap().snapshot();
+            assert!(snap.is_incomplete_capture() && snap.is_incomplete());
+
+            let clean_rcpt = make_verifiable_test_receipt(
+                &kp,
+                "api.anthropic.com",
+                "POST /v1/messages HTTP/1.1",
+                1,
+                1,
+                br#"{"messages":[{"role":"user","content":"hi"}]}"#,
+                br#"{"ok":true}"#,
+            );
+            let (rcpt_blocks, _) = audit_receipt_response_before_write_with_run_history(
+                &guard_off,
+                &clean_rcpt,
+                &[],
+                &snap,
+            );
+            assert!(
+                rcpt_blocks
+                    .iter()
+                    .any(|t| t == RUN_CREDENTIAL_CAPTURE_INCOMPLETE_TAG),
+                "incomplete capture MUST refuse receipt write: {rcpt_blocks:?}"
+            );
+
+            let raw_ok_req = b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: 2\r\n\r\n";
+            let ok_split =
+                parse_and_split_http_request(raw_ok_req, b"{}".to_vec(), "api.anthropic.com")
+                    .expect("split clean http");
+            let rcpt_scan = scan_turn_for_secret_leaks_with_run_history(
+                &ok_split,
+                b"{}",
+                b"{}",
+                &[],
+                &snap,
+            );
+            assert!(
+                rcpt_scan.hits > 0
+                    && rcpt_scan
+                        .leaks
+                        .iter()
+                        .any(|t| t == RUN_CREDENTIAL_CAPTURE_INCOMPLETE_TAG),
+                "incomplete capture MUST fail receipt secret scan: {rcpt_scan:?}"
+            );
+
+            let clean_sum = make_test_summary(1, 1, Some(true), true, true, "claude-opus-5-5", None);
+            let sum_blocks = audit_summary_receipt_before_write_with_run_history(
+                &guard_off,
+                &clean_sum,
+                &snap,
+            );
+            assert!(
+                sum_blocks
+                    .iter()
+                    .any(|t| t == RUN_CREDENTIAL_CAPTURE_INCOMPLETE_TAG),
+                "incomplete capture MUST refuse summary publication: {sum_blocks:?}"
+            );
+
+            let tracked_exp = exp_tracker.lock().unwrap();
+            let mut clean_out = b"clean answer".to_vec();
+            let mut clean_err = b"clean err".to_vec();
+            let withheld = audit_child_streams_after_run_with_capture_status(
+                &guard_off,
+                &tracked_exp,
+                &mut clean_out,
+                &mut clean_err,
+                ChildStreamCaptureStatus::complete(),
+                ChildStreamCaptureStatus::complete(),
+                false,
+                false,
+                false,
+            );
+            assert!(withheld.cli_output.is_none() && withheld.cli_output_redacted);
+            assert!(withheld.filtered_stderr.is_none());
+            assert!(withheld.credential_tracker_overflow_blocked);
+        }
+
+        // 2. [R12-SC-H2] Pre-send head + body scan blocks historical rotated credentials in BOTH
+        //    HTTP requests AND WebSocket upgrades (request target & unmasked headers)!
+        {
+            let old_rotated = concat!("tok_", "r12_rotated_history_2222");
+            let mut hist = RunCredentialTracker::default();
+            hist.record_one("cookie", format!("sid={old_rotated}").as_bytes());
+            let hist_snap = hist.snapshot();
+
+            // HTTP request with rotated historical credential in query string (unmasked Record 0)!
+            let http_target_head = format!(
+                "POST /v1/messages?leak={old_rotated} HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer new_fresh_tok_9999\r\nContent-Length: 2\r\n\r\n"
+            );
+            let http_split = parse_and_split_http_request(
+                http_target_head.as_bytes(),
+                b"{}".to_vec(),
+                "api.anthropic.com",
+            )
+            .expect("split http");
+            let http_scan = scan_request_pre_send_with_run_history(&http_split, b"{}", &hist_snap);
+            assert!(
+                http_scan.hits > 0,
+                "HTTP pre-send MUST block rotated historical credential in request target: {http_scan:?}"
+            );
+
+            // WS upgrade with rotated historical credential in unmasked header & request target!
+            let ws_target_head = format!(
+                "GET /v1/responses?prev={old_rotated} HTTP/1.1\r\nHost: api.openai.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer new_ws_tok_9999\r\n\r\n"
+            );
+            let ws_split = parse_and_split_ws_upgrade(ws_target_head.as_bytes(), "api.openai.com")
+                .expect("split ws upgrade");
+            let ws_scan = scan_request_pre_send_with_run_history(&ws_split, &[], &hist_snap);
+            assert!(
+                ws_scan.hits > 0,
+                "WS upgrade pre-send MUST block rotated historical credential in target/unmasked head: {ws_scan:?}"
+            );
+
+            // WS upgrade with rotated historical credential in unmasked custom header!
+            let ws_hdr_head = format!(
+                "GET /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nX-Debug-Hint: {old_rotated}\r\nAuthorization: Bearer new_ws_tok_8888\r\n\r\n"
+            );
+            let ws_hdr_split =
+                parse_and_split_ws_upgrade(ws_hdr_head.as_bytes(), "api.openai.com")
+                    .expect("split ws upgrade with custom header");
+            let ws_hdr_scan =
+                scan_request_pre_send_with_run_history(&ws_hdr_split, &[], &hist_snap);
+            assert!(
+                ws_hdr_scan.hits > 0,
+                "WS upgrade pre-send MUST block rotated historical credential in unmasked header: {ws_hdr_scan:?}"
+            );
+        }
+
+        // 3. [R12-SC-H3] Tracker overflow rejects ALL outgoing application & control traffic
+        //    (HTTP request, WS upgrade, WS turn payload, AND even empty WS control frames)!
+        {
+            let mut ovf_tracker = RunCredentialTracker::default();
+            for i in 0..=MAX_RUN_TRACKED_CREDENTIALS {
+                ovf_tracker.record_one("cookie", format!("sid=ovf_{i:04}_opaque").as_bytes());
+            }
+            assert!(ovf_tracker.is_overflowed());
+            let ovf_snap = ovf_tracker.snapshot();
+
+            let http_split = parse_and_split_http_request(
+                b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: 2\r\n\r\n",
+                b"{}".to_vec(),
+                "api.anthropic.com",
+            )
+            .unwrap();
+            let http_ovf = scan_request_pre_send_with_run_history(&http_split, b"{}", &ovf_snap);
+            assert!(
+                http_ovf
+                    .leaks
+                    .iter()
+                    .any(|t| t == RUN_CREDENTIAL_TRACKER_OVERFLOW_TAG),
+                "overflowed tracker MUST block HTTP pre-send: {http_ovf:?}"
+            );
+
+            let ws_split = parse_and_split_ws_upgrade(
+                b"GET /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                "api.openai.com",
+            )
+            .unwrap();
+            let ws_upg_ovf = scan_request_pre_send_with_run_history(&ws_split, &[], &ovf_snap);
+            assert!(
+                ws_upg_ovf
+                    .leaks
+                    .iter()
+                    .any(|t| t == RUN_CREDENTIAL_TRACKER_OVERFLOW_TAG),
+                "overflowed tracker MUST block WS upgrade pre-send: {ws_upg_ovf:?}"
+            );
+
+            let ws_turn_ovf = scan_ws_turn_pre_send_with_run_history(
+                &ws_split,
+                br#"{"type":"response.create","input":"clean"}"#,
+                &[],
+                &ovf_snap,
+            );
+            assert!(
+                ws_turn_ovf
+                    .leaks
+                    .iter()
+                    .any(|t| t == RUN_CREDENTIAL_TRACKER_OVERFLOW_TAG),
+                "overflowed tracker MUST block WS application turn pre-send: {ws_turn_ovf:?}"
+            );
+
+            let guard_off = PiiGuard::new(PiiMode::Off);
+            assert!(
+                matches!(
+                    check_ws_control_payload_pre_send(
+                        &guard_off,
+                        &ws_split,
+                        "ws_control_payload",
+                        b"",
+                        &[],
+                        &ovf_snap,
+                    ),
+                    Err(WsControlPreSendBlock::SecretLeak {
+                        tracker_overflowed: true,
+                        ..
+                    })
+                ),
+                "overflowed tracker MUST reject even empty WS control frames"
+            );
+        }
+
+        // 4. [R12-SC-H4] `build_agy_proxy_credential_recorder` captures BOTH request & response
+        //    credentials into `RunCredentialTracker` and fails closed on parse failure or overflow!
+        {
+            let run_creds = Arc::new(StdMutex::new(RunCredentialTracker::default()));
+            let incomplete = Arc::new(AtomicBool::new(false));
+            let recorder =
+                build_agy_proxy_credential_recorder(run_creds.clone(), incomplete.clone());
+
+            let req_tok = concat!("tok_", "r12_agy_direct_req_3333");
+            let req_head = format!(
+                "POST /v1internal:countTokens HTTP/1.1\r\nHost: cloudcode-pa.googleapis.com\r\nAuthorization: Bearer {req_tok}\r\nContent-Length: 2\r\n\r\n"
+            );
+            recorder(req_head.as_bytes(), false).expect("record AGY request head");
+
+            let resp_cookie = "AgyDirectRespSession4444";
+            let resp_head = format!(
+                "HTTP/1.1 200 OK\r\nSet-Cookie: sid={resp_cookie}; Path=/v1internal; HttpOnly\r\nContent-Length: 2\r\n\r\n"
+            );
+            recorder(resp_head.as_bytes(), true).expect("record AGY response head");
+            assert!(!incomplete.load(Ordering::SeqCst));
+
+            // Both request & response credentials captured via AGY proxy MUST now block child
+            // output even under PiiMode::Off!
+            let guard_off = PiiGuard::new(PiiMode::Off);
+            {
+                let tracked = run_creds.lock().unwrap();
+                let mut out1 = format!("echo {req_tok}").into_bytes();
+                let mut err1 = Vec::new();
+                let a1 = audit_child_streams_after_run(
+                    &guard_off,
+                    &tracked,
+                    &mut out1,
+                    &mut err1,
+                    false,
+                    false,
+                    false,
+                );
+                assert!(a1.cli_output.is_none() && a1.child_secret_leak_error.is_some());
+
+                let mut out2 = b"ok".to_vec();
+                let mut err2 = format!("err {resp_cookie}").into_bytes();
+                let a2 = audit_child_streams_after_run(
+                    &guard_off,
+                    &tracked,
+                    &mut out2,
+                    &mut err2,
+                    false,
+                    false,
+                    false,
+                );
+                assert!(a2.filtered_stderr.is_none() && a2.child_secret_leak_error.is_some());
+            }
+
+            // Malformed response head MUST fail closed AND latch both incomplete_capture and
+            // `any_incomplete_response_audit`!
+            assert!(
+                recorder(b"NOT_HTTP\r\n\r\n", true).is_err(),
+                "malformed AGY response head must return Err fail-closed"
+            );
+            assert!(incomplete.load(Ordering::SeqCst));
+            assert!(run_creds.lock().unwrap().is_incomplete_capture());
+            // Subsequent valid head MUST ALSO fail closed once incomplete is latched!
+            assert!(recorder(req_head.as_bytes(), false).is_err());
+        }
+
+        // 5. [R12-SC-M1] Active-turn automatic Pong guard checks PII, upgrade-request secret,
+        //    101-response secret, historical run credentials, and incomplete/overflowed tracker!
+        {
+            let ws_req_tok = concat!("tok_", "r12_active_pong_req_5555");
+            let raw_ws_upgrade = format!(
+                "GET /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer {ws_req_tok}\r\n\r\n"
+            );
+            let ws_split =
+                parse_and_split_ws_upgrade(raw_ws_upgrade.as_bytes(), "api.openai.com").unwrap();
+            let guard = PiiGuard::new(PiiMode::Scrub)
+                .with_forbidden_literals(vec!["canary-r12-active-pong".to_string()]);
+            let upgrade_101 = [TypedSecretSlice {
+                header_name: "set-cookie",
+                value: b"sid=ActivePong101Secret6666; HttpOnly",
+            }];
+            let mut hist = RunCredentialTracker::default();
+            hist.record_one("cookie", b"old=ActivePongHistSecret7777");
+            let hist_snap = hist.snapshot();
+
+            assert!(matches!(
+                check_ws_control_payload_pre_send(
+                    &guard,
+                    &ws_split,
+                    "ws_active_turn_auto_pong_payload",
+                    b"ping:canary-r12-active-pong",
+                    &upgrade_101,
+                    &hist_snap,
+                ),
+                Err(WsControlPreSendBlock::Pii(_))
+            ));
+            assert!(matches!(
+                check_ws_control_payload_pre_send(
+                    &guard,
+                    &ws_split,
+                    "ws_active_turn_auto_pong_payload",
+                    b"ping:ActivePong101Secret6666",
+                    &upgrade_101,
+                    &hist_snap,
+                ),
+                Err(WsControlPreSendBlock::SecretLeak { .. })
+            ));
+            assert!(matches!(
+                check_ws_control_payload_pre_send(
+                    &guard,
+                    &ws_split,
+                    "ws_active_turn_auto_pong_payload",
+                    b"ping:ActivePongHistSecret7777",
+                    &upgrade_101,
+                    &hist_snap,
+                ),
+                Err(WsControlPreSendBlock::SecretLeak { .. })
+            ));
+            assert!(
+                check_ws_control_payload_pre_send(
+                    &guard,
+                    &ws_split,
+                    "ws_active_turn_auto_pong_payload",
+                    b"hb-ok",
+                    &upgrade_101,
+                    &hist_snap,
+                )
+                .is_ok()
+            );
+        }
+
+        // 6. [R12-SC-M2] `AuditPersistWorker` keeps `Arc<OutDirExclusiveLock>` held inside the
+        //    in-flight `spawn_blocking` write even after `finish_with_deadline` times out and
+        //    aborts the async worker task and the caller drops its own lock clone!
+        {
+            let lock_dir = base.join("r12_audit_worker_lock");
+            create_private_output_dir(&lock_dir).expect("create lock_dir");
+            let out_dir_lock =
+                Arc::new(acquire_out_dir_exclusive_lock(&lock_dir).expect("acquire initial lock"));
+            let write_errs = Arc::new(StdMutex::new(BoundedErrorLog::default()));
+            let entered_blocking = Arc::new(std::sync::Barrier::new(2));
+            let release_blocking = Arc::new(std::sync::Barrier::new(2));
+            let entered_c = Arc::clone(&entered_blocking);
+            let release_c = Arc::clone(&release_blocking);
+
+            let mut worker = AuditPersistWorker::spawn_inner(
+                lock_dir.clone(),
+                Arc::new(Vec::new()),
+                write_errs,
+                Arc::clone(&out_dir_lock),
+                4,
+                Some(Arc::new(move || {
+                    entered_c.wait();
+                    release_c.wait();
+                })),
+            );
+            let sample_audit = ConnectionAuditReport {
+                conn_id: 42,
+                host: "api.anthropic.com".to_string(),
+                cipher_suite: "TLS_AES_256_GCM_SHA384".to_string(),
+                key_exchange_group: "X25519MLKEM768".to_string(),
+                turns_completed: 1,
+                turns_audited: 1,
+                body_records_audited: 1,
+                anti_body_tamper_ok: true,
+                error: None,
+            };
+            assert!(worker.try_enqueue_job_nonblocking(AuditPersistJob {
+                shutdown_audit: None,
+                daemon_audits: vec![sample_audit],
+                phase: "audit",
+            }));
+
+            // Wait until the blocking write closure is actively running.
+            tokio::task::spawn_blocking(move || entered_blocking.wait())
+                .await
+                .unwrap();
+
+            // Force `finish_with_deadline` to time out immediately and abort the async task, AND
+            // drop the caller's own `Arc<OutDirExclusiveLock>` handle!
+            let incomplete_latch = AtomicBool::new(false);
+            let _ = worker
+                .finish_with_deadline(
+                    None,
+                    tokio::time::Instant::now() + Duration::from_millis(20),
+                    &incomplete_latch,
+                )
+                .await;
+            assert!(incomplete_latch.load(Ordering::SeqCst));
+            drop(out_dir_lock);
+
+            // While the `spawn_blocking` write is still blocked on `release_blocking`, the
+            // directory lock MUST STILL BE HELD (another run cannot acquire it)!
+            let contested = acquire_out_dir_exclusive_lock(&lock_dir);
+            assert!(
+                contested.is_err(),
+                "directory lock MUST remain held while in-flight spawn_blocking audit write runs"
+            );
+
+            // Release the blocking write and verify the lock becomes acquirable cleanly once done!
+            tokio::task::spawn_blocking(move || release_blocking.wait())
+                .await
+                .unwrap();
+            let mut reacquired = false;
+            for _ in 0..50 {
+                if acquire_out_dir_exclusive_lock(&lock_dir).is_ok() {
+                    reacquired = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                reacquired,
+                "directory lock must be released once in-flight spawn_blocking audit write finishes"
+            );
+            assert!(lock_dir.join("conn-042.audit.json").exists());
+        }
+
+        // 7. [R12-SC-M3 + R12-NS-M10] Unified bundle protection covers BOTH direct-generation
+        //    layouts (parent `.gen.json`/`.gen.lock` sidecars + compatibility files) AND top-level
+        //    compatibility layouts (compatibility `audit.enc`/`audit.key` + sidecars + active gen)!
+        {
+            let bundle_dir = base.join("r12_unified_bundle_protect");
+            create_private_output_dir(&bundle_dir).expect("create bundle_dir");
+            let req = br#"{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}"#;
+            let resp = br#"{"id":"msg_1","model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}]}"#;
+            let leaf = TurnLeafRecord {
+                turn_index: 1,
+                request_line: "POST /v1/messages HTTP/1.1".to_string(),
+                request_body_sha384: hex::encode(Sha384::digest(req)),
+                response_body_sha384: hex::encode(Sha384::digest(resp)),
+                canonical_model: "claude-opus-5-5".to_string(),
+                reasoning_effort: "high".to_string(),
+                tool_calls_digest_sha384: hex::encode(Sha384::digest(b"")),
+            };
+            let merkle_root = hex::encode(compute_merkle_root_sha384(&[
+                compute_turn_leaf_sha384(&leaf),
+            ]));
+            let req_zstd = zstd::encode_all(req.as_slice(), 3).unwrap();
+            let resp_zstd = zstd::encode_all(resp.as_slice(), 3).unwrap();
+            let archive = LocalAuditArchive {
+                version: LOCAL_AUDIT_ARCHIVE_VERSION,
+                host: "api.anthropic.com".to_string(),
+                conn_id: 1,
+                turns: vec![LocalAuditTurnEntry {
+                    leaf,
+                    request_body_encoding: "plain".to_string(),
+                    request_body_zstd_b64: base64_encode(&req_zstd),
+                    response_body_zstd_b64: base64_encode(&resp_zstd),
+                }],
+            };
+            let mut summary =
+                make_test_summary(1, 1, Some(true), true, true, "claude-opus-5-5", Some("ok".into()));
+            summary.payload.transcript_merkle_root_sha384 = merkle_root;
+            let summary = SignedSummaryReceipt::sign(summary.payload, &kp).unwrap();
+
+            let top_sum = bundle_dir.join("conn-001.summary.receipt.json");
+            let top_enc = bundle_dir.join("conn-001.audit.enc");
+            let top_key = bundle_dir.join("conn-001.audit.key");
+            persist_summary_and_audit_bundle(&archive, &summary, &top_sum, &top_enc, &top_key)
+                .expect("persist bundle");
+
+            let (direct_gen_sum, _) = load_signed_summary_receipt(&top_sum).unwrap();
+            let (parent_manifest, parent_lock) =
+                generation_manifest_and_lock_paths(&top_sum).expect("manifest & lock");
+            let gen_dir = direct_gen_sum.parent().unwrap();
+            let gen_enc = gen_dir.join("audit.enc");
+            let gen_key = gen_dir.join("audit.key");
+
+            // (a) Top-level layout: `cmd_verify` MUST protect top-level compatibility `audit.enc`
+            //     and `audit.key` (previously missed!) as well as manifest/lock/gen siblings!
+            for target in [&top_enc, &top_key, &parent_manifest, &parent_lock, &gen_enc, &gen_key] {
+                let err = cmd_verify(
+                    None,
+                    Some(top_sum.clone()),
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    "default-epoch-v1".to_string(),
+                    Some(vk_path.clone()),
+                    false,
+                    Vec::new(),
+                    Some(target.clone()),
+                    None,
+                    None,
+                    Vec::new(),
+                    None,
+                    false,
+                )
+                .expect_err("cmd_verify (top-level) MUST protect all bundle files");
+                assert!(
+                    err.to_string().contains("refusing to overwrite"),
+                    "unexpected error for {}: {err:#}",
+                    target.display()
+                );
+            }
+
+            // (b) Direct-generation layout: BOTH `cmd_verify` AND `cmd_reveal` MUST protect parent
+            //     `.gen.json` manifest and `.gen.lock` sidecars (previously missed!) and gen files!
+            for target in [&parent_manifest, &parent_lock, &gen_enc, &gen_key, &top_enc, &top_key] {
+                let err_v = cmd_verify(
+                    None,
+                    Some(direct_gen_sum.clone()),
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    "default-epoch-v1".to_string(),
+                    Some(vk_path.clone()),
+                    false,
+                    Vec::new(),
+                    Some(target.clone()),
+                    None,
+                    None,
+                    Vec::new(),
+                    None,
+                    false,
+                )
+                .expect_err("cmd_verify (direct-gen) MUST protect parent manifest/lock and bundle files");
+                assert!(
+                    err_v.to_string().contains("refusing to overwrite"),
+                    "unexpected verify error for {}: {err_v:#}",
+                    target.display()
+                );
+
+                let err_r = cmd_reveal(
+                    direct_gen_sum.clone(),
+                    gen_enc.clone(),
+                    gen_key.clone(),
+                    vec![1],
+                    target.clone(),
+                )
+                .expect_err("cmd_reveal (direct-gen) MUST protect parent manifest/lock and bundle files");
+                assert!(
+                    err_r.to_string().contains("refusing to overwrite"),
+                    "unexpected reveal error for {}: {err_r:#}",
+                    target.display()
+                );
+            }
+
+            // (c) Case-aliased direct-generation summary (`SUMMARY.RECEIPT.JSON` on case-insensitive
+            //     volumes) MUST STILL protect `audit.key` and `audit.enc`!
+            if !dir_is_case_sensitive_for_path(gen_dir) {
+                let upper_gen_sum = gen_dir.join("SUMMARY.RECEIPT.JSON");
+                for target in [&gen_key, &gen_enc, &parent_manifest, &parent_lock] {
+                    let err_alias = cmd_verify(
+                        None,
+                        Some(upper_gen_sum.clone()),
+                        None,
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                        "default-epoch-v1".to_string(),
+                        Some(vk_path.clone()),
+                        false,
+                        Vec::new(),
+                        Some(target.clone()),
+                        None,
+                        None,
+                        Vec::new(),
+                        None,
+                        false,
+                    )
+                    .expect_err("case-aliased direct-gen summary MUST protect siblings & parent sidecars");
+                    assert!(
+                        err_alias.to_string().contains("refusing to overwrite"),
+                        "unexpected case-alias error for {}: {err_alias:#}",
+                        target.display()
+                    );
+                }
+            }
+        }
+
+        // 8. [R12-SC-M6] Streaming summary finalization (`verify_run_summaries_incremental`)
+        //    verifies summaries one at a time, accumulates counts/nullifiers/efforts/policy/audit
+        //    coverage, and drops each full `SignedSummaryReceipt` immediately!
+        {
+            let sum_dir = base.join("r12_streaming_summaries");
+            create_private_output_dir(&sum_dir).expect("create sum_dir");
+            let s1 = make_test_summary(
+                1,
+                2,
+                Some(true),
+                true,
+                true,
+                "claude-opus-5-5",
+                Some("A".repeat(4096)),
+            );
+            let s2 = make_test_summary(
+                2,
+                3,
+                Some(false),
+                true,
+                true,
+                "claude-opus-5-5",
+                Some("B".repeat(4096)),
+            );
+            let p1 = sum_dir.join("conn-001.summary.receipt.json");
+            let p2 = sum_dir.join("conn-002.summary.receipt.json");
+            write_private_output_file(&p1, &serde_json::to_vec(&s1).unwrap()).unwrap();
+            write_private_output_file(&p2, &serde_json::to_vec(&s2).unwrap()).unwrap();
+
+            let entries = vec![
+                (1u64, p1.clone(), sum_dir.join("conn-001.audit.enc"), sum_dir.join("conn-001.audit.key")),
+                (2u64, p2.clone(), sum_dir.join("conn-002.audit.enc"), sum_dir.join("conn-002.audit.key")),
+            ];
+            let audits = vec![ConnectionAuditReport {
+                conn_id: 2,
+                host: "api.anthropic.com".to_string(),
+                cipher_suite: "TLS_AES_256_GCM_SHA384".to_string(),
+                key_exchange_group: "X25519MLKEM768".to_string(),
+                turns_completed: 3,
+                turns_audited: 3,
+                body_records_audited: 3,
+                anti_body_tamper_ok: true,
+                error: None,
+            }];
+            let mp = ModelPolicy::from_parts(Some(PolicyPreset::FrontierHigh), &[], None)
+                .unwrap()
+                .unwrap();
+            let mut nullifiers = Vec::new();
+            let mut efforts = Vec::new();
+            let mut policy_errs = BoundedErrorLog::default();
+            let res = verify_run_summaries_incremental(
+                &entries,
+                &vk,
+                &audits,
+                false,
+                true,
+                Some(&mp),
+                &mut nullifiers,
+                &mut efforts,
+                &mut policy_errs,
+            )
+            .expect("streaming summary verification must pass");
+            assert_eq!(res.summaries_count, 2);
+            assert_eq!(res.total_turns_count, 5);
+            assert!(res.all_chain_verified);
+            assert!(res.policy_checked_any);
+            assert!(res.audit_errors.is_empty());
+            assert!(policy_errs.is_empty());
+            assert_eq!(nullifiers.len(), 2);
+            assert_eq!(efforts, vec!["high".to_string()]);
+        }
+
+        // 9. [R12-NS-M2] `validate_verifier_path_config` shares `registry_sidecar_lock_path` and
+        //    rejects directory-form / trailing-slash `--nullifier-db` paths BEFORE startup!
+        {
+            let vdir = base.join("r12_verifier_db_dirform");
+            create_private_output_dir(&vdir).expect("create vdir");
+            let key_path = vdir.join("verifier.pqkey.json");
+            let pub_path = vdir.join("verifier.pqpub.json");
+            let trailing_slash_db = PathBuf::from(format!("{}/nullifiers.db/", vdir.display()));
+            assert!(
+                validate_verifier_path_config(
+                    &key_path,
+                    false,
+                    Some(&pub_path),
+                    Some(&trailing_slash_db),
+                )
+                .is_err(),
+                "trailing-slash directory-form --nullifier-db MUST be rejected before keypair/pubkey creation"
+            );
+            let dot_db = vdir.join(".");
+            assert!(
+                validate_verifier_path_config(&key_path, false, Some(&pub_path), Some(&dot_db))
+                    .is_err(),
+                "dot directory-form --nullifier-db MUST be rejected"
+            );
+            // Normal DB path still rejects pubkey colliding with canonical `.lock`!
+            let ok_db = vdir.join("nullifiers.db");
+            let ok_lock = registry_sidecar_lock_path(&ok_db).unwrap();
+            assert!(
+                validate_verifier_path_config(&key_path, false, Some(&ok_lock), Some(&ok_db))
+                    .is_err(),
+                "pubkey aliasing canonical registry lock path MUST be rejected"
+            );
+        }
+
+        // 10. [R12-SC-L1] `codex_auth_json_uses_chatgpt_oauth` matches supported modes EXACTLY
+        //     (`chatgpt`, `chatgpt_oauth`, `oauth`) AND requires a recognized nonempty token field!
+        {
+            let odir = base.join("r12_codex_oauth_modes");
+            create_private_output_dir(&odir).expect("create odir");
+
+            // Malformed prefix starting with `chatgpt` MUST return false even with valid token!
+            for bad_mode in [
+                "chatgpt_disabled",
+                "chatgpt-apikey",
+                "chatgpt2",
+                "unknown_mode",
+            ] {
+                let p = odir.join(format!("bad_{bad_mode}.json"));
+                std::fs::write(
+                    &p,
+                    format!(r#"{{"auth_mode":"{bad_mode}","tokens":{{"access_token":"eyJtok"}}}}"#),
+                )
+                .unwrap();
+                assert!(
+                    !codex_auth_json_uses_chatgpt_oauth(&p),
+                    "unsupported auth_mode {bad_mode:?} MUST return false"
+                );
+            }
+
+            // Supported mode WITHOUT a recognized nonempty token field MUST return false!
+            for good_mode in ["chatgpt", "chatgpt_oauth", "oauth"] {
+                let p_no_tok = odir.join(format!("notok_{good_mode}.json"));
+                std::fs::write(
+                    &p_no_tok,
+                    format!(r#"{{"auth_mode":"{good_mode}","tokens":{{"account_id":"acct_1"}}}}"#),
+                )
+                .unwrap();
+                assert!(
+                    !codex_auth_json_uses_chatgpt_oauth(&p_no_tok),
+                    "auth_mode {good_mode:?} without recognized token MUST return false"
+                );
+
+                let p_ok = odir.join(format!("ok_{good_mode}.json"));
+                std::fs::write(
+                    &p_ok,
+                    format!(r#"{{"auth_mode":"{good_mode}","tokens":{{"refresh_token":"rt_ok"}}}}"#),
+                )
+                .unwrap();
+                assert!(
+                    codex_auth_json_uses_chatgpt_oauth(&p_ok),
+                    "exact supported auth_mode {good_mode:?} with nonempty token MUST return true"
+                );
+            }
+        }
+
+        // 11. [R12-SC-L3] `verify_offline_chain_streaming` uses `push_verified` (single verify
+        //     pass per receipt) and verifies valid chains & rejects tampered chains accurately!
+        {
+            let cdir = base.join("r12_chain_single_verify");
+            create_private_output_dir(&cdir).expect("create cdir");
+            let conn_uid = "c".repeat(96);
+            let mut p1_payload = make_verifiable_test_receipt(
+                &kp,
+                "api.anthropic.com",
+                "POST /v1/messages HTTP/1.1",
+                1,
+                1,
+                br#"{"model":"claude-opus-5-5","thinking":{"type":"enabled","budget_tokens":16000},"messages":[{"role":"user","content":"step1"}]}"#,
+                br#"{"id":"m1","type":"message","model":"claude-opus-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"ans1"}]}"#,
+            )
+            .payload;
+            p1_payload.timestamp_utc = "2026-12-10T00:00:01Z".into();
+            p1_payload.verifier_conn_uid = Some(conn_uid.clone());
+            p1_payload.reused_tls_connection = false;
+            p1_payload.response_headers_redacted =
+                vec![("content-type".into(), "application/json".into())];
+            let r1 = SignedReceipt::sign(p1_payload, &kp).unwrap();
+
+            let mut p2_payload = make_verifiable_test_receipt(
+                &kp,
+                "api.anthropic.com",
+                "POST /v1/messages HTTP/1.1",
+                2,
+                1,
+                br#"{"model":"claude-opus-5-5","thinking":{"type":"enabled","budget_tokens":16000},"messages":[{"role":"user","content":"step1"},{"role":"assistant","content":"ans1"},{"role":"user","content":"step2"}]}"#,
+                br#"{"id":"m2","type":"message","model":"claude-opus-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"ans2"}]}"#,
+            )
+            .payload;
+            p2_payload.timestamp_utc = "2026-12-10T00:00:02Z".into();
+            p2_payload.verifier_conn_uid = Some(conn_uid);
+            p2_payload.reused_tls_connection = true;
+            p2_payload.response_headers_redacted =
+                vec![("content-type".into(), "application/json".into())];
+            let r2 = SignedReceipt::sign(p2_payload, &kp).unwrap();
+
+            let f1 = cdir.join("wire-001.receipt.json");
+            let f2 = cdir.join("wire-002.receipt.json");
+            write_private_output_file(&f1, &serde_json::to_vec(&r1).unwrap()).unwrap();
+            write_private_output_file(&f2, &serde_json::to_vec(&r2).unwrap()).unwrap();
+
+            let mp = ModelPolicy::from_parts(Some(PolicyPreset::FrontierHigh), &[], None)
+                .unwrap()
+                .unwrap();
+            let mut single_vk = None;
+            let (rep, matched) = verify_offline_chain_streaming(
+                &[f1, f2],
+                Some(&vk),
+                Some(&mp),
+                &mut single_vk,
+                Some(&r2),
+            )
+            .expect("single-verify push_verified chain must succeed");
+            assert!(rep.chain_verified);
+            assert!(matched);
+        }
+
+        // 12. [R12-NS-L3] Case-insensitive fallback is gated on actual directory case sensitivity
+        //     so case-sensitive volumes do NOT reject distinct files differing only in case!
+        {
+            let cs_dir = base.join("r12_case_sensitivity");
+            create_private_output_dir(&cs_dir).expect("create cs_dir");
+            let lower = cs_dir.join("report.json");
+            let upper = cs_dir.join("REPORT.JSON");
+            // On a case-sensitive volume (`Some(true)`), distinct-case non-existent paths MUST NOT
+            // collide via the fallback!
+            assert!(
+                !paths_match_case_insensitive_in_same_dir_with_sensitivity(
+                    &lower,
+                    &upper,
+                    Some(true),
+                )
+                .unwrap(),
+                "case-sensitive volume MUST NOT trigger case-insensitive match"
+            );
+            // On a case-insensitive volume (`Some(false)`), distinct-case paths in the same dir
+            // MUST still be flagged as colliding!
+            assert!(
+                paths_match_case_insensitive_in_same_dir_with_sensitivity(
+                    &lower,
+                    &upper,
+                    Some(false),
+                )
+                .unwrap(),
+                "case-insensitive volume MUST flag differing-case paths in same dir"
+            );
+            assert!(
+                ensure_not_protected_input_path_with_case_override(
+                    &[lower.clone()],
+                    &upper,
+                    "--out",
+                    Some(false),
+                )
+                .is_err(),
+                "case-insensitive override MUST reject differing-case collision"
+            );
+            if dir_is_case_sensitive_for_path(&cs_dir) {
+                assert!(
+                    ensure_not_protected_input_path(&[lower], &upper, "--out").is_ok(),
+                    "case-sensitive host volume MUST allow distinct files differing only in case"
+                );
+            } else {
+                assert!(
+                    ensure_not_protected_input_path(&[lower], &upper, "--out").is_err(),
+                    "case-insensitive host volume MUST reject files differing only in case"
                 );
             }
         }

@@ -1145,6 +1145,30 @@ fn collect_ws_protocol_token_sha384s(
     }
 }
 
+/// Strictly parses comma-separated RFC 6455 `Sec-WebSocket-Protocol` subprotocol tokens,
+/// skipping empty comma elements while rejecting any nonempty malformed token (bytes outside
+/// RFC 9110 `tchar`) instead of silently dropping it (`[R12-WS-L2]`).
+fn collect_ws_protocol_token_sha384s_strict(
+    header_val: &str,
+    out: &mut Vec<[u8; 48]>,
+    seen: &mut HashSet<[u8; 48]>,
+) -> Result<()> {
+    for part in header_val.split(',') {
+        let tok = trim_http_ows(part);
+        if tok.is_empty() {
+            continue;
+        }
+        if !tok.bytes().all(is_http_tchar) {
+            bail!("Sec-WebSocket-Protocol header contains malformed subprotocol token");
+        }
+        let digest = hash_ws_protocol_token_sha384(tok);
+        if seen.insert(digest) {
+            out.push(digest);
+        }
+    }
+    Ok(())
+}
+
 /// Extracts SHA-384 digests of all valid RFC 6455 `Sec-WebSocket-Protocol` subprotocol tokens
 /// offered in a parsed header list (preserving privacy for credential-bearing tokens).
 pub fn extract_offered_ws_protocol_sha384s(headers: &[(String, String)]) -> Vec<[u8; 48]> {
@@ -1210,7 +1234,7 @@ pub fn extract_offered_ws_protocol_sha384s_from_raw_head(
                 );
             }
             let val = std::str::from_utf8(val_bytes).expect("ASCII header value");
-            collect_ws_protocol_token_sha384s(val, &mut out, &mut seen);
+            collect_ws_protocol_token_sha384s_strict(val, &mut out, &mut seen)?;
         }
     }
     Ok(out)
@@ -1369,11 +1393,11 @@ pub fn extract_ws_key_and_protocol_digests_from_raw_head(
                 ws_key = Some(val.to_string());
             }
             "sec-websocket-protocol" => {
-                collect_ws_protocol_token_sha384s(
+                collect_ws_protocol_token_sha384s_strict(
                     val,
                     &mut offered_protocol_sha384s,
                     &mut offered_protocol_seen,
-                );
+                )?;
             }
             _ => {}
         }
@@ -2604,14 +2628,17 @@ impl CodexWsTurnTracker {
         let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
         let is_lifecycle = is_authoritative_response_lifecycle_event(ev_type);
 
-        // [R6-H-M10 / R11-WS-H1 / R11-WS-M6] Accept authoritative positive serving model ONLY
-        // from `/response/model` on OpenAI Responses lifecycle events (never crediting a
-        // non-authoritative top-level `/model` for positive attribution), comparing canonical
-        // model IDs while preserving the original raw spelling for display, and still latching
-        // `model_conflict` if a non-authoritative top-level `/model` disagrees with `/response/model`.
+        // [R6-H-M10 / R11-WS-H1 / R11-WS-M6 / R12-WS-L1] Accept authoritative positive serving
+        // model ONLY from `/response/model` on OpenAI Responses lifecycle events that pass
+        // `policy::is_valid_openai_responses_lifecycle_envelope` (rejecting incompatible `object`
+        // discriminators, non-assistant roles, compaction-only payloads, failed/incomplete turns,
+        // and cross-protocol fields), while still observing `/response/model` and top-level
+        // `/model` on any lifecycle event for conflict detection.
         if is_lifecycle {
+            let allow_positive_credit =
+                crate::policy::is_valid_openai_responses_lifecycle_envelope(&val);
             if let Some(m) = val.pointer("/response/model").and_then(Value::as_str) {
-                self.observe_lifecycle_model(m, true);
+                self.observe_lifecycle_model(m, allow_positive_credit);
             }
             if let Some(m) = val.get("model").and_then(Value::as_str) {
                 self.observe_lifecycle_model(m, false);
@@ -5131,5 +5158,107 @@ mod tests {
         let err_preview = t_err.response_text_preview();
         assert_eq!(err_preview.chars().count(), PREVIEW_MAX_CHARS);
         assert!(err_preview.starts_with("[error] ERR-START-"));
+    }
+
+    #[test]
+    fn test_r12_ws_l1_l2_lifecycle_envelope_credit_and_strict_subprotocol_tokens() {
+        // 1. [R12-WS-L1] `CodexWsTurnTracker::feed_server_text` gates positive `response_model()`
+        //    attribution on `policy::is_valid_openai_responses_lifecycle_envelope` while preserving
+        //    separate conflict observation.
+        // 1a. Incompatible `object` discriminator on outer event or nested `response` must NOT
+        //     grant positive `response_model()`.
+        for invalid_ev in [
+            r#"{"type":"response.created","object":"list","response":{"id":"r1","model":"gpt-6.2-astra"}}"#,
+            r#"{"type":"response.created","response":{"id":"r1","object":"model","model":"gpt-6.2-astra"}}"#,
+            r#"{"type":"response.completed","response":{"id":"r1","object":"chat.completion","model":"gpt-6.2-astra","status":"completed"}}"#,
+            r#"{"type":"response.completed","choices":[],"response":{"id":"r1","model":"gpt-6.2-astra","status":"completed"}}"#,
+            r#"{"type":"response.failed","response":{"id":"r1","model":"gpt-6.2-astra","status":"failed"}}"#,
+            r#"{"type":"response.incomplete","response":{"id":"r1","model":"gpt-6.2-astra","status":"incomplete"}}"#,
+        ] {
+            let mut t = CodexWsTurnTracker::new();
+            let _ = t.feed_server_text(invalid_ev).unwrap();
+            assert_eq!(
+                t.response_model(),
+                None,
+                "R12-WS-L1: invalid/incompatible lifecycle envelope must NOT grant positive model: {invalid_ev}"
+            );
+            assert_eq!(t.model_conflict(), None);
+        }
+
+        // 1b. Separate conflict observation STILL catches a model mismatch between an
+        //     incompatible-object lifecycle event and a subsequent valid lifecycle event!
+        let mut t_conflict = CodexWsTurnTracker::new();
+        t_conflict
+            .feed_server_text(
+                r#"{"type":"response.created","response":{"id":"r2","object":"list","model":"gpt-5-mini"}}"#,
+            )
+            .unwrap();
+        assert_eq!(t_conflict.response_model(), None);
+        t_conflict
+            .feed_server_text(
+                r#"{"type":"response.completed","response":{"id":"r2","object":"response","model":"gpt-6.2-astra","status":"completed","output_text":"ok"}}"#,
+            )
+            .unwrap();
+        assert_eq!(t_conflict.response_model(), None);
+        assert!(
+            t_conflict.model_conflict().is_some(),
+            "R12-WS-L1: conflicting model on incompatible-object lifecycle event must still latch conflict"
+        );
+
+        // 1c. Valid OpenAI Responses lifecycle envelope (with `"object":"response"`) grants positive model.
+        let mut t_ok = CodexWsTurnTracker::new();
+        t_ok.feed_server_text(
+            r#"{"type":"response.created","object":"response","response":{"id":"r3","object":"response","model":"gpt-6.2-astra"}}"#,
+        )
+        .unwrap();
+        assert_eq!(t_ok.response_model(), Some("gpt-6.2-astra"));
+        assert_eq!(t_ok.model_conflict(), None);
+
+        // 2. [R12-WS-L2] Strict raw-head subprotocol helpers MUST reject malformed nonempty tokens
+        //    instead of silently skipping them and returning a partial offer list.
+        let make_ws_head = |proto_val: &str| -> String {
+            format!(
+                "GET /v1/responses HTTP/1.1\r\n\
+                 Host: api.openai.com\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Protocol: {proto_val}\r\n\r\n"
+            )
+        };
+        for bad_proto in [
+            "realtime, bad token",
+            "realtime, bad/token",
+            "bad;param",
+            "\"quoted\"",
+            "realtime, (paren)",
+        ] {
+            let raw = make_ws_head(bad_proto);
+            assert!(
+                extract_offered_ws_protocol_sha384s_from_raw_head(raw.as_bytes()).is_err(),
+                "R12-WS-L2: extract_offered_ws_protocol_sha384s_from_raw_head must reject {bad_proto:?}"
+            );
+            assert!(
+                extract_ws_key_and_protocol_digests_from_raw_head(raw.as_bytes()).is_err(),
+                "R12-WS-L2: extract_ws_key_and_protocol_digests_from_raw_head must reject {bad_proto:?}"
+            );
+        }
+
+        // Empty comma elements alongside valid RFC 9110 tokens remain accepted.
+        let valid_raw = make_ws_head("realtime, , chat.v1");
+        let digests = extract_offered_ws_protocol_sha384s_from_raw_head(valid_raw.as_bytes())
+            .expect("valid tokens with empty comma element must succeed");
+        assert_eq!(
+            digests,
+            vec![
+                hash_ws_protocol_token_sha384("realtime"),
+                hash_ws_protocol_token_sha384("chat.v1"),
+            ]
+        );
+        let (_, key_digests) =
+            extract_ws_key_and_protocol_digests_from_raw_head(valid_raw.as_bytes())
+                .expect("strict key+protocol helper must accept valid tokens");
+        assert_eq!(key_digests, digests);
     }
 }

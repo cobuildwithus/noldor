@@ -490,24 +490,56 @@ fn scrub_rcot_receiver_output(out: &mut RCOTReceiverOutput<bool, Block>) {
     out.msgs.clear();
 }
 
+#[inline]
+fn drain_and_scrub_pinned<F, O>(mut inner: Pin<&mut Option<F>>, scrub: fn(&mut O))
+where
+    F: MpzOutput<O>,
+{
+    if let Some(fut) = inner.as_mut().as_pin_mut() {
+        let mut noop_cx = TaskContext::from_waker(Waker::noop());
+        if let Poll::Ready(Ok(mut output)) = fut.poll(&mut noop_cx) {
+            scrub(&mut output);
+        }
+    }
+    inner.set(None);
+}
+
 pin_project_lite::pin_project! {
     /// Poison-aware wrapper around a queued RCOT output future (`RCOTSender::Future` or
     /// `RCOTReceiver::Future`).
     ///
     /// Gates BOTH [`Future::poll`] and [`mpz_common::future::Output::try_recv`] against the
     /// parent RCOT pool's shared poison state so an in-flight flush completing after a sibling
-    /// poisons the pool can never deliver RCOT correlations, and wakes pending consumers
-    /// immediately upon pool poisoning.
-    pub struct PoisonAwareRcotFuture<F, O> {
+    /// poisons the pool can never deliver RCOT correlations, drains and scrubs any ready output
+    /// before clearing or dropping the inner future, and wakes pending consumers immediately upon
+    /// pool poisoning.
+    pub struct PoisonAwareRcotFuture<F, O>
+    where
+        F: MpzOutput<O>,
+    {
         #[pin]
         inner: Option<F>,
         waiter: PoisonWaiter,
         scrub: fn(&mut O),
         _marker: PhantomData<fn() -> O>,
     }
+
+    impl<F, O> PinnedDrop for PoisonAwareRcotFuture<F, O>
+    where
+        F: MpzOutput<O>,
+    {
+        fn drop(this: Pin<&mut Self>) {
+            let this = this.project();
+            drain_and_scrub_pinned(this.inner, *this.scrub);
+            this.waiter.clear();
+        }
+    }
 }
 
-impl<F, O> PoisonAwareRcotFuture<F, O> {
+impl<F, O> PoisonAwareRcotFuture<F, O>
+where
+    F: MpzOutput<O>,
+{
     fn new(inner: F, poison: Arc<RcotPoisonState>, scrub: fn(&mut O)) -> Self {
         Self {
             inner: Some(inner),
@@ -518,7 +550,10 @@ impl<F, O> PoisonAwareRcotFuture<F, O> {
     }
 }
 
-impl<F, O> std::fmt::Debug for PoisonAwareRcotFuture<F, O> {
+impl<F, O> std::fmt::Debug for PoisonAwareRcotFuture<F, O>
+where
+    F: MpzOutput<O>,
+{
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PoisonAwareRcotFuture")
             .field("active", &self.inner.is_some())
@@ -536,7 +571,7 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
         if this.waiter.is_poisoned() {
-            this.inner.set(None);
+            drain_and_scrub_pinned(this.inner, *this.scrub);
             this.waiter.clear();
             return Poll::Ready(Err(canceled_rcot_output()));
         }
@@ -564,7 +599,8 @@ where
             }
             Poll::Pending => {
                 if this.waiter.register(cx.waker()) {
-                    this.inner.set(None);
+                    drain_and_scrub_pinned(this.inner, *this.scrub);
+                    this.waiter.clear();
                     return Poll::Ready(Err(canceled_rcot_output()));
                 }
                 Poll::Pending
@@ -2628,6 +2664,9 @@ impl Qs1ServerState {
         debug_assert_eq!(init_vm_bits, expected_init_blocks * 128);
         let init_blocks = init_vm_bits.div_ceil(128).max(expected_init_blocks);
 
+        if dual.is_poisoned() {
+            bail!("QS-1 server: DualFerretServer pool is poisoned and cannot be reused");
+        }
         guard.disarm();
         Ok(Self {
             vm,
@@ -2821,6 +2860,9 @@ impl Qs1ServerState {
                 jwt_nullifier,
             )
             .await?;
+        if self.is_poisoned() {
+            bail!("QS-1 server: DualFerretServer pool is poisoned and cannot be reused");
+        }
         guard.disarm();
         Ok(out)
     }
@@ -3198,6 +3240,9 @@ impl Qs1ServerState {
         let rec = self
             .prove_plaintext_record_inner(ctx, record_seq, inner_plaintext, sid, inner_len, m)
             .await?;
+        if self.is_poisoned() {
+            bail!("QS-1 server: DualFerretServer pool is poisoned and cannot be reused");
+        }
         guard.disarm();
         Ok(rec)
     }
@@ -3459,6 +3504,9 @@ impl Qs1ClientState {
         debug_assert_eq!(init_vm_bits, expected_init_blocks * 128);
         let init_blocks = init_vm_bits.div_ceil(128).max(expected_init_blocks);
 
+        if dual.is_poisoned() {
+            bail!("QS-1 client: DualFerretClient pool is poisoned and cannot be reused");
+        }
         guard.disarm();
         Ok(Self {
             vm,
@@ -3611,6 +3659,9 @@ impl Qs1ClientState {
                 jwt_nullifier,
             )
             .await?;
+        if self.is_poisoned() {
+            bail!("QS-1 client: DualFerretClient pool is poisoned and cannot be reused");
+        }
         guard.disarm();
         Ok(out)
     }
@@ -4005,6 +4056,9 @@ impl Qs1ClientState {
         let rec = self
             .verify_plaintext_record_inner(ctx, record_seq, inner_plaintext, sid, inner_len, m)
             .await?;
+        if self.is_poisoned() {
+            bail!("QS-1 client: DualFerretClient pool is poisoned and cannot be reused");
+        }
         guard.disarm();
         Ok(rec)
     }
@@ -4266,6 +4320,7 @@ mod tests {
             inner: S,
             bytes_written: Arc<AtomicUsize>,
             bytes_read: Arc<AtomicUsize>,
+            poison_trigger: Arc<StdMutex<Option<(usize, Arc<RcotPoisonState>)>>>,
         }
     }
 
@@ -4295,7 +4350,14 @@ mod tests {
             let this = self.project();
             let res = this.inner.poll_write(cx, buf);
             if let Poll::Ready(Ok(n)) = &res {
-                this.bytes_written.fetch_add(*n, Ordering::Relaxed);
+                let total = this.bytes_written.fetch_add(*n, Ordering::Relaxed) + *n;
+                if let Ok(mut guard) = this.poison_trigger.lock()
+                    && let Some((threshold, _)) = guard.as_ref()
+                    && total >= *threshold
+                    && let Some((_, poison)) = guard.take()
+                {
+                    poison.poison();
+                }
             }
             res
         }
@@ -4334,6 +4396,8 @@ mod tests {
         v_session: MpzSession,
         p_tx: Arc<AtomicUsize>,
         v_tx: Arc<AtomicUsize>,
+        p_poison_trigger: Arc<StdMutex<Option<(usize, Arc<RcotPoisonState>)>>>,
+        v_poison_trigger: Arc<StdMutex<Option<(usize, Arc<RcotPoisonState>)>>>,
         close_p: Arc<AtomicBool>,
         waker_p: Arc<Mutex<Option<Waker>>>,
         close_v: Arc<AtomicBool>,
@@ -4356,16 +4420,20 @@ mod tests {
             let p_rx = Arc::new(AtomicUsize::new(0));
             let v_tx = Arc::new(AtomicUsize::new(0));
             let v_rx = Arc::new(AtomicUsize::new(0));
+            let p_poison_trigger = Arc::new(StdMutex::new(None));
+            let v_poison_trigger = Arc::new(StdMutex::new(None));
 
             let ca = CountingStream {
                 inner: a,
                 bytes_written: p_tx.clone(),
                 bytes_read: p_rx,
+                poison_trigger: p_poison_trigger.clone(),
             };
             let cb = CountingStream {
                 inner: b,
                 bytes_written: v_tx.clone(),
                 bytes_read: v_rx,
+                poison_trigger: v_poison_trigger.clone(),
             };
 
             fn spawn_mux<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
@@ -4409,6 +4477,8 @@ mod tests {
                 v_session,
                 p_tx,
                 v_tx,
+                p_poison_trigger,
+                v_poison_trigger,
                 close_p: cp,
                 waker_p: wp,
                 close_v: cv,
@@ -7502,6 +7572,368 @@ mod tests {
                 server.qs1_receiver.inner.try_lock().unwrap().available() >= 1,
                 "control check: inner server qs1 flush completed before post-flush poison recheck"
             );
+            wire.close().await;
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn poison_aware_rcot_future_poll_drains_and_scrubs_ready_output_on_both_poison_exits() {
+        struct TrackedSecret {
+            sender_out: RCOTSenderOutput<Block>,
+            scrubbed: Arc<AtomicUsize>,
+        }
+
+        fn scrub_tracked(val: &mut TrackedSecret) {
+            scrub_rcot_sender_output(&mut val.sender_out);
+            assert!(val.sender_out.keys.is_empty());
+            val.scrubbed.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let noop_waker = Waker::noop();
+        let mut cx = TaskContext::from_waker(noop_waker);
+
+        // 1. Poison exit BEFORE polling inner: output is already queued in `MaybeDone`, pool is
+        //    poisoned before `poll`, and `poll` MUST drain & scrub the ready output before
+        //    clearing `inner` and returning `Poll::Ready(Err(Canceled))`.
+        {
+            let poison = RcotPoisonState::new();
+            let scrubbed = Arc::new(AtomicUsize::new(0));
+            let (tx, rx) = new_output::<TrackedSecret>();
+            tx.send(TrackedSecret {
+                sender_out: RCOTSenderOutput {
+                    id: Default::default(),
+                    keys: vec![Block::new([0xA5u8; 16])],
+                },
+                scrubbed: scrubbed.clone(),
+            });
+            poison.poison();
+
+            let mut fut = PoisonAwareRcotFuture::new(rx, poison, scrub_tracked);
+            let res = Pin::new(&mut fut).poll(&mut cx);
+            assert!(
+                matches!(res, Poll::Ready(Err(_))),
+                "poisoned poll must return Poll::Ready(Err(Canceled))"
+            );
+            assert_eq!(
+                scrubbed.load(Ordering::SeqCst),
+                1,
+                "pre-poll poison exit MUST drain and scrub ready RCOT output before clearing inner"
+            );
+            assert!(fut.inner.is_none(), "inner future must be cleared");
+        }
+
+        // 2. Poison exit AFTER inner returns `Poll::Pending` (caught by `waiter.register`):
+        //    mock inner poisons the shared pool and queues a ready output during its first poll,
+        //    returning `Poll::Pending`. `PoisonAwareRcotFuture::poll` hits the post-pending
+        //    poison branch and MUST drain & scrub that ready output before clearing `inner`!
+        {
+            struct PendingThenPoisonAndReady {
+                poison: Arc<RcotPoisonState>,
+                ready: Option<TrackedSecret>,
+                armed: bool,
+                polls: Arc<AtomicUsize>,
+            }
+
+            impl Future for PendingThenPoisonAndReady {
+                type Output = std::result::Result<TrackedSecret, OutputCanceled>;
+
+                fn poll(
+                    mut self: Pin<&mut Self>,
+                    _cx: &mut TaskContext<'_>,
+                ) -> Poll<Self::Output> {
+                    self.polls.fetch_add(1, Ordering::SeqCst);
+                    if !self.armed {
+                        self.armed = true;
+                        self.poison.poison();
+                        Poll::Pending
+                    } else if let Some(out) = self.ready.take() {
+                        Poll::Ready(Ok(out))
+                    } else {
+                        Poll::Ready(Err(canceled_rcot_output()))
+                    }
+                }
+            }
+
+            impl MpzOutput<TrackedSecret> for PendingThenPoisonAndReady {
+                fn try_recv(&mut self) -> std::result::Result<Option<TrackedSecret>, OutputCanceled> {
+                    if self.armed {
+                        Ok(self.ready.take())
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+
+            let poison = RcotPoisonState::new();
+            let scrubbed = Arc::new(AtomicUsize::new(0));
+            let polls = Arc::new(AtomicUsize::new(0));
+            let inner = PendingThenPoisonAndReady {
+                poison: poison.clone(),
+                ready: Some(TrackedSecret {
+                    sender_out: RCOTSenderOutput {
+                        id: Default::default(),
+                        keys: vec![Block::new([0x5Au8; 16])],
+                    },
+                    scrubbed: scrubbed.clone(),
+                }),
+                armed: false,
+                polls: polls.clone(),
+            };
+
+            let mut fut = PoisonAwareRcotFuture::new(inner, poison, scrub_tracked);
+            let res = Pin::new(&mut fut).poll(&mut cx);
+            assert!(
+                matches!(res, Poll::Ready(Err(_))),
+                "post-pending poison exit must return Poll::Ready(Err(Canceled))"
+            );
+            assert_eq!(
+                polls.load(Ordering::SeqCst),
+                2,
+                "inner must be polled once normally and once to drain ready output on poison exit"
+            );
+            assert_eq!(
+                scrubbed.load(Ordering::SeqCst),
+                1,
+                "post-pending poison exit MUST drain and scrub ready RCOT output before clearing inner"
+            );
+            assert!(fut.inner.is_none(), "inner future must be cleared");
+        }
+
+        // 3. Defense-in-depth `PinnedDrop`: dropping an unpolled `PoisonAwareRcotFuture` that
+        //    already holds a ready output STILL drains and scrubs it before heap drop.
+        {
+            let poison = RcotPoisonState::new();
+            let scrubbed = Arc::new(AtomicUsize::new(0));
+            let (tx, rx) = new_output::<TrackedSecret>();
+            tx.send(TrackedSecret {
+                sender_out: RCOTSenderOutput {
+                    id: Default::default(),
+                    keys: vec![Block::new([0xCCu8; 16])],
+                },
+                scrubbed: scrubbed.clone(),
+            });
+            let fut = PoisonAwareRcotFuture::new(rx, poison, scrub_tracked);
+            drop(fut);
+            assert_eq!(
+                scrubbed.load(Ordering::SeqCst),
+                1,
+                "dropping PoisonAwareRcotFuture with a ready output must scrub it"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn qs1_record_proof_methods_recheck_poison_before_disarming_guard() -> Result<()> {
+        async fn setup_pair() -> Result<(WirePair, Context, Context, Qs1ClientState, Qs1ServerState)>
+        {
+            let wire = WirePair::new()?;
+            let mut ctx_p = wire.p_session.new_context()?;
+            let mut ctx_v = wire.v_session.new_context()?;
+
+            let mut ferret_p = DualFerretClient::new();
+            let mut ferret_v = DualFerretServer::new();
+            tokio::try_join!(
+                ferret_p.prewarm_sequential(&mut ctx_p, 500_000, 50_000),
+                ferret_v.prewarm_sequential(&mut ctx_v, 500_000, 50_000),
+            )?;
+
+            let z = [0x42u8; 32];
+            let h_ch_sh = [0x11u8; 32];
+            let h_ch_sf = [0x22u8; 32];
+            let secrets = derive_all_native_secrets(&z, &h_ch_sh, &h_ch_sf);
+
+            let (qs1_p, qs1_v) = tokio::try_join!(
+                Qs1ClientState::init_connection(
+                    &ferret_p,
+                    &mut ctx_p,
+                    h_ch_sh,
+                    h_ch_sf,
+                    secrets.s_hs_traffic,
+                ),
+                Qs1ServerState::init_connection(
+                    &ferret_v,
+                    &mut ctx_v,
+                    z,
+                    h_ch_sh,
+                    h_ch_sf,
+                    secrets.s_hs_traffic,
+                ),
+            )?;
+            Ok((wire, ctx_p, ctx_v, qs1_p, qs1_v))
+        }
+
+        let body_inner = b"{\"body\":\"ok\"}\x17";
+        let (layout, secret_bytes, _) = make_http_record0(
+            b"POST /v1/chat HTTP/1.1\r\nHost: api.openai.com\r\n",
+            &[("authorization", b"Authorization: Bearer ", b"sk-test-secret-0123")],
+            b"Content-Length: 2\r\n\r\n",
+        );
+
+        // 1. `Qs1ServerState::prove_plaintext_record`: poison server pool during client's final
+        //    `quad_challenge` send (after `execute_all` has completed). Inner proof completes and
+        //    client returns `Ok`, while server MUST recheck poison before disarming and fail!
+        {
+            let (wire, mut ctx_p, mut ctx_v, mut qs1_p, mut qs1_v) = setup_pair().await?;
+            let (p0, _) = wire.snapshot();
+            let (r_p0, r_v0) = tokio::join!(
+                qs1_p.verify_plaintext_record(&mut ctx_p, 0, body_inner, [0xA0u8; 32]),
+                qs1_v.prove_plaintext_record(&mut ctx_v, 0, body_inner, [0xA0u8; 32]),
+            );
+            r_p0?;
+            r_v0?;
+            let (p1, _) = wire.snapshot();
+            let p_delta = p1 - p0;
+
+            *wire.p_poison_trigger.lock().unwrap() =
+                Some((p1 + p_delta - 8, qs1_v.poisoned.clone()));
+            let (r_p1, r_v1) = tokio::join!(
+                qs1_p.verify_plaintext_record(&mut ctx_p, 1, body_inner, [0xA1u8; 32]),
+                qs1_v.prove_plaintext_record(&mut ctx_v, 1, body_inner, [0xA1u8; 32]),
+            );
+            assert!(
+                wire.p_poison_trigger.lock().unwrap().is_none(),
+                "poison trigger must fire during final plaintext exchange"
+            );
+            r_p1.expect("unpoisoned client verify_plaintext_record proves inner exchange succeeded");
+            let err_v = r_v1.expect_err(
+                "prove_plaintext_record MUST recheck poison flag before disarming guard",
+            );
+            assert!(err_v.to_string().contains("poisoned"), "got: {err_v}");
+            assert!(qs1_v.is_poisoned());
+            wire.close().await;
+        }
+
+        // 2. `Qs1ClientState::verify_plaintext_record`: poison client pool during server's final
+        //    `TpubOpenMsg` send (after `execute_all`). Server returns `Ok`; client MUST fail!
+        {
+            let (wire, mut ctx_p, mut ctx_v, mut qs1_p, mut qs1_v) = setup_pair().await?;
+            let (_, v0) = wire.snapshot();
+            let (r_p0, r_v0) = tokio::join!(
+                qs1_p.verify_plaintext_record(&mut ctx_p, 0, body_inner, [0xB0u8; 32]),
+                qs1_v.prove_plaintext_record(&mut ctx_v, 0, body_inner, [0xB0u8; 32]),
+            );
+            r_p0?;
+            r_v0?;
+            let (_, v1) = wire.snapshot();
+            let v_delta = v1 - v0;
+
+            *wire.v_poison_trigger.lock().unwrap() =
+                Some((v1 + v_delta - 8, qs1_p.poisoned.clone()));
+            let (r_p1, r_v1) = tokio::join!(
+                qs1_p.verify_plaintext_record(&mut ctx_p, 1, body_inner, [0xB1u8; 32]),
+                qs1_v.prove_plaintext_record(&mut ctx_v, 1, body_inner, [0xB1u8; 32]),
+            );
+            assert!(
+                wire.v_poison_trigger.lock().unwrap().is_none(),
+                "poison trigger must fire during final TpubOpenMsg send"
+            );
+            r_v1.expect("unpoisoned server prove_plaintext_record proves inner exchange succeeded");
+            let err_p = r_p1.expect_err(
+                "verify_plaintext_record MUST recheck poison flag before disarming guard",
+            );
+            assert!(err_p.to_string().contains("poisoned"), "got: {err_p}");
+            assert!(qs1_p.is_poisoned());
+            wire.close().await;
+        }
+
+        // 3. `Qs1ServerState::prove_record0_with_nullifier`: poison server pool during client's
+        //    final `MascotOleP1Msg` send (after all QS-1, QS-2, and MASCOT OLE RCOT draws).
+        //    Client returns `Ok`; server MUST recheck poison before disarming and fail!
+        {
+            let (wire, mut ctx_p, mut ctx_v, mut qs1_p, mut qs1_v) = setup_pair().await?;
+            let (p0, _) = wire.snapshot();
+            let (r_p0, r_v0) = tokio::join!(
+                qs1_p.verify_record0_with_nullifier(
+                    &mut ctx_p,
+                    0,
+                    &layout,
+                    &secret_bytes,
+                    [0xC0u8; 32],
+                    None,
+                ),
+                qs1_v.prove_record0_with_nullifier(&mut ctx_v, 0, &layout, [0xC0u8; 32], None),
+            );
+            r_p0?;
+            r_v0?;
+            let (p1, _) = wire.snapshot();
+            let p_delta = p1 - p0;
+
+            *wire.p_poison_trigger.lock().unwrap() =
+                Some((p1 + p_delta - 8, qs1_v.poisoned.clone()));
+            let (r_p1, r_v1) = tokio::join!(
+                qs1_p.verify_record0_with_nullifier(
+                    &mut ctx_p,
+                    1,
+                    &layout,
+                    &secret_bytes,
+                    [0xC1u8; 32],
+                    None,
+                ),
+                qs1_v.prove_record0_with_nullifier(&mut ctx_v, 1, &layout, [0xC1u8; 32], None),
+            );
+            assert!(
+                wire.p_poison_trigger.lock().unwrap().is_none(),
+                "poison trigger must fire during final MascotOleP1Msg send"
+            );
+            r_p1.expect(
+                "unpoisoned client verify_record0_with_nullifier proves inner exchange succeeded",
+            );
+            let err_v = r_v1.expect_err(
+                "prove_record0_with_nullifier MUST recheck poison flag before disarming guard",
+            );
+            assert!(err_v.to_string().contains("poisoned"), "got: {err_v}");
+            assert!(qs1_v.is_poisoned());
+            wire.close().await;
+        }
+
+        // 4. `Qs1ClientState::verify_record0_with_nullifier`: poison client pool during server's
+        //    final `MascotOleV2Msg` send (after all RCOT draws). Server returns `Ok`; client MUST fail!
+        {
+            let (wire, mut ctx_p, mut ctx_v, mut qs1_p, mut qs1_v) = setup_pair().await?;
+            let (_, v0) = wire.snapshot();
+            let (r_p0, r_v0) = tokio::join!(
+                qs1_p.verify_record0_with_nullifier(
+                    &mut ctx_p,
+                    0,
+                    &layout,
+                    &secret_bytes,
+                    [0xD0u8; 32],
+                    None,
+                ),
+                qs1_v.prove_record0_with_nullifier(&mut ctx_v, 0, &layout, [0xD0u8; 32], None),
+            );
+            r_p0?;
+            r_v0?;
+            let (_, v1) = wire.snapshot();
+            let v_delta = v1 - v0;
+
+            *wire.v_poison_trigger.lock().unwrap() =
+                Some((v1 + v_delta - 8, qs1_p.poisoned.clone()));
+            let (r_p1, r_v1) = tokio::join!(
+                qs1_p.verify_record0_with_nullifier(
+                    &mut ctx_p,
+                    1,
+                    &layout,
+                    &secret_bytes,
+                    [0xD1u8; 32],
+                    None,
+                ),
+                qs1_v.prove_record0_with_nullifier(&mut ctx_v, 1, &layout, [0xD1u8; 32], None),
+            );
+            assert!(
+                wire.v_poison_trigger.lock().unwrap().is_none(),
+                "poison trigger must fire during final MascotOleV2Msg send"
+            );
+            r_v1.expect(
+                "unpoisoned server prove_record0_with_nullifier proves inner exchange succeeded",
+            );
+            let err_p = r_p1.expect_err(
+                "verify_record0_with_nullifier MUST recheck poison flag before disarming guard",
+            );
+            assert!(err_p.to_string().contains("poisoned"), "got: {err_p}");
+            assert!(qs1_p.is_poisoned());
             wire.close().await;
         }
 
