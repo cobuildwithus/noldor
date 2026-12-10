@@ -422,6 +422,7 @@ struct ParsedWsUpgradeHead<'a> {
     target: &'a str,
     headers: Vec<(&'a str, &'a str)>,
     host_count: usize,
+    offered_protocol_sha384s: Vec<[u8; 48]>,
 }
 
 fn parse_strict_ws_upgrade_head(raw_head: &[u8]) -> Result<ParsedWsUpgradeHead<'_>> {
@@ -482,6 +483,8 @@ fn parse_strict_ws_upgrade_head(raw_head: &[u8]) -> Result<ParsedWsUpgradeHead<'
     let mut host_count = 0usize;
     let mut auth_count = 0usize;
     let mut saw_content_length = false;
+    let mut offered_protocol_sha384s: Vec<[u8; 48]> = Vec::new();
+    let mut offered_protocol_seen: HashSet<[u8; 48]> = HashSet::new();
 
     for &(line_start, line_end) in &lines[1..] {
         if line_start == line_end {
@@ -540,6 +543,15 @@ fn parse_strict_ws_upgrade_head(raw_head: &[u8]) -> Result<ParsedWsUpgradeHead<'
                 );
             }
             saw_content_length = true;
+        } else if name.eq_ignore_ascii_case("sec-websocket-protocol") {
+            // [R13-WS-L1] Validate the complete RFC 6455 §4.1 `Sec-WebSocket-Protocol` offer
+            // strictly BEFORE masking (requiring >= 1 valid RFC 9110 `tchar` token per header
+            // field and rejecting duplicate subprotocol tokens across single or repeated headers).
+            collect_ws_protocol_token_sha384s_strict(
+                val,
+                &mut offered_protocol_sha384s,
+                &mut offered_protocol_seen,
+            )?;
         }
 
         headers.push((name, val));
@@ -551,6 +563,7 @@ fn parse_strict_ws_upgrade_head(raw_head: &[u8]) -> Result<ParsedWsUpgradeHead<'
         target,
         headers,
         host_count,
+        offered_protocol_sha384s,
     })
 }
 
@@ -1145,14 +1158,18 @@ fn collect_ws_protocol_token_sha384s(
     }
 }
 
-/// Strictly parses comma-separated RFC 6455 `Sec-WebSocket-Protocol` subprotocol tokens,
-/// skipping empty comma elements while rejecting any nonempty malformed token (bytes outside
-/// RFC 9110 `tchar`) instead of silently dropping it (`[R12-WS-L2]`).
+/// Strictly parses comma-separated RFC 6455 §4.1 `Sec-WebSocket-Protocol` subprotocol tokens:
+/// - Rejects any nonempty malformed token (bytes outside RFC 9110 `tchar`) (`[R12-WS-L2]`).
+/// - Rejects duplicate subprotocol tokens within a header or across repeated headers
+///   (RFC 6455 §4.1 requires all offered subprotocol values to be unique) (`[R13-WS-L1]`).
+/// - Requires at least one valid subprotocol token when the header field is present, rejecting
+///   empty or comma-only offers (`[R13-WS-L1]`).
 fn collect_ws_protocol_token_sha384s_strict(
     header_val: &str,
     out: &mut Vec<[u8; 48]>,
     seen: &mut HashSet<[u8; 48]>,
 ) -> Result<()> {
+    let mut found_in_header = 0usize;
     for part in header_val.split(',') {
         let tok = trim_http_ows(part);
         if tok.is_empty() {
@@ -1162,9 +1179,14 @@ fn collect_ws_protocol_token_sha384s_strict(
             bail!("Sec-WebSocket-Protocol header contains malformed subprotocol token");
         }
         let digest = hash_ws_protocol_token_sha384(tok);
-        if seen.insert(digest) {
-            out.push(digest);
+        if !seen.insert(digest) {
+            bail!("Sec-WebSocket-Protocol header contains duplicate subprotocol token");
         }
+        out.push(digest);
+        found_in_header += 1;
+    }
+    if found_in_header == 0 {
+        bail!("Sec-WebSocket-Protocol header must offer at least one valid subprotocol token");
     }
     Ok(())
 }
@@ -1357,8 +1379,6 @@ pub fn extract_ws_key_and_protocol_digests_from_raw_head(
     let mut ws_version_count = 0usize;
     let mut ws_key_count = 0usize;
     let mut ws_key: Option<String> = None;
-    let mut offered_protocol_sha384s = Vec::new();
-    let mut offered_protocol_seen: HashSet<[u8; 48]> = HashSet::new();
 
     for &(name, val) in &parsed.headers {
         let lower = name.to_ascii_lowercase();
@@ -1392,13 +1412,6 @@ pub fn extract_ws_key_and_protocol_digests_from_raw_head(
                 validate_sec_websocket_key(val)?;
                 ws_key = Some(val.to_string());
             }
-            "sec-websocket-protocol" => {
-                collect_ws_protocol_token_sha384s_strict(
-                    val,
-                    &mut offered_protocol_sha384s,
-                    &mut offered_protocol_seen,
-                )?;
-            }
             _ => {}
         }
     }
@@ -1414,7 +1427,7 @@ pub fn extract_ws_key_and_protocol_digests_from_raw_head(
     }
     let key = ws_key
         .ok_or_else(|| anyhow!("WebSocket upgrade request missing required Sec-WebSocket-Key"))?;
-    Ok((key, offered_protocol_sha384s))
+    Ok((key, parsed.offered_protocol_sha384s))
 }
 
 /// Parses and cryptographically verifies an upstream HTTP/1.1 `101 Switching Protocols` response
@@ -1486,7 +1499,9 @@ pub fn parse_and_verify_ws_101_with_protocol_digests_incremental(
     let search_from = (*scan_offset).min(raw_bytes.len());
     if find_sub(raw_bytes, b"\r\n\r\n", search_from).is_none() {
         *scan_offset = raw_bytes.len().saturating_sub(3).max(search_from);
-        if raw_bytes.len() > MAX_WS_101_HEADER_BYTES {
+        // [R13-WS-L2] Reject immediately once an unterminated 101 response head reaches the cap
+        // (`>=`), since a complete `\r\n\r\n`-terminated head can no longer fit.
+        if raw_bytes.len() >= MAX_WS_101_HEADER_BYTES {
             bail!(
                 "WebSocket 101 response headers exceed {MAX_WS_101_HEADER_BYTES} bytes without terminator"
             );
@@ -1503,7 +1518,7 @@ pub fn parse_and_verify_ws_101_with_protocol_digests_incremental(
     loop {
         let Some(head_end) = find_sub(raw_bytes, b"\r\n\r\n", block_start) else {
             *scan_offset = raw_bytes.len().saturating_sub(3).max(block_start);
-            if raw_bytes.len() > MAX_WS_101_HEADER_BYTES {
+            if raw_bytes.len() >= MAX_WS_101_HEADER_BYTES {
                 bail!(
                     "WebSocket 101 response headers exceed {MAX_WS_101_HEADER_BYTES} bytes without terminator"
                 );
@@ -2401,7 +2416,11 @@ fn extract_response_output_text(ev: &Value) -> Option<String> {
 
 /// Returns `true` iff `ev_type` is an authoritative OpenAI Responses lifecycle event whose
 /// `response.model` and `response.id` metadata are trusted for turn attribution and continuity.
-fn is_authoritative_response_lifecycle_event(ev_type: &str) -> bool {
+///
+/// Shared between live WebSocket turn tracking ([`CodexWsTurnTracker`]) and offline receipt
+/// continuity replay (`protocol.rs`) so both paths agree 100% on lifecycle membership including
+/// `"response.queued"` (`[R13-WS-M6]`).
+pub fn is_authoritative_response_lifecycle_event(ev_type: &str) -> bool {
     matches!(
         ev_type,
         "response.created"
@@ -2412,6 +2431,21 @@ fn is_authoritative_response_lifecycle_event(ev_type: &str) -> bool {
             | "response.failed"
             | "response.incomplete"
     )
+}
+
+/// Extracts the exact verbatim (untrimmed, non-empty) `/response/id` string from an authoritative
+/// OpenAI Responses lifecycle event, or `None` if `ev_type` is not a lifecycle event or
+/// `/response/id` is absent/empty (`[R13-WS-M6]`).
+pub fn extract_authoritative_lifecycle_response_id<'a>(
+    ev_type: &str,
+    val: &'a Value,
+) -> Option<&'a str> {
+    if !is_authoritative_response_lifecycle_event(ev_type) {
+        return None;
+    }
+    val.pointer("/response/id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
 }
 
 /// Maps an OpenAI Responses / Codex WebSocket server event `(ev_type, val)` to its canonical
@@ -2488,6 +2522,7 @@ pub fn map_codex_ws_terminal_event(ev_type: &str, val: &Value) -> Option<(&'stat
 #[derive(Clone, Default)]
 pub struct CodexWsTurnTracker {
     ndjson: Vec<u8>,
+    allow_empty_warmup: bool,
     model: Option<String>,
     observed_model_raw: Option<String>,
     observed_model_canonical: Option<String>,
@@ -2507,6 +2542,7 @@ impl fmt::Debug for CodexWsTurnTracker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CodexWsTurnTracker")
             .field("ndjson_len", &self.ndjson.len())
+            .field("allow_empty_warmup", &self.allow_empty_warmup)
             .field("model", &self.model)
             .field("has_model_conflict", &self.model_conflict.is_some())
             .field("has_response_id", &self.response_id.is_some())
@@ -2555,6 +2591,26 @@ impl Drop for CodexWsTurnTracker {
 impl CodexWsTurnTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a tracker configured with the turn's exact warmup permission (`allow_empty_warmup`,
+    /// `false` on ordinary turns and `true` ONLY on attested Codex `generate: false` warmup turns)
+    /// (`[R13-Pol-M4]`).
+    pub fn new_with_warmup(allow_empty_warmup: bool) -> Self {
+        let mut tracker = Self::default();
+        tracker.allow_empty_warmup = allow_empty_warmup;
+        tracker
+    }
+
+    /// Updates whether empty `response.completed`/`response.done` outputs may establish positive
+    /// model attribution for an attested warmup turn (`[R13-Pol-M4]`).
+    pub fn set_allow_empty_warmup(&mut self, allow_empty_warmup: bool) {
+        self.allow_empty_warmup = allow_empty_warmup;
+    }
+
+    /// Returns whether empty warmup completions are permitted on this turn.
+    pub fn allow_empty_warmup(&self) -> bool {
+        self.allow_empty_warmup
     }
 
     fn observe_lifecycle_model(&mut self, raw: &str, credit_primary: bool) {
@@ -2635,15 +2691,18 @@ impl CodexWsTurnTracker {
         let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
         let is_lifecycle = is_authoritative_response_lifecycle_event(ev_type);
 
-        // [R6-H-M10 / R11-WS-H1 / R11-WS-M6 / R12-WS-L1] Accept authoritative positive serving
-        // model ONLY from `/response/model` on OpenAI Responses lifecycle events that pass
-        // `policy::is_valid_openai_responses_lifecycle_envelope` (rejecting incompatible `object`
-        // discriminators, non-assistant roles, compaction-only payloads, failed/incomplete turns,
-        // and cross-protocol fields), while still observing `/response/model` and top-level
-        // `/model` on any lifecycle event for conflict detection.
+        // [R6-H-M10 / R11-WS-H1 / R11-WS-M6 / R12-WS-L1 / R13-Pol-M4] Accept authoritative
+        // positive serving model ONLY from `/response/model` on OpenAI Responses lifecycle events
+        // that pass `policy::is_valid_openai_responses_lifecycle_envelope_with_warmup` using this
+        // turn's exact warmup permission (default `false`; `true` ONLY on attested warmup turns),
+        // while still observing `/response/model` and top-level `/model` on any lifecycle event
+        // for conflict detection.
         if is_lifecycle {
             let allow_positive_credit =
-                crate::policy::is_valid_openai_responses_lifecycle_envelope(&val);
+                crate::policy::is_valid_openai_responses_lifecycle_envelope_with_warmup(
+                    &val,
+                    self.allow_empty_warmup,
+                );
             if let Some(m) = val.pointer("/response/model").and_then(Value::as_str) {
                 self.observe_lifecycle_model(m, allow_positive_credit);
             }
@@ -2652,13 +2711,11 @@ impl CodexWsTurnTracker {
             }
         }
 
-        // [A5-M9] Accept `response.id` ONLY on lifecycle events, require consistency across the
-        // turn, and latch `invalidated_response_id = true` + clear `response_id = None` on any
-        // conflicting or oversized (> MAX_ANCHOR_RESPONSE_ID_BYTES) lifecycle `response.id`.
-        if is_lifecycle
-            && let Some(rid) = val.pointer("/response/id").and_then(Value::as_str)
-            && !rid.is_empty()
-        {
+        // [A5-M9 / R13-WS-M6] Accept exact verbatim (untrimmed) `response.id` ONLY on
+        // authoritative lifecycle events, require byte-for-byte consistency across the turn, and
+        // latch `invalidated_response_id = true` + clear `response_id = None` on any conflicting
+        // or oversized (> MAX_ANCHOR_RESPONSE_ID_BYTES) lifecycle `response.id`.
+        if let Some(rid) = extract_authoritative_lifecycle_response_id(ev_type, &val) {
             if rid.len() > MAX_ANCHOR_RESPONSE_ID_BYTES {
                 if let Some(ref mut prev) = self.response_id {
                     prev.zeroize();
@@ -5049,7 +5106,7 @@ mod tests {
         assert_eq!(t_agree.response_model(), None);
         t_agree
             .feed_server_text(
-                r#"{"type":"response.completed","response":{"id":"resp_ok","model":"gpt-6.2-astra","status":"completed"}}"#,
+                r#"{"type":"response.completed","response":{"id":"resp_ok","model":"gpt-6.2-astra","status":"completed","output_text":"ok"}}"#,
             )
             .unwrap();
         assert_eq!(t_agree.response_model(), Some("gpt-6.2-astra"));
@@ -5295,5 +5352,182 @@ mod tests {
             extract_ws_key_and_protocol_digests_from_raw_head(valid_raw.as_bytes())
                 .expect("strict key+protocol helper must accept valid tokens");
         assert_eq!(key_digests, digests);
+    }
+
+    #[test]
+    fn test_r13_ws_warmup_lifecycle_id_protocol_offer_and_cap() {
+        // 1. [R13-Pol-M4] `CodexWsTurnTracker` defaults `allow_empty_warmup` to `false` (denying
+        //    positive model credit on empty ordinary completions) and grants positive credit ONLY
+        //    when warmup permission is explicitly enabled via `new_with_warmup(true)` /
+        //    `set_allow_empty_warmup(true)`.
+        let empty_completed = r#"{"type":"response.completed","response":{"id":"resp_warmup_1","object":"response","model":"gpt-6.2-astra","status":"completed","output":[]}}"#;
+        let mut ordinary = CodexWsTurnTracker::new();
+        assert!(!ordinary.allow_empty_warmup());
+        assert!(ordinary.feed_server_text(empty_completed).unwrap());
+        assert_eq!(
+            ordinary.response_model(),
+            None,
+            "R13-Pol-M4: ordinary turn must not get positive model credit from empty response.completed"
+        );
+
+        let mut warmup = CodexWsTurnTracker::new_with_warmup(true);
+        assert!(warmup.allow_empty_warmup());
+        assert!(warmup.feed_server_text(empty_completed).unwrap());
+        assert_eq!(
+            warmup.response_model(),
+            Some("gpt-6.2-astra"),
+            "R13-Pol-M4: attested warmup turn must get positive model credit from empty response.completed"
+        );
+
+        let mut setter = CodexWsTurnTracker::new();
+        setter.set_allow_empty_warmup(true);
+        assert!(setter.feed_server_text(empty_completed).unwrap());
+        assert_eq!(setter.response_model(), Some("gpt-6.2-astra"));
+
+        // 2. [R13-WS-M6] Public `is_authoritative_response_lifecycle_event` includes
+        //    `response.queued`, and `CodexWsTurnTracker` / `extract_authoritative_lifecycle_response_id`
+        //    compare verbatim untrimmed response IDs.
+        for ev in [
+            "response.created",
+            "response.in_progress",
+            "response.queued",
+            "response.completed",
+            "response.done",
+            "response.failed",
+            "response.incomplete",
+        ] {
+            assert!(is_authoritative_response_lifecycle_event(ev));
+        }
+        assert!(!is_authoritative_response_lifecycle_event(
+            "response.output_text.delta"
+        ));
+        let queued_val: Value = serde_json::json!({
+            "type": "response.queued",
+            "response": { "id": " resp_padded", "model": "gpt-6.2-astra" }
+        });
+        assert_eq!(
+            extract_authoritative_lifecycle_response_id("response.queued", &queued_val),
+            Some(" resp_padded")
+        );
+        let mut padded_conflict = CodexWsTurnTracker::new();
+        padded_conflict
+            .feed_server_text(
+                r#"{"type":"response.queued","response":{"id":" resp_1","model":"gpt-6.2-astra"}}"#,
+            )
+            .unwrap();
+        assert_eq!(padded_conflict.response_id(), Some(" resp_1"));
+        padded_conflict
+            .feed_server_text(
+                r#"{"type":"response.completed","response":{"id":"resp_1","object":"response","model":"gpt-6.2-astra","status":"completed","output_text":"ok"}}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            padded_conflict.response_id(),
+            None,
+            "R13-WS-M6: padded vs untrimmed response.id must invalidate verbatim comparison"
+        );
+
+        // 3. [R13-WS-L1] Consistent RFC 6455 §4.1 `Sec-WebSocket-Protocol` offer validation
+        //    BEFORE masking in `parse_and_split_ws_upgrade` AND in strict digest extractors:
+        //    reject malformed tokens, empty/comma-only headers, and duplicate tokens (single or
+        //    repeated header lines).
+        let make_ws_raw = |proto_lines: &str| -> String {
+            format!(
+                "GET /v1/responses HTTP/1.1\r\n\
+                 Host: api.openai.com\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 {proto_lines}\r\n"
+            )
+        };
+        for bad_lines in [
+            "Sec-WebSocket-Protocol: realtime, bad token\r\n",
+            "Sec-WebSocket-Protocol: \r\n",
+            "Sec-WebSocket-Protocol: , , \r\n",
+            "Sec-WebSocket-Protocol: realtime, realtime\r\n",
+            "Sec-WebSocket-Protocol: realtime\r\nSec-WebSocket-Protocol: realtime\r\n",
+            "Sec-WebSocket-Protocol: realtime\r\nSec-WebSocket-Protocol: ,\r\n",
+        ] {
+            let raw = make_ws_raw(bad_lines);
+            assert!(
+                parse_and_split_ws_upgrade(raw.as_bytes(), "api.openai.com").is_err(),
+                "R13-WS-L1: parse_and_split_ws_upgrade must reject {bad_lines:?} before masking"
+            );
+            assert!(
+                extract_offered_ws_protocol_sha384s_from_raw_head(raw.as_bytes()).is_err(),
+                "R13-WS-L1: extract_offered_ws_protocol_sha384s_from_raw_head must reject {bad_lines:?}"
+            );
+            assert!(
+                extract_ws_key_and_protocol_digests_from_raw_head(raw.as_bytes()).is_err(),
+                "R13-WS-L1: extract_ws_key_and_protocol_digests_from_raw_head must reject {bad_lines:?}"
+            );
+        }
+        // Distinct valid tokens across repeated headers (and case-distinct tokens) succeed.
+        let ok_multi =
+            make_ws_raw("Sec-WebSocket-Protocol: chat\r\nSec-WebSocket-Protocol: Chat, superchat\r\n");
+        assert!(parse_and_split_ws_upgrade(ok_multi.as_bytes(), "api.openai.com").is_ok());
+        assert_eq!(
+            extract_offered_ws_protocol_sha384s_from_raw_head(ok_multi.as_bytes())
+                .unwrap()
+                .len(),
+            3
+        );
+
+        // 4. [R13-WS-L2] `parse_and_verify_ws_101_with_protocol_digests_incremental` rejects
+        //    unterminated 101 response heads at EXACTLY `MAX_WS_101_HEADER_BYTES` immediately
+        //    (both initial block and after a 1xx interim block), while accepting exact-cap valid 101.
+        let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let accept = compute_ws_accept_key(ws_key);
+        let mut unterm_exact = Vec::with_capacity(MAX_WS_101_HEADER_BYTES);
+        unterm_exact.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\nX-Pad: ");
+        unterm_exact.resize(MAX_WS_101_HEADER_BYTES, b'A');
+        let mut scan_off = 0usize;
+        assert!(
+            parse_and_verify_ws_101_with_protocol_digests_incremental(
+                &unterm_exact,
+                ws_key,
+                &[],
+                &mut scan_off,
+            )
+            .is_err(),
+            "R13-WS-L2: unterminated 101 at exact MAX_WS_101_HEADER_BYTES must reject immediately"
+        );
+
+        let mut unterm_after_1xx = Vec::with_capacity(MAX_WS_101_HEADER_BYTES);
+        unterm_after_1xx.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 101 Switching Protocols\r\nX-Pad: ");
+        unterm_after_1xx.resize(MAX_WS_101_HEADER_BYTES, b'B');
+        let mut scan_off_1xx = 0usize;
+        assert!(
+            parse_and_verify_ws_101_with_protocol_digests_incremental(
+                &unterm_after_1xx,
+                ws_key,
+                &[],
+                &mut scan_off_1xx,
+            )
+            .is_err(),
+            "R13-WS-L2: unterminated 101 after 1xx at exact MAX_WS_101_HEADER_BYTES must reject immediately"
+        );
+
+        let prefix_101 = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nX-Pad: "
+        );
+        let suffix_101 = b"\r\n\r\n";
+        let mut term_exact = Vec::with_capacity(MAX_WS_101_HEADER_BYTES);
+        term_exact.extend_from_slice(prefix_101.as_bytes());
+        term_exact.resize(MAX_WS_101_HEADER_BYTES - suffix_101.len(), b'C');
+        term_exact.extend_from_slice(suffix_101);
+        assert_eq!(term_exact.len(), MAX_WS_101_HEADER_BYTES);
+        let mut scan_off_ok = 0usize;
+        let parsed_101 = parse_and_verify_ws_101_with_protocol_digests_incremental(
+            &term_exact,
+            ws_key,
+            &[],
+            &mut scan_off_ok,
+        )
+        .expect("exact MAX_WS_101_HEADER_BYTES terminated 101 must succeed")
+        .expect("complete 101");
+        assert_eq!(parsed_101.raw_head.len(), MAX_WS_101_HEADER_BYTES);
     }
 }

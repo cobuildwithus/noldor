@@ -2017,6 +2017,35 @@ pub fn queue_qs2_jwt_nullifier(
 // 5. Verifier Keyed Nullifier Helpers & TaskNullifierRegistry
 // ============================================================================
 
+fn is_canonical_sha384_hex(value: &str) -> bool {
+    value.len() == 96 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_canonical_sha384_hex(value: &str, field: &str) -> Result<()> {
+    if !is_canonical_sha384_hex(value) {
+        bail!(
+            "TaskNullifierRegistry: {field} must be a canonical 96-character lowercase hex SHA-384 digest"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn normalize_legacy_sha384_hex(value: &str, field: &str, path: &Path) -> Result<(String, bool)> {
+    if value.len() != 96 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!(
+            "TaskNullifierRegistry at {} contains non-SHA-384 hex {field} entry {:?}",
+            path.display(),
+            value
+        );
+    }
+    if value.bytes().all(|b| !b.is_ascii_uppercase()) {
+        Ok((value.to_owned(), false))
+    } else {
+        Ok((value.to_ascii_lowercase(), true))
+    }
+}
+
 /// Derives a 32-byte per-epoch verifier nullifier key via `HMAC-SHA384` truncated to 32 bytes.
 pub fn derive_nullifier_epoch_key(verifier_secret_seed: &[u8], epoch: &str) -> [u8; 32] {
     let mut mac =
@@ -2797,10 +2826,24 @@ fn linux_read_posix_acl_xattr(
     Ok(Some(buf))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
+fn linux_fs_type_uses_uninspected_remote_acls(f_type: i64) -> bool {
+    // Compare low 32 bits to remain invariant across 32-bit signed and 64-bit `statfs.f_type`.
+    const NFS_SUPER_MAGIC: u64 = 0x6969;
+    const SMB_SUPER_MAGIC: u64 = 0x517B;
+    const CIFS_SUPER_MAGIC: u64 = 0xFF53_4D42;
+    const SMB2_SUPER_MAGIC: u64 = 0xFE53_4D42;
+    let magic = (f_type as u64) & 0xFFFF_FFFF;
+    matches!(
+        magic,
+        NFS_SUPER_MAGIC | SMB_SUPER_MAGIC | CIFS_SUPER_MAGIC | SMB2_SUPER_MAGIC
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn linux_posix_acl_grants_non_owner_write(raw: &[u8]) -> bool {
-    // Linux `posix_acl_xattr_header { u32 a_version }` (version 2) followed by
-    // `posix_acl_xattr_entry { u16 e_tag, u16 e_perm, u32 e_id }` (native endian).
+    // Linux `posix_acl_xattr_header { __le32 a_version }` (version 2) followed by
+    // `posix_acl_xattr_entry { __le16 e_tag, __le16 e_perm, __le32 e_id }` (little-endian).
     const POSIX_ACL_XATTR_VERSION: u32 = 0x0002;
     const ACL_USER_OBJ: u16 = 0x01;
     const ACL_USER: u16 = 0x02;
@@ -2813,15 +2856,15 @@ fn linux_posix_acl_grants_non_owner_write(raw: &[u8]) -> bool {
     if raw.len() < 4 || !(raw.len() - 4).is_multiple_of(8) {
         return true; // fail closed on unexpected/malformed xattr
     }
-    let version = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let version = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
     if version != POSIX_ACL_XATTR_VERSION {
         return true;
     }
     let mut mask: Option<u16> = None;
     let mut entries = Vec::new();
     for chunk in raw[4..].chunks_exact(8) {
-        let tag = u16::from_ne_bytes([chunk[0], chunk[1]]);
-        let perm = u16::from_ne_bytes([chunk[2], chunk[3]]);
+        let tag = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let perm = u16::from_le_bytes([chunk[2], chunk[3]]);
         if tag == ACL_MASK {
             mask = Some(perm);
         }
@@ -2850,8 +2893,8 @@ fn linux_posix_acl_grants_non_owner_write(raw: &[u8]) -> bool {
     false
 }
 
-/// [R12-NS-H1] Rejects unsafe POSIX ACLs on Linux (`system.posix_acl_access` and, on directories,
-/// `system.posix_acl_default`).
+/// [R12-NS-H1 + R13-M3] Rejects unsafe POSIX/NFSv4 ACLs and uninspected remote ACL filesystems
+/// (NFS/SMB/CIFS) on Linux (`system.posix_acl_access`, `system.posix_acl_default`, `system.nfs4_acl`).
 #[cfg(target_os = "linux")]
 fn verify_no_unsafe_acl_on_fd(
     fd: std::os::fd::RawFd,
@@ -2860,6 +2903,30 @@ fn verify_no_unsafe_acl_on_fd(
     is_dir: bool,
     allow_ancestor_read_only: bool,
 ) -> Result<()> {
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is a valid open fd and `sfs` is writable memory.
+    if unsafe { libc::fstatfs(fd, &mut sfs) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(err).with_context(|| {
+            format!(
+                "TaskNullifierRegistry: failed to fstatfs {label} at {}",
+                display_path.display()
+            )
+        });
+    }
+    if linux_fs_type_uses_uninspected_remote_acls(sfs.f_type as i64) {
+        bail!(
+            "TaskNullifierRegistry: refusing {label} at {} on remote NFS/SMB/CIFS filesystem (f_type=0x{:x}; uninspected remote ACL semantics)",
+            display_path.display(),
+            (sfs.f_type as u64) & 0xFFFF_FFFF
+        );
+    }
+    if linux_read_posix_acl_xattr(fd, c"system.nfs4_acl", display_path, label)?.is_some() {
+        bail!(
+            "TaskNullifierRegistry: {label} at {} has an unsafe NFSv4 ACL (`system.nfs4_acl`)",
+            display_path.display()
+        );
+    }
     if let Some(raw) =
         linux_read_posix_acl_xattr(fd, c"system.posix_acl_access", display_path, label)?
     {
@@ -2921,22 +2988,36 @@ fn clear_and_verify_no_unsafe_acl_on_fd(
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 fn verify_no_unsafe_acl_on_fd(
     _fd: std::os::fd::RawFd,
-    _display_path: &Path,
-    _label: &str,
+    display_path: &Path,
+    label: &str,
     _is_dir: bool,
-    _allow_deny_only: bool,
+    _allow_ancestor_read_only: bool,
 ) -> Result<()> {
-    Ok(())
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "TaskNullifierRegistry: descriptor ACL inspection is not implemented on this Unix platform for {label} at {}",
+            display_path.display()
+        ),
+    )
+    .into())
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 fn clear_and_verify_no_unsafe_acl_on_fd(
     _fd: std::os::fd::RawFd,
-    _display_path: &Path,
-    _label: &str,
+    display_path: &Path,
+    label: &str,
     _is_dir: bool,
 ) -> Result<()> {
-    Ok(())
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "TaskNullifierRegistry: descriptor ACL clearing and inspection is not implemented on this Unix platform for {label} at {}",
+            display_path.display()
+        ),
+    )
+    .into())
 }
 
 #[cfg(unix)]
@@ -4354,7 +4435,7 @@ impl TaskNullifierRegistry {
             needs_persist,
         ) = match raw_opt {
             Some(raw) => {
-                let (mut parsed, mut account_quota_counts, stored_fp, stored_epoch) =
+                let (parsed, account_quota_counts, stored_fp, stored_epoch) =
                     match serde_json::from_slice::<TaskNullifierDbOnDisk>(&raw).with_context(
                         || format!("parse TaskNullifierRegistry JSON at {}", path.display()),
                     )? {
@@ -4408,10 +4489,36 @@ impl TaskNullifierRegistry {
                         parsed.len()
                     );
                 }
-                // [R6-N-L2] Normalize/prune empty task arrays BEFORE computing total_entries and
-                // cached `serialized_bytes` so exact byte-delta accounting and pre-rename rollback
-                // remain strictly invariant.
-                parsed.retain(|_, set| !set.is_empty());
+                // [R6-N-L2 + R13-L3] Normalize/prune empty task arrays AND canonicalize/deduplicate
+                // any legacy uppercase SHA-384 hex digests BEFORE computing `total_entries` and
+                // cached `serialized_bytes` so exact byte-delta accounting, pre-rename rollback,
+                // and backend digest identity remain strictly invariant.
+                let mut normalized_legacy_digests = false;
+                let mut normalized_entries: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                for (task_id, seen) in parsed {
+                    if task_id.is_empty() {
+                        bail!(
+                            "TaskNullifierRegistry at {} contains empty task_id",
+                            path.display()
+                        );
+                    }
+                    if seen.is_empty() {
+                        continue;
+                    }
+                    let mut canon_set: BTreeSet<String> = BTreeSet::new();
+                    for raw_digest in seen {
+                        let (canon, changed) =
+                            normalize_legacy_sha384_hex(&raw_digest, "nullifier_sha384", path)?;
+                        let inserted = canon_set.insert(canon);
+                        if changed || !inserted {
+                            normalized_legacy_digests = true;
+                        }
+                    }
+                    if !canon_set.is_empty() {
+                        normalized_entries.insert(task_id, canon_set);
+                    }
+                }
+                let parsed = normalized_entries;
 
                 let total_entries = parsed
                     .values()
@@ -4430,12 +4537,21 @@ impl TaskNullifierRegistry {
                         account_quota_counts.len()
                     );
                 }
-                for (qkey, &cnt) in &account_quota_counts {
+                let mut normalized_quotas: BTreeMap<String, usize> = BTreeMap::new();
+                for (qkey, cnt) in account_quota_counts {
                     if qkey.is_empty() {
                         bail!(
                             "TaskNullifierRegistry at {} contains empty account quota key",
                             path.display()
                         );
+                    }
+                    let (canon_qkey, changed) =
+                        normalize_legacy_sha384_hex(&qkey, "account_quota_key", path)?;
+                    if changed {
+                        normalized_legacy_digests = true;
+                    }
+                    if cnt == 0 {
+                        continue;
                     }
                     if cnt > MAX_NULLIFIER_TASKS_PER_ACCOUNT {
                         bail!(
@@ -4443,8 +4559,23 @@ impl TaskNullifierRegistry {
                             path.display()
                         );
                     }
+                    let merged = normalized_quotas
+                        .get(&canon_qkey)
+                        .copied()
+                        .unwrap_or(0)
+                        .checked_add(cnt)
+                        .ok_or_else(|| anyhow!("TaskNullifierRegistry account quota count overflow"))?;
+                    if merged > MAX_NULLIFIER_TASKS_PER_ACCOUNT {
+                        bail!(
+                            "TaskNullifierRegistry at {} exceeds maximum per-account task cap ({merged} > {MAX_NULLIFIER_TASKS_PER_ACCOUNT})",
+                            path.display()
+                        );
+                    }
+                    if normalized_quotas.insert(canon_qkey, merged).is_some() {
+                        normalized_legacy_digests = true;
+                    }
                 }
-                account_quota_counts.retain(|_, cnt| *cnt > 0);
+                let account_quota_counts = normalized_quotas;
 
                 let effective_fp = stored_fp
                     .clone()
@@ -4477,7 +4608,7 @@ impl TaskNullifierRegistry {
                     account_quota_counts,
                     effective_fp,
                     effective_epoch,
-                    adopted_new_binding,
+                    adopted_new_binding || normalized_legacy_digests,
                 )
             }
             None => {
@@ -4671,11 +4802,9 @@ impl TaskNullifierRegistry {
         if task_id.is_empty() {
             bail!("TaskNullifierRegistry: task_id must not be empty");
         }
-        if account_nullifier_sha384.is_empty() {
-            bail!("TaskNullifierRegistry: nullifier_sha384 must not be empty");
-        }
-        if account_quota_key.is_some_and(str::is_empty) {
-            bail!("TaskNullifierRegistry: account_quota_key must not be empty");
+        validate_canonical_sha384_hex(account_nullifier_sha384, "nullifier_sha384")?;
+        if let Some(qkey) = account_quota_key {
+            validate_canonical_sha384_hex(qkey, "account_quota_key")?;
         }
 
         let guard = self
@@ -4741,11 +4870,9 @@ impl TaskNullifierRegistry {
         if task_id.is_empty() {
             bail!("TaskNullifierRegistry: task_id must not be empty");
         }
-        if nullifier_sha384.is_empty() {
-            bail!("TaskNullifierRegistry: nullifier_sha384 must not be empty");
-        }
-        if account_quota_key.is_some_and(str::is_empty) {
-            bail!("TaskNullifierRegistry: account_quota_key must not be empty");
+        validate_canonical_sha384_hex(nullifier_sha384, "nullifier_sha384")?;
+        if let Some(qkey) = account_quota_key {
+            validate_canonical_sha384_hex(qkey, "account_quota_key")?;
         }
 
         let mut guard = self
@@ -4861,6 +4988,9 @@ impl TaskNullifierRegistry {
 
     /// Returns `true` iff `(task_id, nullifier_sha384)` is currently recorded in the registry.
     pub fn contains(&self, task_id: &str, nullifier_sha384: &str) -> bool {
+        if !is_canonical_sha384_hex(nullifier_sha384) {
+            return false;
+        }
         self.state
             .lock()
             .ok()
@@ -4889,6 +5019,7 @@ impl NullifierStore for TaskNullifierRegistry {
     }
 
     fn contains(&self, task_id: &str, account_nullifier_sha384: &str) -> Result<bool> {
+        validate_canonical_sha384_hex(account_nullifier_sha384, "nullifier_sha384")?;
         let guard = self
             .state
             .lock()
@@ -6814,27 +6945,29 @@ mod tests {
         }
 
         // 4. Anti-DoS caps: MAX_NULLIFIER_TASKS & MAX_NULLIFIER_TOTAL_ENTRIES enforced before insert.
+        let null_a = "11".repeat(48);
+        let null_b = "22".repeat(48);
         let capped = TaskNullifierRegistry::new_in_memory().with_limits(2, 3);
-        assert!(capped.check_and_record("task-1", "null-a", None)?);
-        assert!(capped.check_and_record("task-2", "null-a", None)?);
+        assert!(capped.check_and_record("task-1", &null_a, None)?);
+        assert!(capped.check_and_record("task-2", &null_a, None)?);
         // Distinct 3rd task MUST be rejected cleanly without mutating state.
         assert!(
-            capped.check_and_record("task-3", "null-a", None).is_err(),
+            capped.check_and_record("task-3", &null_a, None).is_err(),
             "new task beyond max_tasks MUST fail"
         );
-        assert!(!capped.contains("task-3", "null-a"));
+        assert!(!capped.contains("task-3", &null_a));
         // Existing duplicate still returns Ok(false) even when task cap is reached.
-        assert!(!capped.check_and_record("task-1", "null-a", None)?);
+        assert!(!capped.check_and_record("task-1", &null_a, None)?);
         // Existing task can still accept a new nullifier until max_total_entries is reached.
-        assert!(capped.check_and_record("task-1", "null-b", None)?);
+        assert!(capped.check_and_record("task-1", &null_b, None)?);
         // 4th total entry MUST be rejected cleanly without mutating state.
         assert!(
-            capped.check_and_record("task-2", "null-b", None).is_err(),
+            capped.check_and_record("task-2", &null_b, None).is_err(),
             "new entry beyond max_total_entries MUST fail"
         );
-        assert!(!capped.contains("task-2", "null-b"));
+        assert!(!capped.contains("task-2", &null_b));
         // Existing duplicate still returns Ok(false) even when total entry cap is reached.
-        assert!(!capped.check_and_record("task-1", "null-b", None)?);
+        assert!(!capped.check_and_record("task-1", &null_b, None)?);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -6955,14 +7088,18 @@ mod tests {
 
         // Pre-seed a legacy pretty-printed JSON file on disk (with both a normal task AND a task
         // literally named `"entries"`) and confirm open_or_create reads it unambiguously.
-        let legacy_pretty = "{\n  \"entries\": [\n    \"acct-named-entries\"\n  ],\n  \"legacy-task\": [\n    \"acct-legacy\"\n  ]\n}\n";
+        let acct_named_entries = "aa".repeat(48);
+        let acct_legacy = "bb".repeat(48);
+        let legacy_pretty = format!(
+            "{{\n  \"entries\": [\n    \"{acct_named_entries}\"\n  ],\n  \"legacy-task\": [\n    \"{acct_legacy}\"\n  ]\n}}\n"
+        );
         fs::write(&reg_path, legacy_pretty.as_bytes())?;
         #[cfg(unix)]
         fs::set_permissions(&reg_path, fs::Permissions::from_mode(0o600))?;
         {
             let opened = TaskNullifierRegistry::open_or_create(&reg_path)?;
-            assert!(opened.contains("legacy-task", "acct-legacy"));
-            assert!(opened.contains("entries", "acct-named-entries"));
+            assert!(opened.contains("legacy-task", &acct_legacy));
+            assert!(opened.contains("entries", &acct_named_entries));
             assert!(opened.check_and_record("task-1", &n_sybil_t1, Some(&q_sybil))?);
             assert!(opened.check_and_record("task-2", &n_sybil_t2, Some(&q_sybil))?);
 
@@ -7044,8 +7181,8 @@ mod tests {
         // Once all holders exit, open_or_create succeeds cleanly, sees persisted entries AND
         // persisted `account_quota_counts` so per-account cap survives restarts!
         let reopened = TaskNullifierRegistry::open_or_create(&reg_path)?.with_per_account_limit(2);
-        assert!(reopened.contains("legacy-task", "acct-legacy"));
-        assert!(reopened.contains("entries", "acct-named-entries"));
+        assert!(reopened.contains("legacy-task", &acct_legacy));
+        assert!(reopened.contains("entries", &acct_named_entries));
         assert!(reopened.contains("task-1", &n_sybil_t1));
         assert!(reopened.contains("task-2", &n_sybil_t2));
         assert!(
@@ -7109,6 +7246,11 @@ mod tests {
         let fp2 = "b".repeat(96);
         let epoch1 = "epoch-2026-q1";
         let epoch2 = "epoch-2026-q2";
+        let nul_b1 = "1a".repeat(48);
+        let acct_b1 = "1b".repeat(48);
+        let nul_b2 = "2a".repeat(48);
+        let acct_b2 = "2b".repeat(48);
+        let n_leg = "3c".repeat(48);
         let bound_path = dir.join("bound-nullifiers.json");
         {
             let reg = TaskNullifierRegistry::open_or_create_bound(
@@ -7116,7 +7258,7 @@ mod tests {
                 Some(&fp1),
                 Some(epoch1),
             )?;
-            assert!(reg.check_and_record("task-b1", "nul-b1", Some("acct-b1"))?);
+            assert!(reg.check_and_record("task-b1", &nul_b1, Some(&acct_b1))?);
             let on_disk = fs::read_to_string(&bound_path)?;
             assert!(on_disk.contains(&fp1));
             assert!(on_disk.contains(epoch1));
@@ -7129,7 +7271,7 @@ mod tests {
                 Some(&fp1),
                 Some(epoch1),
             )?;
-            assert!(reg.contains("task-b1", "nul-b1"));
+            assert!(reg.contains("task-b1", &nul_b1));
         }
 
         // Reopen with mismatched fingerprint FAILS CLOSED.
@@ -7159,8 +7301,8 @@ mod tests {
         // Backward-compatible `open_or_create` preserves stored bindings on disk across writes!
         {
             let reg = TaskNullifierRegistry::open_or_create(&bound_path)?;
-            assert!(reg.contains("task-b1", "nul-b1"));
-            assert!(reg.check_and_record("task-b2", "nul-b2", Some("acct-b2"))?);
+            assert!(reg.contains("task-b1", &nul_b1));
+            assert!(reg.check_and_record("task-b2", &nul_b2, Some(&acct_b2))?);
         }
         assert!(
             TaskNullifierRegistry::open_or_create_bound(&bound_path, Some(&fp2), Some(epoch1))
@@ -7171,7 +7313,7 @@ mod tests {
         // [R6-N-H3] Populated legacy unbound DB MUST be rejected by `open_or_create_bound`
         // and require explicit operator migration via `migrate_legacy_binding`.
         let legacy_path = dir.join("legacy-adopt.json");
-        fs::write(&legacy_path, r#"{"t-leg":["n-leg"]}"#)?;
+        fs::write(&legacy_path, format!(r#"{{"t-leg":["{n_leg}"]}}"#))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -7186,7 +7328,7 @@ mod tests {
         assert!(format!("{populated_err:#}").contains("migrate_legacy_binding"));
         {
             let reg = TaskNullifierRegistry::migrate_legacy_binding(&legacy_path, &fp1, epoch1)?;
-            assert!(reg.contains("t-leg", "n-leg"));
+            assert!(reg.contains("t-leg", &n_leg));
             reg.verify_binding(&fp1, epoch1)?;
         }
         assert!(
@@ -7251,25 +7393,27 @@ mod tests {
         // 3. [A3-M9] Post-rename dir-sync failure (`PersistOutcome::IndeterminatePostRename`)
         //    MUST fail closed WITHOUT rolling back the already-renamed entry in memory!
         {
+            let nul_indet = "4a".repeat(48);
+            let acct_indet = "4b".repeat(48);
             let indet_path = dir.join("indeterminate.json");
             let reg = TaskNullifierRegistry::open_or_create(&indet_path)?
                 .with_fail_post_rename_sync(true);
             let err = reg
-                .check_and_record("task-indet", "nul-indet-1", Some("acct-indet"))
+                .check_and_record("task-indet", &nul_indet, Some(&acct_indet))
                 .expect_err("post-rename dir-sync failure MUST return Err (fail closed)");
             assert!(format!("{err:#}").contains("indeterminate"));
             assert!(
-                reg.contains("task-indet", "nul-indet-1"),
+                reg.contains("task-indet", &nul_indet),
                 "already-renamed entry MUST NOT be rolled back in RAM on post-rename sync failure"
             );
             // Retry of same (task, nullifier) MUST return Ok(false) (SYBIL_DUPLICATE), never double-accept!
             assert!(
-                !reg.check_and_record("task-indet", "nul-indet-1", Some("acct-indet"))?,
+                !reg.check_and_record("task-indet", &nul_indet, Some(&acct_indet))?,
                 "subsequent retry after indeterminate post-rename sync MUST detect duplicate"
             );
             let on_disk = fs::read_to_string(&indet_path)?;
             assert!(
-                on_disk.contains("nul-indet-1"),
+                on_disk.contains(&nul_indet),
                 "renamed file on disk already contains the committed nullifier"
             );
         }
@@ -7277,23 +7421,27 @@ mod tests {
         // 4. [A3-L15] `check_capacity_for_new_entry` enforces exact compact JSON serialized byte
         //    delta against `max_db_file_bytes` pre-send!
         {
+            let n_cap_1 = "51".repeat(48);
+            let q_cap_1 = "61".repeat(48);
+            let n_cap_2 = "52".repeat(48);
+            let q_cap_2 = "62".repeat(48);
             let cap_path = dir.join("exact-cap.json");
             let reg_probe = TaskNullifierRegistry::open_or_create_bound(
                 &cap_path,
                 Some(&fp1),
                 Some(epoch1),
             )?;
-            assert!(reg_probe.check_and_record("t-cap-1", "n-cap-1", Some("q-cap-1"))?);
+            assert!(reg_probe.check_and_record("t-cap-1", &n_cap_1, Some(&q_cap_1))?);
             let base_bytes = fs::read(&cap_path)?.len();
 
             // Measure exact serialized size with one additional entry (new task + new quota key).
             let exact_after = {
                 let mut probe_entries: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-                probe_entries.insert("t-cap-1".into(), ["n-cap-1".into()].into_iter().collect());
-                probe_entries.insert("t-cap-2".into(), ["n-cap-2".into()].into_iter().collect());
+                probe_entries.insert("t-cap-1".into(), [n_cap_1.clone()].into_iter().collect());
+                probe_entries.insert("t-cap-2".into(), [n_cap_2.clone()].into_iter().collect());
                 let mut probe_quotas: BTreeMap<String, usize> = BTreeMap::new();
-                probe_quotas.insert("q-cap-1".into(), 1);
-                probe_quotas.insert("q-cap-2".into(), 1);
+                probe_quotas.insert(q_cap_1.clone(), 1);
+                probe_quotas.insert(q_cap_2.clone(), 1);
                 compute_serialized_registry_bytes(
                     &probe_entries,
                     &probe_quotas,
@@ -7312,15 +7460,15 @@ mod tests {
             )?
             .with_max_file_bytes(exact_after - 1);
             let pre_err = reg_tight
-                .check_capacity_for_new_entry("t-cap-2", "n-cap-2", Some("q-cap-2"))
+                .check_capacity_for_new_entry("t-cap-2", &n_cap_2, Some(&q_cap_2))
                 .expect_err("exact_after - 1 MUST fail pre-send capacity check");
             assert!(format!("{pre_err:#}").contains("serialized size"));
             assert!(
                 reg_tight
-                    .check_and_record("t-cap-2", "n-cap-2", Some("q-cap-2"))
+                    .check_and_record("t-cap-2", &n_cap_2, Some(&q_cap_2))
                     .is_err()
             );
-            assert!(!reg_tight.contains("t-cap-2", "n-cap-2"));
+            assert!(!reg_tight.contains("t-cap-2", &n_cap_2));
             drop(reg_tight);
 
             // Set cap to `exact_after`: pre-send check AND check_and_record MUST succeed with exact length!
@@ -7330,8 +7478,8 @@ mod tests {
                 Some(epoch1),
             )?
             .with_max_file_bytes(exact_after);
-            reg_exact.check_capacity_for_new_entry("t-cap-2", "n-cap-2", Some("q-cap-2"))?;
-            assert!(reg_exact.check_and_record("t-cap-2", "n-cap-2", Some("q-cap-2"))?);
+            reg_exact.check_capacity_for_new_entry("t-cap-2", &n_cap_2, Some(&q_cap_2))?;
+            assert!(reg_exact.check_and_record("t-cap-2", &n_cap_2, Some(&q_cap_2))?);
             assert_eq!(fs::read(&cap_path)?.len(), exact_after);
         }
 
@@ -7760,8 +7908,9 @@ mod tests {
         );
 
         // Populated legacy DB rejected by `open_or_create_bound`, migrated by `migrate_legacy_binding`.
+        let nul_hist = "71".repeat(48);
         let pop_legacy = root.join("pop-legacy.json");
-        fs::write(&pop_legacy, r#"{"task-hist":["nul-hist"]}"#)?;
+        fs::write(&pop_legacy, format!(r#"{{"task-hist":["{nul_hist}"]}}"#))?;
         #[cfg(unix)]
         fs::set_permissions(&pop_legacy, fs::Permissions::from_mode(0o600))?;
 
@@ -7780,7 +7929,7 @@ mod tests {
         );
         {
             let migrated = TaskNullifierRegistry::migrate_legacy_binding(&pop_legacy, &fp1, ep1)?;
-            assert!(migrated.contains("task-hist", "nul-hist"));
+            assert!(migrated.contains("task-hist", &nul_hist));
             assert_eq!(migrated.signing_key_fingerprint_sha384(), Some(fp1.as_str()));
             assert_eq!(migrated.epoch(), Some(ep1));
             migrated.verify_binding(&fp1, ep1)?;
@@ -7824,8 +7973,14 @@ mod tests {
         // 4. [R6-N-L2] Empty task arrays on disk MUST be normalized before computing cached
         //    `serialized_bytes` so inserting into that task neither panics in debug builds nor
         //    overcounts bytes, and pre-rename rollback restores cleanly.
+        let n_real = "72".repeat(48);
+        let n_first = "73".repeat(48);
+        let n_only_empty = "74".repeat(48);
         let empty_arr_path = root.join("empty-task-arr.json");
-        fs::write(&empty_arr_path, r#"{"entries":{"t-empty":[],"t-real":["n1"]}}"#)?;
+        fs::write(
+            &empty_arr_path,
+            format!(r#"{{"entries":{{"t-empty":[],"t-real":["{n_real}"]}}}}"#),
+        )?;
         #[cfg(unix)]
         fs::set_permissions(&empty_arr_path, fs::Permissions::from_mode(0o600))?;
         {
@@ -7847,7 +8002,7 @@ mod tests {
                 );
             }
             // First insertion into `"t-empty"` triggers debug_assert_eq! for exact byte delta!
-            assert!(reg.check_and_record("t-empty", "n-first", None)?);
+            assert!(reg.check_and_record("t-empty", &n_first, None)?);
             let on_disk = fs::read(&empty_arr_path)?;
             let guard = reg.state.lock().unwrap();
             assert_eq!(on_disk.len(), guard.serialized_bytes);
@@ -7865,7 +8020,7 @@ mod tests {
                 Some(&fp1),
                 Some(ep1),
             )?;
-            assert!(reg.check_and_record("t-only-empty", "n-1", None)?);
+            assert!(reg.check_and_record("t-only-empty", &n_only_empty, None)?);
         }
 
         let _ = fs::remove_dir_all(&root);
@@ -7950,9 +8105,10 @@ mod tests {
                 "DB directly inside sticky 0o1777 parent MUST still be rejected"
             );
             let nested_under_sticky_db = sticky_ancestor.join("priv-child").join("nullifiers.json");
+            let nul_sticky = "81".repeat(48);
             {
                 let reg = TaskNullifierRegistry::open_or_create(&nested_under_sticky_db)?;
-                assert!(reg.check_and_record("task-sticky", "nul-sticky", None)?);
+                assert!(reg.check_and_record("task-sticky", &nul_sticky, None)?);
             }
             assert_eq!(
                 fs::metadata(sticky_ancestor.join("priv-child"))?
@@ -7971,9 +8127,10 @@ mod tests {
             let lvl2 = lvl1.join("durable-b");
             let lvl3 = lvl2.join("durable-c");
             let deep_db = lvl3.join("nullifiers.json");
+            let nul_deep = "82".repeat(48);
             {
                 let reg = TaskNullifierRegistry::open_or_create(&deep_db)?;
-                assert!(reg.check_and_record("task-deep", "nul-deep", None)?);
+                assert!(reg.check_and_record("task-deep", &nul_deep, None)?);
             }
             let after_fsyncs = REGISTRY_DIR_CREATE_PARENT_FSYNCS.load(Ordering::Relaxed);
             assert!(
@@ -8148,8 +8305,9 @@ mod tests {
             h.synced_paths.clear();
         });
         {
+            let nul_r8_m6 = "83".repeat(48);
             let reg = TaskNullifierRegistry::open_or_create(&db_path)?;
-            assert!(reg.check_and_record("task-r8-m6", "nul-r8-m6", None)?);
+            assert!(reg.check_and_record("task-r8-m6", &nul_r8_m6, None)?);
         }
         let canon_lvl1 = fs::canonicalize(&lvl1)?;
         let canon_lvl2 = fs::canonicalize(&lvl2)?;
@@ -8850,6 +9008,155 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn test_r13_m3_l2_l3_linux_acl_le_remote_fs_and_canonical_lowercase_digests() -> Result<()> {
+        // 1. [R13-L2] Linux POSIX ACL xattr parser MUST use little-endian byte order for
+        //    `a_version`, `e_tag`, and `e_perm`.
+        let build_acl = |version: [u8; 4], entries: &[([u8; 2], [u8; 2], u32)]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&version);
+            for &(tag, perm, id) in entries {
+                buf.extend_from_slice(&tag);
+                buf.extend_from_slice(&perm);
+                buf.extend_from_slice(&id.to_le_bytes());
+            }
+            buf
+        };
+        // Valid LE v2 read-only ACL (owner rwx, group rx, mask rx, other rx): NO non-owner write!
+        let ro_acl = build_acl(
+            2u32.to_le_bytes(),
+            &[
+                (0x01u16.to_le_bytes(), 0x07u16.to_le_bytes(), u32::MAX), // ACL_USER_OBJ rwx
+                (0x02u16.to_le_bytes(), 0x07u16.to_le_bytes(), 1000),     // ACL_USER rwx (masked down)
+                (0x04u16.to_le_bytes(), 0x05u16.to_le_bytes(), u32::MAX), // ACL_GROUP_OBJ r-x
+                (0x10u16.to_le_bytes(), 0x05u16.to_le_bytes(), u32::MAX), // ACL_MASK r-x (strips write)
+                (0x20u16.to_le_bytes(), 0x05u16.to_le_bytes(), u32::MAX), // ACL_OTHER r-x
+            ],
+        );
+        assert!(
+            !linux_posix_acl_grants_non_owner_write(&ro_acl),
+            "read-only LE v2 POSIX ACL must be accepted for ancestors"
+        );
+        // Same entries with big-endian version MUST fail closed (treated as invalid version).
+        let be_version_acl = build_acl(
+            2u32.to_be_bytes(),
+            &[(0x01u16.to_le_bytes(), 0x07u16.to_le_bytes(), u32::MAX)],
+        );
+        assert!(linux_posix_acl_grants_non_owner_write(&be_version_acl));
+        // LE v2 ACL granting named user write when mask permits write MUST fail closed!
+        let rw_user_acl = build_acl(
+            2u32.to_le_bytes(),
+            &[
+                (0x01u16.to_le_bytes(), 0x07u16.to_le_bytes(), u32::MAX),
+                (0x02u16.to_le_bytes(), 0x06u16.to_le_bytes(), 1000),
+                (0x10u16.to_le_bytes(), 0x07u16.to_le_bytes(), u32::MAX),
+            ],
+        );
+        assert!(linux_posix_acl_grants_non_owner_write(&rw_user_acl));
+        // LE v2 ACL granting ACL_OTHER write MUST fail closed!
+        let rw_other_acl = build_acl(
+            2u32.to_le_bytes(),
+            &[
+                (0x01u16.to_le_bytes(), 0x07u16.to_le_bytes(), u32::MAX),
+                (0x20u16.to_le_bytes(), 0x02u16.to_le_bytes(), u32::MAX),
+            ],
+        );
+        assert!(linux_posix_acl_grants_non_owner_write(&rw_other_acl));
+
+        // 2. [R13-M3] Linux remote ACL filesystem magic classifier rejects NFS/SMB/CIFS/SMB2
+        //    (including 32-bit sign-extended magic values) while allowing local filesystems.
+        assert!(linux_fs_type_uses_uninspected_remote_acls(0x6969)); // NFS_SUPER_MAGIC
+        assert!(linux_fs_type_uses_uninspected_remote_acls(0x517B)); // SMB_SUPER_MAGIC
+        assert!(linux_fs_type_uses_uninspected_remote_acls(0xFF53_4D42u32 as i64)); // CIFS 64-bit
+        assert!(linux_fs_type_uses_uninspected_remote_acls((0xFF53_4D42u32 as i32) as i64)); // CIFS 32-bit sign-extended
+        assert!(linux_fs_type_uses_uninspected_remote_acls((0xFE53_4D42u32 as i32) as i64)); // SMB2 32-bit sign-extended
+        assert!(!linux_fs_type_uses_uninspected_remote_acls(0xEF53)); // EXT4_SUPER_MAGIC
+        assert!(!linux_fs_type_uses_uninspected_remote_acls(0x0102_1994)); // TMPFS_MAGIC
+
+        // 3. [R13-L3] Canonical lowercase 96-hex SHA-384 digest validation at all store boundaries
+        //    AND normalization/deduplication of legacy uppercase entries on load!
+        let lower_n = "ab".repeat(48);
+        let upper_n = "AB".repeat(48);
+        let mixed_n = format!("A{}", &lower_n[1..]);
+        let lower_q = "cd".repeat(48);
+        let upper_q = "CD".repeat(48);
+
+        let mem = TaskNullifierRegistry::new_in_memory();
+        for bad in [&upper_n, &mixed_n, &"ab".repeat(47), &"zz".repeat(48), ""] {
+            assert!(mem.check_and_record("t1", bad, None).is_err());
+            assert!(mem.check_capacity_for_new_entry("t1", bad, None).is_err());
+            assert!(!mem.contains("t1", bad));
+            assert!(NullifierStore::contains(&mem, "t1", bad).is_err());
+        }
+        assert!(mem.check_and_record("t1", &lower_n, Some(&upper_q)).is_err());
+        assert!(
+            mem.check_capacity_for_new_entry("t1", &lower_n, Some(&upper_q))
+                .is_err()
+        );
+        assert!(mem.check_and_record("t1", &lower_n, Some(&lower_q))?);
+        assert!(mem.contains("t1", &lower_n));
+        assert!(NullifierStore::contains(&mem, "t1", &lower_n)?);
+        assert!(!mem.contains("t1", &upper_n));
+        assert!(NullifierStore::contains(&mem, "t1", &upper_n).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "noldor-r13-l3-nullifier-test-{}-{seq}",
+                std::process::id()
+            ));
+            create_private_test_dir(&root)?;
+
+            // Legacy file containing both uppercase and lowercase versions of the same digest
+            // AND mixed-case quota keys MUST normalize, deduplicate, merge quota counts, and
+            // rewrite canonical lowercase JSON on open!
+            let legacy_upper = root.join("legacy-upper.json");
+            let json_upper = format!(
+                r#"{{"entries":{{"t1":["{upper_n}","{lower_n}","{mixed_n}"]}},"account_quota_counts":{{"{upper_q}":1,"{lower_q}":1}}}}"#
+            );
+            fs::write(&legacy_upper, json_upper.as_bytes())?;
+            fs::set_permissions(&legacy_upper, fs::Permissions::from_mode(0o600))?;
+            {
+                let reg = TaskNullifierRegistry::open_or_create(&legacy_upper)?
+                    .with_per_account_limit(2);
+                assert!(reg.contains("t1", &lower_n));
+                assert!(!reg.check_and_record("t1", &lower_n, Some(&lower_q))?);
+                let guard = reg.state.lock().unwrap();
+                assert_eq!(guard.total_entries, 1, "case variants must deduplicate to 1 entry");
+                assert_eq!(
+                    guard.account_quota_counts.get(&lower_q),
+                    Some(&2),
+                    "case-variant quota keys must merge their counts"
+                );
+                assert_eq!(
+                    guard.serialized_bytes,
+                    fs::read(&legacy_upper)?.len(),
+                    "normalized canonical registry must be persisted and byte-accurate"
+                );
+            }
+            let persisted = fs::read_to_string(&legacy_upper)?;
+            assert!(persisted.contains(&lower_n));
+            assert!(!persisted.contains(&upper_n));
+            assert!(persisted.contains(&lower_q));
+            assert!(!persisted.contains(&upper_q));
+
+            // Malformed non-96-hex entry on disk MUST fail closed on load!
+            let bad_db = root.join("bad-digest.json");
+            fs::write(&bad_db, r#"{"entries":{"t1":["not-a-sha384-digest"]}}"#)?;
+            fs::set_permissions(&bad_db, fs::Permissions::from_mode(0o600))?;
+            assert!(
+                TaskNullifierRegistry::open_or_create(&bad_db).is_err(),
+                "non-SHA-384 entry in persisted registry MUST fail closed"
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
         Ok(())
     }
 }

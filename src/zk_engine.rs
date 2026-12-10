@@ -363,16 +363,73 @@ fn derive_mascot_ole_sid(h_ch_sf: &[u8], sid: &[u8; 32], record_seq: u64) -> [u8
     *hasher.finalize().as_bytes()
 }
 
+/// Outcome of polling an abandoned RCOT output receiver retained for late-delivery scrubbing.
+enum AbandonedPoll {
+    Pending,
+    Drained,
+}
+
+/// Type-erased abandoned RCOT output receiver held inside [`RcotPoisonState`] so a later
+/// `flush()` delivering correlation blocks into an abandoned/canceled channel cannot drop
+/// unwiped vectors on the sender side.
+trait AbandonedRcotEntry: Send {
+    fn poll_and_scrub(&mut self) -> AbandonedPoll;
+}
+
+struct PendingAbandonedRcot<F, O>
+where
+    F: MpzOutput<O> + Unpin,
+{
+    inner: Option<F>,
+    scrub: fn(&mut O),
+    _marker: PhantomData<fn() -> O>,
+}
+
+impl<F, O> AbandonedRcotEntry for PendingAbandonedRcot<F, O>
+where
+    F: MpzOutput<O> + Unpin,
+{
+    fn poll_and_scrub(&mut self) -> AbandonedPoll {
+        let Some(inner) = self.inner.as_mut() else {
+            return AbandonedPoll::Drained;
+        };
+        let mut noop_cx = TaskContext::from_waker(Waker::noop());
+        match Pin::new(inner).poll(&mut noop_cx) {
+            Poll::Ready(Ok(mut output)) => {
+                self.inner = None;
+                (self.scrub)(&mut output);
+                AbandonedPoll::Drained
+            }
+            Poll::Ready(Err(_canceled)) => {
+                self.inner = None;
+                AbandonedPoll::Drained
+            }
+            Poll::Pending => AbandonedPoll::Pending,
+        }
+    }
+}
+
+impl<F, O> Drop for PendingAbandonedRcot<F, O>
+where
+    F: MpzOutput<O> + Unpin,
+{
+    fn drop(&mut self) {
+        let _ = self.poll_and_scrub();
+    }
+}
+
 /// Shared poison state for a persistent `DualFerret` RCOT pool and all handles/queued output
 /// futures derived from it.
 ///
-/// Tracks both the atomic `poisoned` flag and a registry of pending [`PoisonAwareRcotFuture`]
-/// wakers so poisoning immediately wakes and cancels every pending consumer without leaking
-/// wakers across completed futures.
+/// Tracks the atomic `poisoned` flag, a registry of pending [`PoisonAwareRcotFuture`] wakers
+/// (so poisoning immediately wakes and cancels every pending consumer without leaking wakers),
+/// and a registry of still-pending abandoned RCOT output receivers so late `flush()` deliveries
+/// after cancellation/poisoning are explicitly drained and zeroized before heap release.
 struct RcotPoisonState {
     poisoned: AtomicBool,
     next_waiter_id: AtomicU64,
     wakers: StdMutex<HashMap<u64, Waker>>,
+    abandoned: StdMutex<Vec<Box<dyn AbandonedRcotEntry>>>,
 }
 
 impl RcotPoisonState {
@@ -381,6 +438,7 @@ impl RcotPoisonState {
             poisoned: AtomicBool::new(false),
             next_waiter_id: AtomicU64::new(1),
             wakers: StdMutex::new(HashMap::new()),
+            abandoned: StdMutex::new(Vec::new()),
         })
     }
 
@@ -389,7 +447,8 @@ impl RcotPoisonState {
         self.poisoned.load(Ordering::Acquire)
     }
 
-    /// Permanently transitions the pool to poisoned and wakes all registered pending consumers.
+    /// Permanently transitions the pool to poisoned, wakes all registered pending consumers,
+    /// and drains/scrubs any ready abandoned RCOT outputs.
     fn poison(&self) {
         let drained = {
             let mut guard = self.wakers.lock().unwrap_or_else(|e| e.into_inner());
@@ -398,6 +457,46 @@ impl RcotPoisonState {
         };
         for (_, waker) in drained {
             waker.wake();
+        }
+        self.drain_abandoned_outputs();
+    }
+
+    /// Retains a still-pending abandoned RCOT output receiver so a late `flush()` delivery
+    /// lands in a live channel and is explicitly scrubbed rather than dropped unwiped by
+    /// `oneshot::Sender::send`.
+    fn park_abandoned_output(&self, mut entry: Box<dyn AbandonedRcotEntry>) {
+        // Fast path: already ready or sender already dropped.
+        if matches!(entry.poll_and_scrub(), AbandonedPoll::Drained) {
+            return;
+        }
+        {
+            let mut guard = self.abandoned.lock().unwrap_or_else(|e| e.into_inner());
+            guard.push(entry);
+        }
+        // Synchronize with any concurrent `flush()` that delivered and called
+        // `drain_abandoned_outputs` just before our push, and sweep completed entries.
+        self.drain_abandoned_outputs();
+    }
+
+    /// Polls every retained abandoned RCOT output receiver outside the mutex, scrubbing any
+    /// late-delivered correlation blocks and dropping completed/canceled entries.
+    fn drain_abandoned_outputs(&self) {
+        let entries = {
+            let mut guard = self.abandoned.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
+        let mut still_pending = Vec::new();
+        for mut entry in entries {
+            if matches!(entry.poll_and_scrub(), AbandonedPoll::Pending) {
+                still_pending.push(entry);
+            }
+        }
+        if !still_pending.is_empty() {
+            let mut guard = self.abandoned.lock().unwrap_or_else(|e| e.into_inner());
+            guard.extend(still_pending);
         }
     }
 }
@@ -490,55 +589,30 @@ fn scrub_rcot_receiver_output(out: &mut RCOTReceiverOutput<bool, Block>) {
     out.msgs.clear();
 }
 
-#[inline]
-fn drain_and_scrub_pinned<F, O>(mut inner: Pin<&mut Option<F>>, scrub: fn(&mut O))
+/// Poison-aware wrapper around a queued RCOT output future (`RCOTSender::Future` or
+/// `RCOTReceiver::Future`).
+///
+/// Gates BOTH [`Future::poll`] and [`mpz_common::future::Output::try_recv`] against the
+/// parent RCOT pool's shared poison state so an in-flight flush completing after a sibling
+/// poisons the pool can never deliver RCOT correlations, drains and scrubs any ready output
+/// before clearing or dropping the inner future, parks still-pending abandoned receivers inside
+/// [`RcotPoisonState`] so late `flush()` deliveries are zeroized before heap release, and wakes
+/// pending consumers immediately upon pool poisoning.
+pub struct PoisonAwareRcotFuture<F, O>
 where
-    F: MpzOutput<O>,
+    F: MpzOutput<O> + Unpin + 'static,
+    O: 'static,
 {
-    if let Some(fut) = inner.as_mut().as_pin_mut() {
-        let mut noop_cx = TaskContext::from_waker(Waker::noop());
-        if let Poll::Ready(Ok(mut output)) = fut.poll(&mut noop_cx) {
-            scrub(&mut output);
-        }
-    }
-    inner.set(None);
-}
-
-pin_project_lite::pin_project! {
-    /// Poison-aware wrapper around a queued RCOT output future (`RCOTSender::Future` or
-    /// `RCOTReceiver::Future`).
-    ///
-    /// Gates BOTH [`Future::poll`] and [`mpz_common::future::Output::try_recv`] against the
-    /// parent RCOT pool's shared poison state so an in-flight flush completing after a sibling
-    /// poisons the pool can never deliver RCOT correlations, drains and scrubs any ready output
-    /// before clearing or dropping the inner future, and wakes pending consumers immediately upon
-    /// pool poisoning.
-    pub struct PoisonAwareRcotFuture<F, O>
-    where
-        F: MpzOutput<O>,
-    {
-        #[pin]
-        inner: Option<F>,
-        waiter: PoisonWaiter,
-        scrub: fn(&mut O),
-        _marker: PhantomData<fn() -> O>,
-    }
-
-    impl<F, O> PinnedDrop for PoisonAwareRcotFuture<F, O>
-    where
-        F: MpzOutput<O>,
-    {
-        fn drop(this: Pin<&mut Self>) {
-            let this = this.project();
-            drain_and_scrub_pinned(this.inner, *this.scrub);
-            this.waiter.clear();
-        }
-    }
+    inner: Option<F>,
+    waiter: PoisonWaiter,
+    scrub: fn(&mut O),
+    _marker: PhantomData<fn() -> O>,
 }
 
 impl<F, O> PoisonAwareRcotFuture<F, O>
 where
-    F: MpzOutput<O>,
+    F: MpzOutput<O> + Unpin + 'static,
+    O: 'static,
 {
     fn new(inner: F, poison: Arc<RcotPoisonState>, scrub: fn(&mut O)) -> Self {
         Self {
@@ -548,11 +622,48 @@ where
             _marker: PhantomData,
         }
     }
+
+    /// Drains and scrubs `self.inner` if an output is already ready; if the inner future is still
+    /// pending (its sender inside Ferret is still alive), parks it inside [`RcotPoisonState`] so
+    /// any late `flush()` delivery is zeroized instead of dropped unwiped in a closed channel.
+    fn drain_or_park_inner(&mut self) {
+        let Some(mut inner) = self.inner.take() else {
+            return;
+        };
+        let mut noop_cx = TaskContext::from_waker(Waker::noop());
+        match Pin::new(&mut inner).poll(&mut noop_cx) {
+            Poll::Ready(Ok(mut output)) => {
+                (self.scrub)(&mut output);
+            }
+            Poll::Ready(Err(_canceled)) => {}
+            Poll::Pending => {
+                self.waiter
+                    .state
+                    .park_abandoned_output(Box::new(PendingAbandonedRcot {
+                        inner: Some(inner),
+                        scrub: self.scrub,
+                        _marker: PhantomData,
+                    }));
+            }
+        }
+    }
+}
+
+impl<F, O> Drop for PoisonAwareRcotFuture<F, O>
+where
+    F: MpzOutput<O> + Unpin + 'static,
+    O: 'static,
+{
+    fn drop(&mut self) {
+        self.drain_or_park_inner();
+        self.waiter.clear();
+    }
 }
 
 impl<F, O> std::fmt::Debug for PoisonAwareRcotFuture<F, O>
 where
-    F: MpzOutput<O>,
+    F: MpzOutput<O> + Unpin + 'static,
+    O: 'static,
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PoisonAwareRcotFuture")
@@ -564,19 +675,20 @@ where
 
 impl<F, O> Future for PoisonAwareRcotFuture<F, O>
 where
-    F: MpzOutput<O>,
+    F: MpzOutput<O> + Unpin + 'static,
+    O: 'static,
 {
     type Output = std::result::Result<O, OutputCanceled>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        let mut this = self.project();
+        let this = self.get_mut();
         if this.waiter.is_poisoned() {
-            drain_and_scrub_pinned(this.inner, *this.scrub);
+            this.drain_or_park_inner();
             this.waiter.clear();
             return Poll::Ready(Err(canceled_rcot_output()));
         }
-        let poll_res = match this.inner.as_mut().as_pin_mut() {
-            Some(inner) => inner.poll(cx),
+        let poll_res = match this.inner.as_mut() {
+            Some(inner) => Pin::new(inner).poll(cx),
             None => {
                 this.waiter.clear();
                 return Poll::Ready(Err(canceled_rcot_output()));
@@ -584,22 +696,22 @@ where
         };
         match poll_res {
             Poll::Ready(Ok(mut output)) => {
-                this.inner.set(None);
+                this.inner = None;
                 this.waiter.clear();
                 if this.waiter.is_poisoned() {
-                    (*this.scrub)(&mut output);
+                    (this.scrub)(&mut output);
                     return Poll::Ready(Err(canceled_rcot_output()));
                 }
                 Poll::Ready(Ok(output))
             }
             Poll::Ready(Err(canceled)) => {
-                this.inner.set(None);
+                this.inner = None;
                 this.waiter.clear();
                 Poll::Ready(Err(canceled))
             }
             Poll::Pending => {
                 if this.waiter.register(cx.waker()) {
-                    drain_and_scrub_pinned(this.inner, *this.scrub);
+                    this.drain_or_park_inner();
                     this.waiter.clear();
                     return Poll::Ready(Err(canceled_rcot_output()));
                 }
@@ -611,15 +723,12 @@ where
 
 impl<F, O> MpzOutput<O> for PoisonAwareRcotFuture<F, O>
 where
-    F: MpzOutput<O>,
+    F: MpzOutput<O> + Unpin + 'static,
+    O: 'static,
 {
     fn try_recv(&mut self) -> std::result::Result<Option<O>, OutputCanceled> {
         if self.waiter.is_poisoned() {
-            if let Some(mut inner) = self.inner.take()
-                && let Ok(Some(mut output)) = inner.try_recv()
-            {
-                (self.scrub)(&mut output);
-            }
+            self.drain_or_park_inner();
             self.waiter.clear();
             return Err(canceled_rcot_output());
         }
@@ -639,11 +748,7 @@ where
             }
             Ok(None) => {
                 if self.waiter.is_poisoned() {
-                    if let Some(mut inner) = self.inner.take()
-                        && let Ok(Some(mut output)) = inner.try_recv()
-                    {
-                        (self.scrub)(&mut output);
-                    }
+                    self.drain_or_park_inner();
                     self.waiter.clear();
                     return Err(canceled_rcot_output());
                 }
@@ -659,7 +764,9 @@ where
 }
 
 /// RAII guard that permanently poisons a `DualFerret` pool if an OT/ZK phase returns an error
-/// or is cancelled mid-flight, unless explicitly disarmed upon clean completion.
+/// or is cancelled mid-flight, unless explicitly disarmed upon clean completion, and drains/scrubs
+/// any abandoned RCOT outputs delivered during the guarded flush/phase on both normal and error
+/// exits.
 struct PoisonGuard {
     poisoned: Arc<RcotPoisonState>,
     armed: bool,
@@ -682,6 +789,8 @@ impl Drop for PoisonGuard {
     fn drop(&mut self) {
         if self.armed {
             self.poisoned.poison();
+        } else {
+            self.poisoned.drain_abandoned_outputs();
         }
     }
 }
@@ -835,6 +944,7 @@ impl<T> BorrowedRcotSender<T> {
 impl<T> Drop for BorrowedRcotSender<T> {
     fn drop(&mut self) {
         zeroize_block(&mut self.cached_delta);
+        self.poisoned.drain_abandoned_outputs();
     }
 }
 
@@ -857,7 +967,10 @@ impl<T> Clone for BorrowedRcotSender<T> {
     }
 }
 
-impl<T: RCOTSender<Block>> RCOTSender<Block> for BorrowedRcotSender<T> {
+impl<T: RCOTSender<Block>> RCOTSender<Block> for BorrowedRcotSender<T>
+where
+    T::Future: Unpin + 'static,
+{
     type Error = BorrowedRcotError<T::Error>;
     type Future = PoisonAwareRcotFuture<T::Future, RCOTSenderOutput<Block>>;
 
@@ -937,6 +1050,7 @@ impl<T: Flush + Send> Flush for BorrowedRcotSender<T> {
             .try_lock()
             .map_err(|_| BorrowedRcotError::Contended)?;
         if self.poisoned.is_poisoned() {
+            self.poisoned.drain_abandoned_outputs();
             return Err(BorrowedRcotError::Poisoned);
         }
         let poison_guard = PoisonGuard::new(&self.poisoned);
@@ -999,6 +1113,12 @@ impl<T> BorrowedRcotReceiver<T> {
     }
 }
 
+impl<T> Drop for BorrowedRcotReceiver<T> {
+    fn drop(&mut self) {
+        self.poisoned.drain_abandoned_outputs();
+    }
+}
+
 impl<T> std::fmt::Debug for BorrowedRcotReceiver<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BorrowedRcotReceiver")
@@ -1017,7 +1137,10 @@ impl<T> Clone for BorrowedRcotReceiver<T> {
     }
 }
 
-impl<T: RCOTReceiver<bool, Block>> RCOTReceiver<bool, Block> for BorrowedRcotReceiver<T> {
+impl<T: RCOTReceiver<bool, Block>> RCOTReceiver<bool, Block> for BorrowedRcotReceiver<T>
+where
+    T::Future: Unpin + 'static,
+{
     type Error = BorrowedRcotError<T::Error>;
     type Future = PoisonAwareRcotFuture<T::Future, RCOTReceiverOutput<bool, Block>>;
 
@@ -1093,6 +1216,7 @@ impl<T: Flush + Send> Flush for BorrowedRcotReceiver<T> {
             .try_lock()
             .map_err(|_| BorrowedRcotError::Contended)?;
         if self.poisoned.is_poisoned() {
+            self.poisoned.drain_abandoned_outputs();
             return Err(BorrowedRcotError::Poisoned);
         }
         let poison_guard = PoisonGuard::new(&self.poisoned);
@@ -1132,6 +1256,7 @@ impl std::fmt::Debug for DualFerretClient {
 impl Drop for DualFerretClient {
     fn drop(&mut self) {
         zeroize_delta(&mut self.delta_p);
+        self.poisoned.drain_abandoned_outputs();
     }
 }
 
@@ -1377,6 +1502,7 @@ impl std::fmt::Debug for DualFerretServer {
 impl Drop for DualFerretServer {
     fn drop(&mut self) {
         zeroize_delta(&mut self.delta_v);
+        self.poisoned.drain_abandoned_outputs();
     }
 }
 
@@ -2535,7 +2661,7 @@ pub struct Qs1ServerState {
     round_keys: AesRoundKeys,
     client_iv_0_ref: Array<U8, 12>,
     h_auth: AuthElemProver,
-    client_key: Vec<u8>,
+    client_key: Zeroizing<Vec<u8>>,
     client_iv_0: [u8; 12],
     h_bytes: [u8; 16],
     delta_v: Delta,
@@ -2618,12 +2744,12 @@ impl Qs1ServerState {
                         bail!("QS-1 server (SHA-384): derived s_hs_traffic mismatch");
                     }
                     let native = derive_all_native_secrets_384(z, h_ch_sh, h_ch_sf);
-                    let h_bytes = aes256_ecb_block(&native.client_key_0, &[0u8; 16]);
+                    let h_bytes = Zeroizing::new(aes256_ecb_block(&native.client_key_0, &[0u8; 16]));
                     (
                         CipherSuiteMode::Aes256GcmSha384,
                         h_ch_sf.to_vec(),
-                        native.client_key_0.to_vec(),
-                        native.client_iv_0,
+                        Zeroizing::new(native.client_key_0.to_vec()),
+                        Zeroizing::new(native.client_iv_0),
                         h_bytes,
                     )
                 }
@@ -2642,12 +2768,12 @@ impl Qs1ServerState {
                         bail!("QS-1 server (SHA-256): derived s_hs_traffic mismatch");
                     }
                     let native = derive_all_native_secrets_z(z, h_ch_sh, h_ch_sf);
-                    let h_bytes = aes128_ecb_block(&native.client_key_0, &[0u8; 16]);
+                    let h_bytes = Zeroizing::new(aes128_ecb_block(&native.client_key_0, &[0u8; 16]));
                     (
                         CipherSuiteMode::Aes128GcmSha256,
                         h_ch_sf.to_vec(),
-                        native.client_key_0.to_vec(),
-                        native.client_iv_0,
+                        Zeroizing::new(native.client_key_0.to_vec()),
+                        Zeroizing::new(native.client_iv_0),
                         h_bytes,
                     )
                 }
@@ -2657,11 +2783,11 @@ impl Qs1ServerState {
         let h_macs = vm
             .get_macs(handles.h_ref)
             .map_err(|e| anyhow!("QS-1 server get_macs(H): {e}"))?;
-        debug_assert_eq!(macs_to_bytes_16(h_macs), h_bytes);
-        let h_auth = AuthElemProver {
+        debug_assert_eq!(macs_to_bytes_16(h_macs), *h_bytes);
+        let h_auth = ZeroizeAuthProver(AuthElemProver {
             val: bytes_to_ghash_block(&h_bytes),
             mac: macs_to_ghash_vole(h_macs),
-        };
+        });
 
         let init_vm_bits = handles.h_ref.to_raw().to_range().end;
         let expected_init_blocks = qs1_init_vm_block_units(cipher_suite, z_len);
@@ -2678,10 +2804,10 @@ impl Qs1ServerState {
             h_ch_sf: h_ch_sf_bytes,
             round_keys: handles.round_keys,
             client_iv_0_ref: handles.client_iv_0_ref,
-            h_auth,
+            h_auth: h_auth.0,
             client_key,
-            client_iv_0,
-            h_bytes,
+            client_iv_0: *client_iv_0,
+            h_bytes: *h_bytes,
             delta_v: dual.delta_v,
             qs2_sender: dual.qs2_sender.clone(),
             min_next_seq: 0,
@@ -2761,19 +2887,17 @@ impl Qs1ServerState {
     fn native_aes_ecb_block(&self, input: &[u8; 16]) -> [u8; 16] {
         match self.cipher_suite {
             CipherSuiteMode::Aes256GcmSha384 => {
-                let key: [u8; 32] = self
-                    .client_key
-                    .as_slice()
-                    .try_into()
-                    .expect("32-byte AES-256 key");
+                let key = Zeroizing::new(
+                    <[u8; 32]>::try_from(self.client_key.as_slice())
+                        .expect("32-byte AES-256 key"),
+                );
                 aes256_ecb_block(&key, input)
             }
             CipherSuiteMode::Aes128GcmSha256 => {
-                let key: [u8; 16] = self
-                    .client_key
-                    .as_slice()
-                    .try_into()
-                    .expect("16-byte AES-128 key");
+                let key = Zeroizing::new(
+                    <[u8; 16]>::try_from(self.client_key.as_slice())
+                        .expect("16-byte AES-128 key"),
+                );
                 aes128_ecb_block(&key, input)
             }
         }
@@ -7811,7 +7935,7 @@ mod tests {
             let p_delta = p1 - p0;
 
             *wire.p_poison_trigger.lock().unwrap() =
-                Some((p1 + p_delta - 8, qs1_v.poisoned.clone()));
+                Some((p1 + p_delta - 24, qs1_v.poisoned.clone()));
             let (r_p1, r_v1) = tokio::join!(
                 qs1_p.verify_plaintext_record(&mut ctx_p, 1, body_inner, [0xA1u8; 32]),
                 qs1_v.prove_plaintext_record(&mut ctx_v, 1, body_inner, [0xA1u8; 32]),
@@ -7844,7 +7968,7 @@ mod tests {
             let v_delta = v1 - v0;
 
             *wire.v_poison_trigger.lock().unwrap() =
-                Some((v1 + v_delta - 8, qs1_p.poisoned.clone()));
+                Some((v1 + v_delta - 24, qs1_p.poisoned.clone()));
             let (r_p1, r_v1) = tokio::join!(
                 qs1_p.verify_plaintext_record(&mut ctx_p, 1, body_inner, [0xB1u8; 32]),
                 qs1_v.prove_plaintext_record(&mut ctx_v, 1, body_inner, [0xB1u8; 32]),
@@ -7885,7 +8009,7 @@ mod tests {
             let p_delta = p1 - p0;
 
             *wire.p_poison_trigger.lock().unwrap() =
-                Some((p1 + p_delta - 8, qs1_v.poisoned.clone()));
+                Some((p1 + p_delta - 24, qs1_v.poisoned.clone()));
             let (r_p1, r_v1) = tokio::join!(
                 qs1_p.verify_record0_with_nullifier(
                     &mut ctx_p,
@@ -7934,7 +8058,7 @@ mod tests {
             let v_delta = v1 - v0;
 
             *wire.v_poison_trigger.lock().unwrap() =
-                Some((v1 + v_delta - 8, qs1_p.poisoned.clone()));
+                Some((v1 + v_delta - 24, qs1_p.poisoned.clone()));
             let (r_p1, r_v1) = tokio::join!(
                 qs1_p.verify_record0_with_nullifier(
                     &mut ctx_p,
@@ -7958,6 +8082,396 @@ mod tests {
             );
             assert!(err_p.to_string().contains("poisoned"), "got: {err_p}");
             assert!(qs1_p.is_poisoned());
+            wire.close().await;
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn poison_aware_rcot_future_parks_and_scrubs_late_delivered_outputs_after_cancellation()
+    -> Result<()> {
+        struct TrackedSenderOut {
+            out: RCOTSenderOutput<Block>,
+            scrubbed: Arc<AtomicUsize>,
+        }
+
+        fn scrub_tracked_sender(val: &mut TrackedSenderOut) {
+            scrub_rcot_sender_output(&mut val.out);
+            assert!(val.out.keys.is_empty());
+            val.scrubbed.fetch_add(1, Ordering::SeqCst);
+        }
+
+        struct TrackedReceiverOut {
+            out: RCOTReceiverOutput<bool, Block>,
+            scrubbed: Arc<AtomicUsize>,
+        }
+
+        fn scrub_tracked_receiver(val: &mut TrackedReceiverOut) {
+            scrub_rcot_receiver_output(&mut val.out);
+            assert!(val.out.choices.is_empty());
+            assert!(val.out.msgs.is_empty());
+            val.scrubbed.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let noop_waker = Waker::noop();
+        let mut cx = TaskContext::from_waker(noop_waker);
+
+        // 1. Cancellation (`Drop`) while STILL PENDING (even before poisoning):
+        //    dropping `PoisonAwareRcotFuture` parks the receiver inside `RcotPoisonState` so a
+        //    late `flush()` delivery (`tx.send(...)` + `PoisonGuard::disarm()`) scrubs it rather
+        //    than dropping unwiped vectors in a closed channel.
+        {
+            let poison = RcotPoisonState::new();
+            let scrubbed_s = Arc::new(AtomicUsize::new(0));
+            let scrubbed_r = Arc::new(AtomicUsize::new(0));
+            let (tx_s, rx_s) = new_output::<TrackedSenderOut>();
+            let (tx_r, rx_r) = new_output::<TrackedReceiverOut>();
+
+            let fut_s = PoisonAwareRcotFuture::new(rx_s, poison.clone(), scrub_tracked_sender);
+            let fut_r = PoisonAwareRcotFuture::new(rx_r, poison.clone(), scrub_tracked_receiver);
+            drop(fut_s);
+            drop(fut_r);
+            assert_eq!(
+                poison.abandoned.lock().unwrap().len(),
+                2,
+                "dropped pending RCOT futures must be parked for late-delivery scrubbing"
+            );
+
+            // Simulate a later flush delivering correlation blocks into both abandoned channels.
+            let flush_guard = PoisonGuard::new(&poison);
+            tx_s.send(TrackedSenderOut {
+                out: RCOTSenderOutput {
+                    id: Default::default(),
+                    keys: vec![Block::new([0xA5u8; 16]); 4],
+                },
+                scrubbed: scrubbed_s.clone(),
+            });
+            tx_r.send(TrackedReceiverOut {
+                out: RCOTReceiverOutput {
+                    id: Default::default(),
+                    choices: vec![true, false, true, true],
+                    msgs: vec![Block::new([0x5Au8; 16]); 4],
+                },
+                scrubbed: scrubbed_r.clone(),
+            });
+            flush_guard.disarm();
+
+            assert_eq!(scrubbed_s.load(Ordering::SeqCst), 1);
+            assert_eq!(scrubbed_r.load(Ordering::SeqCst), 1);
+            assert!(
+                poison.abandoned.lock().unwrap().is_empty(),
+                "abandoned registry must be empty after late outputs are drained and scrubbed"
+            );
+        }
+
+        // 2. Poison exit in `Future::poll` while STILL PENDING: late delivery on an in-flight
+        //    flush that finishes (and drops `PoisonGuard`) MUST still be scrubbed.
+        {
+            let poison = RcotPoisonState::new();
+            let scrubbed = Arc::new(AtomicUsize::new(0));
+            let (tx, rx) = new_output::<TrackedSenderOut>();
+            let mut fut = PoisonAwareRcotFuture::new(rx, poison.clone(), scrub_tracked_sender);
+
+            let in_flight_guard = PoisonGuard::new(&poison);
+            poison.poison();
+            assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(Err(_))));
+            assert!(fut.inner.is_none());
+            assert_eq!(poison.abandoned.lock().unwrap().len(), 1);
+            assert_eq!(scrubbed.load(Ordering::SeqCst), 0);
+
+            tx.send(TrackedSenderOut {
+                out: RCOTSenderOutput {
+                    id: Default::default(),
+                    keys: vec![Block::new([0xCCu8; 16]); 2],
+                },
+                scrubbed: scrubbed.clone(),
+            });
+            drop(in_flight_guard);
+
+            assert_eq!(
+                scrubbed.load(Ordering::SeqCst),
+                1,
+                "in-flight flush completing after poisoned poll must scrub late-delivered output"
+            );
+            assert!(poison.abandoned.lock().unwrap().is_empty());
+        }
+
+        // 3. Poison exits in `MpzOutput::try_recv` (pre-recv and post-`Ok(None)`) while STILL
+        //    PENDING MUST park the receiver so late delivery is scrubbed.
+        {
+            let poison = RcotPoisonState::new();
+            let scrubbed = Arc::new(AtomicUsize::new(0));
+            let (tx, rx) = new_output::<TrackedSenderOut>();
+            let mut fut = PoisonAwareRcotFuture::new(rx, poison.clone(), scrub_tracked_sender);
+            poison.poison();
+            assert!(fut.try_recv().is_err());
+            assert_eq!(poison.abandoned.lock().unwrap().len(), 1);
+
+            tx.send(TrackedSenderOut {
+                out: RCOTSenderOutput {
+                    id: Default::default(),
+                    keys: vec![Block::new([0x77u8; 16])],
+                },
+                scrubbed: scrubbed.clone(),
+            });
+            poison.drain_abandoned_outputs();
+            assert_eq!(scrubbed.load(Ordering::SeqCst), 1);
+            assert!(poison.abandoned.lock().unwrap().is_empty());
+        }
+
+        // 4. Late delivery with no subsequent flush before `RcotPoisonState` drops:
+        //    `PendingAbandonedRcot::drop` performs a final drain & scrub before heap release.
+        {
+            let poison = RcotPoisonState::new();
+            let scrubbed = Arc::new(AtomicUsize::new(0));
+            let (tx, rx) = new_output::<TrackedSenderOut>();
+            let fut = PoisonAwareRcotFuture::new(rx, poison.clone(), scrub_tracked_sender);
+            drop(fut);
+            tx.send(TrackedSenderOut {
+                out: RCOTSenderOutput {
+                    id: Default::default(),
+                    keys: vec![Block::new([0xEEu8; 16])],
+                },
+                scrubbed: scrubbed.clone(),
+            });
+            assert_eq!(scrubbed.load(Ordering::SeqCst), 0);
+            drop(poison);
+            assert_eq!(
+                scrubbed.load(Ordering::SeqCst),
+                1,
+                "dropping RcotPoisonState must perform a final drain-and-scrub on parked receivers"
+            );
+        }
+
+        // 5. End-to-end through `BorrowedRcotSender::flush` and `BorrowedRcotReceiver::flush`:
+        //    queued futures canceled while pending are parked, delivered during `flush()`, and
+        //    immediately drained & scrubbed when `flush()` finishes.
+        {
+            #[derive(Debug)]
+            struct LateMockErr;
+
+            impl std::fmt::Display for LateMockErr {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("late mock error")
+                }
+            }
+
+            impl std::error::Error for LateMockErr {}
+
+            struct LateDeliveryMock {
+                delta: Block,
+                pending_senders: Vec<mpz_common::future::Sender<RCOTSenderOutput<Block>>>,
+                pending_receivers:
+                    Vec<mpz_common::future::Sender<RCOTReceiverOutput<bool, Block>>>,
+            }
+
+            impl RCOTSender<Block> for LateDeliveryMock {
+                type Error = LateMockErr;
+                type Future = mpz_common::future::MaybeDone<RCOTSenderOutput<Block>>;
+                fn alloc(&mut self, _count: usize) -> std::result::Result<(), Self::Error> {
+                    Ok(())
+                }
+                fn available(&self) -> usize {
+                    0
+                }
+                fn delta(&self) -> Block {
+                    self.delta
+                }
+                fn try_send_rcot(
+                    &mut self,
+                    _count: usize,
+                ) -> std::result::Result<RCOTSenderOutput<Block>, Self::Error> {
+                    Err(LateMockErr)
+                }
+                fn queue_send_rcot(
+                    &mut self,
+                    _count: usize,
+                ) -> std::result::Result<Self::Future, Self::Error> {
+                    let (tx, rx) = new_output();
+                    self.pending_senders.push(tx);
+                    Ok(rx)
+                }
+            }
+
+            impl RCOTReceiver<bool, Block> for LateDeliveryMock {
+                type Error = LateMockErr;
+                type Future = mpz_common::future::MaybeDone<RCOTReceiverOutput<bool, Block>>;
+                fn alloc(&mut self, _count: usize) -> std::result::Result<(), Self::Error> {
+                    Ok(())
+                }
+                fn available(&self) -> usize {
+                    0
+                }
+                fn try_recv_rcot(
+                    &mut self,
+                    _count: usize,
+                ) -> std::result::Result<RCOTReceiverOutput<bool, Block>, Self::Error> {
+                    Err(LateMockErr)
+                }
+                fn queue_recv_rcot(
+                    &mut self,
+                    _count: usize,
+                ) -> std::result::Result<Self::Future, Self::Error> {
+                    let (tx, rx) = new_output();
+                    self.pending_receivers.push(tx);
+                    Ok(rx)
+                }
+            }
+
+            #[async_trait]
+            impl Flush for LateDeliveryMock {
+                type Error = LateMockErr;
+                fn wants_flush(&self) -> bool {
+                    !self.pending_senders.is_empty() || !self.pending_receivers.is_empty()
+                }
+                async fn flush(&mut self, _ctx: &mut Context) -> std::result::Result<(), Self::Error> {
+                    for tx in self.pending_senders.drain(..) {
+                        tx.send(RCOTSenderOutput {
+                            id: Default::default(),
+                            keys: vec![Block::new([0x33u8; 16]); 3],
+                        });
+                    }
+                    for tx in self.pending_receivers.drain(..) {
+                        tx.send(RCOTReceiverOutput {
+                            id: Default::default(),
+                            choices: vec![true, false, true],
+                            msgs: vec![Block::new([0x44u8; 16]); 3],
+                        });
+                    }
+                    Ok(())
+                }
+            }
+
+            let wire = WirePair::new()?;
+            let mut ctx_s = wire.p_session.new_context()?;
+            let mut ctx_r = wire.v_session.new_context()?;
+
+            let shared_poison = RcotPoisonState::new();
+            let mut sender = BorrowedRcotSender::new_with_poison(
+                LateDeliveryMock {
+                    delta: Block::new([0x11u8; 16]),
+                    pending_senders: Vec::new(),
+                    pending_receivers: Vec::new(),
+                },
+                shared_poison.clone(),
+            );
+            let mut receiver = BorrowedRcotReceiver::new_with_poison(
+                LateDeliveryMock {
+                    delta: Block::new([0x22u8; 16]),
+                    pending_senders: Vec::new(),
+                    pending_receivers: Vec::new(),
+                },
+                shared_poison.clone(),
+            );
+
+            let fut_s = sender.queue_send_rcot(3)?;
+            let fut_r = receiver.queue_recv_rcot(3)?;
+            drop(fut_s);
+            drop(fut_r);
+            assert_eq!(shared_poison.abandoned.lock().unwrap().len(), 2);
+
+            sender.flush(&mut ctx_s).await?;
+            assert_eq!(shared_poison.abandoned.lock().unwrap().len(), 1);
+            receiver.flush(&mut ctx_r).await?;
+            assert!(
+                shared_poison.abandoned.lock().unwrap().is_empty(),
+                "BorrowedRcotSender/Receiver::flush must drain and scrub late-delivered RCOT blocks"
+            );
+            wire.close().await;
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn qs1_server_state_client_key_is_zeroizing_from_allocation() -> Result<()> {
+        // [L5] Compile-time proof that `Qs1ServerState::client_key` is held directly in
+        // `Zeroizing<Vec<u8>>` (satisfying `ZeroizeOnDrop`) from allocation through state
+        // construction, plus runtime verification across both TLS 1.3 cipher suites.
+        fn assert_zeroizing_client_key(_key: &Zeroizing<Vec<u8>>) {}
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<Zeroizing<Vec<u8>>>();
+
+        // 1. AES-256-GCM-SHA384 (64-byte hybrid PQ Z)
+        {
+            let wire = WirePair::new()?;
+            let mut ctx_p = wire.p_session.new_context()?;
+            let mut ctx_v = wire.v_session.new_context()?;
+            let mut ferret_p = DualFerretClient::new();
+            let mut ferret_v = DualFerretServer::new();
+            tokio::try_join!(
+                ferret_p.prewarm_sequential(&mut ctx_p, 1_500_000, 10_000),
+                ferret_v.prewarm_sequential(&mut ctx_v, 1_500_000, 10_000),
+            )?;
+
+            let z = [0x73u8; 64];
+            let h_ch_sh = [0x21u8; 48];
+            let h_ch_sf = [0x43u8; 48];
+            let secrets = derive_all_native_secrets_384(&z, &h_ch_sh, &h_ch_sf);
+            let params = HandshakeParams::Sha384 {
+                h_ch_sh,
+                h_ch_sf,
+                expected_s_hs_traffic: secrets.s_hs_traffic,
+            };
+            let (qs1_p, qs1_v) = tokio::try_join!(
+                Qs1ClientState::init_connection_with_suite(&mut ctx_p, &ferret_p, 64, &params),
+                Qs1ServerState::init_connection_with_suite(&mut ctx_v, &ferret_v, &z, &params),
+            )?;
+            assert_zeroizing_client_key(&qs1_v.client_key);
+            assert_eq!(qs1_v.client_key(), &secrets.client_key_0);
+            assert_eq!(qs1_v.client_key_256(), Some(secrets.client_key_0));
+            drop(qs1_p);
+            drop(qs1_v);
+            wire.close().await;
+        }
+
+        // 2. AES-128-GCM-SHA256 (32-byte Z) + early failure on mismatched `s_hs_traffic`
+        {
+            let wire = WirePair::new()?;
+            let mut ctx_p = wire.p_session.new_context()?;
+            let mut ctx_v = wire.v_session.new_context()?;
+            let mut ferret_p = DualFerretClient::new();
+            let mut ferret_v = DualFerretServer::new();
+            tokio::try_join!(
+                ferret_p.prewarm_sequential(&mut ctx_p, 1_000_000, 10_000),
+                ferret_v.prewarm_sequential(&mut ctx_v, 1_000_000, 10_000),
+            )?;
+
+            let z = [0x51u8; 32];
+            let h_ch_sh = [0x12u8; 32];
+            let h_ch_sf = [0x34u8; 32];
+            let secrets = derive_all_native_secrets(&z, &h_ch_sh, &h_ch_sf);
+            let params = HandshakeParams::Sha256 {
+                h_ch_sh,
+                h_ch_sf,
+                expected_s_hs_traffic: secrets.s_hs_traffic,
+            };
+
+            let mut ctx_p0 = wire.p_session.new_context()?;
+            let mut ctx_v0 = wire.v_session.new_context()?;
+            let (qs1_p0, qs1_v0) = tokio::try_join!(
+                Qs1ClientState::init_connection_with_suite(&mut ctx_p0, &ferret_p, 32, &params),
+                Qs1ServerState::init_connection_with_suite(&mut ctx_v0, &ferret_v, &z, &params),
+            )?;
+            assert_zeroizing_client_key(&qs1_v0.client_key);
+            assert_eq!(qs1_v0.client_key(), &secrets.client_key_0);
+            assert_eq!(qs1_v0.client_key_0(), secrets.client_key_0);
+            drop(qs1_p0);
+            drop(qs1_v0);
+
+            // Poisoning `ferret_v` mid-exchange MUST abort `init_connection_with_suite` cleanly
+            // without leaving an unwiped key or hanging the peer.
+            let mut ctx_p1 = wire.p_session.new_context()?;
+            let mut ctx_v1 = wire.v_session.new_context()?;
+            let (_, v1) = wire.snapshot();
+            *wire.v_poison_trigger.lock().unwrap() = Some((v1 + 64, ferret_v.poisoned.clone()));
+            let res = tokio::try_join!(
+                Qs1ClientState::init_connection_with_suite(&mut ctx_p1, &ferret_p, 32, &params),
+                Qs1ServerState::init_connection_with_suite(&mut ctx_v1, &ferret_v, &z, &params),
+            );
+            assert!(res.is_err(), "mid-init poisoned server pool must fail closed");
+            assert!(ferret_v.is_poisoned());
             wire.close().await;
         }
 

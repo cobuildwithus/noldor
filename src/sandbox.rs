@@ -19,7 +19,8 @@ use std::{
 use std::ffi::{CStr, CString};
 #[cfg(unix)]
 use std::os::unix::{
-    fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+    ffi::OsStrExt as _,
+    fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     io::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd, RawFd},
 };
 
@@ -89,7 +90,6 @@ const MINIMAL_CLAUDE_JSON: &str = "{\"hasCompletedOnboarding\":true}\n";
 ///
 /// On [`Drop`], any copied credential files strictly inside `root` are best-effort wiped
 /// with zeros before unlinking, and `root` is recursively removed unless `keep_on_drop` is set.
-#[derive(Debug)]
 pub struct CleanWorkspace {
     root: PathBuf,
     workdir: PathBuf,
@@ -102,9 +102,37 @@ pub struct CleanWorkspace {
     #[cfg(target_os = "linux")]
     linux_open_strategy: LinuxOpenStrategy,
     codex_home: Option<PathBuf>,
+    staged_codex_auth_json: Option<Zeroizing<Vec<u8>>>,
     claude_home: Option<PathBuf>,
     cert_dir: Option<PathBuf>,
     keep_on_drop: bool,
+}
+
+impl fmt::Debug for CleanWorkspace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("CleanWorkspace");
+        s.field("root", &self.root).field("workdir", &self.workdir);
+        #[cfg(unix)]
+        {
+            s.field("root_dir_fd", &self.root_dir_fd.is_some())
+                .field("root_dev_ino", &self.root_dev_ino);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            s.field("root_mnt_id", &self.root_mnt_id)
+                .field("linux_open_strategy", &self.linux_open_strategy);
+        }
+        let redacted_auth = self
+            .staged_codex_auth_json
+            .as_ref()
+            .map(|b| format!("<redacted {} bytes>", b.len()));
+        s.field("codex_home", &self.codex_home)
+            .field("staged_codex_auth_json", &redacted_auth)
+            .field("claude_home", &self.claude_home)
+            .field("cert_dir", &self.cert_dir)
+            .field("keep_on_drop", &self.keep_on_drop)
+            .finish()
+    }
 }
 
 impl CleanWorkspace {
@@ -124,6 +152,7 @@ impl CleanWorkspace {
             #[cfg(target_os = "linux")]
             linux_open_strategy: isolated.linux_open_strategy,
             codex_home: None,
+            staged_codex_auth_json: None,
             claude_home: None,
             cert_dir: None,
             keep_on_drop: false,
@@ -135,7 +164,8 @@ impl CleanWorkspace {
     /// - Creates `codex_home/` (`0o700`) inside the ephemeral sandbox root.
     /// - Copies **only** `auth.json` (`0o600`) from `source_codex_home` (defaulting to
     ///   `$CODEX_HOME` or `$HOME/.codex`) — **never** copies `AGENTS.md`, `instructions.md`,
-    ///   `history.jsonl`, `sessions/`, `skills/`, or user `config.toml`.
+    ///   `history.jsonl`, `sessions/`, `skills/`, or user `config.toml` — and retains the exact
+    ///   staged bytes in a zeroizing buffer exposed via [`Self::staged_codex_auth_json`].
     /// - Writes a clean minimal `config.toml` (`0o600`) pointing Codex to `relay_base_url`
     ///   with analytics, history persistence, feedback, and update checks disabled.
     pub fn prepare_codex(
@@ -154,12 +184,14 @@ impl CleanWorkspace {
 
         let src_auth = src_dir.join("auth.json");
         if src_auth.is_file() {
-            copy_private_file(&src_auth, &codex_home.join("auth.json")).with_context(|| {
-                format!(
-                    "copy Codex auth.json from {} into isolated sandbox",
-                    src_auth.display()
-                )
-            })?;
+            let staged_auth =
+                copy_private_file(&src_auth, &codex_home.join("auth.json")).with_context(|| {
+                    format!(
+                        "copy Codex auth.json from {} into isolated sandbox",
+                        src_auth.display()
+                    )
+                })?;
+            ws.staged_codex_auth_json = Some(staged_auth);
         } else if !env_var_non_empty("OPENAI_API_KEY") {
             bail!(
                 "Codex auth.json not found at {} (and OPENAI_API_KEY is not set)",
@@ -361,6 +393,14 @@ impl CleanWorkspace {
         self.codex_home.as_deref()
     }
 
+    /// Exact bytes read from the source Codex `auth.json` and staged into the isolated
+    /// `codex_home/auth.json` (`None` when running in pure `OPENAI_API_KEY` mode without an
+    /// `auth.json` file). Stored in a `Zeroizing<Vec<u8>>` so `cmd_run` can inspect the exact
+    /// staged bytes for endpoint routing without a second filesystem read (`[R13-SC-M6]`).
+    pub fn staged_codex_auth_json(&self) -> Option<&[u8]> {
+        self.staged_codex_auth_json.as_deref().map(Vec::as_slice)
+    }
+
     /// `CLAUDE_CONFIG_DIR` to pass to Claude Code (either isolated inside `root` for
     /// file-based OAuth, or the recorded source dir for macOS Keychain mode).
     pub fn claude_home(&self) -> Option<&Path> {
@@ -397,14 +437,6 @@ impl CleanWorkspace {
     pub fn set_keep_on_drop(&mut self, keep: bool) {
         self.keep_on_drop = keep;
     }
-}
-
-#[cfg(not(unix))]
-fn is_real_non_symlink_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| {
-        let ft = meta.file_type();
-        !ft.is_symlink() && ft.is_dir()
-    })
 }
 
 impl Drop for CleanWorkspace {
@@ -473,18 +505,7 @@ impl Drop for CleanWorkspace {
         }
         #[cfg(not(unix))]
         {
-            let fake_home = self.root.join("fake_home");
-            let fake_library = fake_home.join("Library");
-            if is_real_non_symlink_dir(&fake_home) && is_real_non_symlink_dir(&fake_library) {
-                let keychains_link = fake_library.join("Keychains");
-                if fs::symlink_metadata(&keychains_link)
-                    .is_ok_and(|meta| meta.file_type().is_symlink())
-                {
-                    let _ = fs::remove_file(&keychains_link);
-                }
-            }
-            best_effort_wipe_dir_files_iterative(&self.root);
-            let _ = fs::remove_dir_all(&self.root);
+            cleanup_workspace_root_non_unix(&self.root);
         }
     }
 }
@@ -632,6 +653,19 @@ fn create_isolated_root_from_bases(bases: &[PathBuf]) -> Result<IsolatedRoot> {
                                 });
                             }
                         };
+                        if let Err(err) = verify_no_unsafe_acl_on_fd(
+                            dir_file.as_raw_fd(),
+                            &root,
+                            "isolated sandbox root",
+                            true,
+                        ) {
+                            drop(dir_file);
+                            let _ = fs::remove_dir(&root);
+                            return Err(anyhow::Error::new(err).context(format!(
+                                "verify isolated sandbox root ACL at {}",
+                                root.display()
+                            )));
+                        }
                         let dev_ino = (meta.dev(), meta.ino());
                         #[cfg(target_os = "linux")]
                         let mnt_id = linux_fd_mnt_id(dir_file.as_raw_fd()).ok().flatten();
@@ -758,6 +792,340 @@ fn create_isolated_root_from_bases(bases: &[PathBuf]) -> Result<IsolatedRoot> {
     bail!("failed to allocate unique sandbox temp directory after 16 attempts")
 }
 
+/// [R13-SC-M1] On macOS, inspects `ACL_TYPE_EXTENDED` (`0x100`) on an open file/directory
+/// descriptor via `acl_get_fd_np`.
+#[cfg(target_os = "macos")]
+fn fd_has_extended_acl_macos(
+    fd: RawFd,
+    display_path: &Path,
+    label: &str,
+) -> std::io::Result<bool> {
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+
+    type AclT = *mut libc::c_void;
+    type AclEntryT = *mut libc::c_void;
+
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> AclT;
+        fn acl_free(obj_p: *mut libc::c_void) -> libc::c_int;
+        fn acl_get_entry(
+            acl: AclT,
+            entry_id: libc::c_int,
+            entry_p: *mut AclEntryT,
+        ) -> libc::c_int;
+    }
+
+    // SAFETY: `fd` is a valid open file descriptor.
+    let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP)
+        ) {
+            return Ok(false);
+        }
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to inspect extended ACL on {label} at {}: {err}",
+                display_path.display()
+            ),
+        ));
+    }
+    let mut entry: AclEntryT = std::ptr::null_mut();
+    // SAFETY: `acl` is a non-null `acl_t` returned by `acl_get_fd_np`; freed unconditionally below.
+    let has_entry = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) } == 0;
+    // SAFETY: `acl` was returned by `acl_get_fd_np`.
+    unsafe {
+        acl_free(acl);
+    }
+    Ok(has_entry)
+}
+
+/// [R13-SC-M1] Rejects any unsafe extended ACL on an open macOS descriptor.
+#[cfg(target_os = "macos")]
+fn verify_no_unsafe_acl_on_fd(
+    fd: RawFd,
+    display_path: &Path,
+    label: &str,
+    _is_dir: bool,
+) -> std::io::Result<()> {
+    if fd_has_extended_acl_macos(fd, display_path, label)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing unsafe extended ACL on {label} at {}",
+                display_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// [R13-SC-M1] On macOS, strips any inherited extended ACL (`ACL_TYPE_EXTENDED`) from a newly
+/// created private directory/file descriptor BEFORE secret material is written, and re-verifies no
+/// extended ACL entries remain.
+#[cfg(target_os = "macos")]
+fn clear_and_verify_no_unsafe_acl_on_fd(
+    fd: RawFd,
+    display_path: &Path,
+    label: &str,
+    is_dir: bool,
+) -> std::io::Result<()> {
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    type AclT = *mut libc::c_void;
+
+    unsafe extern "C" {
+        fn acl_set_fd_np(fd: libc::c_int, acl: AclT, acl_type: libc::c_int) -> libc::c_int;
+        fn acl_init(count: libc::c_int) -> AclT;
+        fn acl_free(obj_p: *mut libc::c_void) -> libc::c_int;
+    }
+
+    if !fd_has_extended_acl_macos(fd, display_path, label)? {
+        return Ok(());
+    }
+
+    // SAFETY: `acl_init(0)` allocates an empty ACL object freed unconditionally below.
+    let empty_acl = unsafe { acl_init(0) };
+    if empty_acl.is_null() {
+        let err = std::io::Error::last_os_error();
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to allocate empty extended ACL for {label} at {}: {err}",
+                display_path.display()
+            ),
+        ));
+    }
+    // SAFETY: `fd` is a valid open file descriptor and `empty_acl` is a valid `acl_t`.
+    let set_rc = unsafe { acl_set_fd_np(fd, empty_acl, ACL_TYPE_EXTENDED) };
+    let set_err = if set_rc != 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
+    // SAFETY: `empty_acl` was returned by `acl_init(0)`.
+    unsafe {
+        acl_free(empty_acl);
+    }
+    if let Some(err) = set_err {
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to clear inherited extended ACL on {label} at {}: {err}",
+                display_path.display()
+            ),
+        ));
+    }
+
+    verify_no_unsafe_acl_on_fd(fd, display_path, label, is_dir)
+}
+
+/// [R13-SC-M1] On Linux, rejects NFS mounts (`NFS_SUPER_MAGIC`), NFSv4 ACL xattrs
+/// (`system.nfs4_acl`), and POSIX ACL xattrs (`system.posix_acl_access` and, on directories,
+/// `system.posix_acl_default`) on an open descriptor.
+#[cfg(target_os = "linux")]
+fn verify_no_unsafe_acl_on_fd(
+    fd: RawFd,
+    display_path: &Path,
+    label: &str,
+    is_dir: bool,
+) -> std::io::Result<()> {
+    const NFS_SUPER_MAGIC: u64 = 0x6969;
+
+    let mut stfs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is a valid open descriptor and `stfs` points to valid writable storage.
+    if unsafe { libc::fstatfs(fd, &mut stfs) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to inspect filesystem type for {label} at {}: {err}",
+                display_path.display()
+            ),
+        ));
+    }
+    if stfs.f_type as u64 == NFS_SUPER_MAGIC {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing private {label} on NFS filesystem (NFS_SUPER_MAGIC) at {}",
+                display_path.display()
+            ),
+        ));
+    }
+
+    let check_xattr = |xattr: &CStr, kind: &str| -> std::io::Result<()> {
+        // SAFETY: `fd` is a valid open fd, `xattr` is NUL-terminated, NULL/0 queries size.
+        let rc = unsafe { libc::fgetxattr(fd, xattr.as_ptr(), std::ptr::null_mut(), 0) };
+        if rc >= 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing unsafe {kind} ACL on {label} at {}",
+                    display_path.display()
+                ),
+            ));
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+        ) {
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to inspect {kind} ACL on {label} at {}: {err}",
+                display_path.display()
+            ),
+        ))
+    };
+    check_xattr(c"system.posix_acl_access", "POSIX access")?;
+    if is_dir {
+        check_xattr(c"system.posix_acl_default", "POSIX default")?;
+    }
+    check_xattr(c"system.nfs4_acl", "NFSv4")?;
+    Ok(())
+}
+
+/// [R13-SC-M1] On Linux, removes any inherited POSIX ACL xattrs on a newly created descriptor and
+/// re-verifies no POSIX/NFSv4 ACLs or NFS mounts remain.
+#[cfg(target_os = "linux")]
+fn clear_and_verify_no_unsafe_acl_on_fd(
+    fd: RawFd,
+    display_path: &Path,
+    label: &str,
+    is_dir: bool,
+) -> std::io::Result<()> {
+    let remove_xattr = |xattr: &CStr, kind: &str| -> std::io::Result<()> {
+        // SAFETY: `fd` is a valid open fd and `xattr` is NUL-terminated.
+        let rc = unsafe { libc::fremovexattr(fd, xattr.as_ptr()) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if !matches!(
+                err.raw_os_error(),
+                Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+            ) {
+                return Err(std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to clear {kind} ACL on {label} at {}: {err}",
+                        display_path.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    };
+    remove_xattr(c"system.posix_acl_access", "POSIX access")?;
+    if is_dir {
+        remove_xattr(c"system.posix_acl_default", "POSIX default")?;
+    }
+    verify_no_unsafe_acl_on_fd(fd, display_path, label, is_dir)
+}
+
+/// [R13-SC-M1] Fail closed with `ErrorKind::Unsupported` on Unix targets without explicit ACL
+/// inspection/clearing support.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn verify_no_unsafe_acl_on_fd(
+    _fd: RawFd,
+    display_path: &Path,
+    label: &str,
+    _is_dir: bool,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "extended ACL inspection is unsupported on this Unix target for {label} at {}",
+            display_path.display()
+        ),
+    ))
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn clear_and_verify_no_unsafe_acl_on_fd(
+    _fd: RawFd,
+    display_path: &Path,
+    label: &str,
+    _is_dir: bool,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "extended ACL clearing/verification is unsupported on this Unix target for {label} at {}",
+            display_path.display()
+        ),
+    ))
+}
+
+#[cfg(unix)]
+fn split_parent_and_child_cstr(
+    path: &Path,
+    label: &str,
+) -> std::io::Result<(PathBuf, CString)> {
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{label} path {} has no final component", path.display()),
+        )
+    })?;
+    let child_c = CString::new(file_name.as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{label} filename contains NUL byte: {}", path.display()),
+        )
+    })?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    Ok((parent, child_c))
+}
+
+/// [R13-SC-M1] Opens `parent` as an `O_RDONLY | O_DIRECTORY | O_CLOEXEC` descriptor and verifies
+/// it carries NO unsafe extended/POSIX/NFSv4 ACL BEFORE creating any private child directory or
+/// file, eliminating inherited-ACL exposure windows.
+#[cfg(unix)]
+fn open_verified_parent_dir_no_acl(parent: &Path, label: &str) -> std::io::Result<fs::File> {
+    let effective = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let c_dir = CString::new(effective.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "parent directory path for {label} contains NUL byte: {}",
+                effective.display()
+            ),
+        )
+    })?;
+    // SAFETY: `c_dir` is a valid NUL-terminated path.
+    let fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just returned by `libc::open` and is exclusively owned here.
+    let dir_file = unsafe { fs::File::from_raw_fd(fd) };
+    verify_no_unsafe_acl_on_fd(
+        dir_file.as_raw_fd(),
+        effective,
+        &format!("parent directory of {label}"),
+        true,
+    )?;
+    Ok(dir_file)
+}
+
 fn create_private_dir(path: &Path) -> Result<()> {
     create_private_dir_raw(path)
         .with_context(|| format!("create private directory {}", path.display()))
@@ -766,21 +1134,60 @@ fn create_private_dir(path: &Path) -> Result<()> {
 fn create_private_dir_raw(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        fs::DirBuilder::new().mode(0o700).create(path)?;
-        // Apply permissions strictly via an `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` descriptor
-        // (never re-resolving `path` through `chmod(2)`).
-        let dir_file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)?;
-        let meta = dir_file.metadata()?;
-        if !meta.file_type().is_dir() {
-            return Err(std::io::Error::other(format!(
-                "created path {} is not a directory",
-                path.display()
-            )));
+        // [R13-SC-M1] Verify parent directory has NO unsafe extended/POSIX/NFSv4 ACL BEFORE
+        // creating the child directory via `mkdirat`, then enforce `fchmod(0o700)` and
+        // strip/re-verify ACLs on the `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` child descriptor.
+        let (parent, child_c) = split_parent_and_child_cstr(path, "private directory")?;
+        let parent_dir = open_verified_parent_dir_no_acl(&parent, "private directory")?;
+
+        // SAFETY: `parent_dir` is a valid open directory fd and `child_c` is NUL-terminated.
+        if unsafe { libc::mkdirat(parent_dir.as_raw_fd(), child_c.as_ptr(), 0o700) } != 0 {
+            return Err(std::io::Error::last_os_error());
         }
-        dir_file.set_permissions(fs::Permissions::from_mode(0o700))?;
+
+        // SAFETY: `parent_dir` is a valid open directory fd and `child_c` is NUL-terminated.
+        let child_fd = unsafe {
+            libc::openat(
+                parent_dir.as_raw_fd(),
+                child_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if child_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: Best-effort removal of the empty directory we just created.
+            unsafe {
+                libc::unlinkat(parent_dir.as_raw_fd(), child_c.as_ptr(), libc::AT_REMOVEDIR);
+            }
+            return Err(err);
+        }
+        // SAFETY: `child_fd` was just returned by `libc::openat` and is exclusively owned here.
+        let dir_file = unsafe { fs::File::from_raw_fd(child_fd) };
+        let harden_res: std::io::Result<()> = (|| {
+            let meta = dir_file.metadata()?;
+            if !meta.file_type().is_dir() {
+                return Err(std::io::Error::other(format!(
+                    "created path {} is not a directory",
+                    path.display()
+                )));
+            }
+            dir_file.set_permissions(fs::Permissions::from_mode(0o700))?;
+            clear_and_verify_no_unsafe_acl_on_fd(
+                dir_file.as_raw_fd(),
+                path,
+                "private directory",
+                true,
+            )?;
+            Ok(())
+        })();
+        drop(dir_file);
+        if let Err(err) = harden_res {
+            // SAFETY: Best-effort removal of the newly created directory on hardening failure.
+            unsafe {
+                libc::unlinkat(parent_dir.as_raw_fd(), child_c.as_ptr(), libc::AT_REMOVEDIR);
+            }
+            return Err(err);
+        }
     }
     #[cfg(not(unix))]
     {
@@ -796,25 +1203,63 @@ fn ensure_private_dir_if_missing(path: &Path) {
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        opts.mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        // [R13-SC-M1] Verify parent directory is ACL-free BEFORE creating the file via `openat`,
+        // then apply `fchmod(0o600)` + `clear_and_verify_no_unsafe_acl_on_fd` on the opened file
+        // descriptor BEFORE writing any credential bytes.
+        let (parent, child_c) = split_parent_and_child_cstr(path, "private file")
+            .with_context(|| format!("resolve private file path {}", path.display()))?;
+        let parent_dir = open_verified_parent_dir_no_acl(&parent, "private file")
+            .with_context(|| format!("verify parent directory ACL for {}", path.display()))?;
+
+        // SAFETY: `parent_dir` is a verified ACL-free open directory fd, `child_c` is
+        // NUL-terminated, and variadic `mode` is promoted to `libc::c_uint`.
+        let fd = unsafe {
+            libc::openat(
+                parent_dir.as_raw_fd(),
+                child_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(err).with_context(|| format!("create private file {}", path.display()));
+        }
+        // SAFETY: `fd` was just returned by `libc::openat` and is exclusively owned here.
+        let mut file = unsafe { fs::File::from_raw_fd(fd) };
+        let write_res: Result<()> = (|| {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("fchmod 0600 {}", path.display()))?;
+            clear_and_verify_no_unsafe_acl_on_fd(file.as_raw_fd(), path, "private file", false)
+                .with_context(|| format!("verify/clear ACL on private file {}", path.display()))?;
+            file.write_all(bytes)
+                .with_context(|| format!("write private file {}", path.display()))?;
+            file.flush()
+                .with_context(|| format!("flush private file {}", path.display()))?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = write_res {
+            // SAFETY: Best-effort cleanup of newly created private file on hardening/write error.
+            unsafe {
+                libc::unlinkat(parent_dir.as_raw_fd(), child_c.as_ptr(), 0);
+            }
+            return Err(err);
+        }
     }
-    let mut file = opts
-        .open(path)
-        .with_context(|| format!("create private file {}", path.display()))?;
-    file.write_all(bytes)
-        .with_context(|| format!("write private file {}", path.display()))?;
-    file.flush()
-        .with_context(|| format!("flush private file {}", path.display()))?;
-    #[cfg(unix)]
+    #[cfg(not(unix))]
     {
-        // Descriptor-bound `fchmod(2)` on the already-open `File` (never re-resolving `path`).
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("fchmod 0600 {}", path.display()))?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut file = opts
+            .open(path)
+            .with_context(|| format!("create private file {}", path.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("write private file {}", path.display()))?;
+        file.flush()
+            .with_context(|| format!("flush private file {}", path.display()))?;
     }
     Ok(())
 }
@@ -907,10 +1352,11 @@ impl Drop for ZeroizingJsonValue {
     }
 }
 
-fn copy_private_file(src: &Path, dst: &Path) -> Result<()> {
+fn copy_private_file(src: &Path, dst: &Path) -> Result<Zeroizing<Vec<u8>>> {
     let data = read_bounded_regular_file_nofollow_zeroizing(src, MAX_CREDENTIAL_FILE_BYTES)
         .with_context(|| format!("read credential file {}", src.display()))?;
-    write_private_file(dst, &data)
+    write_private_file(dst, &data)?;
+    Ok(data)
 }
 
 fn ensure_private_dir_chain(base: &Path, rel_components: &[&str]) -> Result<PathBuf> {
@@ -2071,98 +2517,65 @@ fn best_effort_wipe_and_unlink_tree_at(root_fd: RawFd, anchor: UnixMountAnchor) 
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn best_effort_wipe_dir_files_iterative(root_dir: &Path) {
-    let mut stack = vec![root_dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(meta) = fs::symlink_metadata(&dir) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(entry_meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if entry_meta.file_type().is_file() {
-                best_effort_wipe_file(&path);
-            } else if !entry_meta.file_type().is_symlink() && entry_meta.file_type().is_dir() {
-                stack.push(path);
-            }
-        }
+/// [R13-SC-H4] Non-Unix/Windows cleanup delegates directly to Rust's race-protected
+/// `std::fs::remove_dir_all` (which traverses via directory handles and refuses to follow NTFS
+/// junctions/symlinks or overwrite externally hard-linked files), avoiding any pathname pre-walk.
+#[cfg(any(test, not(unix)))]
+fn cleanup_workspace_root_non_unix(root: &Path) {
+    if let Err(err) = fs::remove_dir_all(root)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            root = %root.display(),
+            error = %err,
+            "CleanWorkspace failed to remove workspace root directory"
+        );
     }
 }
 
-/// Non-Unix cleanup helper (`[R12-SC-H5]`): unlinks a regular workspace file WITHOUT opening or
-/// overwriting its contents, because without verifying opened-handle link count (`nlink == 1`)
-/// via `O_NOFOLLOW` + `fstat`, an NTFS hard link could otherwise cause cleanup to zero-fill an
-/// externally linked file outside the workspace.
-#[cfg(any(test, not(unix)))]
-fn best_effort_unlink_only_non_unix(path: &Path) {
+#[cfg(all(test, unix))]
+fn best_effort_wipe_file(path: &Path) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
     if !meta.file_type().is_file() {
         return;
     }
-    let _ = fs::remove_file(path);
-}
+    // Never zero-fill hardlinks (`nlink > 1`) so an isolated sandbox can never overwrite host files.
+    let safe_to_overwrite = meta.nlink() == 1
+        && meta.len() <= MAX_CREDENTIAL_FILE_BYTES as u64
+        && !is_sparse_regular_file_stat(meta.len(), meta.blocks());
 
-#[cfg(any(test, not(unix)))]
-fn best_effort_wipe_file(path: &Path) {
-    #[cfg(unix)]
-    {
-        let Ok(meta) = fs::symlink_metadata(path) else {
-            return;
-        };
-        if !meta.file_type().is_file() {
-            return;
-        }
-        // Never zero-fill hardlinks (`nlink > 1`) so an isolated sandbox can never overwrite host files.
-        let safe_to_overwrite = meta.nlink() == 1
-            && meta.len() <= MAX_CREDENTIAL_FILE_BYTES as u64
-            && !is_sparse_regular_file_stat(meta.len(), meta.blocks());
-
-        let len = meta.len();
-        if safe_to_overwrite && len > 0 {
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true);
-            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-            if let Ok(mut file) = opts.open(path) {
-                let verified = match file.metadata() {
-                    Ok(fmeta) => {
-                        fmeta.file_type().is_file()
-                            && fmeta.dev() == meta.dev()
-                            && fmeta.ino() == meta.ino()
-                            && fmeta.nlink() == 1
-                    }
-                    Err(_) => false,
-                };
-                if verified {
-                    let zeros = vec![0u8; (len.min(64 * 1024)) as usize];
-                    let mut remaining = len;
-                    while remaining > 0 {
-                        let n = (remaining.min(zeros.len() as u64)) as usize;
-                        if file.write_all(&zeros[..n]).is_err() {
-                            break;
-                        }
-                        remaining -= n as u64;
-                    }
-                    let _ = file.sync_all();
+    let len = meta.len();
+    if safe_to_overwrite && len > 0 {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        if let Ok(mut file) = opts.open(path) {
+            let verified = match file.metadata() {
+                Ok(fmeta) => {
+                    fmeta.file_type().is_file()
+                        && fmeta.dev() == meta.dev()
+                        && fmeta.ino() == meta.ino()
+                        && fmeta.nlink() == 1
                 }
+                Err(_) => false,
+            };
+            if verified {
+                let zeros = vec![0u8; (len.min(64 * 1024)) as usize];
+                let mut remaining = len;
+                while remaining > 0 {
+                    let n = (remaining.min(zeros.len() as u64)) as usize;
+                    if file.write_all(&zeros[..n]).is_err() {
+                        break;
+                    }
+                    remaining -= n as u64;
+                }
+                let _ = file.sync_all();
             }
         }
-        let _ = fs::remove_file(path);
     }
-    #[cfg(not(unix))]
-    {
-        best_effort_unlink_only_non_unix(path);
-    }
+    let _ = fs::remove_file(path);
 }
 
 fn env_var_non_empty(name: &str) -> bool {
@@ -6337,23 +6750,124 @@ pub fn build_agy_command_with_run_options(
         validate_cli_model_arg(m)
             .context("invalid CLI model argument passed to build_agy_command")?;
     }
-    // [R11-SC-L13 / R12-SC-L4] Pass AGY's independent `--effort=<level>` flag whenever
+
+    // [R13-SC-L1] Normalize and inspect ALL `--model` / `-model` and `--effort` / `-effort`
+    // flags inside `extra_args` together with structured `model` and `options.reasoning_effort`
+    // BEFORE launching the child so extra arguments can never smuggle conflicting models or
+    // reasoning efforts (or silently override structured effort settings via Go's last-flag-wins).
+    let mut extra_models: Vec<&str> = Vec::new();
+    let mut extra_efforts: Vec<crate::policy::ReasoningEffort> = Vec::new();
+    {
+        let mut idx = 0usize;
+        while idx < extra_args.len() {
+            let arg = extra_args[idx].as_str();
+            if arg == "--" {
+                break;
+            }
+            if arg != "-"
+                && let Some(raw_rest) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))
+                && !raw_rest.is_empty()
+                && !raw_rest.starts_with('-')
+            {
+                let (raw_flag_name, inline_val) = match arg.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (arg, None),
+                };
+                let norm_name = raw_flag_name
+                    .strip_prefix("--")
+                    .or_else(|| raw_flag_name.strip_prefix('-'))
+                    .unwrap_or("");
+                match norm_name {
+                    "model" => {
+                        let val = match inline_val {
+                            Some(v) => v,
+                            None => {
+                                idx += 1;
+                                extra_args.get(idx).map(String::as_str).ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "missing value for AGY extra CLI option {raw_flag_name:?}"
+                                    )
+                                })?
+                            }
+                        };
+                        validate_cli_model_arg(val).context(
+                            "invalid CLI model argument in extra_args passed to build_agy_command",
+                        )?;
+                        extra_models.push(val);
+                    }
+                    "effort" => {
+                        let val = match inline_val {
+                            Some(v) => v,
+                            None => {
+                                idx += 1;
+                                extra_args.get(idx).map(String::as_str).ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "missing value for AGY extra CLI option {raw_flag_name:?}"
+                                    )
+                                })?
+                            }
+                        };
+                        let eff = crate::policy::ReasoningEffort::from_str(val).map_err(|_| {
+                            anyhow::anyhow!(
+                                "invalid AGY reasoning effort for extra CLI option {raw_flag_name:?}; expected one of: none, minimal, low, medium, high, xhigh, max, ultra"
+                            )
+                        })?;
+                        extra_efforts.push(eff);
+                    }
+                    "output-format" | "input-format" | "print-timeout" if inline_val.is_none() => {
+                        idx += 1;
+                    }
+                    _ => {}
+                }
+            }
+            idx += 1;
+        }
+    }
+
+    let mut reconciled_effort: Option<(crate::policy::ReasoningEffort, String)> = None;
+    let mut check_effort =
+        |effort: crate::policy::ReasoningEffort, source: String| -> Result<()> {
+            if let Some((prev_effort, ref prev_source)) = reconciled_effort {
+                if prev_effort != effort {
+                    bail!(
+                        "conflicting AGY reasoning effort: {prev_source} specifies {:?} while {source} requests {:?}",
+                        prev_effort.as_str(),
+                        effort.as_str()
+                    );
+                }
+            } else {
+                reconciled_effort = Some((effort, source));
+            }
+            Ok(())
+        };
+
+    if let Some(m) = model
+        && let Some(model_effort) = crate::policy::canonicalize_model_id(m).1
+    {
+        check_effort(model_effort, format!("model {m:?}"))?;
+    }
+    if let Some(req_effort) = options.reasoning_effort {
+        check_effort(req_effort, "reasoning_effort".to_string())?;
+    }
+    for &extra_m in &extra_models {
+        if let Some(extra_model_effort) = crate::policy::canonicalize_model_id(extra_m).1 {
+            check_effort(extra_model_effort, format!("extra_args model {extra_m:?}"))?;
+        }
+    }
+    for &extra_eff in &extra_efforts {
+        check_effort(extra_eff, "extra_args --effort".to_string())?;
+    }
+
+    // [R11-SC-L13 / R12-SC-L4 / R13-SC-L1] Pass AGY's independent `--effort=<level>` flag whenever
     // `reasoning_effort` is requested and `model` is left at default. When `model` is also
     // provided, suffix it if it has no effort tier; if it already carries an effort tier suffix,
-    // reject any conflicting `reasoning_effort` instead of silently ignoring it, and omit
-    // duplicate `--effort` when both agree.
+    // any conflict across structured options and `extra_args` was already rejected above, and
+    // duplicate `--effort` is omitted when both agree.
     let (effective_model, effort_flag): (Option<String>, Option<crate::policy::ReasoningEffort>) =
         match (model, options.reasoning_effort) {
             (Some(m), Some(req_effort)) => match crate::policy::canonicalize_model_id(m).1 {
                 None => (Some(format!("{m}-{}", req_effort.as_str())), None),
-                Some(model_effort) if model_effort == req_effort => (Some(m.to_string()), None),
-                Some(model_effort) => {
-                    bail!(
-                        "conflicting AGY reasoning effort: model {m:?} specifies {:?} while reasoning_effort requests {:?}",
-                        model_effort.as_str(),
-                        req_effort.as_str()
-                    );
-                }
+                Some(_) => (Some(m.to_string()), None),
             },
             (Some(m), None) => (Some(m.to_string()), None),
             (None, Some(effort)) => (None, Some(effort)),
@@ -6362,6 +6876,24 @@ pub fn build_agy_command_with_run_options(
     if let Some(ref m) = effective_model {
         validate_cli_model_arg(m)
             .context("invalid CLI model argument passed to build_agy_command")?;
+    }
+
+    // Reject any conflicting effective model across structured options and `extra_args` (including
+    // duplicate conflicting `--model` flags inside `extra_args` or an unsuffixed `--model` in
+    // `extra_args` that would override a suffixed structured `effective_model`).
+    let mut reconciled_model: Option<(&str, &str)> = effective_model
+        .as_deref()
+        .map(|m| (m, "effective model"));
+    for &extra_m in &extra_models {
+        if let Some((prev_m, prev_src)) = reconciled_model {
+            if !prev_m.trim().eq_ignore_ascii_case(extra_m.trim()) {
+                bail!(
+                    "conflicting AGY model: {prev_src} specifies {prev_m:?} while extra_args specifies {extra_m:?}"
+                );
+            }
+        } else {
+            reconciled_model = Some((extra_m, "extra_args --model"));
+        }
     }
 
     let mut cmd = tokio::process::Command::new("agy");
@@ -10502,23 +11034,64 @@ pub fn detect_embedded_secrets(text: &str) -> Vec<&'static str> {
     hits
 }
 
-/// Returns `true` for non-ASCII Unicode enclosing or sentence-level prose delimiters
-/// (typographic quotes, guillemets, CJK/fullwidth brackets/commas/periods/semicolons/colons,
-/// dashes, ellipses) so free-text email scanning (e.g. `“alice@example.com”`,
-/// `联系：alice@example.com。`) does not swallow surrounding prose punctuation into the email
-/// span (`[R10-SC-M6 / R12-SC-M4]`).
+/// Returns `true` for non-ASCII opening typographic quotes / guillemets that commonly wrap
+/// free-text email addresses (`“alice@example.com”`, `‘alice@example.com’`, `«alice@example.com»`)
+/// and should be stripped only at the outer span boundary rather than rejected inside RFC 6531
+/// §3.3 SMTPUTF8 local parts (`[R13-SC-M2]`).
+fn is_non_ascii_email_quote_opener(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AB}' // «
+            | '\u{2018}' // ‘
+            | '\u{201A}' // ‚
+            | '\u{201B}' // ‛
+            | '\u{201C}' // “
+            | '\u{201E}' // „
+            | '\u{201F}' // ‟
+            | '\u{2039}' // ‹
+            | '\u{2E42}' // ⹂
+            | '\u{301D}' // 〝
+    )
+}
+
+/// Returns `true` when `(open, close)` form a balanced non-ASCII prose quote pair around a
+/// candidate email span (`“...”`, `‘...’`, `«...»`, symmetric `’...’`/`”...”`, etc.), allowing
+/// outer enclosing quotes (including empty quoted `@domain` text) to be stripped cleanly without
+/// rejecting interior or trailing apostrophes like `o’@example.com` (`[R13-SC-M2]`).
+fn is_matching_non_ascii_email_quote_pair(open: char, close: char) -> bool {
+    matches!(
+        (open, close),
+        ('\u{00AB}', '\u{00BB}')
+            | ('\u{00BB}', '\u{00AB}' | '\u{00BB}')
+            | ('\u{2018}', '\u{2019}')
+            | ('\u{2019}', '\u{2019}')
+            | ('\u{201A}', '\u{2018}' | '\u{2019}')
+            | ('\u{201B}', '\u{2019}')
+            | ('\u{201C}', '\u{201D}')
+            | ('\u{201D}', '\u{201D}')
+            | ('\u{201E}', '\u{201C}' | '\u{201D}')
+            | ('\u{201F}', '\u{201D}')
+            | ('\u{2039}', '\u{203A}')
+            | ('\u{203A}', '\u{2039}' | '\u{203A}')
+            | ('\u{2E42}', '\u{201C}' | '\u{201D}')
+            | ('\u{301D}', '\u{301E}' | '\u{301F}')
+    )
+}
+
+/// Returns `true` for non-ASCII Unicode clause/sentence prose delimiters and CJK/fullwidth
+/// brackets/commas/periods/semicolons/colons so free-text email scanning (e.g.
+/// `联系：alice@example.com。`, `邮箱（alice@example.com）`, `「alice@example.com」`) does not
+/// swallow surrounding prose punctuation into the email span (`[R10-SC-M6 / R12-SC-M4 / R13-SC-M2]`).
+///
+/// Typographic apostrophes and quotes (`‘`, `’`, `“`, `”`, `«`, `»`, etc.) are intentionally
+/// NOT excluded here so valid RFC 6531 §3.3 SMTPUTF8 local parts such as `o’@example.com` and
+/// `d’artagnan’@example.com` remain valid `atext`; enclosing prose quotes are stripped at the
+/// outer span boundary in [`find_email_spans`].
 fn is_non_ascii_email_prose_delimiter(c: char) -> bool {
     matches!(
         c,
-        // Typographic quotes & guillemets
-        '\u{00AB}' // «
-            | '\u{00BB}' // »
-            | '\u{2018}'..='\u{201F}' // ‘ ’ ‚ ‛ “ ” „ ‟
-            | '\u{2039}'..='\u{203A}' // ‹ ›
-            | '\u{2E42}' // ⹂
-            | '\u{301D}'..='\u{301F}' // 〝 〞 〟
-            // Non-ASCII sentence/clause punctuation & dashes
-            | '\u{00A1}' // ¡
+        // Non-ASCII sentence/clause punctuation & dashes
+        '\u{00A1}' // ¡
             | '\u{00BF}' // ¿
             | '\u{037E}' // ;
             | '\u{0387}' // ·
@@ -11005,8 +11578,8 @@ fn find_email_spans(text: &str) -> Vec<(usize, usize)> {
 
         // Scan left for either RFC 5321 §4.1.2 quoted local-part (`"..."@`) or unquoted
         // `Dot-string` (`Atom *("." Atom)` where `Atom = 1*atext`).
-        let start = if let Some(quoted_start) = scan_quoted_email_local_start(text, i) {
-            quoted_start
+        let (start, is_quoted_local) = if let Some(quoted_start) = scan_quoted_email_local_start(text, i) {
+            (quoted_start, true)
         } else {
             let mut unquoted_start = i;
             let mut prev_was_dot = false;
@@ -11024,10 +11597,33 @@ fn find_email_spans(text: &str) -> Vec<(usize, usize)> {
                     break;
                 }
             }
-            // Trim leading dots.
-            while unquoted_start < i && bytes[unquoted_start] == b'.' {
-                unquoted_start += 1;
-            }
+            // Trim leading dots and leading enclosing prose quote openers (`‘`, `“`, `«`, etc.)
+            // at the outer span boundary whenever remaining non-dot local-part characters exist,
+            // preserving interior/trailing typographic apostrophes (`’`, `‘`) inside RFC 6531
+            // §3.3 SMTPUTF8 local parts (`[R13-SC-M2]`).
+            let trim_leading_local_boundary = |mut pos: usize, limit: usize| -> usize {
+                loop {
+                    while pos < limit && bytes[pos] == b'.' {
+                        pos += 1;
+                    }
+                    let Some(ch) = text[pos..limit].chars().next() else {
+                        break;
+                    };
+                    if is_non_ascii_email_quote_opener(ch) {
+                        let mut after_open = pos + ch.len_utf8();
+                        while after_open < limit && bytes[after_open] == b'.' {
+                            after_open += 1;
+                        }
+                        if after_open < limit {
+                            pos = after_open;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                pos
+            };
+            unquoted_start = trim_leading_local_boundary(unquoted_start, i);
             let mut local = &text[unquoted_start..i];
             let mut local_octets = local.len();
             // Enforce the RFC 5321 §4.5.3.1.1 / RFC 6531 §3.3 64-octet local-part limit.
@@ -11035,15 +11631,15 @@ fn find_email_spans(text: &str) -> Vec<(usize, usize)> {
             // exceeding 64 octets, recover the rightmost valid Dot-string after a separator so
             // long request targets or CJK prose carrying an email still match (`[R9-SC-M2]`).
             if local_octets > 64 {
-                if let Some(rel_sep) = local.rfind(['/', '?', '=', '&', '：', '、', '。', '（', '「', '“']) {
+                if let Some(rel_sep) = local.rfind([
+                    '/', '?', '=', '&', '：', '、', '。', '（', '「', '“', '‘', '«', '‹',
+                ]) {
                     let sep_len = local[rel_sep..]
                         .chars()
                         .next()
                         .map_or(1, char::len_utf8);
-                    let mut clamped_start = unquoted_start + rel_sep + sep_len;
-                    while clamped_start < i && bytes[clamped_start] == b'.' {
-                        clamped_start += 1;
-                    }
+                    let clamped_start =
+                        trim_leading_local_boundary(unquoted_start + rel_sep + sep_len, i);
                     let clamped = &text[clamped_start..i];
                     let clamped_octets = clamped.len();
                     if clamped_octets > 0 && clamped_octets <= 64 && !clamped.ends_with('.') {
@@ -11057,7 +11653,7 @@ fn find_email_spans(text: &str) -> Vec<(usize, usize)> {
                 i += 1;
                 continue;
             }
-            unquoted_start
+            (unquoted_start, false)
         };
 
         // Scan right for either a bounded RFC 5321 §4.1.3 bracketed IPv4/IPv6 address literal
@@ -11084,14 +11680,43 @@ fn find_email_spans(text: &str) -> Vec<(usize, usize)> {
         };
 
         if let Some(end) = domain_end {
+            let mut final_start = start;
+            if !is_quoted_local {
+                // Strip balanced outer prose quote pairs at the span boundary (e.g. `“@example.com”`,
+                // `‘@example.com’`, `«@example.com»`, or symmetric quotes `’alice@example.com’` /
+                // `”alice@example.com”`) while preserving standalone/trailing apostrophes like
+                // `o’@example.com` and `’@example.com` (`[R13-SC-M2]`).
+                let mut trailing_pos = end;
+                loop {
+                    let Some(open_ch) = text[final_start..i].chars().next() else {
+                        break;
+                    };
+                    let Some(close_ch) = text[trailing_pos..].chars().next() else {
+                        break;
+                    };
+                    if is_matching_non_ascii_email_quote_pair(open_ch, close_ch) {
+                        final_start += open_ch.len_utf8();
+                        trailing_pos += close_ch.len_utf8();
+                        while final_start < i && bytes[final_start] == b'.' {
+                            final_start += 1;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if final_start >= i || text[final_start..i].ends_with('.') {
+                    i += 1;
+                    continue;
+                }
+            }
             if let Some(last) = spans.last_mut() {
-                if start <= last.1 {
+                if final_start <= last.1 {
                     last.1 = last.1.max(end);
                 } else {
-                    spans.push((start, end));
+                    spans.push((final_start, end));
                 }
             } else {
-                spans.push((start, end));
+                spans.push((final_start, end));
             }
             i = end;
             continue;
@@ -17584,49 +18209,50 @@ mod tests {
     }
 
     #[test]
-    fn test_r12_h5_non_unix_unlink_only_preserves_hardlink_target() {
-        let dir = make_mock_dir("r12-h5-non-unix-unlink");
-        let external_file = dir.join("external_host_file.txt");
-        let hard_link = dir.join("workspace_hardlink.txt");
-        let standalone_file = dir.join("workspace_regular.txt");
-
+    fn test_r12_h5_and_r13_h4_non_unix_cleanup_delegates_to_remove_dir_all_without_clobbering_external_targets() {
+        let dir = make_mock_dir("r13-h4-non-unix-cleanup");
+        let external_dir = dir.join("external_dir");
+        let external_file = external_dir.join("external_host_file.txt");
+        fs::create_dir_all(&external_dir).unwrap();
         fs::write(&external_file, b"EXTERNAL_HOST_CONTENTS_MUST_SURVIVE").unwrap();
+
+        let ws_root = dir.join("ws_root");
+        let nested = ws_root.join("codex_home");
+        fs::create_dir_all(&nested).unwrap();
+        let hard_link = nested.join("workspace_hardlink.txt");
+        let standalone_file = nested.join("workspace_regular.txt");
         fs::hard_link(&external_file, &hard_link).unwrap();
         fs::write(&standalone_file, b"TEMP_FILE").unwrap();
 
-        // Non-Unix cleanup path MUST only unlink the workspace entry without ever opening or
-        // zero-filling its contents, leaving externally hard-linked files completely untouched.
-        best_effort_unlink_only_non_unix(&hard_link);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_file = nested.join("workspace_symlink.txt");
+            let sym_dir = ws_root.join("linked_external_dir");
+            symlink(&external_file, &sym_file).unwrap();
+            symlink(&external_dir, &sym_dir).unwrap();
+        }
+
+        // [R12-SC-H5 + R13-SC-H4] Non-Unix cleanup delegates directly to `std::fs::remove_dir_all`
+        // (no pathname pre-walk, no file-content overwrite): removes the workspace tree while
+        // leaving externally hard-linked files and symlinked directories/files completely untouched.
+        cleanup_workspace_root_non_unix(&ws_root);
         assert!(
-            fs::symlink_metadata(&hard_link).is_err(),
-            "hard link entry inside workspace must be unlinked"
+            !ws_root.exists(),
+            "workspace root must be recursively removed"
         );
         assert_eq!(
             fs::read(&external_file).unwrap(),
             b"EXTERNAL_HOST_CONTENTS_MUST_SURVIVE",
-            "externally hard-linked file must NEVER be overwritten or zero-filled"
+            "externally hard-linked and symlinked host files must NEVER be deleted or modified"
+        );
+        assert!(
+            external_dir.is_dir(),
+            "external directory referenced by workspace symlink must survive intact"
         );
 
-        // Standalone regular file is cleanly unlinked.
-        best_effort_unlink_only_non_unix(&standalone_file);
-        assert!(fs::symlink_metadata(&standalone_file).is_err());
-
-        // Symlink targets must never be modified or followed.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            let sym = dir.join("workspace_symlink.txt");
-            symlink(&external_file, &sym).unwrap();
-            best_effort_unlink_only_non_unix(&sym);
-            assert_eq!(
-                fs::read(&external_file).unwrap(),
-                b"EXTERNAL_HOST_CONTENTS_MUST_SURVIVE"
-            );
-            assert!(
-                fs::symlink_metadata(&sym).is_ok(),
-                "non-regular symlink entry must be skipped by file-only unlink helper"
-            );
-        }
+        // Missing path is a clean no-op.
+        cleanup_workspace_root_non_unix(&ws_root);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -18088,5 +18714,492 @@ mod tests {
             !flag_msg.contains(canary),
             "flag-like model error must not leak inline value: {flag_msg}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r13_m1_unix_private_dir_and_file_reject_and_clear_extended_acls() {
+        let base_dir = make_mock_dir("r13-m1-acl");
+
+        // 1. Clean parent directory succeeds for both `create_private_dir_raw` (0o700) and
+        //    `write_private_file` (0o600), and resulting descriptors are verified ACL-free.
+        let clean_sub = base_dir.join("clean_sub");
+        create_private_dir_raw(&clean_sub).expect("clean parent must allow create_private_dir_raw");
+        let sub_mode = fs::metadata(&clean_sub).unwrap().permissions().mode() & 0o777;
+        assert_eq!(sub_mode, 0o700);
+
+        let clean_file = clean_sub.join("cred.json");
+        write_private_file(&clean_file, b"{\"token\":\"r13-m1-clean\"}")
+            .expect("clean parent must allow write_private_file");
+        let file_mode = fs::metadata(&clean_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        assert_eq!(fs::read(&clean_file).unwrap(), b"{\"token\":\"r13-m1-clean\"}");
+
+        // 2. On macOS, verify inherited extended ACLs (`chmod +a`) are REJECTED on parent dirs
+        //    BEFORE creating child dirs/files, and directly attached extended ACLs are stripped by
+        //    `clear_and_verify_no_unsafe_acl_on_fd`.
+        #[cfg(target_os = "macos")]
+        {
+            let acl_parent = base_dir.join("acl_parent");
+            fs::create_dir(&acl_parent).unwrap();
+            let status = std::process::Command::new("/bin/chmod")
+                .args([
+                    "+a",
+                    "everyone allow read,file_inherit,directory_inherit",
+                ])
+                .arg(&acl_parent)
+                .status()
+                .expect("spawn /bin/chmod +a");
+            assert!(
+                status.success(),
+                "chmod +a on macOS temp directory must succeed for ACL enforcement test"
+            );
+
+            // `create_private_dir_raw` MUST fail closed BEFORE creating the child directory.
+            let rejected_subdir = acl_parent.join("should_not_exist_dir");
+            let dir_err = create_private_dir_raw(&rejected_subdir)
+                .expect_err("create_private_dir_raw MUST reject parent with inherited extended ACL");
+            assert_eq!(
+                dir_err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "expected PermissionDenied for ACL parent dir, got: {dir_err}"
+            );
+            assert!(
+                !rejected_subdir.exists(),
+                "child directory must NOT be created under ACL-bearing parent"
+            );
+
+            // `write_private_file` MUST fail closed BEFORE creating the file or writing secrets.
+            let rejected_file = acl_parent.join("should_not_exist_secret.json");
+            let file_err = write_private_file(&rejected_file, b"top-secret-never-written")
+                .expect_err("write_private_file MUST reject parent with inherited extended ACL");
+            assert!(
+                format!("{file_err:#}").contains("extended ACL"),
+                "expected extended ACL rejection message, got: {file_err:#}"
+            );
+            assert!(
+                !rejected_file.exists(),
+                "private file must NOT be created under ACL-bearing parent"
+            );
+
+            // `create_isolated_root_from_bases` MUST refuse an ACL-bearing temp base.
+            assert!(
+                create_isolated_root_from_bases(&[acl_parent.clone()]).is_err(),
+                "create_isolated_root_from_bases MUST reject ACL-bearing base dir"
+            );
+
+            // Direct descriptor clearing test: attach an extended ACL directly to a file & dir,
+            // verify `verify_no_unsafe_acl_on_fd` rejects both, then verify
+            // `clear_and_verify_no_unsafe_acl_on_fd` strips the ACL and passes verification.
+            let target_dir = clean_sub.join("direct_acl_dir");
+            let target_file = clean_sub.join("direct_acl_file.json");
+            fs::create_dir(&target_dir).unwrap();
+            fs::write(&target_file, b"dummy").unwrap();
+            for p in [&target_dir, &target_file] {
+                let st = std::process::Command::new("/bin/chmod")
+                    .args(["+a", "everyone allow read"])
+                    .arg(p)
+                    .status()
+                    .expect("spawn /bin/chmod +a");
+                assert!(st.success(), "chmod +a failed on {}", p.display());
+            }
+
+            let d_fd = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&target_dir)
+                .unwrap();
+            assert!(verify_no_unsafe_acl_on_fd(d_fd.as_raw_fd(), &target_dir, "test dir", true).is_err());
+            clear_and_verify_no_unsafe_acl_on_fd(d_fd.as_raw_fd(), &target_dir, "test dir", true)
+                .expect("clear_and_verify_no_unsafe_acl_on_fd must strip dir ACL");
+            verify_no_unsafe_acl_on_fd(d_fd.as_raw_fd(), &target_dir, "test dir", true)
+                .expect("dir must be ACL-free after clearing");
+
+            let f_fd = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&target_file)
+                .unwrap();
+            assert!(verify_no_unsafe_acl_on_fd(f_fd.as_raw_fd(), &target_file, "test file", false).is_err());
+            clear_and_verify_no_unsafe_acl_on_fd(f_fd.as_raw_fd(), &target_file, "test file", false)
+                .expect("clear_and_verify_no_unsafe_acl_on_fd must strip file ACL");
+            verify_no_unsafe_acl_on_fd(f_fd.as_raw_fd(), &target_file, "test file", false)
+                .expect("file must be ACL-free after clearing");
+
+            let _ = std::process::Command::new("/bin/chmod")
+                .args(["-N"])
+                .arg(&acl_parent)
+                .status();
+        }
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_r13_m2_smtputf8_typographic_apostrophe_and_enclosing_quotes() {
+        // 1. Valid RFC 6531 §3.3 SMTPUTF8 addresses with typographic apostrophes (`’` / `‘`)
+        //    interior or immediately before `@` MUST be detected and fully redacted.
+        for addr in [
+            "o\u{2019}@example.com",
+            "d\u{2019}artagnan\u{2019}@example.com",
+            "o\u{2019}connor@example.com",
+            "hawai\u{2018}i@example.com",
+            "o\u{2018}@example.com",
+            "\u{2019}@example.com",
+            "\u{2018}@example.com",
+            "o\u{201D}@example.com",
+            "o\u{00BB}@example.com",
+        ] {
+            assert!(
+                contains_email_address(addr),
+                "RFC 6531 SMTPUTF8 address {addr:?} MUST be detected"
+            );
+            let (red, changed) = redact_emails(addr);
+            assert_eq!(
+                (changed, red.as_str()),
+                (true, "[redacted-email]"),
+                "RFC 6531 SMTPUTF8 address {addr:?} MUST redact completely"
+            );
+        }
+
+        // 2. Outer enclosing prose quotes MUST be stripped cleanly at the span boundary without
+        //    swallowing the quotes OR dropping interior/trailing apostrophes inside the local part.
+        for (input, expected) in [
+            ("\u{201C}alice@example.com\u{201D}", "\u{201C}[redacted-email]\u{201D}"),
+            ("\u{2018}alice@example.com\u{2019}", "\u{2018}[redacted-email]\u{2019}"),
+            ("\u{00AB}alice@example.com\u{00BB}", "\u{00AB}[redacted-email]\u{00BB}"),
+            (
+                "\u{2018}o\u{2019}@example.com\u{2019}",
+                "\u{2018}[redacted-email]\u{2019}",
+            ),
+            (
+                "\u{201C}d\u{2019}artagnan\u{2019}@example.com\u{201D}",
+                "\u{201C}[redacted-email]\u{201D}",
+            ),
+            (
+                "\u{00AB}o\u{2019}@example.com\u{00BB}",
+                "\u{00AB}[redacted-email]\u{00BB}",
+            ),
+            (
+                "\u{2019}alice@example.com\u{2019}",
+                "\u{2019}[redacted-email]\u{2019}",
+            ),
+            (
+                "\u{2019}o\u{2019}@example.com\u{2019}",
+                "\u{2019}[redacted-email]\u{2019}",
+            ),
+            ("联系：o\u{2019}@example.com。", "联系：[redacted-email]。"),
+            (
+                "邮箱（d\u{2019}artagnan\u{2019}@example.com）",
+                "邮箱（[redacted-email]）",
+            ),
+            ("「o\u{2019}@example.com」", "「[redacted-email]」"),
+            (
+                "Send to o\u{2019}@example.com or d\u{2019}artagnan\u{2019}@example.com now.",
+                "Send to [redacted-email] or [redacted-email] now.",
+            ),
+        ] {
+            let (red, changed) = redact_emails(input);
+            assert!(changed, "expected redaction for {input:?}");
+            assert_eq!(red, expected, "unexpected redaction for {input:?}");
+        }
+
+        // 3. Balanced empty prose quotes around `@domain` MUST NOT false-positive as emails.
+        for non_email in [
+            "\u{201C}@example.com\u{201D}",
+            "\u{2018}@example.com\u{2019}",
+            "\u{00AB}@example.com\u{00BB}",
+            "\u{2019}@example.com\u{2019}",
+            "联系：@example.com",
+        ] {
+            assert!(
+                !contains_email_address(non_email),
+                "empty quoted non-email {non_email:?} MUST NOT match"
+            );
+        }
+
+        // 4. End-to-end PiiGuard Block & Scrub enforcement on `o’@example.com` and
+        //    `d’artagnan’@example.com`.
+        let guard_block = PiiGuard::new(PiiMode::Block);
+        let guard_scrub = PiiGuard::new(PiiMode::Scrub);
+        for addr in ["o\u{2019}@example.com", "d\u{2019}artagnan\u{2019}@example.com"] {
+            assert!(
+                guard_block
+                    .audit_request_head(
+                        "POST /v1/messages HTTP/1.1",
+                        &[("X-User".to_string(), addr.to_string())],
+                    )
+                    .is_err(),
+                "PiiGuard Block mode must reject {addr:?}"
+            );
+            let body = serde_json::to_vec(&serde_json::json!({
+                "model": "claude-opus-4-6",
+                "metadata": { "user_id": format!("acct {addr}") },
+                "messages": [{
+                    "role": "user",
+                    "content": format!("<system-reminder>Owner: {addr}</system-reminder>\nhello")
+                }]
+            }))
+            .unwrap();
+            assert!(guard_block.sanitize_request_body(&body, None).is_err());
+            let (scrubbed, _, report) = guard_scrub
+                .sanitize_request_body(&body, None)
+                .expect("Scrub mode must redact SMTPUTF8 apostrophe email");
+            assert!(report.remaining_warnings.is_empty());
+            assert!(!String::from_utf8(scrubbed).unwrap().contains(addr));
+        }
+    }
+
+    #[test]
+    fn test_r13_m6_prepare_codex_exposes_exact_staged_auth_json_bytes() {
+        let mock_codex = make_mock_dir("r13-m6-codex-single-read");
+        let original_token = concat!("codex-oauth-tok-", "r13m6-original-canary");
+        let original_bytes = format!(
+            "{{\"tokens\":{{\"access_token\":\"{original_token}\"}}}}\n"
+        );
+        let src_auth = mock_codex.join("auth.json");
+        fs::write(&src_auth, original_bytes.as_bytes()).unwrap();
+
+        let ws = CleanWorkspace::prepare_codex(
+            Some(&mock_codex),
+            "http://127.0.0.1:18080/backend-api/codex",
+        )
+        .expect("prepare_codex");
+
+        // Simulate a concurrent login / profile swap on the host immediately after staging.
+        fs::write(
+            &src_auth,
+            b"{\"OPENAI_API_KEY\":\"swapped-after-prepare\"}\n",
+        )
+        .unwrap();
+
+        // `staged_codex_auth_json()` MUST return the exact bytes read and written into the
+        // isolated sandbox — completely immune to concurrent mutations of the host file.
+        let staged_mem = ws
+            .staged_codex_auth_json()
+            .expect("staged_codex_auth_json must be Some when auth.json was staged");
+        assert_eq!(staged_mem, original_bytes.as_bytes());
+
+        let staged_disk = fs::read(ws.codex_home().unwrap().join("auth.json"))
+            .expect("staged auth.json on disk");
+        assert_eq!(staged_mem, staged_disk.as_slice());
+
+        // Custom `Debug` implementation MUST redact raw credential bytes.
+        let debug_str = format!("{ws:?}");
+        assert!(
+            !debug_str.contains(original_token),
+            "CleanWorkspace Debug output MUST NOT leak staged_codex_auth_json secret bytes: {debug_str}"
+        );
+        assert!(
+            debug_str.contains("<redacted"),
+            "expected redacted placeholder in Debug output: {debug_str}"
+        );
+
+        let empty_ws = CleanWorkspace::prepare_empty().expect("prepare_empty");
+        assert!(empty_ws.staged_codex_auth_json().is_none());
+
+        drop(empty_ws);
+        drop(ws);
+        let _ = fs::remove_dir_all(&mock_codex);
+    }
+
+    #[test]
+    fn test_r13_l1_build_agy_command_validates_extra_args_model_and_effort_conflicts() {
+        use crate::policy::ReasoningEffort;
+
+        let agy_ws = CleanWorkspace::prepare_agy().expect("prepare_agy");
+        let proxy_url = "http://127.0.0.1:18999";
+        let ca_bundle = agy_ws.cert_dir().expect("cert_dir").join("ca-bundle.pem");
+
+        // 1. Conflicting reasoning effort via `extra_args` (both `--flag=val`, `-flag=val`,
+        //    two-token `--flag val` / `-flag val`, and `--model=<suffixed>`) MUST fail closed.
+        let effort_conflict_cases: Vec<(Option<&str>, Option<ReasoningEffort>, Vec<&str>)> = vec![
+            (Some("gemini-3.1-pro-xhigh"), None, vec!["--effort=low"]),
+            (Some("gemini-3.1-pro-xhigh"), None, vec!["-effort", "low"]),
+            (None, Some(ReasoningEffort::High), vec!["--effort=low"]),
+            (None, Some(ReasoningEffort::High), vec!["-effort=low"]),
+            (None, Some(ReasoningEffort::High), vec!["--effort", "low"]),
+            (
+                None,
+                Some(ReasoningEffort::High),
+                vec!["--model=gemini-3.1-pro-low"],
+            ),
+            (
+                None,
+                Some(ReasoningEffort::High),
+                vec!["-model", "gemini-3.1-pro-low"],
+            ),
+            (
+                Some("gemini-3.1-pro"),
+                Some(ReasoningEffort::High),
+                vec!["--effort=low"],
+            ),
+            (
+                None,
+                None,
+                vec!["--model=gemini-3.1-pro-high", "--effort=low"],
+            ),
+            (
+                None,
+                None,
+                vec!["-model", "gemini-3.1-pro-high", "-effort", "medium"],
+            ),
+            (None, None, vec!["--effort=high", "--effort=low"]),
+            (None, None, vec!["--effort=high", "-effort", "low"]),
+            (
+                None,
+                None,
+                vec!["--model=gemini-3.1-pro-high", "--model=gemini-3.1-pro-low"],
+            ),
+        ];
+        for (model, effort, extra) in effort_conflict_cases {
+            let extra_vec: Vec<String> = extra.iter().map(|s| (*s).to_string()).collect();
+            let err = build_agy_command_with_run_options(
+                &agy_ws,
+                proxy_url,
+                &ca_bundle,
+                model,
+                Some("hello"),
+                &extra_vec,
+                CommandRunOptions {
+                    allow_tools: false,
+                    reasoning_effort: effort,
+                    allow_unsafe_extra_args: false,
+                },
+            )
+            .expect_err(&format!(
+                "conflicting AGY effort ({model:?}, {effort:?}, {extra:?}) MUST fail"
+            ));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("conflicting AGY reasoning effort"),
+                "expected effort conflict error for ({model:?}, {effort:?}, {extra:?}), got: {msg}"
+            );
+        }
+
+        // 2. Conflicting effective model between structured options and `extra_args` (including
+        //    duplicate conflicting `--model` flags or an unsuffixed `--model` that would clobber
+        //    a suffixed structured model via Go's last-flag-wins semantics) MUST fail closed.
+        let model_conflict_cases: Vec<(Option<&str>, Option<ReasoningEffort>, Vec<&str>)> = vec![
+            (
+                Some("gemini-3.1-pro"),
+                None,
+                vec!["--model=claude-opus-4-6"],
+            ),
+            (
+                Some("gemini-3.1-pro"),
+                Some(ReasoningEffort::High),
+                vec!["--model=gemini-3.1-pro"],
+            ),
+            (
+                Some("gemini-3.1-pro-high"),
+                None,
+                vec!["--model=gemini-3.1-pro"],
+            ),
+            (
+                None,
+                None,
+                vec!["--model=gemini-3.1-pro", "-model", "claude-opus-4-6"],
+            ),
+            (
+                None,
+                None,
+                vec!["--model=gemini-3.1-pro", "--model=gemini-3.1-pro-high"],
+            ),
+        ];
+        for (model, effort, extra) in model_conflict_cases {
+            let extra_vec: Vec<String> = extra.iter().map(|s| (*s).to_string()).collect();
+            let err = build_agy_command_with_run_options(
+                &agy_ws,
+                proxy_url,
+                &ca_bundle,
+                model,
+                Some("hello"),
+                &extra_vec,
+                CommandRunOptions {
+                    allow_tools: false,
+                    reasoning_effort: effort,
+                    allow_unsafe_extra_args: false,
+                },
+            )
+            .expect_err(&format!(
+                "conflicting AGY model ({model:?}, {effort:?}, {extra:?}) MUST fail"
+            ));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("conflicting AGY model"),
+                "expected model conflict error for ({model:?}, {effort:?}, {extra:?}), got: {msg}"
+            );
+        }
+
+        // 3. Invalid `--effort` value in `extra_args` is rejected cleanly without echoing raw value.
+        let bogus_canary = "r13-l1-bogus-effort-canary";
+        let invalid_eff_err = build_agy_command_with_run_options(
+            &agy_ws,
+            proxy_url,
+            &ca_bundle,
+            None,
+            Some("hello"),
+            &[format!("--effort={bogus_canary}")],
+            CommandRunOptions::default(),
+        )
+        .expect_err("unknown --effort tier in extra_args must fail closed");
+        let invalid_msg = format!("{invalid_eff_err:#}");
+        assert!(
+            invalid_msg.contains("invalid AGY reasoning effort")
+                && !invalid_msg.contains(bogus_canary),
+            "unexpected invalid effort error: {invalid_msg}"
+        );
+
+        // 4. Agreeing / non-conflicting combinations across structured options and `extra_args`
+        //    continue to succeed cleanly.
+        let ok_cases: Vec<(Option<&str>, Option<ReasoningEffort>, Vec<&str>)> = vec![
+            (Some("gemini-3.1-pro-high"), None, vec!["--effort=high"]),
+            (
+                Some("gemini-3.1-pro"),
+                None,
+                vec!["--effort=high", "--output-format=json"],
+            ),
+            (
+                None,
+                Some(ReasoningEffort::High),
+                vec!["--model=gemini-3.1-pro"],
+            ),
+            (
+                None,
+                Some(ReasoningEffort::High),
+                vec!["--model=gemini-3.1-pro-high"],
+            ),
+            (
+                Some("gemini-3.1-pro"),
+                Some(ReasoningEffort::High),
+                vec!["--model=gemini-3.1-pro-high", "--effort=high"],
+            ),
+            (
+                None,
+                None,
+                vec!["--model=gemini-3.1-pro-xhigh", "-effort", "extra-high"],
+            ),
+        ];
+        for (model, effort, extra) in ok_cases {
+            let extra_vec: Vec<String> = extra.iter().map(|s| (*s).to_string()).collect();
+            build_agy_command_with_run_options(
+                &agy_ws,
+                proxy_url,
+                &ca_bundle,
+                model,
+                Some("hello"),
+                &extra_vec,
+                CommandRunOptions {
+                    allow_tools: false,
+                    reasoning_effort: effort,
+                    allow_unsafe_extra_args: false,
+                },
+            )
+            .expect(&format!(
+                "non-conflicting AGY combination ({model:?}, {effort:?}, {extra:?}) should succeed"
+            ));
+        }
     }
 }

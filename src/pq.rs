@@ -1546,9 +1546,9 @@ impl<'de> Deserialize<'de> for RedactedKeypairVersion {
 struct PqDualKeypairRepr {
     version: u8,
     mldsa87_sk_hex: ZeroizingString,
-    mldsa87_pk_hex: String,
+    mldsa87_pk_hex: ZeroizingString,
     slhdsa_sha2_256f_sk_hex: ZeroizingString,
-    slhdsa_sha2_256f_pk_hex: String,
+    slhdsa_sha2_256f_pk_hex: ZeroizingString,
 }
 
 impl<'de> Deserialize<'de> for PqDualKeypairRepr {
@@ -1847,13 +1847,13 @@ impl<'de> Deserialize<'de> for PqDualKeypairRepr {
                     .next_element::<ZeroizingString>()?
                     .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
                 let mldsa87_pk_hex = seq
-                    .next_element::<String>()?
+                    .next_element::<ZeroizingString>()?
                     .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
                 let slhdsa_sha2_256f_sk_hex = seq
                     .next_element::<ZeroizingString>()?
                     .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
                 let slhdsa_sha2_256f_pk_hex = seq
-                    .next_element::<String>()?
+                    .next_element::<ZeroizingString>()?
                     .ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
                 Ok(PqDualKeypairRepr {
                     version,
@@ -1870,9 +1870,9 @@ impl<'de> Deserialize<'de> for PqDualKeypairRepr {
             {
                 let mut version: Option<u8> = None;
                 let mut mldsa87_sk_hex: Option<ZeroizingString> = None;
-                let mut mldsa87_pk_hex: Option<String> = None;
+                let mut mldsa87_pk_hex: Option<ZeroizingString> = None;
                 let mut slhdsa_sha2_256f_sk_hex: Option<ZeroizingString> = None;
-                let mut slhdsa_sha2_256f_pk_hex: Option<String> = None;
+                let mut slhdsa_sha2_256f_pk_hex: Option<ZeroizingString> = None;
 
                 while let Some(key) = map.next_key::<KeypairField>()? {
                     match key {
@@ -1892,7 +1892,7 @@ impl<'de> Deserialize<'de> for PqDualKeypairRepr {
                             if mldsa87_pk_hex.is_some() {
                                 return Err(serde::de::Error::duplicate_field("mldsa87_pk_hex"));
                             }
-                            mldsa87_pk_hex = Some(map.next_value::<String>()?);
+                            mldsa87_pk_hex = Some(map.next_value::<ZeroizingString>()?);
                         }
                         KeypairField::SlhdsaSha2256fSkHex => {
                             if slhdsa_sha2_256f_sk_hex.is_some() {
@@ -1908,7 +1908,7 @@ impl<'de> Deserialize<'de> for PqDualKeypairRepr {
                                     "slhdsa_sha2_256f_pk_hex",
                                 ));
                             }
-                            slhdsa_sha2_256f_pk_hex = Some(map.next_value::<String>()?);
+                            slhdsa_sha2_256f_pk_hex = Some(map.next_value::<ZeroizingString>()?);
                         }
                         KeypairField::Ignore => {
                             let _ = map.next_value::<serde::de::IgnoredAny>()?;
@@ -2400,15 +2400,16 @@ impl<'de> Deserialize<'de> for PqDualKeypair {
             decode_hex_fixed::<{ ml_dsa_87::SK_LEN }>(repr.mldsa87_sk_hex.as_str())
                 .map_err(|e| D::Error::custom(format!("invalid mldsa87_sk_hex: {e}")))?,
         );
-        let mldsa_pk_arr = decode_hex_fixed::<{ ml_dsa_87::PK_LEN }>(&repr.mldsa87_pk_hex)
+        let mldsa_pk_arr = decode_hex_fixed::<{ ml_dsa_87::PK_LEN }>(repr.mldsa87_pk_hex.as_str())
             .map_err(|e| D::Error::custom(format!("invalid mldsa87_pk_hex: {e}")))?;
         let slh_sk_arr = Zeroizing::new(
             decode_hex_fixed::<{ slh_dsa_sha2_256f::SK_LEN }>(repr.slhdsa_sha2_256f_sk_hex.as_str())
                 .map_err(|e| D::Error::custom(format!("invalid slhdsa_sha2_256f_sk_hex: {e}")))?,
         );
-        let slh_pk_arr =
-            decode_hex_fixed::<{ slh_dsa_sha2_256f::PK_LEN }>(&repr.slhdsa_sha2_256f_pk_hex)
-                .map_err(|e| D::Error::custom(format!("invalid slhdsa_sha2_256f_pk_hex: {e}")))?;
+        let slh_pk_arr = decode_hex_fixed::<{ slh_dsa_sha2_256f::PK_LEN }>(
+            repr.slhdsa_sha2_256f_pk_hex.as_str(),
+        )
+        .map_err(|e| D::Error::custom(format!("invalid slhdsa_sha2_256f_pk_hex: {e}")))?;
 
         // Fallibly verify full FIPS 204 consistency (rho, tr, s1, s2, t1 == pk, AND t0) BEFORE
         // calling `fips204`'s `get_public_key()`, which only asserts `t0` in debug builds.
@@ -2528,6 +2529,18 @@ mod macos_acl {
     pub(super) const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
     /// macOS `<sys/acl.h>`: `ACL_FIRST_ENTRY = 0`.
     pub(super) const ACL_FIRST_ENTRY: libc::c_int = 0;
+    /// macOS `<sys/acl.h>`: `ACL_NEXT_ENTRY = -1`.
+    pub(super) const ACL_NEXT_ENTRY: libc::c_int = -1;
+    /// macOS `<sys/acl.h>`: `ACL_EXTENDED_ALLOW = 1`.
+    pub(super) const ACL_EXTENDED_ALLOW: libc::c_uint = 1;
+    /// macOS `<sys/acl.h>`: `ACL_EXTENDED_DENY = 2`.
+    pub(super) const ACL_EXTENDED_DENY: libc::c_uint = 2;
+    /// macOS `<sys/acl.h>` read/traverse/synchronize-only permission bits (`ACL_READ_DATA`,
+    /// `ACL_EXECUTE`, `ACL_READ_ATTRIBUTES`, `ACL_READ_EXTATTRIBUTES`, `ACL_READ_SECURITY`,
+    /// `ACL_SYNCHRONIZE`). Any ALLOW ACE setting a bit outside this mask (write/add/delete/
+    /// chown/write_security or any unknown bit) is rejected on traversed ancestor directories.
+    pub(super) const ACL_READ_ONLY_PERMS_MASK: u64 =
+        (1 << 1) | (1 << 3) | (1 << 7) | (1 << 9) | (1 << 11) | (1 << 20);
 
     unsafe extern "C" {
         pub(super) fn acl_get_fd_np(fd: libc::c_int, type_: libc::c_int) -> *mut libc::c_void;
@@ -2535,6 +2548,14 @@ mod macos_acl {
             acl: *mut libc::c_void,
             entry_id: libc::c_int,
             entry_p: *mut *mut libc::c_void,
+        ) -> libc::c_int;
+        pub(super) fn acl_get_tag_type(
+            entry_d: *mut libc::c_void,
+            tag_type_p: *mut libc::c_uint,
+        ) -> libc::c_int;
+        pub(super) fn acl_get_permset_mask_np(
+            entry_d: *mut libc::c_void,
+            mask_p: *mut u64,
         ) -> libc::c_int;
         pub(super) fn acl_init(count: libc::c_int) -> *mut libc::c_void;
         pub(super) fn acl_set_fd_np(
@@ -2593,6 +2614,82 @@ mod macos_acl {
         }
     }
 
+    /// Inspects an ancestor directory's extended macOS ACL: tolerates pure DENY ACEs (such as
+    /// macOS `/Users/<user>`'s standard `group:everyone deny delete`) and read-only ALLOW ACEs,
+    /// while failing closed on ANY ALLOW ACE granting write/mutation/admin rights or any
+    /// unrecognized ACE tag.
+    pub(super) fn fd_has_unsafe_ancestor_acl(
+        fd: std::os::unix::io::RawFd,
+        path: &Path,
+    ) -> Result<bool> {
+        // SAFETY: `fd` is an open descriptor and `ACL_TYPE_EXTENDED` is a valid macOS `acl_type_t`.
+        let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(e) if e == libc::ENOENT || e == libc::ENOTSUP || e == libc::EOPNOTSUPP
+            ) {
+                return Ok(false);
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to query extended macOS ACL on ancestor directory {}",
+                    path.display()
+                )
+            });
+        }
+        let _acl_guard = AclGuard(acl);
+        let mut entry: *mut libc::c_void = std::ptr::null_mut();
+        let mut entry_id = ACL_FIRST_ENTRY;
+        loop {
+            // SAFETY: `acl` is a valid non-null `acl_t` and `entry` is a valid out-pointer.
+            let rc = unsafe { acl_get_entry(acl, entry_id, &mut entry) };
+            if rc == -1 {
+                return Ok(false);
+            }
+            if rc != 0 {
+                bail!(
+                    "unexpected macOS acl_get_entry return value {rc} on ancestor directory {}",
+                    path.display()
+                );
+            }
+            let mut tag: libc::c_uint = 0;
+            // SAFETY: `entry` was returned by `acl_get_entry` and `tag` is valid writable memory.
+            if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 {
+                return Err(io::Error::last_os_error()).with_context(|| {
+                    format!(
+                        "failed to inspect macOS ACL entry tag on ancestor directory {}",
+                        path.display()
+                    )
+                });
+            }
+            if tag == ACL_EXTENDED_DENY {
+                entry_id = ACL_NEXT_ENTRY;
+                continue;
+            }
+            if tag == ACL_EXTENDED_ALLOW {
+                let mut perm_mask: u64 = 0;
+                // SAFETY: `entry` was returned by `acl_get_entry` and `perm_mask` is writable.
+                if unsafe { acl_get_permset_mask_np(entry, &mut perm_mask) } != 0 {
+                    return Err(io::Error::last_os_error()).with_context(|| {
+                        format!(
+                            "failed to inspect macOS ACL permission mask on ancestor directory {}",
+                            path.display()
+                        )
+                    });
+                }
+                if (perm_mask & !ACL_READ_ONLY_PERMS_MASK) != 0 {
+                    return Ok(true);
+                }
+                entry_id = ACL_NEXT_ENTRY;
+                continue;
+            }
+            // Fail closed on any unrecognized macOS ACL tag.
+            return Ok(true);
+        }
+    }
+
     pub(super) fn clear_extended_acl(fd: std::os::unix::io::RawFd, path: &Path) -> Result<()> {
         // SAFETY: `acl_init(0)` allocates an empty macOS `acl_t` with 0 entries.
         let empty_acl = unsafe { acl_init(0) };
@@ -2619,12 +2716,130 @@ mod macos_acl {
     }
 }
 
+/// Linux `statfs::f_type` magic numbers for network filesystems whose native ACL models
+/// (NFSv4 ACLs / SMB security descriptors) cannot be validated via POSIX ACL xattrs.
+#[cfg(any(target_os = "linux", test))]
+const LINUX_NFS_SUPER_MAGIC: u64 = 0x0000_6969;
+#[cfg(any(target_os = "linux", test))]
+const LINUX_SMB_SUPER_MAGIC: u64 = 0x0000_517B;
+#[cfg(any(target_os = "linux", test))]
+const LINUX_CIFS_SUPER_MAGIC: u64 = 0xFF53_4D42;
+#[cfg(any(target_os = "linux", test))]
+const LINUX_SMB2_SUPER_MAGIC: u64 = 0xFE53_4D42;
+
+/// Returns `Some(fs_name)` if `fs_type` identifies a Linux network filesystem whose native ACL
+/// model cannot be validated through POSIX ACL extended attributes (fail-closed).
+#[cfg(any(target_os = "linux", test))]
+fn linux_unvalidatable_network_fs_name(fs_type: u64) -> Option<&'static str> {
+    // Normalize sign-extended 32-bit `statfs::f_type` values on 32-bit Linux targets
+    // (e.g. `CIFS_SUPER_MAGIC = 0xFF534D42` sign-extended to `0xFFFF_FFFF_FF53_4D42`).
+    let normalized = if (fs_type >> 32) == 0xFFFF_FFFF {
+        fs_type & 0xFFFF_FFFF
+    } else {
+        fs_type
+    };
+    match normalized {
+        LINUX_NFS_SUPER_MAGIC => Some("NFS"),
+        LINUX_CIFS_SUPER_MAGIC => Some("CIFS"),
+        LINUX_SMB2_SUPER_MAGIC => Some("SMB2"),
+        LINUX_SMB_SUPER_MAGIC => Some("SMB"),
+        _ => None,
+    }
+}
+
+/// Parses a raw Linux `system.posix_acl_access` extended attribute and returns `true` if any
+/// non-owner entry (`ACL_USER`, `ACL_GROUP_OBJ`, `ACL_GROUP`, `ACL_OTHER`) has effective write
+/// permission (`ACL_WRITE = 0x02`), or if the xattr payload is malformed/unrecognized (fail-closed).
+#[cfg(any(target_os = "linux", test))]
+fn linux_posix_acl_grants_non_owner_write(raw: &[u8]) -> bool {
+    const POSIX_ACL_XATTR_VERSION: u32 = 0x0002;
+    const ACL_USER_OBJ: u16 = 0x01;
+    const ACL_USER: u16 = 0x02;
+    const ACL_GROUP_OBJ: u16 = 0x04;
+    const ACL_GROUP: u16 = 0x08;
+    const ACL_MASK: u16 = 0x10;
+    const ACL_OTHER: u16 = 0x20;
+    const ACL_WRITE: u16 = 0x02;
+
+    if raw.len() < 4 || !(raw.len() - 4).is_multiple_of(8) {
+        return true;
+    }
+    let version = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if version != POSIX_ACL_XATTR_VERSION {
+        return true;
+    }
+    let mut mask: Option<u16> = None;
+    let mut entries = Vec::new();
+    for chunk in raw[4..].chunks_exact(8) {
+        let tag = u16::from_ne_bytes([chunk[0], chunk[1]]);
+        let perm = u16::from_ne_bytes([chunk[2], chunk[3]]);
+        if tag == ACL_MASK {
+            mask = Some(perm);
+        }
+        entries.push((tag, perm));
+    }
+    for (tag, perm) in entries {
+        match tag {
+            ACL_USER_OBJ | ACL_MASK => {}
+            ACL_OTHER => {
+                if (perm & ACL_WRITE) != 0 {
+                    return true;
+                }
+            }
+            ACL_USER | ACL_GROUP_OBJ | ACL_GROUP => {
+                let effective = match mask {
+                    Some(m) => perm & m,
+                    None => perm,
+                };
+                if (effective & ACL_WRITE) != 0 {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
 #[cfg(target_os = "linux")]
 mod linux_acl {
     use super::*;
 
     const POSIX_ACL_ACCESS_XATTR: &std::ffi::CStr = c"system.posix_acl_access";
     const POSIX_ACL_DEFAULT_XATTR: &std::ffi::CStr = c"system.posix_acl_default";
+    const NFS4_ACL_XATTR: &std::ffi::CStr = c"system.nfs4_acl";
+
+    fn fstatfs_unix(fd: std::os::unix::io::RawFd) -> io::Result<libc::statfs> {
+        let mut st = mem::MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: `fd` is an open file descriptor and `st` is valid for writes.
+        let rc = unsafe { libc::fstatfs(fd, st.as_mut_ptr()) };
+        if rc == 0 {
+            // SAFETY: `fstatfs` initialized `st` on success.
+            Ok(unsafe { st.assume_init() })
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(super) fn verify_fs_supports_acl_validation(
+        fd: std::os::unix::io::RawFd,
+        path: &Path,
+    ) -> Result<()> {
+        let st = fstatfs_unix(fd).with_context(|| {
+            format!(
+                "failed to fstatfs {} for Linux ACL filesystem validation",
+                path.display()
+            )
+        })?;
+        if let Some(fs_name) = linux_unvalidatable_network_fs_name(st.f_type as u64) {
+            bail!(
+                "refusing key path {} on {fs_name} network filesystem (f_type=0x{:x}) whose native ACLs cannot be validated via POSIX ACL xattrs",
+                path.display(),
+                st.f_type
+            );
+        }
+        Ok(())
+    }
 
     fn fd_has_xattr(
         fd: std::os::unix::io::RawFd,
@@ -2645,23 +2860,94 @@ mod linux_acl {
             return Ok(false);
         }
         Err(err).with_context(|| {
-            format!(
-                "failed to query POSIX {label} ACL xattr on {}",
-                path.display()
-            )
+            format!("failed to query {label} ACL xattr on {}", path.display())
         })
     }
 
+    fn read_xattr_bytes(
+        fd: std::os::unix::io::RawFd,
+        xattr: &std::ffi::CStr,
+        label: &str,
+        path: &Path,
+    ) -> Result<Option<Vec<u8>>> {
+        // SAFETY: `fd` is an open file descriptor and `xattr` is NUL-terminated.
+        let size = unsafe { libc::fgetxattr(fd, xattr.as_ptr(), std::ptr::null_mut(), 0) };
+        if size < 0 {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(e) if e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP
+            ) {
+                return Ok(None);
+            }
+            return Err(err).with_context(|| {
+                format!("failed to query {label} ACL xattr on {}", path.display())
+            });
+        }
+        let size = size as usize;
+        if size == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if size > 65_536 {
+            bail!(
+                "{label} ACL xattr on {} exceeds 64 KiB (refusing unparseable ACL)",
+                path.display()
+            );
+        }
+        let mut buf = vec![0u8; size];
+        // SAFETY: `fd` is open, `xattr` is NUL-terminated, and `buf` has `size` writable bytes.
+        let n = unsafe {
+            libc::fgetxattr(
+                fd,
+                xattr.as_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(e) if e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP
+            ) {
+                return Ok(None);
+            }
+            return Err(err).with_context(|| {
+                format!("failed to read {label} ACL xattr on {}", path.display())
+            });
+        }
+        buf.truncate(n as usize);
+        Ok(Some(buf))
+    }
+
+    pub(super) fn fd_has_nfs4_acl(fd: std::os::unix::io::RawFd, path: &Path) -> Result<bool> {
+        fd_has_xattr(fd, NFS4_ACL_XATTR, "NFSv4", path)
+    }
+
     pub(super) fn fd_has_posix_acl(fd: std::os::unix::io::RawFd, path: &Path) -> Result<bool> {
-        if fd_has_xattr(fd, POSIX_ACL_ACCESS_XATTR, "access", path)? {
+        if fd_has_xattr(fd, POSIX_ACL_ACCESS_XATTR, "POSIX access", path)? {
             return Ok(true);
         }
         let st = fstat_unix(fd)
             .with_context(|| format!("failed to fstat {} for POSIX ACL check", path.display()))?;
         if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
-            && fd_has_xattr(fd, POSIX_ACL_DEFAULT_XATTR, "default", path)?
+            && fd_has_xattr(fd, POSIX_ACL_DEFAULT_XATTR, "POSIX default", path)?
         {
             return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(super) fn fd_has_unsafe_ancestor_acl(
+        fd: std::os::unix::io::RawFd,
+        path: &Path,
+    ) -> Result<bool> {
+        verify_fs_supports_acl_validation(fd, path)?;
+        if fd_has_nfs4_acl(fd, path)? {
+            return Ok(true);
+        }
+        if let Some(raw) = read_xattr_bytes(fd, POSIX_ACL_ACCESS_XATTR, "POSIX access", path)? {
+            return Ok(linux_posix_acl_grants_non_owner_write(&raw));
         }
         Ok(false)
     }
@@ -2706,8 +2992,10 @@ mod linux_acl {
 /// Verifies that the open file descriptor `fd` carries no extended ACL that could grant another
 /// account access despite `0o600` POSIX mode bits.
 ///
-/// Fails closed if an extended ACL is present or if querying the ACL fails for any reason other
-/// than absence (`ENOENT` / `ENODATA`) or filesystem non-support (`ENOTSUP` / `EOPNOTSUPP`).
+/// Fails closed if an extended ACL (including Linux `system.nfs4_acl`) is present, if `fd` resides
+/// on an unvalidatable Linux network filesystem (NFS/CIFS/SMB), or if querying the ACL fails for
+/// any reason other than absence (`ENOENT` / `ENODATA`) or local filesystem non-support
+/// (`ENOTSUP` / `EOPNOTSUPP`).
 #[cfg(unix)]
 pub(crate) fn verify_no_unsafe_acl_on_fd(
     fd: std::os::unix::io::RawFd,
@@ -2725,6 +3013,13 @@ pub(crate) fn verify_no_unsafe_acl_on_fd(
     }
     #[cfg(target_os = "linux")]
     {
+        linux_acl::verify_fs_supports_acl_validation(fd, path)?;
+        if linux_acl::fd_has_nfs4_acl(fd, path)? {
+            bail!(
+                "refusing key path {} with native NFSv4 ACL (`system.nfs4_acl`)",
+                path.display()
+            );
+        }
         if linux_acl::fd_has_posix_acl(fd, path)? {
             bail!(
                 "refusing key path {} with extended POSIX ACL (strip ACLs with `setfacl -b`)",
@@ -2740,6 +3035,48 @@ pub(crate) fn verify_no_unsafe_acl_on_fd(
             io::ErrorKind::Unsupported,
             format!(
                 "refusing key file {} on Unix platform without extended ACL verification support",
+                path.display()
+            ),
+        )
+        .into())
+    }
+}
+
+/// Verifies that a traversed strict ancestor directory descriptor carries no write-granting
+/// extended ACL (or native NFSv4/SMB mount on Linux) while tolerating macOS non-granting DENY
+/// entries (such as `/Users/<user>`'s `group:everyone deny delete`) and read-only ACLs.
+#[cfg(unix)]
+fn verify_no_unsafe_ancestor_acl_on_fd(
+    fd: std::os::unix::io::RawFd,
+    path: &Path,
+) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if macos_acl::fd_has_unsafe_ancestor_acl(fd, path)? {
+            bail!(
+                "refusing ancestor directory {} with unsafe write-granting extended macOS ACL",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if linux_acl::fd_has_unsafe_ancestor_acl(fd, path)? {
+            bail!(
+                "refusing ancestor directory {} with unsafe write-granting POSIX/NFSv4 ACL",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = fd;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "refusing ancestor directory {} on Unix platform without extended ACL verification support",
                 path.display()
             ),
         )
@@ -2764,6 +3101,13 @@ pub(crate) fn clear_and_verify_no_unsafe_acl_on_fd(
     }
     #[cfg(target_os = "linux")]
     {
+        linux_acl::verify_fs_supports_acl_validation(fd, path)?;
+        if linux_acl::fd_has_nfs4_acl(fd, path)? {
+            bail!(
+                "refusing key path {} with native NFSv4 ACL (`system.nfs4_acl`)",
+                path.display()
+            );
+        }
         if linux_acl::fd_has_posix_acl(fd, path)? {
             linux_acl::clear_posix_acl(fd, path)?;
         }
@@ -2838,10 +3182,88 @@ fn unlinkat_unix(dirfd: std::os::unix::io::RawFd, name: &std::ffi::CStr) -> io::
 }
 
 #[cfg(unix)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct UnixInodeId {
-    dev: u64,
-    ino: u64,
+const MAX_KEYPAIR_ANCESTOR_SYMLINKS: usize = 16;
+
+#[cfg(unix)]
+enum KeypairPathWalkComp {
+    Parent,
+    Normal(std::ffi::OsString),
+}
+
+#[cfg(unix)]
+fn push_keypair_walk_comps_back(path: &Path, queue: &mut VecDeque<KeypairPathWalkComp>) {
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => queue.push_back(KeypairPathWalkComp::Parent),
+            std::path::Component::Normal(seg) => {
+                queue.push_back(KeypairPathWalkComp::Normal(seg.to_os_string()));
+            }
+            std::path::Component::Prefix(_) => {}
+        }
+    }
+}
+
+#[cfg(unix)]
+fn push_keypair_walk_comps_front(path: &Path, queue: &mut VecDeque<KeypairPathWalkComp>) {
+    let mut comps = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => comps.push(KeypairPathWalkComp::Parent),
+            std::path::Component::Normal(seg) => {
+                comps.push(KeypairPathWalkComp::Normal(seg.to_os_string()));
+            }
+            std::path::Component::Prefix(_) => {}
+        }
+    }
+    for comp in comps.into_iter().rev() {
+        queue.push_front(comp);
+    }
+}
+
+#[cfg(unix)]
+fn readlinkat_os_string_unix(
+    dirfd: std::os::unix::io::RawFd,
+    name: &std::ffi::CStr,
+    display_path: &Path,
+) -> Result<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let mut cap: usize = 256;
+    loop {
+        let mut buf = vec![0u8; cap];
+        // SAFETY: `dirfd` is an open directory fd, `name` is NUL-terminated, and `buf` has
+        // `cap` writable bytes.
+        let n = unsafe {
+            libc::readlinkat(
+                dirfd,
+                name.as_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "failed to readlinkat ancestor symlink {} for PQ dual keypair",
+                    display_path.display()
+                )
+            });
+        }
+        let n = n as usize;
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(std::ffi::OsString::from_vec(buf));
+        }
+        if cap >= 65_536 {
+            bail!(
+                "PQ dual keypair ancestor symlink target at {} exceeds 64 KiB",
+                display_path.display()
+            );
+        }
+        cap *= 2;
+    }
 }
 
 #[cfg(unix)]
@@ -2866,6 +3288,44 @@ fn split_keypair_parent_and_name(path: &Path) -> Result<(&Path, std::ffi::CStrin
         )
     })?;
     Ok((parent, dst_name_cstr))
+}
+
+/// Verifies that a traversed strict ancestor directory descriptor cannot be hijacked or replaced
+/// by untrusted accounts: owned by `euid` or `root`, either non-group/world-writable
+/// (`mode & 0o022 == 0`) or sticky (`mode & 0o1000 != 0`), AND carrying no write-granting
+/// extended ACL (or unvalidatable Linux NFS/SMB mount).
+#[cfg(unix)]
+fn verify_ancestor_dir_safe_for_key_publication(
+    dir_file: &std::fs::File,
+    ancestor: &Path,
+    euid: libc::uid_t,
+) -> Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+
+    let st = fstat_unix(dir_file.as_raw_fd()).with_context(|| {
+        format!(
+            "failed to fstat ancestor directory {} for PQ dual keypair publication",
+            ancestor.display()
+        )
+    })?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        bail!(
+            "PQ dual keypair ancestor path {} is not a directory",
+            ancestor.display()
+        );
+    }
+    let uid = st.st_uid;
+    let mode = st.st_mode & 0o7777;
+    let trusted_owner = uid == euid || uid == 0;
+    let protected_write = (mode & 0o022 == 0) || (mode & 0o1000 != 0);
+    if !trusted_owner || !protected_write {
+        bail!(
+            "refusing PQ dual keypair under unsafe ancestor directory {} (uid={uid}, euid={euid}, mode={mode:04o}; expected owned by current user or root and non-group/world-writable or sticky)",
+            ancestor.display()
+        );
+    }
+    verify_no_unsafe_ancestor_acl_on_fd(dir_file.as_raw_fd(), ancestor)?;
+    Ok(())
 }
 
 /// Verifies that an open parent directory descriptor is protected against directory entry
@@ -2917,84 +3377,291 @@ fn verify_parent_dir_safe_for_key_publication(
     Ok(())
 }
 
-/// Opens `parent` as a non-symlink directory descriptor (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`)
-/// and validates ownership, mode bits, and absence of extended/default ACLs.
 #[cfg(unix)]
-fn open_and_verify_parent_dir_for_key_publication(parent: &Path) -> Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
+fn open_root_verified_dir_fd_for_key_publication(
+    euid: libc::uid_t,
+    is_final: bool,
+) -> Result<std::fs::File> {
+    use std::os::unix::io::FromRawFd as _;
 
-    let parent_dir_file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(parent)
-        .with_context(|| {
-            format!(
-                "failed to open parent directory {} for PQ dual keypair publication",
-                parent.display()
-            )
-        })?;
-    verify_parent_dir_safe_for_key_publication(&parent_dir_file, parent)?;
-    Ok(parent_dir_file)
+    // SAFETY: static NUL-terminated path `"/"`.
+    let fd = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error())
+            .context("failed to open root directory '/' for PQ dual keypair publication");
+    }
+    // SAFETY: `fd` was just returned by `libc::open` and is exclusively owned here.
+    let root_file = unsafe { std::fs::File::from_raw_fd(fd) };
+    if is_final {
+        verify_parent_dir_safe_for_key_publication(&root_file, Path::new("/"))?;
+    } else {
+        verify_ancestor_dir_safe_for_key_publication(&root_file, Path::new("/"), euid)?;
+    }
+    Ok(root_file)
 }
 
-/// Re-verifies after durability barriers that `parent` STILL resolves (`lstat`) to the exact
-/// retained `parent_dir_file` `(dev, ino)` and that `path` STILL resolves (`lstat`) to the exact
-/// published/loaded regular file `(dev, ino)`, failing closed if the containing directory moved
-/// or the final file entry was replaced.
+/// Walks from `/` down to `parent` component-by-component via
+/// `openat(cur_fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`:
+/// - Verifies EVERY traversed strict ancestor directory for ownership (`euid` or `root`),
+///   non-untrusted-writability (`mode & 0o022 == 0` or sticky `0o1000`), and absence of
+///   write-granting extended ACLs (tolerating macOS DENY-only ACEs such as `/Users/<user>`).
+/// - Follows intermediate ancestor symlinks (e.g. macOS `/tmp -> private/tmp`, `/var -> private/var`)
+///   ONLY up to bounded depth 16 when BOTH the enclosing directory and symlink are owned by `root`
+///   or `euid` and the enclosing directory is protected, walking every symlink target component
+///   through the exact same ancestor checks.
+/// - ALWAYS rejects a symlink for the final `parent` directory component and strictly verifies the
+///   final parent directory via [`verify_parent_dir_safe_for_key_publication`].
+#[cfg(unix)]
+fn open_and_verify_parent_dir_for_key_publication(parent: &Path) -> Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+    use std::path::PathBuf;
+
+    // SAFETY: `geteuid()` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+
+    let abs_parent = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .with_context(|| {
+                format!(
+                    "failed to determine current working directory for PQ dual keypair parent {}",
+                    parent.display()
+                )
+            })?
+            .join(parent)
+    };
+
+    let mut queue = VecDeque::new();
+    push_keypair_walk_comps_back(&abs_parent, &mut queue);
+
+    let mut cur_file = open_root_verified_dir_fd_for_key_publication(euid, queue.is_empty())?;
+    let mut cur_path = PathBuf::from("/");
+    let mut symlinks_followed: usize = 0;
+
+    while let Some(comp) = queue.pop_front() {
+        let is_final = queue.is_empty();
+        match comp {
+            KeypairPathWalkComp::Parent => {
+                let next_path = cur_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                // SAFETY: `cur_file` is an open directory fd and `".."` is NUL-terminated.
+                let fd = unsafe {
+                    libc::openat(
+                        cur_file.as_raw_fd(),
+                        c"..".as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    )
+                };
+                if fd < 0 {
+                    return Err(io::Error::last_os_error()).with_context(|| {
+                        format!(
+                            "failed to open '..' from {} for PQ dual keypair publication",
+                            cur_path.display()
+                        )
+                    });
+                }
+                // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
+                let next_file = unsafe { std::fs::File::from_raw_fd(fd) };
+                if is_final {
+                    verify_parent_dir_safe_for_key_publication(&next_file, &next_path)?;
+                } else {
+                    verify_ancestor_dir_safe_for_key_publication(&next_file, &next_path, euid)?;
+                }
+                cur_file = next_file;
+                cur_path = next_path;
+            }
+            KeypairPathWalkComp::Normal(seg) => {
+                let c_name = CString::new(seg.as_bytes()).map_err(|_| {
+                    anyhow!(
+                        "PQ dual keypair parent directory component in {} contains an interior NUL byte",
+                        parent.display()
+                    )
+                })?;
+                let next_path = cur_path.join(&seg);
+                // SAFETY: `cur_file` is a verified open directory fd and `c_name` is NUL-terminated.
+                let fd = unsafe {
+                    libc::openat(
+                        cur_file.as_raw_fd(),
+                        c_name.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if fd >= 0 {
+                    // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
+                    let next_file = unsafe { std::fs::File::from_raw_fd(fd) };
+                    if is_final {
+                        verify_parent_dir_safe_for_key_publication(&next_file, &next_path)?;
+                    } else {
+                        verify_ancestor_dir_safe_for_key_publication(&next_file, &next_path, euid)?;
+                    }
+                    cur_file = next_file;
+                    cur_path = next_path;
+                    continue;
+                }
+
+                let open_err = io::Error::last_os_error();
+                if matches!(open_err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+                    && let Ok(st) = fstatat_nofollow_unix(cur_file.as_raw_fd(), &c_name)
+                    && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+                {
+                    if is_final {
+                        bail!(
+                            "refusing symlinked parent directory {} for PQ dual keypair publication",
+                            next_path.display()
+                        );
+                    }
+                    let cur_st = fstat_unix(cur_file.as_raw_fd()).with_context(|| {
+                        format!(
+                            "failed to fstat enclosing directory {} of ancestor symlink {}",
+                            cur_path.display(),
+                            next_path.display()
+                        )
+                    })?;
+                    let cur_mode = cur_st.st_mode & 0o7777;
+                    let cur_trusted = (cur_st.st_uid == 0 || cur_st.st_uid == euid)
+                        && ((cur_mode & 0o022 == 0) || (cur_mode & 0o1000 != 0));
+                    if !cur_trusted {
+                        bail!(
+                            "refusing ancestor symlink {} inside unprotected directory {} (uid={}, euid={euid}, mode={cur_mode:04o})",
+                            next_path.display(),
+                            cur_path.display(),
+                            cur_st.st_uid
+                        );
+                    }
+                    if st.st_uid != 0 && st.st_uid != euid {
+                        bail!(
+                            "refusing untrusted ancestor symlink {} owned by uid {} (expected euid {euid} or root)",
+                            next_path.display(),
+                            st.st_uid
+                        );
+                    }
+                    symlinks_followed += 1;
+                    if symlinks_followed > MAX_KEYPAIR_ANCESTOR_SYMLINKS {
+                        bail!(
+                            "too many ancestor symlinks (> {MAX_KEYPAIR_ANCESTOR_SYMLINKS}) while resolving PQ dual keypair parent directory {}",
+                            parent.display()
+                        );
+                    }
+                    let link_target =
+                        readlinkat_os_string_unix(cur_file.as_raw_fd(), &c_name, &next_path)?;
+                    let target_bytes = link_target.as_bytes();
+                    if target_bytes.is_empty() {
+                        bail!(
+                            "PQ dual keypair ancestor symlink {} has an empty target",
+                            next_path.display()
+                        );
+                    }
+                    push_keypair_walk_comps_front(Path::new(&link_target), &mut queue);
+                    if target_bytes[0] == b'/' {
+                        cur_file =
+                            open_root_verified_dir_fd_for_key_publication(euid, queue.is_empty())?;
+                        cur_path = PathBuf::from("/");
+                    }
+                    continue;
+                }
+
+                return Err(open_err).with_context(|| {
+                    format!(
+                        "failed to open {} directory {} for PQ dual keypair publication",
+                        if is_final { "parent" } else { "ancestor" },
+                        next_path.display()
+                    )
+                });
+            }
+        }
+    }
+
+    Ok(cur_file)
+}
+
+/// Re-verifies after durability barriers that `parent` STILL resolves through verified ancestors
+/// to the exact retained `parent_dir_file` `(dev, ino)` AND that `file_name` inside the freshly
+/// resolved parent directory STILL resolves (`fstatat(..., AT_SYMLINK_NOFOLLOW)`) to the exact
+/// STILL-OPEN `held_file` `(dev, ino)` with `st_nlink >= 1`, failing closed if any ancestor was
+/// redirected, the containing directory moved, or the final file entry was unlinked/replaced.
 #[cfg(unix)]
 fn verify_final_resolved_parent_and_file_inodes(
     parent_dir_file: &std::fs::File,
     parent: &Path,
-    expected_file: UnixInodeId,
+    held_file: &std::fs::File,
+    file_name: &std::ffi::CStr,
     path: &Path,
 ) -> Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::io::AsRawFd as _;
 
-    let retained_parent_meta = parent_dir_file.metadata().with_context(|| {
+    let retained_parent_st = fstat_unix(parent_dir_file.as_raw_fd()).with_context(|| {
         format!(
             "failed to fstat retained parent directory {} for PQ dual keypair verification",
             parent.display()
         )
     })?;
-    let resolved_parent_meta = std::fs::symlink_metadata(parent).with_context(|| {
+    let resolved_parent_dir = open_and_verify_parent_dir_for_key_publication(parent).with_context(
+        || {
+            format!(
+                "failed to re-verify final parent directory {} for PQ dual keypair verification",
+                parent.display()
+            )
+        },
+    )?;
+    let resolved_parent_st = fstat_unix(resolved_parent_dir.as_raw_fd()).with_context(|| {
         format!(
-            "failed to lstat final parent directory {} for PQ dual keypair verification",
+            "failed to fstat final parent directory {} for PQ dual keypair verification",
             parent.display()
         )
     })?;
-    if !resolved_parent_meta.file_type().is_dir()
-        || resolved_parent_meta.dev() != retained_parent_meta.dev()
-        || resolved_parent_meta.ino() != retained_parent_meta.ino()
+    if (resolved_parent_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        || resolved_parent_st.st_dev != retained_parent_st.st_dev
+        || resolved_parent_st.st_ino != retained_parent_st.st_ino
     {
         bail!(
             "PQ dual keypair parent directory {} moved or changed before completion (expected dev={} ino={}, resolved dev={} ino={}, is_dir={})",
             parent.display(),
-            retained_parent_meta.dev(),
-            retained_parent_meta.ino(),
-            resolved_parent_meta.dev(),
-            resolved_parent_meta.ino(),
-            resolved_parent_meta.file_type().is_dir()
+            retained_parent_st.st_dev,
+            retained_parent_st.st_ino,
+            resolved_parent_st.st_dev,
+            resolved_parent_st.st_ino,
+            (resolved_parent_st.st_mode & libc::S_IFMT) == libc::S_IFDIR
         );
     }
 
-    let resolved_file_meta = std::fs::symlink_metadata(path).with_context(|| {
+    let held_file_st = fstat_unix(held_file.as_raw_fd()).with_context(|| {
         format!(
-            "failed to lstat final PQ dual keypair path {} for verification",
+            "failed to fstat held PQ dual keypair descriptor {} for verification",
             path.display()
         )
     })?;
-    if !resolved_file_meta.file_type().is_file()
-        || resolved_file_meta.dev() != expected_file.dev
-        || resolved_file_meta.ino() != expected_file.ino
+    let resolved_file_st =
+        fstatat_nofollow_unix(resolved_parent_dir.as_raw_fd(), file_name).with_context(|| {
+            format!(
+                "failed to fstatat final PQ dual keypair path {} for verification",
+                path.display()
+            )
+        })?;
+    if (held_file_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || (resolved_file_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || resolved_file_st.st_dev != held_file_st.st_dev
+        || resolved_file_st.st_ino != held_file_st.st_ino
+        || held_file_st.st_nlink < 1
     {
         bail!(
-            "PQ dual keypair final path {} no longer resolves to expected inode (expected dev={} ino={}, resolved dev={} ino={}, is_file={})",
+            "PQ dual keypair final path {} no longer resolves to expected inode (expected dev={} ino={} nlink={}, resolved dev={} ino={}, is_file={})",
             path.display(),
-            expected_file.dev,
-            expected_file.ino,
-            resolved_file_meta.dev(),
-            resolved_file_meta.ino(),
-            resolved_file_meta.file_type().is_file()
+            held_file_st.st_dev,
+            held_file_st.st_ino,
+            held_file_st.st_nlink,
+            resolved_file_st.st_dev,
+            resolved_file_st.st_ino,
+            (resolved_file_st.st_mode & libc::S_IFMT) == libc::S_IFREG
         );
     }
 
@@ -3005,7 +3672,7 @@ fn verify_final_resolved_parent_and_file_inodes(
 fn load_existing_keypair_from_file(
     file: std::fs::File,
     path: &Path,
-) -> Result<(PqDualKeypair, UnixInodeId)> {
+) -> Result<(PqDualKeypair, std::fs::File)> {
     use std::os::unix::fs::MetadataExt as _;
     use std::os::unix::io::AsRawFd as _;
 
@@ -3042,14 +3709,12 @@ fn load_existing_keypair_from_file(
             path.display()
         );
     }
-    let file_id = UnixInodeId {
-        dev: meta.dev(),
-        ino: meta.ino(),
-    };
 
-    let bytes = read_bounded_keypair_bytes(file, path)?;
+    // Read through `&file` so the validated keyfile descriptor stays open until final inode
+    // verification completes (making inode-number reuse impossible while held).
+    let bytes = read_bounded_keypair_bytes(&file, path)?;
     let kp = parse_keypair_json_no_escapes(bytes.as_slice(), path)?;
-    Ok((kp, file_id))
+    Ok((kp, file))
 }
 
 #[cfg(unix)]
@@ -3059,9 +3724,16 @@ fn load_existing_keypair(path: &Path) -> Result<PqDualKeypair> {
 
     let (parent, dst_name_cstr) = split_keypair_parent_and_name(path)?;
     let parent_dir_file = open_and_verify_parent_dir_for_key_publication(parent)?;
-    let (kp, loaded_id) =
+    let (kp, held_file) =
         load_existing_keypair_at(parent_dir_file.as_raw_fd(), &dst_name_cstr, path)?;
-    verify_final_resolved_parent_and_file_inodes(&parent_dir_file, parent, loaded_id, path)?;
+    verify_final_resolved_parent_and_file_inodes(
+        &parent_dir_file,
+        parent,
+        &held_file,
+        &dst_name_cstr,
+        path,
+    )?;
+    drop(held_file);
     Ok(kp)
 }
 
@@ -3070,7 +3742,7 @@ fn load_existing_keypair_at(
     dirfd: std::os::unix::io::RawFd,
     name: &std::ffi::CStr,
     path: &Path,
-) -> Result<(PqDualKeypair, UnixInodeId)> {
+) -> Result<(PqDualKeypair, std::fs::File)> {
     use std::os::unix::io::FromRawFd as _;
 
     let lst = fstatat_nofollow_unix(dirfd, name)
@@ -3339,7 +4011,6 @@ impl PqDualKeypair {
         D: FnOnce(&std::fs::File, &Path) -> Result<()>,
     {
         use std::ffi::{CStr, CString};
-        use std::os::unix::fs::MetadataExt as _;
         use std::os::unix::io::{AsRawFd as _, FromRawFd as _, RawFd};
 
         let (parent, dst_name_cstr) = split_keypair_parent_and_name(path)?;
@@ -3353,10 +4024,10 @@ impl PqDualKeypair {
                     );
                 }
                 // Validate and retain the containing parent directory fd (ownership, mode/sticky,
-                // and absence of extended/default ACLs) before loading relative to `dirfd` so a
-                // group/world-writable non-sticky parent cannot swap two service-owned key files.
+                // ancestor chain, and absence of extended/default ACLs) before loading relative to
+                // `dirfd` so a writable ancestor or parent cannot swap two service-owned key files.
                 let parent_dir_file = open_and_verify_parent_dir_for_key_publication(parent)?;
-                let (kp, loaded_id) = load_existing_keypair_at(
+                let (kp, held_file) = load_existing_keypair_at(
                     parent_dir_file.as_raw_fd(),
                     &dst_name_cstr,
                     path,
@@ -3364,7 +4035,8 @@ impl PqDualKeypair {
                 // [R10-C-M4] Establish ancestor-directory durability barriers AND sync the
                 // retained containing directory before returning a concurrently published identity
                 // (a concurrent creator may have created ancestors and linked `path` before
-                // finishing its own ancestor/parent fsync barriers).
+                // finishing its own ancestor/parent fsync barriers), keeping `held_file` open
+                // through final inode verification so inode-number reuse is impossible.
                 dir_durable_fn(parent).with_context(|| {
                     format!(
                         "failed to durably sync parent directory chain {} for PQ dual keypair",
@@ -3375,9 +4047,11 @@ impl PqDualKeypair {
                 verify_final_resolved_parent_and_file_inodes(
                     &parent_dir_file,
                     parent,
-                    loaded_id,
+                    &held_file,
+                    &dst_name_cstr,
                     path,
                 )?;
+                drop(held_file);
                 return Ok(kp);
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -3577,11 +4251,11 @@ impl PqDualKeypair {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 drop(file);
                 cleanup.unlink_with(unlink_fn)?;
-                let (kp, loaded_id) = load_existing_keypair_at(dirfd, &dst_name_cstr, path)?;
+                let (kp, held_file) = load_existing_keypair_at(dirfd, &dst_name_cstr, path)?;
                 // [R10-C-M4] Re-establish ancestor-directory durability barriers and sync the
                 // retained parent directory fd before returning the winning creator's keypair so
                 // newly created ancestors, the published hard link, and our temp-file unlink are
-                // all durable on disk.
+                // all durable on disk, keeping `held_file` open through final inode verification.
                 dir_durable_fn(parent).with_context(|| {
                     format!(
                         "failed to durably sync parent directory chain {} for PQ dual keypair",
@@ -3592,9 +4266,11 @@ impl PqDualKeypair {
                 verify_final_resolved_parent_and_file_inodes(
                     &parent_dir_file,
                     parent,
-                    loaded_id,
+                    &held_file,
+                    &dst_name_cstr,
                     path,
                 )?;
+                drop(held_file);
                 return Ok(kp);
             }
             Err(e) if e.kind() == io::ErrorKind::Unsupported => {
@@ -3644,28 +4320,9 @@ impl PqDualKeypair {
             );
             return Err(cleanup.fail_with_cleanup(unlink_fn, mismatch_err));
         }
-        let published_file_id = {
-            let meta = match file.metadata() {
-                Ok(m) => m,
-                Err(e) => {
-                    drop(file);
-                    let stat_err = anyhow::Error::from(e).context(format!(
-                        "failed to fstat published PQ dual keypair file {}",
-                        path.display()
-                    ));
-                    return Err(cleanup.fail_with_cleanup(unlink_fn, stat_err));
-                }
-            };
-            UnixInodeId {
-                dev: meta.dev(),
-                ino: meta.ino(),
-            }
-        };
-        drop(file);
-
-        // [R10-C-M4] Explicitly unlink temp path (propagating non-NotFound errors) before
-        // re-establishing ancestor-directory durability barriers and fsyncing the retained
-        // containing parent directory descriptor.
+        // [R10-C-M4] Keep `file` open across temp unlink, ancestor-directory durability barriers,
+        // parent-directory fsync, AND final inode verification so concurrent unlink/rotation can
+        // never reuse the published inode number before verification completes.
         cleanup.unlink_with(unlink_fn)?;
         dir_durable_fn(parent).with_context(|| {
             format!(
@@ -3677,9 +4334,11 @@ impl PqDualKeypair {
         verify_final_resolved_parent_and_file_inodes(
             &parent_dir_file,
             parent,
-            published_file_id,
+            &file,
+            &dst_name_cstr,
             path,
         )?;
+        drop(file);
 
         Ok(kp)
     }
@@ -8088,5 +8747,527 @@ mod tests {
         let encoded = bincode::serialize(&kp).unwrap();
         let decoded: PqDualKeypair = bincode::deserialize(&encoded).unwrap();
         assert_eq!(decoded.verifying_key(), kp.verifying_key());
+    }
+
+    #[test]
+    fn linux_network_fs_and_posix_acl_classifiers_fail_closed() {
+        // [H1] Reject NFS, CIFS, SMB2, and SMB superblock magic numbers (including 32-bit sign-
+        // extended forms) while permitting standard local Linux filesystems.
+        assert_eq!(linux_unvalidatable_network_fs_name(0x0000_6969), Some("NFS"));
+        assert_eq!(
+            linux_unvalidatable_network_fs_name(0xFF53_4D42),
+            Some("CIFS")
+        );
+        assert_eq!(
+            linux_unvalidatable_network_fs_name(0xFFFF_FFFF_FF53_4D42),
+            Some("CIFS")
+        );
+        assert_eq!(
+            linux_unvalidatable_network_fs_name(0xFE53_4D42),
+            Some("SMB2")
+        );
+        assert_eq!(
+            linux_unvalidatable_network_fs_name(0xFFFF_FFFF_FE53_4D42),
+            Some("SMB2")
+        );
+        assert_eq!(linux_unvalidatable_network_fs_name(0x0000_517B), Some("SMB"));
+        assert_eq!(linux_unvalidatable_network_fs_name(0x0000_EF53), None); // ext4
+        assert_eq!(linux_unvalidatable_network_fs_name(0x0102_1994), None); // tmpfs
+        assert_eq!(linux_unvalidatable_network_fs_name(0x5846_5342), None); // xfs
+        assert_eq!(linux_unvalidatable_network_fs_name(0x9123_683E), None); // btrfs
+
+        // Helper to encode Linux `posix_acl_xattr_header` + entries in native endian.
+        fn encode_posix_acl(version: u32, entries: &[(u16, u16, u32)]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(4 + entries.len() * 8);
+            out.extend_from_slice(&version.to_ne_bytes());
+            for &(tag, perm, id) in entries {
+                out.extend_from_slice(&tag.to_ne_bytes());
+                out.extend_from_slice(&perm.to_ne_bytes());
+                out.extend_from_slice(&id.to_ne_bytes());
+            }
+            out
+        }
+
+        const ACL_USER_OBJ: u16 = 0x01;
+        const ACL_USER: u16 = 0x02;
+        const ACL_GROUP_OBJ: u16 = 0x04;
+        const ACL_GROUP: u16 = 0x08;
+        const ACL_MASK: u16 = 0x10;
+        const ACL_OTHER: u16 = 0x20;
+
+        // Read/exec-only non-owner ACL entries on an ancestor are safe.
+        let safe_ro = encode_posix_acl(
+            2,
+            &[
+                (ACL_USER_OBJ, 0o7, u32::MAX),
+                (ACL_USER, 0o5, 1001),
+                (ACL_GROUP_OBJ, 0o5, u32::MAX),
+                (ACL_MASK, 0o5, u32::MAX),
+                (ACL_OTHER, 0o5, u32::MAX),
+            ],
+        );
+        assert!(!linux_posix_acl_grants_non_owner_write(&safe_ro));
+
+        // Write bit masked off by `ACL_MASK = r-x` is not effective write.
+        let masked_write = encode_posix_acl(
+            2,
+            &[
+                (ACL_USER_OBJ, 0o7, u32::MAX),
+                (ACL_USER, 0o7, 1001),
+                (ACL_MASK, 0o5, u32::MAX),
+                (ACL_OTHER, 0o0, u32::MAX),
+            ],
+        );
+        assert!(!linux_posix_acl_grants_non_owner_write(&masked_write));
+
+        // Effective write granted to named user, group, or other MUST fail closed.
+        let unsafe_user_write = encode_posix_acl(
+            2,
+            &[
+                (ACL_USER_OBJ, 0o7, u32::MAX),
+                (ACL_USER, 0o7, 1001),
+                (ACL_MASK, 0o7, u32::MAX),
+                (ACL_OTHER, 0o5, u32::MAX),
+            ],
+        );
+        assert!(linux_posix_acl_grants_non_owner_write(&unsafe_user_write));
+
+        let unsafe_group_write = encode_posix_acl(
+            2,
+            &[
+                (ACL_USER_OBJ, 0o7, u32::MAX),
+                (ACL_GROUP, 0o6, 42),
+                (ACL_MASK, 0o6, u32::MAX),
+                (ACL_OTHER, 0o0, u32::MAX),
+            ],
+        );
+        assert!(linux_posix_acl_grants_non_owner_write(&unsafe_group_write));
+
+        let unsafe_other_write = encode_posix_acl(
+            2,
+            &[
+                (ACL_USER_OBJ, 0o7, u32::MAX),
+                (ACL_GROUP_OBJ, 0o5, u32::MAX),
+                (ACL_OTHER, 0o7, u32::MAX),
+            ],
+        );
+        assert!(linux_posix_acl_grants_non_owner_write(&unsafe_other_write));
+
+        // Malformed payload, wrong version, and unknown tag all fail closed.
+        assert!(linux_posix_acl_grants_non_owner_write(&[]));
+        assert!(linux_posix_acl_grants_non_owner_write(&[2, 0, 0, 0, 1, 2]));
+        assert!(linux_posix_acl_grants_non_owner_write(&encode_posix_acl(
+            99,
+            &[(ACL_USER_OBJ, 0o7, u32::MAX)]
+        )));
+        assert!(linux_posix_acl_grants_non_owner_write(&encode_posix_acl(
+            2,
+            &[(0x99, 0o0, 0)]
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pq_dual_keypair_walks_and_verifies_every_ancestor_component() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut uniq = [0u8; 8];
+        SystemRandom::new().fill(&mut uniq).unwrap();
+        let tag = hex::encode(uniq);
+
+        // 1. Live macOS/Unix check: BOTH `$TMPDIR` (`/var/folders/...`) and `/tmp/<subdir>`
+        //    traverse root-owned OS symlinks (`/var -> private/var`, `/tmp -> private/tmp`) and
+        //    MUST pass full root-anchored ancestor verification.
+        let tmp_sub = Path::new("/tmp").join(format!("noldor-anc-tmp-{tag}"));
+        std::fs::create_dir(&tmp_sub).unwrap();
+        std::fs::set_permissions(&tmp_sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let tmp_key = tmp_sub.join("key.json");
+        let kp_tmp = PqDualKeypair::load_or_create(&tmp_key)
+            .expect("/tmp/<subdir> must succeed through trusted root symlink /tmp -> private/tmp");
+        assert_eq!(
+            load_existing_keypair(&tmp_key).unwrap().verifying_key(),
+            kp_tmp.verifying_key()
+        );
+        let _ = std::fs::remove_dir_all(&tmp_sub);
+
+        let base = std::env::temp_dir().join(format!("noldor-anc-walk-{tag}"));
+        let ancestor = base.join("ancestor");
+        let leaf = ancestor.join("leaf-0700");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let key_path = leaf.join("identity.json");
+        let created = PqDualKeypair::load_or_create(&key_path).unwrap();
+
+        // 2. Group-writable (`0o775`) and world-writable non-sticky (`0o777`) STRICT ANCESTOR above
+        //    a strict `0o700` parent dir MUST be rejected on BOTH load and create paths.
+        for bad_mode in [0o775u32, 0o777u32] {
+            std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+            let err_load = load_existing_keypair(&key_path).unwrap_err();
+            assert!(
+                format!("{err_load:#}").contains("unsafe ancestor directory"),
+                "load_existing_keypair must reject {bad_mode:04o} ancestor, got: {err_load:#}"
+            );
+            let err_loc = PqDualKeypair::load_or_create(&key_path).unwrap_err();
+            assert!(
+                format!("{err_loc:#}").contains("unsafe ancestor directory"),
+                "load_or_create existing path must reject {bad_mode:04o} ancestor, got: {err_loc:#}"
+            );
+            let fresh_key = leaf.join(format!("fresh-{bad_mode:o}.json"));
+            let err_create = PqDualKeypair::load_or_create(&fresh_key).unwrap_err();
+            assert!(
+                format!("{err_create:#}").contains("unsafe ancestor directory"),
+                "load_or_create create path must reject {bad_mode:04o} ancestor, got: {err_create:#}"
+            );
+            assert!(!fresh_key.exists());
+        }
+
+        // 3. Sticky owned ancestor (`0o1777`) protects child directory entries and succeeds.
+        std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert_eq!(
+            load_existing_keypair(&key_path).unwrap().verifying_key(),
+            created.verifying_key()
+        );
+        std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 4. Intermediate ancestor symlink owned by `euid` inside a protected dir:
+        //    - pointing to a safe dir SUCCEEDS;
+        //    - pointing through an unsafe `0o777` dir FAILS CLOSED;
+        //    - symlink loop exceeding depth 16 FAILS CLOSED;
+        //    - final parent symlink (even with trailing `/.`) ALWAYS FAILS CLOSED.
+        let safe_link = base.join("safe-anc-link");
+        std::os::unix::fs::symlink(&ancestor, &safe_link).unwrap();
+        assert_eq!(
+            load_existing_keypair(&safe_link.join("leaf-0700").join("identity.json"))
+                .unwrap()
+                .verifying_key(),
+            created.verifying_key()
+        );
+
+        let evil_parent = base.join("evil-777");
+        let evil_leaf = evil_parent.join("leaf");
+        std::fs::create_dir_all(&evil_leaf).unwrap();
+        std::fs::set_permissions(&evil_leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&evil_parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let link_to_evil = base.join("link-to-evil");
+        std::os::unix::fs::symlink(&evil_parent, &link_to_evil).unwrap();
+        let err_evil_link =
+            open_and_verify_parent_dir_for_key_publication(&link_to_evil.join("leaf")).unwrap_err();
+        assert!(
+            format!("{err_evil_link:#}").contains("unsafe ancestor directory"),
+            "symlink target traversing 0o777 ancestor must fail closed, got: {err_evil_link:#}"
+        );
+
+        let loop_a = base.join("loop-a");
+        let loop_b = base.join("loop-b");
+        std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+        std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+        let err_loop =
+            open_and_verify_parent_dir_for_key_publication(&loop_a.join("leaf")).unwrap_err();
+        assert!(
+            format!("{err_loop:#}").contains("too many ancestor symlinks"),
+            "ancestor symlink loop must fail closed at bounded depth 16, got: {err_loop:#}"
+        );
+
+        let final_sym = base.join("final-sym");
+        std::os::unix::fs::symlink(&leaf, &final_sym).unwrap();
+        assert!(open_and_verify_parent_dir_for_key_publication(&final_sym).is_err());
+        assert!(open_and_verify_parent_dir_for_key_publication(&final_sym.join(".")).is_err());
+
+        // 5. macOS-specific ancestor ACL checks:
+        //    - `everyone deny delete` (standard on `/Users/<user>`) is ALLOWED on strict ancestor
+        //      but REJECTED on the final parent directory;
+        //    - `everyone allow read` is ALLOWED on strict ancestor;
+        //    - `everyone allow add_subdirectory` / `delete_child` is REJECTED on strict ancestor!
+        #[cfg(target_os = "macos")]
+        {
+            let probe_status = std::process::Command::new("/bin/chmod")
+                .args(["+a", "everyone deny delete"])
+                .arg(&ancestor)
+                .status()
+                .expect("invoke /bin/chmod +a deny delete");
+            if probe_status.success() {
+                open_and_verify_parent_dir_for_key_publication(&leaf)
+                    .expect("strict ancestor with pure DENY ACE (like /Users/<user>) must pass");
+                assert!(
+                    open_and_verify_parent_dir_for_key_publication(&ancestor).is_err(),
+                    "final parent dir itself must still reject even DENY extended ACL"
+                );
+                assert!(
+                    std::process::Command::new("/bin/chmod")
+                        .args(["-N"])
+                        .arg(&ancestor)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+
+                // Read-only ALLOW ACE on ancestor is tolerated.
+                assert!(
+                    std::process::Command::new("/bin/chmod")
+                        .args(["+a", "everyone allow read"])
+                        .arg(&ancestor)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                open_and_verify_parent_dir_for_key_publication(&leaf)
+                    .expect("strict ancestor with read-only ALLOW ACE must pass");
+                assert!(
+                    std::process::Command::new("/bin/chmod")
+                        .args(["-N"])
+                        .arg(&ancestor)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+
+                // Write-granting ALLOW ACE on ancestor MUST be rejected!
+                assert!(
+                    std::process::Command::new("/bin/chmod")
+                        .args(["+a", "everyone allow add_subdirectory,delete_child"])
+                        .arg(&ancestor)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                let err_anc_acl =
+                    open_and_verify_parent_dir_for_key_publication(&leaf).unwrap_err();
+                assert!(
+                    format!("{err_anc_acl:#}").contains("write-granting extended macOS ACL"),
+                    "ancestor with write-granting ALLOW ACL must fail closed, got: {err_anc_acl:#}"
+                );
+                assert!(load_existing_keypair(&key_path).is_err());
+                assert!(PqDualKeypair::load_or_create(&key_path).is_err());
+                assert!(
+                    std::process::Command::new("/bin/chmod")
+                        .args(["-N"])
+                        .arg(&ancestor)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pq_dual_keypair_retains_keyfile_fd_through_final_inode_verification() {
+        use std::ffi::CString;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        fn process_holds_open_fd_for_inode(target_dev: u64, target_ino: u64) -> bool {
+            let fd_dir = if Path::new("/dev/fd").is_dir() {
+                Path::new("/dev/fd")
+            } else {
+                Path::new("/proc/self/fd")
+            };
+            let Ok(entries) = std::fs::read_dir(fd_dir) else {
+                return false;
+            };
+            for entry in entries.flatten() {
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                let Ok(fd) = name.parse::<libc::c_int>() else {
+                    continue;
+                };
+                if let Ok(st) = fstat_unix(fd)
+                    && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                    && st.st_dev as u64 == target_dev
+                    && st.st_ino as u64 == target_ino
+                {
+                    return true;
+                }
+            }
+            false
+        }
+
+        let mut uniq = [0u8; 8];
+        SystemRandom::new().fill(&mut uniq).unwrap();
+        let base = std::env::temp_dir().join(format!("noldor-held-fd-{}", hex::encode(uniq)));
+        let dir = base.join("keys");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 1. Creator-win path: keyfile fd MUST remain open across `dir_sync_fn` (after temp unlink).
+        let creator_key = dir.join("creator.json");
+        let creator_key_check = creator_key.clone();
+        let saw_open_creator = std::cell::Cell::new(false);
+        let kp_creator = PqDualKeypair::load_or_create_with_dir_and_io_hooks(
+            &creator_key,
+            crate::summary::create_dir_all_private_durable,
+            |kp, f| kp.write_pretty_to(f),
+            |f| f.sync_all(),
+            |src, dst| std::fs::hard_link(src, dst),
+            |tmp| std::fs::remove_file(tmp),
+            |parent| {
+                let meta = std::fs::symlink_metadata(&creator_key_check).unwrap();
+                saw_open_creator.set(process_holds_open_fd_for_inode(meta.dev(), meta.ino()));
+                sync_parent_dir_unix(parent)
+            },
+        )
+        .unwrap();
+        assert!(
+            saw_open_creator.get(),
+            "creator-win path must hold validated keyfile fd open across dir_sync_fn"
+        );
+
+        // 2. Existing-file path: keyfile fd MUST remain open across `dir_sync_fn`.
+        let saw_open_existing = std::cell::Cell::new(false);
+        let creator_key_check2 = creator_key.clone();
+        let kp_existing = PqDualKeypair::load_or_create_with_dir_and_io_hooks(
+            &creator_key,
+            crate::summary::create_dir_all_private_durable,
+            |_kp, _f| panic!("existing path must not write"),
+            |_f| panic!("existing path must not sync file"),
+            |_s, _d| panic!("existing path must not link"),
+            |_t| panic!("existing path must not unlink"),
+            |parent| {
+                let meta = std::fs::symlink_metadata(&creator_key_check2).unwrap();
+                saw_open_existing.set(process_holds_open_fd_for_inode(meta.dev(), meta.ino()));
+                sync_parent_dir_unix(parent)
+            },
+        )
+        .unwrap();
+        assert_eq!(kp_existing.verifying_key(), kp_creator.verifying_key());
+        assert!(
+            saw_open_existing.get(),
+            "existing-file path must hold validated keyfile fd open across dir_sync_fn"
+        );
+
+        // 3. `AlreadyExists` race-loser path: loaded winning keyfile fd MUST remain open across `dir_sync_fn`.
+        let race_key = dir.join("race.json");
+        let race_key_check = race_key.clone();
+        let saw_open_race = std::cell::Cell::new(false);
+        let kp_race = PqDualKeypair::load_or_create_with_dir_and_io_hooks(
+            &race_key,
+            crate::summary::create_dir_all_private_durable,
+            |kp, f| kp.write_pretty_to(f),
+            |f| f.sync_all(),
+            |_src, dst| {
+                std::fs::hard_link(&creator_key, dst)?;
+                Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "simulated concurrent winner",
+                ))
+            },
+            |tmp| std::fs::remove_file(tmp),
+            |parent| {
+                let meta = std::fs::symlink_metadata(&race_key_check).unwrap();
+                saw_open_race.set(process_holds_open_fd_for_inode(meta.dev(), meta.ino()));
+                sync_parent_dir_unix(parent)
+            },
+        )
+        .unwrap();
+        assert_eq!(kp_race.verifying_key(), kp_creator.verifying_key());
+        assert!(
+            saw_open_race.get(),
+            "AlreadyExists race-loser path must hold validated keyfile fd open across dir_sync_fn"
+        );
+
+        // 4. Direct check on `verify_final_resolved_parent_and_file_inodes`: while `held_file` is
+        //    kept open, unlinking and recreating `creator.json` MUST fail closed (cannot match
+        //    inode AND `st_nlink == 0`), and making an ancestor `0o777` before final verification
+        //    also fails closed.
+        let parent_fd = open_and_verify_parent_dir_for_key_publication(&dir).unwrap();
+        let held_file = std::fs::File::open(&creator_key).unwrap();
+        let fname = CString::new("creator.json").unwrap();
+        verify_final_resolved_parent_and_file_inodes(
+            &parent_fd,
+            &dir,
+            &held_file,
+            &fname,
+            &creator_key,
+        )
+        .expect("matching retained parent and held keyfile must pass final verification");
+
+        // Making ancestor `base` world-writable before final verification MUST fail closed.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err_anc = verify_final_resolved_parent_and_file_inodes(
+            &parent_fd,
+            &dir,
+            &held_file,
+            &fname,
+            &creator_key,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err_anc:#}").contains("unsafe ancestor directory"),
+            "final verification must re-walk ancestors, got: {err_anc:#}"
+        );
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Unlinking & recreating while `held_file` stays open MUST fail closed.
+        std::fs::remove_file(&creator_key).unwrap();
+        std::fs::remove_file(&race_key).unwrap();
+        std::fs::write(&creator_key, b"{}").unwrap();
+        let err_unlinked = verify_final_resolved_parent_and_file_inodes(
+            &parent_fd,
+            &dir,
+            &held_file,
+            &fname,
+            &creator_key,
+        )
+        .unwrap_err();
+        assert!(
+            err_unlinked
+                .to_string()
+                .contains("no longer resolves to expected inode"),
+            "unlinked+recreated file must fail closed while held fd stays open, got: {err_unlinked}"
+        );
+        drop(held_file);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pq_dual_keypair_public_key_slots_deserialize_into_zeroizing_strings() {
+        // [L6] Compile-time proof that BOTH public-key slots on `PqDualKeypairRepr` are
+        // `ZeroizingString` (satisfying `ZeroizeOnDrop`) from deserialization onward.
+        fn assert_zeroizing_slot(_slot: &ZeroizingString) {}
+
+        let kp = PqDualKeypair::generate().unwrap();
+        let json = kp.to_pretty_json_zeroizing().unwrap();
+        let repr: PqDualKeypairRepr = serde_json::from_slice(&json).unwrap();
+        assert_zeroizing_slot(&repr.mldsa87_sk_hex);
+        assert_zeroizing_slot(&repr.mldsa87_pk_hex);
+        assert_zeroizing_slot(&repr.slhdsa_sha2_256f_sk_hex);
+        assert_zeroizing_slot(&repr.slhdsa_sha2_256f_pk_hex);
+
+        // Misplaced private-key hex in either public-key field with a missing required field MUST
+        // deserialize into `ZeroizingString` (wiped immediately on unwind/drop) and fail cleanly
+        // without leaking the sentinel secret into errors.
+        let sentinel_secret =
+            "deadbeefcafebabe00112233445566778899aabbccddeeff0123456789abcdef";
+        for malformed in [
+            format!(r#"{{"version":1,"mldsa87_pk_hex":"{sentinel_secret}"}}"#),
+            format!(r#"{{"version":1,"slhdsa_sha2_256f_pk_hex":"{sentinel_secret}"}}"#),
+            format!(
+                r#"{{"version":1,"mldsa87_pk_hex":"{sentinel_secret}","slhdsa_sha2_256f_pk_hex":"{sentinel_secret}"}}"#
+            ),
+        ] {
+            let err_repr = serde_json::from_str::<PqDualKeypairRepr>(&malformed)
+                .err()
+                .expect("missing required fields must fail PqDualKeypairRepr deserialize");
+            assert!(!err_repr.to_string().contains(sentinel_secret));
+            let err_parse = parse_keypair_json_no_escapes(
+                malformed.as_bytes(),
+                Path::new("misplaced-pk.json"),
+            )
+            .unwrap_err();
+            assert!(!format!("{err_parse:?}").contains(sentinel_secret));
+        }
+
+        // Truncated bincode sequence (`visit_seq`) after parsing `mldsa87_pk_hex` also fails cleanly.
+        let encoded = bincode::serialize(&kp).unwrap();
+        let truncated = &encoded[..encoded.len() / 2];
+        assert!(bincode::deserialize::<PqDualKeypairRepr>(truncated).is_err());
     }
 }

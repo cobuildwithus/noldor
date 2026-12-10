@@ -7,9 +7,9 @@ use deadpool_postgres::{
 use rustls::{ClientConfig, RootCertStore};
 use sha2::{Digest, Sha384};
 use std::{fmt, fs::File, io::BufReader, path::PathBuf, time::Duration};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 use tokio_postgres::{
-    Row,
+    Row, Transaction,
     config::SslMode,
     types::{ToSql, Type},
 };
@@ -109,43 +109,44 @@ impl PostgresNullifierConfig {
 }
 
 const SCHEMA: &str = r#"
-SELECT pg_advisory_xact_lock(hashtext('noldor_nullifier_schema_v1'));
-CREATE TABLE IF NOT EXISTS noldor_epochs (
+SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('noldor_nullifier_schema_v1'));
+CREATE TABLE IF NOT EXISTS public.noldor_epochs (
     epoch TEXT COLLATE "C" PRIMARY KEY,
-    domain_id BYTEA NOT NULL UNIQUE CHECK (octet_length(domain_id) = 48),
+    domain_id BYTEA NOT NULL UNIQUE CHECK (pg_catalog.octet_length(domain_id) = 48),
     max_account_tasks INTEGER NOT NULL CHECK (max_account_tasks > 0),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now()
 );
-CREATE TABLE IF NOT EXISTS noldor_nullifiers (
-    domain_id BYTEA NOT NULL REFERENCES noldor_epochs(domain_id),
+CREATE TABLE IF NOT EXISTS public.noldor_nullifiers (
+    domain_id BYTEA NOT NULL REFERENCES public.noldor_epochs(domain_id),
     task_id TEXT COLLATE "C" NOT NULL,
-    account_nullifier BYTEA NOT NULL CHECK (octet_length(account_nullifier) = 48),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    account_nullifier BYTEA NOT NULL CHECK (pg_catalog.octet_length(account_nullifier) = 48),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
     PRIMARY KEY (domain_id, task_id, account_nullifier)
 );
-CREATE TABLE IF NOT EXISTS noldor_account_quotas (
-    domain_id BYTEA NOT NULL REFERENCES noldor_epochs(domain_id),
-    account_quota_key BYTEA NOT NULL CHECK (octet_length(account_quota_key) = 48),
+CREATE TABLE IF NOT EXISTS public.noldor_account_quotas (
+    domain_id BYTEA NOT NULL REFERENCES public.noldor_epochs(domain_id),
+    account_quota_key BYTEA NOT NULL CHECK (pg_catalog.octet_length(account_quota_key) = 48),
     task_count INTEGER NOT NULL CHECK (task_count > 0),
     PRIMARY KEY (domain_id, account_quota_key)
 );
-CREATE OR REPLACE FUNCTION noldor_check_and_record(
+CREATE OR REPLACE FUNCTION public.noldor_check_and_record(
     p_domain_id BYTEA, p_task_id TEXT, p_nullifier BYTEA, p_quota_key BYTEA, p_max_tasks INTEGER
-) RETURNS TEXT LANGUAGE plpgsql AS $$
+) RETURNS TEXT LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
 DECLARE
     v_inserted INTEGER;
     v_count INTEGER;
 BEGIN
-    INSERT INTO noldor_nullifiers (domain_id, task_id, account_nullifier)
+    INSERT INTO public.noldor_nullifiers (domain_id, task_id, account_nullifier)
         VALUES (p_domain_id, p_task_id, p_nullifier)
-        ON CONFLICT DO NOTHING RETURNING 1 INTO v_inserted;
+        ON CONFLICT (domain_id, task_id, account_nullifier) DO NOTHING
+        RETURNING 1 INTO v_inserted;
     IF v_inserted IS NULL THEN RETURN 'duplicate'; END IF;
     IF p_quota_key IS NOT NULL THEN
-        INSERT INTO noldor_account_quotas (domain_id, account_quota_key, task_count)
+        INSERT INTO public.noldor_account_quotas AS q (domain_id, account_quota_key, task_count)
             VALUES (p_domain_id, p_quota_key, 1)
             ON CONFLICT (domain_id, account_quota_key) DO UPDATE
-                SET task_count = noldor_account_quotas.task_count + 1
-                WHERE noldor_account_quotas.task_count < p_max_tasks
+                SET task_count = q.task_count + 1
+                WHERE q.task_count < p_max_tasks
             RETURNING task_count INTO v_count;
         IF v_count IS NULL THEN
             RAISE EXCEPTION 'NOLDOR_QUOTA_EXCEEDED' USING ERRCODE = 'P0001';
@@ -156,6 +157,45 @@ END;
 $$;
 "#;
 
+const VERIFY_UNIQUE_INDEX_SQL: &str = r#"
+SELECT EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_class t
+    JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+    JOIN pg_catalog.pg_index i ON i.indrelid = t.oid
+    WHERE n.nspname = 'public'
+      AND t.relname = $1
+      AND t.relkind IN ('r', 'p')
+      AND i.indisunique
+      AND i.indisvalid
+      AND i.indisready
+      AND i.indpred IS NULL
+      AND i.indexprs IS NULL
+      AND i.indnkeyatts = pg_catalog.array_length($2::text[], 1)
+      AND (
+          SELECT pg_catalog.array_agg(a.attname::text ORDER BY a.attname::text COLLATE "C")
+          FROM pg_catalog.unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+          JOIN pg_catalog.pg_attribute a
+            ON a.attrelid = t.oid
+           AND a.attnum = k.attnum
+           AND NOT a.attisdropped
+          WHERE k.ord <= i.indnkeyatts
+            AND k.attnum > 0
+            AND a.attnotnull
+      ) = $2::text[]
+)
+"#;
+
+const UPSERT_EPOCH_SQL: &str = "INSERT INTO public.noldor_epochs (epoch, domain_id, max_account_tasks) \
+     VALUES ($1, $2, $3) ON CONFLICT (epoch) DO NOTHING";
+const SELECT_EPOCH_SQL: &str =
+    "SELECT domain_id, max_account_tasks FROM public.noldor_epochs WHERE epoch = $1";
+const CHECK_AND_RECORD_SQL: &str = "SELECT public.noldor_check_and_record($1, $2, $3, $4, $5)";
+const CONTAINS_SQL: &str = "SELECT 1 FROM public.noldor_nullifiers \
+     WHERE domain_id = $1 AND task_id = $2 AND account_nullifier = $3";
+const QUOTA_COUNT_SQL: &str = "SELECT task_count FROM public.noldor_account_quotas \
+     WHERE domain_id = $1 AND account_quota_key = $2";
+
 pub struct PostgresNullifierStore {
     pool: Pool,
     binding: StoreBinding,
@@ -164,9 +204,49 @@ pub struct PostgresNullifierStore {
     query_timeout: Duration,
 }
 
+fn statement_timeout_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis())
+        .unwrap_or(u64::MAX)
+        .clamp(1, i32::MAX as u64)
+}
+
+fn set_local_statement_timeout_sql(duration: Duration) -> String {
+    format!("SET LOCAL statement_timeout = '{}ms'", statement_timeout_ms(duration))
+}
+
 fn decode_digest(value: &str) -> Result<Vec<u8>> {
-    ensure!(value.len() == 96, "expected a 48-byte hex digest");
+    ensure!(
+        value.len() == 96 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "expected a canonical 96-character lowercase hex SHA-384 digest"
+    );
     hex::decode(value).context("invalid SHA-384 digest")
+}
+
+async fn verify_unique_index(
+    tx: &Transaction<'_>,
+    table: &str,
+    sorted_columns: &[&str],
+) -> Result<()> {
+    debug_assert!(sorted_columns.windows(2).all(|w| w[0] < w[1]));
+    let row = tx
+        .query_typed_one(
+            VERIFY_UNIQUE_INDEX_SQL,
+            &[(&table, Type::TEXT), (&sorted_columns, Type::TEXT_ARRAY)],
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "failed to verify unique index on public.{table} ({})",
+                sorted_columns.join(", ")
+            )
+        })?;
+    let valid: bool = row.try_get(0)?;
+    ensure!(
+        valid,
+        "Postgres nullifier schema drift: missing valid ready non-partial NOT NULL unique index on public.{table} ({})",
+        sorted_columns.join(", ")
+    );
+    Ok(())
 }
 
 fn domain_and_epoch(binding: &StoreBinding) -> Result<(Vec<u8>, &str)> {
@@ -201,13 +281,28 @@ impl PostgresNullifierStore {
     ) -> Result<Self> {
         let (domain, epoch) = domain_and_epoch(&binding)?;
         let pool = cfg.pool()?;
-        timeout(cfg.query_timeout, async {
-            let mut client = pool.get().await?;
+        let deadline = Instant::now() + cfg.query_timeout;
+        let mut client = timeout_at(deadline, pool.get())
+            .await
+            .context("Postgres nullifier initialization timed out")??;
+        let init_res: Result<()> = timeout_at(deadline, async {
             let tx = client.transaction().await?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            tx.batch_execute(&set_local_statement_timeout_sql(remaining))
+                .await?;
             tx.batch_execute(SCHEMA).await?;
+            verify_unique_index(&tx, "noldor_epochs", &["epoch"]).await?;
+            verify_unique_index(&tx, "noldor_epochs", &["domain_id"]).await?;
+            verify_unique_index(
+                &tx,
+                "noldor_nullifiers",
+                &["account_nullifier", "domain_id", "task_id"],
+            )
+            .await?;
+            verify_unique_index(&tx, "noldor_account_quotas", &["account_quota_key", "domain_id"])
+                .await?;
             tx.query_typed(
-                "INSERT INTO noldor_epochs (epoch, domain_id, max_account_tasks) \
-                 VALUES ($1, $2, $3) ON CONFLICT (epoch) DO NOTHING",
+                UPSERT_EPOCH_SQL,
                 &[
                     (&epoch, Type::TEXT),
                     (&domain, Type::BYTEA),
@@ -216,10 +311,7 @@ impl PostgresNullifierStore {
             )
             .await?;
             let row = tx
-                .query_typed_one(
-                    "SELECT domain_id, max_account_tasks FROM noldor_epochs WHERE epoch = $1",
-                    &[(&epoch, Type::TEXT)],
-                )
+                .query_typed_one(SELECT_EPOCH_SQL, &[(&epoch, Type::TEXT)])
                 .await?;
             ensure!(
                 row.try_get::<_, Vec<u8>>(0)? == domain,
@@ -233,7 +325,11 @@ impl PostgresNullifierStore {
             Ok::<(), anyhow::Error>(())
         })
         .await
-        .context("Postgres nullifier initialization timed out")??;
+        .context("Postgres nullifier initialization timed out")?;
+        if init_res.is_err() {
+            let _ = deadpool_postgres::Object::take(client);
+        }
+        init_res?;
         Ok(Self {
             pool,
             domain,
@@ -243,13 +339,39 @@ impl PostgresNullifierStore {
         })
     }
 
-    async fn query(&self, sql: &str, params: &[(&(dyn ToSql + Sync), Type)]) -> Result<Vec<Row>> {
-        timeout(self.query_timeout, async {
-            let client = self.pool.get().await?;
-            Ok::<_, anyhow::Error>(client.query_typed(sql, params).await?)
+    async fn query_with_timeout(
+        &self,
+        sql: &str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+        budget: Duration,
+    ) -> Result<Vec<Row>> {
+        let deadline = Instant::now() + budget;
+        let mut client = timeout_at(deadline, self.pool.get())
+            .await
+            .context("Postgres nullifier query timed out")??;
+        let res = timeout_at(deadline, async {
+            let tx = client.transaction().await?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            tx.batch_execute(&format!(
+                "SET LOCAL TRANSACTION READ ONLY; {}",
+                set_local_statement_timeout_sql(remaining)
+            ))
+            .await?;
+            let rows = tx.query_typed(sql, params).await?;
+            tx.commit().await?;
+            Ok::<_, anyhow::Error>(rows)
         })
         .await
-        .context("Postgres nullifier query timed out")?
+        .context("Postgres nullifier query timed out")?;
+        if res.is_err() {
+            let _ = deadpool_postgres::Object::take(client);
+        }
+        res
+    }
+
+    async fn query(&self, sql: &str, params: &[(&(dyn ToSql + Sync), Type)]) -> Result<Vec<Row>> {
+        self.query_with_timeout(sql, params, self.query_timeout)
+            .await
     }
 }
 
@@ -264,39 +386,115 @@ impl AsyncNullifierStore for PostgresNullifierStore {
         validate_task_id(task)?;
         let nullifier = decode_digest(nullifier)?;
         let quota = quota.map(decode_digest).transpose()?;
-        let rows = self
-            .query(
-                "SELECT noldor_check_and_record($1, $2, $3, $4, $5)",
-                &[
-                    (&self.domain, Type::BYTEA),
-                    (&task, Type::TEXT),
-                    (&nullifier, Type::BYTEA),
-                    (&quota, Type::BYTEA),
-                    (&self.max_account_tasks, Type::INT4),
-                ],
+        let deadline = Instant::now() + self.query_timeout;
+        let mut client = timeout_at(deadline, self.pool.get())
+            .await
+            .context("Postgres nullifier connection timed out")??;
+        let mut discard_conn = false;
+        let result: Result<bool> = async {
+            let tx = match timeout_at(deadline, client.transaction()).await {
+                Ok(Ok(tx)) => tx,
+                Ok(Err(err)) => {
+                    discard_conn = true;
+                    return Err(err.into());
+                }
+                Err(_) => {
+                    discard_conn = true;
+                    bail!("Postgres nullifier transaction start timed out");
+                }
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match timeout_at(
+                deadline,
+                tx.batch_execute(&set_local_statement_timeout_sql(remaining)),
             )
             .await
-            .map_err(|err| {
-                if err
-                    .downcast_ref::<tokio_postgres::Error>()
-                    .and_then(|e| e.as_db_error())
-                    .is_some_and(|e| {
-                        e.code().code() == "P0001" && e.message() == "NOLDOR_QUOTA_EXCEEDED"
-                    })
-                {
-                    anyhow!("per-account task capacity reached")
-                } else {
-                    err
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    discard_conn = true;
+                    return Err(err.into());
                 }
-            })?;
-        let [row] = rows.as_slice() else {
-            bail!("unexpected nullifier registration row count");
-        };
-        match row.try_get::<_, &str>(0)? {
-            "inserted" => Ok(true),
-            "duplicate" => Ok(false),
-            _ => bail!("invalid nullifier registration result"),
+                Err(_) => {
+                    discard_conn = true;
+                    bail!("Postgres nullifier statement_timeout setup timed out");
+                }
+            }
+            let rows = match timeout_at(
+                deadline,
+                tx.query_typed(
+                    CHECK_AND_RECORD_SQL,
+                    &[
+                        (&self.domain, Type::BYTEA),
+                        (&task, Type::TEXT),
+                        (&nullifier, Type::BYTEA),
+                        (&quota, Type::BYTEA),
+                        (&self.max_account_tasks, Type::INT4),
+                    ],
+                ),
+            )
+            .await
+            {
+                Ok(Ok(rows)) => rows,
+                Ok(Err(err)) => {
+                    let is_quota = err.as_db_error().is_some_and(|e| {
+                        e.code().code() == "P0001" && e.message() == "NOLDOR_QUOTA_EXCEEDED"
+                    });
+                    if is_quota {
+                        if !matches!(timeout_at(deadline, tx.rollback()).await, Ok(Ok(()))) {
+                            discard_conn = true;
+                        }
+                        bail!("per-account task capacity reached");
+                    }
+                    discard_conn = true;
+                    return Err(err.into());
+                }
+                Err(_) => {
+                    // Explicit transaction was never committed; closing the connection discards
+                    // any uncommitted server work cleanly.
+                    discard_conn = true;
+                    bail!("Postgres nullifier query timed out");
+                }
+            };
+            let [row] = rows.as_slice() else {
+                discard_conn = true;
+                bail!("unexpected nullifier registration row count");
+            };
+            let inserted = match row.try_get::<_, &str>(0)? {
+                "inserted" => true,
+                "duplicate" => false,
+                _ => {
+                    discard_conn = true;
+                    bail!("invalid nullifier registration result");
+                }
+            };
+            if !inserted {
+                if !matches!(timeout_at(deadline, tx.rollback()).await, Ok(Ok(()))) {
+                    discard_conn = true;
+                }
+                return Ok(false);
+            }
+            match timeout_at(deadline, tx.commit()).await {
+                Ok(Ok(())) => Ok(true),
+                Ok(Err(err)) => {
+                    discard_conn = true;
+                    bail!(
+                        "NULLIFIER_PERSIST_INDETERMINATE: Postgres nullifier commit failed after registration (registration may already be committed): {err}"
+                    );
+                }
+                Err(_) => {
+                    discard_conn = true;
+                    bail!(
+                        "NULLIFIER_PERSIST_INDETERMINATE: Postgres nullifier commit acknowledgement timed out (registration may already be committed)"
+                    );
+                }
+            }
         }
+        .await;
+        if discard_conn {
+            let _ = deadpool_postgres::Object::take(client);
+        }
+        result
     }
 
     async fn contains(&self, task: &str, nullifier: &str) -> Result<bool> {
@@ -304,8 +502,7 @@ impl AsyncNullifierStore for PostgresNullifierStore {
         let nullifier = decode_digest(nullifier)?;
         let rows = self
             .query(
-                "SELECT 1 FROM noldor_nullifiers \
-             WHERE domain_id = $1 AND task_id = $2 AND account_nullifier = $3",
+                CONTAINS_SQL,
                 &[
                     (&self.domain, Type::BYTEA),
                     (&task, Type::TEXT),
@@ -322,16 +519,17 @@ impl AsyncNullifierStore for PostgresNullifierStore {
 
     async fn check_capacity_for_new_entry(
         &self,
-        _task: &str,
-        _nullifier: &str,
+        task: &str,
+        nullifier: &str,
         quota: Option<&str>,
     ) -> Result<()> {
+        validate_task_id(task)?;
+        let _ = decode_digest(nullifier)?;
         if let Some(key) = quota {
             let key = decode_digest(key)?;
             let rows = self
                 .query(
-                    "SELECT task_count FROM noldor_account_quotas \
-                 WHERE domain_id = $1 AND account_quota_key = $2",
+                    QUOTA_COUNT_SQL,
                     &[(&self.domain, Type::BYTEA), (&key, Type::BYTEA)],
                 )
                 .await?;
@@ -354,9 +552,9 @@ impl AsyncNullifierStore for PostgresNullifierStore {
     }
 
     async fn health_check(&self) -> Result<()> {
-        timeout(Duration::from_secs(2), self.query("SELECT 1", &[]))
+        self.query_with_timeout("SELECT 1", &[], Duration::from_secs(2).min(self.query_timeout))
             .await
-            .context("Postgres readiness timed out")??;
+            .context("Postgres readiness check failed")?;
         Ok(())
     }
 }
@@ -436,7 +634,7 @@ mod tests {
             );
             Ok::<_, anyhow::Error>(())
         };
-        let result = timeout(Duration::from_secs(6), async {
+        let result = tokio::time::timeout(Duration::from_secs(6), async {
             tokio::join!(pool.get(), peer)
         })
         .await?;
@@ -564,6 +762,359 @@ mod tests {
         );
         let reopened = PostgresNullifierStore::connect_and_verify(make_cfg(), binding).await?;
         assert!(reopened.contains("First", &digest).await?);
+        Ok(())
+    }
+
+    #[test]
+    fn r13_h1_h2_schema_qualification_conflict_target_and_index_verification_sql() {
+        // [H1] Every DDL, DML, and PL/pgSQL object reference MUST be schema-qualified with `public.`
+        // and the stored function MUST pin `SET search_path = pg_catalog, public`.
+        assert!(SCHEMA.contains("CREATE TABLE IF NOT EXISTS public.noldor_epochs"));
+        assert!(SCHEMA.contains("CREATE TABLE IF NOT EXISTS public.noldor_nullifiers"));
+        assert!(SCHEMA.contains("REFERENCES public.noldor_epochs(domain_id)"));
+        assert!(SCHEMA.contains("CREATE TABLE IF NOT EXISTS public.noldor_account_quotas"));
+        assert!(SCHEMA.contains("CREATE OR REPLACE FUNCTION public.noldor_check_and_record("));
+        assert!(SCHEMA.contains("SET search_path = pg_catalog, public"));
+        assert!(SCHEMA.contains("INSERT INTO public.noldor_nullifiers"));
+        assert!(SCHEMA.contains("INSERT INTO public.noldor_account_quotas"));
+        assert!(UPSERT_EPOCH_SQL.contains("public.noldor_epochs"));
+        assert!(SELECT_EPOCH_SQL.contains("public.noldor_epochs"));
+        assert!(CHECK_AND_RECORD_SQL.contains("public.noldor_check_and_record("));
+        assert!(CONTAINS_SQL.contains("public.noldor_nullifiers"));
+        assert!(QUOTA_COUNT_SQL.contains("public.noldor_account_quotas"));
+
+        // [H2] Explicit conflict target on `public.noldor_nullifiers` (NEVER untargeted
+        // `ON CONFLICT DO NOTHING`) and catalog verification of valid, ready, non-partial unique index.
+        assert!(
+            SCHEMA.contains("ON CONFLICT (domain_id, task_id, account_nullifier) DO NOTHING"),
+            "SCHEMA must name all three conflict columns explicitly"
+        );
+        assert!(
+            !SCHEMA.contains("ON CONFLICT DO NOTHING"),
+            "SCHEMA must never use untargeted ON CONFLICT DO NOTHING"
+        );
+        for required in [
+            "pg_catalog.pg_class",
+            "pg_catalog.pg_namespace",
+            "pg_catalog.pg_index",
+            "pg_catalog.pg_attribute",
+            "n.nspname = 'public'",
+            "i.indisunique",
+            "i.indisvalid",
+            "i.indisready",
+            "i.indpred IS NULL",
+            "i.indexprs IS NULL",
+            "a.attnotnull",
+        ] {
+            assert!(
+                VERIFY_UNIQUE_INDEX_SQL.contains(required),
+                "VERIFY_UNIQUE_INDEX_SQL missing {required}"
+            );
+        }
+
+        // [M1] Server-side statement_timeout clamping MUST never emit 0ms (which disables timeouts).
+        assert_eq!(statement_timeout_ms(Duration::from_nanos(1)), 1);
+        assert_eq!(statement_timeout_ms(Duration::from_micros(500)), 1);
+        assert_eq!(statement_timeout_ms(Duration::from_millis(2500)), 2500);
+        assert_eq!(statement_timeout_ms(Duration::from_secs(u64::MAX / 2)), i32::MAX as u64);
+        assert_eq!(
+            set_local_statement_timeout_sql(Duration::from_millis(1234)),
+            "SET LOCAL statement_timeout = '1234ms'"
+        );
+    }
+
+    #[tokio::test]
+    async fn r13_l3_canonical_lowercase_96_hex_digest_validation() -> Result<()> {
+        let lower = "ab".repeat(48);
+        let upper = "AB".repeat(48);
+        let mixed = format!("A{}", &lower[1..]);
+        let short = "ab".repeat(47);
+        let long = format!("{lower}00");
+
+        assert_eq!(decode_digest(&lower)?.len(), 48);
+        for bad in [&upper, &mixed, &short, &long, &"zz".repeat(48)] {
+            assert!(
+                decode_digest(bad).is_err(),
+                "decode_digest MUST reject non-canonical digest {bad:?}"
+            );
+            assert!(
+                domain_and_epoch(&cluster("ep", bad)).is_err(),
+                "domain_and_epoch MUST reject non-canonical digest"
+            );
+        }
+
+        let cfg = config("postgres://fixture@127.0.0.1:1/fixture");
+        let binding = cluster("ep", &lower);
+        let (domain, _) = domain_and_epoch(&binding)?;
+        let store = PostgresNullifierStore {
+            pool: cfg.pool()?,
+            binding,
+            domain,
+            max_account_tasks: cfg.max_account_tasks,
+            query_timeout: cfg.query_timeout,
+        };
+        assert!(store.check_and_record("task-1", &upper, None).await.is_err());
+        assert!(store.check_and_record("task-1", &mixed, None).await.is_err());
+        assert!(
+            store
+                .check_and_record("task-1", &lower, Some(&upper))
+                .await
+                .is_err()
+        );
+        assert!(store.contains("task-1", &upper).await.is_err());
+        assert!(
+            store
+                .check_capacity_for_new_entry("task-1", &upper, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .check_capacity_for_new_entry("task-1", &lower, Some(&upper))
+                .await
+                .is_err()
+        );
+        assert_eq!(store.pool.status().size, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn r13_m1_explicit_tx_statement_timeout_and_indeterminate_commit() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Clone, Copy)]
+        enum MockBehavior {
+            CommitOk,
+            CommitDrop,
+            CommitHang,
+            SelectHang,
+            DuplicateRollback,
+        }
+
+        async fn write_pg_msg(
+            socket: &mut tokio::net::TcpStream,
+            tag: u8,
+            body: &[u8],
+        ) -> Result<()> {
+            let len = i32::try_from(body.len() + 4)?;
+            let mut buf = Vec::with_capacity(5 + body.len());
+            buf.push(tag);
+            buf.extend_from_slice(&len.to_be_bytes());
+            buf.extend_from_slice(body);
+            socket.write_all(&buf).await?;
+            Ok(())
+        }
+
+        async fn run_mock_case(
+            behavior: MockBehavior,
+            query_timeout: Duration,
+        ) -> (Result<bool>, Vec<String>, usize) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut cfg = config(&format!("postgres://fixture@{addr}/fixture?sslmode=disable"));
+            cfg.allow_insecure_tls = true;
+            cfg.query_timeout = query_timeout;
+            let digest = "cd".repeat(48);
+            let binding = cluster("ep-m1", &digest);
+            let (domain, _) = domain_and_epoch(&binding).unwrap();
+            let store = PostgresNullifierStore {
+                pool: cfg.pool().unwrap(),
+                binding,
+                domain,
+                max_account_tasks: 2,
+                query_timeout,
+            };
+
+            let server = tokio::spawn(async move {
+                let mut observed_sql: Vec<String> = Vec::new();
+                let (mut sock, _) = listener.accept().await.unwrap();
+                // Read startup packet (length-prefixed, no tag).
+                let mut len_buf = [0u8; 4];
+                sock.read_exact(&mut len_buf).await.unwrap();
+                let startup_len = u32::from_be_bytes(len_buf) as usize;
+                let mut startup_body = vec![0u8; startup_len - 4];
+                sock.read_exact(&mut startup_body).await.unwrap();
+                // AuthenticationOk + ReadyForQuery('I')
+                write_pg_msg(&mut sock, b'R', &0i32.to_be_bytes()).await.unwrap();
+                write_pg_msg(&mut sock, b'Z', b"I").await.unwrap();
+
+                let mut in_tx = false;
+                let mut saw_parse = false;
+                loop {
+                    let mut hdr = [0u8; 5];
+                    if sock.read_exact(&mut hdr).await.is_err() {
+                        break;
+                    }
+                    let tag = hdr[0];
+                    let body_len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+                    let mut body = vec![0u8; body_len];
+                    if sock.read_exact(&mut body).await.is_err() {
+                        break;
+                    }
+                    match tag {
+                        b'Q' => {
+                            let sql = String::from_utf8_lossy(
+                                body.strip_suffix(&[0]).unwrap_or(&body),
+                            )
+                            .to_string();
+                            observed_sql.push(sql.clone());
+                            let upper = sql.to_ascii_uppercase();
+                            if upper.starts_with("BEGIN") || upper.starts_with("START TRANSACTION") {
+                                in_tx = true;
+                                write_pg_msg(&mut sock, b'C', b"BEGIN\0").await.unwrap();
+                                write_pg_msg(&mut sock, b'Z', b"T").await.unwrap();
+                            } else if upper.starts_with("SET LOCAL STATEMENT_TIMEOUT") {
+                                write_pg_msg(&mut sock, b'C', b"SET\0").await.unwrap();
+                                write_pg_msg(&mut sock, b'Z', b"T").await.unwrap();
+                            } else if upper.starts_with("COMMIT") {
+                                match behavior {
+                                    MockBehavior::CommitOk => {
+                                        in_tx = false;
+                                        write_pg_msg(&mut sock, b'C', b"COMMIT\0").await.unwrap();
+                                        write_pg_msg(&mut sock, b'Z', b"I").await.unwrap();
+                                    }
+                                    MockBehavior::CommitDrop => {
+                                        drop(sock);
+                                        break;
+                                    }
+                                    MockBehavior::CommitHang => {
+                                        tokio::time::sleep(Duration::from_secs(2)).await;
+                                        break;
+                                    }
+                                    _ => {
+                                        in_tx = false;
+                                        write_pg_msg(&mut sock, b'C', b"COMMIT\0").await.unwrap();
+                                        write_pg_msg(&mut sock, b'Z', b"I").await.unwrap();
+                                    }
+                                }
+                            } else if upper.starts_with("ROLLBACK") {
+                                in_tx = false;
+                                write_pg_msg(&mut sock, b'C', b"ROLLBACK\0").await.unwrap();
+                                write_pg_msg(&mut sock, b'Z', b"I").await.unwrap();
+                            } else {
+                                write_pg_msg(&mut sock, b'C', b"OK\0").await.unwrap();
+                                write_pg_msg(&mut sock, b'Z', if in_tx { b"T" } else { b"I" })
+                                    .await
+                                    .unwrap();
+                            }
+                        }
+                        b'P' => {
+                            // Parse: stmt_name\0 query\0 ...
+                            if let Some(first_nul) = body.iter().position(|&b| b == 0)
+                                && let Some(q_end) =
+                                    body[first_nul + 1..].iter().position(|&b| b == 0)
+                            {
+                                let q = String::from_utf8_lossy(
+                                    &body[first_nul + 1..first_nul + 1 + q_end],
+                                )
+                                .to_string();
+                                observed_sql.push(q);
+                            }
+                            saw_parse = true;
+                        }
+                        b'S' => {
+                            if saw_parse {
+                                saw_parse = false;
+                                if matches!(behavior, MockBehavior::SelectHang) {
+                                    tokio::time::sleep(Duration::from_secs(2)).await;
+                                    break;
+                                }
+                                // ParseComplete, BindComplete, RowDescription(1 TEXT col), DataRow, CommandComplete, ReadyForQuery
+                                write_pg_msg(&mut sock, b'1', &[]).await.unwrap();
+                                write_pg_msg(&mut sock, b'2', &[]).await.unwrap();
+                                // RowDescription: 1 col named "res", oid 25 (TEXT), format 0 (text)
+                                let mut rd = Vec::new();
+                                rd.extend_from_slice(&1i16.to_be_bytes());
+                                rd.extend_from_slice(b"res\0");
+                                rd.extend_from_slice(&0i32.to_be_bytes()); // table oid
+                                rd.extend_from_slice(&0i16.to_be_bytes()); // col attr
+                                rd.extend_from_slice(&25i32.to_be_bytes()); // TEXT oid
+                                rd.extend_from_slice(&(-1i16).to_be_bytes()); // typlen
+                                rd.extend_from_slice(&(-1i32).to_be_bytes()); // typmod
+                                rd.extend_from_slice(&0i16.to_be_bytes()); // text format
+                                write_pg_msg(&mut sock, b'T', &rd).await.unwrap();
+                                let val = if matches!(behavior, MockBehavior::DuplicateRollback) {
+                                    b"duplicate".as_slice()
+                                } else {
+                                    b"inserted".as_slice()
+                                };
+                                let mut dr = Vec::new();
+                                dr.extend_from_slice(&1i16.to_be_bytes());
+                                dr.extend_from_slice(&(val.len() as i32).to_be_bytes());
+                                dr.extend_from_slice(val);
+                                write_pg_msg(&mut sock, b'D', &dr).await.unwrap();
+                                write_pg_msg(&mut sock, b'C', b"SELECT 1\0").await.unwrap();
+                                write_pg_msg(&mut sock, b'Z', b"T").await.unwrap();
+                            }
+                        }
+                        b'X' => break,
+                        _ => {}
+                    }
+                }
+                observed_sql
+            });
+
+            let res = store.check_and_record("task-m1", &digest, None).await;
+            let pool_size = store.pool.status().size;
+            drop(store);
+            let observed = server.await.unwrap();
+            (res, observed, pool_size)
+        }
+
+        // 1. Clean insert sends BEGIN -> SET LOCAL statement_timeout -> SELECT public.noldor_check_and_record -> COMMIT.
+        let (ok_res, ok_sql, ok_pool) =
+            run_mock_case(MockBehavior::CommitOk, Duration::from_secs(2)).await;
+        assert!(ok_res?);
+        assert_eq!(ok_pool, 1, "healthy connection returns to pool");
+        assert!(ok_sql.iter().any(|s| {
+            let u = s.to_ascii_uppercase();
+            u.starts_with("BEGIN") || u.starts_with("START TRANSACTION")
+        }));
+        assert!(ok_sql.iter().any(|s| s.starts_with("SET LOCAL statement_timeout = '") && s.ends_with("ms'")));
+        assert!(ok_sql.iter().any(|s| s == CHECK_AND_RECORD_SQL));
+        assert!(ok_sql.iter().any(|s| s.to_ascii_uppercase().starts_with("COMMIT")));
+
+        // 2. Duplicate result rolls back explicitly and NEVER sends COMMIT.
+        let (dup_res, dup_sql, _) =
+            run_mock_case(MockBehavior::DuplicateRollback, Duration::from_secs(2)).await;
+        assert!(!dup_res?);
+        assert!(dup_sql.iter().any(|s| s.to_ascii_uppercase().starts_with("ROLLBACK")));
+        assert!(!dup_sql.iter().any(|s| s.to_ascii_uppercase().starts_with("COMMIT")));
+
+        // 3. Socket drop during COMMIT returns explicit NULLIFIER_PERSIST_INDETERMINATE and discards connection!
+        let (drop_res, _, drop_pool) =
+            run_mock_case(MockBehavior::CommitDrop, Duration::from_secs(2)).await;
+        let drop_err = drop_res.expect_err("dropped commit must fail closed");
+        assert!(
+            format!("{drop_err:#}").contains("NULLIFIER_PERSIST_INDETERMINATE"),
+            "unexpected commit drop error: {drop_err:#}"
+        );
+        assert_eq!(drop_pool, 0, "indeterminate connection must be discarded from pool");
+
+        // 4. Timeout during COMMIT returns explicit NULLIFIER_PERSIST_INDETERMINATE and discards connection!
+        let (hang_res, _, hang_pool) =
+            run_mock_case(MockBehavior::CommitHang, Duration::from_millis(150)).await;
+        let hang_err = hang_res.expect_err("timed-out commit must fail closed");
+        assert!(
+            format!("{hang_err:#}").contains("NULLIFIER_PERSIST_INDETERMINATE"),
+            "unexpected commit timeout error: {hang_err:#}"
+        );
+        assert_eq!(hang_pool, 0, "timed-out commit connection must be discarded from pool");
+
+        // 5. Timeout during SELECT (before COMMIT) NEVER sends COMMIT and does NOT report indeterminate!
+        let (sel_res, sel_sql, sel_pool) =
+            run_mock_case(MockBehavior::SelectHang, Duration::from_millis(150)).await;
+        let sel_err = sel_res.expect_err("timed-out select must fail closed");
+        assert!(
+            !format!("{sel_err:#}").contains("NULLIFIER_PERSIST_INDETERMINATE"),
+            "pre-commit timeout must not claim indeterminate commit: {sel_err:#}"
+        );
+        assert!(
+            !sel_sql.iter().any(|s| s.to_ascii_uppercase().starts_with("COMMIT")),
+            "pre-commit timeout must never send COMMIT"
+        );
+        assert_eq!(sel_pool, 0, "timed-out select connection must be discarded from pool");
+
         Ok(())
     }
 }

@@ -1175,6 +1175,58 @@ pub struct VerifiedReceiptData {
     pub verifier_fingerprint_sha384: String,
 }
 
+/// Opaque cryptographically verified receipt binding an authenticated [`NoldorReceipt`] payload,
+/// its canonical SHA-384 digest, the signing [`PqDualVerifyingKey`] + fingerprint, and the
+/// verified decompressed request and response bodies (`[R13-Pr-H1]`).
+///
+/// All fields are private so an [`AuthenticatedReceipt`] can ONLY be constructed by
+/// [`SignedReceipt::verify_authenticated`]. Passing it to
+/// [`StreamingReceiptChainVerifier::push_authenticated`] avoids duplicate Dual-PQ verification and
+/// zstd decompression while preventing callers from substituting mismatched or forged bodies.
+#[derive(Debug, Clone)]
+pub struct AuthenticatedReceipt {
+    payload: NoldorReceipt,
+    verifier_pubkey: PqDualVerifyingKey,
+    verifier_pubkey_fingerprint_sha384: String,
+    payload_sha384: [u8; 48],
+    request_body: Vec<u8>,
+    response_body: Vec<u8>,
+}
+
+impl AuthenticatedReceipt {
+    pub fn payload(&self) -> &NoldorReceipt {
+        &self.payload
+    }
+
+    pub fn verifier_pubkey(&self) -> &PqDualVerifyingKey {
+        &self.verifier_pubkey
+    }
+
+    pub fn request_body(&self) -> &[u8] {
+        &self.request_body
+    }
+
+    pub fn response_body(&self) -> &[u8] {
+        &self.response_body
+    }
+
+    pub fn verifier_pubkey_fingerprint_sha384(&self) -> &str {
+        &self.verifier_pubkey_fingerprint_sha384
+    }
+
+    pub fn payload_sha384(&self) -> &[u8; 48] {
+        &self.payload_sha384
+    }
+
+    pub fn into_verified_data(self) -> VerifiedReceiptData {
+        VerifiedReceiptData {
+            request_body: self.request_body,
+            response_body: self.response_body,
+            verifier_fingerprint_sha384: self.verifier_pubkey_fingerprint_sha384,
+        }
+    }
+}
+
 impl SignedReceipt {
     /// Produces the deterministic canonical JSON bytes signed by `PqDualKeypair`.
     pub fn canonical_payload_bytes(payload: &NoldorReceipt) -> Result<Zeroizing<Vec<u8>>> {
@@ -1198,10 +1250,14 @@ impl SignedReceipt {
     /// 1. Pinned `PqDualVerifyingKey` equality (if `expected_pubkey` is `Some`).
     /// 2. BOTH `ML-DSA-87` AND `SLH-DSA-SHA2-256f` signatures over canonical JSON bytes.
     /// 3. SHA-384 and byte length of embedded zstd-compressed request and response bodies.
-    pub fn verify(
+    ///
+    /// Returns an opaque [`AuthenticatedReceipt`] whose private fields bind the exact verified
+    /// payload digest, verifier key, and decoded bodies for zero-reverify chaining via
+    /// [`StreamingReceiptChainVerifier::push_authenticated`] (`[R13-Pr-H1]`).
+    pub fn verify_authenticated(
         &self,
         expected_pubkey: Option<&PqDualVerifyingKey>,
-    ) -> Result<VerifiedReceiptData> {
+    ) -> Result<AuthenticatedReceipt> {
         if self.payload.protocol != RECEIPT_PROTOCOL_ID {
             bail!(
                 "unsupported receipt protocol {:?} (expected {:?})",
@@ -1224,6 +1280,7 @@ impl SignedReceipt {
         self.verifier_pubkey
             .verify(&canonical, &self.signature)
             .context("dual post-quantum receipt signature verification failed")?;
+        let payload_sha384 = sha384_bytes(&canonical);
 
         // Verify embedded zstd request body against request_body_sha384 + request_body_bytes.
         let req_zstd = base64_decode(&self.payload.request_body_zstd_b64)
@@ -1267,11 +1324,26 @@ impl SignedReceipt {
             );
         }
 
-        Ok(VerifiedReceiptData {
+        Ok(AuthenticatedReceipt {
+            payload: self.payload.clone(),
+            verifier_pubkey: self.verifier_pubkey.clone(),
+            verifier_pubkey_fingerprint_sha384: self.verifier_pubkey.fingerprint_sha384_hex(),
+            payload_sha384,
             request_body,
             response_body,
-            verifier_fingerprint_sha384: self.verifier_pubkey.fingerprint_sha384_hex(),
         })
+    }
+
+    /// Verifies:
+    /// 1. Pinned `PqDualVerifyingKey` equality (if `expected_pubkey` is `Some`).
+    /// 2. BOTH `ML-DSA-87` AND `SLH-DSA-SHA2-256f` signatures over canonical JSON bytes.
+    /// 3. SHA-384 and byte length of embedded zstd-compressed request and response bodies.
+    pub fn verify(
+        &self,
+        expected_pubkey: Option<&PqDualVerifyingKey>,
+    ) -> Result<VerifiedReceiptData> {
+        self.verify_authenticated(expected_pubkey)
+            .map(AuthenticatedReceipt::into_verified_data)
     }
 }
 
@@ -1942,76 +2014,73 @@ impl StreamingReceiptChainVerifier {
     /// the immediately previous turn, then drops the previous turn's decoded buffers.
     pub fn push(&mut self, receipt: &SignedReceipt) -> Result<()> {
         let idx = self.receipts_verified;
-        let verified = receipt
-            .verify(self.expected_verifier_pubkey.as_ref())
+        let auth = receipt
+            .verify_authenticated(self.expected_verifier_pubkey.as_ref())
             .with_context(|| format!("chain receipt #{idx} verification failed"))?;
-        self.push_verified(receipt, verified)
+        self.push_authenticated(auth)
     }
 
-    /// Links a pre-verified receipt (`receipt` + its authenticated [`VerifiedReceiptData`] from
-    /// [`SignedReceipt::verify`]) against the immediately previous turn without repeating Dual-PQ
-    /// signature verification or zstd decompression (`[R12-SC-L3]`).
-    ///
-    /// Enforces `expected_verifier_pubkey` pinning (if configured) and validates that `verified`'s
-    /// fingerprint and decoded body lengths match `receipt` as defense-in-depth.
+    /// Compatibility shim that cryptographically re-authenticates `receipt` and rejects any
+    /// mismatched or substituted [`VerifiedReceiptData`] (`[R13-Pr-H1]`). Prefer calling
+    /// [`SignedReceipt::verify_authenticated`] + [`Self::push_authenticated`] directly to avoid
+    /// repeating Dual-PQ signature verification or zstd decompression.
     pub fn push_verified(
         &mut self,
         receipt: &SignedReceipt,
         verified: VerifiedReceiptData,
     ) -> Result<()> {
         let idx = self.receipts_verified;
+        let auth = receipt
+            .verify_authenticated(self.expected_verifier_pubkey.as_ref())
+            .with_context(|| format!("chain receipt #{idx} verification failed"))?;
+        if verified.verifier_fingerprint_sha384 != auth.verifier_pubkey_fingerprint_sha384()
+            || verified.request_body.as_slice() != auth.request_body()
+            || verified.response_body.as_slice() != auth.response_body()
+        {
+            bail!(
+                "chain receipt #{idx} VerifiedReceiptData does not match authenticated SignedReceipt"
+            );
+        }
+        self.push_authenticated(auth)
+    }
+
+    /// Links an opaque [`AuthenticatedReceipt`] (produced exclusively by
+    /// [`SignedReceipt::verify_authenticated`]) against the immediately previous turn without
+    /// repeating Dual-PQ signature verification or zstd decompression (`[R12-SC-L3 / R13-Pr-H1]`).
+    ///
+    /// Enforces `expected_verifier_pubkey` pinning (if configured) against the authenticated
+    /// signing key bound inside `auth`.
+    pub fn push_authenticated(&mut self, auth: AuthenticatedReceipt) -> Result<()> {
+        let idx = self.receipts_verified;
         if let Some(ref exp) = self.expected_verifier_pubkey
-            && &receipt.verifier_pubkey != exp
+            && &auth.verifier_pubkey != exp
         {
             bail!(
                 "chain receipt #{idx} verifier dual-PQ public key mismatch: receipt fingerprint={} expected={}",
-                receipt.verifier_pubkey.fingerprint_sha384_hex(),
+                auth.verifier_pubkey_fingerprint_sha384,
                 exp.fingerprint_sha384_hex()
             );
         }
-        let expected_fp = receipt.verifier_pubkey.fingerprint_sha384_hex();
-        if verified.verifier_fingerprint_sha384 != expected_fp {
-            bail!(
-                "chain receipt #{idx} VerifiedReceiptData fingerprint mismatch: {} != {expected_fp}",
-                verified.verifier_fingerprint_sha384
-            );
-        }
-        if verified.request_body.len() != receipt.payload.request_body_bytes {
-            bail!(
-                "chain receipt #{idx} VerifiedReceiptData request_body length mismatch: {} != {}",
-                verified.request_body.len(),
-                receipt.payload.request_body_bytes
-            );
-        }
-        if verified.response_body.len() != receipt.payload.response_body_bytes {
-            bail!(
-                "chain receipt #{idx} VerifiedReceiptData response_body length mismatch: {} != {}",
-                verified.response_body.len(),
-                receipt.payload.response_body_bytes
-            );
-        }
-        let v = verified;
-        let canonical = SignedReceipt::canonical_payload_bytes(&receipt.payload)?;
-        let digest = sha384_bytes(&canonical);
+        let digest = auth.payload_sha384;
         if self.seen_payload_hashes.contains(&digest) {
             bail!("duplicate receipt detected in chain at index {idx}");
         }
         let conn_turn_key = (
-            v.verifier_fingerprint_sha384.clone(),
-            receipt.payload.verifier_conn_uid.clone(),
-            receipt.payload.conn_id,
-            receipt.payload.turn_index,
+            auth.verifier_pubkey_fingerprint_sha384.clone(),
+            auth.payload.verifier_conn_uid.clone(),
+            auth.payload.conn_id,
+            auth.payload.turn_index,
         );
         if self.seen_conn_turns.contains(&conn_turn_key) {
             bail!(
                 "duplicate (conn_id={}, turn_index={}) receipt detected in chain at index {idx}",
-                receipt.payload.conn_id,
-                receipt.payload.turn_index
+                auth.payload.conn_id,
+                auth.payload.turn_index
             );
         }
         let decoded_body = decode_request_body_for_json(
-            &v.request_body,
-            &receipt.payload.request_body_encoding,
+            &auth.request_body,
+            &auth.payload.request_body_encoding,
         )
         .with_context(|| format!("decode request body for chain receipt #{idx}"))?
         .into_owned();
@@ -2020,19 +2089,19 @@ impl StreamingReceiptChainVerifier {
         self.seen_payload_hashes.insert(digest);
         self.seen_conn_turns.insert(conn_turn_key);
 
-        if let Some(ref uid) = receipt.payload.verifier_conn_uid
+        if let Some(ref uid) = auth.payload.verifier_conn_uid
             && !is_valid_sha384_hex(uid)
         {
             self.all_ok = false;
         }
 
         let parsed_rl =
-            parse_primary_receipt_request_line(&receipt.payload.host, &receipt.payload.request_line);
+            parse_primary_receipt_request_line(&auth.payload.host, &auth.payload.request_line);
         let (curr_is_primary, curr_is_ws, curr_target) = match parsed_rl {
             Some((is_ws, _method, target)) => (true, is_ws, target.to_string()),
             None => (
                 false,
-                receipt.payload.request_line.trim().starts_with("WS "),
+                auth.payload.request_line.trim().starts_with("WS "),
                 String::new(),
             ),
         };
@@ -2041,7 +2110,7 @@ impl StreamingReceiptChainVerifier {
             .filter(Value::is_object);
         let target_opt = (!curr_target.is_empty()).then_some(curr_target.as_str());
         let req_policy_info = extract_request_model_and_effort_for_endpoint(
-            Some(&receipt.payload.host),
+            Some(&auth.payload.host),
             target_opt,
             &decoded_body,
         )
@@ -2055,7 +2124,7 @@ impl StreamingReceiptChainVerifier {
             .and_then(|info| info.expected_response_family)
             .or_else(|| {
                 resolve_expected_response_family_for_endpoint(
-                    Some(&receipt.payload.host),
+                    Some(&auth.payload.host),
                     target_opt,
                     parsed_val.as_ref(),
                 )
@@ -2065,34 +2134,35 @@ impl StreamingReceiptChainVerifier {
         let curr_is_attested_ws_warmup = idx == 0
             && parsed_val
                 .as_ref()
-                .is_some_and(|rv| is_offline_attested_codex_ws_warmup(&receipt.payload, rv, curr_is_ws));
+                .is_some_and(|rv| is_offline_attested_codex_ws_warmup(&auth.payload, rv, curr_is_ws));
         let curr_status_ok = !req_metadata_failed
             && receipt_response_status_is_ok_with_family_and_opts(
-                &receipt.payload,
-                &v.response_body,
+                &auth.payload,
+                &auth.response_body,
                 req_expected_choice_count,
                 req_expected_family,
                 curr_is_attested_ws_warmup,
             );
         let effective_canonical_model = parsed_val.as_ref().and_then(|val| {
             extract_effective_canonical_model_from_value(
-                Some(&receipt.payload.host),
+                Some(&auth.payload.host),
                 (!curr_target.is_empty()).then_some(curr_target.as_str()),
                 val,
             )
         });
-        let curr_response_framing = response_body_framing_for_receipt_payload(&receipt.payload);
+        let curr_response_framing = response_body_framing_for_receipt_payload(&auth.payload);
+        let curr_reused_tls_connection = auth.payload.reused_tls_connection;
 
         let curr_turn = DecodedChainTurn {
-            host: receipt.payload.host.clone(),
-            verifier_pubkey: receipt.verifier_pubkey.clone(),
-            task_id: receipt.payload.task_id.clone(),
-            account_nullifier_sha384: receipt.payload.account_nullifier_sha384.clone(),
-            verifier_conn_uid: receipt.payload.verifier_conn_uid.clone(),
-            conn_id: receipt.payload.conn_id,
-            turn_index: receipt.payload.turn_index,
-            timestamp_utc: receipt.payload.timestamp_utc.clone(),
-            response_text_preview: receipt.payload.response_text_preview.clone(),
+            host: auth.payload.host,
+            verifier_pubkey: auth.verifier_pubkey,
+            task_id: auth.payload.task_id,
+            account_nullifier_sha384: auth.payload.account_nullifier_sha384,
+            verifier_conn_uid: auth.payload.verifier_conn_uid,
+            conn_id: auth.payload.conn_id,
+            turn_index: auth.payload.turn_index,
+            timestamp_utc: auth.payload.timestamp_utc,
+            response_text_preview: auth.payload.response_text_preview,
             status_ok: curr_status_ok,
             is_primary: curr_is_primary,
             is_ws: curr_is_ws,
@@ -2100,12 +2170,12 @@ impl StreamingReceiptChainVerifier {
             decoded_body,
             parsed_val,
             effective_canonical_model,
-            response_body: v.response_body,
+            response_body: auth.response_body,
             response_framing: curr_response_framing,
         };
 
         if idx == 0 {
-            self.first_fp = v.verifier_fingerprint_sha384;
+            self.first_fp = auth.verifier_pubkey_fingerprint_sha384;
             self.first_host = curr_turn.host.clone();
             // [Audit2 CRITICAL-2 / HIGH-2 / L-5 / A2-M24] Require primary eligibility, 2xx/non-error
             // response status, non-duplicate JSON object, and no Turn-1 opaque server-side state!
@@ -2176,7 +2246,7 @@ impl StreamingReceiptChainVerifier {
             (Some(p_uid), Some(c_uid)) => {
                 if p_uid == c_uid {
                     let consistent = prev_t.conn_id == curr_turn.conn_id
-                        && receipt.payload.reused_tls_connection;
+                        && curr_reused_tls_connection;
                     (false, consistent, consistent)
                 } else {
                     (true, false, true)
@@ -3296,24 +3366,12 @@ fn for_each_sse_or_ndjson_json_event_with_framing(
     for_each_policy_event_json_with_meta(response_body, framing, on_event);
 }
 
-#[inline]
-fn is_response_lifecycle_event_type(ev_type: &str) -> bool {
-    matches!(
-        ev_type,
-        "response.created"
-            | "response.in_progress"
-            | "response.completed"
-            | "response.done"
-            | "response.failed"
-            | "response.incomplete"
-    )
-}
-
 /// Extracts the server-attested OpenAI/Codex `response.id` from a JSON, SSE (`data: {...}`),
 /// or WebSocket NDJSON (`{...}`) response body for verifying `previous_response_id` chains.
 ///
-/// Enforces the same lifecycle-event and conflict-invalidation rules as `CodexWsTurnTracker`:
-/// in SSE/NDJSON streams only lifecycle events (`response.created`, `response.in_progress`,
+/// Shares [`crate::ws::is_authoritative_response_lifecycle_event`] and verbatim (untrimmed)
+/// ID extraction (`[R13-WS-M6]`) with `CodexWsTurnTracker`: in SSE/NDJSON streams only
+/// authoritative lifecycle events (`response.created`, `response.in_progress`, `response.queued`,
 /// `response.completed`, `response.done`, `response.failed`, `response.incomplete`) contribute
 /// `response.id`, and any conflicting or oversized (`> MAX_ANCHOR_RESPONSE_ID_BYTES`) ID latches
 /// invalidation and returns `None`.
@@ -3321,31 +3379,65 @@ fn extract_response_id_from_response_with_framing(
     response_body: &[u8],
     framing: ResponseBodyFraming,
 ) -> Option<String> {
+    fn observe_verbatim_id(
+        found: &mut Option<String>,
+        invalidated: &mut bool,
+        id: &str,
+    ) {
+        if *invalidated || id.is_empty() {
+            return;
+        }
+        if id.len() > MAX_ANCHOR_RESPONSE_ID_BYTES {
+            *found = None;
+            *invalidated = true;
+        } else if let Some(existing) = found.as_deref() {
+            if existing != id {
+                *found = None;
+                *invalidated = true;
+            }
+        } else {
+            *found = Some(id.to_string());
+        }
+    }
+
     if response_body.is_empty() {
         return None;
     }
     if let Some(val) = try_parse_whole_response_json(response_body, framing) {
         if let Some(ev_type) = val.get("type").and_then(Value::as_str) {
-            if is_response_lifecycle_event_type(ev_type) {
-                let id = val
-                    .pointer("/response/id")
+            if crate::ws::is_authoritative_response_lifecycle_event(ev_type) {
+                let mut found: Option<String> = None;
+                let mut invalidated = false;
+                if let Some(id) =
+                    crate::ws::extract_authoritative_lifecycle_response_id(ev_type, &val)
+                {
+                    observe_verbatim_id(&mut found, &mut invalidated, id);
+                }
+                if let Some(alt_id) = val
+                    .get("response_id")
                     .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())?;
-                return (id.len() <= MAX_ANCHOR_RESPONSE_ID_BYTES).then(|| id.to_string());
+                    .filter(|s| !s.is_empty())
+                {
+                    observe_verbatim_id(&mut found, &mut invalidated, alt_id);
+                }
+                return if invalidated { None } else { found };
             }
             return None;
         }
-        if let Some(id) = val
-            .pointer("/response/id")
-            .or_else(|| val.get("id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let mut found: Option<String> = None;
+        let mut invalidated = false;
+        for candidate in [
+            val.pointer("/response/id").and_then(Value::as_str),
+            val.get("id").and_then(Value::as_str),
+            val.get("response_id").and_then(Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
         {
-            return (id.len() <= MAX_ANCHOR_RESPONSE_ID_BYTES).then(|| id.to_string());
+            observe_verbatim_id(&mut found, &mut invalidated, candidate);
         }
-        return None;
+        return if invalidated { None } else { found };
     } else if framing == ResponseBodyFraming::Json {
         return None;
     }
@@ -3358,26 +3450,18 @@ fn extract_response_id_from_response_with_framing(
         let Some(ev_type) = meta.resolved_event_type.as_deref() else {
             return;
         };
-        if !is_response_lifecycle_event_type(ev_type) {
+        if !crate::ws::is_authoritative_response_lifecycle_event(ev_type) {
             return;
         }
-        if let Some(id) = ev
-            .pointer("/response/id")
+        if let Some(id) = crate::ws::extract_authoritative_lifecycle_response_id(ev_type, ev) {
+            observe_verbatim_id(&mut found, &mut invalidated, id);
+        }
+        if let Some(alt_id) = ev
+            .get("response_id")
             .and_then(Value::as_str)
-            .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if id.len() > MAX_ANCHOR_RESPONSE_ID_BYTES {
-                found = None;
-                invalidated = true;
-            } else if let Some(ref existing) = found {
-                if existing != id {
-                    found = None;
-                    invalidated = true;
-                }
-            } else {
-                found = Some(id.to_string());
-            }
+            observe_verbatim_id(&mut found, &mut invalidated, alt_id);
         }
     });
     if invalidated { None } else { found }
@@ -3780,10 +3864,67 @@ fn extract_openai_reasoning_digests_from_output_array(output: &[Value]) -> Optio
     Some(digests)
 }
 
+/// Returns the OpenAI Responses `output` array from a classified `OpenAiResponses` JSON object
+/// (`[R13-Pr-M4 / R13-Pol-H4]`). Named completion lifecycle events read `/response/output`;
+/// standalone root or untyped `/response` wrappers read `/output` first and fall back to
+/// `/response/output` so reasoning, text, and tool extractors share one lookup.
+fn extract_openai_responses_output_array<'a>(
+    meta: &PolicyEventMeta,
+    val: &'a Value,
+) -> Option<&'a Vec<Value>> {
+    if !meta.is_recognized_output_event
+        || meta.envelope_family != Some(RequestResponseFamily::OpenAiResponses)
+    {
+        return None;
+    }
+    if matches!(
+        meta.resolved_event_type.as_deref(),
+        Some("response.completed" | "response.incomplete" | "response.done")
+    ) {
+        return val.pointer("/response/output").and_then(Value::as_array);
+    }
+    val.get("output")
+        .and_then(Value::as_array)
+        .or_else(|| val.pointer("/response/output").and_then(Value::as_array))
+}
+
+fn extract_openai_reasoning_digests_from_json_value(val: &Value) -> Option<Vec<[u8; 48]>> {
+    if let Value::Array(items) = val {
+        let mut out = Vec::new();
+        for item in items {
+            let sub = extract_openai_reasoning_digests_from_json_value(item)?;
+            if out.len().saturating_add(sub.len()) > MAX_ANCHOR_REASONING_ITEMS {
+                return None;
+            }
+            out.extend(sub);
+        }
+        return Some(out);
+    }
+    let meta = classify_policy_event_for_extraction(val, None, false);
+    if !meta.is_recognized_output_event
+        || meta.envelope_family != Some(RequestResponseFamily::OpenAiResponses)
+    {
+        return Some(Vec::new());
+    }
+    if meta.resolved_event_type.as_deref() == Some("response.output_item.done") {
+        if let Some(item) = val.get("item")
+            && is_openai_reasoning_item(item)
+        {
+            return Some(vec![hash_openai_reasoning_item_sha384(item)]);
+        }
+        return Some(Vec::new());
+    }
+    if let Some(output) = extract_openai_responses_output_array(&meta, val) {
+        return extract_openai_reasoning_digests_from_output_array(output);
+    }
+    Some(Vec::new())
+}
+
 /// Extracts ordered canonical SHA-384 digests of OpenAI Responses API `reasoning` items from a
-/// non-streaming JSON (`output[*]`) or streaming SSE/NDJSON (`response.output_item.done` /
-/// `response.completed` / `response.done` / `response.incomplete`) response body respecting
-/// the authenticated [`ResponseBodyFraming`] (`[R8-Pr-H4 / R9-Pr-H2]`).
+/// non-streaming JSON (`output[*]` or untyped `/response/output` wrapper) or streaming SSE/NDJSON
+/// (`response.output_item.done` / `response.completed` / `response.done` / `response.incomplete`)
+/// response body respecting the authenticated [`ResponseBodyFraming`] (`[R8-Pr-H4 / R9-Pr-H2 /
+/// R13-Pr-M4]`).
 ///
 /// Returns `None` (fail-closed unanchorable) if the response contains more than
 /// [`MAX_ANCHOR_REASONING_ITEMS`] (256) reasoning items.
@@ -3795,28 +3936,7 @@ fn extract_openai_reasoning_digests_from_response_with_framing(
         return Some(Vec::new());
     }
     if let Some(val) = try_parse_whole_response_json(response_body, framing) {
-        let ev_type = val.get("type").and_then(Value::as_str);
-        if matches!(
-            ev_type,
-            Some("response.completed" | "response.incomplete" | "response.done")
-        ) {
-            if let Some(output) = val.pointer("/response/output").and_then(Value::as_array) {
-                return extract_openai_reasoning_digests_from_output_array(output);
-            }
-            return Some(Vec::new());
-        }
-        if ev_type == Some("response.output_item.done") {
-            if let Some(item) = val.get("item")
-                && is_openai_reasoning_item(item)
-            {
-                return Some(vec![hash_openai_reasoning_item_sha384(item)]);
-            }
-            return Some(Vec::new());
-        }
-        if let Some(output) = val.get("output").and_then(Value::as_array) {
-            return extract_openai_reasoning_digests_from_output_array(output);
-        }
-        return Some(Vec::new());
+        return extract_openai_reasoning_digests_from_json_value(&val);
     } else if framing == ResponseBodyFraming::Json {
         return Some(Vec::new());
     }
@@ -3829,11 +3949,29 @@ fn extract_openai_reasoning_digests_from_response_with_framing(
         if overflow || !meta.is_recognized_output_event {
             return;
         }
+        if let Value::Array(_) = ev {
+            match extract_openai_reasoning_digests_from_json_value(ev) {
+                Some(sub) => {
+                    if done_item_digests.len().saturating_add(sub.len())
+                        > MAX_ANCHOR_REASONING_ITEMS
+                    {
+                        overflow = true;
+                    } else {
+                        done_item_digests.extend(sub);
+                    }
+                }
+                None => overflow = true,
+            }
+            return;
+        }
+        if meta.envelope_family != Some(RequestResponseFamily::OpenAiResponses) {
+            return;
+        }
         let ev_type = meta.resolved_event_type.as_deref();
         if matches!(
             ev_type,
             Some("response.completed" | "response.incomplete" | "response.done")
-        ) && let Some(output) = ev.pointer("/response/output").and_then(Value::as_array)
+        ) && let Some(output) = extract_openai_responses_output_array(meta, ev)
         {
             match extract_openai_reasoning_digests_from_output_array(output) {
                 Some(v) => completed_digests = Some(v),
@@ -3849,6 +3987,25 @@ fn extract_openai_reasoning_digests_from_response_with_framing(
                 overflow = true;
             } else {
                 done_item_digests.push(hash_openai_reasoning_item_sha384(item));
+            }
+            return;
+        }
+        if matches!(
+            framing,
+            ResponseBodyFraming::JsonSeq | ResponseBodyFraming::Ndjson | ResponseBodyFraming::Auto
+        ) && let Some(output) = extract_openai_responses_output_array(meta, ev)
+        {
+            match extract_openai_reasoning_digests_from_output_array(output) {
+                Some(sub) => {
+                    if done_item_digests.len().saturating_add(sub.len())
+                        > MAX_ANCHOR_REASONING_ITEMS
+                    {
+                        overflow = true;
+                    } else {
+                        done_item_digests.extend(sub);
+                    }
+                }
+                None => overflow = true,
             }
         }
     });
@@ -3928,11 +4085,13 @@ fn verify_assistant_turn_continuity_with_framing(
         return false;
     }
 
-    let expected_segments = extract_ordered_assistant_segments_from_response_with_framing(
+    let Some(expected_segments) = extract_ordered_assistant_segments_from_response_with_framing(
         prev_response_body,
         prev_response_preview,
         framing,
-    );
+    ) else {
+        return false;
+    };
 
     if expected_ref.is_empty() {
         if !actual.text.trim().is_empty() {
@@ -4135,7 +4294,8 @@ fn tool_call_has_conflicting_aliases(obj: &Value, kind: &str) -> bool {
             {
                 return true;
             }
-            has_non_null_field(obj, "name")
+            has_non_null_field(obj, "call_id")
+                || has_non_null_field(obj, "name")
                 || has_non_null_field(obj, "tool_name")
                 || has_non_null_field(obj, "input")
                 || has_non_null_field(obj, "arguments")
@@ -4144,20 +4304,30 @@ fn tool_call_has_conflicting_aliases(obj: &Value, kind: &str) -> bool {
                 || has_non_null_pointer(obj, "/function/args")
                 || has_non_null_pointer(obj, "/function/tool_name")
         }
-        "function_call" | "legacy_function_call" => {
+        "function_call" => {
             has_non_null_field(obj, "tool_name")
                 || has_non_null_field(obj, "function")
                 || has_non_null_field(obj, "input")
                 || has_non_null_field(obj, "args")
         }
+        "legacy_function_call" => {
+            has_non_null_field(obj, "id")
+                || has_non_null_field(obj, "call_id")
+                || has_non_null_field(obj, "tool_name")
+                || has_non_null_field(obj, "function")
+                || has_non_null_field(obj, "input")
+                || has_non_null_field(obj, "args")
+        }
         "tool_use" | "mcp_tool_use" | "server_tool_use" => {
-            has_non_null_field(obj, "tool_name")
+            has_non_null_field(obj, "call_id")
+                || has_non_null_field(obj, "tool_name")
                 || has_non_null_field(obj, "function")
                 || has_non_null_field(obj, "arguments")
                 || has_non_null_field(obj, "args")
         }
         "gemini_function_call" => {
-            has_non_null_field(obj, "tool_name")
+            has_non_null_field(obj, "call_id")
+                || has_non_null_field(obj, "tool_name")
                 || has_non_null_field(obj, "function")
                 || has_non_null_field(obj, "input")
                 || has_non_null_field(obj, "arguments")
@@ -4169,7 +4339,8 @@ fn tool_call_has_conflicting_aliases(obj: &Value, kind: &str) -> bool {
                 || has_non_null_field(obj, "args")
         }
         "mcp_call" | "mcp_approval_request" => {
-            has_non_null_field(obj, "tool_name")
+            has_non_null_field(obj, "call_id")
+                || has_non_null_field(obj, "tool_name")
                 || has_non_null_field(obj, "function")
                 || has_non_null_field(obj, "input")
                 || has_non_null_field(obj, "args")
@@ -4181,12 +4352,16 @@ fn tool_call_has_conflicting_aliases(obj: &Value, kind: &str) -> bool {
                 || has_non_null_field(obj, "input")
                 || has_non_null_field(obj, "args")
         }
+        "computer_call" => {
+            has_non_null_field(obj, "tool_name") || has_non_null_field(obj, "function")
+        }
         "code_interpreter_call"
         | "file_search_call"
         | "web_search_call"
-        | "computer_call"
         | "image_generation_call" => {
-            has_non_null_field(obj, "tool_name") || has_non_null_field(obj, "function")
+            has_non_null_field(obj, "call_id")
+                || has_non_null_field(obj, "tool_name")
+                || has_non_null_field(obj, "function")
         }
         _ => false,
     }
@@ -4228,13 +4403,42 @@ fn extract_tool_name_for_kind<'a>(obj: &'a Value, kind: &str, fallback: &'a str)
         .to_string()
 }
 
-fn extract_tool_call_id_from_obj(obj: &Value) -> Option<String> {
-    obj.get("call_id")
-        .and_then(Value::as_str)
-        .or_else(|| obj.get("id").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+/// Selects the wire-format-authoritative verbatim tool-call identifier for `kind` without
+/// trimming (`[R13-Pr-H3]`):
+/// - Chat Completions `"function"`, Anthropic `"tool_use"` / `"mcp_tool_use"` /
+///   `"server_tool_use"`, Gemini `"gemini_function_call"`, and Responses built-ins
+///   (`"code_interpreter_call"`, `"file_search_call"`, `"web_search_call"`, `"mcp_call"`,
+///   `"mcp_approval_request"`, `"image_generation_call"`): strictly `"id"`.
+/// - OpenAI Responses client-invoked call items (`"function_call"`, `"custom_tool_call"`,
+///   `"local_shell_call"`, `"shell_call"`, `"apply_patch_call"`, `"computer_call"`): strictly
+///   `"call_id"` (preserving distinct item `"id"` such as `"fc_..."` without shadowing).
+/// - Legacy `"legacy_function_call"`: `None`.
+fn extract_tool_call_id_for_kind(obj: &Value, kind: &str) -> Option<String> {
+    let raw = match kind {
+        "function"
+        | "tool_use"
+        | "mcp_tool_use"
+        | "server_tool_use"
+        | "gemini_function_call"
+        | "code_interpreter_call"
+        | "file_search_call"
+        | "web_search_call"
+        | "mcp_call"
+        | "mcp_approval_request"
+        | "image_generation_call" => obj.get("id").and_then(Value::as_str),
+        "function_call"
+        | "custom_tool_call"
+        | "local_shell_call"
+        | "shell_call"
+        | "apply_patch_call"
+        | "computer_call" => obj.get("call_id").and_then(Value::as_str),
+        "legacy_function_call" => None,
+        _ => obj
+            .get("call_id")
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("id").and_then(Value::as_str)),
+    };
+    raw.filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 fn extract_tool_args_for_kind(obj: &Value, kind: &str) -> Option<String> {
@@ -4353,7 +4557,7 @@ fn extract_tool_call_from_obj<'a>(obj: &'a Value, fallback: &'a str) -> Canonica
     let args_canonical = extract_tool_args_for_kind(obj, &kind);
     CanonicalToolCall {
         name: extract_tool_name_for_kind(obj, &kind, fallback),
-        call_id: extract_tool_call_id_from_obj(obj),
+        call_id: extract_tool_call_id_for_kind(obj, &kind),
         server_label: extract_tool_server_label_from_obj(obj),
         args_canonical,
         alias_conflict,
@@ -4366,7 +4570,7 @@ fn extract_gemini_function_call(fc: &Value) -> CanonicalToolCall {
     CanonicalToolCall {
         kind: "gemini_function_call".to_string(),
         name: extract_tool_name_for_kind(fc, "gemini_function_call", "function_call"),
-        call_id: extract_tool_call_id_from_obj(fc),
+        call_id: extract_tool_call_id_for_kind(fc, "gemini_function_call"),
         server_label: extract_tool_server_label_from_obj(fc),
         args_canonical: extract_tool_args_for_kind(fc, "gemini_function_call"),
         alias_conflict,
@@ -4424,7 +4628,47 @@ fn item_has_tool_call(item: &Value) -> bool {
     false
 }
 
-fn extract_tool_calls_from_recognized_json_object(val: &Value) -> Vec<CanonicalToolCall> {
+fn extract_openai_responses_tool_calls_with_item_ids_from_output(
+    output: &[Value],
+) -> Vec<(Option<String>, CanonicalToolCall)> {
+    let mut out = Vec::new();
+    for item in output {
+        if item.as_object().is_some_and(obj_has_explicit_non_assistant_role) {
+            continue;
+        }
+        if let Some(t) = item.get("type").and_then(Value::as_str)
+            && is_tool_call_type(t)
+        {
+            let item_id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            out.push((item_id, extract_tool_call_from_obj(item, t)));
+        }
+        if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                out.push((None, extract_tool_call_from_obj(tc, "function")));
+            }
+        }
+    }
+    out
+}
+
+/// Selects the authoritative Gemini `candidates` object aligned with `policy.rs`
+/// (`GoogleGenerateContentTopLevel` takes precedence over `GoogleGenerateContentNestedResponse`).
+fn gemini_candidates_root(val: &Value) -> &Value {
+    if val.get("candidates").and_then(Value::as_array).is_some() {
+        val
+    } else {
+        val.get("response").unwrap_or(val)
+    }
+}
+
+fn extract_tool_calls_from_recognized_json_object(
+    meta: &PolicyEventMeta,
+    val: &Value,
+) -> Vec<CanonicalToolCall> {
     let Some(obj) = val.as_object() else {
         return Vec::new();
     };
@@ -4432,103 +4676,105 @@ fn extract_tool_calls_from_recognized_json_object(val: &Value) -> Vec<CanonicalT
         return Vec::new();
     }
     let mut out = Vec::new();
-    // 1. Anthropic Messages JSON: {"content":[{"type":"tool_use"|"mcp_tool_use","id":"...","name":"...","input":{...}}]}
-    if let Some(blocks) = val.get("content").and_then(Value::as_array) {
-        for b in blocks {
-            if b.as_object().is_some_and(obj_has_explicit_non_assistant_role) {
-                continue;
-            }
-            if let Some(t) = b.get("type").and_then(Value::as_str)
-                && is_tool_call_type(t)
-            {
-                out.push(extract_tool_call_from_obj(b, t));
-            }
-        }
-    }
-    // 2. OpenAI Responses JSON: {"output":[...]} or {"response":{"output":[...]}}
-    let output_arr = val
-        .get("output")
-        .or_else(|| val.pointer("/response/output"))
-        .and_then(Value::as_array);
-    if let Some(output) = output_arr {
-        for item in output {
-            if item.as_object().is_some_and(obj_has_explicit_non_assistant_role) {
-                continue;
-            }
-            if let Some(t) = item.get("type").and_then(Value::as_str)
-                && is_tool_call_type(t)
-            {
-                out.push(extract_tool_call_from_obj(item, t));
-            }
-            if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) {
-                for tc in tcs {
-                    out.push(extract_tool_call_from_obj(tc, "function"));
-                }
-            }
-        }
-    }
-    // 3. OpenAI Chat Completions JSON: {"choices":[{"index":0,"message":{"tool_calls":[...] | "function_call":{...}}}]}
-    // [R7-Pr-M3 / R12-Pr-H5] Restrict to primary choice index 0 and skip explicit non-assistant roles.
-    if let Some(choices) = val.get("choices").and_then(Value::as_array) {
-        for (pos, c) in choices.iter().enumerate() {
-            let idx = c
-                .get("index")
-                .and_then(Value::as_u64)
-                .unwrap_or(pos as u64);
-            if idx != 0 {
-                continue;
-            }
-            if chat_choice_has_non_assistant_role(c) {
-                break;
-            }
-            if let Some(tcs) = c.pointer("/message/tool_calls").and_then(Value::as_array) {
-                for tc in tcs {
-                    out.push(extract_tool_call_from_obj(tc, "function"));
-                }
-            }
-            if let Some(fc) = c
-                .pointer("/message/function_call")
-                .filter(|v| v.is_object())
-            {
-                out.push(extract_legacy_function_call(fc));
-            }
-            break;
-        }
-    }
-    // 4. Gemini / Antigravity Cloud Code JSON: {"response":{"candidates":[...]}} or {"candidates":[...]}
-    // [R7-Pr-M3 / R12-Pol-H4] Restrict to primary candidate index 0 and reject explicit non-model roles.
-    let cand_root = val.get("response").unwrap_or(val);
-    if let Some(candidates) = cand_root.get("candidates").and_then(Value::as_array) {
-        for (pos, cand) in candidates.iter().enumerate() {
-            let idx = cand
-                .get("index")
-                .and_then(Value::as_u64)
-                .unwrap_or(pos as u64);
-            if idx != 0 {
-                continue;
-            }
-            if gemini_candidate_has_non_model_role(cand) {
-                break;
-            }
-            if let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) {
-                for part in parts {
-                    let fc_camel = part.get("functionCall").filter(|v| !v.is_null());
-                    let fc_snake = part.get("function_call").filter(|v| !v.is_null());
-                    match (fc_camel, fc_snake) {
-                        (Some(fc), Some(_)) => {
-                            let mut tc = extract_gemini_function_call(fc);
-                            tc.alias_conflict = true;
-                            out.push(tc);
-                        }
-                        (Some(fc), None) | (None, Some(fc)) => {
-                            out.push(extract_gemini_function_call(fc));
-                        }
-                        (None, None) => {}
+    match meta.envelope_family {
+        // 1. Anthropic Messages JSON: {"content":[{"type":"tool_use"|"mcp_tool_use","id":"...","name":"...","input":{...}}]}
+        Some(RequestResponseFamily::AnthropicMessages) => {
+            if let Some(blocks) = val.get("content").and_then(Value::as_array) {
+                for b in blocks {
+                    if b.as_object().is_some_and(obj_has_explicit_non_assistant_role) {
+                        continue;
+                    }
+                    if let Some(t) = b.get("type").and_then(Value::as_str)
+                        && is_tool_call_type(t)
+                    {
+                        out.push(extract_tool_call_from_obj(b, t));
                     }
                 }
             }
-            break;
         }
+        // 2. OpenAI Responses JSON: {"output":[...]} or {"response":{"output":[...]}}
+        Some(RequestResponseFamily::OpenAiResponses) => {
+            if let Some(output) = extract_openai_responses_output_array(meta, val) {
+                out.extend(
+                    extract_openai_responses_tool_calls_with_item_ids_from_output(output)
+                        .into_iter()
+                        .map(|(_, tc)| tc),
+                );
+            }
+        }
+        // 3. OpenAI Chat Completions JSON: {"choices":[{"index":0,"message":{"tool_calls":[...] | "function_call":{...}}}]}
+        // [R7-Pr-M3 / R12-Pr-H5] Restrict to primary choice index 0 and skip explicit non-assistant roles.
+        Some(RequestResponseFamily::OpenAiChatCompletions) => {
+            if let Some(choices) = val.get("choices").and_then(Value::as_array) {
+                for (pos, c) in choices.iter().enumerate() {
+                    let idx = c
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(pos as u64);
+                    if idx != 0 {
+                        continue;
+                    }
+                    if chat_choice_has_non_assistant_role(c) {
+                        break;
+                    }
+                    if let Some(tcs) = c.pointer("/message/tool_calls").and_then(Value::as_array) {
+                        for tc in tcs {
+                            out.push(extract_tool_call_from_obj(tc, "function"));
+                        }
+                    }
+                    if let Some(fc) = c
+                        .pointer("/message/function_call")
+                        .filter(|v| v.is_object())
+                    {
+                        out.push(extract_legacy_function_call(fc));
+                    }
+                    break;
+                }
+            }
+        }
+        // 4. Gemini / Antigravity Cloud Code JSON: {"response":{"candidates":[...]}} or {"candidates":[...]}
+        // [R7-Pr-M3 / R12-Pol-H4] Restrict to primary candidate index 0 and reject explicit non-model roles.
+        Some(RequestResponseFamily::GoogleGenerateContent) => {
+            let cand_root = gemini_candidates_root(val);
+            if let Some(candidates) = cand_root.get("candidates").and_then(Value::as_array) {
+                for (pos, cand) in candidates.iter().enumerate() {
+                    let idx = cand
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(pos as u64);
+                    if idx != 0 {
+                        continue;
+                    }
+                    if gemini_candidate_has_non_model_role(cand) {
+                        break;
+                    }
+                    if let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) {
+                        for part in parts {
+                            let fc_camel = part.get("functionCall").filter(|v| !v.is_null());
+                            let fc_snake = part.get("function_call").filter(|v| !v.is_null());
+                            match (fc_camel, fc_snake) {
+                                (Some(fc), Some(_)) => {
+                                    let mut tc = extract_gemini_function_call(fc);
+                                    tc.alias_conflict = true;
+                                    out.push(tc);
+                                }
+                                (Some(fc), None) | (None, Some(fc)) => {
+                                    out.push(extract_gemini_function_call(fc));
+                                }
+                                (None, None) => {}
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        Some(
+            RequestResponseFamily::OpenAiTextCompletions
+            | RequestResponseFamily::AnthropicLegacyComplete
+            | RequestResponseFamily::Generic,
+        )
+        | None => {}
     }
     out
 }
@@ -4545,7 +4791,7 @@ fn extract_tool_calls_from_json_response(val: &Value) -> Vec<CanonicalToolCall> 
     if !meta.is_recognized_output_event {
         return Vec::new();
     }
-    extract_tool_calls_from_recognized_json_object(val)
+    extract_tool_calls_from_recognized_json_object(&meta, val)
 }
 
 fn extract_tool_calls_from_response_with_framing(
@@ -4622,7 +4868,8 @@ fn extract_tool_calls_from_response_with_framing(
         let ev_type = meta.resolved_event_type.as_deref();
 
         // Anthropic SSE: content_block_start captures (index, kind, id, name, server_label, initial_input)
-        if ev_type == Some("content_block_start")
+        if meta.envelope_family == Some(RequestResponseFamily::AnthropicMessages)
+            && ev_type == Some("content_block_start")
             && let Some(blk) = ev.get("content_block")
             && let Some(t) = blk.get("type").and_then(Value::as_str)
             && is_tool_call_type(t)
@@ -4639,7 +4886,7 @@ fn extract_tool_calls_from_response_with_framing(
             anthropic_tools.push(PendingAnthropicTool {
                 index: idx,
                 name: extract_tool_name_for_kind(blk, &kind, t),
-                call_id: extract_tool_call_id_from_obj(blk),
+                call_id: extract_tool_call_id_for_kind(blk, &kind),
                 server_label: extract_tool_server_label_from_obj(blk),
                 initial_input,
                 partial_json: String::new(),
@@ -4650,7 +4897,8 @@ fn extract_tool_calls_from_response_with_framing(
             return;
         }
         // Anthropic SSE: content_block_delta with input_json_delta accumulates partial_json by index.
-        if ev_type == Some("content_block_delta")
+        if meta.envelope_family == Some(RequestResponseFamily::AnthropicMessages)
+            && ev_type == Some("content_block_delta")
             && let Some(delta) = ev.get("delta")
             && delta.get("type").and_then(Value::as_str) == Some("input_json_delta")
             && let Some(pj) = delta.get("partial_json").and_then(Value::as_str)
@@ -4673,17 +4921,23 @@ fn extract_tool_calls_from_response_with_framing(
 
         // OpenAI Responses SSE / WS NDJSON: completed/done/incomplete event carries authoritative
         // output list ONLY when `response.output` is actually an array.
-        if matches!(
-            ev_type,
-            Some("response.completed" | "response.incomplete" | "response.done")
-        ) && let Some(resp) = ev.get("response")
+        if meta.envelope_family == Some(RequestResponseFamily::OpenAiResponses)
+            && matches!(
+                ev_type,
+                Some("response.completed" | "response.incomplete" | "response.done")
+            )
+            && let Some(output) = extract_openai_responses_output_array(meta, ev)
         {
-            if resp.get("output").and_then(Value::as_array).is_some() {
-                completed_tools = Some(extract_tool_calls_from_recognized_json_object(resp));
-            }
+            completed_tools = Some(
+                extract_openai_responses_tool_calls_with_item_ids_from_output(output)
+                    .into_iter()
+                    .map(|(_, tc)| tc)
+                    .collect(),
+            );
             return;
         }
-        if ev_type == Some("response.output_item.done")
+        if meta.envelope_family == Some(RequestResponseFamily::OpenAiResponses)
+            && ev_type == Some("response.output_item.done")
             && let Some(item) = ev.get("item")
             && !item.as_object().is_some_and(obj_has_explicit_non_assistant_role)
             && let Some(t) = item.get("type").and_then(Value::as_str)
@@ -4824,7 +5078,9 @@ fn extract_tool_calls_from_response_with_framing(
         // [R7-Pr-M3 / R7-Pr-M18 / R12-Pr-H5] Reserve delta accumulation strictly for chunk
         // `delta` choices; delegate complete `message` choices (e.g. Chat Completions records
         // inside `application/json-seq` or NDJSON) to the whole-response extractor!
-        if let Some(choices) = ev.get("choices").and_then(Value::as_array) {
+        if meta.envelope_family == Some(RequestResponseFamily::OpenAiChatCompletions)
+            && let Some(choices) = ev.get("choices").and_then(Value::as_array)
+        {
             let mut has_final_message_choice = false;
             for (pos, c) in choices.iter().enumerate() {
                 let choice_idx = c
@@ -4885,7 +5141,7 @@ fn extract_tool_calls_from_response_with_framing(
                             if let Some(sl) = extract_tool_server_label_from_obj(tc) {
                                 entry.server_label = Some(sl);
                             }
-                            if let Some(id) = extract_tool_call_id_from_obj(tc) {
+                            if let Some(id) = extract_tool_call_id_for_kind(tc, eff_kind) {
                                 entry.call_id = Some(id);
                             }
                             // [R12-Pr-H2] Use wire-format-authoritative `/function/name` and
@@ -4951,15 +5207,17 @@ fn extract_tool_calls_from_response_with_framing(
                 break;
             }
             if has_final_message_choice {
-                direct_record_tools.extend(extract_tool_calls_from_recognized_json_object(ev));
+                direct_record_tools.extend(extract_tool_calls_from_recognized_json_object(meta, ev));
             }
             return;
         }
 
         // Gemini / Antigravity Cloud Code SSE: candidates[index==0].content.parts[].functionCall
         // [R7-Pr-M3 / R12-Pol-H4] Restrict to primary candidate index 0 and reject explicit non-model roles.
-        let cand_root = ev.get("response").unwrap_or(ev);
-        if let Some(candidates) = cand_root.get("candidates").and_then(Value::as_array) {
+        let cand_root = gemini_candidates_root(ev);
+        if meta.envelope_family == Some(RequestResponseFamily::GoogleGenerateContent)
+            && let Some(candidates) = cand_root.get("candidates").and_then(Value::as_array)
+        {
             for (pos, cand) in candidates.iter().enumerate() {
                 let idx = cand
                     .get("index")
@@ -4996,7 +5254,7 @@ fn extract_tool_calls_from_response_with_framing(
             framing,
             ResponseBodyFraming::JsonSeq | ResponseBodyFraming::Ndjson | ResponseBodyFraming::Auto
         ) {
-            direct_record_tools.extend(extract_tool_calls_from_recognized_json_object(ev));
+            direct_record_tools.extend(extract_tool_calls_from_recognized_json_object(meta, ev));
         }
     });
 
@@ -5106,7 +5364,7 @@ fn collect_gemini_thought_metadata_from_recognized_json_object(
     val: &Value,
     out: &mut GeminiThoughtMetadata,
 ) {
-    let cand_root = val.get("response").unwrap_or(val);
+    let cand_root = gemini_candidates_root(val);
     let Some(candidates) = cand_root.get("candidates").and_then(Value::as_array) else {
         return;
     };
@@ -5230,7 +5488,8 @@ fn extract_assistant_text_from_response_with_framing(
         }
         let ev_type = meta.resolved_event_type.as_deref();
         // Anthropic: {"type":"content_block_delta","delta":{"type":"text_delta","text":"..."}}
-        if ev_type == Some("content_block_delta")
+        if meta.envelope_family == Some(RequestResponseFamily::AnthropicMessages)
+            && ev_type == Some("content_block_delta")
             && let Some(t) = ev
                 .get("delta")
                 .and_then(|d| d.get("text"))
@@ -5241,24 +5500,30 @@ fn extract_assistant_text_from_response_with_framing(
         }
         // OpenAI Responses API (HTTP SSE & Codex WebSocket NDJSON):
         // {"type":"response.output_text.delta","delta":"..."} (or SSE `event: response.output_text.delta`)
-        if ev_type == Some("response.output_text.delta")
+        if meta.envelope_family == Some(RequestResponseFamily::OpenAiResponses)
+            && ev_type == Some("response.output_text.delta")
+            && !ev.as_object().is_some_and(obj_has_explicit_non_assistant_role)
             && let Some(t) = ev.get("delta").and_then(Value::as_str)
         {
             sse_text.push_str(t);
             return;
         }
         // OpenAI Responses output_text.done fallback
-        if ev_type == Some("response.output_text.done")
+        if meta.envelope_family == Some(RequestResponseFamily::OpenAiResponses)
+            && ev_type == Some("response.output_text.done")
+            && !ev.as_object().is_some_and(obj_has_explicit_non_assistant_role)
             && let Some(t) = ev.get("text").and_then(Value::as_str)
         {
             done_fallback.push_str(t);
             return;
         }
         // OpenAI Responses completed/done/incomplete fallback (HTTP SSE & Codex WebSocket NDJSON)
-        if matches!(
-            ev_type,
-            Some("response.completed" | "response.incomplete" | "response.done")
-        ) && let Some(resp) = ev.get("response")
+        if meta.envelope_family == Some(RequestResponseFamily::OpenAiResponses)
+            && matches!(
+                ev_type,
+                Some("response.completed" | "response.incomplete" | "response.done")
+            )
+            && let Some(resp) = ev.get("response")
             && let Some(s) = extract_openai_responses_output_text(resp)
         {
             completed_fallback = Some(s);
@@ -5268,7 +5533,14 @@ fn extract_assistant_text_from_response_with_framing(
         // {"choices":[{"index":0,"delta":{"content":"..."}}]} or {"choices":[{"index":0,"text":"..."}]}
         // [R6-N-M12 / R7-Pr-M4 / R12-Pr-H5 / R12-Pol-M3] Commit ONLY primary choice index 0
         // with assistant role; support complete `message.content` records in JSON-seq / NDJSON.
-        if let Some(choices) = ev.get("choices").and_then(Value::as_array) {
+        if matches!(
+            meta.envelope_family,
+            Some(
+                RequestResponseFamily::OpenAiChatCompletions
+                    | RequestResponseFamily::OpenAiTextCompletions
+            )
+        ) && let Some(choices) = ev.get("choices").and_then(Value::as_array)
+        {
             for (pos, c) in choices.iter().enumerate() {
                 let idx = c
                     .get("index")
@@ -5304,13 +5576,16 @@ fn extract_assistant_text_from_response_with_framing(
         }
         // Gemini / Antigravity Cloud Code SSE/JSON event:
         // {"response":{"candidates":[...]}} or {"candidates":[...]}
-        if let Some(s) = extract_gemini_candidates_text(ev.get("response").unwrap_or(ev)) {
+        if meta.envelope_family == Some(RequestResponseFamily::GoogleGenerateContent)
+            && let Some(s) = extract_gemini_candidates_text(gemini_candidates_root(ev))
+        {
             sse_text.push_str(&s);
             return;
         }
         // [R7-Pr-M4 / R12-Pol-H5] Legacy Anthropic Completions SSE: ONLY when the resolved event
         // discriminator is literally `"completion"` (NEVER on arbitrary/metadata events!).
-        if ev_type == Some("completion")
+        if meta.envelope_family == Some(RequestResponseFamily::AnthropicLegacyComplete)
+            && ev_type == Some("completion")
             && let Some(t) = ev.get("completion").and_then(Value::as_str)
         {
             sse_text.push_str(t);
@@ -5374,15 +5649,11 @@ fn extract_gemini_candidates_text(val: &Value) -> Option<String> {
     if out.is_empty() { None } else { Some(out) }
 }
 
-/// Extracts assistant text from an OpenAI Responses response object (checking `output_text` and
-/// `output[*]`), strictly skipping explicit non-assistant roles (`[R12-Pol-H3]`) and non-message
-/// items so extraction and `policy.rs` agree 100%.
+/// Extracts assistant text from an OpenAI Responses response object (preferring `output[*]`
+/// assistant message items and falling back to `output_text` when `output` yields no text,
+/// matching [`extract_openai_responses_ordered_segments`] `[R12-Pol-H3 / R13-Pol-M3]`), strictly
+/// skipping explicit non-assistant roles and non-message items so extraction and `policy.rs` agree.
 fn extract_openai_responses_output_text(resp_val: &Value) -> Option<String> {
-    if let Some(s) = resp_val.get("output_text").and_then(Value::as_str)
-        && !s.is_empty()
-    {
-        return Some(s.to_string());
-    }
     if let Some(output) = resp_val.get("output").and_then(Value::as_array) {
         let mut out = String::new();
         for item in output {
@@ -5440,12 +5711,18 @@ fn extract_openai_responses_output_text(resp_val: &Value) -> Option<String> {
             return Some(out);
         }
     }
+    if let Some(s) = resp_val.get("output_text").and_then(Value::as_str)
+        && !s.is_empty()
+    {
+        return Some(s.to_string());
+    }
     None
 }
 
 /// Extracts assistant text from a single JSON object that has ALREADY passed
-/// [`classify_policy_event_for_extraction`] (`meta.is_recognized_output_event == true`)
-/// (`[R12-Pr-H6 / R12-Pol-H3 / R12-Pol-H4 / R12-Pol-H5]`).
+/// [`classify_policy_event_for_extraction`] (`meta.is_recognized_output_event == true`), reading
+/// STRICTLY the payload fields belonging to `meta.envelope_family` (`[R12-Pr-H6 / R12-Pol-H3 /
+/// R12-Pol-H4 / R12-Pol-H5 / R13-Pol-H4]`).
 fn extract_assistant_text_from_recognized_json_object(
     meta: &PolicyEventMeta,
     val: &Value,
@@ -5454,88 +5731,103 @@ fn extract_assistant_text_from_recognized_json_object(
     if obj_has_explicit_non_assistant_role(obj) {
         return None;
     }
-    // 1. OpenAI Responses JSON: root `output_text` / `output` OR supported `/response` wrapper!
-    if let Some(s) = extract_openai_responses_output_text(val) {
-        return Some(s);
-    }
-    if let Some(resp) = val.get("response").filter(|v| v.is_object())
-        && let Some(s) = extract_openai_responses_output_text(resp)
-    {
-        return Some(s);
-    }
-    // 2. Anthropic Messages JSON: {"content":[{"type":"text","text":"..."}]}
-    if let Some(blocks) = val.get("content").and_then(Value::as_array) {
-        let mut out = String::new();
-        for b in blocks {
-            let Some(b_obj) = b.as_object() else {
-                continue;
-            };
-            if obj_has_explicit_non_assistant_role(b_obj)
-                || b_obj.get("thought").and_then(Value::as_bool) == Some(true)
-            {
-                continue;
+    match meta.envelope_family {
+        // 1. OpenAI Responses JSON: root `output` / `output_text` OR supported `/response` wrapper!
+        Some(RequestResponseFamily::OpenAiResponses) => {
+            if matches!(
+                meta.resolved_event_type.as_deref(),
+                Some("response.completed" | "response.incomplete" | "response.done")
+            ) {
+                return val
+                    .get("response")
+                    .filter(|v| v.is_object())
+                    .and_then(extract_openai_responses_output_text);
             }
-            let is_text_block = match b_obj.get("type") {
-                None | Some(Value::Null) => true,
-                Some(Value::String(t)) => {
-                    let tl = t.trim();
-                    tl.eq_ignore_ascii_case("text") || tl.eq_ignore_ascii_case("output_text")
+            extract_openai_responses_output_text(val).or_else(|| {
+                val.get("response")
+                    .filter(|v| v.is_object())
+                    .and_then(extract_openai_responses_output_text)
+            })
+        }
+        // 2. Anthropic Messages JSON: {"content":[{"type":"text","text":"..."}]}
+        Some(RequestResponseFamily::AnthropicMessages) => {
+            let blocks = val.get("content").and_then(Value::as_array)?;
+            let mut out = String::new();
+            for b in blocks {
+                let Some(b_obj) = b.as_object() else {
+                    continue;
+                };
+                if obj_has_explicit_non_assistant_role(b_obj)
+                    || b_obj.get("thought").and_then(Value::as_bool) == Some(true)
+                {
+                    continue;
                 }
-                Some(_) => false,
-            };
-            if is_text_block
-                && let Some(t) = b_obj.get("text").and_then(Value::as_str)
-            {
-                out.push_str(t);
+                let is_text_block = match b_obj.get("type") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(t)) => {
+                        let tl = t.trim();
+                        tl.eq_ignore_ascii_case("text") || tl.eq_ignore_ascii_case("output_text")
+                    }
+                    Some(_) => false,
+                };
+                if is_text_block
+                    && let Some(t) = b_obj.get("text").and_then(Value::as_str)
+                {
+                    out.push_str(t);
+                }
             }
+            (!out.is_empty()).then_some(out)
         }
-        if !out.is_empty() {
-            return Some(out);
-        }
-    }
-    // 3. OpenAI Chat Completions & legacy Completions JSON:
-    // {"choices":[{"index":0,"message":{"content":"..."}}]} or {"choices":[{"index":0,"text":"..."}]}
-    // [R6-N-M12 / R7-Pr-M4] Commit ONLY primary choice index 0 with assistant role.
-    if let Some(choices) = val.get("choices").and_then(Value::as_array) {
-        let mut out = String::new();
-        for (pos, c) in choices.iter().enumerate() {
-            let idx = c
-                .get("index")
-                .and_then(Value::as_u64)
-                .unwrap_or(pos as u64);
-            if idx != 0 {
-                continue;
-            }
-            if chat_choice_has_non_assistant_role(c) {
+        // 3. OpenAI Chat Completions & legacy Completions JSON:
+        // {"choices":[{"index":0,"message":{"content":"..."}}]} or {"choices":[{"index":0,"text":"..."}]}
+        // [R6-N-M12 / R7-Pr-M4] Commit ONLY primary choice index 0 with assistant role.
+        Some(
+            RequestResponseFamily::OpenAiChatCompletions
+            | RequestResponseFamily::OpenAiTextCompletions,
+        ) => {
+            let choices = val.get("choices").and_then(Value::as_array)?;
+            let mut out = String::new();
+            for (pos, c) in choices.iter().enumerate() {
+                let idx = c
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(pos as u64);
+                if idx != 0 {
+                    continue;
+                }
+                if chat_choice_has_non_assistant_role(c) {
+                    break;
+                }
+                if let Some(s) = c
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str)
+                    .or_else(|| c.get("text").and_then(Value::as_str))
+                {
+                    out.push_str(s);
+                }
                 break;
             }
-            if let Some(s) = c
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_str)
-                .or_else(|| c.get("text").and_then(Value::as_str))
+            (!out.is_empty()).then_some(out)
+        }
+        // 4. Gemini / Antigravity Cloud Code JSON: {"response":{"candidates":[...]}} or {"candidates":[...]}
+        Some(RequestResponseFamily::GoogleGenerateContent) => {
+            extract_gemini_candidates_text(gemini_candidates_root(val))
+        }
+        // 5. [R7-Pr-M4 / R12-Pol-H5] Legacy Anthropic Completions JSON: ONLY on genuine
+        //    `type == "completion"` envelopes (already validated by `classify_policy_event_for_extraction`).
+        Some(RequestResponseFamily::AnthropicLegacyComplete) => {
+            if meta.resolved_event_type.as_deref() == Some("completion")
+                && let Some(s) = val.get("completion").and_then(Value::as_str)
+                && !s.is_empty()
             {
-                out.push_str(s);
+                Some(s.to_string())
+            } else {
+                None
             }
-            break;
         }
-        if !out.is_empty() {
-            return Some(out);
-        }
+        Some(RequestResponseFamily::Generic) | None => None,
     }
-    // 4. Gemini / Antigravity Cloud Code JSON: {"response":{"candidates":[...]}} or {"candidates":[...]}
-    if let Some(s) = extract_gemini_candidates_text(val.get("response").unwrap_or(val)) {
-        return Some(s);
-    }
-    // 5. [R7-Pr-M4 / R12-Pol-H5] Legacy Anthropic Completions JSON: ONLY on genuine
-    //    `type == "completion"` envelopes (already validated by `classify_policy_event_for_extraction`).
-    if meta.resolved_event_type.as_deref() == Some("completion")
-        && let Some(s) = val.get("completion").and_then(Value::as_str)
-        && !s.is_empty()
-    {
-        return Some(s.to_string());
-    }
-    None
 }
 
 fn extract_assistant_text_from_json_response(val: &Value) -> Option<String> {
@@ -5715,152 +6007,178 @@ fn extract_ordered_assistant_segments_from_recognized_json_object(
     if obj_has_explicit_non_assistant_role(obj) {
         return Vec::new();
     }
-    // 1. OpenAI Responses JSON (root OR `/response` wrapper)
-    let oai_root = extract_openai_responses_ordered_segments(val);
-    if !oai_root.is_empty() {
-        return oai_root;
-    }
-    if let Some(resp) = val.get("response").filter(|v| v.is_object()) {
-        let oai_nested = extract_openai_responses_ordered_segments(resp);
-        if !oai_nested.is_empty() {
-            return oai_nested;
+    match meta.envelope_family {
+        // 1. OpenAI Responses JSON (root OR `/response` wrapper)
+        Some(RequestResponseFamily::OpenAiResponses) => {
+            if matches!(
+                meta.resolved_event_type.as_deref(),
+                Some("response.completed" | "response.incomplete" | "response.done")
+            ) {
+                return val
+                    .get("response")
+                    .filter(|v| v.is_object())
+                    .map(extract_openai_responses_ordered_segments)
+                    .unwrap_or_default();
+            }
+            let oai_root = extract_openai_responses_ordered_segments(val);
+            if !oai_root.is_empty() {
+                return oai_root;
+            }
+            if let Some(resp) = val.get("response").filter(|v| v.is_object()) {
+                return extract_openai_responses_ordered_segments(resp);
+            }
+            Vec::new()
         }
-    }
-    // 2. Anthropic Messages JSON (`content` array preserving exact text/tool interleaving)
-    if let Some(blocks) = val.get("content").and_then(Value::as_array) {
-        let mut out = Vec::new();
-        for b in blocks {
-            let Some(b_obj) = b.as_object() else {
-                continue;
+        // 2. Anthropic Messages JSON (`content` array preserving exact text/tool interleaving)
+        Some(RequestResponseFamily::AnthropicMessages) => {
+            let Some(blocks) = val.get("content").and_then(Value::as_array) else {
+                return Vec::new();
             };
-            if obj_has_explicit_non_assistant_role(b_obj) {
-                continue;
-            }
-            if let Some(t) = b_obj.get("type").and_then(Value::as_str)
-                && is_tool_call_type(t)
-            {
-                out.push(OrderedAssistantSegment::Tool(extract_tool_call_from_obj(
-                    b, t,
-                )));
-                continue;
-            }
-            if b_obj.get("thought").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
-            let is_text_block = match b_obj.get("type") {
-                None | Some(Value::Null) => true,
-                Some(Value::String(t)) => {
-                    let tl = t.trim();
-                    tl.eq_ignore_ascii_case("text") || tl.eq_ignore_ascii_case("output_text")
+            let mut out = Vec::new();
+            for b in blocks {
+                let Some(b_obj) = b.as_object() else {
+                    continue;
+                };
+                if obj_has_explicit_non_assistant_role(b_obj) {
+                    continue;
                 }
-                Some(_) => false,
-            };
-            if is_text_block
-                && let Some(t) = b_obj.get("text").and_then(Value::as_str)
-            {
-                out.push(OrderedAssistantSegment::Text(t.to_string()));
-            }
-        }
-        if !out.is_empty() {
-            return out;
-        }
-    }
-    // 3. OpenAI Chat Completions & legacy Completions JSON (`choices[index==0]`: content then tools)
-    if let Some(choices) = val.get("choices").and_then(Value::as_array) {
-        let mut out = Vec::new();
-        for (pos, c) in choices.iter().enumerate() {
-            let idx = c
-                .get("index")
-                .and_then(Value::as_u64)
-                .unwrap_or(pos as u64);
-            if idx != 0 {
-                continue;
-            }
-            if chat_choice_has_non_assistant_role(c) {
-                break;
-            }
-            if let Some(s) = c
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_str)
-                .or_else(|| c.get("text").and_then(Value::as_str))
-            {
-                out.push(OrderedAssistantSegment::Text(s.to_string()));
-            }
-            if let Some(tcs) = c.pointer("/message/tool_calls").and_then(Value::as_array) {
-                for tc in tcs {
+                if let Some(t) = b_obj.get("type").and_then(Value::as_str)
+                    && is_tool_call_type(t)
+                {
                     out.push(OrderedAssistantSegment::Tool(extract_tool_call_from_obj(
-                        tc, "function",
+                        b, t,
                     )));
+                    continue;
+                }
+                if b_obj.get("thought").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                let is_text_block = match b_obj.get("type") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(t)) => {
+                        let tl = t.trim();
+                        tl.eq_ignore_ascii_case("text") || tl.eq_ignore_ascii_case("output_text")
+                    }
+                    Some(_) => false,
+                };
+                if is_text_block
+                    && let Some(t) = b_obj.get("text").and_then(Value::as_str)
+                {
+                    out.push(OrderedAssistantSegment::Text(t.to_string()));
                 }
             }
-            if let Some(fc) = c
-                .pointer("/message/function_call")
-                .filter(|v| v.is_object())
-            {
-                out.push(OrderedAssistantSegment::Tool(extract_legacy_function_call(
-                    fc,
-                )));
-            }
-            break;
+            out
         }
-        if !out.is_empty() {
-            return out;
-        }
-    }
-    // 4. Gemini / Antigravity Cloud Code JSON (`candidates[index==0].content.parts`)
-    let cand_root = val.get("response").unwrap_or(val);
-    if let Some(candidates) = cand_root.get("candidates").and_then(Value::as_array) {
-        let mut out = Vec::new();
-        for (pos, cand) in candidates.iter().enumerate() {
-            let idx = cand
-                .get("index")
-                .and_then(Value::as_u64)
-                .unwrap_or(pos as u64);
-            if idx != 0 {
-                continue;
-            }
-            if gemini_candidate_has_non_model_role(cand) {
-                break;
-            }
-            if let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) {
-                for part in parts {
-                    let fc_camel = part.get("functionCall").filter(|v| !v.is_null());
-                    let fc_snake = part.get("function_call").filter(|v| !v.is_null());
-                    match (fc_camel, fc_snake) {
-                        (Some(fc), Some(_)) => {
-                            let mut tc = extract_gemini_function_call(fc);
-                            tc.alias_conflict = true;
-                            out.push(OrderedAssistantSegment::Tool(tc));
-                        }
-                        (Some(fc), None) | (None, Some(fc)) => {
-                            out.push(OrderedAssistantSegment::Tool(extract_gemini_function_call(
-                                fc,
+        // 3. OpenAI Chat Completions & legacy Completions JSON (`choices[index==0]`: content then tools)
+        Some(
+            RequestResponseFamily::OpenAiChatCompletions
+            | RequestResponseFamily::OpenAiTextCompletions,
+        ) => {
+            let allow_tools =
+                meta.envelope_family == Some(RequestResponseFamily::OpenAiChatCompletions);
+            let Some(choices) = val.get("choices").and_then(Value::as_array) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for (pos, c) in choices.iter().enumerate() {
+                let idx = c
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(pos as u64);
+                if idx != 0 {
+                    continue;
+                }
+                if chat_choice_has_non_assistant_role(c) {
+                    break;
+                }
+                if let Some(s) = c
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str)
+                    .or_else(|| c.get("text").and_then(Value::as_str))
+                {
+                    out.push(OrderedAssistantSegment::Text(s.to_string()));
+                }
+                if allow_tools {
+                    if let Some(tcs) = c.pointer("/message/tool_calls").and_then(Value::as_array) {
+                        for tc in tcs {
+                            out.push(OrderedAssistantSegment::Tool(extract_tool_call_from_obj(
+                                tc, "function",
                             )));
                         }
-                        (None, None) => {}
                     }
-                    if part.get("thought").and_then(Value::as_bool) != Some(true)
-                        && let Some(t) = part.get("text").and_then(Value::as_str)
+                    if let Some(fc) = c
+                        .pointer("/message/function_call")
+                        .filter(|v| v.is_object())
                     {
-                        out.push(OrderedAssistantSegment::Text(t.to_string()));
+                        out.push(OrderedAssistantSegment::Tool(extract_legacy_function_call(
+                            fc,
+                        )));
                     }
                 }
+                break;
             }
-            break;
+            out
         }
-        if !out.is_empty() {
-            return out;
+        // 4. Gemini / Antigravity Cloud Code JSON (`candidates[index==0].content.parts`)
+        Some(RequestResponseFamily::GoogleGenerateContent) => {
+            let cand_root = gemini_candidates_root(val);
+            let Some(candidates) = cand_root.get("candidates").and_then(Value::as_array) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for (pos, cand) in candidates.iter().enumerate() {
+                let idx = cand
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(pos as u64);
+                if idx != 0 {
+                    continue;
+                }
+                if gemini_candidate_has_non_model_role(cand) {
+                    break;
+                }
+                if let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) {
+                    for part in parts {
+                        let fc_camel = part.get("functionCall").filter(|v| !v.is_null());
+                        let fc_snake = part.get("function_call").filter(|v| !v.is_null());
+                        match (fc_camel, fc_snake) {
+                            (Some(fc), Some(_)) => {
+                                let mut tc = extract_gemini_function_call(fc);
+                                tc.alias_conflict = true;
+                                out.push(OrderedAssistantSegment::Tool(tc));
+                            }
+                            (Some(fc), None) | (None, Some(fc)) => {
+                                out.push(OrderedAssistantSegment::Tool(
+                                    extract_gemini_function_call(fc),
+                                ));
+                            }
+                            (None, None) => {}
+                        }
+                        if part.get("thought").and_then(Value::as_bool) != Some(true)
+                            && let Some(t) = part.get("text").and_then(Value::as_str)
+                        {
+                            out.push(OrderedAssistantSegment::Text(t.to_string()));
+                        }
+                    }
+                }
+                break;
+            }
+            out
         }
+        // 5. Legacy Anthropic Completions JSON (`type == "completion"`)
+        Some(RequestResponseFamily::AnthropicLegacyComplete) => {
+            if meta.resolved_event_type.as_deref() == Some("completion")
+                && let Some(s) = val.get("completion").and_then(Value::as_str)
+                && !s.is_empty()
+            {
+                vec![OrderedAssistantSegment::Text(s.to_string())]
+            } else {
+                Vec::new()
+            }
+        }
+        Some(RequestResponseFamily::Generic) | None => Vec::new(),
     }
-    // 5. Legacy Anthropic Completions JSON (`type == "completion"`)
-    if meta.resolved_event_type.as_deref() == Some("completion")
-        && let Some(s) = val.get("completion").and_then(Value::as_str)
-        && !s.is_empty()
-    {
-        return vec![OrderedAssistantSegment::Text(s.to_string())];
-    }
-    Vec::new()
 }
 
 fn extract_ordered_assistant_segments_from_json_value(val: &Value) -> Vec<OrderedAssistantSegment> {
@@ -5879,20 +6197,22 @@ fn extract_ordered_assistant_segments_from_json_value(val: &Value) -> Vec<Ordere
 }
 
 /// Extracts the normalized ordered interleaved sequence of assistant text segments and tool-use
-/// calls from a response body (`[R12-Pr-M1]`), honoring authenticated [`ResponseBodyFraming`] and
-/// falling back to `response_preview` ONLY when `response_body` is empty.
+/// calls from a response body (`[R12-Pr-M1 / R13-Pr-M3]`), honoring authenticated
+/// [`ResponseBodyFraming`] and falling back to `response_preview` ONLY when `response_body` is
+/// empty. Returns `None` (fail-closed) when a tools-only completion snapshot cannot be
+/// unambiguously merged into streamed tool output slots.
 fn extract_ordered_assistant_segments_from_response_with_framing(
     response_body: &[u8],
     response_preview: &str,
     framing: ResponseBodyFraming,
-) -> Vec<OrderedAssistantSegment> {
+) -> Option<Vec<OrderedAssistantSegment>> {
     if response_body.is_empty() {
         let trimmed = response_preview.trim();
-        return if trimmed.is_empty() {
+        return Some(if trimmed.is_empty() {
             Vec::new()
         } else {
             vec![OrderedAssistantSegment::Text(trimmed.to_string())]
-        };
+        });
     }
 
     if let Some(val) = try_parse_whole_response_json(response_body, framing) {
@@ -5900,10 +6220,10 @@ fn extract_ordered_assistant_segments_from_response_with_framing(
             extract_ordered_assistant_segments_from_json_value(&val),
         );
         if !whole.is_empty() || framing == ResponseBodyFraming::Json {
-            return whole;
+            return Some(whole);
         }
     } else if framing == ResponseBodyFraming::Json {
-        return Vec::new();
+        return Some(Vec::new());
     }
 
     extract_ordered_assistant_segments_from_stream_with_framing(response_body, framing)
@@ -5913,7 +6233,7 @@ fn extract_ordered_assistant_segments_from_response_with_framing(
 fn extract_ordered_assistant_segments_from_stream_with_framing(
     response_body: &[u8],
     framing: ResponseBodyFraming,
-) -> Vec<OrderedAssistantSegment> {
+) -> Option<Vec<OrderedAssistantSegment>> {
 
     enum AnthropicSlot {
         Text(String),
@@ -5943,6 +6263,7 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
             finalized_text: Option<String>,
         },
         Tool {
+            item_id: Option<String>,
             call: CanonicalToolCall,
             args_buf: String,
             has_args_buf: bool,
@@ -5969,6 +6290,7 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
     let mut resp_by_output_idx_no_id: HashMap<u64, usize> = HashMap::new();
     let mut resp_by_item_id_no_idx: HashMap<String, usize> = HashMap::new();
     let mut completed_segments: Option<Vec<OrderedAssistantSegment>> = None;
+    let mut completed_tools_with_ids: Option<Vec<(Option<String>, CanonicalToolCall)>> = None;
 
     let find_resp_slot = |ev: &Value,
                           slots: &[ResponsesSlot],
@@ -6010,7 +6332,8 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
         let ev_type = meta.resolved_event_type.as_deref();
 
         // Anthropic SSE
-        if ev_type == Some("content_block_start")
+        if meta.envelope_family == Some(RequestResponseFamily::AnthropicMessages)
+            && ev_type == Some("content_block_start")
             && let Some(blk) = ev.get("content_block")
         {
             let idx = ev.get("index").and_then(Value::as_u64).unwrap_or_else(|| {
@@ -6027,7 +6350,7 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                 let alias_conflict = tool_call_has_conflicting_aliases(blk, &kind);
                 anthropic_slots.push(AnthropicSlot::Tool {
                     name: extract_tool_name_for_kind(blk, &kind, t),
-                    call_id: extract_tool_call_id_from_obj(blk),
+                    call_id: extract_tool_call_id_for_kind(blk, &kind),
                     server_label: extract_tool_server_label_from_obj(blk),
                     initial_input,
                     partial_json: String::new(),
@@ -6052,7 +6375,8 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
             }
             return;
         }
-        if ev_type == Some("content_block_delta")
+        if meta.envelope_family == Some(RequestResponseFamily::AnthropicMessages)
+            && ev_type == Some("content_block_delta")
             && let Some(delta) = ev.get("delta")
         {
             if delta.get("type").and_then(Value::as_str) == Some("input_json_delta")
@@ -6103,10 +6427,12 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
         }
 
         // OpenAI Responses SSE / WS NDJSON
-        if matches!(
-            ev_type,
-            Some("response.completed" | "response.incomplete" | "response.done")
-        ) && let Some(resp) = ev.get("response")
+        if meta.envelope_family == Some(RequestResponseFamily::OpenAiResponses)
+            && matches!(
+                ev_type,
+                Some("response.completed" | "response.incomplete" | "response.done")
+            )
+            && let Some(resp) = ev.get("response")
         {
             if resp.get("output").and_then(Value::as_array).is_some()
                 || resp
@@ -6115,10 +6441,17 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                     .is_some_and(|s| !s.is_empty())
             {
                 completed_segments = Some(extract_openai_responses_ordered_segments(resp));
+                completed_tools_with_ids = Some(
+                    resp.get("output")
+                        .and_then(Value::as_array)
+                        .map(|arr| extract_openai_responses_tool_calls_with_item_ids_from_output(arr))
+                        .unwrap_or_default(),
+                );
             }
             return;
         }
-        if ev_type == Some("response.output_item.added")
+        if meta.envelope_family == Some(RequestResponseFamily::OpenAiResponses)
+            && ev_type == Some("response.output_item.added")
             && let Some(item) = ev.get("item")
             && let Some(item_obj) = item.as_object()
             && !obj_has_explicit_non_assistant_role(item_obj)
@@ -6127,11 +6460,13 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
             let item_id = item_obj
                 .get("id")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let slot_opt = if let Some(t) = item_obj.get("type").and_then(Value::as_str)
                 && is_tool_call_type(t)
             {
                 Some(ResponsesSlot::Tool {
+                    item_id: item_id.clone(),
                     call: extract_tool_call_from_obj(item, t),
                     args_buf: String::new(),
                     has_args_buf: false,
@@ -6172,13 +6507,17 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
             }
             return;
         }
-        if ev_type == Some("response.output_item.done")
+        if meta.envelope_family == Some(RequestResponseFamily::OpenAiResponses)
+            && ev_type == Some("response.output_item.done")
             && let Some(item) = ev.get("item")
             && let Some(item_obj) = item.as_object()
             && !obj_has_explicit_non_assistant_role(item_obj)
         {
             let out_idx = ev.get("output_index").and_then(Value::as_u64);
-            let item_id = item_obj.get("id").and_then(Value::as_str);
+            let item_id = item_obj
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
             let existing_pos = match (out_idx, item_id) {
                 (Some(k), Some(id)) => {
                     let p_both = resp_by_pair.get(&(k, id.to_string())).copied();
@@ -6195,13 +6534,22 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
             {
                 let tc = extract_tool_call_from_obj(item, t);
                 if let Some(pos) = existing_pos
-                    && let Some(ResponsesSlot::Tool { finalized, .. }) =
-                        responses_slots.get_mut(pos)
+                    && let Some(ResponsesSlot::Tool {
+                        item_id: slot_item_id,
+                        finalized,
+                        ..
+                    }) = responses_slots.get_mut(pos)
                 {
+                    if slot_item_id.is_none()
+                        && let Some(id) = item_id
+                    {
+                        *slot_item_id = Some(id.to_string());
+                    }
                     *finalized = Some(tc);
                 } else {
                     let pos = responses_slots.len();
                     responses_slots.push(ResponsesSlot::Tool {
+                        item_id: item_id.map(str::to_string),
                         call: tc.clone(),
                         args_buf: String::new(),
                         has_args_buf: false,
@@ -6242,7 +6590,9 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
             }
             return;
         }
-        if ev_type == Some("response.output_text.delta")
+        if meta.envelope_family == Some(RequestResponseFamily::OpenAiResponses)
+            && ev_type == Some("response.output_text.delta")
+            && !ev.as_object().is_some_and(obj_has_explicit_non_assistant_role)
             && let Some(t) = ev.get("delta").and_then(Value::as_str)
         {
             let target_pos = find_resp_slot(
@@ -6287,7 +6637,9 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
             }
             return;
         }
-        if ev_type == Some("response.output_text.done")
+        if meta.envelope_family == Some(RequestResponseFamily::OpenAiResponses)
+            && ev_type == Some("response.output_text.done")
+            && !ev.as_object().is_some_and(obj_has_explicit_non_assistant_role)
             && let Some(t) = ev.get("text").and_then(Value::as_str)
         {
             let target_pos = find_resp_slot(
@@ -6320,10 +6672,12 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
             }
             return;
         }
-        if matches!(
-            ev_type,
-            Some("response.function_call_arguments.delta" | "response.custom_tool_call_input.delta")
-        ) && let Some(delta) = ev.get("delta").and_then(Value::as_str)
+        if meta.envelope_family == Some(RequestResponseFamily::OpenAiResponses)
+            && matches!(
+                ev_type,
+                Some("response.function_call_arguments.delta" | "response.custom_tool_call_input.delta")
+            )
+            && let Some(delta) = ev.get("delta").and_then(Value::as_str)
         {
             if let Some(pos) = find_resp_slot(
                 ev,
@@ -6344,7 +6698,8 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
             }
             return;
         }
-        if ev_type == Some("response.function_call_arguments.done")
+        if meta.envelope_family == Some(RequestResponseFamily::OpenAiResponses)
+            && ev_type == Some("response.function_call_arguments.done")
             && let Some(args) = ev.get("arguments").and_then(Value::as_str)
         {
             if let Some(pos) = find_resp_slot(
@@ -6366,7 +6721,8 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
             }
             return;
         }
-        if ev_type == Some("response.custom_tool_call_input.done")
+        if meta.envelope_family == Some(RequestResponseFamily::OpenAiResponses)
+            && ev_type == Some("response.custom_tool_call_input.done")
             && let Some(input) = ev.get("input").and_then(Value::as_str)
         {
             if let Some(pos) = find_resp_slot(
@@ -6390,7 +6746,16 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
         }
 
         // OpenAI Chat Completions / Legacy Text Completions SSE / JSON-seq / NDJSON
-        if let Some(choices) = ev.get("choices").and_then(Value::as_array) {
+        if matches!(
+            meta.envelope_family,
+            Some(
+                RequestResponseFamily::OpenAiChatCompletions
+                    | RequestResponseFamily::OpenAiTextCompletions
+            )
+        ) && let Some(choices) = ev.get("choices").and_then(Value::as_array)
+        {
+            let allow_tools =
+                meta.envelope_family == Some(RequestResponseFamily::OpenAiChatCompletions);
             let mut has_final_message_choice = false;
             for (pos, c) in choices.iter().enumerate() {
                 let choice_idx = c
@@ -6407,7 +6772,9 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                     if let Some(t) = c.pointer("/delta/content").and_then(Value::as_str) {
                         chat_text.push_str(t);
                     }
-                    if let Some(tcs) = c.pointer("/delta/tool_calls").and_then(Value::as_array) {
+                    if allow_tools
+                        && let Some(tcs) = c.pointer("/delta/tool_calls").and_then(Value::as_array)
+                    {
                         for tc in tcs {
                             let tc_idx =
                                 tc.get("index").and_then(Value::as_u64).unwrap_or_else(|| {
@@ -6454,7 +6821,7 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                             if let Some(sl) = extract_tool_server_label_from_obj(tc) {
                                 entry.server_label = Some(sl);
                             }
-                            if let Some(id) = extract_tool_call_id_from_obj(tc) {
+                            if let Some(id) = extract_tool_call_id_for_kind(tc, eff_kind) {
                                 entry.call_id = Some(id);
                             }
                             let name_val = if eff_kind == "function" {
@@ -6480,9 +6847,10 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                             }
                         }
                     }
-                    if let Some(fc) = c
-                        .pointer("/delta/function_call")
-                        .filter(|v| v.is_object())
+                    if allow_tools
+                        && let Some(fc) = c
+                            .pointer("/delta/function_call")
+                            .filter(|v| v.is_object())
                     {
                         let entry =
                             chat_legacy_fn.entry(choice_idx).or_insert_with(|| PendingChatTool {
@@ -6528,8 +6896,10 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
         }
 
         // Gemini / Antigravity Cloud Code SSE/JSON event
-        let cand_root = ev.get("response").unwrap_or(ev);
-        if cand_root.get("candidates").and_then(Value::as_array).is_some() {
+        let cand_root = gemini_candidates_root(ev);
+        if meta.envelope_family == Some(RequestResponseFamily::GoogleGenerateContent)
+            && cand_root.get("candidates").and_then(Value::as_array).is_some()
+        {
             direct_segments.extend(extract_ordered_assistant_segments_from_recognized_json_object(
                 meta, ev,
             ));
@@ -6537,7 +6907,8 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
         }
 
         // Legacy Anthropic Completions SSE (`event: completion` / `type: "completion"`)
-        if ev_type == Some("completion")
+        if meta.envelope_family == Some(RequestResponseFamily::AnthropicLegacyComplete)
+            && ev_type == Some("completion")
             && let Some(t) = ev.get("completion").and_then(Value::as_str)
         {
             direct_segments.push(OrderedAssistantSegment::Text(t.to_string()));
@@ -6560,34 +6931,121 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
             .iter()
             .any(|s| matches!(s, OrderedAssistantSegment::Text(_)));
         if cs_has_text || responses_slots.is_empty() {
-            return norm_cs;
+            return Some(norm_cs);
         }
-        // Preserve streaming text deltas if a synthetic `response.completed` carried tools without
-        // echoing the message item inside `response.output`.
-        let mut combined = Vec::new();
-        for slot in responses_slots {
-            if let ResponsesSlot::Message {
-                delta_text,
-                done_text,
-                finalized_text,
-            } = slot
-            {
-                let txt = if !delta_text.is_empty() {
-                    delta_text
-                } else if let Some(ft) = finalized_text
-                    && !ft.is_empty()
+        // [R13-Pr-M3] Preserve original output slot positions when merging a tools-only completion
+        // snapshot into streamed `responses_slots`: NEVER drop streamed tool slots and append all
+        // completed tools after subsequent text, and fail closed (`None`) on ambiguous/unmatched
+        // or reordered tool slots!
+        let completed_tools = completed_tools_with_ids.unwrap_or_default();
+        let streamed_tool_count = responses_slots
+            .iter()
+            .filter(|s| matches!(s, ResponsesSlot::Tool { .. }))
+            .count();
+        if streamed_tool_count == 0 {
+            let mut combined = Vec::new();
+            for slot in responses_slots {
+                if let ResponsesSlot::Message {
+                    delta_text,
+                    done_text,
+                    finalized_text,
+                } = slot
                 {
-                    ft
-                } else {
-                    done_text
-                };
-                if !txt.is_empty() {
-                    combined.push(OrderedAssistantSegment::Text(txt));
+                    let txt = if !delta_text.is_empty() {
+                        delta_text
+                    } else if let Some(ft) = finalized_text
+                        && !ft.is_empty()
+                    {
+                        ft
+                    } else {
+                        done_text
+                    };
+                    if !txt.is_empty() {
+                        combined.push(OrderedAssistantSegment::Text(txt));
+                    }
+                }
+            }
+            combined.extend(norm_cs);
+            return Some(normalize_ordered_assistant_segments(combined));
+        }
+        if streamed_tool_count != completed_tools.len() {
+            return None;
+        }
+        let mut claimed = vec![false; completed_tools.len()];
+        let mut last_matched_idx: Option<usize> = None;
+        let mut combined = Vec::with_capacity(responses_slots.len());
+        for slot in responses_slots {
+            match slot {
+                ResponsesSlot::Message {
+                    delta_text,
+                    done_text,
+                    finalized_text,
+                } => {
+                    let txt = if !delta_text.is_empty() {
+                        delta_text
+                    } else if let Some(ft) = finalized_text
+                        && !ft.is_empty()
+                    {
+                        ft
+                    } else {
+                        done_text
+                    };
+                    if !txt.is_empty() {
+                        combined.push(OrderedAssistantSegment::Text(txt));
+                    }
+                }
+                ResponsesSlot::Tool {
+                    item_id: slot_item_id,
+                    call,
+                    finalized,
+                    ..
+                } => {
+                    let slot_call = finalized.as_ref().unwrap_or(&call);
+                    let mut candidates: Vec<usize> = Vec::new();
+                    for (j, (comp_item_id, comp_call)) in completed_tools.iter().enumerate() {
+                        if claimed[j] {
+                            continue;
+                        }
+                        if comp_call.kind != slot_call.kind || comp_call.name != slot_call.name {
+                            continue;
+                        }
+                        if let Some(ref scid) = slot_call.call_id {
+                            if comp_call.call_id.as_deref() != Some(scid.as_str()) {
+                                continue;
+                            }
+                        } else if let Some(ref siid) = slot_item_id {
+                            if comp_item_id.as_deref() != Some(siid.as_str()) {
+                                continue;
+                            }
+                        } else if comp_call.call_id.is_some() || comp_item_id.is_some() {
+                            continue;
+                        }
+                        if let (Some(siid), Some(ciid)) = (slot_item_id.as_deref(), comp_item_id.as_deref())
+                            && siid != ciid
+                        {
+                            continue;
+                        }
+                        candidates.push(j);
+                    }
+                    if candidates.len() != 1 {
+                        return None;
+                    }
+                    let matched_idx = candidates[0];
+                    if last_matched_idx.is_some_and(|prev| matched_idx <= prev) {
+                        return None;
+                    }
+                    claimed[matched_idx] = true;
+                    last_matched_idx = Some(matched_idx);
+                    combined.push(OrderedAssistantSegment::Tool(
+                        completed_tools[matched_idx].1.clone(),
+                    ));
                 }
             }
         }
-        combined.extend(norm_cs);
-        return normalize_ordered_assistant_segments(combined);
+        if !claimed.iter().all(|&c| c) {
+            return None;
+        }
+        return Some(normalize_ordered_assistant_segments(combined));
     }
 
     let mut out: Vec<OrderedAssistantSegment> = Vec::new();
@@ -6695,6 +7153,7 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                 args_buf,
                 has_args_buf,
                 finalized,
+                ..
             } => {
                 if let Some(fin) = finalized {
                     out.push(OrderedAssistantSegment::Tool(fin));
@@ -6713,7 +7172,7 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
         }
     }
 
-    normalize_ordered_assistant_segments(out)
+    Some(normalize_ordered_assistant_segments(out))
 }
 
 struct InspectedAssistantTurn {
@@ -7568,7 +8027,7 @@ impl TurnContinuityAnchor {
             resp_bytes,
             resp_preview,
             response_framing,
-        );
+        )?;
         let mut expected_ordered_segments: Vec<AnchorSegmentSlot> =
             Vec::with_capacity(raw_ordered.len());
         let mut ordered_tool_idx = 0usize;
@@ -8200,7 +8659,7 @@ impl fmt::Debug for ResponseSecretHeader {
 /// response header values are always zeroized on [`Drop`].
 #[derive(Clone)]
 pub struct TurnExecutionResult {
-    pub evidence: TurnEvidence,
+    evidence: TurnEvidence,
     deferred_payload: Option<NoldorReceipt>,
     pub wire: WireMetrics,
     pub timings: TurnTimings,
@@ -8221,6 +8680,18 @@ pub struct TurnExecutionResult {
 }
 
 impl TurnExecutionResult {
+    pub fn evidence(&self) -> &TurnEvidence {
+        &self.evidence
+    }
+    pub fn into_evidence(self) -> TurnEvidence {
+        self.evidence
+    }
+    pub fn deferred_ack(&self) -> Option<&TurnAck> {
+        match &self.evidence {
+            TurnEvidence::SignedReceipt(_) => None,
+            TurnEvidence::Deferred(ack) => Some(ack),
+        }
+    }
     pub fn signed_receipt(&self) -> Option<&SignedReceipt> {
         match &self.evidence {
             TurnEvidence::SignedReceipt(r) => Some(r),
@@ -8708,6 +9179,9 @@ enum ServerMsg {
         headers_redacted: Vec<(String, String)>,
         account_nullifier_sha384: Option<String>,
         nullifier_source: Option<String>,
+        /// [R13-Pr-M7] `true` iff a valid partial RFC 6455 idle control frame coalesced after
+        /// the 101 `\r\n\r\n` boundary remains buffered in Verifier's `idle_control_buf`.
+        partial_frame_pending: bool,
     },
     WsTurnReady {
         conn_id: u64,
@@ -8929,6 +9403,7 @@ impl fmt::Debug for ServerMsg {
                 leftover_server_bytes,
                 account_nullifier_sha384,
                 nullifier_source,
+                partial_frame_pending,
                 ..
             } => f
                 .debug_struct("WsUpgradeProgress")
@@ -8938,6 +9413,7 @@ impl fmt::Debug for ServerMsg {
                 .field("leftover_len", &leftover_server_bytes.len())
                 .field("has_nullifier", &account_nullifier_sha384.is_some())
                 .field("nullifier_source", nullifier_source)
+                .field("partial_frame_pending", partial_frame_pending)
                 .finish_non_exhaustive(),
             Self::WsTurnReady {
                 conn_id,
@@ -9468,7 +9944,19 @@ fn sanitize_response_body_for_receipt_with_framing_and_cap(
     max_output_bytes: usize,
 ) -> Vec<u8> {
     let mode = response_sanitize_mode(host);
-    if mode == ResponseSanitizeMode::PassThrough || response_body.is_empty() {
+    if response_body.is_empty() {
+        return Vec::new();
+    }
+    let json_seq_overflow = || format!("\x1e{REDACTED_UNPARSEABLE_RECORD_MARKER}\n").into_bytes();
+    let body_overflow = || REDACTED_UNPARSEABLE_RECORD_MARKER.as_bytes().to_vec();
+    if mode == ResponseSanitizeMode::PassThrough {
+        if response_body.len() > max_output_bytes {
+            return if framing == ResponseBodyFraming::JsonSeq {
+                json_seq_overflow()
+            } else {
+                body_overflow()
+            };
+        }
         return response_body.to_vec();
     }
 
@@ -9479,8 +9967,6 @@ fn sanitize_response_body_for_receipt_with_framing_and_cap(
         .strip_prefix(b"\xef\xbb\xbf")
         .unwrap_or(response_body);
     let strict_utf8 = std::str::from_utf8(body_no_bom).ok();
-    let json_seq_overflow = || format!("\x1e{REDACTED_UNPARSEABLE_RECORD_MARKER}\n").into_bytes();
-    let body_overflow = || REDACTED_UNPARSEABLE_RECORD_MARKER.as_bytes().to_vec();
 
     let sanitize_json_seq = |strict_utf8: Option<&str>| -> Vec<u8> {
         let Some(strict_text) = strict_utf8 else {
@@ -12966,11 +13452,19 @@ async fn run_verifier_connection_with_timeouts(
     // Verifier's signing key fingerprint and configured nullifier epoch BEFORE serving traffic.
     let serving_key_fp = keypair.verifying_key().fingerprint_sha384_hex();
     if !config.skip_per_conn_binding_check {
-        config
-            .async_nullifier_store
-            .verify_binding(&config.store_binding(&keypair))
-            .await
-            .context("attached NullifierStore binding mismatch with serving key/epoch")?;
+        // [R13-Pr-M6] Bound `verify_binding` inside the link deadline and control op budget so a
+        // stalled nullifier store cannot hold an accepted Verifier connection indefinitely.
+        let binding_deadline =
+            link_deadline.min(tokio::time::Instant::now() + ctrl_op_timeout);
+        timeout_at(
+            binding_deadline,
+            config
+                .async_nullifier_store
+                .verify_binding(&config.store_binding(&keypair)),
+        )
+        .await
+        .map_err(|_| anyhow!("attached NullifierStore verify_binding timed out"))?
+        .context("attached NullifierStore binding mismatch with serving key/epoch")?;
     }
     sock.set_nodelay(true)?;
     let counter = WireCounter::new();
@@ -13041,6 +13535,7 @@ async fn run_verifier_connection_with_timeouts(
     let mut hello_done = false;
     let mut negotiated_protocol_version: u32 = DAEMON_PROTOCOL_VERSION;
     let mut prewarmed = false;
+    let mut ferret_pool_dirty = false;
     let mut max_conn_id: u64 = 0;
     let mut max_turn_id: u64 = 0;
     let mut summaries_signed = 0;
@@ -13158,12 +13653,36 @@ async fn run_verifier_connection_with_timeouts(
             }
 
             ClientMsg::ResetFerretPool => {
+                // [R13-Pr-L3] Charge rejected in-use resets AND resets of an already-fresh unused
+                // pool against `consecutive_noop_msgs`; clear the counter ONLY on a real state
+                // transition (`ferret_pool_dirty || dual_ferret.is_poisoned()`).
                 if !pending.is_empty() || sessions.values().any(|s| s.qs1_state.is_some()) {
-                    send_ctrl(&mut ctrl, &ServerMsg::Error { conn_id: None, message: "Ferret pool still in use".into() }).await?;
+                    consecutive_noop_msgs += 1;
+                    send_ctrl(
+                        &mut ctrl,
+                        &ServerMsg::Error {
+                            conn_id: None,
+                            message: "Ferret pool still in use".into(),
+                        },
+                    )
+                    .await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                        break;
+                    }
+                    continue;
+                }
+                let had_state_transition = ferret_pool_dirty || dual_ferret.is_poisoned();
+                dual_ferret = DualFerretServer::new();
+                prewarmed = false;
+                ferret_pool_dirty = false;
+                if had_state_transition {
+                    consecutive_noop_msgs = 0;
                 } else {
-                    dual_ferret = DualFerretServer::new();
-                    prewarmed = false;
-                    send_ctrl(&mut ctrl, &ServerMsg::FerretPoolReset).await?;
+                    consecutive_noop_msgs += 1;
+                }
+                send_ctrl(&mut ctrl, &ServerMsg::FerretPoolReset).await?;
+                if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                    break;
                 }
             }
             ClientMsg::PrewarmFerret { qs1_cots, qs2_cots } => {
@@ -13228,6 +13747,9 @@ async fn run_verifier_connection_with_timeouts(
                 .context("verifier DualFerretServer prewarm_sequential")?;
                 if dual_ferret.is_poisoned() {
                     bail!("DualFerretServer poisoned during prewarm; terminating link");
+                }
+                if qs1_cots > 0 || qs2_cots > 0 {
+                    ferret_pool_dirty = true;
                 }
                 prewarmed = true;
                 if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
@@ -13849,6 +14371,7 @@ async fn run_verifier_connection_with_timeouts(
                     )
                 })?
                 .with_context(|| format!("QS-1 server init_connection_with_suite conn={conn_id}"))?;
+                ferret_pool_dirty = true;
                 if dual_ferret.is_poisoned() {
                     bail!("DualFerretServer poisoned during QS-1 init; terminating link");
                 }
@@ -17410,6 +17933,7 @@ async fn run_verifier_connection_with_timeouts(
                                             headers_redacted: Vec::new(),
                                             account_nullifier_sha384: None,
                                             nullifier_source: None,
+                                            partial_frame_pending: false,
                                         },
                                     )
                                     .await?;
@@ -17463,6 +17987,7 @@ async fn run_verifier_connection_with_timeouts(
                                                     headers_redacted: Vec::new(),
                                                     account_nullifier_sha384: None,
                                                     nullifier_source: None,
+                                                    partial_frame_pending: false,
                                                 },
                                             )
                                             .await?;
@@ -17697,15 +18222,25 @@ async fn run_verifier_connection_with_timeouts(
 
                 // [R6-Pr-H1 / R6-H-M9] Enforce the EXACT same control-frame-only idle-frame gate
                 // on bytes coalesced after the 101 `\r\n\r\n` boundary BEFORE exposing
-                // `leftover_server_bytes`: allow ONLY complete RFC 6455 Ping/Pong/Close control
-                // frames, rejecting any Text/Binary frame, any frame after Close, or any
-                // unclassified incomplete frame fragment!
+                // [R6-Pr-H1 / R13-Pr-M7] Route any coalesced post-101 `leftover` bytes through the
+                // shared incremental idle control-frame parser (`process_ws_idle_control_bytes`):
+                // allow complete or validly fragmented RFC 6455 Ping/Pong/Close control frames,
+                // buffering any unfinished tail in `idle_control_buf` (latching `z_disclosure_forbidden`
+                // under CBD until completion), while immediately rejecting Text/Binary data frames,
+                // post-Close frames, or oversized/malformed control frames!
                 let mut server_decoder = WsStreamDecoder::new(false);
+                let mut idle_control_buf = Zeroizing::new(Vec::new());
+                let mut pre_partial_z_disclosure_forbidden = None;
                 let mut leftover_had_close = false;
+                let mut leftover_partial_pending = false;
+                let mut completed_leftover_bytes: Vec<u8> = Vec::new();
                 if !ws101.leftover.is_empty() {
-                    let initial_msgs = match server_decoder.feed(&ws101.leftover) {
-                        Ok(msgs) => msgs,
-                        Err(e) => {
+                    match process_ws_idle_control_bytes(
+                        &mut idle_control_buf,
+                        &mut server_decoder,
+                        ws101.leftover,
+                    ) {
+                        Err(err_msg) => {
                             if config.require_commit_before_decrypt {
                                 session.z_disclosure_forbidden = true;
                             }
@@ -17714,55 +18249,35 @@ async fn run_verifier_connection_with_timeouts(
                                 &mut ctrl,
                                 &ServerMsg::Error {
                                     conn_id: Some(conn_id),
-                                    message: format!(
-                                        "invalid WebSocket frame in 101 leftover bytes: {e:#}"
-                                    ),
+                                    message: err_msg,
                                 },
                             )
                             .await?;
                             continue;
                         }
-                    };
-                    let mut post_close_frame = false;
-                    let mut has_data_frame = false;
-                    for m in &initial_msgs {
-                        if leftover_had_close {
-                            post_close_frame = true;
-                            break;
-                        }
-                        match m {
-                            WsMessage::Text(_) | WsMessage::Binary(_) => {
-                                has_data_frame = true;
-                                break;
+                        Ok(WsIdleDecodedOutcome::WithholdPartial) => {
+                            leftover_partial_pending = true;
+                            if config.require_commit_before_decrypt {
+                                pre_partial_z_disclosure_forbidden =
+                                    Some(session.z_disclosure_forbidden);
+                                session.z_disclosure_forbidden = true;
                             }
-                            WsMessage::Close(_, _) => {
-                                leftover_had_close = true;
+                        }
+                        Ok(WsIdleDecodedOutcome::Complete {
+                            mut plaintext,
+                            upstream_closed,
+                            needs_pong: _,
+                            partial_frame_pending,
+                        }) => {
+                            completed_leftover_bytes = std::mem::take(&mut *plaintext);
+                            leftover_had_close = upstream_closed;
+                            leftover_partial_pending = partial_frame_pending;
+                            if partial_frame_pending && config.require_commit_before_decrypt {
+                                pre_partial_z_disclosure_forbidden =
+                                    Some(session.z_disclosure_forbidden);
+                                session.z_disclosure_forbidden = true;
                             }
-                            WsMessage::Ping(_) | WsMessage::Pong(_) => {}
                         }
-                    }
-                    if has_data_frame
-                        || post_close_frame
-                        || server_decoder.has_buffered_incomplete()
-                    {
-                        if config.require_commit_before_decrypt {
-                            session.z_disclosure_forbidden = true;
-                        }
-                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
-                        let msg = if post_close_frame {
-                            "POLICY_REJECTED: unexpected WebSocket frame after Close in 101 leftover bytes"
-                        } else {
-                            "POLICY_REJECTED: unassociated WebSocket application data or incomplete frame rejected in 101 leftover bytes (only complete Ping/Pong/Close control frames are allowed outside an active turn)"
-                        };
-                        send_ctrl(
-                            &mut ctrl,
-                            &ServerMsg::Error {
-                                conn_id: Some(conn_id),
-                                message: msg.to_string(),
-                            },
-                        )
-                        .await?;
-                        continue;
                     }
                 }
 
@@ -17778,8 +18293,8 @@ async fn run_verifier_connection_with_timeouts(
                     upgrade_record0_masked_sha384,
                     upgrade_headers_redacted: headers_redacted.clone(),
                     server_decoder,
-                    idle_control_buf: Zeroizing::new(Vec::new()),
-                    pre_partial_z_disclosure_forbidden: None,
+                    idle_control_buf,
+                    pre_partial_z_disclosure_forbidden,
                     task_id,
                     account_nullifier_sha384: account_nullifier_sha384.clone(),
                     nullifier_source: nullifier_source.clone(),
@@ -17804,10 +18319,11 @@ async fn run_verifier_connection_with_timeouts(
                         conn_id,
                         ready_101: true,
                         raw_101_head: ws101.raw_head,
-                        leftover_server_bytes: ws101.leftover,
+                        leftover_server_bytes: completed_leftover_bytes,
                         headers_redacted,
                         account_nullifier_sha384,
                         nullifier_source,
+                        partial_frame_pending: leftover_partial_pending,
                     },
                 )
                 .await?;
@@ -19042,7 +19558,7 @@ async fn run_verifier_connection_with_timeouts(
                 }
 
                 // Streaming server WS record decryption & CodexWsTurnTracker loop
-                let mut tracker = CodexWsTurnTracker::new();
+                let mut tracker = CodexWsTurnTracker::new_with_warmup(is_ws_warmup);
                 let mut buffered_plaintext = Zeroizing::new(Vec::<u8>::new());
                 // [R7-Pr-M5] Hold incomplete/fragmented WS frame bytes in non-CBD mode until the
                 // frame type and fragmentation state complete validation (blocking partial Binary
@@ -22587,6 +23103,7 @@ impl RelayDaemon {
                     guard.daemon_broken = true;
                     return Err(error);
                 }
+                guard.prune_stale_warmup_pins();
                 Ok(signed)
             }
             Ok(ServerMsg::Error { message, .. }) => {
@@ -22623,16 +23140,67 @@ impl RelayDaemon {
         split: &SplitRequest,
         local_writer: &mut W,
     ) -> Result<TurnExecutionResult> {
+        self.execute_turn_with_guards(split, local_writer, || Ok(()), |_| Ok(()))
+            .await
+    }
+
+    /// Executes one full attested HTTP/1.1 turn like [`Self::execute_turn`], additionally invoking:
+    /// - `pre_send_admitted`: runs AFTER acquiring the daemon lock and IMMEDIATELY BEFORE sending
+    ///   the first outbound request bytes to Verifier/upstream (`[R13-SC-H2]`).
+    /// - `on_response_head_or_trailer`: runs IMMEDIATELY when each validated HTTP response head
+    ///   (including interim `1xx` heads) or completed chunked trailer block (formatted as a canonical
+    ///   `HTTP/1.1 <status> OK\r\n<trailers>\r\n\r\n` head) arrives, BEFORE forwarding those
+    ///   response bytes to `local_writer` (`[R13-SC-H1]`). Returning `Err` aborts the turn
+    ///   and closes the upstream connection without forwarding those bytes.
+    pub async fn execute_turn_with_guards<W, FPre, FResp>(
+        &self,
+        split: &SplitRequest,
+        local_writer: &mut W,
+        pre_send_admitted: FPre,
+        on_response_head_or_trailer: FResp,
+    ) -> Result<TurnExecutionResult>
+    where
+        W: AsyncWrite + Unpin,
+        FPre: FnOnce() -> Result<()>,
+        FResp: FnMut(&[u8]) -> Result<()>,
+    {
         let mut guard = self.inner.lock().await;
-        Box::pin(guard.execute_turn_locked(split, local_writer)).await
+        Box::pin(guard.execute_turn_locked(
+            split,
+            local_writer,
+            pre_send_admitted,
+            on_response_head_or_trailer,
+        ))
+        .await
     }
 
     /// Opens a dedicated attested TLS 1.3 connection and upgrades it to RFC 6455 WebSocket
     /// (proving secret upgrade headers + optional QS-2 JWT anti-Sybil nullifier in Record 0
     /// and verifying `HTTP/1.1 101 Switching Protocols` + `Sec-WebSocket-Accept`).
     pub async fn open_ws_session(&self, upgrade_split: &SplitRequest) -> Result<WsUpgradeResult> {
+        self.open_ws_session_with_guards(upgrade_split, || Ok(()), |_| Ok(()))
+            .await
+    }
+
+    /// Opens a dedicated attested WebSocket session like [`Self::open_ws_session`], additionally
+    /// invoking:
+    /// - `pre_send_admitted`: runs AFTER acquiring the daemon lock and IMMEDIATELY BEFORE sending
+    ///   the outbound WS upgrade request to Verifier/upstream (`[R13-SC-H2]`).
+    /// - `on_101_head`: runs on each validated `1xx` / `101 Switching Protocols` response header
+    ///   block BEFORE returning the `101` response bytes to the caller (`[R13-SC-H1]`). Returning
+    ///   `Err` closes the upstream connection without returning the upgrade result.
+    pub async fn open_ws_session_with_guards<FPre, FResp>(
+        &self,
+        upgrade_split: &SplitRequest,
+        pre_send_admitted: FPre,
+        on_101_head: FResp,
+    ) -> Result<WsUpgradeResult>
+    where
+        FPre: FnOnce() -> Result<()>,
+        FResp: FnMut(&[u8]) -> Result<()>,
+    {
         let mut guard = self.inner.lock().await;
-        Box::pin(guard.open_ws_session_locked(upgrade_split)).await
+        Box::pin(guard.open_ws_session_locked(upgrade_split, pre_send_admitted, on_101_head)).await
     }
 
     /// Executes one attested Codex WebSocket turn (`response.create` / `response.append`) on an
@@ -22863,6 +23431,9 @@ struct SummaryPins {
     source: Option<String>,
     cbd: bool,
     strict: bool,
+    all_turns_completed_2xx: bool,
+    tools_seen: bool,
+    models_used_set: HashSet<String>,
     initial: String,
     captured_initial: bool,
     output: String,
@@ -22874,6 +23445,7 @@ struct SummaryPins {
 
 impl SummaryPins {
     fn verify(&self, p: &NoldorSummaryReceipt) -> Result<()> {
+        let expected_all_2xx = self.all_turns_completed_2xx && !self.leaves.is_empty();
         if p.server_cert_leaf_sha384 != self.cert
             || p.cipher_suite != self.suite
             || p.key_exchange_group != self.group
@@ -22882,6 +23454,8 @@ impl SummaryPins {
             || p.nullifier_source != self.source
             || p.commit_before_decrypt != self.cbd
             || p.strict_body_zk_all_turns != Some(self.strict)
+            || p.all_turns_completed_2xx != expected_all_2xx
+            || p.tools_seen != Some(self.tools_seen)
             || Some(p.anti_body_tamper_ok) != self.audit_ok
             || p.initial_prompt_sha384 != self.initial
             || p.final_output_sha384 != self.output
@@ -22896,6 +23470,53 @@ impl SummaryPins {
 }
 
 impl RelayDaemonInner {
+    fn referenced_warmup_sources(&self) -> HashSet<u64> {
+        self.summary_pins
+            .values()
+            .filter_map(|p| p.inherited_source)
+            .collect()
+    }
+
+    /// [R13-Pr-M5] Drops closed non-primary (warm-up-only) pin entries that have no active
+    /// warm-up anchor and are not referenced as an `inherited_source` by any primary session.
+    fn prune_closed_non_primary_pin(&mut self, conn_id: u64) {
+        let referenced = self.referenced_warmup_sources();
+        let should_drop = self.summary_pins.get(&conn_id).is_some_and(|pins| {
+            pins.leaves.is_empty()
+                && !referenced.contains(&conn_id)
+                && pins
+                    .warmup_anchor
+                    .as_ref()
+                    .is_none_or(|(_, _, created)| created.elapsed() > MAX_LINK_ANCHOR_TTL)
+        });
+        if should_drop {
+            self.summary_pins.remove(&conn_id);
+        }
+    }
+
+    /// [R13-Pr-M5] Reclaims stale/consumed warm-up-only pin entries without ever touching
+    /// primary summaries or outstanding warm-up audit dependencies.
+    fn prune_stale_warmup_pins(&mut self) {
+        let referenced = self.referenced_warmup_sources();
+        let stale: Vec<u64> = self
+            .summary_pins
+            .iter()
+            .filter_map(|(&id, pins)| {
+                let stale_non_primary = pins.leaves.is_empty()
+                    && !referenced.contains(&id)
+                    && pins
+                        .warmup_anchor
+                        .as_ref()
+                        .is_none_or(|(_, _, created)| created.elapsed() > MAX_LINK_ANCHOR_TTL);
+                stale_non_primary.then_some(id)
+            })
+            .collect();
+        for id in stale {
+            self.summary_pins.remove(&id);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn record_local_summary(
         &mut self,
         p: &NoldorReceipt,
@@ -22904,15 +23525,76 @@ impl RelayDaemonInner {
         request: Option<&Value>,
         response: &[u8],
         framing: ResponseBodyFraming,
+        resp_has_error_or_incomplete: bool,
     ) -> Result<()> {
-        if self.summary_pins.len() >= MAX_COMPLETED_SUMMARIES + MAX_ACTIVE_SESSIONS
-            && !self.summary_pins.contains_key(&p.conn_id)
-        {
-            if let Some((&closed, _)) = self.summary_pins.iter().find(|(_, p)| p.audit_ok.is_some())
-            {
-                self.summary_pins.remove(&closed);
+        // [R13-Pr-M5] Never allocate or evict `summary_pins` entries for auxiliary-only turns:
+        // verify any deferred acknowledgement against the existing primary count (or 0) and exit.
+        if kind == TurnKind::Auxiliary {
+            let turns_count = self
+                .summary_pins
+                .get(&p.conn_id)
+                .map_or(0, |pins| pins.leaves.len());
+            if let TurnEvidence::Deferred(ack) = evidence {
+                ack.verify_facts(&p.into(), kind, None, turns_count)?;
+            }
+            return Ok(());
+        }
+
+        self.prune_stale_warmup_pins();
+
+        if !self.summary_pins.contains_key(&p.conn_id) {
+            let referenced = self.referenced_warmup_sources();
+            if kind == TurnKind::Primary {
+                // Mirror Verifier's `completed_summaries` FIFO cap (`MAX_COMPLETED_SUMMARIES`)
+                // for closed primary summaries without letting auxiliary/warm-up churn evict them.
+                let mut closed_primary_count = self
+                    .summary_pins
+                    .values()
+                    .filter(|pins| !pins.leaves.is_empty() && pins.audit_ok.is_some())
+                    .count();
+                while closed_primary_count >= MAX_COMPLETED_SUMMARIES {
+                    if let Some((&oldest_primary, _)) = self
+                        .summary_pins
+                        .iter()
+                        .find(|(_, pins)| !pins.leaves.is_empty() && pins.audit_ok.is_some())
+                    {
+                        self.summary_pins.remove(&oldest_primary);
+                        closed_primary_count -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                if self.summary_pins.len() >= 2 * MAX_COMPLETED_SUMMARIES + MAX_ACTIVE_SESSIONS {
+                    if let Some((&evict_warmup, _)) = self.summary_pins.iter().find(|(id, pins)| {
+                        pins.leaves.is_empty()
+                            && pins.audit_ok.is_some()
+                            && !referenced.contains(id)
+                    }) {
+                        self.summary_pins.remove(&evict_warmup);
+                    } else {
+                        bail!("local session pin budget exhausted");
+                    }
+                }
             } else {
-                bail!("local session pin budget exhausted");
+                // `TurnKind::WsWarmup`: NEVER evict primary summaries or referenced warm-up
+                // audit dependencies; cap warm-up-only entries independently.
+                let mut warmup_only_count = self
+                    .summary_pins
+                    .values()
+                    .filter(|pins| pins.leaves.is_empty())
+                    .count();
+                while warmup_only_count >= MAX_COMPLETED_SUMMARIES + MAX_ACTIVE_SESSIONS {
+                    if let Some((&evict_warmup, _)) = self
+                        .summary_pins
+                        .iter()
+                        .find(|(id, pins)| pins.leaves.is_empty() && !referenced.contains(id))
+                    {
+                        self.summary_pins.remove(&evict_warmup);
+                        warmup_only_count -= 1;
+                    } else {
+                        bail!("local warmup session pin budget exhausted");
+                    }
+                }
             }
         }
         let inherited = if kind == TurnKind::Primary
@@ -22942,7 +23624,13 @@ impl RelayDaemonInner {
                         return None;
                     }
                     source.warmup_anchor = None;
-                    Some((id, source.strict, source.cbd))
+                    Some((
+                        id,
+                        source.strict,
+                        source.cbd,
+                        source.tools_seen,
+                        source.all_turns_completed_2xx,
+                    ))
                 })
         } else {
             None
@@ -22959,6 +23647,9 @@ impl RelayDaemonInner {
                 source: None,
                 cbd: true,
                 strict: true,
+                all_turns_completed_2xx: true,
+                tools_seen: false,
+                models_used_set: HashSet::new(),
                 initial: String::new(),
                 captured_initial: false,
                 output: String::new(),
@@ -22967,41 +23658,65 @@ impl RelayDaemonInner {
                 warmup_anchor: None,
                 inherited_source: None,
             });
-        if let Some((source, strict, cbd)) = inherited {
+        if let Some((source, strict, cbd, inherited_tools, inherited_2xx)) = inherited {
             pins.strict &= strict;
             pins.cbd &= cbd;
+            pins.tools_seen |= inherited_tools;
+            pins.all_turns_completed_2xx &= inherited_2xx;
             if !strict {
                 pins.inherited_source = Some(source);
             }
         }
+        let resp_canon_model = p
+            .response_model
+            .as_deref()
+            .map(|m| canonicalize_model_id(m).0)
+            .filter(|m| !m.is_empty() && m != "unknown");
+        let req_canon_model = p
+            .request_model
+            .as_deref()
+            .map(|m| canonicalize_model_id(m).0)
+            .filter(|m| !m.is_empty());
+        let model_ok = match (resp_canon_model.as_deref(), req_canon_model.as_deref()) {
+            (None, _) => false,
+            (Some(rm), Some(qm)) => rm == qm,
+            (Some(_), None) => true,
+        };
+        let turn_has_tools = request.is_some_and(request_has_tools)
+            || !extract_tool_calls_from_response_with_framing(response, framing).is_empty();
         if kind == TurnKind::WsWarmup {
+            let status_ok =
+                ws_receipt_status_is_ok(&p.response_status, p.response_status_code, response);
+            let warmup_2xx_ok = status_ok && model_ok && !resp_has_error_or_incomplete;
+            pins.tools_seen |= turn_has_tools;
+            pins.all_turns_completed_2xx &= warmup_2xx_ok;
             pins.task = p.task_id.clone();
             pins.nullifier = p.account_nullifier_sha384.clone();
-            pins.warmup_anchor = request
-                .and_then(|v| {
-                    TurnContinuityAnchor::from_turn_with_opts(
-                        v,
-                        Some(&p.host),
-                        p.request_line.split_ascii_whitespace().nth(1),
-                        response,
-                        &p.response_text_preview,
-                        framing,
-                        ResponseIdSource::ExtractFromBody,
-                        false,
-                        false,
-                        true,
-                    )
-                })
-                .map(|a| (p.request_line.clone(), a, Instant::now()));
+            pins.warmup_anchor = if pins.all_turns_completed_2xx {
+                request
+                    .and_then(|v| {
+                        TurnContinuityAnchor::from_turn_with_opts(
+                            v,
+                            Some(&p.host),
+                            p.request_line.split_ascii_whitespace().nth(1),
+                            response,
+                            &p.response_text_preview,
+                            framing,
+                            ResponseIdSource::ExtractFromBody,
+                            false,
+                            false,
+                            true,
+                        )
+                    })
+                    .map(|a| (p.request_line.clone(), a, Instant::now()))
+            } else {
+                None
+            };
         } else if kind == TurnKind::Primary {
             pins.warmup_anchor = None;
         }
-        if kind != TurnKind::Auxiliary {
-            pins.strict &= p.strict_body_zk;
-        }
-        if kind != TurnKind::Auxiliary {
-            pins.cbd &= p.commit_before_decrypt;
-        }
+        pins.strict &= p.strict_body_zk;
+        pins.cbd &= p.commit_before_decrypt;
         let leaf = if kind == TurnKind::Primary {
             if pins.leaves.len() >= MAX_SUMMARY_TURNS {
                 bail!("local summary turn limit exceeded");
@@ -23042,6 +23757,23 @@ impl RelayDaemonInner {
                 response,
                 framing,
             );
+            if !pins.models_used_set.contains(&leaf.canonical_model) {
+                if pins.models_used_set.len() < MAX_SUMMARY_MODELS_USED {
+                    pins.models_used_set.insert(leaf.canonical_model.clone());
+                } else {
+                    pins.all_turns_completed_2xx = false;
+                }
+            }
+            let status_ok = if p.request_line.starts_with("WS ") {
+                ws_receipt_status_is_ok(&p.response_status, p.response_status_code, response)
+            } else {
+                (200..300).contains(&p.response_status_code)
+            };
+            pins.all_turns_completed_2xx &= status_ok
+                && model_ok
+                && !resp_has_error_or_incomplete
+                && p.raw_response_valid != Some(false);
+            pins.tools_seen |= turn_has_tools;
             pins.leaves.push(compute_turn_leaf_sha384(&leaf));
             pins.leaves.last()
         } else {
@@ -23282,11 +24014,18 @@ impl RelayDaemonInner {
         Ok(())
     }
 
-    async fn execute_turn_locked<W: AsyncWrite + Unpin>(
+    async fn execute_turn_locked<W, FPre, FResp>(
         &mut self,
         split: &SplitRequest,
         local_writer: &mut W,
-    ) -> Result<TurnExecutionResult> {
+        pre_send_admitted: FPre,
+        mut on_response_head_or_trailer: FResp,
+    ) -> Result<TurnExecutionResult>
+    where
+        W: AsyncWrite + Unpin,
+        FPre: FnOnce() -> Result<()>,
+        FResp: FnMut(&[u8]) -> Result<()>,
+    {
         self.absorb_cancelled_closes();
         // [C-6] Recover automatically if a prior turn/error broke the daemon link or poisoned Ferret.
         if self.daemon_broken || self.ferret.is_poisoned() {
@@ -23323,12 +24062,16 @@ impl RelayDaemonInner {
         self.ensure_ferret_bootstrapped(&mut wire, &mut timings)
             .await?;
 
-        // Check if pooled idle TCP connection was already closed by upstream (FIN/RST).
+        // Check if pooled idle TCP connection was already closed by upstream (FIN/RST) OR carries
+        // unclassified read-ahead server records/bytes (`[R13-Pr-H2]`): retire & audit before
+        // starting a new HTTP request so queued read-ahead bytes are NEVER attributed to it!
         if let Some(pooled) = self.active_upstream.as_ref()
-            && is_tcp_closed_idle(&pooled.tcp)
+            && (is_tcp_closed_idle(&pooled.tcp)
+                || !pooled.unconsumed_server_records.is_empty()
+                || !pooled.upstream_read_buf.is_empty())
         {
             tracing::info!(
-                "pooled upstream conn={} closed while idle; closing & running close-time audit",
+                "pooled upstream conn={} closed or has buffered read-ahead records while idle; closing & running close-time audit",
                 pooled.conn_id
             );
             // [C-5] NEVER discard close-time audit results!
@@ -23345,6 +24088,8 @@ impl RelayDaemonInner {
                 prior_closed_audits.push(rep);
             }
         }
+
+        let mut pre_send_admitted = Some(pre_send_admitted);
 
         // Attempt turn (retrying ONCE transparently if a reused keep-alive connection broke before any local byte was written).
         // Allocate a strictly increasing `turn_id` per attempt so Verifier monotonicity never rejects a retry.
@@ -23368,6 +24113,11 @@ impl RelayDaemonInner {
                 timings.tls_handshake_s += hs_s;
                 timings.qs1_init_s += qs1_s;
             }
+            // [R13-SC-H2] Run post-admission pre-send check AFTER acquiring the daemon lock and
+            // IMMEDIATELY BEFORE transmitting the first outbound request bytes (`StartTurn`).
+            if let Some(check) = pre_send_admitted.take() {
+                check()?;
+            }
             wire.reused_tls_connection = reused;
 
             match Box::pin(self.run_turn_on_active(
@@ -23376,6 +24126,7 @@ impl RelayDaemonInner {
                 local_writer,
                 &mut wire,
                 &mut timings,
+                &mut on_response_head_or_trailer,
             ))
             .await
             {
@@ -24162,14 +24913,19 @@ impl RelayDaemonInner {
         }
     }
 
-    async fn run_turn_on_active<W: AsyncWrite + Unpin>(
+    async fn run_turn_on_active<W, FResp>(
         &mut self,
         turn_id: u64,
         split: &SplitRequest,
         local_writer: &mut W,
         wire: &mut WireMetrics,
         timings: &mut TurnTimings,
-    ) -> std::result::Result<TurnExecutionResult, TurnFailure> {
+        on_response_head_or_trailer: &mut FResp,
+    ) -> std::result::Result<TurnExecutionResult, TurnFailure>
+    where
+        W: AsyncWrite + Unpin,
+        FResp: FnMut(&[u8]) -> Result<()>,
+    {
         let strict_body_zk = self.config.strict_body_zk;
         let commit_before_decrypt = self.config.commit_before_decrypt;
         let task_id = self.config.task_id.clone();
@@ -24655,6 +25411,9 @@ impl RelayDaemonInner {
         let mut wrote_any_local_byte = false;
         let mut local_write_broken = false;
         let mut ttfb_recorded = false;
+        let mut head_notified_through = 0usize;
+        let mut trailer_head_notified = false;
+        let mut local_forwarded_wire_len = 0usize;
         // [R6-Pr-H4] In non-CBD mode, Verifier may buffer fragmented HTTP header records (or
         // post-handshake records) while returning empty intermediate `ResponseChunk`s until final
         // headers complete and pass identity/account validation; group those raw records into ONE
@@ -24694,6 +25453,50 @@ impl RelayDaemonInner {
                             ttfb_recorded = true;
                         }
                         response_wire_bytes += plaintext.len();
+                        // [R13-SC-H1 / R13-HTTP-H2] Invoke `on_response_head_or_trailer`
+                        // IMMEDIATELY for every newly validated interim/final response head and
+                        // for the completed chunked trailer block (withholding ALL trailer bytes
+                        // until `local_tracker.is_complete()` and the callback succeeds) BEFORE
+                        // forwarding those bytes to `local_writer`!
+                        let validated_len = local_tracker.validated_wire_len();
+                        let forward_limit = {
+                            let raw = local_tracker.raw_bytes();
+                            let head_limit = if local_tracker.headers_complete() {
+                                local_tracker.body_start().unwrap_or(0)
+                            } else {
+                                validated_len
+                            };
+                            if head_limit > head_notified_through {
+                                if let Err(e) = notify_http_head_blocks(
+                                    &raw[head_notified_through..head_limit],
+                                    on_response_head_or_trailer,
+                                ) {
+                                    self.daemon_broken = true;
+                                    return Err(TurnFailure::Fatal(e));
+                                }
+                                head_notified_through = head_limit;
+                            }
+                            if let Some(ts) = local_tracker.chunked_trailers_start() {
+                                if local_tracker.is_complete() {
+                                    if !trailer_head_notified {
+                                        trailer_head_notified = true;
+                                        if let Some(trailer_head) =
+                                            local_tracker.completed_chunked_trailer_head()
+                                            && let Err(e) =
+                                                on_response_head_or_trailer(&trailer_head)
+                                        {
+                                            self.daemon_broken = true;
+                                            return Err(TurnFailure::Fatal(e));
+                                        }
+                                    }
+                                    validated_len
+                                } else {
+                                    validated_len.min(ts)
+                                }
+                            } else {
+                                validated_len
+                            }
+                        };
                         if commit_before_decrypt {
                             if buffered_local_plaintext.len().saturating_add(plaintext.len())
                                 > MAX_COMMIT_BEFORE_DECRYPT_BYTES
@@ -24704,26 +25507,34 @@ impl RelayDaemonInner {
                                 )));
                             }
                             buffered_local_plaintext.extend_from_slice(&plaintext);
-                        } else if !local_write_broken {
-                            // [R7-Pr-M15] Latch BEFORE attempting the first non-empty local write
-                            // so a partial write or failed flush can NEVER qualify for retry on
-                            // the same local writer.
-                            wrote_any_local_byte = true;
-                            self.active_upstream
-                                .as_mut()
-                                .expect("active upstream present during turn")
-                                .plaintext_released_to_local = true;
-                            if let Err(e) = write_all_and_flush_with_timeout(
-                                local_writer,
-                                &plaintext,
-                                RELAY_WRITE_TIMEOUT,
-                                "write/flush HTTP stream chunk to local client",
-                            )
-                            .await
-                            {
-                                tracing::warn!("local client write/flush failed mid-stream: {e:#}");
-                                local_write_broken = true;
+                        } else if !local_write_broken && forward_limit > local_forwarded_wire_len {
+                            // [R7-Pr-M15 / R13-SC-H1] Forward ONLY validated bytes whose head and
+                            // trailer callbacks have already succeeded (holding partial/unscanned
+                            // header or trailer lines until complete), latching BEFORE writing.
+                            let to_forward = local_tracker
+                                .wire_slice(local_forwarded_wire_len, forward_limit)
+                                .unwrap_or(&[]);
+                            if !to_forward.is_empty() {
+                                wrote_any_local_byte = true;
+                                self.active_upstream
+                                    .as_mut()
+                                    .expect("active upstream present during turn")
+                                    .plaintext_released_to_local = true;
+                                if let Err(e) = write_all_and_flush_with_timeout(
+                                    local_writer,
+                                    to_forward,
+                                    RELAY_WRITE_TIMEOUT,
+                                    "write/flush HTTP stream chunk to local client",
+                                )
+                                .await
+                                {
+                                    tracing::warn!(
+                                        "local client write/flush failed mid-stream: {e:#}"
+                                    );
+                                    local_write_broken = true;
+                                }
                             }
+                            local_forwarded_wire_len = forward_limit;
                         }
                     }
                     if upstream_closed && !local_tracker.is_complete() && local_tracker.is_until_eof()
@@ -25332,6 +26143,7 @@ impl RelayDaemonInner {
                 local_req_val.as_ref(),
                 &sanitized_local_resp_body,
                 local_http_resp_framing,
+                local_resp_policy_info.has_error_or_incomplete,
             )?;
             Ok(())
         })();
@@ -25375,8 +26187,15 @@ impl RelayDaemonInner {
             }
             rotate
         };
-        let should_keep_alive =
-            keep_alive_enabled && server_keep_alive_ok && local_resp.keep_alive && !audit_rotate;
+        let has_unconsumed_readahead = self.active_upstream.as_ref().is_some_and(|p| {
+            !p.unconsumed_server_records.is_empty() || !p.upstream_read_buf.is_empty()
+        });
+        let should_keep_alive = keep_alive_enabled
+            && server_keep_alive_ok
+            && local_resp.keep_alive
+            && !audit_rotate
+            && !has_unconsumed_readahead
+            && !window.has_deferred_read_error();
 
         // [C-2] On keep-alive turns under `commit_before_decrypt`, flush buffered response plaintext
         // ONLY AFTER `TurnComplete` + `SignedReceipt::verify` + ground-truth checks pass!
@@ -25464,10 +26283,16 @@ impl RelayDaemonInner {
         })
     }
 
-    async fn open_ws_session_locked(
+    async fn open_ws_session_locked<FPre, FResp>(
         &mut self,
         upgrade_split: &SplitRequest,
-    ) -> Result<WsUpgradeResult> {
+        pre_send_admitted: FPre,
+        mut on_101_head: FResp,
+    ) -> Result<WsUpgradeResult>
+    where
+        FPre: FnOnce() -> Result<()>,
+        FResp: FnMut(&[u8]) -> Result<()>,
+    {
         self.absorb_cancelled_closes();
         // Validate WebSocket upgrade layout locally BEFORE opening any upstream/verifier session.
         let validated_local =
@@ -25524,6 +26349,12 @@ impl RelayDaemonInner {
 
         let (mut pooled, (hs_up, hs_down, hs_s, qs1_up, qs1_down, qs1_s)) =
             Box::pin(self.open_fresh_upstream_conn()).await?;
+        // [R13-SC-H2] Run post-admission pre-send check AFTER acquiring the daemon lock and
+        // IMMEDIATELY BEFORE transmitting the outbound WS upgrade request (`StartWsUpgrade`).
+        if let Err(e) = pre_send_admitted() {
+            let _ = self.close_pooled_and_audit(pooled).await;
+            return Err(e);
+        }
         wire.handshake_up_bytes += hs_up;
         wire.handshake_down_bytes += hs_down;
         wire.qs1_up_bytes += qs1_up;
@@ -25749,6 +26580,7 @@ impl RelayDaemonInner {
             headers_redacted,
             account_nullifier_sha384,
             nullifier_source,
+            upgrade_partial_frame_pending,
         ) = loop {
             let read_res = match timeout(UPSTREAM_RECORD_TIMEOUT, pooled.next_server_record()).await
             {
@@ -25848,6 +26680,7 @@ impl RelayDaemonInner {
                     headers_redacted,
                     account_nullifier_sha384,
                     nullifier_source,
+                    partial_frame_pending,
                 }) if cid == conn_id => {
                     break (
                         raw_101_head,
@@ -25855,6 +26688,7 @@ impl RelayDaemonInner {
                         headers_redacted,
                         account_nullifier_sha384,
                         nullifier_source,
+                        partial_frame_pending,
                     );
                 }
                 Ok(ServerMsg::Error { message, .. }) => {
@@ -25875,8 +26709,27 @@ impl RelayDaemonInner {
             }
         };
 
-        // [Audit3 MEDIUM-9] Record 101 upgrade server TLS records for close-time server record audit!
-        {
+        // [Audit3 MEDIUM-9 / R13-Pr-M7] Record 101 upgrade server TLS records for close-time
+        // server record audit! If a valid partial idle control frame was coalesced after the 101
+        // `\r\n\r\n` boundary (`upgrade_partial_frame_pending`), defer committing the
+        // `ServerAuditBatch` into `pending_idle_audit_*` so the upgrade records + continuation
+        // records hash cleanly together once the partial control frame finishes!
+        let (
+            pending_idle_audit_recs,
+            pending_idle_audit_bytes,
+            pending_idle_audit_hasher,
+            verifier_idle_partial_pending,
+        ) = if upgrade_partial_frame_pending {
+            let mut h101 = Sha384::new();
+            h101.update(&raw_101_head);
+            h101.update(&leftover_server_bytes);
+            (
+                upgrade_server_records,
+                upgrade_server_record_bytes,
+                h101,
+                true,
+            )
+        } else {
             let mut h101 = Sha384::new();
             h101.update(&raw_101_head);
             h101.update(&leftover_server_bytes);
@@ -25886,7 +26739,8 @@ impl RelayDaemonInner {
                 expected_app_data_sha384: expected_101_sha,
                 claimed_close_notify: false,
             });
-        }
+            (Vec::new(), 0usize, Sha384::new(), false)
+        };
 
         // Locally verify 101 Switching Protocols + Sec-WebSocket-Accept + negotiated subprotocol
         // digests + headers_redacted!
@@ -25974,45 +26828,58 @@ impl RelayDaemonInner {
             bail!("WS QS-2 JWT nullifier proven in Record 0 but missing in WsUpgradeProgress");
         }
 
-        // [R6-Pr-H1 / R6-H-M9] Apply the EXACT same control-frame-only idle-frame validation to
-        // leftovers coalesced after the 101 `\r\n\r\n` boundary BEFORE returning `WsUpgradeResult`:
-        // reject Text/Binary data frames, post-Close frames, and incomplete frame fragments!
+        // [R6-Pr-H1 / R6-H-M9 / R13-Pr-M7] Validate any complete coalesced post-101 control frame
+        // bytes through the shared incremental idle parser (`process_ws_idle_control_bytes`):
+        // reject Text/Binary data frames, post-Close frames, or partial tails when
+        // `upgrade_partial_frame_pending == false`, and reject contradictory `Close` + pending tail!
         let mut local_server_decoder = WsStreamDecoder::new(false);
+        let mut local_idle_control_buf = Zeroizing::new(Vec::new());
         if !leftover_server_bytes.is_empty() {
-            let initial_msgs = match local_server_decoder.feed(&leftover_server_bytes) {
-                Ok(m) => m,
-                Err(e) => {
+            match process_ws_idle_control_bytes(
+                &mut local_idle_control_buf,
+                &mut local_server_decoder,
+                leftover_server_bytes.clone(),
+            ) {
+                Ok(WsIdleDecodedOutcome::WithholdPartial) => {
+                    if !upgrade_partial_frame_pending {
+                        self.daemon_broken = true;
+                        drop(pooled);
+                        bail!(
+                            "Byzantine Verifier returned incomplete WS control frame in 101 leftover bytes while claiming partial_frame_pending=false"
+                        );
+                    }
+                }
+                Ok(WsIdleDecodedOutcome::Complete {
+                    upstream_closed,
+                    partial_frame_pending: local_partial_pending,
+                    ..
+                }) => {
+                    if (local_partial_pending && !upgrade_partial_frame_pending)
+                        || (upstream_closed && upgrade_partial_frame_pending)
+                    {
+                        self.daemon_broken = true;
+                        drop(pooled);
+                        bail!(
+                            "Byzantine Verifier returned contradictory partial_frame_pending/Close state in 101 leftover bytes"
+                        );
+                    }
+                }
+                Err(reason) => {
                     self.daemon_broken = true;
                     drop(pooled);
-                    return Err(
-                        e.context("relay local WS decoder rejected 101 leftover server bytes")
+                    bail!(
+                        "Byzantine Verifier returned disallowed WebSocket frame in 101 leftover bytes: {reason}"
                     );
                 }
-            };
-            let mut saw_close = false;
-            let mut post_close = false;
-            let mut has_data = false;
-            for m in &initial_msgs {
-                if saw_close {
-                    post_close = true;
-                    break;
-                }
-                match m {
-                    WsMessage::Text(_) | WsMessage::Binary(_) => {
-                        has_data = true;
-                        break;
-                    }
-                    WsMessage::Close(_, _) => saw_close = true,
-                    WsMessage::Ping(_) | WsMessage::Pong(_) => {}
-                }
             }
-            if has_data || post_close || local_server_decoder.has_buffered_incomplete() {
-                self.daemon_broken = true;
-                drop(pooled);
-                bail!(
-                    "Byzantine Verifier returned disallowed WebSocket application data, post-Close, or incomplete frame in 101 leftover bytes"
-                );
-            }
+        }
+
+        // [R13-SC-H1] Invoke `on_101_head` on every validated `1xx` / `101` response header block
+        // BEFORE returning `raw_101_head` to the caller (closing cleanly without returning if Err).
+        if let Err(e) = notify_http_head_blocks(&raw_101_head, &mut on_101_head) {
+            upgrade_audit_guard.disarm();
+            let _ = self.close_pooled_and_audit(pooled).await;
+            return Err(e);
         }
 
         let (resp_up, resp_down) = self.wire_counter.delta(before_resp);
@@ -26076,11 +26943,11 @@ impl RelayDaemonInner {
             upgrade_response_secret_headers,
             upgrade_request_header_bytes: upgrade_split.wire_header_bytes_count,
             local_server_decoder,
-            local_idle_control_buf: Zeroizing::new(Vec::new()),
-            pending_idle_audit_recs: Vec::new(),
-            pending_idle_audit_bytes: 0,
-            pending_idle_audit_hasher: Sha384::new(),
-            verifier_idle_partial_pending: false,
+            local_idle_control_buf,
+            pending_idle_audit_recs,
+            pending_idle_audit_bytes,
+            pending_idle_audit_hasher,
+            verifier_idle_partial_pending,
             upstream_retired: false,
             task_id,
             account_nullifier_sha384: account_nullifier_sha384.clone(),
@@ -26132,23 +26999,23 @@ impl RelayDaemonInner {
                 ws.conn_id
             );
         }
-        // [R11-Pr-M10 / R12-Pr-M6] When Verifier explicitly signaled an unfinished partial idle
-        // server control frame (`verifier_idle_partial_pending`), defer starting the turn AND defer
-        // flushing `pending_idle_audit_recs` until the remaining TLS record(s) arrive and finish
-        // validating the control frame!
-        if ws.verifier_idle_partial_pending || !ws.local_idle_control_buf.is_empty() {
-            const MAX_WS_IDLE_PARTIAL_DRAIN_RECORDS: usize = 32;
-            let mut drained = 0usize;
-            while ws.verifier_idle_partial_pending || !ws.local_idle_control_buf.is_empty() {
-                if drained >= MAX_WS_IDLE_PARTIAL_DRAIN_RECORDS {
-                    self.daemon_broken = true;
-                    bail!(
-                        "exceeded maximum ({MAX_WS_IDLE_PARTIAL_DRAIN_RECORDS}) TLS records while completing partial idle WebSocket control frame before turn"
-                    );
-                }
-                drained += 1;
-                let rec = match timeout(
-                    CTRL_READ_TIMEOUT,
+        // [R11-Pr-M10 / R12-Pr-M6 / R13-Pr-H2 / R13-Pr-M7] Drain and classify ALL buffered
+        // read-ahead server records in `unconsumed_server_records` in idle state BEFORE sending
+        // `WsStartTurn` (so unsolicited application-data frames are rejected instead of attributed
+        // to the next turn!), AND finish any partial idle control frame bounded by
+        // `MAX_WS_IDLE_CONTROL_BUF_BYTES` (enforced inside `process_ws_idle_control_bytes`) plus
+        // an absolute deadline rather than an arbitrary 32-record count.
+        let idle_drain_deadline = tokio::time::Instant::now() + CTRL_READ_TIMEOUT;
+        loop {
+            let next_rec = if let Some(rec) = ws
+                .upstream
+                .as_mut()
+                .and_then(|u| u.unconsumed_server_records.pop_front())
+            {
+                rec
+            } else if ws.verifier_idle_partial_pending || !ws.local_idle_control_buf.is_empty() {
+                match timeout_at(
+                    idle_drain_deadline,
                     ws.upstream.as_mut().unwrap().next_server_record(),
                 )
                 .await
@@ -26169,29 +27036,38 @@ impl RelayDaemonInner {
                             "timed out waiting for remaining TLS record(s) to complete partial idle WebSocket control frame before turn"
                         );
                     }
-                };
-                match Box::pin(self.process_ws_idle_server_record_locked(ws, rec, local_writer))
-                    .await?
-                {
-                    WsIdleAction::Continue => {}
-                    WsIdleAction::NeedsPong(p) => {
-                        check_auto_pong(&p).context(
-                            "deferred idle WS keepalive Pong blocked by pre-send guard",
-                        )?;
-                        Box::pin(self.send_ws_control_frame_inner_locked(
-                            ws,
-                            &WsMessage::Pong(p),
-                            false,
-                        ))
-                        .await
-                        .context("deferred idle WS keepalive Pong send failed")?;
-                    }
-                    WsIdleAction::UpstreamClosed => {
-                        bail!(
-                            "upstream WebSocket closed while completing partial idle control frame before turn"
-                        );
-                    }
                 }
+            } else {
+                break;
+            };
+            match Box::pin(self.process_ws_idle_server_record_locked(ws, next_rec, local_writer))
+                .await?
+            {
+                WsIdleAction::Continue => {}
+                WsIdleAction::NeedsPong(p) => {
+                    check_auto_pong(&p).context(
+                        "deferred idle WS keepalive Pong blocked by pre-send guard",
+                    )?;
+                    Box::pin(self.send_ws_control_frame_inner_locked(
+                        ws,
+                        &WsMessage::Pong(p),
+                        false,
+                    ))
+                    .await
+                    .context("deferred idle WS keepalive Pong send failed")?;
+                }
+                WsIdleAction::UpstreamClosed => {
+                    bail!(
+                        "upstream WebSocket closed while draining idle server records before turn"
+                    );
+                }
+            }
+            if (ws.verifier_idle_partial_pending || !ws.local_idle_control_buf.is_empty())
+                && tokio::time::Instant::now() >= idle_drain_deadline
+            {
+                bail!(
+                    "timed out waiting for remaining TLS record(s) to complete partial idle WebSocket control frame before turn"
+                );
             }
         }
         if !ws.pending_idle_audit_recs.is_empty() {
@@ -26553,7 +27429,7 @@ impl RelayDaemonInner {
         // [C-2] Under `commit_before_decrypt`, buffer received chunks locally and flush to the
         // local WS client ONLY AFTER `TurnComplete` + `SignedReceipt::verify` + ground-truth pass
         // (and on closing/overflowed turns, ONLY AFTER close-time Z-audit passes too!).
-        let mut local_tracker = CodexWsTurnTracker::new();
+        let mut local_tracker = CodexWsTurnTracker::new_with_warmup(local_is_ws_warmup);
         let mut buffered_local_plaintext = Zeroizing::new(Vec::<u8>::new());
         // [R7-Pr-M5] Defense-in-depth on Relay: hold unvalidated partial/fragmented WS frame bytes
         // in non-CBD mode until `local_server_decoder.has_buffered_incomplete()` clears, and group
@@ -26564,6 +27440,9 @@ impl RelayDaemonInner {
         let mut ttfb_recorded = false;
         let mut saw_upstream_closed = false;
         let mut turn_pongs_sent: usize = 0;
+        // [R13-Pr-M8] Track active-turn `WsTurnPing` claims `(at_ordinal, payload)` so EVERY
+        // verifier-requested Pong is reconciled against an authenticated upstream Ping frame!
+        let mut pending_ping_claims: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
         let mut window = RelayWindow::new(
             conn_id,
             turn_id,
@@ -26579,6 +27458,7 @@ impl RelayDaemonInner {
                 Ok(ServerMsg::WsTurnPing {
                     conn_id: cid,
                     turn_id: tid,
+                    at_ordinal,
                     payload,
                     ..
                 }) if cid == conn_id && tid == turn_id => {
@@ -26596,6 +27476,7 @@ impl RelayDaemonInner {
                         );
                     }
                     turn_pongs_sent += 1;
+                    pending_ping_claims.push_back((at_ordinal, payload.clone()));
                     ctrl_read
                         .reunite(ctrl_write)
                         .map_err(|_| anyhow!("unpaired WS control halves"))?;
@@ -26630,6 +27511,7 @@ impl RelayDaemonInner {
                     continue;
                 }
                 Ok(ServerMsg::ResponseChunk {
+                    consumed_through,
                     plaintext,
                     is_complete,
                     upstream_closed,
@@ -26682,8 +27564,26 @@ impl RelayDaemonInner {
                                     saw_close_in_batch = true;
                                     saw_upstream_closed = true;
                                 }
-                                WsMessage::Ping(_) | WsMessage::Pong(_) => {}
+                                WsMessage::Ping(p) => {
+                                    if let Some((claim_ord, claim_payload)) =
+                                        pending_ping_claims.front()
+                                        && *claim_ord <= consumed_through
+                                        && *claim_payload == p
+                                    {
+                                        pending_ping_claims.pop_front();
+                                    }
+                                }
+                                WsMessage::Pong(_) => {}
                             }
+                        }
+                        if pending_ping_claims
+                            .front()
+                            .is_some_and(|(claim_ord, _)| *claim_ord <= consumed_through)
+                        {
+                            self.daemon_broken = true;
+                            bail!(
+                                "Byzantine Verifier sent active-turn WsTurnPing not backed by any authenticated upstream Ping frame"
+                            );
                         }
                         let has_incomplete = ws.local_server_decoder.has_buffered_incomplete();
                         // [Audit3 HIGH-5] Reject any partial/incomplete trailing frame buffered after terminal event!
@@ -26795,6 +27695,13 @@ impl RelayDaemonInner {
             }
         }
         ctrl_read.reunite(ctrl_write).map_err(|_| anyhow!("unpaired WS control halves"))?;
+        if !pending_ping_claims.is_empty() {
+            self.daemon_broken = true;
+            bail!(
+                "Byzantine Verifier sent {} active-turn WsTurnPing claim(s) never backed by authenticated upstream Ping frames",
+                pending_ping_claims.len()
+            );
+        }
         timings.upstream_stream_s = t_upstream.elapsed().as_secs_f64();
 
         // Receive & verify Dual-PQ SignedReceipt
@@ -27156,6 +28063,7 @@ impl RelayDaemonInner {
                 local_req_val.as_ref(),
                 &local_resp_bytes,
                 ResponseBodyFraming::Auto,
+                local_resp_policy_info.has_error_or_incomplete,
             )?;
             Ok(())
         })();
@@ -27207,7 +28115,10 @@ impl RelayDaemonInner {
                 MAX_SERVER_AUDIT_LOG_BYTES >> 20
             );
         }
-        let alive = server_keep_alive_ok && !saw_upstream_closed && !audit_rotate;
+        let alive = server_keep_alive_ok
+            && !saw_upstream_closed
+            && !audit_rotate
+            && !window.has_deferred_read_error();
 
         let (anti_body_tamper_ok, closed_audit) = if !alive {
             self.active_ws_conns
@@ -27878,6 +28789,11 @@ impl RelayDaemonInner {
             persist_audit_report(dir, &rep);
         }
         self.latch_audit_failure(&rep);
+        if let Some(pins) = self.summary_pins.get_mut(&conn_id) {
+            pins.audit_ok = Some(false);
+            pins.warmup_anchor = None;
+        }
+        self.prune_closed_non_primary_pin(conn_id);
         self.recorded_audits.push(rep.clone());
         rep
     }
@@ -28307,7 +29223,10 @@ impl RelayDaemonInner {
             if let Some(pins) = self.summary_pins.get_mut(&report.conn_id) {
                 pins.audit_ok = Some(report.anti_body_tamper_ok);
             }
+            self.prune_closed_non_primary_pin(report.conn_id);
             self.recorded_audits.push(report.clone());
+        } else {
+            self.prune_closed_non_primary_pin(conn_id);
         }
         Ok(report_opt)
     }
@@ -28727,6 +29646,24 @@ fn attribute_record0_wire_bytes(
     wire.qs2_down_bytes += est_qs2_down;
     wire.ole_ghash_up_bytes += est_ole_up;
     wire.ole_ghash_down_bytes += est_ole_down;
+}
+
+/// Splits a slice containing one or more `\r\n\r\n`-terminated HTTP response head blocks
+/// (e.g., interim `1xx` heads followed by a final `200` / `101` head) and invokes `cb` on each
+/// individual head block in order (`[R13-SC-H1]`).
+fn notify_http_head_blocks<F>(mut bytes: &[u8], cb: &mut F) -> Result<()>
+where
+    F: FnMut(&[u8]) -> Result<()>,
+{
+    while !bytes.is_empty() {
+        let end = bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map_or(bytes.len(), |p| p + 4);
+        cb(&bytes[..end])?;
+        bytes = &bytes[end..];
+    }
+    Ok(())
 }
 
 fn is_tcp_closed_idle(tcp: &TcpStream) -> bool {
@@ -31185,6 +32122,9 @@ mod tests {
             source: receipt.nullifier_source.clone(),
             cbd: true,
             strict: true,
+            all_turns_completed_2xx: receipt.all_turns_completed_2xx,
+            tools_seen: receipt.tools_seen.unwrap_or(false),
+            models_used_set: receipt.models_used.iter().cloned().collect(),
             initial: receipt.initial_prompt_sha384.clone(),
             captured_initial: true,
             output: receipt.final_output_sha384.clone(),
@@ -31203,6 +32143,8 @@ mod tests {
             "nullifier_source",
             "commit_before_decrypt",
             "strict_body_zk_all_turns",
+            "all_turns_completed_2xx",
+            "tools_seen",
             "anti_body_tamper_ok",
             "initial_prompt_sha384",
             "final_output_sha384",
@@ -31211,7 +32153,7 @@ mod tests {
         ] {
             let mut fake = serde_json::to_value(&receipt)?;
             fake[field] = match &fake[field] {
-                Value::Bool(_) => false.into(),
+                Value::Bool(b) => (!*b).into(),
                 Value::Number(_) => 2.into(),
                 _ => "substituted".into(),
             };
@@ -41103,8 +42045,10 @@ mod tests {
         // --------------------------------------------------------------------
         {
             let store_reg = TaskNullifierRegistry::new_in_memory();
+            let nul_1 = hex::encode(sha384_bytes(b"nul-1"));
+            let nul_other = hex::encode(sha384_bytes(b"nul-other"));
             // Fill one entry and verify precheck catches duplicates cleanly.
-            assert!(store_reg.check_and_record("t-pre", "nul-1", None)?);
+            assert!(store_reg.check_and_record("t-pre", &nul_1, None)?);
             let store: Arc<dyn AsyncNullifierStore> =
                 Arc::new(SyncNullifierStoreAdapter(Arc::new(store_reg)));
             let link_tasks: HashSet<String> = HashSet::new();
@@ -41172,7 +42116,7 @@ mod tests {
                     sess_ref,
                     &store,
                     "t-pre",
-                    "nul-1",
+                    &nul_1,
                     None,
                     None,
                     &link_tasks,
@@ -41183,13 +42127,13 @@ mod tests {
                 "precheck MUST defer duplicate membership check until upstream 2xx/101 (no probing oracle)"
             );
             // Cross-account reconnect pair fails!
-            let wrong_pair = ("t-pre".to_string(), "nul-other".to_string());
+            let wrong_pair = ("t-pre".to_string(), nul_other.clone());
             assert!(
                 precheck_session_task_nullifier_async(
                     sess_ref,
                     &store,
                     "t-pre",
-                    "nul-1",
+                    &nul_1,
                     None,
                     Some(&wrong_pair),
                     &link_tasks,
@@ -41199,13 +42143,13 @@ mod tests {
                 .is_err()
             );
             // Matching reconnect pair passes!
-            let right_pair = ("t-pre".to_string(), "nul-1".to_string());
+            let right_pair = ("t-pre".to_string(), nul_1.clone());
             assert!(
                 precheck_session_task_nullifier_async(
                     sess_ref,
                     &store,
                     "t-pre",
-                    "nul-1",
+                    &nul_1,
                     None,
                     Some(&right_pair),
                     &link_tasks,
@@ -41220,7 +42164,7 @@ mod tests {
                 sess_map.get_mut(&1).unwrap(),
                 &store,
                 "t-pre",
-                "nul-1",
+                &nul_1,
                 None,
                 None,
                 &mut link_tasks_mut,
@@ -54990,6 +55934,1993 @@ Content-Length: 2\r\n\r\n";
                 );
                 v_task.abort();
             }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn r13_protocol_unit_hardening_regressions() -> Result<()> {
+        // --------------------------------------------------------------------
+        // 1. [R13-Pr-H1] Opaque `AuthenticatedReceipt` binding & hardened `push_verified`
+        // --------------------------------------------------------------------
+        {
+            let kp1 = PqDualKeypair::generate()?;
+            let vk1 = kp1.verifying_key();
+            let kp2 = PqDualKeypair::generate()?;
+            let vk2 = kp2.verifying_key();
+            let req1 = serde_json::json!({
+                "model": "claude-opus-4-6",
+                "max_tokens": 128,
+                "messages": [{ "role": "user", "content": "alpha" }]
+            });
+            let req2 = serde_json::json!({
+                "model": "claude-opus-4-6",
+                "max_tokens": 128,
+                "messages": [{ "role": "user", "content": "bravo" }]
+            });
+            let r1 = make_synthetic_signed_receipt(
+                &kp1,
+                1,
+                1,
+                "2026-12-10T00:00:01Z",
+                &req1,
+                "reply-1",
+            )?;
+            let r2 = make_synthetic_signed_receipt(
+                &kp1,
+                2,
+                2,
+                "2026-12-10T00:00:02Z",
+                &req2,
+                "reply-2",
+            )?;
+            let v2 = r2.verify(Some(&vk1))?;
+            // Equal-length request/response bodies from R2 MUST be rejected when paired with R1!
+            assert_eq!(r1.payload.request_body_bytes, v2.request_body.len());
+            assert_eq!(r1.payload.response_body_bytes, v2.response_body.len());
+            let mut chain_swapped = StreamingReceiptChainVerifier::new(Some(&vk1));
+            assert!(
+                chain_swapped.push_verified(&r1, v2).is_err(),
+                "R13-Pr-H1: push_verified MUST reject equal-length swapped VerifiedReceiptData"
+            );
+
+            // `verify_authenticated` binds exact payload digest, pubkey, and bodies; `push_authenticated`
+            // enforces pinned verifier key even when `verify_authenticated(None)` was used!
+            let auth1 = r1.verify_authenticated(None)?;
+            assert_eq!(auth1.payload().turn_index, 1);
+            assert_eq!(
+                auth1.verifier_pubkey_fingerprint_sha384(),
+                vk1.fingerprint_sha384_hex()
+            );
+            assert_eq!(
+                auth1.payload_sha384(),
+                &sha384_bytes(&SignedReceipt::canonical_payload_bytes(&r1.payload)?)
+            );
+            assert!(!auth1.request_body().is_empty());
+            assert!(!auth1.response_body().is_empty());
+            let mut chain_wrong_pin = StreamingReceiptChainVerifier::new(Some(&vk2));
+            assert!(
+                chain_wrong_pin.push_authenticated(auth1.clone()).is_err(),
+                "R13-Pr-H1: push_authenticated MUST enforce pinned expected_verifier_pubkey"
+            );
+            let mut chain_ok = StreamingReceiptChainVerifier::new(Some(&vk1));
+            chain_ok.push_authenticated(auth1)?;
+            assert!(chain_ok.finish()?.chain_verified);
+        }
+
+        // --------------------------------------------------------------------
+        // 2. [R13-Pr-H3] Kind-authoritative verbatim tool-call ID extraction & alias conflicts
+        // --------------------------------------------------------------------
+        {
+            // Chat Completions `function`: `"id"` is authoritative; `"call_id"` MUST NOT shadow `"id"`.
+            let chat_resp = serde_json::to_vec(&serde_json::json!({
+                "id": "chatcmpl_1",
+                "object": "chat.completion",
+                "model": "gpt-6.2-astra",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_real",
+                            "type": "function",
+                            "function": { "name": "lookup", "arguments": "{\"q\":\"x\"}" }
+                        }]
+                    }
+                }]
+            }))?;
+            // Attempt to shadow mutated wire `id` with matching `call_id` -> MUST fail!
+            let chat_shadowed = vec![serde_json::json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_mutated",
+                    "call_id": "call_real",
+                    "type": "function",
+                    "function": { "name": "lookup", "arguments": "{\"q\":\"x\"}" }
+                }]
+            })];
+            assert!(
+                !verify_assistant_turn_continuity(&chat_resp, "", &chat_shadowed),
+                "R13-Pr-H3: Chat Completions `call_id` MUST NOT shadow changed wire `id`"
+            );
+            // Whitespace-padded ID MUST NOT match verbatim `"call_real"`!
+            let chat_padded = vec![serde_json::json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": " call_real ",
+                    "type": "function",
+                    "function": { "name": "lookup", "arguments": "{\"q\":\"x\"}" }
+                }]
+            })];
+            assert!(
+                !verify_assistant_turn_continuity(&chat_resp, "", &chat_padded),
+                "R13-Pr-H3: tool-call IDs MUST compare verbatim without trimming"
+            );
+            // Exact match succeeds!
+            let chat_exact = vec![serde_json::json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_real",
+                    "type": "function",
+                    "function": { "name": "lookup", "arguments": "{\"q\":\"x\"}" }
+                }]
+            })];
+            assert!(verify_assistant_turn_continuity(&chat_resp, "", &chat_exact));
+
+            // Anthropic `tool_use`: `"id"` is authoritative; `"call_id"` MUST be rejected!
+            let anth_resp = serde_json::to_vec(&serde_json::json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-4-6",
+                "stop_reason": "tool_use",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_real",
+                    "name": "bash",
+                    "input": { "cmd": "ls" }
+                }]
+            }))?;
+            let anth_shadowed = vec![serde_json::json!({
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_mutated",
+                    "call_id": "toolu_real",
+                    "name": "bash",
+                    "input": { "cmd": "ls" }
+                }]
+            })];
+            assert!(
+                !verify_assistant_turn_continuity(&anth_resp, "", &anth_shadowed),
+                "R13-Pr-H3: Anthropic `tool_use` `call_id` MUST NOT shadow changed `id`"
+            );
+
+            // OpenAI Responses `function_call`: `"call_id"` is authoritative while distinct item
+            // `"id": "fc_..."` is permitted alongside `"call_id"`.
+            let resp_api = serde_json::to_vec(&serde_json::json!({
+                "id": "resp_fc",
+                "object": "response",
+                "model": "gpt-6.2-astra",
+                "status": "completed",
+                "output": [{
+                    "type": "function_call",
+                    "id": "fc_item_1",
+                    "call_id": "call_resp_1",
+                    "name": "read",
+                    "arguments": "{\"p\":\"a\"}"
+                }]
+            }))?;
+            let resp_echo_ok = vec![serde_json::json!({
+                "type": "function_call",
+                "id": "fc_item_1",
+                "call_id": "call_resp_1",
+                "name": "read",
+                "arguments": "{\"p\":\"a\"}"
+            })];
+            assert!(verify_assistant_turn_continuity_with_framing(
+                &resp_api,
+                "",
+                ResponseBodyFraming::Json,
+                "input",
+                &resp_echo_ok,
+            ));
+            let resp_echo_padded = vec![serde_json::json!({
+                "type": "function_call",
+                "id": "fc_item_1",
+                "call_id": " call_resp_1 ",
+                "name": "read",
+                "arguments": "{\"p\":\"a\"}"
+            })];
+            assert!(
+                !verify_assistant_turn_continuity_with_framing(
+                    &resp_api,
+                    "",
+                    ResponseBodyFraming::Json,
+                    "input",
+                    &resp_echo_padded,
+                ),
+                "R13-Pr-H3: OpenAI Responses `call_id` MUST compare verbatim"
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // 3. [R13-Pr-M3] Preserve original slot ordering on tools-only completion snapshot
+        // --------------------------------------------------------------------
+        {
+            let stream_tool_then_text = concat!(
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"\"}}\n\n",
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+                "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"msg_1\",\"delta\":\"after tool\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m3\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{\\\"dir\\\":\\\".\\\"}\"}]}}\n\n"
+            );
+            let segs = extract_ordered_assistant_segments_from_response_with_framing(
+                stream_tool_then_text.as_bytes(),
+                "",
+                ResponseBodyFraming::Sse,
+            )
+            .expect("unambiguous tools-only completion merge MUST succeed");
+            assert_eq!(segs.len(), 2);
+            assert!(matches!(&segs[0], OrderedAssistantSegment::Tool(tc) if tc.call_id.as_deref() == Some("c_0")));
+            assert!(matches!(&segs[1], OrderedAssistantSegment::Text(t) if t == "after tool"));
+
+            // Ambiguous/mismatched completion snapshot (extra unmatched tool) MUST fail closed (`None`)!
+            let stream_ambiguous = concat!(
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"\"}}\n\n",
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+                "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"msg_1\",\"delta\":\"after tool\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m3_bad\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_99\",\"call_id\":\"c_other\",\"name\":\"ls\",\"arguments\":\"{}\"}]}}\n\n"
+            );
+            assert!(
+                extract_ordered_assistant_segments_from_response_with_framing(
+                    stream_ambiguous.as_bytes(),
+                    "",
+                    ResponseBodyFraming::Sse,
+                )
+                .is_none(),
+                "R13-Pr-M3: unmatched tools-only completion slot MUST fail closed (None)"
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // 4. [R13-Pr-M4] Unified classified `/response/output` lookup for OpenAI reasoning digests
+        // --------------------------------------------------------------------
+        {
+            let reasoning_item = serde_json::json!({
+                "type": "reasoning",
+                "id": "rs_wrap_1",
+                "summary": [{ "type": "summary_text", "text": "chain of thought" }],
+                "encrypted_content": "enc_payload_xyz"
+            });
+            let unwrapped = serde_json::to_vec(&serde_json::json!({
+                "id": "resp_u",
+                "object": "response",
+                "model": "gpt-6.2-astra",
+                "status": "completed",
+                "output": [
+                    reasoning_item,
+                    { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "done" }] }
+                ]
+            }))?;
+            let wrapped = serde_json::to_vec(&serde_json::json!({
+                "response": {
+                    "id": "resp_w",
+                    "object": "response",
+                    "model": "gpt-6.2-astra",
+                    "status": "completed",
+                    "output": [
+                        reasoning_item,
+                        { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "done" }] }
+                    ]
+                }
+            }))?;
+            let d_unwrapped = extract_openai_reasoning_digests_from_response(&unwrapped)
+                .expect("unwrapped reasoning digests");
+            let d_wrapped = extract_openai_reasoning_digests_from_response(&wrapped)
+                .expect("wrapped reasoning digests");
+            assert_eq!(d_unwrapped.len(), 1);
+            assert_eq!(
+                d_wrapped, d_unwrapped,
+                "R13-Pr-M4: untyped /response/output wrapper MUST extract identical reasoning digests"
+            );
+            let cont_items = vec![
+                reasoning_item,
+                serde_json::json!({ "role": "assistant", "content": "done" }),
+            ];
+            assert!(
+                verify_assistant_turn_continuity_with_framing(
+                    &wrapped,
+                    "",
+                    ResponseBodyFraming::Json,
+                    "input",
+                    &cont_items,
+                ),
+                "R13-Pr-M4: faithful continuation echoing wrapped Responses reasoning MUST pass"
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // 5. [R13-Pol-H4 + R13-WS-M6] Respect `meta.envelope_family` & unified response ID extraction
+        // --------------------------------------------------------------------
+        {
+            // Mixed-protocol Anthropic/Gemini envelopes with top-level foreign OpenAI `output_text`
+            // are unclassified (`envelope_family = None`), so extraction MUST fail closed to `""`
+            // (NEVER returning `"FOREIGN_OPENAI_HIJACK"`!).
+            let anth_mixed = serde_json::to_vec(&serde_json::json!({
+                "id": "msg_h4_mixed",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-4-6",
+                "stop_reason": "end_turn",
+                "output_text": "FOREIGN_OPENAI_HIJACK",
+                "content": [{ "type": "text", "text": "authentic claude text" }]
+            }))?;
+            assert_eq!(
+                extract_assistant_text_from_response_with_framing(
+                    &anth_mixed,
+                    ResponseBodyFraming::Json
+                ),
+                "",
+                "R13-Pol-H4: mixed Anthropic+output_text envelope MUST NOT extract foreign OpenAI output_text"
+            );
+            let gem_mixed = serde_json::to_vec(&serde_json::json!({
+                "modelVersion": "gemini-3.5-pro",
+                "output_text": "FOREIGN_OPENAI_HIJACK",
+                "candidates": [{
+                    "index": 0,
+                    "finishReason": "STOP",
+                    "content": { "role": "model", "parts": [{ "text": "authentic gemini text" }] }
+                }]
+            }))?;
+            assert_eq!(
+                extract_assistant_text_from_response_with_framing(
+                    &gem_mixed,
+                    ResponseBodyFraming::Json
+                ),
+                "",
+                "R13-Pol-H4: mixed Gemini+output_text envelope MUST NOT extract foreign OpenAI output_text"
+            );
+            // Recognized Anthropic & Gemini envelopes carrying a nested foreign `response.output_text`
+            // MUST respect `meta.envelope_family` and extract ONLY their own provider payload!
+            let anth_nested_foreign = serde_json::to_vec(&serde_json::json!({
+                "id": "msg_h4_nested",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-4-6",
+                "stop_reason": "end_turn",
+                "response": { "output_text": "FOREIGN_OPENAI_HIJACK" },
+                "content": [{ "type": "text", "text": "authentic claude text" }]
+            }))?;
+            assert_eq!(
+                extract_assistant_text_from_response_with_framing(
+                    &anth_nested_foreign,
+                    ResponseBodyFraming::Json
+                ),
+                "authentic claude text",
+                "R13-Pol-H4: Anthropic envelope MUST respect envelope_family and ignore nested response.output_text"
+            );
+            let gem_nested_foreign = serde_json::to_vec(&serde_json::json!({
+                "modelVersion": "gemini-3.5-pro",
+                "response": { "output_text": "FOREIGN_OPENAI_HIJACK" },
+                "candidates": [{
+                    "index": 0,
+                    "finishReason": "STOP",
+                    "content": { "role": "model", "parts": [{ "text": "authentic gemini text" }] }
+                }]
+            }))?;
+            assert_eq!(
+                extract_assistant_text_from_response_with_framing(
+                    &gem_nested_foreign,
+                    ResponseBodyFraming::Json
+                ),
+                "authentic gemini text",
+                "R13-Pol-H4: Gemini envelope MUST respect envelope_family and ignore nested response.output_text"
+            );
+
+            // `response.queued` contributes verbatim response ID; padded conflict invalidates!
+            let queued_ndjson = concat!(
+                "{\"type\":\"response.queued\",\"response\":{\"id\":\"resp_q1\",\"status\":\"queued\"}}\n",
+                "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_q1\",\"status\":\"completed\"}}\n"
+            );
+            assert_eq!(
+                extract_response_id_from_response_with_framing(
+                    queued_ndjson.as_bytes(),
+                    ResponseBodyFraming::Ndjson
+                ),
+                Some("resp_q1".to_string()),
+                "R13-WS-M6: response.queued MUST contribute authoritative response ID"
+            );
+            let padded_conflict_ndjson = concat!(
+                "{\"type\":\"response.queued\",\"response\":{\"id\":\"resp_q1\",\"status\":\"queued\"}}\n",
+                "{\"type\":\"response.completed\",\"response\":{\"id\":\" resp_q1 \",\"status\":\"completed\"}}\n"
+            );
+            assert_eq!(
+                extract_response_id_from_response_with_framing(
+                    padded_conflict_ndjson.as_bytes(),
+                    ResponseBodyFraming::Ndjson
+                ),
+                None,
+                "R13-WS-M6: padded response ID conflict MUST invalidate verbatim without trimming"
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // 6. [R13-Pr-L1] Passthrough sanitizer enforces `max_bytes` BEFORE cloning
+        // --------------------------------------------------------------------
+        {
+            let oversized = vec![b'z'; 512];
+            let res_json = sanitize_response_body_for_receipt_with_framing_and_cap(
+                "unknown-host.example.com",
+                &oversized,
+                ResponseBodyFraming::Json,
+                64,
+            );
+            assert_eq!(res_json, REDACTED_UNPARSEABLE_RECORD_MARKER.as_bytes());
+            let res_seq = sanitize_response_body_for_receipt_with_framing_and_cap(
+                "unknown-host.example.com",
+                &oversized,
+                ResponseBodyFraming::JsonSeq,
+                64,
+            );
+            assert_eq!(
+                res_seq,
+                format!("\x1e{REDACTED_UNPARSEABLE_RECORD_MARKER}\n").into_bytes()
+            );
+            let within = b"small-passthrough";
+            let res_ok = sanitize_response_body_for_receipt_with_framing_and_cap(
+                "unknown-host.example.com",
+                within,
+                ResponseBodyFraming::Json,
+                64,
+            );
+            assert_eq!(res_ok, within);
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn r13_protocol_async_hardening_regressions() -> Result<()> {
+        // --------------------------------------------------------------------
+        // 1. [R13-Pr-L2] `VerifierWindow::drain` enforces negotiated record count independently
+        // --------------------------------------------------------------------
+        {
+            let mut options = VerifierConfig::production(false).link_options()?;
+            options.streaming_window_records = 2;
+            options.streaming_window_bytes = 65_536;
+            let rec = RawRecord {
+                typ: CONTENT_APPLICATION_DATA,
+                version: [3, 3],
+                payload: vec![7; 32],
+            };
+            // Exactly 2 records + EndTurnStream (no ServerEof) -> MUST succeed.
+            let mut wire_ok = Vec::new();
+            for ord in 1..=2 {
+                send_ctrl(
+                    &mut wire_ok,
+                    &ClientMsg::ServerRecord {
+                        conn_id: 1,
+                        turn_id: 1,
+                        record_ordinal: ord,
+                        record: rec.clone(),
+                    },
+                )
+                .await?;
+            }
+            send_ctrl(
+                &mut wire_ok,
+                &ClientMsg::EndTurnStream {
+                    conn_id: 1,
+                    turn_id: 1,
+                    last_sent_ordinal: 2,
+                },
+            )
+            .await?;
+            let mut win_ok = VerifierWindow::new(1, 1, 0, options);
+            win_ok
+                .drain(&mut wire_ok.as_slice(), Duration::from_secs(1))
+                .await?;
+
+            // 3 records + EndTurnStream (no ServerEof) -> MUST fail even though 3+1 == records+2!
+            let mut wire_extra = Vec::new();
+            for ord in 1..=3 {
+                send_ctrl(
+                    &mut wire_extra,
+                    &ClientMsg::ServerRecord {
+                        conn_id: 1,
+                        turn_id: 1,
+                        record_ordinal: ord,
+                        record: rec.clone(),
+                    },
+                )
+                .await?;
+            }
+            send_ctrl(
+                &mut wire_extra,
+                &ClientMsg::EndTurnStream {
+                    conn_id: 1,
+                    turn_id: 1,
+                    last_sent_ordinal: 3,
+                },
+            )
+            .await?;
+            let mut win_extra = VerifierWindow::new(1, 1, 0, options);
+            let err = win_extra
+                .drain(&mut wire_extra.as_slice(), Duration::from_secs(1))
+                .await
+                .expect_err("R13-Pr-L2: drain MUST reject 1 extra record when no ServerEof arrives");
+            assert!(
+                format!("{err:#}").contains("record budget"),
+                "unexpected L2 error: {err:#}"
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // 2. [R13-Pr-M1 + R13-Pr-M2 + R13-Pr-M8] `RelayWindow` deferred read error,
+        //    empty non-terminal ResponseChunk rejection, and strict Ping ordinal monotonicity
+        // --------------------------------------------------------------------
+        {
+            use std::pin::Pin;
+            use std::task::{Context, Poll};
+
+            struct RecordsThenErrReader {
+                buf: Vec<u8>,
+                pos: usize,
+            }
+            impl AsyncRead for RecordsThenErrReader {
+                fn poll_read(
+                    mut self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                    out: &mut tokio::io::ReadBuf<'_>,
+                ) -> Poll<io::Result<()>> {
+                    if self.pos < self.buf.len() {
+                        let avail = self.buf.len() - self.pos;
+                        let n = avail.min(out.remaining());
+                        out.put_slice(&self.buf[self.pos..self.pos + n]);
+                        self.pos += n;
+                        return Poll::Ready(Ok(()));
+                    }
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "simulated TCP RST after complete response",
+                    )))
+                }
+            }
+
+            let mut options = VerifierConfig::production(false).link_options()?;
+            options.streaming_window_records = 4;
+            options.streaming_window_bytes = 65_536;
+            let rec = RawRecord {
+                typ: CONTENT_APPLICATION_DATA,
+                version: [3, 3],
+                payload: vec![42; 64],
+            };
+            // [M1] Record 1 followed immediately by TCP RST: Verifier completes on record 1 ->
+            // `RelayWindow::next` MUST return Ok(ResponseChunk { is_complete: true }) and flag
+            // `has_deferred_read_error() == true`!
+            let mut pooled = test_stream_upstream(
+                7,
+                RecordsThenErrReader {
+                    buf: rec.to_wire(),
+                    pos: 0,
+                },
+            );
+            let (a, b) = tokio::io::duplex(4096);
+            let mut client = a.compat();
+            let mut server = b.compat();
+            let mut relay = RelayWindow::new(7, 1, 0, options);
+            let mut remote = VerifierWindow::new(7, 1, 0, options);
+            let v_fut = async {
+                let ClientMsg::ServerRecord {
+                    record_ordinal: 1,
+                    record,
+                    ..
+                } = recv_ctrl(&mut server).await?
+                else {
+                    bail!("expected record 1");
+                };
+                // Give Relay a chance to speculatively read the trailing TCP RST before we reply!
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                remote.observe(1, &record)?;
+                send_ctrl(
+                    &mut server,
+                    &ServerMsg::ResponseChunk {
+                        conn_id: 7,
+                        turn_id: 1,
+                        first_ordinal: 1,
+                        consumed_through: 1,
+                        plaintext: b"complete".to_vec(),
+                        is_complete: true,
+                        upstream_closed: false,
+                    },
+                )
+                .await?;
+                remote.acknowledge();
+                remote.drain(&mut server, Duration::from_secs(2)).await
+            };
+            let r_fut = async {
+                let msg = relay.next(&mut client, &mut pooled, false).await?;
+                assert!(matches!(
+                    msg,
+                    ServerMsg::ResponseChunk {
+                        is_complete: true,
+                        ..
+                    }
+                ));
+                assert!(
+                    relay.has_deferred_read_error(),
+                    "R13-Pr-M1: RelayWindow MUST retain deferred_read_err so caller retires socket"
+                );
+                Ok::<(), anyhow::Error>(())
+            };
+            tokio::try_join!(r_fut, v_fut)?;
+
+            // [M2] Empty non-terminal ResponseChunk MUST be rejected!
+            let rec_wire = rec.to_wire();
+            let mut pooled_m2 = test_stream_upstream(8, rec_wire.as_slice());
+            let (a2, b2) = tokio::io::duplex(4096);
+            let mut client2 = a2.compat();
+            let mut server2 = b2.compat();
+            let mut relay2 = RelayWindow::new(8, 1, 0, options);
+            let v2 = async {
+                let _ = recv_ctrl::<_, ClientMsg>(&mut server2).await?;
+                send_ctrl(
+                    &mut server2,
+                    &ServerMsg::ResponseChunk {
+                        conn_id: 8,
+                        turn_id: 1,
+                        first_ordinal: 1,
+                        consumed_through: 0,
+                        plaintext: Vec::new(),
+                        is_complete: false,
+                        upstream_closed: false,
+                    },
+                )
+                .await?;
+                Ok::<(), anyhow::Error>(())
+            };
+            let r2 = async {
+                let err = relay2
+                    .next(&mut client2, &mut pooled_m2, false)
+                    .await
+                    .expect_err("R13-Pr-M2: empty non-terminal ResponseChunk MUST be rejected");
+                assert!(format!("{err:#}").contains("empty non-terminal ResponseChunk"));
+                Ok::<(), anyhow::Error>(())
+            };
+            tokio::try_join!(r2, v2)?;
+
+            // [M8] Repeated `WsTurnPing` for the same `at_ordinal` MUST be rejected!
+            let rec2_wire = rec.to_wire().repeat(2);
+            let mut pooled_m8 = test_stream_upstream(9, rec2_wire.as_slice());
+            let (a8, b8) = tokio::io::duplex(4096);
+            let mut client8 = a8.compat();
+            let mut server8 = b8.compat();
+            let mut relay8 = RelayWindow::new(9, 1, 0, options);
+            let v8 = async {
+                let _ = recv_ctrl::<_, ClientMsg>(&mut server8).await?;
+                send_ctrl(
+                    &mut server8,
+                    &ServerMsg::WsTurnPing {
+                        conn_id: 9,
+                        turn_id: 1,
+                        ping_id: 1,
+                        at_ordinal: 1,
+                        payload: vec![1, 2],
+                    },
+                )
+                .await?;
+                // Second WsTurnPing claiming the SAME ordinal 1 -> MUST be rejected!
+                send_ctrl(
+                    &mut server8,
+                    &ServerMsg::WsTurnPing {
+                        conn_id: 9,
+                        turn_id: 1,
+                        ping_id: 2,
+                        at_ordinal: 1,
+                        payload: vec![3, 4],
+                    },
+                )
+                .await?;
+                Ok::<(), anyhow::Error>(())
+            };
+            let r8 = async {
+                let first = relay8.next(&mut client8, &mut pooled_m8, true).await?;
+                assert!(matches!(first, ServerMsg::WsTurnPing { ping_id: 1, at_ordinal: 1, .. }));
+                assert!(
+                    relay8.next(&mut client8, &mut pooled_m8, true).await.is_err(),
+                    "R13-Pr-M8: duplicate WsTurnPing ordinal MUST be rejected"
+                );
+                Ok::<(), anyhow::Error>(())
+            };
+            tokio::try_join!(r8, v8)?;
+        }
+
+        // --------------------------------------------------------------------
+        // 3. [R13-Pr-M6] Stalled `AsyncNullifierStore::verify_binding` bounded by link deadline
+        // --------------------------------------------------------------------
+        {
+            struct StalledBindingStore;
+            #[async_trait::async_trait]
+            impl AsyncNullifierStore for StalledBindingStore {
+                async fn verify_binding(&self, _binding: &StoreBinding) -> Result<()> {
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+                async fn check_and_record(
+                    &self,
+                    _task_id: &str,
+                    _nullifier_sha384: &str,
+                    _account_quota_key: Option<&str>,
+                ) -> Result<bool> {
+                    Ok(true)
+                }
+                async fn contains(
+                    &self,
+                    _task_id: &str,
+                    _account_nullifier_sha384: &str,
+                ) -> Result<bool> {
+                    Ok(false)
+                }
+            }
+
+            let kp = Arc::new(PqDualKeypair::generate()?);
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let _client_sock = TcpStream::connect(addr).await?;
+            let (srv_sock, _) = listener.accept().await?;
+            let mut vcfg = VerifierConfig::production(false)
+                .with_async_nullifier_store(Arc::new(StalledBindingStore));
+            vcfg.skip_per_conn_binding_check = false;
+            let res = timeout(
+                Duration::from_secs(2),
+                run_verifier_connection_with_timeouts(
+                    srv_sock,
+                    kp,
+                    vcfg,
+                    Duration::from_millis(120),
+                    Duration::from_secs(5),
+                ),
+            )
+            .await
+            .expect("R13-Pr-M6: stalled verify_binding MUST return within link deadline");
+            let err = res.expect_err("stalled verify_binding MUST fail with timeout");
+            assert!(
+                format!("{err:#}").contains("verify_binding timed out"),
+                "unexpected M6 error: {err:#}"
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // 4. [R13-Pr-L3] Ineffectual `ResetFerretPool` charged against `consecutive_noop_msgs`
+        // --------------------------------------------------------------------
+        {
+            let kp = Arc::new(PqDualKeypair::generate()?);
+            let vk = kp.verifying_key();
+            let v_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let v_addr = v_listener.local_addr()?;
+            let kp_srv = kp.clone();
+            let v_task = tokio::spawn(async move {
+                if let Ok((sock, _)) = v_listener.accept().await {
+                    let mut vcfg = VerifierConfig::production(false);
+                    vcfg.allow_local_sim_no_webpki = true;
+                    let _ = run_verifier_connection(sock, kp_srv, vcfg).await;
+                }
+            });
+            let wire_counter = WireCounter::new();
+            let link = establish_daemon_link(
+                LinkOptions {
+                    release_policy: ReleasePolicy::SignedPerTurn,
+                    streaming_window_records: 64,
+                    streaming_window_bytes: 1_048_576,
+                    prewarm_qs1_cots: DEFAULT_PREWARM_QS1_COTS,
+                    prewarm_qs2_cots: DEFAULT_PREWARM_QS2_COTS,
+                },
+                v_addr,
+                Some(&vk),
+                None,
+                &wire_counter,
+            )
+            .await?;
+            let mut ctrl = link.ctrl;
+            for i in 1..=(MAX_CONSECUTIVE_NOOP_MSGS + 1) {
+                send_ctrl(&mut ctrl, &ClientMsg::ResetFerretPool).await?;
+                let resp = recv_ctrl::<_, ServerMsg>(&mut ctrl).await?;
+                assert!(
+                    matches!(resp, ServerMsg::FerretPoolReset),
+                    "fresh ResetFerretPool #{i} should ack before disconnect, got {resp:?}"
+                );
+            }
+            let eof_opt =
+                recv_ctrl_opt_with_timeout::<_, ServerMsg>(&mut ctrl, Duration::from_secs(5))
+                    .await?;
+            assert!(
+                eof_opt.is_none(),
+                "R13-Pr-L3: Verifier MUST disconnect after MAX_CONSECUTIVE_NOOP_MSGS fresh ResetFerretPool messages"
+            );
+            link.mux_driver.close().await;
+            let _ = v_task.await;
+        }
+
+        // --------------------------------------------------------------------
+        // 5. [R13-Pr-M5 + R13-Pr-H4 + R13-Pr-H2 (HTTP) + R13-SC-H1/H2]
+        //    Auxiliary pin isolation, HTTP read-ahead retirement, and RelayDaemon guards
+        // --------------------------------------------------------------------
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let host = "api.anthropic.com";
+            let kp = Arc::new(PqDualKeypair::generate()?);
+            let vk = kp.verifying_key();
+
+            let up_conns = Arc::new(AtomicUsize::new(0));
+            let up_conns_srv = up_conns.clone();
+            let up_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let up_addr = up_listener.local_addr()?;
+            let up_task = tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = up_listener.accept().await else {
+                        break;
+                    };
+                    up_conns_srv.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let _ = serve_simulated_tls13_upstream_with_org(sock, "org-r13").await;
+                    });
+                }
+            });
+
+            let v_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let v_addr = v_listener.local_addr()?;
+            let kp_srv = kp.clone();
+            let v_task = tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = v_listener.accept().await else {
+                        break;
+                    };
+                    let kp_c = kp_srv.clone();
+                    tokio::spawn(async move {
+                        let mut vcfg = VerifierConfig::production(false);
+                        vcfg.allow_local_sim_no_webpki = true;
+                        let _ = run_verifier_connection(sock, kp_c, vcfg).await;
+                    });
+                }
+            });
+
+            let daemon = RelayDaemon::connect(RelayConfig {
+                verifier_addr: v_addr,
+                verifier_pubkey: Some(vk.clone()),
+                upstream_host: host.to_string(),
+                upstream_port: 443,
+                upstream_dial_override: Some(up_addr),
+                prefer_cnsa2: true,
+                strict_body_zk: false,
+                keep_alive: true,
+                audit_out_dir: None,
+                skip_webpki_for_sim: true,
+                task_id: None,
+                commit_before_decrypt: false,
+                tee_pin: None,
+                summary_only: false,
+                redact_summary_text: false,
+                repo_commit_sha: None,
+                ..test_relay_config()
+            })
+            .await?;
+
+            let req_body = serde_json::to_vec(&serde_json::json!({
+                "model": "claude-opus-4-6",
+                "max_tokens": 128,
+                "messages": [{ "role": "user", "content": "guard test" }]
+            }))?;
+            let req_head = format!(
+                "POST /v1/messages HTTP/1.1\r\n\
+                 Host: 127.0.0.1:8443\r\n\
+                 Authorization: Bearer sk-ant-r13-guard-0001\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: keep-alive\r\n\
+                 \r\n",
+                req_body.len()
+            );
+            let split = parse_and_split_http_request(req_head.as_bytes(), req_body, host)?;
+
+            // [R13-SC-H2] `pre_send_admitted` rejection aborts BEFORE sending StartTurn!
+            let mut sink = Vec::new();
+            let err_pre = daemon
+                .execute_turn_with_guards(
+                    &split,
+                    &mut sink,
+                    || bail!("pre_send_tracker_closed"),
+                    |_| Ok(()),
+                )
+                .await
+                .err()
+                .expect("pre_send_admitted Err MUST abort turn");
+            assert!(format!("{err_pre:#}").contains("pre_send_tracker_closed"));
+            assert!(sink.is_empty());
+
+            // [R13-SC-H1] Normal `execute_turn_with_guards` notifies response head BEFORE forwarding!
+            let mut saw_head = false;
+            let r1 = daemon
+                .execute_turn_with_guards(
+                    &split,
+                    &mut sink,
+                    || Ok(()),
+                    |head| {
+                        if head.starts_with(b"HTTP/1.1 ") {
+                            saw_head = true;
+                        }
+                        Ok(())
+                    },
+                )
+                .await?;
+            assert!(saw_head, "R13-SC-H1: on_response_head_or_trailer MUST receive response head");
+            assert!(r1.keep_alive_pooled);
+            assert!(matches!(r1.evidence(), TurnEvidence::SignedReceipt(_)));
+            assert!(r1.deferred_ack().is_none());
+
+            // [R13-Pr-M5] Flood auxiliary turns into `record_local_summary` -> MUST NOT allocate
+            // pins or evict primary summary `r1`'s pins!
+            {
+                let mut inner = daemon.inner.lock().await;
+                let primary_cid = r1.payload().conn_id;
+                assert!(inner.summary_pins.contains_key(&primary_cid));
+                let mut aux_payload = r1.payload().clone();
+                for aux_cid in 10_000..(10_000 + MAX_COMPLETED_SUMMARIES as u64 + 64) {
+                    aux_payload.conn_id = aux_cid;
+                    inner.record_local_summary(
+                        &aux_payload,
+                        r1.evidence(),
+                        TurnKind::Auxiliary,
+                        None,
+                        b"",
+                        ResponseBodyFraming::Json,
+                        false,
+                    )?;
+                }
+                assert!(
+                    inner.summary_pins.contains_key(&primary_cid),
+                    "R13-Pr-M5: auxiliary turns MUST NOT evict primary summary pins"
+                );
+                assert_eq!(
+                    inner.summary_pins.len(),
+                    1,
+                    "R13-Pr-M5: auxiliary-only turns MUST NOT allocate summary_pins entries"
+                );
+                // Also protect referenced warm-up audit dependencies (`inherited_source`) AND
+                // primary summaries against unrelated warm-up pin flooding!
+                let warmup_dep_cid = 20_000u64;
+                let mut dep_payload = r1.payload().clone();
+                dep_payload.conn_id = warmup_dep_cid;
+                inner.record_local_summary(
+                    &dep_payload,
+                    r1.evidence(),
+                    TurnKind::WsWarmup,
+                    None,
+                    b"",
+                    ResponseBodyFraming::Json,
+                    false,
+                )?;
+                inner
+                    .summary_pins
+                    .get_mut(&warmup_dep_cid)
+                    .unwrap()
+                    .audit_ok = Some(true);
+                inner
+                    .summary_pins
+                    .get_mut(&primary_cid)
+                    .unwrap()
+                    .inherited_source = Some(warmup_dep_cid);
+                let mut wu_payload = r1.payload().clone();
+                for wu_cid in 30_000..(30_000 + MAX_COMPLETED_SUMMARIES as u64 + 64) {
+                    wu_payload.conn_id = wu_cid;
+                    inner.record_local_summary(
+                        &wu_payload,
+                        r1.evidence(),
+                        TurnKind::WsWarmup,
+                        None,
+                        b"",
+                        ResponseBodyFraming::Json,
+                        false,
+                    )?;
+                }
+                assert!(
+                    inner.summary_pins.contains_key(&primary_cid),
+                    "R13-Pr-M5: warm-up flood MUST NOT evict primary summary pins"
+                );
+                assert!(
+                    inner.summary_pins.contains_key(&warmup_dep_cid),
+                    "R13-Pr-M5: warm-up flood MUST NOT evict referenced warm-up audit dependencies"
+                );
+                // Clean up synthetic warm-up pins before continuing live daemon turns.
+                inner.summary_pins.retain(|&cid, _| cid == primary_cid);
+                inner
+                    .summary_pins
+                    .get_mut(&primary_cid)
+                    .unwrap()
+                    .inherited_source = None;
+            }
+
+            // [R13-Pr-H2] Inject a queued read-ahead record into the pooled HTTP upstream ->
+            // next turn MUST retire that connection and open a fresh upstream connection!
+            let conns_before_h2 = up_conns.load(Ordering::SeqCst);
+            {
+                let mut inner = daemon.inner.lock().await;
+                inner
+                    .active_upstream
+                    .as_mut()
+                    .expect("pooled HTTP upstream")
+                    .unconsumed_server_records
+                    .push_back(RawRecord {
+                        typ: CONTENT_APPLICATION_DATA,
+                        version: [3, 3],
+                        payload: vec![0xAA; 32],
+                    });
+            }
+            sink.clear();
+            let r2 = daemon.execute_turn(&split, &mut sink).await?;
+            assert!(
+                !r2.wire.reused_tls_connection,
+                "R13-Pr-H2: pooled HTTP connection with unconsumed_server_records MUST be retired"
+            );
+            assert!(
+                up_conns.load(Ordering::SeqCst) > conns_before_h2,
+                "R13-Pr-H2: fresh upstream connection MUST be dialed after retiring dirty HTTP socket"
+            );
+
+            // [R13-SC-H1] `on_response_head_or_trailer` returning Err MUST abort with ZERO bytes
+            // written to `local_writer`!
+            sink.clear();
+            let err_head_block = daemon
+                .execute_turn_with_guards(
+                    &split,
+                    &mut sink,
+                    || Ok(()),
+                    |_| bail!("response_credential_recorder_failed"),
+                )
+                .await
+                .err()
+                .expect("on_response_head_or_trailer Err MUST abort turn");
+            assert!(format!("{err_head_block:#}").contains("response_credential_recorder_failed"));
+            assert!(
+                sink.is_empty(),
+                "R13-SC-H1: ZERO response bytes may be forwarded to local_writer when head callback fails"
+            );
+
+            let _ = daemon.shutdown_and_audit(None).await;
+            v_task.abort();
+            up_task.abort();
+        }
+
+        // --------------------------------------------------------------------
+        // 6. [R13-Pr-M7 + R13-Pr-H2 (WS) + R13-SC-H1/H2 (WS)]
+        //    WS 101 coalesced fragmented Ping (> 32 1-byte TLS records!), idle unsolicited
+        //    application data queued in `unconsumed_server_records`, and WS upgrade guards
+        // --------------------------------------------------------------------
+        {
+            use crate::ws::compute_ws_accept_key;
+            let host = "chatgpt.com";
+            let kp = Arc::new(PqDualKeypair::generate()?);
+            let vk = kp.verifying_key();
+
+            let up_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let up_addr = up_listener.local_addr()?;
+            let up_task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = up_listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let _ = async move {
+                            sock.set_nodelay(true)?;
+                            let ch_rec = read_tls_record_opt(&mut sock).await?.unwrap();
+                            let ch_hs = ch_rec.payload;
+                            let (session_id, cipher_suite, pq_client_share) =
+                                parse_client_hello_for_sim(&ch_hs)?;
+                            let (server_pq_share, z64) =
+                                encapsulate_x25519_mlkem768_for_test(&pq_client_share)?;
+                            let mut server_random = [0u8; 32];
+                            fill_os_random(&mut server_random)?;
+                            let sh_hs = build_sim_server_hello(
+                                &server_random,
+                                &session_id,
+                                cipher_suite,
+                                GROUP_X25519_MLKEM768,
+                                &server_pq_share,
+                            );
+                            let sh_rec = RawRecord {
+                                typ: CONTENT_HANDSHAKE,
+                                version: [0x03, 0x03],
+                                payload: sh_hs.clone(),
+                            };
+                            let ccs = RawRecord {
+                                typ: CONTENT_CHANGE_CIPHER_SPEC,
+                                version: [0x03, 0x03],
+                                payload: vec![0x01],
+                            };
+                            let ee_msg = build_sim_encrypted_extensions_http11();
+                            let mut ch_sh = Vec::new();
+                            ch_sh.extend_from_slice(&ch_hs);
+                            ch_sh.extend_from_slice(&sh_hs);
+                            let h_ch_sh = sha384_bytes(&ch_sh);
+                            let (_, _c_hs, s_hs) = derive_handshake_secrets_384(&z64, &h_ch_sh);
+                            let (s_hs_k, s_hs_iv) = derive_key_iv_256(&s_hs);
+                            let mut tr_ee = ch_sh.clone();
+                            tr_ee.extend_from_slice(&ee_msg);
+                            let th_ee = sha384_bytes(&tr_ee);
+                            let sf_key: [u8; 48] =
+                                hkdf_expand_label_384(&s_hs, b"finished", b"", 48)
+                                    .try_into()
+                                    .unwrap();
+                            let sf_vd = hmac_sha384_native(&sf_key, &th_ee);
+                            let mut sf_msg = Vec::with_capacity(52);
+                            sf_msg.push(HS_FINISHED);
+                            sf_msg.extend_from_slice(&[0, 0, 48]);
+                            sf_msg.extend_from_slice(&sf_vd);
+                            let rec_ee = encrypt_tls13_record_256(
+                                &s_hs_k,
+                                &s_hs_iv,
+                                0,
+                                CONTENT_HANDSHAKE,
+                                &ee_msg,
+                            )?;
+                            let rec_sf = encrypt_tls13_record_256(
+                                &s_hs_k,
+                                &s_hs_iv,
+                                1,
+                                CONTENT_HANDSHAKE,
+                                &sf_msg,
+                            )?;
+                            let mut hs_out = Vec::new();
+                            hs_out.extend_from_slice(&sh_rec.to_wire());
+                            hs_out.extend_from_slice(&ccs.to_wire());
+                            hs_out.extend_from_slice(&rec_ee.to_wire());
+                            hs_out.extend_from_slice(&rec_sf.to_wire());
+                            sock.write_all(&hs_out).await?;
+                            sock.flush().await?;
+
+                            tr_ee.extend_from_slice(&sf_msg);
+                            let h_ch_sf = sha384_bytes(&tr_ee);
+                            let native = derive_all_native_secrets_384(&z64, &h_ch_sh, &h_ch_sf);
+                            let (c_ap_k, c_ap_iv) = (native.client_key_0, native.client_iv_0);
+                            let (s_ap_k, s_ap_iv) = (native.server_key_0, native.server_iv_0);
+                            // Consume ClientFinished
+                            loop {
+                                let Some(r) = read_tls_record_opt(&mut sock).await? else {
+                                    return Ok::<(), anyhow::Error>(());
+                                };
+                                if r.typ != CONTENT_CHANGE_CIPHER_SPEC {
+                                    break;
+                                }
+                            }
+                            let mut c_seq = 0u64;
+                            let mut s_seq = 0u64;
+                            // Read WS upgrade request
+                            let Some(up_rec) = read_tls_record_opt(&mut sock).await? else {
+                                return Ok(());
+                            };
+                            let (_, up_pt) =
+                                decrypt_tls13_record_256(&c_ap_k, &c_ap_iv, c_seq, &up_rec)?;
+                            c_seq += 1;
+                            let up_str = String::from_utf8_lossy(&up_pt);
+                            let key = up_str
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("sec-websocket-key")
+                                        .then(|| v.trim().to_string())
+                                })
+                                .unwrap();
+                            let accept = compute_ws_accept_key(&key);
+                            // Build a 42-byte RFC 6455 Ping frame (2-byte header + 40-byte payload):
+                            // coalesce first 2 bytes with HTTP 101 head, then send the remaining
+                            // 40 bytes as 40 individual 1-byte TLS 1.3 records (> old 32-record cap!).
+                            let ping_payload = vec![b'P'; 40];
+                            let ping_frame = crate::ws::encode_ws_message(
+                                &WsMessage::Ping(ping_payload.clone()),
+                                false,
+                            )?;
+                            let mut first_101 = format!(
+                                "HTTP/1.1 101 Switching Protocols\r\n\
+                                 Upgrade: websocket\r\n\
+                                 Connection: Upgrade\r\n\
+                                 Sec-WebSocket-Accept: {accept}\r\n\
+                                 Set-Cookie: ws_session=secret_101_tok\r\n\
+                                 \r\n"
+                            )
+                            .into_bytes();
+                            first_101.extend_from_slice(&ping_frame[..2]);
+                            let r101 = encrypt_tls13_record_256(
+                                &s_ap_k,
+                                &s_ap_iv,
+                                s_seq,
+                                CONTENT_APPLICATION_DATA,
+                                &first_101,
+                            )?;
+                            s_seq += 1;
+                            sock.write_all(&r101.to_wire()).await?;
+                            for &byte in &ping_frame[2..] {
+                                let frag = encrypt_tls13_record_256(
+                                    &s_ap_k,
+                                    &s_ap_iv,
+                                    s_seq,
+                                    CONTENT_APPLICATION_DATA,
+                                    &[byte],
+                                )?;
+                                s_seq += 1;
+                                sock.write_all(&frag.to_wire()).await?;
+                            }
+                            sock.flush().await?;
+
+                            // Read client Pong + Turn 1 request, reply with completed event!
+                            let mut dec = WsStreamDecoder::new(true);
+                            let mut got_pong = false;
+                            loop {
+                                let Some(r) = read_tls_record_opt(&mut sock).await? else {
+                                    break;
+                                };
+                                let (_, pt) =
+                                    decrypt_tls13_record_256(&c_ap_k, &c_ap_iv, c_seq, &r)?;
+                                c_seq += 1;
+                                for msg in dec.feed(&pt)? {
+                                    match msg {
+                                        WsMessage::Pong(p) => {
+                                            assert_eq!(p, ping_payload);
+                                            got_pong = true;
+                                        }
+                                        WsMessage::Text(_) => {
+                                            assert!(got_pong, "Pong MUST arrive before Turn 1");
+                                            let ev = serde_json::json!({
+                                                "type": "response.completed",
+                                                "response": {
+                                                    "id": "resp_m7_1",
+                                                    "model": "gpt-6.2-astra",
+                                                    "status": "completed",
+                                                    "output": [{
+                                                        "type": "message",
+                                                        "role": "assistant",
+                                                        "content": [{ "type": "output_text", "text": "m7 ok" }]
+                                                    }]
+                                                }
+                                            })
+                                            .to_string();
+                                            let frame = crate::ws::encode_ws_message(
+                                                &WsMessage::Text(ev),
+                                                false,
+                                            )?;
+                                            let enc = encrypt_tls13_record_256(
+                                                &s_ap_k,
+                                                &s_ap_iv,
+                                                s_seq,
+                                                CONTENT_APPLICATION_DATA,
+                                                &frame,
+                                            )?;
+                                            s_seq += 1;
+                                            sock.write_all(&enc.to_wire()).await?;
+                                            // Also immediately push an UNSOLICITED idle Text frame
+                                            // right after Turn 1 completes (to test [R13-Pr-H2])!
+                                            let unsol = crate::ws::encode_ws_message(
+                                                &WsMessage::Text("{\"type\":\"unsolicited\"}".into()),
+                                                false,
+                                            )?;
+                                            let enc_unsol = encrypt_tls13_record_256(
+                                                &s_ap_k,
+                                                &s_ap_iv,
+                                                s_seq,
+                                                CONTENT_APPLICATION_DATA,
+                                                &unsol,
+                                            )?;
+                                            s_seq += 1;
+                                            sock.write_all(&enc_unsol.to_wire()).await?;
+                                            sock.flush().await?;
+                                        }
+                                        WsMessage::Close(_, _) => return Ok(()),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            Ok::<(), anyhow::Error>(())
+                        }
+                        .await;
+                    });
+                }
+            });
+
+            let v_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let v_addr = v_listener.local_addr()?;
+            let kp_srv = kp.clone();
+            let v_task = tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = v_listener.accept().await else {
+                        break;
+                    };
+                    let kp_c = kp_srv.clone();
+                    tokio::spawn(async move {
+                        let mut vcfg = VerifierConfig::production(false);
+                        vcfg.allow_local_sim_no_webpki = true;
+                        let _ = run_verifier_connection(sock, kp_c, vcfg).await;
+                    });
+                }
+            });
+
+            let daemon = RelayDaemon::connect(RelayConfig {
+                verifier_addr: v_addr,
+                verifier_pubkey: Some(vk.clone()),
+                upstream_host: host.to_string(),
+                upstream_port: 443,
+                upstream_dial_override: Some(up_addr),
+                prefer_cnsa2: true,
+                strict_body_zk: false,
+                keep_alive: true,
+                audit_out_dir: None,
+                skip_webpki_for_sim: true,
+                task_id: None,
+                commit_before_decrypt: false,
+                tee_pin: None,
+                summary_only: false,
+                redact_summary_text: false,
+                repo_commit_sha: None,
+                ..test_relay_config()
+            })
+            .await?;
+
+            let ws_upgrade_raw = concat!(
+                "GET /backend-api/codex/responses HTTP/1.1\r\n",
+                "Host: chatgpt.com\r\n",
+                "Upgrade: websocket\r\n",
+                "Connection: Upgrade\r\n",
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+                "Sec-WebSocket-Version: 13\r\n",
+                "Authorization: Bearer tok-r13-ws\r\n",
+                "\r\n"
+            );
+            let ws_split = crate::ws::parse_and_split_ws_upgrade(ws_upgrade_raw.as_bytes(), host)?;
+
+            // [R13-SC-H2] `open_ws_session_with_guards` pre_send rejection
+            assert!(
+                daemon
+                    .open_ws_session_with_guards(
+                        &ws_split,
+                        || bail!("ws_pre_send_blocked"),
+                        |_| Ok(()),
+                    )
+                    .await
+                    .is_err()
+            );
+            // [R13-SC-H1] `open_ws_session_with_guards` on_101_head rejection
+            assert!(
+                daemon
+                    .open_ws_session_with_guards(
+                        &ws_split,
+                        || Ok(()),
+                        |head| {
+                            assert!(head.starts_with(b"HTTP/1.1 101 "));
+                            bail!("ws_101_head_blocked");
+                        },
+                    )
+                    .await
+                    .is_err()
+            );
+
+            // [R13-Pr-M7] Coalesced 2-byte Ping + 40 1-byte continuation records (> 32 records!)
+            let mut saw_101 = false;
+            let mut upg = daemon
+                .open_ws_session_with_guards(
+                    &ws_split,
+                    || Ok(()),
+                    |head| {
+                        if head.starts_with(b"HTTP/1.1 101 ") {
+                            saw_101 = true;
+                        }
+                        Ok(())
+                    },
+                )
+                .await?;
+            assert!(saw_101);
+            assert!(upg.session.has_pending_idle_control_frame());
+
+            let t1_req = serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-6.2-astra",
+                "input": [{ "role": "user", "content": "hi m7" }]
+            })
+            .to_string();
+            let mut ws_sink = Vec::new();
+            let r1 = daemon
+                .execute_ws_turn(&mut upg.session, &t1_req, &mut ws_sink)
+                .await?;
+            assert_eq!(r1.payload().response_status_code, 200);
+
+            // [R13-Pr-H2] Ensure the unsolicited post-turn Text frame is queued in
+            // `unconsumed_server_records` (or on socket -> read into `unconsumed_server_records`),
+            // then call Turn 2 -> MUST reject in idle state BEFORE sending `WsStartTurn`!
+            if upg
+                .session
+                .upstream
+                .as_ref()
+                .unwrap()
+                .unconsumed_server_records
+                .is_empty()
+            {
+                let unsol_rec = upg.session.read_next_upstream_tls_record().await?.unwrap();
+                upg.session
+                    .upstream
+                    .as_mut()
+                    .unwrap()
+                    .unconsumed_server_records
+                    .push_back(unsol_rec);
+            }
+            assert!(!upg.session.has_pending_idle_control_frame());
+            let t2_req = serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-6.2-astra",
+                "previous_response_id": "resp_m7_1",
+                "input": [{ "role": "user", "content": "turn 2" }]
+            })
+            .to_string();
+            let err_unsol = daemon
+                .execute_ws_turn(&mut upg.session, &t2_req, &mut ws_sink)
+                .await
+                .err()
+                .expect("R13-Pr-H2: queued unsolicited WS Text frame MUST be rejected in idle state");
+            assert!(
+                format!("{err_unsol:#}").contains("POLICY_REJECTED"),
+                "expected POLICY_REJECTED on idle unsolicited WS frame, got: {err_unsol:#}"
+            );
+
+            let _ = daemon.close_ws_session_and_audit(&mut upg.session).await;
+            let _ = daemon.shutdown_and_audit(None).await;
+            v_task.abort();
+            up_task.abort();
+        }
+
+        // --------------------------------------------------------------------
+        // 7. [R13-SC-H1 (chunked trailer) + R13-Pr-M8 (end-to-end forged active WsTurnPing)]
+        // --------------------------------------------------------------------
+        {
+            // 7a. Split-record chunked HTTP response with `Set-Cookie` trailer ->
+            //     `on_response_head_or_trailer` MUST receive canonical `HTTP/1.1 200 OK\r\nSet-Cookie:...`
+            //     trailer head BEFORE trailer bytes are forwarded, and returning `Err` MUST abort
+            //     with ZERO trailer bytes written to `local_writer`!
+            let host = "api.anthropic.com";
+            let kp = Arc::new(PqDualKeypair::generate()?);
+            let vk = kp.verifying_key();
+            let up_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let up_addr = up_listener.local_addr()?;
+            let up_task = tokio::spawn(async move {
+                let Ok((mut sock, _)) = up_listener.accept().await else {
+                    return;
+                };
+                let _ = async move {
+                    sock.set_nodelay(true)?;
+                    let ch_rec = read_tls_record_opt(&mut sock).await?.unwrap();
+                    let (sid, cs, pq_share) = parse_client_hello_for_sim(&ch_rec.payload)?;
+                    let (srv_share, z64) = encapsulate_x25519_mlkem768_for_test(&pq_share)?;
+                    let mut srv_rand = [0u8; 32];
+                    fill_os_random(&mut srv_rand)?;
+                    let sh_hs = build_sim_server_hello(
+                        &srv_rand,
+                        &sid,
+                        cs,
+                        GROUP_X25519_MLKEM768,
+                        &srv_share,
+                    );
+                    let ee_msg = build_sim_encrypted_extensions_http11();
+                    let mut ch_sh = ch_rec.payload.clone();
+                    ch_sh.extend_from_slice(&sh_hs);
+                    let h_ch_sh = sha384_bytes(&ch_sh);
+                    let (_, _, s_hs) = derive_handshake_secrets_384(&z64, &h_ch_sh);
+                    let (s_hs_k, s_hs_iv) = derive_key_iv_256(&s_hs);
+                    let mut tr_ee = ch_sh.clone();
+                    tr_ee.extend_from_slice(&ee_msg);
+                    let sf_key: [u8; 48] =
+                        hkdf_expand_label_384(&s_hs, b"finished", b"", 48)
+                            .try_into()
+                            .unwrap();
+                    let mut sf_msg = vec![HS_FINISHED, 0, 0, 48];
+                    sf_msg.extend_from_slice(&hmac_sha384_native(&sf_key, &sha384_bytes(&tr_ee)));
+                    let mut out = RawRecord {
+                        typ: CONTENT_HANDSHAKE,
+                        version: [3, 3],
+                        payload: sh_hs,
+                    }
+                    .to_wire();
+                    out.extend_from_slice(
+                        &encrypt_tls13_record_256(
+                            &s_hs_k,
+                            &s_hs_iv,
+                            0,
+                            CONTENT_HANDSHAKE,
+                            &ee_msg,
+                        )?
+                        .to_wire(),
+                    );
+                    out.extend_from_slice(
+                        &encrypt_tls13_record_256(
+                            &s_hs_k,
+                            &s_hs_iv,
+                            1,
+                            CONTENT_HANDSHAKE,
+                            &sf_msg,
+                        )?
+                        .to_wire(),
+                    );
+                    sock.write_all(&out).await?;
+                    sock.flush().await?;
+                    tr_ee.extend_from_slice(&sf_msg);
+                    let native =
+                        derive_all_native_secrets_384(&z64, &h_ch_sh, &sha384_bytes(&tr_ee));
+                    loop {
+                        let r = read_tls_record_opt(&mut sock).await?.unwrap();
+                        if r.typ != CONTENT_CHANGE_CIPHER_SPEC {
+                            break;
+                        }
+                    }
+                    // Consume HTTP request records (head + body)
+                    let mut req_dec = Vec::new();
+                    let mut c_seq = 0u64;
+                    while !req_dec.windows(4).any(|w| w == b"\r\n\r\n") || req_dec.len() < 80 {
+                        let r = read_tls_record_opt(&mut sock).await?.unwrap();
+                        let (_, pt) = decrypt_tls13_record_256(
+                            &native.client_key_0,
+                            &native.client_iv_0,
+                            c_seq,
+                            &r,
+                        )?;
+                        c_seq += 1;
+                        req_dec.extend_from_slice(&pt);
+                    }
+                    let json_body = serde_json::json!({
+                        "id": "msg_tr_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-opus-4-6",
+                        "stop_reason": "end_turn",
+                        "content": [{ "type": "text", "text": "chunked ok" }]
+                    })
+                    .to_string();
+                    let rec0_pt = format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         Content-Type: application/json\r\n\
+                         Transfer-Encoding: chunked\r\n\
+                         Trailer: Set-Cookie\r\n\
+                         \r\n\
+                         {:x}\r\n{}\r\n",
+                        json_body.len(),
+                        json_body
+                    );
+                    let rec1_pt = b"0\r\nSet-Cookie: leaked_trailer=secret_999\r\n";
+                    let rec2_pt = b"\r\n";
+                    for (s_seq, pt) in [rec0_pt.as_bytes(), rec1_pt.as_slice(), rec2_pt.as_slice()]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let enc = encrypt_tls13_record_256(
+                            &native.server_key_0,
+                            &native.server_iv_0,
+                            s_seq as u64,
+                            CONTENT_APPLICATION_DATA,
+                            pt,
+                        )?;
+                        sock.write_all(&enc.to_wire()).await?;
+                        sock.flush().await?;
+                    }
+                    // Keep socket open briefly so relay processes cleanly.
+                    let _ = read_tls_record_opt(&mut sock).await;
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+            });
+
+            let v_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let v_addr = v_listener.local_addr()?;
+            let kp_srv = kp.clone();
+            let v_task = tokio::spawn(async move {
+                if let Ok((sock, _)) = v_listener.accept().await {
+                    let mut vcfg = VerifierConfig::production(false);
+                    vcfg.allow_local_sim_no_webpki = true;
+                    let _ = run_verifier_connection(sock, kp_srv, vcfg).await;
+                }
+            });
+
+            let daemon = RelayDaemon::connect(RelayConfig {
+                verifier_addr: v_addr,
+                verifier_pubkey: Some(vk.clone()),
+                upstream_host: host.to_string(),
+                upstream_port: 443,
+                upstream_dial_override: Some(up_addr),
+                prefer_cnsa2: true,
+                strict_body_zk: false,
+                keep_alive: true,
+                audit_out_dir: None,
+                skip_webpki_for_sim: true,
+                task_id: None,
+                commit_before_decrypt: false,
+                tee_pin: None,
+                summary_only: false,
+                redact_summary_text: false,
+                repo_commit_sha: None,
+                ..test_relay_config()
+            })
+            .await?;
+
+            let req_body = serde_json::to_vec(&serde_json::json!({
+                "model": "claude-opus-4-6",
+                "max_tokens": 64,
+                "messages": [{ "role": "user", "content": "trailer test" }]
+            }))?;
+            let req_head = format!(
+                "POST /v1/messages HTTP/1.1\r\n\
+                 Host: 127.0.0.1:8443\r\n\
+                 Authorization: Bearer sk-ant-r13-trailer-0001\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: keep-alive\r\n\
+                 \r\n",
+                req_body.len()
+            );
+            let split = parse_and_split_http_request(req_head.as_bytes(), req_body, host)?;
+            let mut sink = Vec::new();
+            let mut saw_trailer_head = false;
+            let err_tr = daemon
+                .execute_turn_with_guards(
+                    &split,
+                    &mut sink,
+                    || Ok(()),
+                    |block| {
+                        let s = String::from_utf8_lossy(block);
+                        if s.contains("leaked_trailer=secret_999") {
+                            assert!(
+                                s.starts_with("HTTP/1.1 200 OK\r\n"),
+                                "trailer callback MUST receive canonical HTTP/1.1 head block"
+                            );
+                            saw_trailer_head = true;
+                            bail!("trailer_credential_recorder_blocked");
+                        }
+                        Ok(())
+                    },
+                )
+                .await
+                .err()
+                .expect("R13-SC-H1: trailer guard Err MUST abort turn");
+            assert!(saw_trailer_head, "R13-SC-H1: trailer callback MUST fire on Set-Cookie trailer");
+            assert!(format!("{err_tr:#}").contains("trailer_credential_recorder_blocked"));
+            let sink_str = String::from_utf8_lossy(&sink);
+            assert!(
+                !sink_str.contains("leaked_trailer") && !sink_str.contains("secret_999"),
+                "R13-SC-H1: ZERO chunked trailer bytes may reach local_writer when trailer callback fails"
+            );
+            let _ = daemon.shutdown_and_audit(None).await;
+            v_task.abort();
+            up_task.abort();
+
+            // 7b. [R13-Pr-M8] End-to-end forged active-turn `WsTurnPing` reconciliation:
+            //     Byzantine Verifier claims `WsTurnPing(at_ordinal=1, payload="forged")` then
+            //     releases `ResponseChunk(consumed_through=1)` containing ONLY a Text event
+            //     (no upstream Ping frame!) -> `execute_ws_turn` MUST fail closed!
+            let kp_m8 = Arc::new(PqDualKeypair::generate()?);
+            let vk_m8 = kp_m8.verifying_key();
+            let v_m8_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let v_m8_addr = v_m8_listener.local_addr()?;
+            let kp_m8_srv = kp_m8.clone();
+            let v_m8_task = tokio::spawn(async move {
+                let Ok((sock, _)) = v_m8_listener.accept().await else {
+                    return;
+                };
+                let _ = async move {
+                    let pq_stream =
+                        crate::pq::server_accept_pq_authenticated(sock, Some(&kp_m8_srv)).await?;
+                    let (mux_handle, _mux_driver) = spawn_mux(pq_stream)?;
+                    let mut ctrl = mux_handle.new_stream(b"ctrl")?;
+                    while let Some(msg) = recv_ctrl_opt_with_timeout::<_, ClientMsg>(
+                        &mut ctrl,
+                        Duration::from_secs(10),
+                    )
+                    .await?
+                    {
+                        match msg {
+                            ClientMsg::DaemonHello { .. } => {
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::DaemonHello {
+                                        protocol_version: DAEMON_PROTOCOL_VERSION,
+                                        release_policy: ReleasePolicy::SignedPerTurn,
+                                        streaming_window_records: 64,
+                                        streaming_window_bytes: 1_048_576,
+                                        prewarm_qs1_cots: DEFAULT_PREWARM_QS1_COTS,
+                                        prewarm_qs2_cots: DEFAULT_PREWARM_QS2_COTS,
+                                        nullifier_domain_id_sha384_hex: "0".repeat(96),
+                                        prewarm_on_connect: false,
+                                        verifier_pubkey: kp_m8_srv.verifying_key(),
+                                        zero_retention: false,
+                                        nullifier_epoch: DEFAULT_NULLIFIER_EPOCH.to_string(),
+                                        policy_hash_sha384_hex: canonical_policy_hash_sha384_hex(
+                                            None, false,
+                                        ),
+                                    },
+                                )
+                                .await?;
+                            }
+                            ClientMsg::WsStartTurn {
+                                conn_id,
+                                turn_id,
+                                body_delta,
+                                ..
+                            } => {
+                                let body_bytes = match body_delta {
+                                    BodyPayload::Raw(b) => b,
+                                    BodyPayload::ZstdFull(z) => zstd::decode_all(z.as_slice())?,
+                                    _ => bail!("unexpected BodyPayload variant"),
+                                };
+                                let ws_mask_key = [0x12, 0x34, 0x56, 0x78];
+                                let frame = encode_ws_message_with_mask(
+                                    &WsMessage::Text(
+                                        String::from_utf8_lossy(&body_bytes).into_owned(),
+                                    ),
+                                    ws_mask_key,
+                                )?;
+                                let rec = RawRecord {
+                                    typ: CONTENT_APPLICATION_DATA,
+                                    version: [3, 3],
+                                    payload: vec![0x11; 32],
+                                };
+                                let recs = vec![rec];
+                                let commit =
+                                    compute_body_commit_sha384(conn_id, turn_id, &frame, &recs);
+                                let sig = kp_m8_srv.sign_fast_mldsa87(
+                                    FAST_BODY_COMMIT_SIG_CTX,
+                                    &fast_body_commit_signing_msg(conn_id, turn_id, 1, &commit),
+                                )?;
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::WsClientRecords {
+                                        conn_id,
+                                        turn_id,
+                                        first_body_seq: 1,
+                                        ws_mask_key,
+                                        records: recs,
+                                        body_commit_sha384: commit.to_vec(),
+                                        commit_sig_mldsa87: sig,
+                                    },
+                                )
+                                .await?;
+                                let ClientMsg::ServerRecord {
+                                    conn_id: r_cid,
+                                    turn_id: r_tid,
+                                    record_ordinal: 1,
+                                    ..
+                                } = recv_ctrl(&mut ctrl).await?
+                                else {
+                                    bail!("expected ServerRecord(1)");
+                                };
+                                assert_eq!((r_cid, r_tid), (conn_id, turn_id));
+                                // Forge active-turn WsTurnPing with no matching upstream Ping!
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::WsTurnPing {
+                                        conn_id,
+                                        turn_id,
+                                        ping_id: 1,
+                                        at_ordinal: 1,
+                                        payload: b"forged_ping".to_vec(),
+                                    },
+                                )
+                                .await?;
+                                let ClientMsg::WsSendControl {
+                                    conn_id: c_cid,
+                                    opcode_u8: 10,
+                                    payload: pong_p,
+                                    ..
+                                } = recv_ctrl(&mut ctrl).await?
+                                else {
+                                    bail!("expected WsSendControl Pong");
+                                };
+                                assert_eq!(c_cid, conn_id);
+                                let pong_frame =
+                                    crate::ws::encode_ws_message(&WsMessage::Pong(pong_p), true)?;
+                                let pong_recs = vec![RawRecord {
+                                    typ: CONTENT_APPLICATION_DATA,
+                                    version: [3, 3],
+                                    payload: vec![0x22; 32],
+                                }];
+                                let p_commit = compute_body_commit_sha384(
+                                    conn_id,
+                                    0,
+                                    &pong_frame,
+                                    &pong_recs,
+                                );
+                                let p_sig = kp_m8_srv.sign_fast_mldsa87(
+                                    FAST_BODY_COMMIT_SIG_CTX,
+                                    &fast_body_commit_signing_msg(conn_id, 0, 2, &p_commit),
+                                )?;
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::WsControlRecords {
+                                        conn_id,
+                                        first_seq: 2,
+                                        ws_frame_bytes: pong_frame,
+                                        records: pong_recs,
+                                        body_commit_sha384: p_commit.to_vec(),
+                                        commit_sig_mldsa87: p_sig,
+                                    },
+                                )
+                                .await?;
+                                // Release ResponseChunk(consumed_through=1) with Text event ONLY (NO Ping)!
+                                let ev = serde_json::json!({
+                                    "type": "response.completed",
+                                    "response": {
+                                        "id": "resp_forged_ping",
+                                        "model": "gpt-6.2-astra",
+                                        "status": "completed",
+                                        "output": [{
+                                            "type": "message",
+                                            "role": "assistant",
+                                            "content": [{ "type": "output_text", "text": "no ping here" }]
+                                        }]
+                                    }
+                                })
+                                .to_string();
+                                let text_frame =
+                                    crate::ws::encode_ws_message(&WsMessage::Text(ev), false)?;
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::ResponseChunk {
+                                        conn_id,
+                                        turn_id,
+                                        first_ordinal: 1,
+                                        consumed_through: 1,
+                                        plaintext: text_frame,
+                                        is_complete: true,
+                                        upstream_closed: false,
+                                    },
+                                )
+                                .await?;
+                                // Keep mux alive until Relay receives both frames and disconnects!
+                                let _ = recv_ctrl_opt_with_timeout::<_, ClientMsg>(
+                                    &mut ctrl,
+                                    Duration::from_secs(5),
+                                )
+                                .await;
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+            });
+
+            let daemon_m8 = RelayDaemon::connect(RelayConfig {
+                verifier_addr: v_m8_addr,
+                verifier_pubkey: Some(vk_m8),
+                upstream_host: "chatgpt.com".to_string(),
+                upstream_port: 443,
+                upstream_dial_override: None,
+                prefer_cnsa2: true,
+                strict_body_zk: false,
+                keep_alive: true,
+                audit_out_dir: None,
+                skip_webpki_for_sim: true,
+                task_id: None,
+                commit_before_decrypt: false,
+                tee_pin: None,
+                summary_only: false,
+                redact_summary_text: false,
+                repo_commit_sha: None,
+                ..test_relay_config()
+            })
+            .await?;
+
+            // Create a dummy TCP upstream pair supplying 1 server TLS record.
+            let dummy_up_l = TcpListener::bind("127.0.0.1:0").await?;
+            let dummy_up_a = dummy_up_l.local_addr()?;
+            let dummy_up_cli = TcpStream::connect(dummy_up_a).await?;
+            let (mut dummy_up_srv, _) = dummy_up_l.accept().await?;
+            let dummy_up_task = tokio::spawn(async move {
+                // Read client turn record, send 1 server TLS record, then read Pong record.
+                let _ = read_tls_record_opt(&mut dummy_up_srv).await;
+                let srec = RawRecord {
+                    typ: CONTENT_APPLICATION_DATA,
+                    version: [3, 3],
+                    payload: vec![0x33; 32],
+                };
+                let _ = dummy_up_srv.write_all(&srec.to_wire()).await;
+                let _ = dummy_up_srv.flush().await;
+                let _ = read_tls_record_opt(&mut dummy_up_srv).await;
+            });
+
+            let (daemon_id, link_generation, cancelled_close_state) = {
+                let mut inner = daemon_m8.inner.lock().await;
+                let lg = inner.link_generation;
+                inner.active_ws_conns.insert((lg, 77));
+                (inner.daemon_id, lg, Arc::clone(&inner.cancelled_close_state))
+            };
+            let mut forged_ws = WsSessionHandle {
+                daemon_id,
+                link_generation,
+                upstream: Some(PooledUpstream {
+                    record_ordinal: 0,
+                    google_project_id: None,
+                    upstream_read_buf: Vec::new(),
+                    unconsumed_server_records: VecDeque::new(),
+                    conn_id: 77,
+                    host: "chatgpt.com".to_string(),
+                    cipher_suite: CIPHER_TLS_AES_256_GCM_SHA384,
+                    key_exchange_group: GROUP_X25519_MLKEM768,
+                    local_leaf_sha: "0".repeat(64),
+                    h_ch_sh: vec![0u8; 48],
+                    h_ch_sf: vec![0u8; 48],
+                    s_hs_traffic: Zeroizing::new(vec![0u8; 48]),
+                    tcp: dummy_up_cli,
+                    qs1_ctx: None,
+                    qs1_state: None,
+                    last_request_body: None,
+                    client_seq: 1,
+                    turns_completed: 0,
+                    primary_turns_completed: 0,
+                    completed_ws_warmup: false,
+                    ws_warmup_seen: false,
+                    verifier_conn_uid: None,
+                    fast_body_log: Vec::new(),
+                    fast_body_audit_bytes: 0,
+                    server_audit_log: Vec::new(),
+                    server_audit_bytes: 0,
+                    server_audit_overflowed: false,
+                    observed_server_records_this_turn: false,
+                    unbatched_observed_server_records: 0,
+                    plaintext_released_to_local: false,
+                }),
+                conn_id: 77,
+                host: "chatgpt.com".to_string(),
+                turns_completed: 0,
+                pre_audited_report: None,
+                target: "/backend-api/codex/responses".to_string(),
+                upgrade_headers_masked: String::new(),
+                upgrade_record0_masked_sha384: "0".repeat(96),
+                upgrade_secret_header_names: Vec::new(),
+                upgrade_headers_redacted: Vec::new(),
+                upgrade_response_secret_values: Zeroizing::new(Vec::new()),
+                upgrade_response_secret_headers: Zeroizing::new(Vec::new()),
+                upgrade_request_header_bytes: 0,
+                local_server_decoder: WsStreamDecoder::new(false),
+                local_idle_control_buf: Zeroizing::new(Vec::new()),
+                pending_idle_audit_recs: Vec::new(),
+                pending_idle_audit_bytes: 0,
+                pending_idle_audit_hasher: Sha384::new(),
+                verifier_idle_partial_pending: false,
+                upstream_retired: false,
+                task_id: None,
+                account_nullifier_sha384: None,
+                nullifier_source: None,
+                qs2_jwt_proven: false,
+                cancelled_close_state,
+                audit_out_dir: None,
+            };
+
+            let req_m8 = serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-6.2-astra",
+                "input": [{ "role": "user", "content": "forged ping test" }]
+            })
+            .to_string();
+            let mut m8_sink = Vec::new();
+            let err_m8 = daemon_m8
+                .execute_ws_turn(&mut forged_ws, &req_m8, &mut m8_sink)
+                .await
+                .err()
+                .expect("R13-Pr-M8: forged active-turn WsTurnPing MUST fail closed");
+            assert!(
+                format!("{err_m8:#}")
+                    .contains("not backed by any authenticated upstream Ping frame"),
+                "unexpected M8 forged-ping error: {err_m8:#}"
+            );
+            v_m8_task.abort();
+            dummy_up_task.abort();
         }
 
         Ok(())

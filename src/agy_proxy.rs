@@ -76,8 +76,8 @@ use tracing::{debug, warn};
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::http::{
-    HttpRequestReadError, HttpResponseStreamTracker, is_http_tchar, read_http_request_head_only,
-    read_http_request_with_expect,
+    HttpRequestReadError, HttpResponseStreamTracker, is_http_tchar, parse_http_request_head_only,
+    read_http_head_into_with_timeout, read_http_request_body_after_head,
 };
 use crate::sandbox::{PiiGuard, PiiMode};
 
@@ -133,9 +133,6 @@ const MAX_PASSTHROUGH_CLIENT_HELLO_BYTES: usize = 16 * 1024;
 /// Maximum TLS Handshake records accepted while reassembling a Route 2 `ClientHello`.
 const MAX_PASSTHROUGH_CLIENT_HELLO_RECORDS: usize = 16;
 
-/// Maximum idle lifetime for a per-connection pooled direct upstream TLS connection (Case B).
-const DIRECT_UPSTREAM_POOL_MAX_IDLE: Duration = Duration::from_secs(30);
-
 /// Per-read timeout for direct upstream non-inference control-plane RPC responses (Case B).
 const DIRECT_UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -185,6 +182,15 @@ const SYSTEM_CA_BUNDLE_PATHS: &[&str] = &[
 /// Returning `Err(_)` fails closed: the proxy records a sanitized diagnostic into `pii_errors`
 /// and rejects/aborts forwarding without transmitting unrecorded traffic.
 pub type CredentialHeadRecorder = Arc<dyn Fn(&[u8], bool) -> Result<()> + Send + Sync>;
+
+/// Callback invoked with `(final_forwarded_raw_head, final_forwarded_body)` AFTER PII scrubbing
+/// and hop-by-hop filtering and IMMEDIATELY BEFORE opening or writing to a direct upstream TLS
+/// connection (both direct control-plane RPCs on `target_host` and inspected OAuth GET requests
+/// on `www.googleapis.com`) (`[R13-SC-H3]`).
+///
+/// Returning `Err(_)` fails closed: the proxy records a sanitized diagnostic into `pii_errors`,
+/// rejects the request with `403 Forbidden`, and NEVER dials or forwards upstream.
+pub type DirectRequestValidator = Arc<dyn Fn(&[u8], &[u8]) -> Result<()> + Send + Sync>;
 
 /// Pure-Rust ephemeral loopback HTTPS `CONNECT` shim for `noldor run --provider agy`.
 ///
@@ -280,6 +286,34 @@ impl AgyLoopbackProxy {
         pii_errors: Option<Arc<Mutex<Vec<String>>>>,
         credential_recorder: Option<CredentialHeadRecorder>,
     ) -> Result<Self> {
+        Self::start_with_full_guards(
+            target_host,
+            relay_addr,
+            cert_dir,
+            pii_guard,
+            pii_errors,
+            credential_recorder,
+            None,
+        )
+        .await
+    }
+
+    /// Starts an ephemeral loopback HTTPS `CONNECT` proxy bound to `127.0.0.1:0`, enforcing
+    /// `pii_guard`, recording fail-closed diagnostics into `pii_errors`, invoking
+    /// `credential_recorder` immediately on every raw HTTP/1.1 request head, response head, and
+    /// chunked response trailer (`[R12-SC-H4 / R13-H1 / R13-H2]`), and invoking
+    /// `direct_request_validator` on every final direct control-plane and inspected OAuth request
+    /// immediately before opening/writing to the direct upstream (`[R13-SC-H3]`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_with_full_guards(
+        target_host: &str,
+        relay_addr: SocketAddr,
+        cert_dir: &Path,
+        pii_guard: Arc<PiiGuard>,
+        pii_errors: Option<Arc<Mutex<Vec<String>>>>,
+        credential_recorder: Option<CredentialHeadRecorder>,
+        direct_request_validator: Option<DirectRequestValidator>,
+    ) -> Result<Self> {
         let normalized_target = validate_target_host(target_host)?;
         let _ = ServerName::try_from(normalized_target.clone()).map_err(|_| {
             anyhow::anyhow!("invalid TLS ServerName for target_host '{normalized_target}'")
@@ -307,6 +341,7 @@ impl AgyLoopbackProxy {
                 pii_guard,
                 pii_errors,
                 credential_recorder,
+                direct_request_validator,
                 route1_idle_read_timeout: ROUTE1_IDLE_READ_TIMEOUT,
                 route1_client_write_timeout: ROUTE1_CLIENT_WRITE_TIMEOUT,
                 conn_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
@@ -453,6 +488,41 @@ impl AgyLoopbackProxy {
         route1_idle_read_timeout: Duration,
         route1_client_write_timeout: Duration,
     ) -> Result<Self> {
+        Self::start_with_test_full_guards(
+            target_host,
+            relay_addr,
+            cert_dir,
+            upstream_tls_connector,
+            test_direct_upstream_addr,
+            test_oauth_upstream_addr,
+            test_passthrough_addr,
+            pii_guard,
+            pii_errors,
+            credential_recorder,
+            None,
+            route1_idle_read_timeout,
+            route1_client_write_timeout,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    async fn start_with_test_full_guards(
+        target_host: &str,
+        relay_addr: SocketAddr,
+        cert_dir: &Path,
+        upstream_tls_connector: Option<TlsConnector>,
+        test_direct_upstream_addr: Option<SocketAddr>,
+        test_oauth_upstream_addr: Option<SocketAddr>,
+        test_passthrough_addr: Option<SocketAddr>,
+        pii_guard: Arc<PiiGuard>,
+        pii_errors: Option<Arc<Mutex<Vec<String>>>>,
+        credential_recorder: Option<CredentialHeadRecorder>,
+        direct_request_validator: Option<DirectRequestValidator>,
+        route1_idle_read_timeout: Duration,
+        route1_client_write_timeout: Duration,
+    ) -> Result<Self> {
         let normalized_target = validate_target_host(target_host)?;
         let _ = ServerName::try_from(normalized_target.clone()).map_err(|_| {
             anyhow::anyhow!("invalid TLS ServerName for target_host '{normalized_target}'")
@@ -481,6 +551,7 @@ impl AgyLoopbackProxy {
                 pii_guard,
                 pii_errors,
                 credential_recorder,
+                direct_request_validator,
                 route1_idle_read_timeout,
                 route1_client_write_timeout,
                 conn_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
@@ -527,6 +598,7 @@ impl AgyLoopbackProxy {
                 pii_guard: Arc::new(PiiGuard::new(PiiMode::Scrub)),
                 pii_errors: None,
                 credential_recorder: None,
+                direct_request_validator: None,
                 route1_idle_read_timeout: ROUTE1_IDLE_READ_TIMEOUT,
                 route1_client_write_timeout: ROUTE1_CLIENT_WRITE_TIMEOUT,
                 conn_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
@@ -1716,6 +1788,7 @@ struct ProxyState {
     pii_guard: Arc<PiiGuard>,
     pii_errors: Option<Arc<Mutex<Vec<String>>>>,
     credential_recorder: Option<CredentialHeadRecorder>,
+    direct_request_validator: Option<DirectRequestValidator>,
     route1_idle_read_timeout: Duration,
     route1_client_write_timeout: Duration,
     conn_limit: Arc<Semaphore>,
@@ -1758,6 +1831,24 @@ fn record_credential_head(state: &ProxyState, raw_head: &[u8], is_response: bool
         record_pii_error(
             state,
             &format!("agy_proxy_credential_{direction}_record_failed"),
+        );
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn validate_direct_request(
+    state: &ProxyState,
+    forwarded_head: &[u8],
+    forwarded_body: &[u8],
+    path_label: &str,
+) -> Result<()> {
+    if let Some(validator) = &state.direct_request_validator
+        && let Err(err) = validator(forwarded_head, forwarded_body)
+    {
+        record_pii_error(
+            state,
+            &format!("direct_request_validator_blocked ({path_label})"),
         );
         return Err(err);
     }
@@ -2488,6 +2579,7 @@ fn is_hop_by_hop_request_header(
 /// explicitly nominated, and preserving `Upgrade` ONLY for WebSocket upgrades), and emits local
 /// framing (`Content-Length`) and connection (`Connection: Upgrade` or `Connection: keep-alive`)
 /// headers.
+#[allow(clippy::too_many_arguments)]
 fn build_filtered_forwarded_head<'a>(
     request_line: &str,
     headers: &[(&'a str, &'a str)],
@@ -2496,6 +2588,7 @@ fn build_filtered_forwarded_head<'a>(
     new_encoding: Option<&str>,
     rewrite_content_encoding: bool,
     preserve_ws_upgrade: bool,
+    upstream_keep_alive: bool,
 ) -> Zeroizing<Vec<u8>> {
     let mut nominated = collect_connection_nominated_headers(headers.iter().copied());
     if let Some(extras) = extra_nominated {
@@ -2578,8 +2671,10 @@ fn build_filtered_forwarded_head<'a>(
     };
     let conn_line: &[u8] = if preserve_ws_upgrade {
         b"Connection: Upgrade\r\n"
-    } else {
+    } else if upstream_keep_alive {
         b"Connection: keep-alive\r\n"
+    } else {
+        b"Connection: close\r\n"
     };
     exact_len = exact_len.saturating_add(conn_line.len()).saturating_add(2);
 
@@ -2613,6 +2708,7 @@ fn try_prepare_forwarded_raw_head(
     raw_head: &[u8],
     body_len: usize,
     preserve_ws_upgrade: bool,
+    upstream_keep_alive: bool,
 ) -> Result<Zeroizing<Vec<u8>>> {
     if raw_head_connection_nominates_present_content_encoding(raw_head) {
         bail!("Connection header must not nominate a present Content-Encoding header");
@@ -2647,11 +2743,13 @@ fn try_prepare_forwarded_raw_head(
         None,
         false,
         preserve_ws_upgrade,
+        upstream_keep_alive,
     ))
 }
 
 /// Rebuilds the HTTP/1.1 request header block for `DirectControlPlane` forwarding using the
-/// unified RFC 9110 §7.6.1 hop-by-hop header filter (no raw-head fast-path bypass).
+/// unified RFC 9110 §7.6.1 hop-by-hop header filter (no raw-head fast-path bypass), always
+/// emitting `Connection: close` since direct upstream TLS connections are never pooled (`[R13-M1]`).
 fn prepare_forwarded_control_plane_head_with_nominated(
     request_line: &str,
     headers: &[(String, String)],
@@ -2671,6 +2769,7 @@ fn prepare_forwarded_control_plane_head_with_nominated(
         body_len,
         new_encoding,
         body_or_encoding_changed,
+        false,
         false,
     )
 }
@@ -2700,7 +2799,7 @@ fn prepare_forwarded_control_plane_head(
 /// forwarding (`PiiMode::Off`) through the unified RFC 9110 §7.6.1 hop-by-hop filter.
 #[cfg(test)]
 fn prepare_forwarded_direct_raw_head(raw_head: &[u8], body_len: usize) -> Zeroizing<Vec<u8>> {
-    try_prepare_forwarded_raw_head(raw_head, body_len, false)
+    try_prepare_forwarded_raw_head(raw_head, body_len, false, false)
         .unwrap_or_else(|_| Zeroizing::new(Vec::new()))
 }
 
@@ -2710,18 +2809,18 @@ fn prepare_forwarded_direct_raw_head(raw_head: &[u8], body_len: usize) -> Zeroiz
 #[cfg(test)]
 fn prepare_forwarded_request_head(raw_head: &[u8], body_len: usize) -> Zeroizing<Vec<u8>> {
     let preserve_ws_upgrade = crate::ws::is_websocket_upgrade_request(raw_head);
-    try_prepare_forwarded_raw_head(raw_head, body_len, preserve_ws_upgrade)
+    try_prepare_forwarded_raw_head(raw_head, body_len, preserve_ws_upgrade, true)
         .unwrap_or_else(|_| Zeroizing::new(Vec::new()))
-}
-
-struct PooledDirectUpstream {
-    stream: tokio_rustls::client::TlsStream<TcpStream>,
-    last_used: Instant,
 }
 
 #[derive(Debug)]
 struct StreamResponseOutcome {
+    /// Whether the upstream transport may remain open for HTTP/1.1 keep-alive (used only for the
+    /// local plaintext `relay_conn`; direct upstream TLS connections are never pooled).
     keep_alive: bool,
+    /// Whether the downstream local loopback TLS connection may remain open for keep-alive
+    /// (`downstream_keep_alive_allowed && !tracker.is_until_eof()`).
+    downstream_keep_alive: bool,
 }
 
 async fn handle_target_tls_connection<S>(
@@ -2734,28 +2833,110 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut relay_conn: Option<TcpStream> = None;
-    let mut direct_conn: Option<PooledDirectUpstream> = None;
+    let mut partial_head = Zeroizing::new(Vec::with_capacity(MAX_CONNECT_HEADER_BYTES));
 
     loop {
+        partial_head.zeroize();
+        partial_head.clear();
+        let head_res = tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown_rx) => {
+                // [R13-H1] If shutdown interrupted a partially received request head, notify the
+                // credential recorder so incomplete capture latches fail-closed.
+                if !partial_head.is_empty() {
+                    let _ = record_credential_head(&state, &partial_head, false);
+                    partial_head.zeroize();
+                    partial_head.clear();
+                }
+                let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                break;
+            }
+            // [R13-H1] Read ONLY the raw HTTP/1.1 request head first so credentials are recorded
+            // IMMEDIATELY upon `\r\n\r\n` terminator arrival — BEFORE Expect validation, `100
+            // Continue`, or reading any body bytes.
+            res = read_http_head_into_with_timeout(
+                &mut tls_client,
+                &mut partial_head,
+                Some(state.route1_idle_read_timeout),
+            ) => res,
+        };
+
+        match head_res {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(err) => {
+                if !partial_head.is_empty() || matches!(err, HttpRequestReadError::Malformed(_)) {
+                    let _ = record_credential_head(&state, &partial_head, false);
+                }
+                partial_head.zeroize();
+                partial_head.clear();
+                match err {
+                    HttpRequestReadError::IdleTimeout => {
+                        debug!(
+                            %peer_addr,
+                            limit = ?state.route1_idle_read_timeout,
+                            "AGY loopback proxy Route 1 connection closed after idle timeout"
+                        );
+                        let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                    }
+                    HttpRequestReadError::ExpectationFailed => {
+                        warn!(
+                            %peer_addr,
+                            reason = HttpRequestReadError::ExpectationFailed.reason_code(),
+                            "AGY loopback proxy rejected unsupported Expect header on target TLS stream"
+                        );
+                        write_tls_error_and_close(&mut tls_client, HttpError::ExpectationFailed)
+                            .await;
+                    }
+                    HttpRequestReadError::Io(ref io_err) if is_benign_disconnect(io_err) => {}
+                    _ => {
+                        // [R6-H-H2] Log ONLY fixed static diagnostic reason codes — NEVER raw
+                        // parser errors, request lines, request targets, or query strings.
+                        warn!(
+                            %peer_addr,
+                            reason = err.reason_code(),
+                            "AGY loopback proxy rejected malformed HTTP/1.1 request on target TLS stream"
+                        );
+                        write_tls_error_and_close(&mut tls_client, HttpError::BadRequest).await;
+                    }
+                }
+                break;
+            }
+        }
+
+        let raw_head_only = Zeroizing::new(std::mem::take(&mut *partial_head));
+        // [R12-SC-H4 / R13-H1] Register credential headers from EVERY inspected Route 1 request
+        // IMMEDIATELY upon receiving the `\r\n\r\n` head terminator — BEFORE Expect validation,
+        // `100 Continue`, body I/O, or routing; fail closed (403) if credential capture fails.
+        if record_credential_head(&state, &raw_head_only, false).is_err() {
+            warn!(
+                %peer_addr,
+                reason = "credential_head_record_failed",
+                "AGY loopback proxy rejected HTTP/1.1 request: credential capture failed (fail-closed 403)"
+            );
+            drop(raw_head_only);
+            write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
+            break;
+        }
+
         let read_res = tokio::select! {
             biased;
             () = wait_for_shutdown(shutdown_rx) => {
                 let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
                 break;
             }
-            // [R6-H-M12, R6-H-L5] Handle `Expect: 100-continue` immediately after head validation
-            // before awaiting the body, and enforce `route1_idle_read_timeout` per read operation
-            // so active large uploads make progress without spuriously timing out.
-            res = read_http_request_with_expect(
+            // [R6-H-M12, R6-H-L5, R13-H1] Now strictly validate the already-recorded head, handle
+            // `Expect: 100-continue` (or reject unsupported Expect with 417), and read the body.
+            res = read_http_request_body_after_head(
                 &mut tls_client,
+                raw_head_only,
                 Some(state.route1_idle_read_timeout),
                 Some(ERROR_WRITE_TIMEOUT),
             ) => res,
         };
 
         let (raw_head, body) = match read_res {
-            Ok(Some((raw_head, body))) => (Zeroizing::new(raw_head), Zeroizing::new(body)),
-            Ok(None) => break,
+            Ok((raw_head, body)) => (Zeroizing::new(raw_head), Zeroizing::new(body)),
             Err(HttpRequestReadError::IdleTimeout) => {
                 debug!(
                     %peer_addr,
@@ -2789,21 +2970,6 @@ where
                 break;
             }
         };
-
-        // [R12-SC-H4] Register credential headers from EVERY inspected Route 1 request (direct
-        // control-plane, refused telemetry, and relayed/WS inference) BEFORE routing or forwarding
-        // upstream; fail closed if credential capture fails (e.g. tracker overflow).
-        if record_credential_head(&state, &raw_head, false).is_err() {
-            warn!(
-                %peer_addr,
-                reason = "credential_head_record_failed",
-                "AGY loopback proxy rejected HTTP/1.1 request: credential capture failed (fail-closed 403)"
-            );
-            drop(raw_head);
-            drop(body);
-            write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
-            break;
-        }
 
         let Some((method, target)) = extract_request_method_and_target(&raw_head) else {
             write_tls_error_and_close(&mut tls_client, HttpError::BadRequest).await;
@@ -2876,7 +3042,7 @@ where
                 );
                 let (forwarded_head, sanitized_body) = if state.pii_guard.mode() == PiiMode::Off {
                     let Ok(forwarded_head) =
-                        try_prepare_forwarded_raw_head(&raw_head, body.len(), false)
+                        try_prepare_forwarded_raw_head(&raw_head, body.len(), false, false)
                     else {
                         drop(raw_head);
                         drop(body);
@@ -3023,9 +3189,26 @@ where
                     (forwarded_head, sanitized_body)
                 };
 
+                // [R13-SC-H3] Run outbound historical-credential + incomplete-audit validator on
+                // the final scrubbed direct control-plane request IMMEDIATELY BEFORE opening or
+                // writing to a direct upstream TLS connection.
+                if validate_direct_request(&state, &forwarded_head, &sanitized_body, &rpc_path)
+                    .is_err()
+                {
+                    warn!(
+                        %peer_addr,
+                        path = %rpc_path,
+                        reason = "direct_request_validator_blocked",
+                        "AGY loopback proxy blocked direct control-plane request via direct_request_validator (fail-closed 403)"
+                    );
+                    drop(forwarded_head);
+                    drop(sanitized_body);
+                    write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
+                    break;
+                }
+
                 let outcome = forward_via_direct_upstream(
                     &state,
-                    &mut direct_conn,
                     &forwarded_head,
                     &sanitized_body,
                     &method,
@@ -3039,7 +3222,7 @@ where
 
                 match outcome {
                     Ok(Some(res)) => {
-                        if client_wants_close || !res.keep_alive {
+                        if client_wants_close || !res.downstream_keep_alive {
                             let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
                             break;
                         }
@@ -3081,7 +3264,8 @@ where
                         write_tls_error_and_close(&mut tls_client, HttpError::BadRequest).await;
                         break;
                     }
-                    let Ok(forwarded_head) = try_prepare_forwarded_raw_head(&raw_head, 0, true)
+                    let Ok(forwarded_head) =
+                        try_prepare_forwarded_raw_head(&raw_head, 0, true, true)
                     else {
                         drop(raw_head);
                         drop(body);
@@ -3120,7 +3304,7 @@ where
                             break;
                         }
                         Ok(Some(WsUpgradeOutcome::HttpResponse(res))) => {
-                            if client_wants_close || !res.keep_alive {
+                            if client_wants_close || !res.downstream_keep_alive {
                                 let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
                                 break;
                             }
@@ -3147,7 +3331,8 @@ where
                     continue;
                 }
 
-                let Ok(forwarded_head) = try_prepare_forwarded_raw_head(&raw_head, body.len(), false)
+                let Ok(forwarded_head) =
+                    try_prepare_forwarded_raw_head(&raw_head, body.len(), false, true)
                 else {
                     drop(raw_head);
                     drop(body);
@@ -3172,7 +3357,7 @@ where
 
                 match outcome {
                     Ok(Some(res)) => {
-                        if client_wants_close || !res.keep_alive {
+                        if client_wants_close || !res.downstream_keep_alive {
                             let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
                             break;
                         }
@@ -3204,9 +3389,6 @@ where
 
     if let Some(mut relay) = relay_conn {
         let _ = timeout(ERROR_WRITE_TIMEOUT, relay.shutdown()).await;
-    }
-    if let Some(mut direct) = direct_conn {
-        let _ = timeout(ERROR_WRITE_TIMEOUT, direct.stream.shutdown()).await;
     }
     Ok(())
 }
@@ -3296,33 +3478,85 @@ async fn handle_oauth_tls_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut oauth_conn: Option<PooledDirectUpstream> = None;
+    let mut partial_head = Zeroizing::new(Vec::with_capacity(MAX_CONNECT_HEADER_BYTES));
 
     loop {
-        let read_res = tokio::select! {
+        partial_head.zeroize();
+        partial_head.clear();
+        let head_res = tokio::select! {
             biased;
             () = wait_for_shutdown(shutdown_rx) => {
+                // [R13-H1] Signal incomplete capture if shutdown interrupted a partial OAuth head.
+                if !partial_head.is_empty() {
+                    let _ = record_credential_head(&state, &partial_head, false);
+                    partial_head.zeroize();
+                    partial_head.clear();
+                }
                 let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
                 break;
             }
-            res = read_http_request_head_only(
+            // [R13-H1 / R13-M3] Read the exact unredacted raw head (retaining any query string
+            // such as `?access_token=...`) FIRST so credentials are recorded immediately upon
+            // `\r\n\r\n` arrival — BEFORE Expect validation or policy evaluation.
+            res = read_http_head_into_with_timeout(
                 &mut tls_client,
+                &mut partial_head,
                 Some(state.route1_idle_read_timeout),
             ) => res,
         };
 
-        let head = match read_res {
-            Ok(Some(head)) => head,
-            Ok(None) => break,
-            Err(HttpRequestReadError::IdleTimeout) => {
-                let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+        match head_res {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(err) => {
+                if !partial_head.is_empty() || matches!(err, HttpRequestReadError::Malformed(_)) {
+                    let _ = record_credential_head(&state, &partial_head, false);
+                }
+                partial_head.zeroize();
+                partial_head.clear();
+                match err {
+                    HttpRequestReadError::IdleTimeout => {
+                        let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                    }
+                    HttpRequestReadError::ExpectationFailed => {
+                        write_tls_error_and_close(&mut tls_client, HttpError::ExpectationFailed)
+                            .await;
+                    }
+                    HttpRequestReadError::Io(ref io_err) if is_benign_disconnect(io_err) => {}
+                    _ => {
+                        warn!(
+                            %peer_addr,
+                            host = INSPECTED_OAUTH_HOST,
+                            reason = err.reason_code(),
+                            "AGY loopback proxy rejected malformed HTTP/1.1 request on inspected OAuth stream"
+                        );
+                        write_tls_error_and_close(&mut tls_client, HttpError::BadRequest).await;
+                    }
+                }
                 break;
             }
+        }
+
+        let raw_head_only = Zeroizing::new(std::mem::take(&mut *partial_head));
+        // [R12-SC-H4 / R13-H1 / R13-M3] Register credential headers AND unredacted OAuth query
+        // parameters from EVERY inspected `www.googleapis.com` request IMMEDIATELY upon `\r\n\r\n`
+        // arrival — BEFORE Expect validation, policy evaluation, or upstream forwarding.
+        if record_credential_head(&state, &raw_head_only, false).is_err() {
+            warn!(
+                %peer_addr,
+                host = INSPECTED_OAUTH_HOST,
+                reason = "credential_head_record_failed",
+                "AGY loopback proxy rejected inspected OAuth request: credential capture failed (fail-closed 403)"
+            );
+            drop(raw_head_only);
+            write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
+            break;
+        }
+
+        let head = match parse_http_request_head_only(raw_head_only) {
+            Ok(head) => head,
             Err(HttpRequestReadError::ExpectationFailed) => {
                 write_tls_error_and_close(&mut tls_client, HttpError::ExpectationFailed).await;
-                break;
-            }
-            Err(HttpRequestReadError::Io(ref io_err)) if is_benign_disconnect(io_err) => {
                 break;
             }
             Err(err) => {
@@ -3337,20 +3571,6 @@ where
             }
         };
 
-        // [R12-SC-H4] Register credential headers from EVERY inspected `www.googleapis.com`
-        // OAuth request BEFORE policy evaluation or upstream forwarding; fail closed on error.
-        if record_credential_head(&state, &head.raw_head, false).is_err() {
-            warn!(
-                %peer_addr,
-                host = INSPECTED_OAUTH_HOST,
-                reason = "credential_head_record_failed",
-                "AGY loopback proxy rejected inspected OAuth request: credential capture failed (fail-closed 403)"
-            );
-            drop(head);
-            write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
-            break;
-        }
-
         if extract_request_method_and_target(&head.raw_head).is_none()
             || raw_head_connection_nominates_host(&head.raw_head)
             || raw_head_connection_nominates_present_content_encoding(&head.raw_head)
@@ -3361,32 +3581,52 @@ where
         }
         let client_wants_close = request_wants_close(&head.raw_head);
 
-        if let Err((reason, path_label)) =
-            inspect_oauth_request_head_policy(&head.raw_head, head.is_chunked, head.content_length)
-        {
-            warn!(
-                %peer_addr,
-                host = INSPECTED_OAUTH_HOST,
-                reason,
-                path = path_label,
-                "blocked disallowed request on inspected OAuth host (403 Forbidden)"
-            );
-            drop(head);
-            write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
-            break;
-        }
+        let path_label = match inspect_oauth_request_head_policy(
+            &head.raw_head,
+            head.is_chunked,
+            head.content_length,
+        ) {
+            Ok(label) => label,
+            Err((reason, path_label)) => {
+                warn!(
+                    %peer_addr,
+                    host = INSPECTED_OAUTH_HOST,
+                    reason,
+                    path = path_label,
+                    "blocked disallowed request on inspected OAuth host (403 Forbidden)"
+                );
+                drop(head);
+                write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
+                break;
+            }
+        };
 
-        let Ok(forwarded_head) = try_prepare_forwarded_raw_head(&head.raw_head, 0, false) else {
+        let Ok(forwarded_head) = try_prepare_forwarded_raw_head(&head.raw_head, 0, false, false)
+        else {
             drop(head);
             write_tls_error_and_close(&mut tls_client, HttpError::BadRequest).await;
             break;
         };
         drop(head);
 
+        // [R13-SC-H3] Run outbound historical-credential + incomplete-audit validator on EVERY
+        // inspected OAuth request IMMEDIATELY BEFORE opening/writing to the direct upstream TLS.
+        if validate_direct_request(&state, &forwarded_head, &[], path_label).is_err() {
+            warn!(
+                %peer_addr,
+                host = INSPECTED_OAUTH_HOST,
+                path = path_label,
+                reason = "direct_request_validator_blocked",
+                "AGY loopback proxy blocked inspected OAuth request via direct_request_validator (fail-closed 403)"
+            );
+            drop(forwarded_head);
+            write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
+            break;
+        }
+
         let outcome = forward_via_direct_upstream_for_host(
             &state,
             INSPECTED_OAUTH_HOST,
-            &mut oauth_conn,
             &forwarded_head,
             &[],
             "GET",
@@ -3399,7 +3639,7 @@ where
 
         match outcome {
             Ok(Some(res)) => {
-                if client_wants_close || !res.keep_alive {
+                if client_wants_close || !res.downstream_keep_alive {
                     let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
                     break;
                 }
@@ -3430,9 +3670,6 @@ where
         }
     }
 
-    if let Some(mut direct) = oauth_conn {
-        let _ = timeout(ERROR_WRITE_TIMEOUT, direct.stream.shutdown()).await;
-    }
     Ok(())
 }
 
@@ -3493,45 +3730,9 @@ async fn connect_direct_upstream_tls_for_host(
     }
 }
 
-/// RFC 9110 §9.2.2 idempotent HTTP methods that may safely retry once on a stale pooled
-/// upstream connection; non-idempotent methods (including `POST`) are NEVER retried once
-/// transmission to the upstream socket may have started.
-fn is_idempotent_http_method(method: &str) -> bool {
-    matches!(method, "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE")
-}
-
-struct WakeDetector(AtomicBool);
-
-impl std::task::Wake for WakeDetector {
-    fn wake(self: Arc<Self>) {
-        self.0.store(true, Ordering::Release);
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
-/// Returns `true` iff an idle pooled TLS stream is genuinely clean and quiescent:
-/// no buffered read error, no already-decrypted unsolicited application data, no readable
-/// unsolicited peer data, no TLS `close_notify` / TCP EOF, and no immediate self-wakeup
-/// (`[R12-Proxy-M5]`).
-fn tls_stream_is_clean_idle<S: AsyncRead + Unpin>(stream: &mut S) -> bool {
-    let detector = Arc::new(WakeDetector(AtomicBool::new(false)));
-    let waker = std::task::Waker::from(Arc::clone(&detector));
-    let mut cx = TaskContext::from_waker(&waker);
-    let mut probe = Zeroizing::new([0u8; 1]);
-    let mut read_buf = ReadBuf::new(&mut probe[..]);
-    matches!(
-        Pin::new(stream).poll_read(&mut cx, &mut read_buf),
-        Poll::Pending
-    ) && !detector.0.load(Ordering::Acquire)
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn forward_via_direct_upstream<C>(
     state: &ProxyState,
-    direct_conn: &mut Option<PooledDirectUpstream>,
     forwarded_head: &[u8],
     body: &[u8],
     method: &str,
@@ -3545,7 +3746,6 @@ where
     forward_via_direct_upstream_for_host(
         state,
         &state.target_host,
-        direct_conn,
         forwarded_head,
         body,
         method,
@@ -3556,11 +3756,16 @@ where
     .await
 }
 
+/// Forwards a direct control-plane or inspected OAuth request over a freshly dialed, single-use
+/// upstream TLS stream (`Connection: close`, dropped immediately after the response completes).
+///
+/// Direct upstream TLS streams are NEVER pooled or reused across requests (`[R13-Proxy-M1]`),
+/// eliminating partial-TLS-record misattribution across sequential requests on the same
+/// downstream loopback connection.
 #[allow(clippy::too_many_arguments)]
 async fn forward_via_direct_upstream_for_host<C>(
     state: &ProxyState,
     upstream_host: &str,
-    direct_conn: &mut Option<PooledDirectUpstream>,
     forwarded_head: &[u8],
     body: &[u8],
     method: &str,
@@ -3571,101 +3776,46 @@ async fn forward_via_direct_upstream_for_host<C>(
 where
     C: AsyncWrite + Unpin,
 {
-    // [R12-Proxy-M5] Before reusing a pooled direct upstream TLS connection, verify both idle
-    // age AND quiescence (no unsolicited application bytes, buffered error, or EOF/close_notify).
-    if let Some(pooled) = direct_conn.as_mut()
-        && (pooled.last_used.elapsed() > DIRECT_UPSTREAM_POOL_MAX_IDLE
-            || !tls_stream_is_clean_idle(&mut pooled.stream))
+    let Some(mut stream) =
+        connect_direct_upstream_tls_for_host(state, upstream_host, shutdown_rx)
+            .await
+            .map_err(StreamForwardError::unwritten)?
+    else {
+        return Ok(None);
+    };
+
+    match write_request_with_shutdown(
+        &mut stream,
+        forwarded_head,
+        body,
+        DIRECT_UPSTREAM_READ_TIMEOUT,
+        shutdown_rx,
+    )
+    .await
     {
-        *direct_conn = None;
+        Ok(false) => return Ok(None),
+        Err(err) => return Err(StreamForwardError::unwritten(err)),
+        Ok(true) => {}
     }
 
-    let can_retry_pooled = is_idempotent_http_method(method);
+    let res = forward_http_response_streaming_with_keep_alive_and_credentials(
+        &mut stream,
+        tls_client,
+        method,
+        downstream_keep_alive_allowed,
+        Some(DIRECT_UPSTREAM_READ_TIMEOUT),
+        state.route1_client_write_timeout,
+        shutdown_rx,
+        state.credential_recorder.as_ref(),
+        state.pii_errors.as_ref(),
+    )
+    .await;
 
-    for attempt in 0..2 {
-        let used_pooled = direct_conn.is_some();
-        if direct_conn.is_none() {
-            let Some(stream) =
-                connect_direct_upstream_tls_for_host(state, upstream_host, shutdown_rx)
-                    .await
-                    .map_err(StreamForwardError::unwritten)?
-            else {
-                return Ok(None);
-            };
-            *direct_conn = Some(PooledDirectUpstream {
-                stream,
-                last_used: Instant::now(),
-            });
-        }
+    // Best-effort TLS close_notify and immediate drop: never pool or reuse direct TLS streams.
+    let _ = timeout(ERROR_WRITE_TIMEOUT, stream.shutdown()).await;
+    drop(stream);
 
-        let pooled = direct_conn.as_mut().expect("direct_conn initialized");
-        match write_request_with_shutdown(
-            &mut pooled.stream,
-            forwarded_head,
-            body,
-            DIRECT_UPSTREAM_READ_TIMEOUT,
-            shutdown_rx,
-        )
-        .await
-        {
-            Ok(false) => {
-                *direct_conn = None;
-                return Ok(None);
-            }
-            Err(err) => {
-                *direct_conn = None;
-                if used_pooled && can_retry_pooled && attempt == 0 {
-                    continue;
-                }
-                return Err(StreamForwardError::unwritten(err));
-            }
-            Ok(true) => {}
-        }
-
-        match forward_http_response_streaming_with_keep_alive_and_credentials(
-            &mut pooled.stream,
-            tls_client,
-            method,
-            downstream_keep_alive_allowed,
-            Some(DIRECT_UPSTREAM_READ_TIMEOUT),
-            state.route1_client_write_timeout,
-            shutdown_rx,
-            state.credential_recorder.as_ref(),
-            state.pii_errors.as_ref(),
-        )
-        .await
-        {
-            Ok(Some(res)) => {
-                if res.keep_alive && tls_stream_is_clean_idle(&mut pooled.stream) {
-                    pooled.last_used = Instant::now();
-                } else {
-                    *direct_conn = None;
-                }
-                return Ok(Some(res));
-            }
-            Ok(None) => {
-                *direct_conn = None;
-                return Ok(None);
-            }
-            Err(fwd_err) => {
-                *direct_conn = None;
-                // [R10-Proxy-L1] Retry eligibility stays strictly false once ANY byte (including a
-                // clean `1xx` interim head) has been written downstream (`fwd_err.wrote_any`) or
-                // when credential capture failed fail-closed (`fwd_err.credential_record_failed`).
-                if used_pooled
-                    && can_retry_pooled
-                    && !fwd_err.wrote_any
-                    && !fwd_err.credential_record_failed
-                    && attempt == 0
-                {
-                    continue;
-                }
-                return Err(fwd_err);
-            }
-        }
-    }
-
-    unreachable!("direct upstream retry loop always returns on attempt 0 or 1")
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4019,7 +4169,9 @@ where
                 }
                 break pos;
             }
-            if resp_buf.len() > MAX_WS_101_HEADER_BYTES {
+            // [R13-Proxy-L2] Reject immediately once an unterminated upgrade response head reaches
+            // the cap (`>=`) instead of waiting for one additional read.
+            if resp_buf.len() >= MAX_WS_101_HEADER_BYTES {
                 *relay_conn = None;
                 return Err(write_state.into_error(anyhow::anyhow!(
                     "WebSocket upgrade response headers exceed {MAX_WS_101_HEADER_BYTES} bytes"
@@ -4105,7 +4257,14 @@ where
                     ));
                 }
                 let (filtered_1xx, _) =
-                    filter_http_response_head(&resp_buf[..head_end + 4], false, false, false);
+                    match filter_http_response_head(&resp_buf[..head_end + 4], false, false, false)
+                    {
+                        Ok(res) => res,
+                        Err(err) => {
+                            *relay_conn = None;
+                            return Err(write_state.into_error(err));
+                        }
+                    };
                 let mut interim_write_started = false;
                 match write_downstream_response_bytes(
                     tls_client,
@@ -4216,7 +4375,14 @@ where
         ));
     }
 
-    let (filtered_101_head, _) = filter_http_response_head(&ws_101.raw_head, true, false, true);
+    let (filtered_101_head, _) = match filter_http_response_head(&ws_101.raw_head, true, false, true)
+    {
+        Ok(res) => res,
+        Err(err) => {
+            *relay_conn = None;
+            return Err(write_state.into_error(err));
+        }
+    };
     if !write_committed_body_bytes(
         tls_client,
         &filtered_101_head,
@@ -4333,16 +4499,18 @@ fn is_hop_by_hop_response_header(
 }
 
 /// Filters a validated HTTP/1.1 response header block (`status-line\r\nheaders...\r\n\r\n`) per
-/// RFC 9110 §7.6.1, consuming incoming `Connection:` tokens, stripping hop-by-hop and nominated
-/// headers in O(1) via `HashSet`, preserving framing (`Transfer-Encoding` / `Content-Length`) and
-/// any `obs-text` bytes in end-to-end values, and emitting local `Connection: Upgrade` /
-/// `keep-alive` / `close` when appropriate. Returns `(filtered_wire_bytes, connection_nominated_names)`.
+/// RFC 9110 §7.6.1, consuming incoming `Connection:` tokens, rejecting any response whose
+/// `Connection` header nominates a present `Content-Encoding` (`[R13-Proxy-M2]`), stripping
+/// hop-by-hop and nominated headers in O(1) via `HashSet`, preserving framing (`Transfer-Encoding`
+/// / `Content-Length`) and any `obs-text` bytes in end-to-end values, and emitting local
+/// `Connection: Upgrade` / `keep-alive` / `close` when appropriate. Returns
+/// `Ok((filtered_wire_bytes, connection_nominated_names))`.
 fn filter_http_response_head(
     raw_block: &[u8],
     is_final: bool,
     downstream_keep_alive: bool,
     preserve_ws_upgrade: bool,
-) -> (Zeroizing<Vec<u8>>, HashSet<String>) {
+) -> Result<(Zeroizing<Vec<u8>>, HashSet<String>)> {
     let body = raw_block
         .strip_suffix(b"\r\n\r\n")
         .or_else(|| raw_block.strip_suffix(b"\r\n"))
@@ -4361,19 +4529,30 @@ fn filter_http_response_head(
     }
 
     let mut nominated: HashSet<String> = HashSet::new();
+    let mut has_content_encoding = false;
     for &line in lines.iter().skip(1) {
         if let Some(colon) = line.iter().position(|&b| b == b':')
             && let Ok(name) = std::str::from_utf8(trim_ascii_ows_bytes(&line[..colon]))
-            && name.eq_ignore_ascii_case("connection")
         {
-            let val = String::from_utf8_lossy(&line[colon + 1..]);
-            for token in val.split(',') {
-                let trimmed = trim_http_ows(token);
-                if !trimmed.is_empty() {
-                    nominated.insert(trimmed.to_ascii_lowercase());
+            if name.eq_ignore_ascii_case("content-encoding") {
+                has_content_encoding = true;
+            } else if name.eq_ignore_ascii_case("connection") {
+                let val = String::from_utf8_lossy(&line[colon + 1..]);
+                for token in val.split(',') {
+                    let trimmed = trim_http_ows(token);
+                    if !trimmed.is_empty() {
+                        nominated.insert(trimmed.to_ascii_lowercase());
+                    }
                 }
             }
         }
+    }
+
+    // [R13-Proxy-M2] Reject any upstream response whose `Connection` header nominates a present
+    // `Content-Encoding` header BEFORE committing the final response head downstream, matching
+    // the request-side guard so compressed body bytes are never forwarded without coding metadata.
+    if has_content_encoding && nominated.contains("content-encoding") {
+        bail!("upstream HTTP response Connection header nominates present Content-Encoding");
     }
 
     let mut out = Vec::with_capacity(raw_block.len().saturating_add(32));
@@ -4406,7 +4585,7 @@ fn filter_http_response_head(
     }
     out.extend_from_slice(b"\r\n");
 
-    (Zeroizing::new(out), nominated)
+    Ok((Zeroizing::new(out), nominated))
 }
 
 /// Filters validated chunked response trailer lines (`name: value\r\n...\r\n`) per RFC 9110 §7.6.1,
@@ -4668,7 +4847,10 @@ where
         if n == 0 {
             tracker.mark_eof();
             if tracker.is_complete() {
-                return Ok(Some(StreamResponseOutcome { keep_alive: false }));
+                return Ok(Some(StreamResponseOutcome {
+                    keep_alive: false,
+                    downstream_keep_alive: false,
+                }));
             }
             let msg = if write_state.completed_interim_heads > 0
                 && !write_state.partial_or_final_committed
@@ -4706,7 +4888,7 @@ where
                 let is_final_ready = tracker.body_start().is_some();
                 let is_final_close_delimited = is_final_ready && tracker.is_until_eof();
                 let downstream_keep_alive =
-                    downstream_keep_alive_allowed && tracker.is_keep_alive();
+                    downstream_keep_alive_allowed && !tracker.is_until_eof();
                 let mut head_pos = forwarded_len;
                 while head_pos < head_ready_end {
                     let (filtered, nominated, next_abs, is_final_block) = {
@@ -4742,12 +4924,15 @@ where
                                 err.context("credential recorder rejected upstream HTTP response head"),
                             ));
                         }
+                        // [R13-Proxy-M2] Reject responses whose `Connection` header nominates a
+                        // present `Content-Encoding` BEFORE committing the final response head.
                         let (filtered, nominated) = filter_http_response_head(
                             raw_block,
                             is_final_block,
                             downstream_keep_alive,
                             false,
-                        );
+                        )
+                        .map_err(|err| write_state.into_error(err))?;
                         (filtered, nominated, next_abs, is_final_block)
                     };
                     if is_final_block {
@@ -4843,7 +5028,29 @@ where
                     forwarded_len = body_end;
                     tracker.release_forwarded_wire(forwarded_len);
                 }
-                if validated_len > forwarded_len {
+                // [R13-H2] Withhold ALL chunked trailer bytes until the trailer section completes
+                // (`tracker.is_complete()`), then record validated trailers via
+                // `credential_recorder` BEFORE forwarding ANY trailer bytes downstream; abort
+                // without flushing trailers if recording fails!
+                if tracker.is_complete() && validated_len > forwarded_len {
+                    if let Some(trailer_head) = tracker.take_completed_trailer_head()
+                        && let Some(recorder) = credential_recorder
+                        && let Err(err) = recorder(&trailer_head, true)
+                    {
+                        if let Some(pii_list) = pii_errors
+                            && let Ok(mut g) = pii_list.lock()
+                        {
+                            push_bounded_pii_error(
+                                &mut g,
+                                "agy_proxy_credential_response_record_failed",
+                            );
+                        }
+                        return Err(write_state.into_credential_error(
+                            err.context(
+                                "credential recorder rejected upstream HTTP chunked trailers",
+                            ),
+                        ));
+                    }
                     let filtered_trailers = {
                         let trailer_slice = tracker
                             .wire_slice(forwarded_len, validated_len)
@@ -4895,6 +5102,7 @@ where
         if tracker.is_complete() {
             return Ok(Some(StreamResponseOutcome {
                 keep_alive: tracker.is_keep_alive(),
+                downstream_keep_alive: downstream_keep_alive_allowed && !tracker.is_until_eof(),
             }));
         }
     }
@@ -8139,16 +8347,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_a5_m4_pooled_direct_retry_strictly_idempotent_methods() -> Result<()> {
-        assert!(is_idempotent_http_method("GET"));
-        assert!(is_idempotent_http_method("HEAD"));
-        assert!(is_idempotent_http_method("OPTIONS"));
-        assert!(is_idempotent_http_method("PUT"));
-        assert!(is_idempotent_http_method("DELETE"));
-        assert!(!is_idempotent_http_method("POST"));
-        assert!(!is_idempotent_http_method("PATCH"));
-
-        let temp_dir = TestTempDir::new("agy-proxy-a5-m4")?;
+    async fn test_r13_m1_direct_upstream_never_reuses_tls_connections_across_requests() -> Result<()> {
+        let temp_dir = TestTempDir::new("agy-proxy-r13-m1-no-pool")?;
         let unused_relay_addr: SocketAddr = "127.0.0.1:9".parse()?;
 
         let upstream_pki = generate_ephemeral_pki(DEFAULT_AGY_UPSTREAM_HOST)?;
@@ -8158,13 +8358,12 @@ mod tests {
 
         let direct_listener = TcpListener::bind("127.0.0.1:0").await?;
         let direct_addr = direct_listener.local_addr()?;
-        let received = Arc::new(Mutex::new(Vec::<(u64, String)>::new()));
+        let received = Arc::new(Mutex::new(Vec::<(u64, String, String)>::new()));
         let conn_counter = Arc::new(AtomicU64::new(0));
 
-        // Mock upstream: on odd-numbered connections, answers request #1 with 200 keep-alive,
-        // then reads request #2 and immediately drops the TLS stream without replying (simulating
-        // a half-closed/dropped pooled connection after transmission started). Even-numbered
-        // connections answer every request cleanly with 200 OK.
+        // Mock upstream: accepts fresh direct TLS connections and records `(conn_id, req_line,
+        // raw_head)`. Connection #2 intentionally drops after receiving the request without
+        // replying to verify non-pooled requests fail closed with 502 and NEVER retry.
         let received_clone = Arc::clone(&received);
         let conn_counter_clone = Arc::clone(&conn_counter);
         let direct_task = tokio::spawn(async move {
@@ -8179,19 +8378,21 @@ mod tests {
                     let Ok(mut tls) = acceptor.accept(tcp).await else {
                         return;
                     };
-                    let mut req_idx = 0usize;
                     while let Ok(Some((raw_head, _body))) = read_http_request(&mut tls).await {
-                        req_idx += 1;
                         let (method, target) = extract_request_method_and_target(&raw_head).unwrap();
-                        seen.lock()
-                            .unwrap()
-                            .push((cid, format!("{method} {target}")));
-                        if cid % 2 == 1 && req_idx == 2 {
-                            // Drop connection abruptly without sending response.
+                        seen.lock().unwrap().push((
+                            cid,
+                            format!("{method} {target}"),
+                            String::from_utf8_lossy(&raw_head).into_owned(),
+                        ));
+                        if cid == 2 {
+                            // Drop abruptly without replying -> proxy must fail closed with 502.
                             break;
                         }
                         let _ = tls
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                            )
                             .await;
                         let _ = tls.flush().await;
                     }
@@ -8230,75 +8431,57 @@ mod tests {
             Ok::<_, anyhow::Error>(tls)
         };
 
-        // 1. Non-idempotent POST on pooled conn (conn #1): MUST NOT retry when conn #1 drops on req #2.
+        // 1. Sequential GET + POST on the SAME downstream keep-alive TLS tunnel MUST dial TWO
+        //    distinct upstream TLS connections (conn #1 and conn #2), each sending
+        //    `Connection: close`, and conn #2 dropping fails closed with 502 without retry!
         {
             let mut tls = open_tls().await?;
-            let warmup = format!(
-                "GET /v1internal:fetchAvailableModels HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}\r\n\r\n"
+            let req1 = format!(
+                "GET /v1internal:fetchAvailableModels HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}\r\nConnection: keep-alive\r\n\r\n"
             );
-            tls.write_all(warmup.as_bytes()).await?;
+            tls.write_all(req1.as_bytes()).await?;
             tls.flush().await?;
             let (st1, _) = read_complete_http_response(&mut tls, "GET").await?;
             assert_eq!(st1, 200);
 
-            let post_req = format!(
-                "POST /v1internal:writeTrajectoryAcls HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}\r\nContent-Length: 2\r\n\r\n{{}}"
+            let req2 = format!(
+                "POST /v1internal:writeTrajectoryAcls HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{{}}"
             );
-            tls.write_all(post_req.as_bytes()).await?;
+            tls.write_all(req2.as_bytes()).await?;
             tls.flush().await?;
             let (st2, _) = read_complete_http_response(&mut tls, "POST").await?;
-            assert_eq!(st2, 502, "dropped pooled POST must fail closed with 502 and NEVER retry");
+            assert_eq!(st2, 502, "dropped direct POST must fail closed with 502 and never retry");
         }
 
-        // Verify POST was delivered at most ONCE (only on conn #1, zero retry on a new conn).
-        {
-            let seen = received.lock().unwrap().clone();
-            let post_deliveries = seen
-                .iter()
-                .filter(|(_, r)| r == "POST /v1internal:writeTrajectoryAcls")
-                .count();
-            assert_eq!(post_deliveries, 1, "POST must NEVER be retried: {seen:?}");
-        }
-
-        // Next accepted upstream connection is conn #2 (even), let's burn conn #2 with one GET so
-        // the idempotent retry test starts on odd conn #3 and retries onto even conn #4!
+        // 2. Two sequential GETs on ONE downstream keep-alive TLS tunnel MUST dial conn #3 and
+        //    conn #4 (ZERO upstream TLS stream reuse!).
         {
             let mut tls = open_tls().await?;
-            let req = format!(
-                "GET /v1internal:fetchUserInfo HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}\r\nConnection: close\r\n\r\n"
-            );
-            tls.write_all(req.as_bytes()).await?;
-            tls.flush().await?;
-            let (st, _) = read_complete_http_response(&mut tls, "GET").await?;
-            assert_eq!(st, 200);
-        }
-
-        // 2. Idempotent GET on pooled conn (conn #3 drops req #2 -> retries once onto conn #4 -> 200 OK!).
-        {
-            let mut tls = open_tls().await?;
-            let warmup = format!(
-                "GET /v1internal:fetchAvailableModels HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}\r\n\r\n"
-            );
-            tls.write_all(warmup.as_bytes()).await?;
-            tls.flush().await?;
-            let (st1, _) = read_complete_http_response(&mut tls, "GET").await?;
-            assert_eq!(st1, 200);
-
-            let get_retry = format!(
-                "GET /v1internal:listExperiments HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}\r\n\r\n"
-            );
-            tls.write_all(get_retry.as_bytes()).await?;
-            tls.flush().await?;
-            let (st2, _) = read_complete_http_response(&mut tls, "GET").await?;
-            assert_eq!(st2, 200, "idempotent GET on stale pooled conn should retry once and succeed");
+            for path in ["/v1internal:fetchUserInfo", "/v1internal:listExperiments"] {
+                let req = format!(
+                    "GET {path} HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}\r\nConnection: keep-alive\r\n\r\n"
+                );
+                tls.write_all(req.as_bytes()).await?;
+                tls.flush().await?;
+                let (st, _) = read_complete_http_response(&mut tls, "GET").await?;
+                assert_eq!(st, 200);
+            }
         }
 
         let seen = received.lock().unwrap().clone();
-        let get_deliveries = seen
-            .iter()
-            .filter(|(_, r)| r == "GET /v1internal:listExperiments")
-            .count();
-        assert_eq!(get_deliveries, 2, "idempotent GET should retry once: {seen:?}");
+        assert_eq!(seen.len(), 4, "expected 4 direct requests on 4 distinct TLS conns: {seen:?}");
+        let unique_conns: HashSet<u64> = seen.iter().map(|(cid, _, _)| *cid).collect();
+        assert_eq!(
+            unique_conns.len(),
+            4,
+            "R13-Proxy-M1: every direct upstream request must use a fresh TLS connection: {seen:?}"
+        );
+        for (_, req_line, head) in &seen {
+            assert!(
+                head.contains("Connection: close\r\n"),
+                "R13-Proxy-M1: direct upstream request {req_line} must send Connection: close, got:\n{head}"
+            );
+        }
 
         direct_task.abort();
         proxy.shutdown();
@@ -8628,7 +8811,6 @@ mod tests {
                 "upgrade:",
                 "x-hop-secret:",
                 "x-hop-two:",
-                "connection: close",
             ] {
                 assert!(
                     !lower.contains(forbidden),
@@ -8647,10 +8829,21 @@ mod tests {
                 out.contains("Content-Length: 2\r\n"),
                 "{label}: Content-Length must be preserved:\n{out}"
             );
-            assert!(
-                out.contains("Connection: keep-alive\r\n"),
-                "{label}: local hop Connection: keep-alive must be emitted:\n{out}"
-            );
+            if *label == "route1" {
+                assert!(
+                    out.contains("Connection: keep-alive\r\n")
+                        && !lower.contains("connection: close"),
+                    "{label}: local relay hop Connection: keep-alive must be emitted:\n{out}"
+                );
+            } else {
+                // [R13-Proxy-M1] Direct upstream TLS connections are never pooled and always send
+                // `Connection: close`.
+                assert!(
+                    out.contains("Connection: close\r\n")
+                        && !lower.contains("connection: keep-alive"),
+                    "{label}: direct upstream Connection: close must be emitted:\n{out}"
+                );
+            }
         }
 
         // 2. WebSocket upgrade on Route 1 preserves `Upgrade: websocket` and emits
@@ -9946,7 +10139,8 @@ mod tests {
         resp_head.push_str("X-Keep-End2End: ok\r\n");
         resp_head.push_str(&format!("Connection: {}\r\n\r\n", conn_tokens.join(", ")));
 
-        let (filtered, nominated) = filter_http_response_head(resp_head.as_bytes(), true, true, false);
+        let (filtered, nominated) =
+            filter_http_response_head(resp_head.as_bytes(), true, true, false)?;
         assert_eq!(nominated.len(), 200);
         assert!(nominated.contains("x-nom-000"));
         assert!(nominated.contains("x-nom-199"));
@@ -10260,6 +10454,7 @@ mod tests {
                 pii_guard: Arc::new(PiiGuard::new(PiiMode::Scrub)),
                 pii_errors: None,
                 credential_recorder: None,
+                direct_request_validator: None,
                 route1_idle_read_timeout: Duration::from_secs(5),
                 route1_client_write_timeout: Duration::from_secs(5),
                 conn_limit: Arc::new(Semaphore::new(4)),
@@ -11062,6 +11257,7 @@ mod tests {
             Some("zstd"),
             true,
             false,
+            false,
         );
         assert_eq!(
             rebuilt.capacity(),
@@ -11083,7 +11279,7 @@ mod tests {
             bad_ce_nom.as_bytes()
         ));
         assert!(
-            try_prepare_forwarded_raw_head(bad_ce_nom.as_bytes(), 4, false).is_err(),
+            try_prepare_forwarded_raw_head(bad_ce_nom.as_bytes(), 4, false, false).is_err(),
             "R12-Proxy-M4: try_prepare_forwarded_raw_head must reject Connection nominating present Content-Encoding"
         );
 
@@ -11096,7 +11292,7 @@ mod tests {
         assert!(!raw_head_connection_nominates_present_content_encoding(
             no_ce_hdr.as_bytes()
         ));
-        assert!(try_prepare_forwarded_raw_head(no_ce_hdr.as_bytes(), 2, false).is_ok());
+        assert!(try_prepare_forwarded_raw_head(no_ce_hdr.as_bytes(), 2, false, false).is_ok());
     }
 
     #[tokio::test]
@@ -11315,7 +11511,8 @@ mod tests {
             let _ = client.shutdown().await;
         }
 
-        // A3. Clean idle keep-alive TLS stream -> reused cleanly (only 1 upstream accept)!
+        // A3. [R13-Proxy-M1] Even for clean sequential requests on the SAME downstream keep-alive
+        //     loopback TLS tunnel, direct upstream MUST NOT reuse a TLS stream (2 fresh accepts!).
         {
             scenario_mode.store(2, Ordering::SeqCst);
             direct_accepts.store(0, Ordering::SeqCst);
@@ -11332,10 +11529,10 @@ mod tests {
             client.write_all(req.as_bytes()).await?;
             let (_, body2) = read_one_cl_response(&mut client).await?;
             assert_eq!(
-                body2, b"conn1-req2",
-                "R12-Proxy-M5: clean idle pooled TLS stream must still be reused for keep-alive"
+                body2, b"conn2-req1",
+                "R13-Proxy-M1: sequential direct upstream requests must always dial a fresh TLS stream"
             );
-            assert_eq!(direct_accepts.load(Ordering::SeqCst), 1);
+            assert_eq!(direct_accepts.load(Ordering::SeqCst), 2);
             let _ = client.shutdown().await;
         }
 
@@ -11649,6 +11846,656 @@ mod tests {
         );
 
         assert!(proxy_h4.shutdown_and_drain(Duration::from_secs(3)).await);
+        cp_task.abort();
+        oauth_task.abort();
+        relay_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_r13_proxy_h1_h2_m2_m3_h3_and_l2() -> Result<()> {
+        let temp_dir = TestTempDir::new("agy-proxy-r13")?;
+        let upstream_pki = generate_ephemeral_pki(DEFAULT_AGY_UPSTREAM_HOST)?;
+        let mock_direct_acceptor = build_tls_acceptor(
+            upstream_pki.leaf_cert_der.clone(),
+            upstream_pki.leaf_key_der.clone_key(),
+        )?;
+        let mock_oauth_acceptor = build_tls_acceptor(
+            upstream_pki.oauth_leaf_cert_der.clone(),
+            upstream_pki.oauth_leaf_key_der.clone_key(),
+        )?;
+        let mock_client_connector = build_test_tls_connector(&upstream_pki.ca_pem)?;
+
+        async fn open_tunnel(
+            proxy_addr: SocketAddr,
+            host: &str,
+            connector: &TlsConnector,
+        ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+            let mut tcp = TcpStream::connect(proxy_addr).await?;
+            let connect = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
+            tcp.write_all(connect.as_bytes()).await?;
+            tcp.flush().await?;
+            let hdrs = read_http_headers(&mut tcp).await?;
+            assert!(
+                hdrs.starts_with("HTTP/1.1 200 Connection Established"),
+                "CONNECT failed: {hdrs}"
+            );
+            let sni = ServerName::try_from(host.to_string()).unwrap();
+            Ok(connector.connect(sni, tcp).await?)
+        }
+
+        // 1. [R13-Proxy-M2] Unit test for `filter_http_response_head`: reject Connection
+        //    nominating a present Content-Encoding; allow when Content-Encoding is absent.
+        {
+            let bad_resp = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Connection: keep-alive, Content-Encoding\r\n",
+                "Content-Encoding: gzip\r\n",
+                "Content-Length: 4\r\n\r\n"
+            );
+            assert!(
+                filter_http_response_head(bad_resp.as_bytes(), true, true, false).is_err(),
+                "R13-Proxy-M2: response nominating present Content-Encoding must be rejected"
+            );
+            let ok_resp = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Connection: Content-Encoding\r\n",
+                "Content-Length: 2\r\n\r\n"
+            );
+            assert!(filter_http_response_head(ok_resp.as_bytes(), true, true, false).is_ok());
+        }
+
+        // 2. [R13-Proxy-H2] Chunked response trailers MUST be withheld until completion and
+        //    recorded via `credential_recorder` BEFORE forwarding downstream; abort without
+        //    flushing trailers on recording error!
+        {
+            let recorded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let rec_clone = Arc::clone(&recorded);
+            let recorder: CredentialHeadRecorder =
+                Arc::new(move |raw: &[u8], is_response: bool| {
+                    assert!(is_response);
+                    rec_clone
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(raw).into_owned());
+                    Ok(())
+                });
+
+            let (mut up_w, mut up_r) = tokio::io::duplex(8192);
+            let (mut cli_w, mut cli_r) = tokio::io::duplex(8192);
+            let (_tx, mut shutdown_rx) = watch::channel(false);
+
+            let producer = tokio::spawn(async move {
+                up_w.write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nSet-Cookie: tr_sess=opaque-trailer-ok-1; HttpOnly\r\n",
+                )
+                .await
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                up_w.write_all(b"X-Trace: ok\r\n\r\n").await.unwrap();
+            });
+            let consumer = tokio::spawn(async move {
+                let mut out = Vec::new();
+                cli_r.read_to_end(&mut out).await.unwrap();
+                out
+            });
+
+            let outcome = forward_http_response_streaming_with_keep_alive_and_credentials(
+                &mut up_r,
+                &mut cli_w,
+                "POST",
+                true,
+                Some(Duration::from_secs(2)),
+                Duration::from_secs(2),
+                &mut shutdown_rx,
+                Some(&recorder),
+                None,
+            )
+            .await
+            .expect("chunked trailer streaming should succeed")
+            .expect("not shut down");
+            assert!(outcome.keep_alive);
+            drop(cli_w);
+            producer.await?;
+            let forwarded = String::from_utf8(consumer.await?)?;
+            assert!(forwarded.contains("opaque-trailer-ok-1"));
+            let recs = recorded.lock().unwrap();
+            assert_eq!(recs.len(), 2, "must record BOTH response head AND chunked trailer block");
+            assert!(
+                recs[1].contains("Set-Cookie: tr_sess=opaque-trailer-ok-1; HttpOnly"),
+                "R13-H2: trailer Set-Cookie must be passed to credential_recorder, got: {:?}",
+                recs[1]
+            );
+        }
+        {
+            // When `credential_recorder` rejects the chunked trailer block, ZERO trailer bytes may
+            // be flushed downstream!
+            let call_num = Arc::new(AtomicU64::new(0));
+            let call_num_clone = Arc::clone(&call_num);
+            let pii_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+            let recorder: CredentialHeadRecorder =
+                Arc::new(move |_raw: &[u8], _is_response: bool| {
+                    if call_num_clone.fetch_add(1, Ordering::SeqCst) == 1 {
+                        anyhow::bail!("simulated tracker overflow on chunked trailer");
+                    }
+                    Ok(())
+                });
+
+            let (mut up_w, mut up_r) = tokio::io::duplex(8192);
+            let (mut cli_w, mut cli_r) = tokio::io::duplex(8192);
+            let (_tx, mut shutdown_rx) = watch::channel(false);
+
+            up_w.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nSet-Cookie: tr_secret=MUST_NOT_LEAK_TRAILER\r\n\r\n",
+            )
+            .await?;
+            drop(up_w);
+
+            let err = forward_http_response_streaming_with_keep_alive_and_credentials(
+                &mut up_r,
+                &mut cli_w,
+                "POST",
+                true,
+                Some(Duration::from_secs(2)),
+                Duration::from_secs(2),
+                &mut shutdown_rx,
+                Some(&recorder),
+                Some(&pii_errors),
+            )
+            .await
+            .expect_err("failed chunked trailer recording must abort streaming");
+            assert!(err.credential_record_failed);
+            drop(cli_w);
+
+            let mut client_bytes = Vec::new();
+            cli_r.read_to_end(&mut client_bytes).await?;
+            let client_str = String::from_utf8_lossy(&client_bytes);
+            assert!(
+                !client_str.contains("MUST_NOT_LEAK_TRAILER"),
+                "R13-H2: unrecorded chunked trailer MUST NEVER be forwarded downstream: {client_str:?}"
+            );
+            assert!(
+                pii_errors
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e == "agy_proxy_credential_response_record_failed")
+            );
+        }
+
+        // 3. [R13-Proxy-L2] `forward_ws_upgrade_via_relay` rejects an unterminated
+        //    `MAX_WS_101_HEADER_BYTES` response head immediately without waiting for another read.
+        {
+            let relay_l2 = TcpListener::bind("127.0.0.1:0").await?;
+            let relay_l2_addr = relay_l2.local_addr()?;
+            let l2_srv = tokio::spawn(async move {
+                let (mut sock, _) = relay_l2.accept().await.unwrap();
+                let mut req_buf = [0u8; 512];
+                let _ = sock.read(&mut req_buf).await;
+                let mut exact_unterm = Vec::with_capacity(MAX_WS_101_HEADER_BYTES);
+                exact_unterm.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\nX-Pad: ");
+                exact_unterm.resize(MAX_WS_101_HEADER_BYTES, b'Z');
+                let _ = sock.write_all(&exact_unterm).await;
+                let _ = sock.flush().await;
+                // Hold connection open so waiting for another read would time out!
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            });
+
+            let pki_l2 = generate_ephemeral_pki(DEFAULT_AGY_UPSTREAM_HOST)?;
+            let state_l2 = ProxyState {
+                target_host: DEFAULT_AGY_UPSTREAM_HOST.to_string(),
+                relay_addr: relay_l2_addr,
+                tls_acceptor: build_tls_acceptor(pki_l2.leaf_cert_der, pki_l2.leaf_key_der)?,
+                oauth_tls_acceptor: build_tls_acceptor(
+                    pki_l2.oauth_leaf_cert_der,
+                    pki_l2.oauth_leaf_key_der,
+                )?,
+                upstream_tls_connector: build_test_tls_connector(&pki_l2.ca_pem)?,
+                pii_guard: Arc::new(PiiGuard::new(PiiMode::Off)),
+                pii_errors: None,
+                credential_recorder: None,
+                direct_request_validator: None,
+                route1_idle_read_timeout: Duration::from_secs(10),
+                route1_client_write_timeout: Duration::from_secs(2),
+                conn_limit: Arc::new(Semaphore::new(4)),
+                reject_limit: Arc::new(Semaphore::new(4)),
+                active_tasks: Arc::new(Mutex::new(Vec::new())),
+                any_handler_failed: Arc::new(AtomicBool::new(false)),
+                test_direct_upstream_addr: None,
+                test_oauth_upstream_addr: None,
+                test_passthrough_addr: None,
+            };
+            let mut relay_conn = None;
+            let (mut cli_w, _cli_r) = tokio::io::duplex(4096);
+            let (_tx, mut shutdown_rx) = watch::channel(false);
+            let ws_req = b"GET /ws HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+            let res = timeout(
+                Duration::from_secs(2),
+                forward_ws_upgrade_via_relay(
+                    &state_l2,
+                    &mut relay_conn,
+                    ws_req,
+                    "dGhlIHNhbXBsZSBub25jZQ==",
+                    &[],
+                    false,
+                    &mut cli_w,
+                    &mut shutdown_rx,
+                ),
+            )
+            .await
+            .expect("R13-Proxy-L2: must reject exact-cap unterminated 101 head immediately without hanging");
+            let err = res.expect_err("expected cap error");
+            assert!(
+                format!("{:#}", err.err).contains("exceed"),
+                "unexpected error: {:#}",
+                err.err
+            );
+            l2_srv.abort();
+        }
+
+        // 4. End-to-end tests for [R13-H1], [R13-M2], [R13-M3], and [R13-SC-H3]
+        //    (`DirectRequestValidator` on direct control-plane & inspected OAuth).
+        let cp_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let cp_addr = cp_listener.local_addr()?;
+        let cp_hits = Arc::new(AtomicU64::new(0));
+        let cp_bad_ce_resp = Arc::new(AtomicBool::new(false));
+        let cp_hits_srv = Arc::clone(&cp_hits);
+        let cp_bad_ce_srv = Arc::clone(&cp_bad_ce_resp);
+        let cp_acceptor = mock_direct_acceptor.clone();
+        let cp_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = cp_listener.accept().await {
+                let hits = Arc::clone(&cp_hits_srv);
+                let bad_ce = Arc::clone(&cp_bad_ce_srv);
+                let acc = cp_acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    if let Ok(Some((_h, _b))) = read_http_request(&mut tls).await {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let resp: &[u8] = if bad_ce.load(Ordering::SeqCst) {
+                            b"HTTP/1.1 200 OK\r\nConnection: keep-alive, Content-Encoding\r\nContent-Encoding: gzip\r\nContent-Length: 9\r\n\r\nGZIPBYTES"
+                        } else {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        };
+                        let _ = tls.write_all(resp).await;
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let oauth_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let oauth_addr = oauth_listener.local_addr()?;
+        let oauth_hits = Arc::new(AtomicU64::new(0));
+        let oauth_hits_srv = Arc::clone(&oauth_hits);
+        let oauth_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = oauth_listener.accept().await {
+                let hits = Arc::clone(&oauth_hits_srv);
+                let acc = mock_oauth_acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    if let Ok(Some((_h, _b))) = read_http_request(&mut tls).await {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let _ = tls
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let relay_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let relay_addr = relay_listener.local_addr()?;
+        let relay_hits = Arc::new(AtomicU64::new(0));
+        let relay_hits_srv = Arc::clone(&relay_hits);
+        let relay_task = tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = relay_listener.accept().await {
+                let hits = Arc::clone(&relay_hits_srv);
+                tokio::spawn(async move {
+                    if let Ok(Some((_h, _b))) = read_http_request(&mut tcp).await {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let _ = tcp
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                        let _ = tcp.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let recorded_reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let fail_req_record = Arc::new(AtomicBool::new(false));
+        let validator_seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let fail_validator = Arc::new(AtomicBool::new(false));
+        let pii_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let rec_reqs_cl = Arc::clone(&recorded_reqs);
+        let fail_rec_cl = Arc::clone(&fail_req_record);
+        let recorder: CredentialHeadRecorder = Arc::new(move |raw: &[u8], is_response: bool| {
+            if !is_response {
+                rec_reqs_cl
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(raw).into_owned());
+                if fail_rec_cl.load(Ordering::SeqCst) {
+                    anyhow::bail!("simulated credential recorder rejection");
+                }
+            }
+            Ok(())
+        });
+
+        let val_seen_cl = Arc::clone(&validator_seen);
+        let fail_val_cl = Arc::clone(&fail_validator);
+        let validator: DirectRequestValidator =
+            Arc::new(move |head: &[u8], body: &[u8]| -> Result<()> {
+                val_seen_cl.lock().unwrap().push((
+                    String::from_utf8_lossy(head).into_owned(),
+                    String::from_utf8_lossy(body).into_owned(),
+                ));
+                if fail_val_cl.load(Ordering::SeqCst) {
+                    anyhow::bail!("simulated historical credential leak or incomplete audit latch");
+                }
+                Ok(())
+            });
+
+        let proxy = AgyLoopbackProxy::start_with_test_full_guards(
+            DEFAULT_AGY_UPSTREAM_HOST,
+            relay_addr,
+            temp_dir.path(),
+            Some(mock_client_connector.clone()),
+            Some(cp_addr),
+            Some(oauth_addr),
+            None,
+            Arc::new(
+                PiiGuard::new(PiiMode::Scrub)
+                    .with_home_dir_prefix(Some("/Users/alice".to_string())),
+            ),
+            Some(Arc::clone(&pii_errors)),
+            Some(recorder),
+            Some(validator),
+            ROUTE1_IDLE_READ_TIMEOUT,
+            ROUTE1_CLIENT_WRITE_TIMEOUT,
+        )
+        .await?;
+        let client_tls = build_test_tls_connector(&fs::read_to_string(proxy.ca_bundle_path())?)?;
+
+        // 4a. [R13-H1] Target TLS: unsupported Expect -> 417, yet head ALREADY recorded!
+        {
+            let mut client =
+                open_tunnel(proxy.proxy_addr(), DEFAULT_AGY_UPSTREAM_HOST, &client_tls).await?;
+            let req = format!(
+                "POST /v1internal:countTokens HTTP/1.1\r\n\
+                 Host: {DEFAULT_AGY_UPSTREAM_HOST}\r\n\
+                 Authorization: Bearer h1-target-expect-tok\r\n\
+                 Expect: unsupported-feature\r\n\
+                 Content-Length: 2\r\n\r\n"
+            );
+            client.write_all(req.as_bytes()).await?;
+            let mut resp = Vec::new();
+            let _ = client.read_to_end(&mut resp).await;
+            assert!(
+                String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 417 Expectation Failed"),
+                "expected 417, got: {}",
+                String::from_utf8_lossy(&resp)
+            );
+            assert!(
+                recorded_reqs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.contains("h1-target-expect-tok")),
+                "R13-H1: target request head must be recorded BEFORE Expect validation"
+            );
+        }
+
+        // 4b. [R13-H1] Target TLS: client disconnects mid-body -> head ALREADY recorded!
+        {
+            let mut client =
+                open_tunnel(proxy.proxy_addr(), DEFAULT_AGY_UPSTREAM_HOST, &client_tls).await?;
+            let req = format!(
+                "POST /v1internal:countTokens HTTP/1.1\r\n\
+                 Host: {DEFAULT_AGY_UPSTREAM_HOST}\r\n\
+                 Authorization: Bearer h1-target-body-eof-tok\r\n\
+                 Content-Length: 500\r\n\r\npart"
+            );
+            client.write_all(req.as_bytes()).await?;
+            client.flush().await?;
+            let _ = client.shutdown().await;
+            drop(client);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                recorded_reqs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.contains("h1-target-body-eof-tok")),
+                "R13-H1: target request head must be recorded BEFORE body EOF"
+            );
+        }
+
+        // 4c. [R13-H1] Target TLS: Expect: 100-continue when recorder fails -> 403 WITHOUT 100 Continue!
+        fail_req_record.store(true, Ordering::SeqCst);
+        {
+            let mut client =
+                open_tunnel(proxy.proxy_addr(), DEFAULT_AGY_UPSTREAM_HOST, &client_tls).await?;
+            let req = format!(
+                "POST /v1internal:countTokens HTTP/1.1\r\n\
+                 Host: {DEFAULT_AGY_UPSTREAM_HOST}\r\n\
+                 Authorization: Bearer h1-no-100-tok\r\n\
+                 Expect: 100-continue\r\n\
+                 Content-Length: 2\r\n\r\n"
+            );
+            client.write_all(req.as_bytes()).await?;
+            let mut resp = Vec::new();
+            let _ = client.read_to_end(&mut resp).await;
+            let resp_str = String::from_utf8_lossy(&resp);
+            assert!(
+                resp_str.starts_with("HTTP/1.1 403 Forbidden")
+                    && !resp_str.contains("100 Continue"),
+                "R13-H1: failed head recording must return 403 BEFORE 100 Continue, got: {resp_str}"
+            );
+        }
+        fail_req_record.store(false, Ordering::SeqCst);
+
+        // 4d. [R13-H1] Target TLS: partial unterminated head + EOF signals credential_recorder!
+        {
+            let before_len = recorded_reqs.lock().unwrap().len();
+            let mut client =
+                open_tunnel(proxy.proxy_addr(), DEFAULT_AGY_UPSTREAM_HOST, &client_tls).await?;
+            client
+                .write_all(b"POST /v1internal:countTokens HTTP/1.1\r\nAuthorization: Bearer partial-unterm")
+                .await?;
+            client.flush().await?;
+            let _ = client.shutdown().await;
+            drop(client);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let recs = recorded_reqs.lock().unwrap();
+            assert!(
+                recs.len() > before_len && recs[before_len..].iter().any(|h| h.contains("partial-unterm")),
+                "R13-H1: partial unterminated head must notify credential_recorder to fail closed"
+            );
+        }
+
+        // 4e. [R13-H1] OAuth TLS: unsupported Expect -> 417, yet head ALREADY recorded!
+        {
+            let mut client =
+                open_tunnel(proxy.proxy_addr(), INSPECTED_OAUTH_HOST, &client_tls).await?;
+            let req = format!(
+                "GET /oauth2/v2/userinfo HTTP/1.1\r\n\
+                 Host: {INSPECTED_OAUTH_HOST}\r\n\
+                 Authorization: Bearer h1-oauth-expect-tok\r\n\
+                 Expect: unsupported-oauth\r\n\r\n"
+            );
+            client.write_all(req.as_bytes()).await?;
+            let mut resp = Vec::new();
+            let _ = client.read_to_end(&mut resp).await;
+            assert!(
+                String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 417 Expectation Failed")
+            );
+            assert!(
+                recorded_reqs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.contains("h1-oauth-expect-tok")),
+                "R13-H1: OAuth request head must be recorded BEFORE Expect validation"
+            );
+        }
+
+        // 4f. [R13-M3] OAuth TLS: full unredacted query string (`?access_token=...`) passed to
+        //     `credential_recorder` BEFORE routing/forwarding!
+        {
+            let mut client =
+                open_tunnel(proxy.proxy_addr(), INSPECTED_OAUTH_HOST, &client_tls).await?;
+            let req = format!(
+                "GET /oauth2/v1/tokeninfo?access_token=ya29%2Em3_query_tok&access_token=tok_m3_two HTTP/1.1\r\n\
+                 Host: {INSPECTED_OAUTH_HOST}\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            client.write_all(req.as_bytes()).await?;
+            let mut resp = Vec::new();
+            let _ = client.read_to_end(&mut resp).await;
+            assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
+            assert!(
+                recorded_reqs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.contains("access_token=ya29%2Em3_query_tok&access_token=tok_m3_two")),
+                "R13-M3: OAuth raw head with full query string must reach credential_recorder"
+            );
+        }
+
+        // 4g. [R13-Proxy-M2] Direct upstream returning Connection nominating present
+        //     Content-Encoding MUST be rejected with 502 before forwarding encoded body bytes!
+        cp_bad_ce_resp.store(true, Ordering::SeqCst);
+        {
+            let mut client =
+                open_tunnel(proxy.proxy_addr(), DEFAULT_AGY_UPSTREAM_HOST, &client_tls).await?;
+            let req = format!(
+                "POST /v1internal:countTokens HTTP/1.1\r\n\
+                 Host: {DEFAULT_AGY_UPSTREAM_HOST}\r\n\
+                 Content-Length: 2\r\n\
+                 Connection: close\r\n\r\n{{}}"
+            );
+            client.write_all(req.as_bytes()).await?;
+            let mut resp = Vec::new();
+            let _ = client.read_to_end(&mut resp).await;
+            let resp_str = String::from_utf8_lossy(&resp);
+            assert!(
+                resp_str.starts_with("HTTP/1.1 502 Bad Gateway"),
+                "R13-Proxy-M2: upstream response nominating present Content-Encoding must yield 502, got: {resp_str}"
+            );
+            assert!(!resp_str.contains("GZIPBYTES"));
+        }
+        cp_bad_ce_resp.store(false, Ordering::SeqCst);
+
+        // 4h. [R13-SC-H3] `DirectRequestValidator` runs on post-scrubbed direct control-plane AND
+        //     inspected OAuth requests IMMEDIATELY BEFORE upstream dial; on Err -> 403 Forbidden,
+        //     pii_errors recorded, ZERO upstream hits; relayed inference remains unaffected!
+        validator_seen.lock().unwrap().clear();
+        {
+            // Allowed direct control-plane request: validator sees scrubbed body (not raw email).
+            let mut client =
+                open_tunnel(proxy.proxy_addr(), DEFAULT_AGY_UPSTREAM_HOST, &client_tls).await?;
+            let body = r#"{"text":"open /Users/alice/private-notes.txt"}"#;
+            let req = format!(
+                "POST /v1internal:countTokens HTTP/1.1\r\n\
+                 Host: {DEFAULT_AGY_UPSTREAM_HOST}\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            client.write_all(req.as_bytes()).await?;
+            let mut resp = Vec::new();
+            let _ = client.read_to_end(&mut resp).await;
+            assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
+            let seen = validator_seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert!(
+                !seen[0].1.contains("/Users/alice"),
+                "R13-SC-H3: direct_request_validator must receive POST-PII-scrubbed body, got: {:?}",
+                seen[0].1
+            );
+        }
+
+        let cp_before_block = cp_hits.load(Ordering::SeqCst);
+        let oauth_before_block = oauth_hits.load(Ordering::SeqCst);
+        fail_validator.store(true, Ordering::SeqCst);
+        for (host, req_line, body) in [
+            (
+                DEFAULT_AGY_UPSTREAM_HOST,
+                "POST /v1internal:countTokens HTTP/1.1",
+                "{}",
+            ),
+            (
+                INSPECTED_OAUTH_HOST,
+                "GET /oauth2/v2/userinfo HTTP/1.1",
+                "",
+            ),
+        ] {
+            let mut client = open_tunnel(proxy.proxy_addr(), host, &client_tls).await?;
+            let cl_hdr = if body.is_empty() {
+                String::new()
+            } else {
+                format!("Content-Length: {}\r\n", body.len())
+            };
+            let req = format!("{req_line}\r\nHost: {host}\r\n{cl_hdr}Connection: close\r\n\r\n{body}");
+            client.write_all(req.as_bytes()).await?;
+            let mut resp = Vec::new();
+            let _ = client.read_to_end(&mut resp).await;
+            assert!(
+                String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 403 Forbidden"),
+                "R13-SC-H3: direct_request_validator Err on {host} {req_line} must return 403, got: {}",
+                String::from_utf8_lossy(&resp)
+            );
+        }
+        assert_eq!(
+            cp_hits.load(Ordering::SeqCst),
+            cp_before_block,
+            "R13-SC-H3: blocked direct control-plane request must NEVER dial upstream"
+        );
+        assert_eq!(
+            oauth_hits.load(Ordering::SeqCst),
+            oauth_before_block,
+            "R13-SC-H3: blocked inspected OAuth request must NEVER dial upstream"
+        );
+        assert!(
+            pii_errors
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.contains("direct_request_validator_blocked")),
+            "R13-SC-H3: direct_request_validator rejection must record into pii_errors"
+        );
+
+        // Relayed inference still reaches relay cleanly (not gated by direct-only validator).
+        {
+            let mut client =
+                open_tunnel(proxy.proxy_addr(), DEFAULT_AGY_UPSTREAM_HOST, &client_tls).await?;
+            let req = format!(
+                "POST /v1internal:streamGenerateContent HTTP/1.1\r\n\
+                 Host: {DEFAULT_AGY_UPSTREAM_HOST}\r\n\
+                 Content-Length: 2\r\n\
+                 Connection: close\r\n\r\n{{}}"
+            );
+            client.write_all(req.as_bytes()).await?;
+            let mut resp = Vec::new();
+            let _ = client.read_to_end(&mut resp).await;
+            assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
+            assert_eq!(relay_hits.load(Ordering::SeqCst), 1);
+        }
+
+        assert!(proxy.shutdown_and_drain(Duration::from_secs(3)).await);
         cp_task.abort();
         oauth_task.abort();
         relay_task.abort();
