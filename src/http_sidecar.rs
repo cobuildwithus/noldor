@@ -108,30 +108,22 @@ fn trim_ascii_ows(mut s: &[u8]) -> &[u8] {
     s
 }
 
-/// Returns `true` iff `buf` begins with a complete CRLF-terminated `HEAD <target> HTTP/1.{0,1}`
-/// request line so error responses (`431`, `400`) suppress the message body per RFC 9110 §9.3.2
-/// (`[R13-Sidecar-L5]`).
+/// Returns `true` iff `buf` begins with the exact `HEAD ` method prefix so early error responses
+/// (`431`, `400`) suppress the message body per RFC 9110 §9.3.2 even when the request line fills
+/// the 4096-byte buffer before its first `\r\n` (`[R13-Sidecar-L5 / R14-Sidecar-L2]`).
 fn request_line_is_head(buf: &[u8]) -> bool {
-    let Some(crlf) = buf.windows(2).position(|w| w == b"\r\n") else {
-        return false;
-    };
-    let line = &buf[..crlf];
-    if line.contains(&b'\r') || line.contains(&b'\n') {
-        return false;
-    }
-    let mut words = line.split(|&b| b == b' ');
-    matches!(
-        (words.next(), words.next(), words.next(), words.next()),
-        (Some(b"HEAD"), Some(path), Some(b"HTTP/1.1" | b"HTTP/1.0"), None)
-            if !path.is_empty() && path.iter().all(|&b| (0x21..=0x7e).contains(&b))
-    )
+    buf.starts_with(b"HEAD ")
 }
 
-/// Strictly parses a CRLF-delimited HTTP/1.x request head before routing (`[R13-Sidecar-L3]`):
+/// Strictly parses a CRLF-delimited HTTP/1.x request head before routing (`[R13-Sidecar-L3 / R14-Sidecar-L1]`):
 /// - Rejects bare CR/LF, obs-fold continuations, malformed header lines, invalid header names,
 ///   and C0/DEL control bytes in field values.
 /// - Requires exactly ONE valid `Host` header for `HTTP/1.1` requests (RFC 9112 §3.2), and
 ///   rejects duplicate or syntactically invalid `Host` headers for `HTTP/1.0` as well.
+/// - Validates `Content-Length` and `Transfer-Encoding` framing per RFC 9112 §§6.1, 6.3 before
+///   routing (rejecting non-numeric or conflicting `Content-Length`, `Transfer-Encoding` on
+///   HTTP/1.0, simultaneous `Transfer-Encoding` + `Content-Length`, and empty/malformed/unsupported
+///   `Transfer-Encoding`).
 fn parse_sidecar_request_head(header: &[u8]) -> Option<(&[u8], &[u8])> {
     let mut lines: Vec<&[u8]> = Vec::new();
     let mut start = 0usize;
@@ -178,6 +170,8 @@ fn parse_sidecar_request_head(header: &[u8]) -> Option<(&[u8], &[u8])> {
     };
 
     let mut host_count = 0usize;
+    let mut content_length: Option<usize> = None;
+    let mut te_values: Vec<&str> = Vec::new();
     for &line in header_lines {
         if line.is_empty() || matches!(line[0], b' ' | b'\t') {
             return None;
@@ -201,11 +195,58 @@ fn parse_sidecar_request_head(header: &[u8]) -> Option<(&[u8], &[u8])> {
             }
             let host_str = std::str::from_utf8(trim_ascii_ows(val)).ok()?;
             crate::http::parse_host_port(host_str).ok()?;
+        } else if name.eq_ignore_ascii_case(b"content-length") {
+            let cl_str = std::str::from_utf8(trim_ascii_ows(val)).ok()?;
+            if cl_str.is_empty() {
+                return None;
+            }
+            for part in cl_str.split(',') {
+                let item = std::str::from_utf8(trim_ascii_ows(part.as_bytes())).ok()?;
+                if item.is_empty() || !item.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let parsed_cl = item.parse::<usize>().ok()?;
+                match content_length {
+                    None => content_length = Some(parsed_cl),
+                    Some(prev) if prev == parsed_cl => {}
+                    Some(_) => return None,
+                }
+            }
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            let te_str = std::str::from_utf8(trim_ascii_ows(val)).ok()?;
+            te_values.push(te_str);
         }
     }
 
     if is_http_1_1 && host_count != 1 {
         return None;
+    }
+
+    if !te_values.is_empty() {
+        if !is_http_1_1 || content_length.is_some() {
+            return None;
+        }
+        let mut tokens: Vec<String> = Vec::new();
+        for te_val in te_values {
+            let mut saw_any = false;
+            for part in te_val.split(',') {
+                let tok = std::str::from_utf8(trim_ascii_ows(part.as_bytes())).ok()?;
+                if tok.is_empty() {
+                    continue;
+                }
+                if !tok.bytes().all(crate::http::is_http_tchar) {
+                    return None;
+                }
+                tokens.push(tok.to_ascii_lowercase());
+                saw_any = true;
+            }
+            if !saw_any {
+                return None;
+            }
+        }
+        if tokens.len() != 1 || tokens[0] != "chunked" {
+            return None;
+        }
     }
 
     Some((method, path))
@@ -526,6 +567,76 @@ mod tests {
             h400_body.is_empty(),
             "HEAD 400 must suppress response body, got {h400_body:?}"
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_r14_sidecar_l1_framing_validation_and_l2_oversized_head_line() -> Result<()> {
+        let (state, _probe) = state();
+        let cache = Readiness::default();
+
+        // [R14-Sidecar-L1] Non-numeric Content-Length, conflicting duplicate Content-Length,
+        // Transfer-Encoding + Content-Length, HTTP/1.0 Transfer-Encoding, and unsupported/malformed
+        // Transfer-Encoding MUST return 400 Bad Request before routing.
+        for bad in [
+            b"GET /healthz HTTP/1.1\r\nHost: fixture\r\nContent-Length: abc\r\n\r\n".as_slice(),
+            b"GET /healthz HTTP/1.1\r\nHost: fixture\r\nContent-Length: \r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: fixture\r\nContent-Length: +0\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: fixture\r\nContent-Length: -1\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: fixture\r\nContent-Length: 999999999999999999999999999\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: fixture\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: fixture\r\nContent-Length: 0, 5\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: fixture\r\nContent-Length: 0, \r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
+            b"GET /healthz HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: gzip\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: \r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: ,\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: bad token\r\n\r\n",
+        ] {
+            let reply = request(&state, &cache, bad).await?;
+            assert!(
+                reply.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "R14-Sidecar-L1: invalid framing {bad:?} must yield 400, got {reply:?}"
+            );
+        }
+
+        // Valid framing (single/identical numeric Content-Length, or HTTP/1.1 Transfer-Encoding: chunked)
+        // still routes normally.
+        for ok in [
+            b"GET /healthz HTTP/1.1\r\nHost: fixture\r\nContent-Length: 0\r\n\r\n".as_slice(),
+            b"GET /healthz HTTP/1.1\r\nHost: fixture\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: fixture\r\nContent-Length: 0, 0\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ] {
+            let reply = request(&state, &cache, ok).await?;
+            assert!(
+                reply.starts_with("HTTP/1.1 200 OK\r\n"),
+                "R14-Sidecar-L1: valid framing {ok:?} must yield 200, got {reply:?}"
+            );
+        }
+
+        // [R14-Sidecar-L2] An oversized `HEAD /...` request line that fills the entire 4096-byte
+        // buffer BEFORE its first `\r\n` MUST still be recognized as HEAD and suppress its 431 body.
+        let mut oversized_head_line = b"HEAD /".to_vec();
+        oversized_head_line.resize(4096, b'a');
+        let head_line_431 = request(&state, &cache, &oversized_head_line).await?;
+        let (hl_hdrs, hl_body) = head_line_431.split_once("\r\n\r\n").unwrap();
+        assert!(hl_hdrs.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"));
+        assert!(
+            hl_body.is_empty(),
+            "R14-Sidecar-L2: oversized HEAD request line without CRLF must suppress 431 body, got {hl_body:?}"
+        );
+
+        // Non-HEAD prefix (e.g., `HEADX /...`) MUST NOT suppress its 431 body.
+        let mut oversized_headx_line = b"HEADX /".to_vec();
+        oversized_headx_line.resize(4096, b'a');
+        let headx_431 = request(&state, &cache, &oversized_headx_line).await?;
+        let (hx_hdrs, hx_body) = headx_431.split_once("\r\n\r\n").unwrap();
+        assert!(hx_hdrs.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"));
+        assert_eq!(hx_body, "{}");
 
         Ok(())
     }

@@ -344,6 +344,10 @@ impl RelayWindow {
         self.deferred_read_err.is_some()
     }
 
+    pub(super) fn saw_upstream_eof(&self) -> bool {
+        self.eof
+    }
+
     fn last_on_wire(&self) -> u64 {
         if !self.writer.bytes.is_empty()
             && self.writer.offset < self.writer.bytes.len()
@@ -470,7 +474,7 @@ impl RelayWindow {
                         ServerMsg::WsTurnPing {conn_id,turn_id,ping_id,at_ordinal,..}
                             if ws
                                 && (*conn_id,*turn_id)==(self.conn_id,self.turn_id)
-                                && *at_ordinal > self.consumed
+                                && *at_ordinal >= self.consumed
                                 && *at_ordinal > self.last_ping_ordinal
                                 && *at_ordinal <= self.last_on_wire()
                                 && self.ping_id.checked_add(1)==Some(*ping_id) =>
@@ -534,5 +538,135 @@ impl RelayWindow {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    #[tokio::test]
+    async fn r14_window_speculative_clean_eof_and_post_release_ws_turn_ping() -> Result<()> {
+        let options = VerifierConfig::production(false).link_options()?;
+        let rec = RawRecord {
+            typ: CONTENT_APPLICATION_DATA,
+            version: [3, 3],
+            payload: vec![0xab; 32],
+        };
+
+        // 1. [R14-Pr-M8] Speculative clean TCP EOF after a single record MUST set
+        //    `saw_upstream_eof() == true` while leaving `has_deferred_read_error() == false`.
+        let wire_one = rec.to_wire();
+        let mut pooled_eof = crate::protocol::tests::test_stream_upstream(41, wire_one.as_slice());
+        let (a1, b1) = tokio::io::duplex(4096);
+        let mut client1 = a1.compat();
+        let mut server1 = b1.compat();
+        let mut rw1 = RelayWindow::new(41, 1, 0, options);
+        let v1 = async {
+            let ClientMsg::ServerRecord { record_ordinal: 1, .. } =
+                recv_ctrl::<_, ClientMsg>(&mut server1).await?
+            else {
+                bail!("expected ServerRecord(1)");
+            };
+            let ClientMsg::ServerEof { after_ordinal: 1, .. } =
+                recv_ctrl::<_, ClientMsg>(&mut server1).await?
+            else {
+                bail!("expected ServerEof(1)");
+            };
+            send_ctrl(
+                &mut server1,
+                &ServerMsg::ResponseChunk {
+                    conn_id: 41,
+                    turn_id: 1,
+                    first_ordinal: 1,
+                    consumed_through: 1,
+                    plaintext: b"ok".to_vec(),
+                    is_complete: true,
+                    upstream_closed: false,
+                },
+            )
+            .await?;
+            let ClientMsg::EndTurnStream { last_sent_ordinal: 1, .. } =
+                recv_ctrl::<_, ClientMsg>(&mut server1).await?
+            else {
+                bail!("expected EndTurnStream(1)");
+            };
+            Ok::<(), anyhow::Error>(())
+        };
+        let r1 = async {
+            let msg = rw1.next(&mut client1, &mut pooled_eof, true).await?;
+            assert!(matches!(msg, ServerMsg::ResponseChunk { is_complete: true, .. }));
+            assert!(
+                rw1.saw_upstream_eof(),
+                "R14-Pr-M8: speculative clean TCP EOF MUST be exposed via saw_upstream_eof()"
+            );
+            assert!(!rw1.has_deferred_read_error());
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::try_join!(r1, v1)?;
+
+        // 2. [R14-Pr-M7] `WsTurnPing` arriving immediately AFTER `ResponseChunk` consumed
+        //    `at_ordinal == self.consumed` MUST be accepted once, while a duplicate for the same
+        //    ordinal or an older ordinal `< self.consumed` MUST still be rejected!
+        let wire_two = rec.to_wire().repeat(2);
+        let mut pooled_ping = crate::protocol::tests::test_stream_upstream(42, wire_two.as_slice());
+        let (a2, b2) = tokio::io::duplex(4096);
+        let mut client2 = a2.compat();
+        let mut server2 = b2.compat();
+        let mut rw2 = RelayWindow::new(42, 1, 0, options);
+        let v2 = async {
+            let _ = recv_ctrl::<_, ClientMsg>(&mut server2).await?;
+            send_ctrl(
+                &mut server2,
+                &ServerMsg::ResponseChunk {
+                    conn_id: 42,
+                    turn_id: 1,
+                    first_ordinal: 1,
+                    consumed_through: 1,
+                    plaintext: b"ping-bytes".to_vec(),
+                    is_complete: false,
+                    upstream_closed: false,
+                },
+            )
+            .await?;
+            send_ctrl(
+                &mut server2,
+                &ServerMsg::WsTurnPing {
+                    conn_id: 42,
+                    turn_id: 1,
+                    ping_id: 1,
+                    at_ordinal: 1,
+                    payload: b"p1".to_vec(),
+                },
+            )
+            .await?;
+            // Duplicate ping for ordinal 1 MUST be rejected!
+            send_ctrl(
+                &mut server2,
+                &ServerMsg::WsTurnPing {
+                    conn_id: 42,
+                    turn_id: 1,
+                    ping_id: 2,
+                    at_ordinal: 1,
+                    payload: b"p2".to_vec(),
+                },
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
+        };
+        let r2 = async {
+            let chunk = rw2.next(&mut client2, &mut pooled_ping, true).await?;
+            assert!(matches!(chunk, ServerMsg::ResponseChunk { consumed_through: 1, .. }));
+            let ping = rw2.next(&mut client2, &mut pooled_ping, true).await?;
+            assert!(matches!(ping, ServerMsg::WsTurnPing { ping_id: 1, at_ordinal: 1, .. }));
+            assert!(
+                rw2.next(&mut client2, &mut pooled_ping, true).await.is_err(),
+                "R14-Pr-M7: duplicate WsTurnPing ordinal MUST still be rejected"
+            );
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::try_join!(r2, v2)?;
+        Ok(())
     }
 }

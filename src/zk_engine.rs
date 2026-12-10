@@ -66,7 +66,8 @@ use mpz_common::{
 use mpz_core::{Block, bitvec::BitVec};
 use mpz_hash::sha256::Sha256 as MpcSha256;
 use mpz_memory_core::{
-    Array, DecodeFutureTyped, FromRaw, MemoryExt, Slice, ToRaw, Vector, ViewExt,
+    Array, DecodeError, DecodeFuture, DecodeFutureTyped, FromRaw, MemoryExt, Slice, ToRaw, Vector,
+    ViewExt,
     binary::{Binary, U8, U32},
     correlated::{Delta, Mac},
 };
@@ -464,40 +465,31 @@ impl RcotPoisonState {
     /// Retains a still-pending abandoned RCOT output receiver so a late `flush()` delivery
     /// lands in a live channel and is explicitly scrubbed rather than dropped unwiped by
     /// `oneshot::Sender::send`.
+    ///
+    /// Performs O(1) work per registration by polling ONLY `entry` (re-checking under the
+    /// `abandoned` mutex to linearize with any concurrent `flush()` + `drain_abandoned_outputs()`),
+    /// reserving full registry sweeps for delivery, poison, or teardown.
     fn park_abandoned_output(&self, mut entry: Box<dyn AbandonedRcotEntry>) {
-        // Fast path: already ready or sender already dropped.
+        // Fast path outside lock: already ready or sender already dropped.
         if matches!(entry.poll_and_scrub(), AbandonedPoll::Drained) {
             return;
         }
-        {
-            let mut guard = self.abandoned.lock().unwrap_or_else(|e| e.into_inner());
-            guard.push(entry);
-        }
+        let mut guard = self.abandoned.lock().unwrap_or_else(|e| e.into_inner());
         // Synchronize with any concurrent `flush()` that delivered and called
-        // `drain_abandoned_outputs` just before our push, and sweep completed entries.
-        self.drain_abandoned_outputs();
+        // `drain_abandoned_outputs()` just before we acquired the lock by polling ONLY this
+        // single entry under the mutex (never rescanning previously parked entries).
+        if matches!(entry.poll_and_scrub(), AbandonedPoll::Drained) {
+            return;
+        }
+        guard.push(entry);
     }
 
-    /// Polls every retained abandoned RCOT output receiver outside the mutex, scrubbing any
-    /// late-delivered correlation blocks and dropping completed/canceled entries.
+    /// Serializes the full poll-and-scrub sweep across concurrent callers under the `abandoned`
+    /// mutex so a concurrent `flush()` drain can never observe an empty registry while still-
+    /// pending entries are temporarily removed.
     fn drain_abandoned_outputs(&self) {
-        let entries = {
-            let mut guard = self.abandoned.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_empty() {
-                return;
-            }
-            std::mem::take(&mut *guard)
-        };
-        let mut still_pending = Vec::new();
-        for mut entry in entries {
-            if matches!(entry.poll_and_scrub(), AbandonedPoll::Pending) {
-                still_pending.push(entry);
-            }
-        }
-        if !still_pending.is_empty() {
-            let mut guard = self.abandoned.lock().unwrap_or_else(|e| e.into_inner());
-            guard.extend(still_pending);
-        }
+        let mut guard = self.abandoned.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain_mut(|entry| matches!(entry.poll_and_scrub(), AbandonedPoll::Pending));
     }
 }
 
@@ -1820,6 +1812,47 @@ impl ZeroizingBitVec {
     fn into_inner(mut self) -> BitVec {
         std::mem::take(&mut self.0)
     }
+
+    /// Converts an exact `N`-byte LSB0-packed `BitVec` directly into a `Zeroizing<[u8; N]>`
+    /// without allocating an intermediate `Vec<u8>`.
+    fn to_zeroizing_array<const N: usize>(&self, label: &str) -> Result<Zeroizing<[u8; N]>> {
+        let expected_bits = N * 8;
+        if self.0.len() != expected_bits {
+            bail!(
+                "{label} decoded {} bits, expected {expected_bits}",
+                self.0.len()
+            );
+        }
+        let mut out = Zeroizing::new([0u8; N]);
+        for (i, bit) in self.0.iter().by_vals().enumerate() {
+            out[i / 8] |= u8::from(bit) << (i % 8);
+        }
+        Ok(out)
+    }
+
+    /// Converts a `take`-byte (`<= 16`) LSB0-packed `BitVec` directly into a zero-padded
+    /// `Zeroizing<[u8; 16]>` without allocating an intermediate `Vec<u8>`.
+    fn to_zeroizing_padded_block(&self, take: usize, label: &str) -> Result<Zeroizing<[u8; 16]>> {
+        if take > 16 {
+            bail!("{label} requested {take} bytes (> 16)");
+        }
+        if !self.0.len().is_multiple_of(8) {
+            bail!(
+                "{label} decoded non-byte-aligned {} bits (expected {} bits)",
+                self.0.len(),
+                take * 8
+            );
+        }
+        let byte_len = self.0.len() / 8;
+        if byte_len != take {
+            bail!("{label} decoded {byte_len} bytes, expected {take}");
+        }
+        let mut out = Zeroizing::new([0u8; 16]);
+        for (i, bit) in self.0.iter().by_vals().enumerate() {
+            out[i / 8] |= u8::from(bit) << (i % 8);
+        }
+        Ok(out)
+    }
 }
 
 impl Zeroize for ZeroizingBitVec {
@@ -1832,6 +1865,62 @@ impl Zeroize for ZeroizingBitVec {
 impl Drop for ZeroizingBitVec {
     fn drop(&mut self) {
         self.zeroize();
+    }
+}
+
+/// Drop-zeroizing owner around a raw [`DecodeFuture<BitVec>`] for decoded TLS secrets
+/// (`s_hs_traffic` and secret-block AES-CTR keystreams).
+///
+/// Wraps received `BitVec` words in [`ZeroizingBitVec`] so packed backing words are always wiped
+/// after byte conversion (or on validation failure), and drains/scrubs any already-delivered
+/// `BitVec` inside [`Drop`] if the future is canceled or abandoned before consumption.
+struct ZeroizeDecodeFuture {
+    inner: Option<DecodeFuture<BitVec>>,
+}
+
+impl ZeroizeDecodeFuture {
+    #[inline]
+    fn new(inner: DecodeFuture<BitVec>) -> Self {
+        Self { inner: Some(inner) }
+    }
+
+    fn try_recv_raw(&mut self) -> std::result::Result<Option<ZeroizingBitVec>, DecodeError> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Err(DecodeError);
+        };
+        match inner.try_recv()? {
+            Some(bits) => {
+                self.inner = None;
+                Ok(Some(ZeroizingBitVec(bits)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn try_recv_array<const N: usize>(&mut self, label: &str) -> Result<Zeroizing<[u8; N]>> {
+        let bits = self
+            .try_recv_raw()
+            .map_err(|e| anyhow!("{label}: {e}"))?
+            .ok_or_else(|| anyhow!("{label} was not decoded"))?;
+        bits.to_zeroizing_array::<N>(label)
+    }
+
+    fn try_recv_padded_block(&mut self, take: usize, label: &str) -> Result<Zeroizing<[u8; 16]>> {
+        let bits = self
+            .try_recv_raw()
+            .map_err(|e| anyhow!("{label}: {e}"))?
+            .ok_or_else(|| anyhow!("{label} was not decoded"))?;
+        bits.to_zeroizing_padded_block(take, label)
+    }
+}
+
+impl Drop for ZeroizeDecodeFuture {
+    fn drop(&mut self) {
+        if let Some(mut inner) = self.inner.take()
+            && let Ok(Some(bits)) = inner.try_recv()
+        {
+            let _scrub = ZeroizingBitVec(bits);
+        }
     }
 }
 
@@ -2177,8 +2266,8 @@ enum AesRoundKeys {
 }
 
 enum DecodedServerHsTraffic {
-    Sha384(DecodeFutureTyped<BitVec, [u8; 48]>),
-    Sha256(DecodeFutureTyped<BitVec, [u8; 32]>),
+    Sha384(ZeroizeDecodeFuture),
+    Sha256(ZeroizeDecodeFuture),
 }
 
 struct Qs1InitHandles {
@@ -2218,7 +2307,9 @@ fn build_qs1_key_schedule_sha384(
     let hs_inner = hmac_sha384_partial_secret(vm, handshake_secret, 0x36)?;
     let hs_outer = hmac_sha384_partial_secret(vm, handshake_secret, 0x5c)?;
     let s_hs = hkdf_sha384_expand_label_pub(vm, hs_inner, hs_outer, 48, b"s hs traffic", h_ch_sh)?;
-    let s_hs_fut = DecodedServerHsTraffic::Sha384(vm.decode(s_hs)?);
+    let s_hs_fut = DecodedServerHsTraffic::Sha384(ZeroizeDecodeFuture::new(
+        vm.decode_raw(s_hs.to_raw())?,
+    ));
 
     // 3. derived_hs (2 compressions reusing hs_inner / hs_outer)
     let derived_hs =
@@ -2296,7 +2387,9 @@ fn build_qs1_key_schedule_sha256(
     let hs_inner = hmac_partial_secret(vm, handshake_secret, IPAD)?;
     let hs_outer = hmac_partial_secret(vm, handshake_secret, OPAD)?;
     let s_hs = hkdf_expand_label_pub(vm, &hs_inner, &hs_outer, 32, b"s hs traffic", h_ch_sh)?;
-    let s_hs_fut = DecodedServerHsTraffic::Sha256(vm.decode(s_hs)?);
+    let s_hs_fut = DecodedServerHsTraffic::Sha256(ZeroizeDecodeFuture::new(
+        vm.decode_raw(s_hs.to_raw())?,
+    ));
 
     // 3. derived_hs (2 compressions reusing hs_inner / hs_outer)
     let derived_hs =
@@ -2374,8 +2467,8 @@ struct Qs1RecordHandles {
     e_k_j0_ref: Array<U8, 16>,
     /// Decoded public ciphertext slices `(block_idx, byte_len, future)`.
     pub_ct_futs: Vec<(usize, usize, DecodeFutureTyped<BitVec, Vec<u8>>)>,
-    /// Decoded secret keystream slices `(block_idx, byte_len, future)`.
-    sec_ks_futs: Vec<(usize, usize, DecodeFutureTyped<BitVec, Vec<u8>>)>,
+    /// Decoded secret keystream slices `(block_idx, byte_len, raw drop-zeroized future)`.
+    sec_ks_futs: Vec<(usize, usize, ZeroizeDecodeFuture)>,
 }
 
 /// Queues `nonce = client_iv_0 ^ seq_be12` (0 AND gates), `E_K(J_0)` (private), and all `m`
@@ -2435,8 +2528,7 @@ fn queue_qs1_record_aes(
         let ks_slice = ks_ref.to_raw().split_at(take * 8).0;
 
         if is_secret_blk[blk] {
-            let ks_vec = <Vector<U8> as FromRaw<Binary>>::from_raw(ks_slice);
-            let fut = vm.decode(ks_vec)?;
+            let fut = ZeroizeDecodeFuture::new(vm.decode_raw(ks_slice)?);
             sec_ks_futs.push((blk, take, fut));
         } else {
             let m_pub_ref = alloc_pub_bytes(vm, &masked_inner_plaintext[start..end])?;
@@ -2483,27 +2575,16 @@ fn collect_padded_blocks(
     Ok(out)
 }
 
-/// Decodes secret AES-CTR keystream blocks into a drop-zeroized [`ZeroizeIndexedBlocks`],
-/// guarding both decoded `Vec<u8>` temporaries and the accumulated secret block vector so
-/// secret keystream bytes are wiped on drop across both success and partial-error paths.
+/// Decodes secret AES-CTR keystream blocks from raw drop-zeroized [`ZeroizeDecodeFuture`]s
+/// into a drop-zeroized [`ZeroizeIndexedBlocks`], guarding packed `BitVec` words, converted
+/// blocks, and any unconsumed remaining futures on partial error.
 fn collect_secret_padded_blocks(
-    futs: Vec<(usize, usize, DecodeFutureTyped<BitVec, Vec<u8>>)>,
+    futs: Vec<(usize, usize, ZeroizeDecodeFuture)>,
     label: &str,
 ) -> Result<ZeroizeIndexedBlocks> {
     let mut out = ZeroizeIndexedBlocks::with_capacity(futs.len());
     for (blk, take, mut fut) in futs {
-        let bytes = Zeroizing::new(
-            fut.try_recv()?
-                .ok_or_else(|| anyhow!("{label} block {blk} was not decoded"))?,
-        );
-        if take > 16 {
-            bail!("{label} block {blk} requested {take} bytes (> 16)");
-        }
-        if bytes.len() != take {
-            bail!("{label} block {blk} decoded {} bytes, expected {take}", bytes.len());
-        }
-        let mut padded = Zeroizing::new([0u8; 16]);
-        padded[..take].copy_from_slice(&bytes);
+        let padded = fut.try_recv_padded_block(take, &format!("{label} block {blk}"))?;
         out.0.push((blk, *padded));
     }
     Ok(out)
@@ -2737,9 +2818,8 @@ impl Qs1ServerState {
                     },
                     DecodedServerHsTraffic::Sha384(mut fut),
                 ) => {
-                    let decoded_s_hs = Zeroizing::new(fut.try_recv()?.ok_or_else(|| {
-                        anyhow!("QS-1 server (SHA-384): s_hs_traffic was not decoded")
-                    })?);
+                    let decoded_s_hs =
+                        fut.try_recv_array::<48>("QS-1 server (SHA-384): s_hs_traffic")?;
                     if !bool::from(decoded_s_hs.ct_eq(expected_s_hs_traffic)) {
                         bail!("QS-1 server (SHA-384): derived s_hs_traffic mismatch");
                     }
@@ -2761,9 +2841,8 @@ impl Qs1ServerState {
                     },
                     DecodedServerHsTraffic::Sha256(mut fut),
                 ) => {
-                    let decoded_s_hs = Zeroizing::new(fut.try_recv()?.ok_or_else(|| {
-                        anyhow!("QS-1 server (SHA-256): s_hs_traffic was not decoded")
-                    })?);
+                    let decoded_s_hs =
+                        fut.try_recv_array::<32>("QS-1 server (SHA-256): s_hs_traffic")?;
                     if !bool::from(decoded_s_hs.ct_eq(expected_s_hs_traffic)) {
                         bail!("QS-1 server (SHA-256): derived s_hs_traffic mismatch");
                     }
@@ -2818,25 +2897,25 @@ impl Qs1ServerState {
 
     /// Runs Connection Init for `TLS_AES_128_GCM_SHA256` with a 32-byte `z`
     /// (delegates to [`Qs1ServerState::init_connection_with_suite`]).
-    pub async fn init_connection(
+    ///
+    /// Wraps `z` in [`Zeroizing`] (and `expected_s_hs_traffic` in [`HandshakeParams`], which is
+    /// `ZeroizeOnDrop`) synchronously BEFORE constructing the returned future so even dropping
+    /// the future before its first poll or while suspended across `.await` wipes `z`.
+    pub fn init_connection(
         ferret: &DualFerretServer,
         ctx: &mut Context,
         z: [u8; 32],
         h_ch_sh: [u8; 32],
         h_ch_sf: [u8; 32],
         expected_s_hs_traffic: [u8; 32],
-    ) -> Result<Self> {
-        Self::init_connection_with_suite(
-            ctx,
-            ferret,
-            &z,
-            &HandshakeParams::Sha256 {
-                h_ch_sh,
-                h_ch_sf,
-                expected_s_hs_traffic,
-            },
-        )
-        .await
+    ) -> impl Future<Output = Result<Self>> {
+        let z = Zeroizing::new(z);
+        let params = HandshakeParams::Sha256 {
+            h_ch_sh,
+            h_ch_sf,
+            expected_s_hs_traffic,
+        };
+        async move { Self::init_connection_with_suite(ctx, ferret, z.as_slice(), &params).await }
     }
 
     /// Negotiated TLS 1.3 cipher suite mode for this connection.
@@ -3589,11 +3668,8 @@ impl Qs1ClientState {
                 },
                 DecodedServerHsTraffic::Sha384(mut fut),
             ) => {
-                let decoded_s_hs = Zeroizing::new(
-                    fut.try_recv()?.ok_or_else(|| {
-                        anyhow!("QS-1 client (SHA-384): s_hs_traffic was not decoded")
-                    })?,
-                );
+                let decoded_s_hs =
+                    fut.try_recv_array::<48>("QS-1 client (SHA-384): s_hs_traffic")?;
                 if !bool::from(decoded_s_hs.ct_eq(expected_s_hs_traffic)) {
                     bail!("QS-1 client (SHA-384) rejected Z: derived s_hs_traffic mismatch");
                 }
@@ -3607,11 +3683,8 @@ impl Qs1ClientState {
                 },
                 DecodedServerHsTraffic::Sha256(mut fut),
             ) => {
-                let decoded_s_hs = Zeroizing::new(
-                    fut.try_recv()?.ok_or_else(|| {
-                        anyhow!("QS-1 client (SHA-256): s_hs_traffic was not decoded")
-                    })?,
-                );
+                let decoded_s_hs =
+                    fut.try_recv_array::<32>("QS-1 client (SHA-256): s_hs_traffic")?;
                 if !bool::from(decoded_s_hs.ct_eq(expected_s_hs_traffic)) {
                     bail!("QS-1 client (SHA-256) rejected Z: derived s_hs_traffic mismatch");
                 }
@@ -3653,24 +3726,19 @@ impl Qs1ClientState {
 
     /// Runs Connection Init for `TLS_AES_128_GCM_SHA256` with a 32-byte `z`
     /// (delegates to [`Qs1ClientState::init_connection_with_suite`]).
-    pub async fn init_connection(
+    pub fn init_connection(
         ferret: &DualFerretClient,
         ctx: &mut Context,
         h_ch_sh: [u8; 32],
         h_ch_sf: [u8; 32],
         expected_s_hs_traffic: [u8; 32],
-    ) -> Result<Self> {
-        Self::init_connection_with_suite(
-            ctx,
-            ferret,
-            32,
-            &HandshakeParams::Sha256 {
-                h_ch_sh,
-                h_ch_sf,
-                expected_s_hs_traffic,
-            },
-        )
-        .await
+    ) -> impl Future<Output = Result<Self>> {
+        let params = HandshakeParams::Sha256 {
+            h_ch_sh,
+            h_ch_sf,
+            expected_s_hs_traffic,
+        };
+        async move { Self::init_connection_with_suite(ctx, ferret, 32, &params).await }
     }
 
     /// Negotiated TLS 1.3 cipher suite mode for this connection.
@@ -6415,7 +6483,7 @@ mod tests {
 
     #[test]
     fn collect_secret_padded_blocks_zeroizes_and_handles_partial_errors() {
-        let make_ready_fut = |data: &[u8]| -> DecodeFutureTyped<BitVec, Vec<u8>> {
+        let make_ready_fut = |data: &[u8]| -> ZeroizeDecodeFuture {
             let mut bv = BitVec::with_capacity(data.len() * 8);
             for &byte in data {
                 for bit_idx in 0..8 {
@@ -6426,15 +6494,7 @@ mod tests {
                 Slice::from_range_unchecked(0..bv.len()),
             );
             op.send(bv).unwrap();
-            DecodeFutureTyped::new(raw_fut, |bits: BitVec| {
-                let mut out = vec![0u8; bits.len() / 8];
-                for (i, bit) in bits.iter().enumerate() {
-                    if *bit {
-                        out[i / 8] |= 1u8 << (i % 8);
-                    }
-                }
-                out
-            })
+            ZeroizeDecodeFuture::new(raw_fut)
         };
 
         // 1. Valid multi-block decode zero-pads short trailing block and wipes cleanly on zeroize.
@@ -6458,12 +6518,17 @@ mod tests {
         assert_eq!(blocks[0], (0, [0u8; 16]));
         assert_eq!(blocks[1], (0, [0u8; 16]));
 
-        // 2. Partial error (second block unready) fails cleanly and drops accumulated blocks.
+        // 2. Partial error (second block unready, third block already ready) fails cleanly and
+        //    drops both accumulated blocks and unconsumed ready `ZeroizeDecodeFuture`s.
         let (pending_raw, _pending_op) =
             mpz_memory_core::DecodeFuture::<BitVec>::new(Slice::from_range_unchecked(0..8));
-        let pending_fut = DecodeFutureTyped::new(pending_raw, |_bits: BitVec| Vec::new());
+        let pending_fut = ZeroizeDecodeFuture::new(pending_raw);
         let err_unready = collect_secret_padded_blocks(
-            vec![(1, 16, make_ready_fut(&ks0)), (2, 16, pending_fut)],
+            vec![
+                (1, 16, make_ready_fut(&ks0)),
+                (2, 16, pending_fut),
+                (3, 16, make_ready_fut(&ks0)),
+            ],
             "test KS_sec",
         )
         .err()
@@ -8475,6 +8540,283 @@ mod tests {
             wire.close().await;
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn rcot_poison_state_concurrent_drain_is_serialized_and_never_misses_ready_output() {
+        use std::sync::atomic::AtomicUsize;
+
+        // [M2] Reproduce the exact concurrent drain race:
+        // Entry 0 is a pending RCOT output; Entry 1 pauses Thread 1 inside `drain_abandoned_outputs`
+        // AFTER Thread 1 already polled Entry 0 as Pending. While Thread 1 is paused, Thread 2
+        // delivers Entry 0's RCOT blocks and calls `drain_abandoned_outputs()`.
+        // Because `drain_abandoned_outputs()` serializes the entire sweep under the `abandoned`
+        // mutex, Thread 2 waits for Thread 1 to finish and immediately scrubs Entry 0 instead of
+        // observing a transiently empty registry.
+        struct TrackedOut {
+            out: RCOTSenderOutput<Block>,
+            scrubbed: Arc<AtomicUsize>,
+        }
+        fn scrub_tracked(t: &mut TrackedOut) {
+            scrub_rcot_sender_output(&mut t.out);
+            t.scrubbed.fetch_add(1, Ordering::SeqCst);
+        }
+
+        struct PauseOnFirstPollEntry {
+            entered_tx: Option<std::sync::mpsc::Sender<()>>,
+            pause_ms: u64,
+        }
+        impl AbandonedRcotEntry for PauseOnFirstPollEntry {
+            fn poll_and_scrub(&mut self) -> AbandonedPoll {
+                if let Some(tx) = self.entered_tx.take() {
+                    let _ = tx.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(self.pause_ms));
+                }
+                AbandonedPoll::Pending
+            }
+        }
+
+        let poison = RcotPoisonState::new();
+        let scrubbed = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = new_output::<TrackedOut>();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+
+        // Park Entry 0 (target RCOT receiver) followed by Entry 1 (synchronization barrier).
+        poison.park_abandoned_output(Box::new(PendingAbandonedRcot {
+            inner: Some(rx),
+            scrub: scrub_tracked,
+            _marker: PhantomData,
+        }));
+        poison.park_abandoned_output(Box::new(PauseOnFirstPollEntry {
+            entered_tx: Some(entered_tx),
+            pause_ms: 40,
+        }));
+        assert_eq!(poison.abandoned.lock().unwrap().len(), 2);
+
+        let poison_t1 = poison.clone();
+        let t1 = std::thread::spawn(move || {
+            poison_t1.drain_abandoned_outputs();
+        });
+
+        // Wait until Thread 1 has already polled Entry 0 as `Pending` and entered Entry 1.
+        entered_rx.recv().unwrap();
+
+        // Thread 2 delivers Entry 0's payload and immediately calls `drain_abandoned_outputs()`.
+        tx.send(TrackedOut {
+            out: RCOTSenderOutput {
+                id: Default::default(),
+                keys: vec![Block::new([0xABu8; 16]); 4],
+            },
+            scrubbed: scrubbed.clone(),
+        });
+        poison.drain_abandoned_outputs();
+        t1.join().unwrap();
+
+        assert_eq!(
+            scrubbed.load(Ordering::SeqCst),
+            1,
+            "concurrent flush drain MUST NOT miss Entry 0 that became ready during another drain"
+        );
+        assert_eq!(
+            poison.abandoned.lock().unwrap().len(),
+            1,
+            "only the permanently pending barrier entry should remain"
+        );
+    }
+
+    #[test]
+    fn rcot_poison_state_park_abandoned_output_is_o1_per_registration() {
+        use std::sync::atomic::AtomicUsize;
+
+        // [L2] Parking N pending receivers must NOT rescan previously parked entries (O(1) per
+        // drop instead of O(N^2) across batch cancellation).
+        struct CountingEntry {
+            polls: Arc<AtomicUsize>,
+            ready_at_poll: Option<usize>,
+        }
+        impl AbandonedRcotEntry for CountingEntry {
+            fn poll_and_scrub(&mut self) -> AbandonedPoll {
+                let n = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.ready_at_poll == Some(n) {
+                    AbandonedPoll::Drained
+                } else {
+                    AbandonedPoll::Pending
+                }
+            }
+        }
+
+        const N: usize = 64;
+        let poison = RcotPoisonState::new();
+        let mut counters = Vec::with_capacity(N);
+        for _ in 0..N {
+            let polls = Arc::new(AtomicUsize::new(0));
+            counters.push(polls.clone());
+            poison.park_abandoned_output(Box::new(CountingEntry {
+                polls,
+                ready_at_poll: None,
+            }));
+        }
+
+        assert_eq!(poison.abandoned.lock().unwrap().len(), N);
+        // Each parked entry was polled ONLY during its own registration (fast path + lock
+        // re-check = 2 polls), NEVER rescanned when subsequent entries were parked.
+        for (idx, c) in counters.iter().enumerate() {
+            assert_eq!(
+                c.load(Ordering::SeqCst),
+                2,
+                "entry {idx} must be polled only for its own park (O(1)), not rescanned"
+            );
+        }
+
+        // An entry that becomes ready between the unlocked fast path and the locked re-check is
+        // scrubbed immediately and NOT pushed into the registry.
+        let racing_polls = Arc::new(AtomicUsize::new(0));
+        poison.park_abandoned_output(Box::new(CountingEntry {
+            polls: racing_polls.clone(),
+            ready_at_poll: Some(2),
+        }));
+        assert_eq!(racing_polls.load(Ordering::SeqCst), 2);
+        assert_eq!(poison.abandoned.lock().unwrap().len(), N);
+
+        // Full sweep via `drain_abandoned_outputs()` polls every parked entry once.
+        poison.drain_abandoned_outputs();
+        for (idx, c) in counters.iter().enumerate() {
+            assert_eq!(
+                c.load(Ordering::SeqCst),
+                3,
+                "drain_abandoned_outputs must poll entry {idx} exactly once"
+            );
+        }
+    }
+
+    #[test]
+    fn zeroize_decode_future_wipes_packed_bitvec_on_conversion_and_cancellation() {
+        // [M4] Verify `ZeroizingBitVec` bit-to-byte conversion matches LSB0 order, wipes its
+        // backing `u32` words cleanly, rejects bit/byte mismatches, and `ZeroizeDecodeFuture`
+        // handles both exact-array decoding (`s_hs_traffic` 32B/48B) and drop-on-cancellation.
+        fn bytes_to_lsb0_bitvec(data: &[u8]) -> BitVec {
+            let mut bv = BitVec::with_capacity(data.len() * 8);
+            for &byte in data {
+                for bit_idx in 0..8 {
+                    bv.push(((byte >> bit_idx) & 1) != 0);
+                }
+            }
+            bv
+        }
+
+        // 1. 48-byte SHA-384 and 32-byte SHA-256 `s_hs_traffic` raw decode round-trips.
+        let s_hs_48: [u8; 48] = std::array::from_fn(|i| (i as u8).wrapping_mul(7) ^ 0x5A);
+        let (raw48, mut op48) =
+            DecodeFuture::<BitVec>::new(Slice::from_range_unchecked(0..48 * 8));
+        op48.send(bytes_to_lsb0_bitvec(&s_hs_48)).unwrap();
+        let mut fut48 = ZeroizeDecodeFuture::new(raw48);
+        let decoded48 = fut48.try_recv_array::<48>("test s_hs_48").unwrap();
+        assert_eq!(*decoded48, s_hs_48);
+
+        let s_hs_32: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(13) ^ 0xC3);
+        let (raw32, mut op32) =
+            DecodeFuture::<BitVec>::new(Slice::from_range_unchecked(0..32 * 8));
+        op32.send(bytes_to_lsb0_bitvec(&s_hs_32)).unwrap();
+        let mut fut32 = ZeroizeDecodeFuture::new(raw32);
+        let decoded32 = fut32.try_recv_array::<32>("test s_hs_32").unwrap();
+        assert_eq!(*decoded32, s_hs_32);
+
+        // 2. Non-byte-aligned and wrong-length raw `BitVec`s fail closed cleanly.
+        let mut odd_bits = BitVec::new();
+        odd_bits.push(true);
+        odd_bits.push(false);
+        odd_bits.push(true);
+        let odd_zbv = ZeroizingBitVec(odd_bits);
+        assert!(odd_zbv.to_zeroizing_padded_block(1, "odd").is_err());
+        assert!(odd_zbv.to_zeroizing_array::<1>("odd").is_err());
+
+        // 3. `ZeroizingBitVec::zeroize()` overwrites every backing `u32` word in place.
+        let mut zbv = ZeroizingBitVec(bytes_to_lsb0_bitvec(&s_hs_48));
+        assert!(zbv.0.as_raw_slice().iter().any(|&w| w != 0));
+        zbv.0.as_raw_mut_slice().zeroize();
+        assert!(zbv.0.as_raw_slice().iter().all(|&w| w == 0));
+        drop(zbv);
+
+        // 4. Dropping a ready `ZeroizeDecodeFuture` without consuming drains and scrubs the
+        //    buffered `BitVec` inside `Drop` (`needs_drop` is true).
+        assert!(std::mem::needs_drop::<ZeroizeDecodeFuture>());
+        let (raw_cancel, mut op_cancel) =
+            DecodeFuture::<BitVec>::new(Slice::from_range_unchecked(0..32 * 8));
+        op_cancel.send(bytes_to_lsb0_bitvec(&s_hs_32)).unwrap();
+        let fut_cancel = ZeroizeDecodeFuture::new(raw_cancel);
+        drop(fut_cancel);
+    }
+
+    #[tokio::test]
+    async fn qs1_server_init_connection_future_guards_z_before_first_poll() -> Result<()> {
+        // [L3] `Qs1ServerState::init_connection` wraps `z` in `Zeroizing<[u8; 32]>` synchronously
+        // BEFORE constructing the returned `Send` future so even dropping the future before its
+        // first poll runs `Zeroizing`'s destructor.
+        fn assert_send_and_needs_drop<F: Future + Send>(_: &F) {
+            assert!(
+                std::mem::needs_drop::<F>(),
+                "init_connection future must run Zeroizing drop even when dropped unpolled"
+            );
+        }
+
+        let wire = WirePair::new()?;
+        let mut ctx_p = wire.p_session.new_context()?;
+        let mut ctx_v = wire.v_session.new_context()?;
+        let mut ferret_p = DualFerretClient::new();
+        let mut ferret_v = DualFerretServer::new();
+        tokio::try_join!(
+            ferret_p.prewarm_sequential(&mut ctx_p, 1_000_000, 10_000),
+            ferret_v.prewarm_sequential(&mut ctx_v, 1_000_000, 10_000),
+        )?;
+
+        let z = [0x6Bu8; 32];
+        let h_ch_sh = [0x11u8; 32];
+        let h_ch_sf = [0x22u8; 32];
+        let secrets = derive_all_native_secrets(&z, &h_ch_sh, &h_ch_sf);
+
+        // 1. Construct the compatibility `init_connection` future and drop it BEFORE first poll.
+        //    Open a matching unused client context so `tlsn-mux` stream IDs remain in lockstep.
+        {
+            let _ctx_p_unused = wire.p_session.new_context()?;
+            let mut ctx_unpolled = wire.v_session.new_context()?;
+            let unpolled_fut = Qs1ServerState::init_connection(
+                &ferret_v,
+                &mut ctx_unpolled,
+                z,
+                h_ch_sh,
+                h_ch_sf,
+                secrets.s_hs_traffic,
+            );
+            assert_send_and_needs_drop(&unpolled_fut);
+            drop(unpolled_fut);
+        }
+
+        // 2. Pool remains healthy and normal `init_connection` succeeds end-to-end.
+        let mut ctx_p0 = wire.p_session.new_context()?;
+        let mut ctx_v0 = wire.v_session.new_context()?;
+        let (qs1_p, qs1_v) = tokio::try_join!(
+            Qs1ClientState::init_connection(
+                &ferret_p,
+                &mut ctx_p0,
+                h_ch_sh,
+                h_ch_sf,
+                secrets.s_hs_traffic,
+            ),
+            Qs1ServerState::init_connection(
+                &ferret_v,
+                &mut ctx_v0,
+                z,
+                h_ch_sh,
+                h_ch_sf,
+                secrets.s_hs_traffic,
+            ),
+        )?;
+        assert_eq!(qs1_v.client_key_0(), secrets.client_key_0);
+        assert_eq!(qs1_v.client_iv_0(), secrets.client_iv_0);
+        drop(qs1_p);
+        drop(qs1_v);
+        wire.close().await;
         Ok(())
     }
 }

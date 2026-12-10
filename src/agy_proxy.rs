@@ -77,7 +77,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::http::{
     HttpRequestReadError, HttpResponseStreamTracker, is_http_tchar, parse_http_request_head_only,
-    read_http_head_into_with_timeout, read_http_request_body_after_head,
+    read_http_head_into_with_timeout, read_http_request_body_after_head_with_trailer_hook,
 };
 use crate::sandbox::{PiiGuard, PiiMode};
 
@@ -1980,34 +1980,79 @@ async fn handle_client(
 ) -> Result<()> {
     let _ = client_tcp.set_nodelay(true);
 
+    let mut partial_connect = Zeroizing::new(Vec::with_capacity(MAX_CONNECT_HEADER_BYTES));
     let (header_bytes, leftover) =
-        match read_connect_header(&mut client_tcp, &mut shutdown_rx).await {
+        match read_connect_header_into(&mut client_tcp, &mut partial_connect, &mut shutdown_rx)
+            .await
+        {
             Ok(pair) => pair,
-            Err(ConnectHeaderReadError::EmptyEof | ConnectHeaderReadError::Shutdown) => {
+            Err(ConnectHeaderReadError::EmptyEof) => {
+                return Ok(());
+            }
+            Err(ConnectHeaderReadError::Shutdown) => {
+                if !partial_connect.is_empty() {
+                    let _ = record_credential_head(&state, &partial_connect, false);
+                }
+                partial_connect.zeroize();
+                partial_connect.clear();
                 return Ok(());
             }
             Err(ConnectHeaderReadError::TooLarge) => {
+                let _ = record_credential_head(&state, &[], false);
+                partial_connect.zeroize();
+                partial_connect.clear();
                 write_error_and_close(&mut client_tcp, HttpError::HeaderFieldsTooLarge).await;
                 return Ok(());
             }
             Err(ConnectHeaderReadError::Truncated) => {
+                let _ = record_credential_head(&state, &partial_connect, false);
+                partial_connect.zeroize();
+                partial_connect.clear();
                 write_error_and_close(&mut client_tcp, HttpError::BadRequest).await;
                 return Ok(());
             }
             Err(ConnectHeaderReadError::Timeout) => {
+                if !partial_connect.is_empty() {
+                    let _ = record_credential_head(&state, &partial_connect, false);
+                }
+                partial_connect.zeroize();
+                partial_connect.clear();
                 write_error_and_close(&mut client_tcp, HttpError::RequestTimeout).await;
                 return Ok(());
             }
-            Err(ConnectHeaderReadError::Io(err)) => return Err(err.into()),
+            Err(ConnectHeaderReadError::Io(err)) => {
+                if !partial_connect.is_empty() {
+                    let _ = record_credential_head(&state, &partial_connect, false);
+                }
+                partial_connect.zeroize();
+                partial_connect.clear();
+                return Err(err.into());
+            }
         };
+
+    // [R14-Proxy-M2] Record outer HTTP CONNECT request head credentials (e.g.
+    // `Proxy-Authorization`) BEFORE parsing `parse_connect_request` or acknowledging the tunnel;
+    // fail closed (403 Forbidden) if credential recording fails.
+    if record_credential_head(&state, &header_bytes, false).is_err() {
+        warn!(
+            %peer_addr,
+            reason = "credential_head_record_failed",
+            "AGY loopback proxy rejected HTTP CONNECT request: credential capture failed (fail-closed 403)"
+        );
+        drop(header_bytes);
+        write_error_and_close(&mut client_tcp, HttpError::Forbidden).await;
+        return Ok(());
+    }
 
     let req = match parse_connect_request(&header_bytes) {
         Ok(req) => req,
         Err(http_err) => {
+            drop(header_bytes);
             write_error_and_close(&mut client_tcp, http_err).await;
             return Ok(());
         }
     };
+    drop(header_bytes);
 
     // Route 1: Target model host on port 443 -> terminate ONLY local 127.0.0.1 TLS hop and
     // route HTTP/1.1 requests per RPC path:
@@ -2333,6 +2378,23 @@ fn request_has_upgrade(raw_head: &[u8]) -> bool {
         }
         if let Some((name, _)) = line.split_once(':')
             && name.eq_ignore_ascii_case("upgrade")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn raw_head_has_transfer_encoding(raw_head: &[u8]) -> bool {
+    let Ok(head) = std::str::from_utf8(raw_head) else {
+        return false;
+    };
+    for line in head.split("\r\n").skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, _)) = line.split_once(':')
+            && trim_http_ows(name).eq_ignore_ascii_case("transfer-encoding")
         {
             return true;
         }
@@ -2919,24 +2981,49 @@ where
             break;
         }
 
+        let is_chunked_request = raw_head_has_transfer_encoding(&raw_head_only);
+        let mut trailer_record_failed = false;
         let read_res = tokio::select! {
             biased;
             () = wait_for_shutdown(shutdown_rx) => {
+                // [R14-HTTP-H1] If shutdown interrupts an in-flight chunked request whose trailer
+                // section has not yet completed, notify incomplete capture fail-closed.
+                if is_chunked_request {
+                    let _ = record_credential_head(&state, &[], false);
+                }
                 let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
                 break;
             }
-            // [R6-H-M12, R6-H-L5, R13-H1] Now strictly validate the already-recorded head, handle
-            // `Expect: 100-continue` (or reject unsupported Expect with 417), and read the body.
-            res = read_http_request_body_after_head(
+            // [R6-H-M12, R6-H-L5, R13-H1, R14-HTTP-H1] Strictly validate the already-recorded head,
+            // handle `Expect: 100-continue` (or reject unsupported Expect with 417), read the body,
+            // and record every validated chunked request trailer immediately as it is parsed
+            // (notifying incomplete capture on trailer truncation/malformed error).
+            res = read_http_request_body_after_head_with_trailer_hook(
                 &mut tls_client,
                 raw_head_only,
                 Some(state.route1_idle_read_timeout),
                 Some(ERROR_WRITE_TIMEOUT),
+                |trailer_head: &[u8]| {
+                    let rec_res = record_credential_head(&state, trailer_head, false);
+                    if rec_res.is_err() && !trailer_head.is_empty() {
+                        trailer_record_failed = true;
+                    }
+                    rec_res
+                },
             ) => res,
         };
 
         let (raw_head, body) = match read_res {
             Ok((raw_head, body)) => (Zeroizing::new(raw_head), Zeroizing::new(body)),
+            Err(_) if trailer_record_failed => {
+                warn!(
+                    %peer_addr,
+                    reason = "credential_trailer_record_failed",
+                    "AGY loopback proxy rejected chunked HTTP/1.1 request: trailer credential capture failed (fail-closed 403)"
+                );
+                write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
+                break;
+            }
             Err(HttpRequestReadError::IdleTimeout) => {
                 debug!(
                     %peer_addr,
@@ -3212,6 +3299,7 @@ where
                     &forwarded_head,
                     &sanitized_body,
                     &method,
+                    &rpc_path,
                     !client_wants_close,
                     &mut tls_client,
                     shutdown_rx,
@@ -3581,6 +3669,9 @@ where
         }
         let client_wants_close = request_wants_close(&head.raw_head);
 
+        // [R8-Proxy-M5 / R14-HTTP-H1] Inspected OAuth enforces head-only bodyless GETs and rejects
+        // all `Transfer-Encoding: chunked` / `Content-Length > 0` requests with 403 before reading
+        // any body or trailer bytes.
         let path_label = match inspect_oauth_request_head_policy(
             &head.raw_head,
             head.is_chunked,
@@ -3630,6 +3721,7 @@ where
             &forwarded_head,
             &[],
             "GET",
+            path_label,
             !client_wants_close,
             &mut tls_client,
             shutdown_rx,
@@ -3736,6 +3828,7 @@ async fn forward_via_direct_upstream<C>(
     forwarded_head: &[u8],
     body: &[u8],
     method: &str,
+    path_label: &str,
     downstream_keep_alive_allowed: bool,
     tls_client: &mut C,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -3749,6 +3842,7 @@ where
         forwarded_head,
         body,
         method,
+        path_label,
         downstream_keep_alive_allowed,
         tls_client,
         shutdown_rx,
@@ -3769,6 +3863,7 @@ async fn forward_via_direct_upstream_for_host<C>(
     forwarded_head: &[u8],
     body: &[u8],
     method: &str,
+    path_label: &str,
     downstream_keep_alive_allowed: bool,
     tls_client: &mut C,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -3783,6 +3878,16 @@ where
     else {
         return Ok(None);
     };
+
+    // [R14-Proxy-M1] Revalidate the final head and body AFTER asynchronous DNS + TCP + TLS
+    // handshake setup completes and IMMEDIATELY BEFORE the first HTTP write, closing the TLS
+    // stream without sending any HTTP bytes if a concurrent handler recorded a new credential or
+    // latched an incomplete audit during connection setup.
+    if let Err(err) = validate_direct_request(state, forwarded_head, body, path_label) {
+        let _ = timeout(ERROR_WRITE_TIMEOUT, stream.shutdown()).await;
+        drop(stream);
+        return Err(StreamForwardError::unwritten_forbidden(err));
+    }
 
     match write_request_with_shutdown(
         &mut stream,
@@ -4044,6 +4149,16 @@ impl StreamForwardError {
             blocks_gateway_error: false,
             abort_without_close_notify: false,
             credential_record_failed: false,
+        }
+    }
+
+    fn unwritten_forbidden(err: anyhow::Error) -> Self {
+        Self {
+            err,
+            wrote_any: false,
+            blocks_gateway_error: false,
+            abort_without_close_notify: false,
+            credential_record_failed: true,
         }
     }
 }
@@ -5720,13 +5835,18 @@ enum ConnectHeaderReadError {
     Io(io::Error),
 }
 
-async fn read_connect_header(
+async fn read_connect_header_into(
     stream: &mut TcpStream,
+    buf: &mut Zeroizing<Vec<u8>>,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> std::result::Result<(Vec<u8>, Vec<u8>), ConnectHeaderReadError> {
+) -> std::result::Result<(Zeroizing<Vec<u8>>, Vec<u8>), ConnectHeaderReadError> {
     let deadline = Instant::now() + CONNECT_HEADER_TIMEOUT;
-    let mut buf = Vec::with_capacity(512);
-    let mut chunk = [0u8; 1024];
+    buf.zeroize();
+    buf.clear();
+    if buf.capacity() < MAX_CONNECT_HEADER_BYTES {
+        buf.reserve(MAX_CONNECT_HEADER_BYTES);
+    }
+    let mut chunk = Zeroizing::new([0u8; 1024]);
 
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -5739,7 +5859,7 @@ async fn read_connect_header(
             () = wait_for_shutdown(shutdown_rx) => {
                 return Err(ConnectHeaderReadError::Shutdown);
             }
-            res = timeout(remaining, stream.read(&mut chunk)) => res,
+            res = timeout(remaining, stream.read(&mut chunk[..])) => res,
         };
 
         let n = match read_res {
@@ -5765,7 +5885,7 @@ async fn read_connect_header(
                 return Err(ConnectHeaderReadError::TooLarge);
             }
             let leftover = buf.split_off(header_end);
-            return Ok((buf, leftover));
+            return Ok((Zeroizing::new(std::mem::take(&mut **buf)), leftover));
         }
 
         if buf.len() >= MAX_CONNECT_HEADER_BYTES {
@@ -5844,7 +5964,9 @@ fn parse_connect_request(header_bytes: &[u8]) -> std::result::Result<ConnectRequ
         return Err(HttpError::BadRequest);
     }
 
-    // Validate optional header lines strictly (no bare CR/LF/NUL, valid token header names).
+    // Validate header lines strictly (no bare CR/LF/NUL, valid token header names) and validate
+    // `Host` cardinality/syntax per RFC 9112 §3.2 (`[R14-Proxy-L3]`).
+    let mut host_count = 0usize;
     for line in lines {
         if line.is_empty()
             || line
@@ -5863,6 +5985,13 @@ fn parse_connect_request(header_bytes: &[u8]) -> std::result::Result<ConnectRequ
         {
             return Err(HttpError::BadRequest);
         }
+        if name.eq_ignore_ascii_case("host") {
+            host_count += 1;
+            if host_count > 1 {
+                return Err(HttpError::BadRequest);
+            }
+            crate::http::parse_host_port(trim_http_ows(value)).map_err(|_| HttpError::BadRequest)?;
+        }
     }
 
     let mut parts = request_line.split(' ');
@@ -5879,6 +6008,10 @@ fn parse_connect_request(header_bytes: &[u8]) -> std::result::Result<ConnectRequ
         } else {
             Err(HttpError::BadRequest)
         };
+    }
+
+    if version == "HTTP/1.1" && host_count != 1 {
+        return Err(HttpError::BadRequest);
     }
 
     if method != "CONNECT" {
@@ -11771,9 +11904,10 @@ mod tests {
 
         // B3. Fail-closed on request recorder error: 403 Forbidden, pii_errors recorded, ZERO
         //     additional upstream hits on direct control-plane or inspected OAuth!
+        //     (Open tunnels before failing inner request capture so we test inner HTTPS capture;
+        //     outer CONNECT capture failure is verified separately in R14-Proxy-M2.)
         let cp_before = cp_hits.load(Ordering::SeqCst);
         let oauth_before = oauth_hits.load(Ordering::SeqCst);
-        fail_req.store(true, Ordering::SeqCst);
         for (host, req_line) in [
             (
                 DEFAULT_AGY_UPSTREAM_HOST,
@@ -11781,7 +11915,9 @@ mod tests {
             ),
             (INSPECTED_OAUTH_HOST, "GET /oauth2/v2/userinfo HTTP/1.1"),
         ] {
+            fail_req.store(false, Ordering::SeqCst);
             let mut client = open_tunnel(proxy_h4.proxy_addr(), host, &client_tls_h4).await?;
+            fail_req.store(true, Ordering::SeqCst);
             let req = format!(
                 "{req_line}\r\nHost: {host}\r\nAuthorization: Bearer opaque-overflow-tok\r\nContent-Length: 0\r\n\r\n"
             );
@@ -12282,10 +12418,10 @@ mod tests {
         }
 
         // 4c. [R13-H1] Target TLS: Expect: 100-continue when recorder fails -> 403 WITHOUT 100 Continue!
-        fail_req_record.store(true, Ordering::SeqCst);
         {
             let mut client =
                 open_tunnel(proxy.proxy_addr(), DEFAULT_AGY_UPSTREAM_HOST, &client_tls).await?;
+            fail_req_record.store(true, Ordering::SeqCst);
             let req = format!(
                 "POST /v1internal:countTokens HTTP/1.1\r\n\
                  Host: {DEFAULT_AGY_UPSTREAM_HOST}\r\n\
@@ -12420,12 +12556,18 @@ mod tests {
             let _ = client.read_to_end(&mut resp).await;
             assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
             let seen = validator_seen.lock().unwrap();
-            assert_eq!(seen.len(), 1);
-            assert!(
-                !seen[0].1.contains("/Users/alice"),
-                "R13-SC-H3: direct_request_validator must receive POST-PII-scrubbed body, got: {:?}",
-                seen[0].1
+            assert_eq!(
+                seen.len(),
+                2,
+                "R13-SC-H3 / R14-Proxy-M1: direct_request_validator must run BOTH pre-dial AND post-handshake"
             );
+            for (_, body_seen) in seen.iter() {
+                assert!(
+                    !body_seen.contains("/Users/alice"),
+                    "R13-SC-H3: direct_request_validator must receive POST-PII-scrubbed body, got: {:?}",
+                    body_seen
+                );
+            }
         }
 
         let cp_before_block = cp_hits.load(Ordering::SeqCst);
@@ -12499,6 +12641,399 @@ mod tests {
         cp_task.abort();
         oauth_task.abort();
         relay_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_r14_proxy_h1_m1_m2_l3_trailers_revalidation_connect_creds_and_host() -> Result<()>
+    {
+        // 1. [R14-Proxy-L3] `parse_connect_request` requires strictly ONE valid `Host` header for
+        //    HTTP/1.1 CONNECT requests and rejects duplicate or invalid `Host` on HTTP/1.0 too.
+        assert!(
+            parse_connect_request(
+                b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\n\r\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_connect_request(
+                b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com\r\n\r\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_connect_request(
+                b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.0\r\n\r\n"
+            )
+            .is_ok(),
+            "HTTP/1.0 CONNECT without Host remains valid per RFC 9112"
+        );
+        for bad_connect in [
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\n\r\n".as_slice(),
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: a.example:443\r\nHost: b.example:443\r\n\r\n",
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: \r\n\r\n",
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: bad host\r\n\r\n",
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: example.com:99999\r\n\r\n",
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.0\r\nHost: a.example\r\nHost: b.example\r\n\r\n",
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.0\r\nHost: bad host\r\n\r\n",
+        ] {
+            assert_eq!(
+                parse_connect_request(bad_connect),
+                Err(HttpError::BadRequest),
+                "R14-Proxy-L3: invalid CONNECT Host must yield 400: {bad_connect:?}"
+            );
+        }
+
+        // 2. Live proxy harness verifying H1 (request chunked trailers), M1 (post-handshake direct
+        //    revalidation), and M2 (outer CONNECT head credential recording).
+        let temp_dir = TestTempDir::new("agy-proxy-r14")?;
+        let upstream_pki = generate_ephemeral_pki(DEFAULT_AGY_UPSTREAM_HOST)?;
+        let mock_direct_acceptor = build_tls_acceptor(
+            upstream_pki.leaf_cert_der.clone(),
+            upstream_pki.leaf_key_der.clone_key(),
+        )?;
+        let mock_oauth_acceptor = build_tls_acceptor(
+            upstream_pki.oauth_leaf_cert_der.clone(),
+            upstream_pki.oauth_leaf_key_der.clone_key(),
+        )?;
+        let mock_client_connector = build_test_tls_connector(&upstream_pki.ca_pem)?;
+
+        let cp_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let cp_addr = cp_listener.local_addr()?;
+        let cp_http_bytes_seen = Arc::new(AtomicU64::new(0));
+        let cp_bytes_cl = Arc::clone(&cp_http_bytes_seen);
+        let cp_acc = mock_direct_acceptor.clone();
+        let cp_task = tokio::spawn(async move {
+            while let Ok((sock, _)) = cp_listener.accept().await {
+                let acc = cp_acc.clone();
+                let seen = Arc::clone(&cp_bytes_cl);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acc.accept(sock).await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 4096];
+                    if let Ok(n) = tls.read(&mut buf).await
+                        && n > 0
+                    {
+                        seen.fetch_add(n as u64, Ordering::SeqCst);
+                        let _ = tls
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let oauth_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let oauth_addr = oauth_listener.local_addr()?;
+        let oauth_http_bytes_seen = Arc::new(AtomicU64::new(0));
+        let oauth_bytes_cl = Arc::clone(&oauth_http_bytes_seen);
+        let oauth_acc = mock_oauth_acceptor.clone();
+        let oauth_task = tokio::spawn(async move {
+            while let Ok((sock, _)) = oauth_listener.accept().await {
+                let acc = oauth_acc.clone();
+                let seen = Arc::clone(&oauth_bytes_cl);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acc.accept(sock).await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 4096];
+                    if let Ok(n) = tls.read(&mut buf).await
+                        && n > 0
+                    {
+                        seen.fetch_add(n as u64, Ordering::SeqCst);
+                        let _ = tls
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let relay_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let relay_addr = relay_listener.local_addr()?;
+
+        let pii_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded_reqs = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let fail_on_substring = Arc::new(Mutex::new(Option::<String>::None));
+        let fail_second_validator_call = Arc::new(AtomicBool::new(false));
+        let validator_calls = Arc::new(AtomicU64::new(0));
+
+        let rec_cl = Arc::clone(&recorded_reqs);
+        let fail_sub_cl = Arc::clone(&fail_on_substring);
+        let recorder: CredentialHeadRecorder = Arc::new(move |raw: &[u8], is_response: bool| {
+            if !is_response {
+                rec_cl.lock().unwrap().push(raw.to_vec());
+                if raw.is_empty() {
+                    anyhow::bail!("incomplete capture notified");
+                }
+                if let Some(ref needle) = *fail_sub_cl.lock().unwrap()
+                    && String::from_utf8_lossy(raw).contains(needle.as_str())
+                {
+                    anyhow::bail!("simulated credential recording failure on {needle}");
+                }
+            }
+            Ok(())
+        });
+
+        let val_calls_cl = Arc::clone(&validator_calls);
+        let fail_2nd_cl = Arc::clone(&fail_second_validator_call);
+        let validator: DirectRequestValidator =
+            Arc::new(move |_head: &[u8], _body: &[u8]| -> Result<()> {
+                let n = val_calls_cl.fetch_add(1, Ordering::SeqCst) + 1;
+                if fail_2nd_cl.load(Ordering::SeqCst) && n.is_multiple_of(2) {
+                    anyhow::bail!(
+                        "simulated concurrent credential/audit latch during TLS handshake"
+                    );
+                }
+                Ok(())
+            });
+
+        let proxy = AgyLoopbackProxy::start_with_test_full_guards(
+            DEFAULT_AGY_UPSTREAM_HOST,
+            relay_addr,
+            temp_dir.path(),
+            Some(mock_client_connector),
+            Some(cp_addr),
+            Some(oauth_addr),
+            None,
+            Arc::new(PiiGuard::new(PiiMode::Off)),
+            Some(Arc::clone(&pii_errors)),
+            Some(recorder),
+            Some(validator),
+            ROUTE1_IDLE_READ_TIMEOUT,
+            ROUTE1_CLIENT_WRITE_TIMEOUT,
+        )
+        .await?;
+        let client_tls = build_test_tls_connector(&fs::read_to_string(proxy.ca_bundle_path())?)?;
+
+        let open_tunnel = |addr: SocketAddr,
+                           host: &str,
+                           extra_hdr: &str,
+                           connector: &TlsConnector| {
+            let connect = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n{extra_hdr}\r\n");
+            let server_name = ServerName::try_from(host.to_string()).unwrap();
+            let connector = connector.clone();
+            async move {
+                let mut tcp = TcpStream::connect(addr).await?;
+                tcp.write_all(connect.as_bytes()).await?;
+                let mut resp = Vec::new();
+                let mut b = [0u8; 1];
+                while !resp.ends_with(b"\r\n\r\n") {
+                    if tcp.read(&mut b).await? == 0 {
+                        break;
+                    }
+                    resp.push(b[0]);
+                }
+                let hdrs = String::from_utf8_lossy(&resp).into_owned();
+                anyhow::ensure!(
+                    hdrs.starts_with("HTTP/1.1 200 "),
+                    "CONNECT failed: {hdrs}"
+                );
+                Ok::<_, anyhow::Error>(connector.connect(server_name, tcp).await?)
+            }
+        };
+
+        // 2a. [R14-Proxy-M2] Outer CONNECT head carrying `Proxy-Authorization` MUST be recorded
+        //     BEFORE acknowledging the tunnel; if recorder fails on CONNECT -> 403 without 200!
+        {
+            recorded_reqs.lock().unwrap().clear();
+            let mut client = open_tunnel(
+                proxy.proxy_addr(),
+                DEFAULT_AGY_UPSTREAM_HOST,
+                "Proxy-Authorization: Basic dXNlcjpwcm94eV9zZWNyZXQ=\r\n",
+                &client_tls,
+            )
+            .await?;
+            let _ = client.shutdown().await;
+            let recs = recorded_reqs.lock().unwrap();
+            assert!(
+                recs.iter().any(|r| {
+                    String::from_utf8_lossy(r).contains("dXNlcjpwcm94eV9zZWNyZXQ=")
+                }),
+                "R14-Proxy-M2: outer CONNECT Proxy-Authorization must be passed to credential_recorder"
+            );
+        }
+        {
+            *fail_on_substring.lock().unwrap() = Some("connect-fail-tok".to_string());
+            let status = send_raw_and_read_status_line(
+                proxy.proxy_addr(),
+                format!(
+                    "CONNECT {DEFAULT_AGY_UPSTREAM_HOST}:443 HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}:443\r\nProxy-Authorization: Bearer connect-fail-tok\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+            assert!(
+                status.starts_with("HTTP/1.1 403 Forbidden"),
+                "R14-Proxy-M2: failed credential recording on CONNECT must return 403, got: {status:?}"
+            );
+            *fail_on_substring.lock().unwrap() = None;
+        }
+        {
+            // Truncated CONNECT notifies incomplete capture.
+            recorded_reqs.lock().unwrap().clear();
+            let mut tcp = TcpStream::connect(proxy.proxy_addr()).await?;
+            tcp.write_all(b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nProxy-Authorization: Bearer trunc-conn")
+                .await?;
+            tcp.shutdown().await?;
+            let mut resp = Vec::new();
+            let _ = tcp.read_to_end(&mut resp).await;
+            assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 400 Bad Request"));
+            assert!(
+                recorded_reqs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| String::from_utf8_lossy(r).contains("trunc-conn")),
+                "R14-Proxy-M2: truncated CONNECT head must notify credential_recorder"
+            );
+        }
+
+        // 2b. [R14-HTTP-H1] Chunked request trailer credentials recorded BEFORE forwarding;
+        //     recording failure on a trailer aborts fail-closed with 403 and ZERO upstream bytes;
+        //     truncated chunked trailer notifies incomplete capture (`&[]`).
+        {
+            recorded_reqs.lock().unwrap().clear();
+            let mut client =
+                open_tunnel(proxy.proxy_addr(), DEFAULT_AGY_UPSTREAM_HOST, "", &client_tls)
+                    .await?;
+            let chunked_with_trailer = format!(
+                "POST /v1internal:countTokens HTTP/1.1\r\n\
+                 Host: {DEFAULT_AGY_UPSTREAM_HOST}\r\n\
+                 Transfer-Encoding: chunked\r\n\
+                 Connection: close\r\n\r\n\
+                 2\r\n{{}}\r\n\
+                 0\r\n\
+                 Authorization: Bearer chunked-req-trailer-tok\r\n\r\n"
+            );
+            client.write_all(chunked_with_trailer.as_bytes()).await?;
+            let mut resp = Vec::new();
+            let _ = client.read_to_end(&mut resp).await;
+            assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
+            assert!(
+                recorded_reqs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| String::from_utf8_lossy(r).contains("chunked-req-trailer-tok")),
+                "R14-HTTP-H1: chunked request trailer must be passed to credential_recorder"
+            );
+        }
+        {
+            let bytes_before = cp_http_bytes_seen.load(Ordering::SeqCst);
+            *fail_on_substring.lock().unwrap() = Some("trailer-abort-secret".to_string());
+            let mut client =
+                open_tunnel(proxy.proxy_addr(), DEFAULT_AGY_UPSTREAM_HOST, "", &client_tls)
+                    .await?;
+            let chunked_abort = format!(
+                "POST /v1internal:countTokens HTTP/1.1\r\n\
+                 Host: {DEFAULT_AGY_UPSTREAM_HOST}\r\n\
+                 Transfer-Encoding: chunked\r\n\
+                 Connection: close\r\n\r\n\
+                 2\r\n{{}}\r\n\
+                 0\r\n\
+                 Authorization: Bearer trailer-abort-secret\r\n\r\n"
+            );
+            client.write_all(chunked_abort.as_bytes()).await?;
+            let mut resp = Vec::new();
+            let _ = client.read_to_end(&mut resp).await;
+            assert!(
+                String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 403 Forbidden"),
+                "R14-HTTP-H1: trailer recording failure must return 403, got: {}",
+                String::from_utf8_lossy(&resp)
+            );
+            assert_eq!(
+                cp_http_bytes_seen.load(Ordering::SeqCst),
+                bytes_before,
+                "R14-HTTP-H1: failed trailer recording must NEVER forward to upstream"
+            );
+            *fail_on_substring.lock().unwrap() = None;
+        }
+        {
+            recorded_reqs.lock().unwrap().clear();
+            let mut client =
+                open_tunnel(proxy.proxy_addr(), DEFAULT_AGY_UPSTREAM_HOST, "", &client_tls)
+                    .await?;
+            let truncated_trailer = format!(
+                "POST /v1internal:countTokens HTTP/1.1\r\n\
+                 Host: {DEFAULT_AGY_UPSTREAM_HOST}\r\n\
+                 Transfer-Encoding: chunked\r\n\
+                 Connection: close\r\n\r\n\
+                 0\r\n\
+                 Authorization: Bearer partial-trailer-eof"
+            );
+            client.write_all(truncated_trailer.as_bytes()).await?;
+            client.flush().await?;
+            let _ = client.shutdown().await;
+            drop(client);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                recorded_reqs.lock().unwrap().iter().any(|r| r.is_empty()),
+                "R14-HTTP-H1: truncated chunked request trailer must notify incomplete capture via empty slice"
+            );
+        }
+
+        // 2c. [R14-Proxy-M1] Post-handshake revalidation: pre-dial check passes (call #1),
+        //     post-handshake check fails (call #2) -> proxy closes direct upstream TLS WITHOUT
+        //     writing any HTTP bytes and returns 403 Forbidden on BOTH direct routes!
+        validator_calls.store(0, Ordering::SeqCst);
+        fail_second_validator_call.store(true, Ordering::SeqCst);
+        let cp_bytes_before_m1 = cp_http_bytes_seen.load(Ordering::SeqCst);
+        let oauth_bytes_before_m1 = oauth_http_bytes_seen.load(Ordering::SeqCst);
+        for (host, req_line, body) in [
+            (
+                DEFAULT_AGY_UPSTREAM_HOST,
+                "POST /v1internal:countTokens HTTP/1.1",
+                "{}",
+            ),
+            (
+                INSPECTED_OAUTH_HOST,
+                "GET /oauth2/v2/userinfo HTTP/1.1",
+                "",
+            ),
+        ] {
+            let mut client = open_tunnel(proxy.proxy_addr(), host, "", &client_tls).await?;
+            let cl_hdr = if body.is_empty() {
+                String::new()
+            } else {
+                format!("Content-Length: {}\r\n", body.len())
+            };
+            let req = format!("{req_line}\r\nHost: {host}\r\n{cl_hdr}Connection: close\r\n\r\n{body}");
+            client.write_all(req.as_bytes()).await?;
+            let mut resp = Vec::new();
+            let _ = client.read_to_end(&mut resp).await;
+            assert!(
+                String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 403 Forbidden"),
+                "R14-Proxy-M1: post-handshake revalidation failure on {host} must yield 403, got: {}",
+                String::from_utf8_lossy(&resp)
+            );
+        }
+        assert_eq!(
+            validator_calls.load(Ordering::SeqCst),
+            4,
+            "R14-Proxy-M1: each direct route must invoke validator twice (pre-dial + post-handshake)"
+        );
+        assert_eq!(
+            cp_http_bytes_seen.load(Ordering::SeqCst),
+            cp_bytes_before_m1,
+            "R14-Proxy-M1: post-handshake failure must write ZERO HTTP bytes to direct control-plane upstream"
+        );
+        assert_eq!(
+            oauth_http_bytes_seen.load(Ordering::SeqCst),
+            oauth_bytes_before_m1,
+            "R14-Proxy-M1: post-handshake failure must write ZERO HTTP bytes to inspected OAuth upstream"
+        );
+
+        assert!(proxy.shutdown_and_drain(Duration::from_secs(3)).await);
+        cp_task.abort();
+        oauth_task.abort();
         Ok(())
     }
 }

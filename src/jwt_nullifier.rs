@@ -2352,8 +2352,7 @@ impl Default for RegistryState {
 /// Persisted on-disk schema for [`TaskNullifierRegistry`] supporting optional Verifier-internal
 /// per-account quota counts and optional Verifier key/epoch identity binding while remaining
 /// backward-compatible with legacy flat JSON maps and earlier V2 files.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Serialize)]
 #[cfg_attr(not(unix), allow(dead_code))]
 struct TaskNullifierDbFile {
     entries: BTreeMap<String, BTreeSet<String>>,
@@ -2376,12 +2375,357 @@ struct TaskNullifierDbFileRef<'a> {
     epoch: Option<&'a str>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug)]
 #[cfg_attr(not(unix), allow(dead_code))]
 enum TaskNullifierDbOnDisk {
     V2(TaskNullifierDbFile),
     Legacy(BTreeMap<String, BTreeSet<String>>),
+}
+
+/// [R14-M4] Deserializes a JSON object into a `BTreeMap<String, V>` while rejecting any duplicate
+/// JSON object key instead of silently overwriting earlier entries or lowering quota counts.
+#[cfg_attr(not(unix), allow(dead_code))]
+struct NoDuplicateKeysMapVisitor<V>(std::marker::PhantomData<V>);
+
+impl<'de, V> serde::de::Visitor<'de> for NoDuplicateKeysMapVisitor<V>
+where
+    V: serde::Deserialize<'de>,
+{
+    type Value = BTreeMap<String, V>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON object with unique keys")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut out = BTreeMap::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if out.contains_key(&key) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate JSON key {:?}",
+                    key
+                )));
+            }
+            let value = map.next_value::<V>()?;
+            out.insert(key, value);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+struct NoDuplicateKeysMap<V>(BTreeMap<String, V>);
+
+impl<'de, V> serde::Deserialize<'de> for NoDuplicateKeysMap<V>
+where
+    V: serde::Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer
+            .deserialize_map(NoDuplicateKeysMapVisitor(std::marker::PhantomData))
+            .map(NoDuplicateKeysMap)
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn deserialize_string_set_seq<'de, A>(
+    mut seq: A,
+) -> std::result::Result<BTreeSet<String>, A::Error>
+where
+    A: serde::de::SeqAccess<'de>,
+{
+    let mut set = BTreeSet::new();
+    while let Some(item) = seq.next_element::<String>()? {
+        set.insert(item);
+    }
+    Ok(set)
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+enum EntriesFieldOrLegacy {
+    V2(BTreeMap<String, BTreeSet<String>>),
+    Legacy(BTreeSet<String>),
+}
+
+impl<'de> serde::Deserialize<'de> for EntriesFieldOrLegacy {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = EntriesFieldOrLegacy;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a V2 entries object or a legacy nullifier array")
+            }
+
+            fn visit_map<A>(self, map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                NoDuplicateKeysMapVisitor::<BTreeSet<String>>(std::marker::PhantomData)
+                    .visit_map(map)
+                    .map(EntriesFieldOrLegacy::V2)
+            }
+
+            fn visit_seq<A>(self, seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                deserialize_string_set_seq(seq).map(EntriesFieldOrLegacy::Legacy)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+enum QuotasFieldOrLegacy {
+    V2(BTreeMap<String, usize>),
+    Legacy(BTreeSet<String>),
+}
+
+impl<'de> serde::Deserialize<'de> for QuotasFieldOrLegacy {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = QuotasFieldOrLegacy;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a V2 account_quota_counts object or a legacy nullifier array")
+            }
+
+            fn visit_map<A>(self, map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                NoDuplicateKeysMapVisitor::<usize>(std::marker::PhantomData)
+                    .visit_map(map)
+                    .map(QuotasFieldOrLegacy::V2)
+            }
+
+            fn visit_seq<A>(self, seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                deserialize_string_set_seq(seq).map(QuotasFieldOrLegacy::Legacy)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+enum OptStringFieldOrLegacy {
+    V2(Option<String>),
+    Legacy(BTreeSet<String>),
+}
+
+impl<'de> serde::Deserialize<'de> for OptStringFieldOrLegacy {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OptStringFieldOrLegacy;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string, null, or a legacy nullifier array")
+            }
+
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(OptStringFieldOrLegacy::V2(None))
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(OptStringFieldOrLegacy::V2(None))
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(OptStringFieldOrLegacy::V2(Some(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(OptStringFieldOrLegacy::V2(Some(v)))
+            }
+
+            fn visit_seq<A>(self, seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                deserialize_string_set_seq(seq).map(OptStringFieldOrLegacy::Legacy)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// [R14-M4] Single-pass streaming deserializer for both V2 and legacy flat registry JSON formats
+/// that rejects duplicate JSON object keys at EVERY nesting level (top-level fields, V2 `entries`,
+/// V2 `account_quota_counts`, and legacy task maps) without intermediate AST buffering.
+impl<'de> serde::Deserialize<'de> for TaskNullifierDbOnDisk {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum FormatMode {
+            V2,
+            Legacy,
+        }
+
+        const V2_FIELDS: &[&str] = &[
+            "entries",
+            "account_quota_counts",
+            "signing_key_fingerprint_sha384",
+            "epoch",
+        ];
+
+        struct DbVisitor;
+        impl<'de> serde::de::Visitor<'de> for DbVisitor {
+            type Value = TaskNullifierDbOnDisk;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a TaskNullifierRegistry JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut seen_top_keys: BTreeSet<String> = BTreeSet::new();
+                let mut mode: Option<FormatMode> = None;
+                let mut v2_entries: Option<BTreeMap<String, BTreeSet<String>>> = None;
+                let mut v2_quotas: BTreeMap<String, usize> = BTreeMap::new();
+                let mut v2_fp: Option<String> = None;
+                let mut v2_epoch: Option<String> = None;
+                let mut legacy_entries: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen_top_keys.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate JSON key {:?}",
+                            key
+                        )));
+                    }
+                    match key.as_str() {
+                        "entries" => match mode {
+                            Some(FormatMode::V2) => {
+                                v2_entries =
+                                    Some(map.next_value::<NoDuplicateKeysMap<BTreeSet<String>>>()?.0);
+                            }
+                            Some(FormatMode::Legacy) => {
+                                legacy_entries.insert(key, map.next_value::<BTreeSet<String>>()?);
+                            }
+                            None => match map.next_value::<EntriesFieldOrLegacy>()? {
+                                EntriesFieldOrLegacy::V2(m) => {
+                                    mode = Some(FormatMode::V2);
+                                    v2_entries = Some(m);
+                                }
+                                EntriesFieldOrLegacy::Legacy(s) => {
+                                    mode = Some(FormatMode::Legacy);
+                                    legacy_entries.insert(key, s);
+                                }
+                            },
+                        },
+                        "account_quota_counts" => match mode {
+                            Some(FormatMode::V2) => {
+                                v2_quotas = map.next_value::<NoDuplicateKeysMap<usize>>()?.0;
+                            }
+                            Some(FormatMode::Legacy) => {
+                                legacy_entries.insert(key, map.next_value::<BTreeSet<String>>()?);
+                            }
+                            None => match map.next_value::<QuotasFieldOrLegacy>()? {
+                                QuotasFieldOrLegacy::V2(m) => {
+                                    mode = Some(FormatMode::V2);
+                                    v2_quotas = m;
+                                }
+                                QuotasFieldOrLegacy::Legacy(s) => {
+                                    mode = Some(FormatMode::Legacy);
+                                    legacy_entries.insert(key, s);
+                                }
+                            },
+                        },
+                        "signing_key_fingerprint_sha384" => match mode {
+                            Some(FormatMode::V2) => {
+                                v2_fp = map.next_value::<Option<String>>()?;
+                            }
+                            Some(FormatMode::Legacy) => {
+                                legacy_entries.insert(key, map.next_value::<BTreeSet<String>>()?);
+                            }
+                            None => match map.next_value::<OptStringFieldOrLegacy>()? {
+                                OptStringFieldOrLegacy::V2(v) => {
+                                    mode = Some(FormatMode::V2);
+                                    v2_fp = v;
+                                }
+                                OptStringFieldOrLegacy::Legacy(s) => {
+                                    mode = Some(FormatMode::Legacy);
+                                    legacy_entries.insert(key, s);
+                                }
+                            },
+                        },
+                        "epoch" => match mode {
+                            Some(FormatMode::V2) => {
+                                v2_epoch = map.next_value::<Option<String>>()?;
+                            }
+                            Some(FormatMode::Legacy) => {
+                                legacy_entries.insert(key, map.next_value::<BTreeSet<String>>()?);
+                            }
+                            None => match map.next_value::<OptStringFieldOrLegacy>()? {
+                                OptStringFieldOrLegacy::V2(v) => {
+                                    mode = Some(FormatMode::V2);
+                                    v2_epoch = v;
+                                }
+                                OptStringFieldOrLegacy::Legacy(s) => {
+                                    mode = Some(FormatMode::Legacy);
+                                    legacy_entries.insert(key, s);
+                                }
+                            },
+                        },
+                        _ => match mode {
+                            Some(FormatMode::V2) => {
+                                return Err(serde::de::Error::unknown_field(&key, V2_FIELDS));
+                            }
+                            None | Some(FormatMode::Legacy) => {
+                                mode = Some(FormatMode::Legacy);
+                                legacy_entries.insert(key, map.next_value::<BTreeSet<String>>()?);
+                            }
+                        },
+                    }
+                }
+
+                match mode {
+                    Some(FormatMode::V2) => {
+                        let Some(entries) = v2_entries else {
+                            return Err(serde::de::Error::missing_field("entries"));
+                        };
+                        Ok(TaskNullifierDbOnDisk::V2(TaskNullifierDbFile {
+                            entries,
+                            account_quota_counts: v2_quotas,
+                            signing_key_fingerprint_sha384: v2_fp,
+                            epoch: v2_epoch,
+                        }))
+                    }
+                    None | Some(FormatMode::Legacy) => {
+                        Ok(TaskNullifierDbOnDisk::Legacy(legacy_entries))
+                    }
+                }
+            }
+        }
+
+        deserializer.deserialize_map(DbVisitor)
+    }
 }
 
 /// Outcome of an atomic registry persistence attempt, distinguishing pre-rename failures (where
@@ -2680,7 +3024,66 @@ fn fd_has_unsafe_extended_acl(
     Ok(unsafe_found)
 }
 
-/// [R12-NS-H1] Rejects any unsafe extended ACL on an open macOS descriptor.
+/// [R14] Validates macOS `statfs` mount flags and filesystem type: requires `MNT_LOCAL`
+/// (`0x1000`), forbids `MNT_IGNORE_OWNERSHIP` (`0x0020_0000` / `noowners`), and allows only local
+/// POSIX-enforcing macOS filesystems (`apfs`, `hfs`, `ufs`, `tmpfs`, `zfs`), rejecting network,
+/// FUSE, and non-POSIX filesystems (FAT/exFAT/NTFS/SMB/NFS/WebDAV/FUSE/etc.).
+#[cfg(any(target_os = "macos", test))]
+fn macos_mount_enforces_posix_permissions(
+    f_flags: u32,
+    fstype: &str,
+) -> std::result::Result<(), &'static str> {
+    const MACOS_MNT_LOCAL: u32 = 0x0000_1000;
+    const MACOS_MNT_IGNORE_OWNERSHIP: u32 = 0x0020_0000;
+    if (f_flags & MACOS_MNT_LOCAL) == 0 {
+        return Err("non-local mount (MNT_LOCAL not set)");
+    }
+    if (f_flags & MACOS_MNT_IGNORE_OWNERSHIP) != 0 {
+        return Err("mount ignores ownership/permissions (MNT_IGNORE_OWNERSHIP set)");
+    }
+    let lower = fstype.to_ascii_lowercase();
+    if !matches!(lower.as_str(), "apfs" | "hfs" | "ufs" | "tmpfs" | "zfs") {
+        return Err("non-POSIX or unsupported macOS filesystem type");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_mount_enforces_posix_permissions_on_fd(
+    fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+) -> Result<()> {
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is a valid open file descriptor and `sfs` is writable memory.
+    if unsafe { libc::fstatfs(fd, &mut sfs) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(err).with_context(|| {
+            format!(
+                "TaskNullifierRegistry: failed to fstatfs {label} at {}",
+                display_path.display()
+            )
+        });
+    }
+    let fstype_bytes: Vec<u8> = sfs
+        .f_fstypename
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    let fstype = std::str::from_utf8(&fstype_bytes).unwrap_or("");
+    if let Err(reason) = macos_mount_enforces_posix_permissions(sfs.f_flags, fstype) {
+        bail!(
+            "TaskNullifierRegistry: refusing {label} at {} on untrusted macOS mount ({reason}; fstype={fstype:?}, f_flags=0x{:x})",
+            display_path.display(),
+            sfs.f_flags
+        );
+    }
+    Ok(())
+}
+
+/// [R12-NS-H1 + R14] Rejects untrusted macOS mounts and any unsafe extended ACL on an open macOS
+/// descriptor.
 #[cfg(target_os = "macos")]
 fn verify_no_unsafe_acl_on_fd(
     fd: std::os::fd::RawFd,
@@ -2689,6 +3092,7 @@ fn verify_no_unsafe_acl_on_fd(
     _is_dir: bool,
     allow_deny_only: bool,
 ) -> Result<()> {
+    verify_macos_mount_enforces_posix_permissions_on_fd(fd, display_path, label)?;
     if fd_has_unsafe_extended_acl(fd, display_path, label, allow_deny_only)? {
         bail!(
             "TaskNullifierRegistry: {label} at {} has an unsafe extended ACL (refusing extended ACLs)",
@@ -2698,8 +3102,8 @@ fn verify_no_unsafe_acl_on_fd(
     Ok(())
 }
 
-/// [R12-NS-H1] Clears any inherited extended ACL (`ACL_TYPE_EXTENDED`) on a newly created macOS
-/// file/directory descriptor and verifies none remain.
+/// [R12-NS-H1 + R14] Verifies mount trust and clears any inherited extended ACL
+/// (`ACL_TYPE_EXTENDED`) on a newly created macOS file/directory descriptor, verifying none remain.
 #[cfg(target_os = "macos")]
 fn clear_and_verify_no_unsafe_acl_on_fd(
     fd: std::os::fd::RawFd,
@@ -2716,6 +3120,7 @@ fn clear_and_verify_no_unsafe_acl_on_fd(
         fn acl_free(obj_p: *mut libc::c_void) -> libc::c_int;
     }
 
+    verify_macos_mount_enforces_posix_permissions_on_fd(fd, display_path, label)?;
     if !fd_has_unsafe_extended_acl(fd, display_path, label, false)? {
         return Ok(());
     }
@@ -2826,18 +3231,52 @@ fn linux_read_posix_acl_xattr(
     Ok(Some(buf))
 }
 
+/// [R14] Strict Linux `statfs::f_type` allowlist of local POSIX-enforcing filesystems whose
+/// ownership, mode bits, and POSIX ACL xattrs are reliably enforced by the kernel. Rejects
+/// FUSE/SSHFS, NFS, CIFS/SMB, VFAT, exFAT, NTFS, 9p, and all unknown filesystems (fail-closed).
 #[cfg(any(target_os = "linux", test))]
-fn linux_fs_type_uses_uninspected_remote_acls(f_type: i64) -> bool {
-    // Compare low 32 bits to remain invariant across 32-bit signed and 64-bit `statfs.f_type`.
-    const NFS_SUPER_MAGIC: u64 = 0x6969;
-    const SMB_SUPER_MAGIC: u64 = 0x517B;
-    const CIFS_SUPER_MAGIC: u64 = 0xFF53_4D42;
-    const SMB2_SUPER_MAGIC: u64 = 0xFE53_4D42;
-    let magic = (f_type as u64) & 0xFFFF_FFFF;
+fn linux_fs_type_is_trusted_local_posix(f_type: i64) -> bool {
+    const EXT2_3_4_SUPER_MAGIC: u64 = 0x0000_EF53;
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
+    const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
+    const OVERLAYFS_SUPER_MAGIC: u64 = 0x794C_7630;
+    const ZFS_SUPER_MAGIC: u64 = 0x2FC1_2FC1;
+    const F2FS_SUPER_MAGIC: u64 = 0xF2F5_2010;
+    const RAMFS_MAGIC: u64 = 0x8584_58F6;
+    const BCACHEFS_SUPER_MAGIC: u64 = 0xCA45_1A4E;
+    const ECRYPTFS_SUPER_MAGIC: u64 = 0x0000_F15F;
+    const JFS_SUPER_MAGIC: u64 = 0x3153_464A;
+    const REISERFS_SUPER_MAGIC: u64 = 0x5265_4973;
+
+    // Normalize 32-bit sign-extended `statfs::f_type` values without masking arbitrary nonzero
+    // upper 32-bit patterns.
+    let raw = f_type as u64;
+    let magic = if (raw >> 32) == 0xFFFF_FFFF {
+        raw & 0xFFFF_FFFF
+    } else {
+        raw
+    };
     matches!(
         magic,
-        NFS_SUPER_MAGIC | SMB_SUPER_MAGIC | CIFS_SUPER_MAGIC | SMB2_SUPER_MAGIC
+        EXT2_3_4_SUPER_MAGIC
+            | TMPFS_MAGIC
+            | XFS_SUPER_MAGIC
+            | BTRFS_SUPER_MAGIC
+            | OVERLAYFS_SUPER_MAGIC
+            | ZFS_SUPER_MAGIC
+            | F2FS_SUPER_MAGIC
+            | RAMFS_MAGIC
+            | BCACHEFS_SUPER_MAGIC
+            | ECRYPTFS_SUPER_MAGIC
+            | JFS_SUPER_MAGIC
+            | REISERFS_SUPER_MAGIC
     )
+}
+
+#[cfg(test)]
+fn linux_fs_type_uses_uninspected_remote_acls(f_type: i64) -> bool {
+    !linux_fs_type_is_trusted_local_posix(f_type)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2914,11 +3353,11 @@ fn verify_no_unsafe_acl_on_fd(
             )
         });
     }
-    if linux_fs_type_uses_uninspected_remote_acls(sfs.f_type as i64) {
+    if !linux_fs_type_is_trusted_local_posix(sfs.f_type as i64) {
         bail!(
-            "TaskNullifierRegistry: refusing {label} at {} on remote NFS/SMB/CIFS filesystem (f_type=0x{:x}; uninspected remote ACL semantics)",
+            "TaskNullifierRegistry: refusing {label} at {} on non-local or non-POSIX-allowlisted Linux filesystem (f_type=0x{:x})",
             display_path.display(),
-            (sfs.f_type as u64) & 0xFFFF_FFFF
+            sfs.f_type as u64
         );
     }
     if linux_read_posix_acl_xattr(fd, c"system.nfs4_acl", display_path, label)?.is_some() {
@@ -5156,9 +5595,10 @@ fn write_registry_atomic_at_dirfd(
             "OS CSPRNG failed for TaskNullifierRegistry temp file suffix"
         ));
     }
-    let base_name = target_name.to_string_lossy();
+    // [R14-L2] Short fixed-prefix temp basename (independent of destination basename length) so a
+    // valid long registry filename (e.g., 230 bytes) never triggers ENAMETOOLONG on NAME_MAX=255.
     let tmp_str = format!(
-        ".{base_name}.tmp-{}-{}",
+        ".noldor-reg-{}-{}.tmp",
         std::process::id(),
         hex::encode(rand_suffix)
     );
@@ -9153,6 +9593,181 @@ mod tests {
                 TaskNullifierRegistry::open_or_create(&bad_db).is_err(),
                 "non-SHA-384 entry in persisted registry MUST fail closed"
             );
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_r14_m4_l2_duplicate_json_keys_long_basename_and_mount_allowlists() -> Result<()> {
+        // 1. [R14] macOS mount-permission classifier enforces MNT_LOCAL && !MNT_IGNORE_OWNERSHIP
+        //    && local POSIX fstype allowlist.
+        const MNT_LOCAL: u32 = 0x0000_1000;
+        const MNT_IGNORE_OWNERSHIP: u32 = 0x0020_0000;
+        for fs_ok in ["apfs", "APFS", "hfs", "ufs", "tmpfs", "zfs"] {
+            assert!(
+                macos_mount_enforces_posix_permissions(MNT_LOCAL, fs_ok).is_ok(),
+                "local POSIX macOS fstype {fs_ok:?} should be accepted"
+            );
+            assert!(
+                macos_mount_enforces_posix_permissions(0, fs_ok).is_err(),
+                "non-local macOS mount for {fs_ok:?} MUST be rejected"
+            );
+            assert!(
+                macos_mount_enforces_posix_permissions(MNT_LOCAL | MNT_IGNORE_OWNERSHIP, fs_ok)
+                    .is_err(),
+                "MNT_IGNORE_OWNERSHIP mount for {fs_ok:?} MUST be rejected"
+            );
+        }
+        for fs_bad in [
+            "msdos", "exfat", "ntfs", "ufsd_ntfs", "smbfs", "nfs", "afpfs", "webdav", "fuse",
+            "macfuse", "osxfuse", "lifs", "devfs", "autofs", "",
+        ] {
+            assert!(
+                macos_mount_enforces_posix_permissions(MNT_LOCAL, fs_bad).is_err(),
+                "non-POSIX/untrusted macOS fstype {fs_bad:?} MUST be rejected"
+            );
+        }
+
+        // 2. [R14] Linux strict local POSIX filesystem allowlist accepts all 12 allowlisted
+        //    filesystems (including 32-bit sign-extended magics) and rejects FUSE/SSHFS/NFS/
+        //    CIFS/SMB/VFAT/exFAT/NTFS/9p/unknown magics.
+        for magic in [
+            0x0000_EF53i64,                        // ext2/3/4
+            0x0102_1994i64,                        // tmpfs
+            0x5846_5342i64,                        // xfs
+            0x9123_683Eu32 as i64,                 // btrfs 64-bit
+            (0x9123_683Eu32 as i32) as i64,        // btrfs 32-bit sign-extended
+            0x794C_7630i64,                        // overlayfs
+            0x2FC1_2FC1i64,                        // zfs
+            0xF2F5_2010u32 as i64,                 // f2fs 64-bit
+            (0xF2F5_2010u32 as i32) as i64,        // f2fs 32-bit sign-extended
+            0x8584_58F6u32 as i64,                 // ramfs 64-bit
+            (0x8584_58F6u32 as i32) as i64,        // ramfs 32-bit sign-extended
+            0xCA45_1A4Eu32 as i64,                 // bcachefs 64-bit
+            (0xCA45_1A4Eu32 as i32) as i64,        // bcachefs 32-bit sign-extended
+            0x0000_F15Fi64,                        // ecryptfs
+            0x3153_464Ai64,                        // jfs
+            0x5265_4973i64,                        // reiserfs
+        ] {
+            assert!(
+                linux_fs_type_is_trusted_local_posix(magic),
+                "allowlisted Linux magic 0x{:x} should be accepted",
+                magic as u64
+            );
+        }
+        for bad_magic in [
+            0x6573_5546i64,                        // FUSE / SSHFS / virtiofs
+            0x0000_6969i64,                        // NFS
+            0x0000_517Bi64,                        // SMB
+            0xFF53_4D42u32 as i64,                 // CIFS
+            (0xFF53_4D42u32 as i32) as i64,        // CIFS sign-extended
+            (0xFE53_4D42u32 as i32) as i64,        // SMB2 sign-extended
+            0x0000_4D44i64,                        // VFAT / MSDOS
+            0x2011_BAB0i64,                        // exFAT
+            0x5346_544Ei64,                        // NTFS
+            0x7366_746Ei64,                        // NTFS3
+            0x0102_1997i64,                        // 9p
+            0x0001_0000_0000_EF53u64 as i64,       // spoofed upper 32 bits
+        ] {
+            assert!(
+                !linux_fs_type_is_trusted_local_posix(bad_magic),
+                "untrusted Linux magic 0x{:x} MUST be rejected",
+                bad_magic as u64
+            );
+        }
+
+        // 3. [R14-M4] Duplicate JSON object keys MUST be rejected in BOTH V2 and Legacy formats
+        //    (preventing silent nullifier discard or quota count reduction).
+        let n1 = "11".repeat(48);
+        let n2 = "22".repeat(48);
+        let q1 = "33".repeat(48);
+        let duplicate_cases = [
+            (
+                "V2 duplicate task key in entries",
+                format!(r#"{{"entries":{{"t1":["{n1}"],"t1":["{n2}"]}}}}"#),
+            ),
+            (
+                "V2 duplicate quota key in account_quota_counts",
+                format!(
+                    r#"{{"entries":{{"t1":["{n1}"]}},"account_quota_counts":{{"{q1}":5,"{q1}":1}}}}"#
+                ),
+            ),
+            (
+                "V2 duplicate top-level entries key",
+                format!(r#"{{"entries":{{"t1":["{n1}"]}},"entries":{{"t2":["{n2}"]}}}}"#),
+            ),
+            (
+                "V2 duplicate top-level epoch key",
+                format!(r#"{{"epoch":"e1","epoch":"e2","entries":{{"t1":["{n1}"]}}}}"#),
+            ),
+            (
+                "Legacy duplicate task key",
+                format!(r#"{{"t1":["{n1}"],"t1":["{n2}"]}}"#),
+            ),
+            (
+                "Legacy duplicate entries-named task key",
+                format!(r#"{{"entries":["{n1}"],"entries":["{n2}"]}}"#),
+            ),
+        ];
+        for (case_name, json) in &duplicate_cases {
+            let err = serde_json::from_str::<TaskNullifierDbOnDisk>(json)
+                .expect_err(&format!("{case_name} MUST fail deserialization"));
+            assert!(
+                err.to_string().contains("duplicate JSON key"),
+                "{case_name} produced unexpected error: {err}"
+            );
+        }
+        // Valid V2, valid Legacy (including task named "entries"/"epoch"), and `{}` remain valid.
+        assert!(matches!(
+            serde_json::from_str::<TaskNullifierDbOnDisk>("{}")?,
+            TaskNullifierDbOnDisk::Legacy(m) if m.is_empty()
+        ));
+        assert!(matches!(
+            serde_json::from_str::<TaskNullifierDbOnDisk>(&format!(
+                r#"{{"epoch":["{n1}"],"entries":["{n2}"]}}"#
+            ))?,
+            TaskNullifierDbOnDisk::Legacy(m) if m.len() == 2
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "noldor-r14-m4-l2-nullifier-test-{}-{seq}",
+                std::process::id()
+            ));
+            create_private_test_dir(&root)?;
+
+            // End-to-end open_or_create rejection of duplicate JSON keys on disk.
+            for (idx, (case_name, json)) in duplicate_cases.iter().enumerate() {
+                let dup_path = root.join(format!("dup-{idx}.json"));
+                fs::write(&dup_path, json.as_bytes())?;
+                fs::set_permissions(&dup_path, fs::Permissions::from_mode(0o600))?;
+                let err = TaskNullifierRegistry::open_or_create(&dup_path)
+                    .err()
+                    .expect(&format!("open_or_create MUST reject {case_name}"));
+                assert!(
+                    format!("{err:#}").contains("duplicate JSON key"),
+                    "{case_name} produced unexpected error: {err:#}"
+                );
+            }
+
+            // 4. [R14-L2] Long 230-byte registry basename (whose `.lock` sidecar is 235 bytes
+            //    <= 255) MUST persist cleanly without ENAMETOOLONG from embedding basename in tmp!
+            let long_name = format!("{}.json", "a".repeat(225));
+            assert_eq!(long_name.len(), 230);
+            let long_path = root.join(&long_name);
+            {
+                let reg = TaskNullifierRegistry::open_or_create(&long_path)?;
+                assert!(reg.check_and_record("task-long", &n1, Some(&q1))?);
+                assert!(!reg.check_and_record("task-long", &n1, Some(&q1))?);
+            }
+            let reopened = TaskNullifierRegistry::open_or_create(&long_path)?;
+            assert!(reopened.contains("task-long", &n1));
 
             let _ = fs::remove_dir_all(&root);
         }

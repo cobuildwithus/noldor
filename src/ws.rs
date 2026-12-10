@@ -589,9 +589,10 @@ pub fn parse_and_split_ws_upgrade(raw_head: &[u8], upstream_host: &str) -> Resul
 
     let mut masked = Vec::with_capacity(raw_head.len().saturating_add(64));
     let mut secret_spans: Vec<SecretSpan> = Vec::new();
-    // [R10-HTTP-L3] Pre-reserve the already-bounded raw head length before appending credentials
+    // [R10-HTTP-L3 / R14-WS-L4] Pre-reserve enough capacity for the already-bounded raw head
+    // (accounting for canonical `", "` expansion of compact `a,b` `Sec-WebSocket-Protocol` lists)
     // so `secret_bytes` never reallocates and drops an unwiped backing buffer during growth.
-    let mut secret_bytes = Zeroizing::new(Vec::<u8>::with_capacity(raw_head.len()));
+    let mut secret_bytes = Zeroizing::new(Vec::<u8>::with_capacity(raw_head.len().saturating_mul(2)));
     let mut secret_span_full_values: Vec<Option<Zeroizing<Vec<u8>>>> = Vec::new();
     let mut secret_header_names: Vec<String> = Vec::new();
 
@@ -621,7 +622,14 @@ pub fn parse_and_split_ws_upgrade(raw_head: &[u8], upstream_host: &str) -> Resul
         }
 
         if is_secret_request_header(&lower) {
-            let vb = val.as_bytes();
+            // [R14-WS-L4] Serialize validated `Sec-WebSocket-Protocol` tokens with canonical `", "`
+            // separators before masking so valid RFC 9110 OWS tab separators between tokens never
+            // trip the `0x20..=0x7E` masked-span check.
+            let canonical_ws_proto = (lower == "sec-websocket-protocol")
+                .then(|| canonicalize_ws_protocol_tokens(val));
+            let vb = canonical_ws_proto
+                .as_deref()
+                .map_or_else(|| val.as_bytes(), |s| s.as_bytes());
             let public_prefix_len = if lower == "authorization" {
                 if vb.len() > 7 && vb[..7].eq_ignore_ascii_case(b"Bearer ") {
                     7
@@ -1189,6 +1197,24 @@ fn collect_ws_protocol_token_sha384s_strict(
         bail!("Sec-WebSocket-Protocol header must offer at least one valid subprotocol token");
     }
     Ok(())
+}
+
+/// Serializes an already-validated RFC 6455 §4.1 `Sec-WebSocket-Protocol` offer with canonical
+/// `", "` separators inside a zeroizing buffer, normalizing RFC 9110 OWS tabs/spaces and empty
+/// comma elements before masking (`[R14-WS-L4]`).
+fn canonicalize_ws_protocol_tokens(header_val: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(header_val.len().saturating_mul(2)));
+    for part in header_val.split(',') {
+        let tok = trim_http_ows(part);
+        if tok.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(tok);
+    }
+    out
 }
 
 /// Extracts SHA-384 digests of all valid RFC 6455 `Sec-WebSocket-Protocol` subprotocol tokens
@@ -2433,9 +2459,71 @@ pub fn is_authoritative_response_lifecycle_event(ev_type: &str) -> bool {
     )
 }
 
-/// Extracts the exact verbatim (untrimmed, non-empty) `/response/id` string from an authoritative
-/// OpenAI Responses lifecycle event, or `None` if `ev_type` is not a lifecycle event or
-/// `/response/id` is absent/empty (`[R13-WS-M6]`).
+/// Result of observing authoritative response ID fields (`/response/id` and top-level
+/// `/response_id`) on an OpenAI Responses lifecycle event (`[R14-WS-M3]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LifecycleResponseId {
+    /// Neither `/response/id` nor top-level `/response_id` supplied a valid non-blank string ID
+    /// (absent, `null`, non-string, empty, or whitespace-only), or the event carries an explicit
+    /// non-lifecycle `"type"`.
+    Absent,
+    /// A single consistent, verbatim (non-blank, `<= MAX_ANCHOR_RESPONSE_ID_BYTES`) response ID
+    /// was observed across `/response/id` and top-level `/response_id`.
+    Valid(String),
+    /// A present non-blank ID exceeded `MAX_ANCHOR_RESPONSE_ID_BYTES`, OR both `/response/id` and
+    /// `/response_id` were present with differing verbatim values; callers MUST clear any retained
+    /// anchor and latch invalidation fail-closed.
+    Conflict,
+}
+
+fn observe_lifecycle_response_id_borrowed<'a>(
+    val: &'a Value,
+) -> std::result::Result<Option<&'a str>, ()> {
+    let mut valid: Option<&'a str> = None;
+    for field in [val.pointer("/response/id"), val.get("response_id")] {
+        let Some(s) = field.and_then(Value::as_str) else {
+            continue;
+        };
+        if s.is_empty() || s.trim().is_empty() {
+            continue;
+        }
+        if s.len() > MAX_ANCHOR_RESPONSE_ID_BYTES {
+            return Err(());
+        }
+        match valid {
+            None => valid = Some(s),
+            Some(prev) if prev == s => {}
+            Some(_) => return Err(()),
+        }
+    }
+    Ok(valid)
+}
+
+/// Shared lifecycle response-ID observation and conflict-detection rule for BOTH live WebSocket
+/// turn tracking ([`CodexWsTurnTracker`]) and offline receipt replay (`protocol.rs`) (`[R14-WS-M3]`):
+/// - Ignores events carrying an explicit non-lifecycle `"type"`.
+/// - Inspects BOTH `/response/id` and top-level `/response_id`.
+/// - Rejects non-string, empty, or whitespace-only IDs (treating them as [`LifecycleResponseId::Absent`]).
+/// - Latches [`LifecycleResponseId::Conflict`] whenever an ID exceeds
+///   `MAX_ANCHOR_RESPONSE_ID_BYTES` or `/response/id` and `/response_id` are both present and
+///   differ verbatim.
+pub fn observe_authoritative_lifecycle_response_id(val: &Value) -> LifecycleResponseId {
+    if let Some(ev_type) = val.get("type").and_then(Value::as_str)
+        && !is_authoritative_response_lifecycle_event(ev_type)
+    {
+        return LifecycleResponseId::Absent;
+    }
+    match observe_lifecycle_response_id_borrowed(val) {
+        Ok(None) => LifecycleResponseId::Absent,
+        Ok(Some(id)) => LifecycleResponseId::Valid(id.to_string()),
+        Err(()) => LifecycleResponseId::Conflict,
+    }
+}
+
+/// Extracts the exact verbatim (untrimmed, non-blank, `<= MAX_ANCHOR_RESPONSE_ID_BYTES`)
+/// response ID across `/response/id` and top-level `/response_id` from an authoritative OpenAI
+/// Responses lifecycle event, or `None` if `ev_type` is not a lifecycle event, both fields are
+/// absent/`null`, either field is malformed, or the two fields conflict (`[R13-WS-M6 / R14-WS-M3]`).
 pub fn extract_authoritative_lifecycle_response_id<'a>(
     ev_type: &str,
     val: &'a Value,
@@ -2443,9 +2531,7 @@ pub fn extract_authoritative_lifecycle_response_id<'a>(
     if !is_authoritative_response_lifecycle_event(ev_type) {
         return None;
     }
-    val.pointer("/response/id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+    observe_lifecycle_response_id_borrowed(val).ok().flatten()
 }
 
 /// Maps an OpenAI Responses / Codex WebSocket server event `(ev_type, val)` to its canonical
@@ -2711,29 +2797,36 @@ impl CodexWsTurnTracker {
             }
         }
 
-        // [A5-M9 / R13-WS-M6] Accept exact verbatim (untrimmed) `response.id` ONLY on
-        // authoritative lifecycle events, require byte-for-byte consistency across the turn, and
-        // latch `invalidated_response_id = true` + clear `response_id = None` on any conflicting
-        // or oversized (> MAX_ANCHOR_RESPONSE_ID_BYTES) lifecycle `response.id`.
-        if let Some(rid) = extract_authoritative_lifecycle_response_id(ev_type, &val) {
-            if rid.len() > MAX_ANCHOR_RESPONSE_ID_BYTES {
-                if let Some(ref mut prev) = self.response_id {
-                    prev.zeroize();
-                }
-                self.response_id = None;
-                self.invalidated_response_id = true;
-            } else if !self.invalidated_response_id {
-                match self.response_id.as_deref() {
-                    None => {
-                        self.response_id = Some(rid.to_string());
+        // [A5-M9 / R13-WS-M6 / R14-WS-M3] Observe BOTH `/response/id` and top-level
+        // `/response_id` ONLY on authoritative lifecycle events using the shared observation rule;
+        // require verbatim byte-for-byte consistency across both fields and across the turn, and
+        // latch `invalidated_response_id = true` + clear `response_id = None` on any conflicting,
+        // malformed (non-string / blank / whitespace-only), or oversized lifecycle response ID.
+        if is_lifecycle {
+            match observe_authoritative_lifecycle_response_id(&val) {
+                LifecycleResponseId::Absent => {}
+                LifecycleResponseId::Conflict => {
+                    if let Some(ref mut prev) = self.response_id {
+                        prev.zeroize();
                     }
-                    Some(existing) if existing == rid => {}
-                    Some(_) => {
-                        if let Some(ref mut prev) = self.response_id {
-                            prev.zeroize();
+                    self.response_id = None;
+                    self.invalidated_response_id = true;
+                }
+                LifecycleResponseId::Valid(rid) => {
+                    if !self.invalidated_response_id {
+                        match self.response_id.as_deref() {
+                            None => {
+                                self.response_id = Some(rid);
+                            }
+                            Some(existing) if existing == rid => {}
+                            Some(_) => {
+                                if let Some(ref mut prev) = self.response_id {
+                                    prev.zeroize();
+                                }
+                                self.response_id = None;
+                                self.invalidated_response_id = true;
+                            }
                         }
-                        self.response_id = None;
-                        self.invalidated_response_id = true;
                     }
                 }
             }
@@ -5529,5 +5622,162 @@ mod tests {
         .expect("exact MAX_WS_101_HEADER_BYTES terminated 101 must succeed")
         .expect("complete 101");
         assert_eq!(parsed_101.raw_head.len(), MAX_WS_101_HEADER_BYTES);
+    }
+
+    #[test]
+    fn test_r14_ws_m3_lifecycle_response_id_and_l4_canonical_protocol_offer() {
+        // 1. [R14-WS-M3] Shared lifecycle response-ID observation across BOTH `/response/id` and
+        //    top-level `/response_id`, rejecting non-string/blank/whitespace-only/oversized IDs
+        //    and latching conflict when the two fields disagree.
+        let both_match = serde_json::json!({
+            "type": "response.created",
+            "response": { "id": "resp_same" },
+            "response_id": "resp_same"
+        });
+        assert_eq!(
+            observe_authoritative_lifecycle_response_id(&both_match),
+            LifecycleResponseId::Valid("resp_same".to_string())
+        );
+        assert_eq!(
+            extract_authoritative_lifecycle_response_id("response.created", &both_match),
+            Some("resp_same")
+        );
+
+        let top_only = serde_json::json!({
+            "type": "response.created",
+            "response_id": "resp_top_only"
+        });
+        assert_eq!(
+            observe_authoritative_lifecycle_response_id(&top_only),
+            LifecycleResponseId::Valid("resp_top_only".to_string())
+        );
+        assert_eq!(
+            extract_authoritative_lifecycle_response_id("response.created", &top_only),
+            Some("resp_top_only")
+        );
+
+        let conflicting = serde_json::json!({
+            "type": "response.created",
+            "response": { "id": "resp_nested" },
+            "response_id": "resp_top_diff"
+        });
+        assert_eq!(
+            observe_authoritative_lifecycle_response_id(&conflicting),
+            LifecycleResponseId::Conflict
+        );
+        assert_eq!(
+            extract_authoritative_lifecycle_response_id("response.created", &conflicting),
+            None
+        );
+
+        // Non-string, empty, whitespace-only, null, absent, and non-lifecycle fields are rejected
+        // (return `Absent` / `None`, never populating an anchor).
+        for ignored in [
+            serde_json::json!({"type": "response.created", "response": {"id": ""}}),
+            serde_json::json!({"type": "response.created", "response": {"id": "   \t "}}),
+            serde_json::json!({"type": "response.created", "response": {"id": 12345}}),
+            serde_json::json!({"type": "response.created", "response_id": ""}),
+            serde_json::json!({"type": "response.created", "response_id": "   "}),
+            serde_json::json!({"type": "response.created", "response_id": true}),
+            serde_json::json!({"type": "response.created", "response": {"id": null}, "response_id": null}),
+            serde_json::json!({"type": "response.output_text.delta", "response": {"id": "a"}, "response_id": "b"}),
+        ] {
+            assert_eq!(
+                observe_authoritative_lifecycle_response_id(&ignored),
+                LifecycleResponseId::Absent,
+                "R14-WS-M3: blank/non-string/non-lifecycle response ID must yield Absent: {ignored}"
+            );
+            assert_eq!(
+                extract_authoritative_lifecycle_response_id("response.created", &ignored),
+                None
+            );
+        }
+
+        // Oversized (> MAX_ANCHOR_RESPONSE_ID_BYTES) ID yields Conflict.
+        let oversized_id = serde_json::json!({
+            "type": "response.created",
+            "response": { "id": "x".repeat(MAX_ANCHOR_RESPONSE_ID_BYTES + 1) }
+        });
+        assert_eq!(
+            observe_authoritative_lifecycle_response_id(&oversized_id),
+            LifecycleResponseId::Conflict
+        );
+        assert_eq!(
+            extract_authoritative_lifecycle_response_id("response.created", &oversized_id),
+            None
+        );
+
+        // Live `CodexWsTurnTracker` observes top-level `/response_id` AND invalidates when
+        // `/response/id` and `/response_id` disagree (either in the same frame or across frames).
+        let mut tracker_same_frame = CodexWsTurnTracker::new();
+        tracker_same_frame
+            .feed_server_text(
+                r#"{"type":"response.created","response":{"id":"resp_a"},"response_id":"resp_b"}"#,
+            )
+            .unwrap();
+        assert_eq!(tracker_same_frame.response_id(), None);
+        assert!(tracker_same_frame.response_id_invalidated());
+
+        let mut tracker_cross_frame = CodexWsTurnTracker::new();
+        tracker_cross_frame
+            .feed_server_text(r#"{"type":"response.created","response":{"id":"resp_anchor"}}"#)
+            .unwrap();
+        assert_eq!(tracker_cross_frame.response_id(), Some("resp_anchor"));
+        tracker_cross_frame
+            .feed_server_text(
+                r#"{"type":"response.completed","response":{"id":"resp_anchor","object":"response","model":"gpt-6.2-astra","status":"completed","output_text":"ok"},"response_id":"resp_mismatch"}"#,
+            )
+            .unwrap();
+        assert_eq!(tracker_cross_frame.response_id(), None);
+        assert!(tracker_cross_frame.response_id_invalidated());
+
+        let mut tracker_top_only = CodexWsTurnTracker::new();
+        tracker_top_only
+            .feed_server_text(r#"{"type":"response.created","response_id":"   "}"#)
+            .unwrap();
+        assert_eq!(tracker_top_only.response_id(), None);
+        tracker_top_only
+            .feed_server_text(r#"{"type":"response.created","response_id":"resp_top_1"}"#)
+            .unwrap();
+        assert_eq!(tracker_top_only.response_id(), Some("resp_top_1"));
+        assert!(!tracker_top_only.response_id_invalidated());
+        tracker_top_only
+            .feed_server_text(r#"{"type":"response.in_progress","response":{"id":"resp_nested_2"}}"#)
+            .unwrap();
+        assert_eq!(tracker_top_only.response_id(), None);
+        assert!(tracker_top_only.response_id_invalidated());
+
+        // 2. [R14-WS-L4] Valid multi-token `Sec-WebSocket-Protocol` offer separated by RFC 9110
+        //    OWS horizontal tabs MUST serialize canonically with `", "` before masking and succeed.
+        let tab_offer_raw = concat!(
+            "GET /v1/responses HTTP/1.1\r\n",
+            "Host: api.openai.com\r\n",
+            "Upgrade: websocket\r\n",
+            "Connection: Upgrade\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "Sec-WebSocket-Version: 13\r\n",
+            "Sec-WebSocket-Protocol: realtime,\topenai-beta.realtime-v1\t,\tchat.v2\r\n",
+            "\r\n"
+        );
+        let split = parse_and_split_ws_upgrade(tab_offer_raw.as_bytes(), "api.openai.com")
+            .expect("R14-WS-L4: tab-separated Sec-WebSocket-Protocol tokens must succeed");
+        let proto_slice = split
+            .record0_layout
+            .secret_spans
+            .iter()
+            .zip(split.secret_slices())
+            .find(|(span, _)| span.header_name == "sec-websocket-protocol")
+            .map(|(_, s)| s)
+            .expect("sec-websocket-protocol secret span present");
+        assert_eq!(
+            proto_slice,
+            b"realtime, openai-beta.realtime-v1, chat.v2",
+            "R14-WS-L4: subprotocol tokens must be canonically serialized with ', '"
+        );
+        assert_eq!(
+            extract_offered_ws_protocol_sha384s_from_split(&split),
+            extract_offered_ws_protocol_sha384s_from_raw_head(tab_offer_raw.as_bytes()).unwrap(),
+            "R14-WS-L4: offered protocol SHA-384 digests must match raw head after canonicalization"
+        );
     }
 }

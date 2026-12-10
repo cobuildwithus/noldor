@@ -3603,9 +3603,7 @@ fn canonical_tool_call_matches(
     if expected.server_label != actual.server_label {
         return false;
     }
-    if let Some(ref exp_id) = expected.call_id
-        && actual.call_id.as_deref() != Some(exp_id.as_str())
-    {
+    if expected.call_id != actual.call_id {
         return false;
     }
     if expected_args_hashed {
@@ -6258,17 +6256,27 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
     }
     enum ResponsesSlot {
         Message {
+            output_index: Option<u64>,
+            output_index_conflict: bool,
+            item_id: Option<String>,
             delta_text: String,
             done_text: String,
             finalized_text: Option<String>,
         },
         Tool {
+            output_index: Option<u64>,
+            output_index_conflict: bool,
             item_id: Option<String>,
             call: CanonicalToolCall,
             args_buf: String,
             has_args_buf: bool,
             finalized: Option<CanonicalToolCall>,
         },
+    }
+    struct CompletedOutputSnapshot {
+        output_len: usize,
+        tools: Vec<(u64, Option<String>, CanonicalToolCall)>,
+        message_slots: HashMap<u64, Option<String>>,
     }
 
     let mut anthropic_slots: Vec<AnthropicSlot> = Vec::new();
@@ -6290,7 +6298,7 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
     let mut resp_by_output_idx_no_id: HashMap<u64, usize> = HashMap::new();
     let mut resp_by_item_id_no_idx: HashMap<String, usize> = HashMap::new();
     let mut completed_segments: Option<Vec<OrderedAssistantSegment>> = None;
-    let mut completed_tools_with_ids: Option<Vec<(Option<String>, CanonicalToolCall)>> = None;
+    let mut completed_snapshot: Option<CompletedOutputSnapshot> = None;
 
     let find_resp_slot = |ev: &Value,
                           slots: &[ResponsesSlot],
@@ -6441,12 +6449,49 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                     .is_some_and(|s| !s.is_empty())
             {
                 completed_segments = Some(extract_openai_responses_ordered_segments(resp));
-                completed_tools_with_ids = Some(
-                    resp.get("output")
-                        .and_then(Value::as_array)
-                        .map(|arr| extract_openai_responses_tool_calls_with_item_ids_from_output(arr))
-                        .unwrap_or_default(),
-                );
+                completed_snapshot = resp.get("output").and_then(Value::as_array).map(|arr| {
+                    let mut tools = Vec::new();
+                    let mut message_slots = HashMap::new();
+                    for (idx, item) in arr.iter().enumerate() {
+                        let out_idx = idx as u64;
+                        let Some(item_obj) = item.as_object() else {
+                            continue;
+                        };
+                        if obj_has_explicit_non_assistant_role(item_obj) {
+                            continue;
+                        }
+                        let item_id = item_obj
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        if let Some(t) = item_obj.get("type").and_then(Value::as_str)
+                            && is_tool_call_type(t)
+                        {
+                            tools.push((out_idx, item_id, extract_tool_call_from_obj(item, t)));
+                        } else if item_obj
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .is_none_or(|t| t.trim().eq_ignore_ascii_case("message"))
+                        {
+                            message_slots.insert(out_idx, item_id);
+                        }
+                        if let Some(tcs) = item_obj.get("tool_calls").and_then(Value::as_array) {
+                            for tc in tcs {
+                                tools.push((
+                                    out_idx,
+                                    None,
+                                    extract_tool_call_from_obj(tc, "function"),
+                                ));
+                            }
+                        }
+                    }
+                    CompletedOutputSnapshot {
+                        output_len: arr.len(),
+                        tools,
+                        message_slots,
+                    }
+                });
             }
             return;
         }
@@ -6466,6 +6511,8 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                 && is_tool_call_type(t)
             {
                 Some(ResponsesSlot::Tool {
+                    output_index: out_idx,
+                    output_index_conflict: false,
                     item_id: item_id.clone(),
                     call: extract_tool_call_from_obj(item, t),
                     args_buf: String::new(),
@@ -6478,6 +6525,9 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                 .is_none_or(|t| t.trim().eq_ignore_ascii_case("message"))
             {
                 Some(ResponsesSlot::Message {
+                    output_index: out_idx,
+                    output_index_conflict: false,
+                    item_id: item_id.clone(),
                     delta_text: extract_openai_responses_output_item_text(item_obj),
                     done_text: String::new(),
                     finalized_text: None,
@@ -6535,11 +6585,22 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                 let tc = extract_tool_call_from_obj(item, t);
                 if let Some(pos) = existing_pos
                     && let Some(ResponsesSlot::Tool {
+                        output_index: slot_out_idx,
+                        output_index_conflict,
                         item_id: slot_item_id,
                         finalized,
                         ..
                     }) = responses_slots.get_mut(pos)
                 {
+                    if let Some(k) = out_idx {
+                        if let Some(prev) = *slot_out_idx {
+                            if prev != k {
+                                *output_index_conflict = true;
+                            }
+                        } else {
+                            *slot_out_idx = Some(k);
+                        }
+                    }
                     if slot_item_id.is_none()
                         && let Some(id) = item_id
                     {
@@ -6549,6 +6610,8 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                 } else {
                     let pos = responses_slots.len();
                     responses_slots.push(ResponsesSlot::Tool {
+                        output_index: out_idx,
+                        output_index_conflict: false,
                         item_id: item_id.map(str::to_string),
                         call: tc.clone(),
                         args_buf: String::new(),
@@ -6569,13 +6632,35 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
             {
                 let txt = extract_openai_responses_output_item_text(item_obj);
                 if let Some(pos) = existing_pos
-                    && let Some(ResponsesSlot::Message { finalized_text, .. }) =
-                        responses_slots.get_mut(pos)
+                    && let Some(ResponsesSlot::Message {
+                        output_index: slot_out_idx,
+                        output_index_conflict,
+                        item_id: slot_item_id,
+                        finalized_text,
+                        ..
+                    }) = responses_slots.get_mut(pos)
                 {
+                    if let Some(k) = out_idx {
+                        if let Some(prev) = *slot_out_idx {
+                            if prev != k {
+                                *output_index_conflict = true;
+                            }
+                        } else {
+                            *slot_out_idx = Some(k);
+                        }
+                    }
+                    if slot_item_id.is_none()
+                        && let Some(id) = item_id
+                    {
+                        *slot_item_id = Some(id.to_string());
+                    }
                     *finalized_text = Some(txt);
                 } else {
                     let pos = responses_slots.len();
                     responses_slots.push(ResponsesSlot::Message {
+                        output_index: out_idx,
+                        output_index_conflict: false,
+                        item_id: item_id.map(str::to_string),
                         delta_text: String::new(),
                         done_text: String::new(),
                         finalized_text: Some(txt),
@@ -6604,20 +6689,46 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                 &resp_by_output_idx_no_id,
                 &resp_by_item_id_no_idx,
             );
+            let out_idx = ev.get("output_index").and_then(Value::as_u64);
+            let item_id = ev
+                .get("item_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             if let Some(pos) = target_pos
-                && let Some(ResponsesSlot::Message { delta_text, .. }) =
-                    responses_slots.get_mut(pos)
+                && let Some(ResponsesSlot::Message {
+                    output_index: slot_out_idx,
+                    output_index_conflict,
+                    item_id: slot_item_id,
+                    delta_text,
+                    ..
+                }) = responses_slots.get_mut(pos)
             {
+                if let Some(k) = out_idx {
+                    if let Some(prev) = *slot_out_idx {
+                        if prev != k {
+                            *output_index_conflict = true;
+                        }
+                    } else {
+                        *slot_out_idx = Some(k);
+                    }
+                }
+                if slot_item_id.is_none()
+                    && let Some(ref id) = item_id
+                {
+                    *slot_item_id = Some(id.clone());
+                }
                 delta_text.push_str(t);
             } else {
                 let pos = responses_slots.len();
                 responses_slots.push(ResponsesSlot::Message {
+                    output_index: out_idx,
+                    output_index_conflict: false,
+                    item_id: item_id.clone(),
                     delta_text: t.to_string(),
                     done_text: String::new(),
                     finalized_text: None,
                 });
-                let out_idx = ev.get("output_index").and_then(Value::as_u64);
-                let item_id = ev.get("item_id").and_then(Value::as_str).map(str::to_string);
                 match (out_idx, item_id) {
                     (Some(k), Some(id)) => {
                         resp_by_output_idx.insert(k, pos);
@@ -6651,23 +6762,51 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                 &resp_by_output_idx_no_id,
                 &resp_by_item_id_no_idx,
             );
+            let out_idx = ev.get("output_index").and_then(Value::as_u64);
+            let item_id = ev
+                .get("item_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             if let Some(pos) = target_pos
-                && let Some(ResponsesSlot::Message { done_text, .. }) =
-                    responses_slots.get_mut(pos)
+                && let Some(ResponsesSlot::Message {
+                    output_index: slot_out_idx,
+                    output_index_conflict,
+                    item_id: slot_item_id,
+                    done_text,
+                    ..
+                }) = responses_slots.get_mut(pos)
             {
+                if let Some(k) = out_idx {
+                    if let Some(prev) = *slot_out_idx {
+                        if prev != k {
+                            *output_index_conflict = true;
+                        }
+                    } else {
+                        *slot_out_idx = Some(k);
+                    }
+                }
+                if slot_item_id.is_none()
+                    && let Some(ref id) = item_id
+                {
+                    *slot_item_id = Some(id.clone());
+                }
                 done_text.push_str(t);
             } else {
                 let pos = responses_slots.len();
                 responses_slots.push(ResponsesSlot::Message {
+                    output_index: out_idx,
+                    output_index_conflict: false,
+                    item_id: item_id.clone(),
                     delta_text: String::new(),
                     done_text: t.to_string(),
                     finalized_text: None,
                 });
-                if let Some(k) = ev.get("output_index").and_then(Value::as_u64) {
+                if let Some(k) = out_idx {
                     resp_by_output_idx.insert(k, pos);
                 }
-                if let Some(id) = ev.get("item_id").and_then(Value::as_str) {
-                    resp_by_item_id.insert(id.to_string(), pos);
+                if let Some(id) = item_id {
+                    resp_by_item_id.insert(id, pos);
                 }
             }
             return;
@@ -6933,19 +7072,21 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
         if cs_has_text || responses_slots.is_empty() {
             return Some(norm_cs);
         }
-        // [R13-Pr-M3] Preserve original output slot positions when merging a tools-only completion
-        // snapshot into streamed `responses_slots`: NEVER drop streamed tool slots and append all
-        // completed tools after subsequent text, and fail closed (`None`) on ambiguous/unmatched
-        // or reordered tool slots!
-        let completed_tools = completed_tools_with_ids.unwrap_or_default();
+        // [R13-Pr-M3 / R14-Pr-M6] Preserve original output slot positions when merging a tools-only
+        // completion snapshot into streamed `responses_slots`: NEVER drop streamed tool slots or
+        // blindly append completion-only tools after later streamed text, and fail closed (`None`)
+        // whenever relative ordering cannot be established unambiguously!
         let streamed_tool_count = responses_slots
             .iter()
             .filter(|s| matches!(s, ResponsesSlot::Tool { .. }))
             .count();
         if streamed_tool_count == 0 {
-            let mut combined = Vec::new();
+            let mut streamed_texts: Vec<(Option<u64>, bool, Option<String>, String)> = Vec::new();
             for slot in responses_slots {
                 if let ResponsesSlot::Message {
+                    output_index,
+                    output_index_conflict,
+                    item_id,
                     delta_text,
                     done_text,
                     finalized_text,
@@ -6961,13 +7102,68 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                         done_text
                     };
                     if !txt.is_empty() {
-                        combined.push(OrderedAssistantSegment::Text(txt));
+                        streamed_texts.push((output_index, output_index_conflict, item_id, txt));
                     }
                 }
             }
-            combined.extend(norm_cs);
+            if norm_cs.is_empty() {
+                let only_text: Vec<OrderedAssistantSegment> = streamed_texts
+                    .into_iter()
+                    .map(|(_, _, _, txt)| OrderedAssistantSegment::Text(txt))
+                    .collect();
+                return Some(normalize_ordered_assistant_segments(only_text));
+            }
+            if streamed_texts.is_empty() {
+                return Some(norm_cs);
+            }
+            let Some(snap) = completed_snapshot else {
+                return None;
+            };
+            if snap.tools.is_empty() {
+                return None;
+            }
+            let tool_indices: HashSet<u64> = snap.tools.iter().map(|(idx, _, _)| *idx).collect();
+            let mut seen_msg_indices: HashSet<u64> = HashSet::new();
+            let mut indexed_segments: Vec<(u64, usize, OrderedAssistantSegment)> =
+                Vec::with_capacity(streamed_texts.len() + snap.tools.len());
+            let mut seq = 0usize;
+            for (out_idx_opt, conflict, slot_item_id, txt) in streamed_texts {
+                if conflict {
+                    return None;
+                }
+                let Some(msg_idx) = out_idx_opt else {
+                    return None;
+                };
+                if !seen_msg_indices.insert(msg_idx) || tool_indices.contains(&msg_idx) {
+                    return None;
+                }
+                if (msg_idx as usize) >= snap.output_len {
+                    return None;
+                }
+                let Some(comp_msg_item_id) = snap.message_slots.get(&msg_idx) else {
+                    return None;
+                };
+                if let (Some(siid), Some(ciid)) =
+                    (slot_item_id.as_deref(), comp_msg_item_id.as_deref())
+                    && siid != ciid
+                {
+                    return None;
+                }
+                indexed_segments.push((msg_idx, seq, OrderedAssistantSegment::Text(txt)));
+                seq += 1;
+            }
+            for (tool_idx, _, tool_call) in snap.tools {
+                indexed_segments.push((tool_idx, seq, OrderedAssistantSegment::Tool(tool_call)));
+                seq += 1;
+            }
+            indexed_segments.sort_by_key(|(out_idx, order, _)| (*out_idx, *order));
+            let combined: Vec<OrderedAssistantSegment> = indexed_segments
+                .into_iter()
+                .map(|(_, _, seg)| seg)
+                .collect();
             return Some(normalize_ordered_assistant_segments(combined));
         }
+        let completed_tools = completed_snapshot.map(|s| s.tools).unwrap_or_default();
         if streamed_tool_count != completed_tools.len() {
             return None;
         }
@@ -6980,6 +7176,7 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                     delta_text,
                     done_text,
                     finalized_text,
+                    ..
                 } => {
                     let txt = if !delta_text.is_empty() {
                         delta_text
@@ -7002,7 +7199,7 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                 } => {
                     let slot_call = finalized.as_ref().unwrap_or(&call);
                     let mut candidates: Vec<usize> = Vec::new();
-                    for (j, (comp_item_id, comp_call)) in completed_tools.iter().enumerate() {
+                    for (j, (_, comp_item_id, comp_call)) in completed_tools.iter().enumerate() {
                         if claimed[j] {
                             continue;
                         }
@@ -7037,7 +7234,7 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                     claimed[matched_idx] = true;
                     last_matched_idx = Some(matched_idx);
                     combined.push(OrderedAssistantSegment::Tool(
-                        completed_tools[matched_idx].1.clone(),
+                        completed_tools[matched_idx].2.clone(),
                     ));
                 }
             }
@@ -7134,6 +7331,7 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                 delta_text,
                 done_text,
                 finalized_text,
+                ..
             } => {
                 let txt = if !delta_text.is_empty() {
                     delta_text
@@ -7847,13 +8045,14 @@ impl AnchorToolCall {
             (None, None) => {}
             _ => return false,
         }
-        if let Some(exp_id_hash) = self.call_id_sha384 {
-            let Some(act_id) = actual.call_id.as_deref() else {
-                return false;
-            };
-            if !bool::from(hash_tool_call_id_sha384(act_id).ct_eq(&exp_id_hash)) {
-                return false;
+        match (self.call_id_sha384, actual.call_id.as_deref()) {
+            (Some(exp_id_hash), Some(act_id)) => {
+                if !bool::from(hash_tool_call_id_sha384(act_id).ct_eq(&exp_id_hash)) {
+                    return false;
+                }
             }
+            (None, None) => {}
+            _ => return false,
         }
         bool::from(hash_tool_args_sha384(actual.args_canonical.as_deref()).ct_eq(&self.args_sha384))
     }
@@ -13482,16 +13681,39 @@ async fn run_verifier_connection_with_timeouts(
         &policy_hash_sha384_hex,
         None,
     );
-    let tee_attestation = config
-        .tee_attester
-        .attest(&tee_binding_sha384, None)
-        .context("verifier hardware TEE attestation generation failed")?;
+    // [R14-Pr-M16] Isolate synchronous hardware TEE attestation onto Tokio's blocking pool AND
+    // bound it strictly inside `link_deadline.min(now + ctrl_op_timeout)` so a stalled attester
+    // can never hold an async worker thread or socket past the hard link deadline!
+    if tokio::time::Instant::now() >= link_deadline {
+        bail!(
+            "verifier daemon link exceeded maximum lifetime ({}s) before hardware TEE attestation",
+            max_link_lifetime.as_secs()
+        );
+    }
+    let tee_attester = Arc::clone(&config.tee_attester);
+    let attest_deadline = link_deadline.min(tokio::time::Instant::now() + ctrl_op_timeout);
+    let tee_attestation = timeout_at(
+        attest_deadline,
+        tokio::task::spawn_blocking(move || tee_attester.attest(&tee_binding_sha384, None)),
+    )
+    .await
+    .map_err(|_| anyhow!("verifier hardware TEE attestation timed out"))?
+    .map_err(|e| anyhow!("verifier hardware TEE attestation task failed: {e}"))?
+    .context("verifier hardware TEE attestation generation failed")?;
 
     // 1. Upgrade TCP link with 1-RTT Hybrid ML-KEM-1024 + X25519 -> AES-256-GCM,
     //    authenticated by Verifier's persistent Dual-PQ keypair (ML-DSA-87 + SLH-DSA-SHA2-256f)
     //    and optionally carrying the hardware TEE attestation bundle.
-    let pq_stream = timeout(
-        PQ_HANDSHAKE_TIMEOUT.min(max_link_lifetime),
+    // [R14-Pr-M16] Clamp PQ transport handshake strictly to the remaining absolute `link_deadline`!
+    if tokio::time::Instant::now() >= link_deadline {
+        bail!(
+            "verifier daemon link exceeded maximum lifetime ({}s) before PQ transport handshake",
+            max_link_lifetime.as_secs()
+        );
+    }
+    let pq_deadline = link_deadline.min(tokio::time::Instant::now() + PQ_HANDSHAKE_TIMEOUT);
+    let pq_stream = timeout_at(
+        pq_deadline,
         Box::pin(server_accept_pq_authenticated_with_attestation_and_sem(
             counting,
             Some(Arc::clone(&keypair)),
@@ -19809,10 +20031,12 @@ async fn run_verifier_connection_with_timeouts(
                                         break;
                                     }
 
-                                    // Answer upstream RFC 6455 keepalive Pings immediately during active turns
-                                    // (protocol v3+) so long Codex reasoning turns do not hit upstream's
-                                    // ~80s keepalive ping timeout (even under commit_before_decrypt).
-                                    if !is_complete
+                                    // [R14-Pr-M7] Validate active-turn Ping limits BEFORE
+                                    // releasing ResponseChunk or sending WsTurnPing, and in
+                                    // non-CBD streaming mode with no incomplete frame release the
+                                    // decrypted ResponseChunk BEFORE sending WsTurnPing so Relay
+                                    // can corroborate the upstream Ping BEFORE writing Pong!
+                                    let active_pong_payload = if !is_complete
                                         && !upstream_closed
                                         && negotiated_protocol_version >= 3
                                         && let Some(pong_payload) = needs_pong
@@ -19832,6 +20056,62 @@ async fn run_verifier_connection_with_timeouts(
                                             ));
                                             break;
                                         }
+                                        Some(pong_payload)
+                                    } else {
+                                        None
+                                    };
+                                    let has_incomplete_non_cbd = !commit_before_decrypt
+                                        && session
+                                            .ws_state
+                                            .as_ref()
+                                            .unwrap()
+                                            .server_decoder
+                                            .has_buffered_incomplete();
+                                    let sent_non_cbd_chunk_before_pong =
+                                        !commit_before_decrypt && !has_incomplete_non_cbd;
+                                    if sent_non_cbd_chunk_before_pong {
+                                        let out_bytes = if non_cbd_ws_buf.is_empty() {
+                                            std::mem::take(&mut *pt)
+                                        } else {
+                                            if non_cbd_ws_buf.len().saturating_add(pt.len())
+                                                > MAX_COMMIT_BEFORE_DECRYPT_BYTES
+                                            {
+                                                session.close_for_turns();
+                                                turn_error = Some(format!(
+                                                    "buffered incomplete WS frame exceeded limit ({MAX_COMMIT_BEFORE_DECRYPT_BYTES} B)"
+                                                ));
+                                                break;
+                                            }
+                                            non_cbd_ws_buf.extend_from_slice(&pt);
+                                            std::mem::take(&mut *non_cbd_ws_buf)
+                                        };
+                                        let mut chunk_msg = ServerMsg::ResponseChunk {
+                                            first_ordinal,
+                                            consumed_through: session.record_ordinal,
+                                            conn_id,
+                                            turn_id,
+                                            plaintext: out_bytes,
+                                            is_complete,
+                                            upstream_closed,
+                                        };
+                                        let send_chunk_res =
+                                            send_ctrl(&mut ctrl, &chunk_msg).await;
+                                        if let ServerMsg::ResponseChunk {
+                                            ref mut plaintext, ..
+                                        } = chunk_msg
+                                        {
+                                            plaintext.zeroize();
+                                        }
+                                        send_chunk_res?;
+                                        if is_complete {
+                                            break;
+                                        }
+                                    }
+
+                                    // Answer upstream RFC 6455 keepalive Pings immediately during active turns
+                                    // (protocol v3+) so long Codex reasoning turns do not hit upstream's
+                                    // ~80s keepalive ping timeout (even under commit_before_decrypt).
+                                    if let Some(pong_payload) = active_pong_payload {
                                         turn_pongs_sent += 1;
                                         send_ctrl(
                                             &mut ctrl,
@@ -20109,39 +20389,35 @@ async fn run_verifier_connection_with_timeouts(
                                             }
                                         }
                                     }
-                                    if commit_before_decrypt {
-                                        if buffered_plaintext.len().saturating_add(pt.len())
-                                            > MAX_COMMIT_BEFORE_DECRYPT_BYTES
-                                        {
-                                            session.close_for_turns();
-                                            turn_error = Some(format!(
-                                                "commit_before_decrypt WS turn exceeded buffer limit ({MAX_COMMIT_BEFORE_DECRYPT_BYTES} B)"
-                                            ));
-                                            break;
-                                        }
-                                        buffered_plaintext.extend_from_slice(&pt);
-                                        if is_complete {
-                                            break;
-                                        }
-                                        send_ctrl(
-                                            &mut ctrl,
-                                            &ServerMsg::ResponseChunk {
-                                                first_ordinal, consumed_through: session.record_ordinal, conn_id,
-                                                turn_id,
-                                                plaintext: Vec::new(),
-                                                is_complete: false,
-                                                upstream_closed: false,
-                                            },
-                                        )
-                                        .await?;
-                                    } else {
-                                        let has_incomplete = session
-                                            .ws_state
-                                            .as_ref()
-                                            .unwrap()
-                                            .server_decoder
-                                            .has_buffered_incomplete();
-                                        if has_incomplete {
+                                    if !sent_non_cbd_chunk_before_pong {
+                                        if commit_before_decrypt {
+                                            if buffered_plaintext.len().saturating_add(pt.len())
+                                                > MAX_COMMIT_BEFORE_DECRYPT_BYTES
+                                            {
+                                                session.close_for_turns();
+                                                turn_error = Some(format!(
+                                                    "commit_before_decrypt WS turn exceeded buffer limit ({MAX_COMMIT_BEFORE_DECRYPT_BYTES} B)"
+                                                ));
+                                                break;
+                                            }
+                                            buffered_plaintext.extend_from_slice(&pt);
+                                            if is_complete {
+                                                break;
+                                            }
+                                            send_ctrl(
+                                                &mut ctrl,
+                                                &ServerMsg::ResponseChunk {
+                                                    first_ordinal,
+                                                    consumed_through: session.record_ordinal,
+                                                    conn_id,
+                                                    turn_id,
+                                                    plaintext: Vec::new(),
+                                                    is_complete: false,
+                                                    upstream_closed: false,
+                                                },
+                                            )
+                                            .await?;
+                                        } else {
                                             // [R7-Pr-M5] Hold unvalidated partial/fragmented WS
                                             // frame prefixes until frame type & fragmentation
                                             // state complete validation!
@@ -20158,7 +20434,9 @@ async fn run_verifier_connection_with_timeouts(
                                             send_ctrl(
                                                 &mut ctrl,
                                                 &ServerMsg::ResponseChunk {
-                                                    first_ordinal, consumed_through: session.record_ordinal, conn_id,
+                                                    first_ordinal,
+                                                    consumed_through: session.record_ordinal,
+                                                    conn_id,
                                                     turn_id,
                                                     plaintext: Vec::new(),
                                                     is_complete: false,
@@ -20166,41 +20444,6 @@ async fn run_verifier_connection_with_timeouts(
                                                 },
                                             )
                                             .await?;
-                                        } else {
-                                            let out_bytes = if non_cbd_ws_buf.is_empty() {
-                                                std::mem::take(&mut *pt)
-                                            } else {
-                                                if non_cbd_ws_buf.len().saturating_add(pt.len())
-                                                    > MAX_COMMIT_BEFORE_DECRYPT_BYTES
-                                                {
-                                                    session.close_for_turns();
-                                                    turn_error = Some(format!(
-                                                        "buffered incomplete WS frame exceeded limit ({MAX_COMMIT_BEFORE_DECRYPT_BYTES} B)"
-                                                    ));
-                                                    break;
-                                                }
-                                                non_cbd_ws_buf.extend_from_slice(&pt);
-                                                std::mem::take(&mut *non_cbd_ws_buf)
-                                            };
-                                            let mut chunk_msg = ServerMsg::ResponseChunk {
-                                                first_ordinal, consumed_through: session.record_ordinal, conn_id,
-                                                turn_id,
-                                                plaintext: out_bytes,
-                                                is_complete,
-                                                upstream_closed,
-                                            };
-                                            let send_chunk_res =
-                                                send_ctrl(&mut ctrl, &chunk_msg).await;
-                                            if let ServerMsg::ResponseChunk {
-                                                ref mut plaintext, ..
-                                            } = chunk_msg
-                                            {
-                                                plaintext.zeroize();
-                                            }
-                                            send_chunk_res?;
-                                            if is_complete {
-                                                break;
-                                            }
                                         }
                                     }
                                 }
@@ -21393,6 +21636,26 @@ async fn run_verifier_connection_with_timeouts(
                             && let Some(&oldest_conn) = completed_summaries.keys().next()
                         {
                             completed_summaries.remove(&oldest_conn);
+                            // [R14-Pr-M13] Reclaim any excess unreferenced warm-up audit proofs
+                            // once an evicted summary drops its dependency.
+                            while verified_warmup_close_audits.len() > MAX_COMPLETED_SUMMARIES {
+                                if let Some(&evict_cid) = verified_warmup_close_audits.iter().find(|&&cid| {
+                                    !completed_summaries
+                                        .values()
+                                        .any(|s| s.inherited_fast_body_source_conn_id == Some(cid))
+                                        && !sessions
+                                            .values()
+                                            .any(|s| s.summary.inherited_fast_body_source_conn_id == Some(cid))
+                                        && !link_last_primary_anchor
+                                            .entries
+                                            .iter()
+                                            .any(|(_, e)| e.is_warmup_anchor && e.source_conn_id == cid)
+                                }) {
+                                    verified_warmup_close_audits.remove(&evict_cid);
+                                } else {
+                                    break;
+                                }
+                            }
                         }
                         completed_summaries.insert(
                             conn_id,
@@ -21403,14 +21666,29 @@ async fn run_verifier_connection_with_timeouts(
                             ),
                         );
                     } else if completed_ws_warmup && any_fast_body_record_sent && !z_forbidden {
-                        // [R8-Pr-H3 / R8-NS-H1] Retain the disclosed `Z`-derived close-audit
-                        // expectation for a closed fast-body Codex WS warm-up-only connection so
-                        // `ClientMsg::AckWarmupCloseAudit` can verify the Relay's MAC before any
-                        // reconnected successor can sign `"relay-attested-close-audit"`.
-                        if pending_warmup_close_audits.len() >= MAX_COMPLETED_SUMMARIES
-                            && let Some(&oldest_cid) = pending_warmup_close_audits.keys().next()
-                        {
-                            pending_warmup_close_audits.remove(&oldest_cid);
+                        // [R8-Pr-H3 / R8-NS-H1 / R14-Pr-M13] Retain the disclosed `Z`-derived
+                        // close-audit expectation for a closed fast-body Codex WS warm-up-only
+                        // connection so `ClientMsg::AckWarmupCloseAudit` can verify the Relay's
+                        // MAC before any reconnected successor can sign
+                        // `"relay-attested-close-audit"`, never evicting entries still referenced
+                        // by any unfinalized summary, live session, or active warm-up anchor!
+                        while pending_warmup_close_audits.len() >= MAX_COMPLETED_SUMMARIES {
+                            if let Some(&oldest_cid) = pending_warmup_close_audits.keys().find(|&&cid| {
+                                !completed_summaries
+                                    .values()
+                                    .any(|s| s.inherited_fast_body_source_conn_id == Some(cid))
+                                    && !sessions
+                                        .values()
+                                        .any(|s| s.summary.inherited_fast_body_source_conn_id == Some(cid))
+                                    && !link_last_primary_anchor
+                                        .entries
+                                        .iter()
+                                        .any(|(_, e)| e.is_warmup_anchor && e.source_conn_id == cid)
+                            }) {
+                                pending_warmup_close_audits.remove(&oldest_cid);
+                            } else {
+                                break;
+                            }
                         }
                         pending_warmup_close_audits.insert(
                             conn_id,
@@ -21562,7 +21840,38 @@ async fn run_verifier_connection_with_timeouts(
                     false
                 };
                 let inherited_anti_body_tamper_ok = match fin.inherited_fast_body_source_conn_id {
-                    Some(src_cid) => verified_warmup_close_audits.remove(&src_cid),
+                    Some(src_cid) => {
+                        let still_referenced = completed_summaries
+                            .values()
+                            .any(|s| s.inherited_fast_body_source_conn_id == Some(src_cid))
+                            || sessions
+                                .values()
+                                .any(|s| s.summary.inherited_fast_body_source_conn_id == Some(src_cid));
+                        let ok = if still_referenced {
+                            verified_warmup_close_audits.contains(&src_cid)
+                        } else {
+                            verified_warmup_close_audits.remove(&src_cid)
+                        };
+                        while verified_warmup_close_audits.len() > MAX_COMPLETED_SUMMARIES {
+                            if let Some(&evict_cid) = verified_warmup_close_audits.iter().find(|&&cid| {
+                                !completed_summaries
+                                    .values()
+                                    .any(|s| s.inherited_fast_body_source_conn_id == Some(cid))
+                                    && !sessions
+                                        .values()
+                                        .any(|s| s.summary.inherited_fast_body_source_conn_id == Some(cid))
+                                    && !link_last_primary_anchor
+                                        .entries
+                                        .iter()
+                                        .any(|(_, e)| e.is_warmup_anchor && e.source_conn_id == cid)
+                            }) {
+                                verified_warmup_close_audits.remove(&evict_cid);
+                            } else {
+                                break;
+                            }
+                        }
+                        ok
+                    }
                     None => true,
                 };
                 let effective_anti_body_tamper_ok =
@@ -21756,10 +22065,26 @@ async fn run_verifier_connection_with_timeouts(
                     continue;
                 }
                 consecutive_noop_msgs = 0;
-                if verified_warmup_close_audits.len() >= MAX_COMPLETED_SUMMARIES
-                    && let Some(&oldest_cid) = verified_warmup_close_audits.iter().next()
-                {
-                    verified_warmup_close_audits.remove(&oldest_cid);
+                // [R14-Pr-M13] Evict ONLY unreferenced warm-up close-audit proofs so churn can
+                // never drop an acknowledgement still needed by an unfinalized primary summary,
+                // live session, or active warm-up reconnect anchor!
+                while verified_warmup_close_audits.len() >= MAX_COMPLETED_SUMMARIES {
+                    if let Some(&evict_cid) = verified_warmup_close_audits.iter().find(|&&cid| {
+                        !completed_summaries
+                            .values()
+                            .any(|s| s.inherited_fast_body_source_conn_id == Some(cid))
+                            && !sessions
+                                .values()
+                                .any(|s| s.summary.inherited_fast_body_source_conn_id == Some(cid))
+                            && !link_last_primary_anchor
+                                .entries
+                                .iter()
+                                .any(|(_, e)| e.is_warmup_anchor && e.source_conn_id == cid)
+                    }) {
+                        verified_warmup_close_audits.remove(&evict_cid);
+                    } else {
+                        break;
+                    }
                 }
                 verified_warmup_close_audits.insert(conn_id);
                 send_ctrl(&mut ctrl, &ServerMsg::Ack).await?;
@@ -23028,6 +23353,18 @@ impl RelayDaemon {
             );
         }
 
+        // [R14-Pr-M14] Check any inherited fast-body warm-up close-audit dependency locally
+        // BEFORE sending `ClientMsg::FinalizeSummary` (or deleting local pins) so premature
+        // finalization returns a retryable error WITHOUT consuming Verifier's retained summary!
+        if let Some(pins) = guard.summary_pins.get(&conn_id)
+            && let Some(source) = pins.inherited_source
+            && guard.summary_pins.get(&source).and_then(|s| s.audit_ok) != Some(true)
+        {
+            bail!(
+                "missing verified close audit for inherited warmup conn_id={source} (anti_body_tamper_ok=false); close and audit warmup before finalizing conn_id={conn_id}"
+            );
+        }
+
         let effective_redact = redact_summary_text || guard.config.redact_summary_text;
         let effective_commit = repo_commit_sha.or_else(|| guard.config.repo_commit_sha.clone());
         let close_audit_ack = guard.close_audit_acks.get(&conn_id).cloned();
@@ -23092,17 +23429,18 @@ impl RelayDaemon {
                 }
                 let pins = guard
                     .summary_pins
-                    .remove(&conn_id)
+                    .get(&conn_id)
                     .context("missing local session facts")?;
                 if pins.inherited_source.is_some_and(|source| {
                     guard.summary_pins.get(&source).and_then(|s| s.audit_ok) != Some(true)
                 }) {
-                    bail!("missing verified close audit for inherited warmup");
+                    bail!("missing verified close audit for inherited warmup (anti_body_tamper_ok=false)");
                 }
                 if let Err(error) = pins.verify(&signed.payload) {
                     guard.daemon_broken = true;
                     return Err(error);
                 }
+                guard.summary_pins.remove(&conn_id);
                 guard.prune_stale_warmup_pins();
                 Ok(signed)
             }
@@ -23231,9 +23569,43 @@ impl RelayDaemon {
         W: AsyncWrite + Unpin,
         F: FnMut(&[u8]) -> Result<()>,
     {
+        self.execute_ws_turn_with_guards(
+            ws,
+            client_json_text,
+            local_writer,
+            || Ok(()),
+            check_auto_pong,
+        )
+        .await
+    }
+
+    /// Executes one attested Codex WebSocket turn like [`Self::execute_ws_turn_with_pong_guard`],
+    /// additionally invoking `pre_send_admitted` AFTER acquiring the daemon lock (and after
+    /// draining any idle server records), IMMEDIATELY BEFORE sending `WsStartTurn` / outbound WS
+    /// turn frame bytes upstream (`[R14-SC-H1]`). Returning `Err` aborts locally before any turn
+    /// bytes are sent to Verifier or upstream.
+    pub async fn execute_ws_turn_with_guards<W, FPre, FPong>(
+        &self,
+        ws: &mut WsSessionHandle,
+        client_json_text: &str,
+        local_writer: &mut W,
+        pre_send_admitted: FPre,
+        check_auto_pong: FPong,
+    ) -> Result<TurnExecutionResult>
+    where
+        W: AsyncWrite + Unpin,
+        FPre: FnOnce() -> Result<()>,
+        FPong: FnMut(&[u8]) -> Result<()>,
+    {
         let mut guard = self.inner.lock().await;
-        Box::pin(guard.execute_ws_turn_locked(ws, client_json_text, local_writer, check_auto_pong))
-            .await
+        Box::pin(guard.execute_ws_turn_locked(
+            ws,
+            client_json_text,
+            local_writer,
+            pre_send_admitted,
+            check_auto_pong,
+        ))
+        .await
     }
 
     /// Sends one masked client RFC 6455 control frame (`Ping`, `Pong`, or `Close`) over an active
@@ -23244,8 +23616,25 @@ impl RelayDaemon {
         ws: &mut WsSessionHandle,
         msg: &WsMessage,
     ) -> Result<()> {
+        self.send_ws_control_frame_with_guard(ws, msg, || Ok(()))
+            .await
+    }
+
+    /// Sends one masked client RFC 6455 control frame (`Ping`, `Pong`, or `Close`) over an active
+    /// [`WsSessionHandle`] like [`Self::send_ws_control_frame`], additionally invoking
+    /// `pre_send_admitted` AFTER acquiring the daemon lock, IMMEDIATELY BEFORE sending
+    /// `WsSendControl` / outbound control frame bytes upstream (`[R14-SC-H1]`).
+    pub async fn send_ws_control_frame_with_guard<FPre>(
+        &self,
+        ws: &mut WsSessionHandle,
+        msg: &WsMessage,
+        pre_send_admitted: FPre,
+    ) -> Result<()>
+    where
+        FPre: FnOnce() -> Result<()>,
+    {
         let mut guard = self.inner.lock().await;
-        Box::pin(guard.send_ws_control_frame_locked(ws, msg)).await
+        Box::pin(guard.send_ws_control_frame_locked(ws, msg, pre_send_admitted)).await
     }
 
     /// Decrypts and validates one upstream TLS 1.3 record received while a WebSocket session is
@@ -23433,19 +23822,29 @@ struct SummaryPins {
     strict: bool,
     all_turns_completed_2xx: bool,
     tools_seen: bool,
+    models_used: Vec<String>,
     models_used_set: HashSet<String>,
+    min_reasoning_effort: Option<ReasoningEffort>,
+    all_primary_requests_had_effort: bool,
     initial: String,
     captured_initial: bool,
     output: String,
     leaves: Vec<[u8; 48]>,
     audit_ok: Option<bool>,
-    warmup_anchor: Option<(String, TurnContinuityAnchor, Instant)>,
+    is_closed: bool,
+    warmup_anchor: Option<(LinkAnchorKey, TurnContinuityAnchor, Instant)>,
     inherited_source: Option<u64>,
 }
 
 impl SummaryPins {
     fn verify(&self, p: &NoldorSummaryReceipt) -> Result<()> {
         let expected_all_2xx = self.all_turns_completed_2xx && !self.leaves.is_empty();
+        let expected_min_effort =
+            if self.all_primary_requests_had_effort && !self.leaves.is_empty() {
+                self.min_reasoning_effort.map(|e| e.as_str().to_string())
+            } else {
+                None
+            };
         if p.server_cert_leaf_sha384 != self.cert
             || p.cipher_suite != self.suite
             || p.key_exchange_group != self.group
@@ -23456,6 +23855,8 @@ impl SummaryPins {
             || p.strict_body_zk_all_turns != Some(self.strict)
             || p.all_turns_completed_2xx != expected_all_2xx
             || p.tools_seen != Some(self.tools_seen)
+            || p.models_used != self.models_used
+            || p.min_reasoning_effort != expected_min_effort
             || Some(p.anti_body_tamper_ok) != self.audit_ok
             || p.initial_prompt_sha384 != self.initial
             || p.final_output_sha384 != self.output
@@ -23470,6 +23871,15 @@ impl SummaryPins {
 }
 
 impl RelayDaemonInner {
+    fn is_live_conn(&self, conn_id: u64) -> bool {
+        self.active_upstream
+            .as_ref()
+            .is_some_and(|u| u.conn_id == conn_id)
+            || self
+                .active_ws_conns
+                .contains(&(self.link_generation, conn_id))
+    }
+
     fn referenced_warmup_sources(&self) -> HashSet<u64> {
         self.summary_pins
             .values()
@@ -23477,37 +23887,71 @@ impl RelayDaemonInner {
             .collect()
     }
 
-    /// [R13-Pr-M5] Drops closed non-primary (warm-up-only) pin entries that have no active
-    /// warm-up anchor and are not referenced as an `inherited_source` by any primary session.
+    /// [R14-Pr-M12] Mirrors Verifier's close-time FIFO eviction of `completed_summaries`
+    /// (`MAX_COMPLETED_SUMMARIES` closed primary sessions) so Relay NEVER evicts an older
+    /// summary's pins before Verifier evicts that summary on connection close!
+    fn evict_closed_primary_pins_to_cap(&mut self) {
+        let mut closed_primary_ids: Vec<u64> = self
+            .summary_pins
+            .iter()
+            .filter_map(|(&id, pins)| (!pins.leaves.is_empty() && pins.is_closed).then_some(id))
+            .collect();
+        let mut evicted_any = false;
+        while closed_primary_ids.len() > MAX_COMPLETED_SUMMARIES {
+            let oldest = closed_primary_ids.remove(0);
+            self.summary_pins.remove(&oldest);
+            evicted_any = true;
+        }
+        if evicted_any {
+            self.prune_stale_warmup_pins();
+        }
+    }
+
+    /// [R13-Pr-M5 / R14-Pr-M11] Drops a closed non-primary (warm-up-only) pin entry once its
+    /// reconnect anchor is absent/expired and no primary session references it.
     fn prune_closed_non_primary_pin(&mut self, conn_id: u64) {
+        if let Some(pins) = self.summary_pins.get_mut(&conn_id)
+            && pins
+                .warmup_anchor
+                .as_ref()
+                .is_some_and(|(_, _, created)| created.elapsed() > MAX_LINK_ANCHOR_TTL)
+        {
+            pins.warmup_anchor = None;
+        }
         let referenced = self.referenced_warmup_sources();
         let should_drop = self.summary_pins.get(&conn_id).is_some_and(|pins| {
-            pins.leaves.is_empty()
+            pins.is_closed
+                && pins.leaves.is_empty()
                 && !referenced.contains(&conn_id)
-                && pins
-                    .warmup_anchor
-                    .as_ref()
-                    .is_none_or(|(_, _, created)| created.elapsed() > MAX_LINK_ANCHOR_TTL)
+                && pins.warmup_anchor.is_none()
         });
         if should_drop {
             self.summary_pins.remove(&conn_id);
         }
     }
 
-    /// [R13-Pr-M5] Reclaims stale/consumed warm-up-only pin entries without ever touching
-    /// primary summaries or outstanding warm-up audit dependencies.
+    /// [R13-Pr-M5 / R14-Pr-M11] Expires stale warm-up reconnect anchors on ALL entries, then
+    /// reclaims ONLY **closed** leafless warm-up pin entries without ever touching live open
+    /// warm-up accumulators (`!is_closed`), primary summaries, or referenced warm-up audit deps!
     fn prune_stale_warmup_pins(&mut self) {
+        for pins in self.summary_pins.values_mut() {
+            if pins
+                .warmup_anchor
+                .as_ref()
+                .is_some_and(|(_, _, created)| created.elapsed() > MAX_LINK_ANCHOR_TTL)
+            {
+                pins.warmup_anchor = None;
+            }
+        }
         let referenced = self.referenced_warmup_sources();
         let stale: Vec<u64> = self
             .summary_pins
             .iter()
             .filter_map(|(&id, pins)| {
-                let stale_non_primary = pins.leaves.is_empty()
+                let stale_non_primary = pins.is_closed
+                    && pins.leaves.is_empty()
                     && !referenced.contains(&id)
-                    && pins
-                        .warmup_anchor
-                        .as_ref()
-                        .is_none_or(|(_, _, created)| created.elapsed() > MAX_LINK_ANCHOR_TTL);
+                    && pins.warmup_anchor.is_none();
                 stale_non_primary.then_some(id)
             })
             .collect();
@@ -23545,39 +23989,36 @@ impl RelayDaemonInner {
         if !self.summary_pins.contains_key(&p.conn_id) {
             let referenced = self.referenced_warmup_sources();
             if kind == TurnKind::Primary {
-                // Mirror Verifier's `completed_summaries` FIFO cap (`MAX_COMPLETED_SUMMARIES`)
-                // for closed primary summaries without letting auxiliary/warm-up churn evict them.
-                let mut closed_primary_count = self
-                    .summary_pins
-                    .values()
-                    .filter(|pins| !pins.leaves.is_empty() && pins.audit_ok.is_some())
-                    .count();
-                while closed_primary_count >= MAX_COMPLETED_SUMMARIES {
-                    if let Some((&oldest_primary, _)) = self
+                // [R14-Pr-M12] Closed primary summary eviction happens strictly at connection-close
+                // time (`evict_closed_primary_pins_to_cap`) to match Verifier's
+                // `completed_summaries` lifecycle. Only reclaim unreferenced closed warm-up pins
+                // here if the aggregate pin map approaches its hard upper bound.
+                if self.summary_pins.len() >= 2 * MAX_COMPLETED_SUMMARIES + MAX_ACTIVE_SESSIONS {
+                    if let Some((&evict_warmup, _)) = self
                         .summary_pins
                         .iter()
-                        .find(|(_, pins)| !pins.leaves.is_empty() && pins.audit_ok.is_some())
+                        .find(|(id, pins)| {
+                            pins.leaves.is_empty()
+                                && pins.is_closed
+                                && !referenced.contains(id)
+                        })
+                        .or_else(|| {
+                            self.summary_pins.iter().find(|(id, pins)| {
+                                pins.leaves.is_empty()
+                                    && !referenced.contains(id)
+                                    && !self.is_live_conn(**id)
+                            })
+                        })
                     {
-                        self.summary_pins.remove(&oldest_primary);
-                        closed_primary_count -= 1;
-                    } else {
-                        break;
-                    }
-                }
-                if self.summary_pins.len() >= 2 * MAX_COMPLETED_SUMMARIES + MAX_ACTIVE_SESSIONS {
-                    if let Some((&evict_warmup, _)) = self.summary_pins.iter().find(|(id, pins)| {
-                        pins.leaves.is_empty()
-                            && pins.audit_ok.is_some()
-                            && !referenced.contains(id)
-                    }) {
                         self.summary_pins.remove(&evict_warmup);
                     } else {
                         bail!("local session pin budget exhausted");
                     }
                 }
             } else {
-                // `TurnKind::WsWarmup`: NEVER evict primary summaries or referenced warm-up
-                // audit dependencies; cap warm-up-only entries independently.
+                // `TurnKind::WsWarmup`: NEVER evict primary summaries, live open warm-up
+                // connections, or referenced warm-up audit dependencies; cap closed/non-live
+                // warm-up-only entries independently.
                 let mut warmup_only_count = self
                     .summary_pins
                     .values()
@@ -23587,7 +24028,18 @@ impl RelayDaemonInner {
                     if let Some((&evict_warmup, _)) = self
                         .summary_pins
                         .iter()
-                        .find(|(id, pins)| pins.leaves.is_empty() && !referenced.contains(id))
+                        .find(|(id, pins)| {
+                            pins.leaves.is_empty()
+                                && pins.is_closed
+                                && !referenced.contains(id)
+                        })
+                        .or_else(|| {
+                            self.summary_pins.iter().find(|(id, pins)| {
+                                pins.leaves.is_empty()
+                                    && !referenced.contains(id)
+                                    && !self.is_live_conn(**id)
+                            })
+                        })
                     {
                         self.summary_pins.remove(&evict_warmup);
                         warmup_only_count -= 1;
@@ -23597,24 +24049,27 @@ impl RelayDaemonInner {
                 }
             }
         }
+        // [R14-Pr-M15] Match warm-up reconnects using the EXACT same `LinkAnchorCache::make_key`
+        // normalized target path key as Verifier so query-only / percent-encoding / trailing-slash
+        // differences never drop a Verifier-matched warm-up dependency from Relay's pins!
         let inherited = if kind == TurnKind::Primary
             && p.request_line.starts_with("WS ")
             && !p.reused_tls_connection
+            && let Some(target) = p.request_line.split_ascii_whitespace().nth(1)
         {
+            let target_key = LinkAnchorCache::make_key(&p.host, &p.task_id, true, target);
             self.summary_pins
                 .iter_mut()
                 .rev()
                 .find_map(|(&id, source)| {
-                    let (line, anchor, created) = source.warmup_anchor.as_ref()?;
+                    let (source_key, anchor, created) = source.warmup_anchor.as_ref()?;
                     if id == p.conn_id
-                        || line != &p.request_line
-                        || source.task != p.task_id
+                        || source_key != &target_key
                         || source.nullifier != p.account_nullifier_sha384
                         || created.elapsed() > MAX_LINK_ANCHOR_TTL
                     {
                         return None;
                     }
-                    let target = line.split_ascii_whitespace().nth(1)?;
                     if !anchor.verify_continuation_with_endpoint(
                         request?,
                         Some(&p.host),
@@ -23649,12 +24104,16 @@ impl RelayDaemonInner {
                 strict: true,
                 all_turns_completed_2xx: true,
                 tools_seen: false,
+                models_used: Vec::new(),
                 models_used_set: HashSet::new(),
+                min_reasoning_effort: None,
+                all_primary_requests_had_effort: true,
                 initial: String::new(),
                 captured_initial: false,
                 output: String::new(),
                 leaves: Vec::new(),
                 audit_ok: None,
+                is_closed: false,
                 warmup_anchor: None,
                 inherited_source: None,
             });
@@ -23693,22 +24152,28 @@ impl RelayDaemonInner {
             pins.task = p.task_id.clone();
             pins.nullifier = p.account_nullifier_sha384.clone();
             pins.warmup_anchor = if pins.all_turns_completed_2xx {
-                request
-                    .and_then(|v| {
-                        TurnContinuityAnchor::from_turn_with_opts(
-                            v,
-                            Some(&p.host),
-                            p.request_line.split_ascii_whitespace().nth(1),
-                            response,
-                            &p.response_text_preview,
-                            framing,
-                            ResponseIdSource::ExtractFromBody,
-                            false,
-                            false,
-                            true,
-                        )
+                p.request_line
+                    .split_ascii_whitespace()
+                    .nth(1)
+                    .and_then(|target| {
+                        let key = LinkAnchorCache::make_key(&p.host, &p.task_id, true, target);
+                        request
+                            .and_then(|v| {
+                                TurnContinuityAnchor::from_turn_with_opts(
+                                    v,
+                                    Some(&p.host),
+                                    Some(target),
+                                    response,
+                                    &p.response_text_preview,
+                                    framing,
+                                    ResponseIdSource::ExtractFromBody,
+                                    false,
+                                    false,
+                                    true,
+                                )
+                            })
+                            .map(|a| (key, a, Instant::now()))
                     })
-                    .map(|a| (p.request_line.clone(), a, Instant::now()))
             } else {
                 None
             };
@@ -23757,12 +24222,23 @@ impl RelayDaemonInner {
                 response,
                 framing,
             );
+            // [R14-Pr-H4] Mirror `SessionSummaryAccumulator::record_primary_turn` EXACTLY for both
+            // first-seen `models_used` order AND `min_reasoning_effort` (including unspecified).
             if !pins.models_used_set.contains(&leaf.canonical_model) {
-                if pins.models_used_set.len() < MAX_SUMMARY_MODELS_USED {
+                if pins.models_used.len() < MAX_SUMMARY_MODELS_USED {
                     pins.models_used_set.insert(leaf.canonical_model.clone());
+                    pins.models_used.push(leaf.canonical_model.clone());
                 } else {
                     pins.all_turns_completed_2xx = false;
                 }
+            }
+            let turn_effort = leaf.reasoning_effort.parse::<ReasoningEffort>().ok();
+            pins.all_primary_requests_had_effort &= turn_effort.is_some();
+            if let Some(eff) = turn_effort {
+                pins.min_reasoning_effort = Some(match pins.min_reasoning_effort {
+                    Some(prev) => prev.min(eff),
+                    None => eff,
+                });
             }
             let status_ok = if p.request_line.starts_with("WS ") {
                 ws_receipt_status_is_ok(&p.response_status, p.response_status_code, response)
@@ -23845,12 +24321,26 @@ impl RelayDaemonInner {
         };
         for key in dropped_ws {
             self.active_ws_conns.remove(&key);
+            if key.0 == self.link_generation {
+                if let Some(pins) = self.summary_pins.get_mut(&key.1) {
+                    pins.is_closed = true;
+                }
+                self.evict_closed_primary_pins_to_cap();
+                self.prune_closed_non_primary_pin(key.1);
+            }
         }
         if broken_gens.contains(&self.link_generation) || (was_broken && broken_gens.is_empty()) {
             self.daemon_broken = true;
         }
         for rep in &drained {
             self.latch_audit_failure(rep);
+            if let Some(pins) = self.summary_pins.get_mut(&rep.conn_id) {
+                pins.audit_ok = Some(false);
+                pins.is_closed = true;
+                pins.warmup_anchor = None;
+            }
+            self.evict_closed_primary_pins_to_cap();
+            self.prune_closed_non_primary_pin(rep.conn_id);
         }
         if !drained.is_empty() {
             self.recorded_audits.extend(drained.iter().cloned());
@@ -24063,15 +24553,16 @@ impl RelayDaemonInner {
             .await?;
 
         // Check if pooled idle TCP connection was already closed by upstream (FIN/RST) OR carries
-        // unclassified read-ahead server records/bytes (`[R13-Pr-H2]`): retire & audit before
-        // starting a new HTTP request so queued read-ahead bytes are NEVER attributed to it!
+        // unread kernel bytes (`MSG_PEEK > 0`) / unclassified read-ahead server records/bytes
+        // (`[R13-Pr-H2 / R14-Pr-H2]`): retire & audit before starting a new HTTP request so queued
+        // unsolicited bytes are NEVER attributed to the next request!
         if let Some(pooled) = self.active_upstream.as_ref()
-            && (is_tcp_closed_idle(&pooled.tcp)
+            && (is_http_pooled_socket_unclean_idle(&pooled.tcp)
                 || !pooled.unconsumed_server_records.is_empty()
                 || !pooled.upstream_read_buf.is_empty())
         {
             tracing::info!(
-                "pooled upstream conn={} closed or has buffered read-ahead records while idle; closing & running close-time audit",
+                "pooled upstream conn={} closed or has unread/buffered read-ahead bytes while idle; closing & running close-time audit",
                 pooled.conn_id
             );
             // [C-5] NEVER discard close-time audit results!
@@ -25346,14 +25837,18 @@ impl RelayDaemonInner {
             flight.extend_from_slice(&r.to_wire());
         }
 
-        // [A2-M12] Check if the pooled TCP socket closed BEFORE any request byte is written so
-        // safe pre-send recovery can still occur without EVER replaying a non-idempotent POST
-        // whose bytes already reached upstream!
+        // [A2-M12 / R14-Pr-H2] Check if the pooled TCP socket closed (or on reused sockets,
+        // already received unread kernel bytes) BEFORE any request byte is written so safe
+        // pre-send recovery can still occur without EVER replaying a non-idempotent POST whose
+        // bytes already reached upstream or attributing unsolicited bytes to this turn!
         let idempotent_method = is_idempotent_http_method(&split.method);
-        let closed_before_send = self
-            .active_upstream
-            .as_ref()
-            .is_some_and(|p| is_tcp_closed_idle(&p.tcp));
+        let closed_before_send = self.active_upstream.as_ref().is_some_and(|p| {
+            match tcp_idle_status(&p.tcp) {
+                TcpIdleStatus::Clean => false,
+                TcpIdleStatus::Closed => true,
+                TcpIdleStatus::HasUnreadData => p.turns_completed > 0,
+            }
+        });
         if closed_before_send {
             self.send_abort_turn_and_await_ack(conn_id, turn_id, ABORT_REASON_UPSTREAM_IO_ERROR)
                 .await;
@@ -26076,7 +26571,11 @@ impl RelayDaemonInner {
             {
                 bail!("QS-2 JWT nullifier was proven in Record 0 but receipt missing/invalid qs2-jwt nullifier");
             }
-            if let TurnEvidence::Deferred(ack) = &evidence {
+            // [R14-Pr-H3] Apply Google `:loadCodeAssist` project tracking AND local account-source
+            // verification (`resolve_http_nullifier`) identically to BOTH `SignedPerTurn` AND
+            // `Deferred` HTTP receipts so a signed receipt can NEVER pass with an account
+            // attribution unsupported by locally observed response headers / QS-2 proofs!
+            {
                 let pooled = self
                     .active_upstream
                     .as_mut()
@@ -26096,7 +26595,7 @@ impl RelayDaemonInner {
                     pooled.google_project_id = Some(project);
                 }
                 if let (Some(tid), Some(source)) =
-                    (task_id.as_deref(), ack.nullifier_source.as_ref())
+                    (task_id.as_deref(), p.nullifier_source.as_ref())
                 {
                     let proven = jwt_nullifier_spec.as_ref().and_then(|spec| {
                         qs2_nullifier_hash
@@ -26117,7 +26616,7 @@ impl RelayDaemonInner {
                         &local_decoded_req,
                     )?;
                     if expected.as_ref().map(|(_, origin, _)| origin) != Some(source) {
-                        bail!("deferred nullifier source differs from the authenticated response");
+                        bail!("receipt nullifier source differs from the authenticated response");
                     }
                 }
             }
@@ -26828,41 +27327,44 @@ impl RelayDaemonInner {
             bail!("WS QS-2 JWT nullifier proven in Record 0 but missing in WsUpgradeProgress");
         }
 
-        // [R6-Pr-H1 / R6-H-M9 / R13-Pr-M7] Validate any complete coalesced post-101 control frame
-        // bytes through the shared incremental idle parser (`process_ws_idle_control_bytes`):
-        // reject Text/Binary data frames, post-Close frames, or partial tails when
-        // `upgrade_partial_frame_pending == false`, and reject contradictory `Close` + pending tail!
+        // [R6-Pr-H1 / R6-H-M9 / R13-Pr-M7 / R14-Pr-M9] Validate any complete coalesced post-101
+        // control frame bytes through the shared incremental idle parser
+        // (`process_ws_idle_control_bytes`): honest Verifier ALWAYS withholds unfinished partial
+        // control frame bytes in its own `idle_control_buf` and only emits complete control frames
+        // in `WsUpgradeProgress::leftover_server_bytes`. Reject Text/Binary data frames,
+        // post-Close frames, ANY unfinished partial plaintext in `WsUpgradeProgress`, or
+        // contradictory `Close` + `partial_frame_pending=true`, and return ONLY the validated
+        // completed prefix to the caller!
         let mut local_server_decoder = WsStreamDecoder::new(false);
         let mut local_idle_control_buf = Zeroizing::new(Vec::new());
+        let mut completed_leftover_bytes = Vec::new();
         if !leftover_server_bytes.is_empty() {
             match process_ws_idle_control_bytes(
                 &mut local_idle_control_buf,
                 &mut local_server_decoder,
-                leftover_server_bytes.clone(),
+                leftover_server_bytes,
             ) {
                 Ok(WsIdleDecodedOutcome::WithholdPartial) => {
-                    if !upgrade_partial_frame_pending {
-                        self.daemon_broken = true;
-                        drop(pooled);
-                        bail!(
-                            "Byzantine Verifier returned incomplete WS control frame in 101 leftover bytes while claiming partial_frame_pending=false"
-                        );
-                    }
+                    self.daemon_broken = true;
+                    drop(pooled);
+                    bail!(
+                        "Byzantine Verifier returned incomplete WS control frame plaintext in WsUpgradeProgress leftover_server_bytes (honest verifier must withhold partial tails)"
+                    );
                 }
                 Ok(WsIdleDecodedOutcome::Complete {
+                    mut plaintext,
                     upstream_closed,
                     partial_frame_pending: local_partial_pending,
                     ..
                 }) => {
-                    if (local_partial_pending && !upgrade_partial_frame_pending)
-                        || (upstream_closed && upgrade_partial_frame_pending)
-                    {
+                    if local_partial_pending || (upstream_closed && upgrade_partial_frame_pending) {
                         self.daemon_broken = true;
                         drop(pooled);
                         bail!(
-                            "Byzantine Verifier returned contradictory partial_frame_pending/Close state in 101 leftover bytes"
+                            "Byzantine Verifier returned unfinished partial WS control tail or contradictory Close/partial_frame_pending state in 101 leftover bytes"
                         );
                     }
+                    completed_leftover_bytes = std::mem::take(&mut *plaintext);
                 }
                 Err(reason) => {
                     self.daemon_broken = true;
@@ -26966,7 +27468,7 @@ impl RelayDaemonInner {
         Ok(WsUpgradeResult {
             session,
             raw_101_head,
-            leftover_server_bytes,
+            leftover_server_bytes: completed_leftover_bytes,
             headers_redacted,
             account_nullifier_sha384,
             nullifier_source,
@@ -26977,16 +27479,18 @@ impl RelayDaemonInner {
         })
     }
 
-    async fn execute_ws_turn_locked<W, F>(
+    async fn execute_ws_turn_locked<W, FPre, FPong>(
         &mut self,
         ws: &mut WsSessionHandle,
         client_json_text: &str,
         local_writer: &mut W,
-        mut check_auto_pong: F,
+        pre_send_admitted: FPre,
+        mut check_auto_pong: FPong,
     ) -> Result<TurnExecutionResult>
     where
         W: AsyncWrite + Unpin,
-        F: FnMut(&[u8]) -> Result<()>,
+        FPre: FnOnce() -> Result<()>,
+        FPong: FnMut(&[u8]) -> Result<()>,
     {
         self.ensure_ws_handle_owned(ws)?;
         self.absorb_cancelled_closes();
@@ -26999,46 +27503,63 @@ impl RelayDaemonInner {
                 ws.conn_id
             );
         }
-        // [R11-Pr-M10 / R12-Pr-M6 / R13-Pr-H2 / R13-Pr-M7] Drain and classify ALL buffered
-        // read-ahead server records in `unconsumed_server_records` in idle state BEFORE sending
-        // `WsStartTurn` (so unsolicited application-data frames are rejected instead of attributed
-        // to the next turn!), AND finish any partial idle control frame bounded by
-        // `MAX_WS_IDLE_CONTROL_BUF_BYTES` (enforced inside `process_ws_idle_control_bytes`) plus
-        // an absolute deadline rather than an arbitrary 32-record count.
+        // [R11-Pr-M10 / R12-Pr-M6 / R13-Pr-H2 / R13-Pr-M7 / R14-Pr-H1] Drain and classify ALL
+        // buffered read-ahead server records in BOTH `unconsumed_server_records` AND
+        // `upstream_read_buf` (completing any partial TLS record buffered in `upstream_read_buf`
+        // under `idle_drain_deadline`), plus any unread bytes already queued on the idle socket
+        // (`HasUnreadData`) and any partial idle WS control frame, in idle state BEFORE sending
+        // `WsStartTurn` so pre-request application data can NEVER enter the next turn's receipt!
         let idle_drain_deadline = tokio::time::Instant::now() + CTRL_READ_TIMEOUT;
         loop {
-            let next_rec = if let Some(rec) = ws
-                .upstream
-                .as_mut()
-                .and_then(|u| u.unconsumed_server_records.pop_front())
-            {
-                rec
-            } else if ws.verifier_idle_partial_pending || !ws.local_idle_control_buf.is_empty() {
-                match timeout_at(
-                    idle_drain_deadline,
-                    ws.upstream.as_mut().unwrap().next_server_record(),
-                )
-                .await
+            let next_step = {
+                let u = ws.upstream.as_mut().unwrap();
+                if let Some(rec) = u.unconsumed_server_records.pop_front() {
+                    Ok(Some(rec))
+                } else if !u.upstream_read_buf.is_empty() {
+                    Err("buffered pre-turn TLS record in upstream_read_buf")
+                } else if ws.verifier_idle_partial_pending || !ws.local_idle_control_buf.is_empty()
                 {
-                    Ok(Ok(Some(rec))) => rec,
-                    Ok(Ok(None)) => {
-                        bail!(
-                            "upstream TCP EOF while partial idle WebSocket control frame was still pending before turn"
-                        );
-                    }
-                    Ok(Err(e)) => {
-                        return Err(e.context(
-                            "upstream read error while completing partial idle WebSocket control frame before turn",
-                        ));
-                    }
-                    Err(_) => {
-                        bail!(
-                            "timed out waiting for remaining TLS record(s) to complete partial idle WebSocket control frame before turn"
-                        );
+                    Err("partial idle WebSocket control frame")
+                } else {
+                    match tcp_idle_status(&u.tcp) {
+                        TcpIdleStatus::HasUnreadData => {
+                            Err("queued pre-turn TLS record on idle WebSocket socket")
+                        }
+                        TcpIdleStatus::Closed => {
+                            bail!(
+                                "upstream WebSocket TCP connection closed while idle before turn"
+                            );
+                        }
+                        TcpIdleStatus::Clean => Ok(None),
                     }
                 }
-            } else {
-                break;
+            };
+            let next_rec = match next_step {
+                Ok(Some(rec)) => rec,
+                Ok(None) => break,
+                Err(reason) => {
+                    match timeout_at(
+                        idle_drain_deadline,
+                        ws.upstream.as_mut().unwrap().next_server_record(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(rec))) => rec,
+                        Ok(Ok(None)) => {
+                            bail!("upstream TCP EOF while draining {reason} before turn");
+                        }
+                        Ok(Err(e)) => {
+                            return Err(e.context(format!(
+                                "upstream read error while draining {reason} before turn"
+                            )));
+                        }
+                        Err(_) => {
+                            bail!(
+                                "timed out waiting for remaining TLS record(s) to complete {reason} before turn"
+                            );
+                        }
+                    }
+                }
             };
             match Box::pin(self.process_ws_idle_server_record_locked(ws, next_rec, local_writer))
                 .await?
@@ -27052,6 +27573,7 @@ impl RelayDaemonInner {
                         ws,
                         &WsMessage::Pong(p),
                         false,
+                        || Ok(()),
                     ))
                     .await
                     .context("deferred idle WS keepalive Pong send failed")?;
@@ -27062,11 +27584,16 @@ impl RelayDaemonInner {
                     );
                 }
             }
-            if (ws.verifier_idle_partial_pending || !ws.local_idle_control_buf.is_empty())
-                && tokio::time::Instant::now() >= idle_drain_deadline
-            {
+            let still_draining = ws.verifier_idle_partial_pending
+                || !ws.local_idle_control_buf.is_empty()
+                || ws.upstream.as_ref().is_some_and(|u| {
+                    !u.unconsumed_server_records.is_empty()
+                        || !u.upstream_read_buf.is_empty()
+                        || tcp_idle_status(&u.tcp) == TcpIdleStatus::HasUnreadData
+                });
+            if still_draining && tokio::time::Instant::now() >= idle_drain_deadline {
                 bail!(
-                    "timed out waiting for remaining TLS record(s) to complete partial idle WebSocket control frame before turn"
+                    "timed out waiting for remaining TLS record(s) to finish idle drain before turn"
                 );
             }
         }
@@ -27106,6 +27633,9 @@ impl RelayDaemonInner {
         if strict_body_zk && ws.upstream.as_ref().is_none_or(|up| up.qs1_state.is_none()) {
             bail!("strict WS operation requires live QS-1 state");
         }
+        // [R14-SC-H1] Run post-lock pre-send revalidation AFTER acquiring the daemon lock and
+        // draining idle server records, IMMEDIATELY BEFORE sending `WsStartTurn` upstream!
+        pre_send_admitted()?;
         let commit_before_decrypt = self.config.commit_before_decrypt;
         let task_id = self.config.task_id.clone();
         let verifier_pubkey = self.verifier_pubkey.clone();
@@ -27440,8 +27970,12 @@ impl RelayDaemonInner {
         let mut ttfb_recorded = false;
         let mut saw_upstream_closed = false;
         let mut turn_pongs_sent: usize = 0;
-        // [R13-Pr-M8] Track active-turn `WsTurnPing` claims `(at_ordinal, payload)` so EVERY
-        // verifier-requested Pong is reconciled against an authenticated upstream Ping frame!
+        // [R13-Pr-M8 / R14-Pr-M7] Track BOTH already-released locally decoded upstream Ping frames
+        // (`released_pings`, corroborated BEFORE writing Pong in streaming mode!) AND deferred
+        // `WsTurnPing` claims (`pending_ping_claims`, for CBD / fragmented frames where plaintext
+        // is withheld until later, enforced on EVERY exit including `ServerMsg::Error`!).
+        let mut last_released_ordinal: u64 = ws.upstream.as_ref().unwrap().record_ordinal;
+        let mut released_pings: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
         let mut pending_ping_claims: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
         let mut window = RelayWindow::new(
             conn_id,
@@ -27475,8 +28009,31 @@ impl RelayDaemonInner {
                             "Byzantine Verifier exceeded maximum active-turn WsTurnPing frames ({MAX_WS_TURN_PONGS})"
                         );
                     }
+                    while released_pings
+                        .front()
+                        .is_some_and(|(ord, _)| *ord < at_ordinal)
+                    {
+                        released_pings.pop_front();
+                    }
+                    let corroborated_before_send = if at_ordinal <= last_released_ordinal {
+                        let mut matched = false;
+                        while let Some((ord, p)) = released_pings.pop_front() {
+                            if ord == at_ordinal && p == payload {
+                                matched = true;
+                                break;
+                            }
+                        }
+                        if !matched {
+                            self.daemon_broken = true;
+                            bail!(
+                                "Byzantine Verifier sent active-turn WsTurnPing not backed by any authenticated upstream Ping frame"
+                            );
+                        }
+                        true
+                    } else {
+                        false
+                    };
                     turn_pongs_sent += 1;
-                    pending_ping_claims.push_back((at_ordinal, payload.clone()));
                     ctrl_read
                         .reunite(ctrl_write)
                         .map_err(|_| anyhow!("unpaired WS control halves"))?;
@@ -27484,23 +28041,31 @@ impl RelayDaemonInner {
                     // sending ANY active-turn automatic Pong upstream! On rejection, abort the
                     // in-flight turn cleanly on Verifier without echoing Ping bytes.
                     if let Err(e) = check_auto_pong(&payload) {
-                        self.send_abort_turn_and_await_ack(
-                            conn_id,
-                            turn_id,
-                            ABORT_REASON_CLIENT_ABORTED,
-                        )
-                        .await;
-                        if !self.daemon_broken {
-                            ctrl_guard.disarm();
+                        if !pending_ping_claims.is_empty() {
+                            self.daemon_broken = true;
+                        } else {
+                            self.send_abort_turn_and_await_ack(
+                                conn_id,
+                                turn_id,
+                                ABORT_REASON_CLIENT_ABORTED,
+                            )
+                            .await;
+                            if !self.daemon_broken {
+                                ctrl_guard.disarm();
+                            }
                         }
                         return Err(e.context(
                             "active-turn WS keepalive Pong blocked by pre-send guard",
                         ));
                     }
+                    if !corroborated_before_send {
+                        pending_ping_claims.push_back((at_ordinal, payload.clone()));
+                    }
                     if let Err(e) = Box::pin(self.send_ws_control_frame_inner_locked(
                         ws,
                         &WsMessage::Pong(payload),
                         false,
+                        || Ok(()),
                     ))
                     .await
                     {
@@ -27517,6 +28082,7 @@ impl RelayDaemonInner {
                     upstream_closed,
                     ..
                 }) => {
+                    last_released_ordinal = consumed_through;
                     saw_upstream_closed |= upstream_closed;
                     if !plaintext.is_empty() {
                         let msgs = match ws.local_server_decoder.feed(&plaintext) {
@@ -27571,6 +28137,8 @@ impl RelayDaemonInner {
                                         && *claim_payload == p
                                     {
                                         pending_ping_claims.pop_front();
+                                    } else {
+                                        released_pings.push_back((consumed_through, p));
                                     }
                                 }
                                 WsMessage::Pong(_) => {}
@@ -27591,6 +28159,15 @@ impl RelayDaemonInner {
                             self.daemon_broken = true;
                             bail!(
                                 "Byzantine Verifier sent trailing incomplete WebSocket frame bytes after Codex turn completed"
+                            );
+                        }
+                        // [R14-Pr-M10] Match Verifier's terminal-event check BEFORE forwarding
+                        // any early WebSocket Close / `upstream_closed` batch to `local_writer`!
+                        if (saw_close_in_batch || upstream_closed) && !local_tracker.is_complete()
+                        {
+                            self.daemon_broken = true;
+                            bail!(
+                                "Byzantine Verifier forwarded WebSocket Close before Codex turn reached terminal event"
                             );
                         }
                         if !ttfb_recorded {
@@ -27661,6 +28238,20 @@ impl RelayDaemonInner {
                                 }
                             }
                         }
+                    } else if pending_ping_claims
+                        .front()
+                        .is_some_and(|(claim_ord, _)| *claim_ord <= consumed_through)
+                    {
+                        self.daemon_broken = true;
+                        bail!(
+                            "Byzantine Verifier sent active-turn WsTurnPing not backed by any authenticated upstream Ping frame"
+                        );
+                    }
+                    if upstream_closed && !local_tracker.is_complete() {
+                        self.daemon_broken = true;
+                        bail!(
+                            "Byzantine Verifier reported upstream_closed before Codex turn reached terminal event"
+                        );
                     }
                     // [Audit4 LOW-3] Fail closed immediately if Verifier lies with `is_complete=false`
                     // after Codex WS turn already reached its terminal event!
@@ -27681,6 +28272,13 @@ impl RelayDaemonInner {
                     }
                 }
                 Ok(ServerMsg::Error { message, .. }) => {
+                    if !pending_ping_claims.is_empty() {
+                        self.daemon_broken = true;
+                        bail!(
+                            "Byzantine Verifier sent {} uncorroborated active-turn WsTurnPing claim(s) before returning Error: {message}",
+                            pending_ping_claims.len()
+                        );
+                    }
                     ctrl_guard.disarm();
                     bail!("verifier WS turn error: {message}");
                 }
@@ -28118,6 +28716,7 @@ impl RelayDaemonInner {
         let alive = server_keep_alive_ok
             && !saw_upstream_closed
             && !audit_rotate
+            && !window.saw_upstream_eof()
             && !window.has_deferred_read_error();
 
         let (anti_body_tamper_ok, closed_audit) = if !alive {
@@ -28208,20 +28807,29 @@ impl RelayDaemonInner {
         })
     }
 
-    async fn send_ws_control_frame_locked(
+    async fn send_ws_control_frame_locked<FPre>(
         &mut self,
         ws: &mut WsSessionHandle,
         msg: &WsMessage,
-    ) -> Result<()> {
-        self.send_ws_control_frame_inner_locked(ws, msg, true).await
+        pre_send_admitted: FPre,
+    ) -> Result<()>
+    where
+        FPre: FnOnce() -> Result<()>,
+    {
+        self.send_ws_control_frame_inner_locked(ws, msg, true, pre_send_admitted)
+            .await
     }
 
-    async fn send_ws_control_frame_inner_locked(
+    async fn send_ws_control_frame_inner_locked<FPre>(
         &mut self,
         ws: &mut WsSessionHandle,
         msg: &WsMessage,
         allow_rotate_close: bool,
-    ) -> Result<()> {
+        pre_send_admitted: FPre,
+    ) -> Result<()>
+    where
+        FPre: FnOnce() -> Result<()>,
+    {
         self.ensure_ws_handle_owned(ws)?;
         self.absorb_cancelled_closes();
         if self.daemon_broken || self.ferret.is_poisoned() {
@@ -28256,6 +28864,9 @@ impl RelayDaemonInner {
         if strict_body_zk && ws.upstream.as_ref().is_none_or(|up| up.qs1_state.is_none()) {
             bail!("strict WS operation requires live QS-1 state");
         }
+        // [R14-SC-H1] Run post-lock pre-send revalidation IMMEDIATELY BEFORE transmitting
+        // `WsSendControl` / outbound WS control frame bytes upstream!
+        pre_send_admitted()?;
         let verifier_pubkey = self.verifier_pubkey.clone();
         let mut p_nonce = [0u8; 32];
         fill_os_random(&mut p_nonce)?;
@@ -28791,8 +29402,10 @@ impl RelayDaemonInner {
         self.latch_audit_failure(&rep);
         if let Some(pins) = self.summary_pins.get_mut(&conn_id) {
             pins.audit_ok = Some(false);
+            pins.is_closed = true;
             pins.warmup_anchor = None;
         }
+        self.evict_closed_primary_pins_to_cap();
         self.prune_closed_non_primary_pin(conn_id);
         self.recorded_audits.push(rep.clone());
         rep
@@ -29127,6 +29740,13 @@ impl RelayDaemonInner {
                             persist_audit_report(dir, &report);
                         }
                         self.latch_audit_failure(&report);
+                        if let Some(pins) = self.summary_pins.get_mut(&conn_id) {
+                            pins.audit_ok = Some(false);
+                            pins.is_closed = true;
+                            pins.warmup_anchor = None;
+                        }
+                        self.evict_closed_primary_pins_to_cap();
+                        self.prune_closed_non_primary_pin(conn_id);
                         self.recorded_audits.push(report);
                         return Err(e);
                     }
@@ -29222,10 +29842,16 @@ impl RelayDaemonInner {
             self.latch_audit_failure(report);
             if let Some(pins) = self.summary_pins.get_mut(&report.conn_id) {
                 pins.audit_ok = Some(report.anti_body_tamper_ok);
+                pins.is_closed = true;
             }
+            self.evict_closed_primary_pins_to_cap();
             self.prune_closed_non_primary_pin(report.conn_id);
             self.recorded_audits.push(report.clone());
         } else {
+            if let Some(pins) = self.summary_pins.get_mut(&conn_id) {
+                pins.is_closed = true;
+            }
+            self.evict_closed_primary_pins_to_cap();
             self.prune_closed_non_primary_pin(conn_id);
         }
         Ok(report_opt)
@@ -29666,7 +30292,17 @@ where
     Ok(())
 }
 
-fn is_tcp_closed_idle(tcp: &TcpStream) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TcpIdleStatus {
+    /// Socket has neither unread kernel bytes nor peer EOF/error.
+    Clean,
+    /// Socket already has >= 1 unread byte queued in the kernel receive buffer (`MSG_PEEK > 0`).
+    HasUnreadData,
+    /// Socket observed clean peer FIN (`MSG_PEEK == 0`) or a socket error.
+    Closed,
+}
+
+fn tcp_idle_status(tcp: &TcpStream) -> TcpIdleStatus {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -29681,19 +30317,29 @@ fn is_tcp_closed_idle(tcp: &TcpStream) -> bool {
             )
         };
         if rc == 0 {
-            return true; // clean peer FIN
+            return TcpIdleStatus::Closed;
         }
         if rc > 0 {
-            return false; // queued data (e.g., late NewSessionTicket)
+            return TcpIdleStatus::HasUnreadData;
         }
         let err = io::Error::last_os_error();
-        err.kind() != io::ErrorKind::WouldBlock && err.kind() != io::ErrorKind::Interrupted
+        if err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::Interrupted {
+            TcpIdleStatus::Clean
+        } else {
+            TcpIdleStatus::Closed
+        }
     }
     #[cfg(not(unix))]
     {
         let _ = tcp;
-        false
+        TcpIdleStatus::Clean
     }
+}
+
+/// Returns `true` when an idle pooled HTTP socket is closed/errored OR already has unread kernel
+/// bytes queued (`MSG_PEEK > 0`), so it MUST be retired & audited instead of reused (`[R14-Pr-H2]`).
+fn is_http_pooled_socket_unclean_idle(tcp: &TcpStream) -> bool {
+    tcp_idle_status(tcp) != TcpIdleStatus::Clean
 }
 
 async fn read_server_hello_hs(stream: &mut TcpStream) -> Result<Vec<u8>> {
@@ -31664,7 +32310,7 @@ mod tests {
         )
     }
 
-    fn test_stream_upstream<R>(conn_id: u64, tcp: R) -> PooledUpstream<R> {
+    pub(super) fn test_stream_upstream<R>(conn_id: u64, tcp: R) -> PooledUpstream<R> {
         PooledUpstream {
             google_project_id: None,
             tcp,
@@ -32113,6 +32759,10 @@ mod tests {
             Some("input"),
             Some("output"),
         );
+        let expected_effort = receipt
+            .min_reasoning_effort
+            .as_deref()
+            .and_then(|s| s.parse::<ReasoningEffort>().ok());
         let pins = SummaryPins {
             cert: receipt.server_cert_leaf_sha384.clone(),
             suite: receipt.cipher_suite.clone(),
@@ -32124,12 +32774,16 @@ mod tests {
             strict: true,
             all_turns_completed_2xx: receipt.all_turns_completed_2xx,
             tools_seen: receipt.tools_seen.unwrap_or(false),
+            models_used: receipt.models_used.clone(),
             models_used_set: receipt.models_used.iter().cloned().collect(),
+            min_reasoning_effort: expected_effort,
+            all_primary_requests_had_effort: expected_effort.is_some(),
             initial: receipt.initial_prompt_sha384.clone(),
             captured_initial: true,
             output: receipt.final_output_sha384.clone(),
             leaves,
             audit_ok: Some(true),
+            is_closed: true,
             warmup_anchor: None,
             inherited_source: None,
         };
@@ -32742,7 +33396,9 @@ mod tests {
             bail!("sim ws upstream: expected ApplicationData upgrade request");
         }
         let head_str = std::str::from_utf8(&req_head)?;
-        if !head_str.starts_with("GET /backend-api/codex/responses HTTP/1.1\r\n") {
+        if !(head_str.starts_with("GET /backend-api/codex/responses HTTP/1.1\r\n")
+            || head_str.starts_with("GET /backend-api/codex/responses?"))
+        {
             bail!("sim ws upstream: unexpected request line: {head_str:?}");
         }
         if !head_str.contains("Authorization: Bearer eyJ") {
@@ -56319,8 +56975,25 @@ Content-Length: 2\r\n\r\n";
                     &gem_nested_foreign,
                     ResponseBodyFraming::Json
                 ),
+                "",
+                "R13-Pol-H4 / R14-Pol-H1: Gemini envelope with foreign nested response.output_text MUST fail closed and never extract FOREIGN_OPENAI_HIJACK"
+            );
+            let gem_nested_benign = serde_json::to_vec(&serde_json::json!({
+                "modelVersion": "gemini-3.5-pro",
+                "response": { "traceId": "trace-benign" },
+                "candidates": [{
+                    "index": 0,
+                    "finishReason": "STOP",
+                    "content": { "role": "model", "parts": [{ "text": "authentic gemini text" }] }
+                }]
+            }))?;
+            assert_eq!(
+                extract_assistant_text_from_response_with_framing(
+                    &gem_nested_benign,
+                    ResponseBodyFraming::Json
+                ),
                 "authentic gemini text",
-                "R13-Pol-H4: Gemini envelope MUST respect envelope_family and ignore nested response.output_text"
+                "R13-Pol-H4: Gemini envelope with benign nested response metadata MUST extract authentic gemini text"
             );
 
             // `response.queued` contributes verbatim response ID; padded conflict invalidates!
@@ -57921,6 +58594,2369 @@ Content-Length: 2\r\n\r\n";
             );
             v_m8_task.abort();
             dummy_up_task.abort();
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn r14_protocol_sync_regressions() -> Result<()> {
+        // --------------------------------------------------------------------
+        // 1. [R14-Pr-H4] `SummaryPins::verify` checks BOTH `models_used` (first-seen order)
+        //    AND `min_reasoning_effort` (including unspecified -> `None`).
+        // --------------------------------------------------------------------
+        {
+            let leaves = vec![[5; 48], [6; 48]];
+            let mut receipt = crate::summary::tests::make_sample_summary(
+                2,
+                compute_merkle_root_sha384(&leaves),
+                Some("input"),
+                Some("output"),
+            );
+            receipt.models_used = vec!["gpt-6.2-astra".to_string(), "gpt-6.2-sol".to_string()];
+            receipt.min_reasoning_effort = Some("medium".to_string());
+            let mut pins = SummaryPins {
+                cert: receipt.server_cert_leaf_sha384.clone(),
+                suite: receipt.cipher_suite.clone(),
+                group: receipt.key_exchange_group.clone(),
+                task: receipt.task_id.clone(),
+                nullifier: receipt.account_nullifier_sha384.clone(),
+                source: receipt.nullifier_source.clone(),
+                cbd: true,
+                strict: true,
+                all_turns_completed_2xx: receipt.all_turns_completed_2xx,
+                tools_seen: receipt.tools_seen.unwrap_or(false),
+                models_used: vec!["gpt-6.2-astra".to_string(), "gpt-6.2-sol".to_string()],
+                models_used_set: ["gpt-6.2-astra", "gpt-6.2-sol"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                min_reasoning_effort: Some(ReasoningEffort::Medium),
+                all_primary_requests_had_effort: true,
+                initial: receipt.initial_prompt_sha384.clone(),
+                captured_initial: true,
+                output: receipt.final_output_sha384.clone(),
+                leaves: leaves.clone(),
+                audit_ok: Some(true),
+                is_closed: true,
+                warmup_anchor: None,
+                inherited_source: None,
+            };
+            pins.verify(&receipt)?;
+
+            // Reordered `models_used` MUST fail verification!
+            let mut swapped_models = receipt.clone();
+            swapped_models.models_used =
+                vec!["gpt-6.2-sol".to_string(), "gpt-6.2-astra".to_string()];
+            assert!(
+                pins.verify(&swapped_models).is_err(),
+                "R14-Pr-H4: reordered models_used MUST be rejected"
+            );
+
+            // Substituted `min_reasoning_effort` MUST fail verification!
+            let mut forged_effort = receipt.clone();
+            forged_effort.min_reasoning_effort = Some("high".to_string());
+            assert!(
+                pins.verify(&forged_effort).is_err(),
+                "R14-Pr-H4: upgraded min_reasoning_effort MUST be rejected"
+            );
+
+            // When ANY primary turn lacked request effort (`all_primary_requests_had_effort == false`),
+            // expected `min_reasoning_effort` is `None`, so claiming `Some("medium")` MUST fail!
+            pins.all_primary_requests_had_effort = false;
+            assert!(
+                pins.verify(&receipt).is_err(),
+                "R14-Pr-H4: claiming Some(effort) when an unspecified primary turn occurred MUST fail"
+            );
+            let mut none_effort = receipt.clone();
+            none_effort.min_reasoning_effort = None;
+            pins.verify(&none_effort)?;
+        }
+
+        // --------------------------------------------------------------------
+        // 2. [R14-Pr-M5] Absent tool-call ID MUST NOT act as a wildcard!
+        // --------------------------------------------------------------------
+        {
+            let idless = CanonicalToolCall {
+                kind: "function".to_string(),
+                name: "read_file".to_string(),
+                call_id: None,
+                server_label: None,
+                args_canonical: Some("{\"path\":\"a.txt\"}".to_string()),
+                alias_conflict: false,
+            };
+            let invented_id = CanonicalToolCall {
+                call_id: Some("forged_call_id".to_string()),
+                ..idless.clone()
+            };
+            assert!(canonical_tool_call_matches(&idless, &idless, false));
+            assert!(
+                !canonical_tool_call_matches(&idless, &invented_id, false),
+                "R14-Pr-M5: canonical_tool_call_matches MUST reject invented ID on ID-less call"
+            );
+            let anchor_idless = AnchorToolCall::from_canonical(&idless);
+            assert!(anchor_idless.matches_canonical(&idless));
+            assert!(
+                !anchor_idless.matches_canonical(&invented_id),
+                "R14-Pr-M5: AnchorToolCall::matches_canonical MUST reject invented ID on ID-less call"
+            );
+            let anchor_with_id = AnchorToolCall::from_canonical(&invented_id);
+            assert!(anchor_with_id.matches_canonical(&invented_id));
+            assert!(!anchor_with_id.matches_canonical(&idless));
+        }
+
+        // --------------------------------------------------------------------
+        // 3. [R14-Pr-M6] Completion-only tools merged by recorded `output_index`
+        //    and fail-closed (`None`) whenever relative order cannot be established.
+        // --------------------------------------------------------------------
+        {
+            // Tool at output[0], empty message slot at output[1], streamed text at output_index=1
+            // (zero streamed tool slots!) -> MUST place Tool BEFORE Text!
+            let tool0_text1 = concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"msg_1\",\"delta\":\"after tool\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m6_a\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{}\"},{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]}]}}\n\n"
+            );
+            let segs = extract_ordered_assistant_segments_from_response_with_framing(
+                tool0_text1.as_bytes(),
+                "",
+                ResponseBodyFraming::Sse,
+            )
+            .expect("R14-Pr-M6: index-aligned completion tool[0] + text[1] MUST merge cleanly");
+            assert_eq!(segs.len(), 2);
+            assert!(matches!(&segs[0], OrderedAssistantSegment::Tool(tc) if tc.call_id.as_deref() == Some("c_0")));
+            assert!(matches!(&segs[1], OrderedAssistantSegment::Text(t) if t == "after tool"));
+
+            // Text at output_index=0, tool at output[1] -> MUST place Text BEFORE Tool!
+            let text0_tool1 = concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"msg_0\",\"delta\":\"before tool\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m6_b\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_0\",\"role\":\"assistant\",\"content\":[]},{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"c_1\",\"name\":\"ls\",\"arguments\":\"{}\"}]}}\n\n"
+            );
+            let segs_b = extract_ordered_assistant_segments_from_response_with_framing(
+                text0_tool1.as_bytes(),
+                "",
+                ResponseBodyFraming::Sse,
+            )
+            .expect("R14-Pr-M6: index-aligned text[0] + completion tool[1] MUST merge cleanly");
+            assert_eq!(segs_b.len(), 2);
+            assert!(matches!(&segs_b[0], OrderedAssistantSegment::Text(t) if t == "before tool"));
+            assert!(matches!(&segs_b[1], OrderedAssistantSegment::Tool(tc) if tc.call_id.as_deref() == Some("c_1")));
+
+            // Unindexed streamed text + completion tool -> MUST fail closed (`None`)!
+            let missing_idx = concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"no index\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m6_c\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{}\"}]}}\n\n"
+            );
+            assert!(
+                extract_ordered_assistant_segments_from_response_with_framing(
+                    missing_idx.as_bytes(),
+                    "",
+                    ResponseBodyFraming::Sse,
+                )
+                .is_none(),
+                "R14-Pr-M6: missing output_index on streamed text MUST fail closed"
+            );
+
+            // Message omitted from `response.output` (`len == 1 <= msg_idx=1`) -> MUST fail closed!
+            let omitted_msg_slot = concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"text 1\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m6_d\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{}\"}]}}\n\n"
+            );
+            assert!(
+                extract_ordered_assistant_segments_from_response_with_framing(
+                    omitted_msg_slot.as_bytes(),
+                    "",
+                    ResponseBodyFraming::Sse,
+                )
+                .is_none(),
+                "R14-Pr-M6: non-index-aligned completion output omitting message slot MUST fail closed"
+            );
+
+            // Colliding index 0 -> MUST fail closed!
+            let colliding_idx0 = concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"text 0\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m6_e\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{}\"}]}}\n\n"
+            );
+            assert!(
+                extract_ordered_assistant_segments_from_response_with_framing(
+                    colliding_idx0.as_bytes(),
+                    "",
+                    ResponseBodyFraming::Sse,
+                )
+                .is_none(),
+                "R14-Pr-M6: colliding output_index=0 MUST fail closed"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn r14_protocol_async_regressions() -> Result<()> {
+        use std::sync::atomic::AtomicBool;
+        use crate::tee::{TeeAttestationBundle, TeeAttester, TeeBackend};
+        use crate::ws::parse_and_split_ws_upgrade;
+
+        // --------------------------------------------------------------------
+        // 1. [R14-Pr-H2] `tcp_idle_status` & `is_http_pooled_socket_unclean_idle`
+        //    reject unread kernel bytes (`MSG_PEEK > 0`), and pooled HTTP retires
+        //    & audits instead of reusing a socket with queued unread bytes!
+        // --------------------------------------------------------------------
+        {
+            let l = TcpListener::bind("127.0.0.1:0").await?;
+            let a = l.local_addr()?;
+            let cli = TcpStream::connect(a).await?;
+            let (mut srv, _) = l.accept().await?;
+            assert_eq!(tcp_idle_status(&cli), TcpIdleStatus::Clean);
+            assert!(!is_http_pooled_socket_unclean_idle(&cli));
+
+            srv.write_all(b"X").await?;
+            srv.flush().await?;
+            // Give loopback stack a moment to deliver the byte into client recv buffer.
+            for _ in 0..50 {
+                if tcp_idle_status(&cli) == TcpIdleStatus::HasUnreadData {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(tcp_idle_status(&cli), TcpIdleStatus::HasUnreadData);
+            assert!(
+                is_http_pooled_socket_unclean_idle(&cli),
+                "R14-Pr-H2: MSG_PEEK > 0 MUST mark pooled HTTP socket unclean (retire & audit)"
+            );
+            let mut b = [0u8; 1];
+            let mut cli = cli;
+            cli.read_exact(&mut b).await?;
+            drop(srv);
+            for _ in 0..50 {
+                if tcp_idle_status(&cli) == TcpIdleStatus::Closed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(tcp_idle_status(&cli), TcpIdleStatus::Closed);
+            assert!(is_http_pooled_socket_unclean_idle(&cli));
+        }
+
+        // --------------------------------------------------------------------
+        // 2. [R14-Pr-H1 + R14-Pr-M8 + R14-SC-H1]
+        //    - Pre-turn TLS record buffered in `upstream_read_buf` (complete AND split/partial)
+        //      is drained & audited in idle state BEFORE sending `WsStartTurn`!
+        //    - `execute_ws_turn_with_guards` & `send_ws_control_frame_with_guard` run
+        //      `pre_send_admitted` AFTER lock (and idle drain) BEFORE sending upstream!
+        //    - Speculative clean TCP EOF after a completed WS turn immediately retires the socket!
+        // --------------------------------------------------------------------
+        {
+            let host = "chatgpt.com";
+            let kp = Arc::new(PqDualKeypair::generate()?);
+            let vk = kp.verifying_key();
+            let up_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let up_addr = up_listener.local_addr()?;
+            let up_saw_blocked_turn = Arc::new(AtomicBool::new(false));
+            let up_saw_blocked_turn_srv = up_saw_blocked_turn.clone();
+            let up_task = tokio::spawn(async move {
+                let mut conn_num = 0usize;
+                loop {
+                    let Ok((mut sock, _)) = up_listener.accept().await else {
+                        break;
+                    };
+                    conn_num += 1;
+                    let cnum = conn_num;
+                    let saw_blocked = up_saw_blocked_turn_srv.clone();
+                    tokio::spawn(async move {
+                        let _ = async move {
+                            sock.set_nodelay(true)?;
+                            let ch_rec = read_tls_record_opt(&mut sock).await?.unwrap();
+                            let (sid, cs, pq_share) = parse_client_hello_for_sim(&ch_rec.payload)?;
+                            let (srv_share, z64) = encapsulate_x25519_mlkem768_for_test(&pq_share)?;
+                            let mut srv_rand = [0u8; 32];
+                            fill_os_random(&mut srv_rand)?;
+                            let sh_hs = build_sim_server_hello(
+                                &srv_rand,
+                                &sid,
+                                cs,
+                                GROUP_X25519_MLKEM768,
+                                &srv_share,
+                            );
+                            let ee_msg = build_sim_encrypted_extensions_http11();
+                            let mut ch_sh = ch_rec.payload.clone();
+                            ch_sh.extend_from_slice(&sh_hs);
+                            let h_ch_sh = sha384_bytes(&ch_sh);
+                            let (_, _, s_hs) = derive_handshake_secrets_384(&z64, &h_ch_sh);
+                            let (s_hs_k, s_hs_iv) = derive_key_iv_256(&s_hs);
+                            let mut tr_ee = ch_sh.clone();
+                            tr_ee.extend_from_slice(&ee_msg);
+                            let sf_key: [u8; 48] =
+                                hkdf_expand_label_384(&s_hs, b"finished", b"", 48)
+                                    .try_into()
+                                    .unwrap();
+                            let mut sf_msg = vec![HS_FINISHED, 0, 0, 48];
+                            sf_msg.extend_from_slice(&hmac_sha384_native(
+                                &sf_key,
+                                &sha384_bytes(&tr_ee),
+                            ));
+                            let mut hs_flight = RawRecord {
+                                typ: CONTENT_HANDSHAKE,
+                                version: [3, 3],
+                                payload: sh_hs,
+                            }
+                            .to_wire();
+                            hs_flight.extend_from_slice(
+                                &encrypt_tls13_record_256(
+                                    &s_hs_k,
+                                    &s_hs_iv,
+                                    0,
+                                    CONTENT_HANDSHAKE,
+                                    &ee_msg,
+                                )?
+                                .to_wire(),
+                            );
+                            hs_flight.extend_from_slice(
+                                &encrypt_tls13_record_256(
+                                    &s_hs_k,
+                                    &s_hs_iv,
+                                    1,
+                                    CONTENT_HANDSHAKE,
+                                    &sf_msg,
+                                )?
+                                .to_wire(),
+                            );
+                            sock.write_all(&hs_flight).await?;
+                            sock.flush().await?;
+                            tr_ee.extend_from_slice(&sf_msg);
+                            let native = derive_all_native_secrets_384(
+                                &z64,
+                                &h_ch_sh,
+                                &sha384_bytes(&tr_ee),
+                            );
+
+                            // Read client Finished + WS upgrade request (skip any CCS).
+                            loop {
+                                let r = read_tls_record_opt(&mut sock).await?.unwrap();
+                                if r.typ != CONTENT_CHANGE_CIPHER_SPEC {
+                                    break;
+                                }
+                            }
+                            let _ = read_tls_record_opt(&mut sock).await?;
+                            let mut srv_app_seq = 0u64;
+                            let make_app_wire = |seq: &mut u64, pt: &[u8]| -> Vec<u8> {
+                                let rec = encrypt_tls13_record_256(
+                                    &native.server_key_0,
+                                    &native.server_iv_0,
+                                    *seq,
+                                    CONTENT_APPLICATION_DATA,
+                                    pt,
+                                )
+                                .unwrap();
+                                *seq += 1;
+                                rec.to_wire()
+                            };
+                            let ws_accept =
+                                crate::ws::compute_ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==");
+                            let resp_101 = format!(
+                                "HTTP/1.1 101 Switching Protocols\r\n\
+                                 Upgrade: websocket\r\n\
+                                 Connection: Upgrade\r\n\
+                                 Sec-WebSocket-Accept: {ws_accept}\r\n\
+                                 \r\n"
+                            );
+                            let w101 = make_app_wire(&mut srv_app_seq, resp_101.as_bytes());
+                            sock.write_all(&w101).await?;
+                            sock.flush().await?;
+
+                            if cnum == 1 {
+                                // Conn 1 (R14-Pr-H1 + R14-SC-H1):
+                                // Wait for Turn 1, reply with terminal event, THEN immediately send
+                                // an unsolicited WS Text frame (which tests H1 idle drain when
+                                // buffered in `upstream_read_buf`!)
+                                let _ = read_tls_record_opt(&mut sock).await?;
+                                let ev1 = serde_json::json!({
+                                    "type": "response.completed",
+                                    "response": {
+                                        "id": "resp_r14_h1_1",
+                                        "model": "gpt-6.2-astra",
+                                        "status": "completed",
+                                        "output": [{
+                                            "type": "message",
+                                            "role": "assistant",
+                                            "content": [{ "type": "output_text", "text": "ok1" }]
+                                        }]
+                                    }
+                                })
+                                .to_string();
+                                let f1 = crate::ws::encode_ws_message(&WsMessage::Text(ev1), false)?;
+                                let wf1 = make_app_wire(&mut srv_app_seq, &f1);
+                                sock.write_all(&wf1).await?;
+                                sock.flush().await?;
+
+                                // Send unsolicited pre-turn Text frame after a tiny pause so Turn 1 finishes first.
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                let unsol = crate::ws::encode_ws_message(
+                                    &WsMessage::Text("{\"type\":\"response.output_text.delta\",\"delta\":\"UNSOL\"}".to_string()),
+                                    false,
+                                )?;
+                                // Encrypt unsolicited record and drip it in two pieces so partial
+                                // TLS record completion inside `upstream_read_buf` is exercised!
+                                let wire = encrypt_tls13_record_256(
+                                    &native.server_key_0,
+                                    &native.server_iv_0,
+                                    srv_app_seq,
+                                    CONTENT_APPLICATION_DATA,
+                                    &unsol,
+                                )?
+                                .to_wire();
+                                sock.write_all(&wire[..3]).await?;
+                                sock.flush().await?;
+                                tokio::time::sleep(Duration::from_millis(30)).await;
+                                sock.write_all(&wire[3..]).await?;
+                                sock.flush().await?;
+                                // Stay open briefly to detect any unexpected turn write.
+                                if timeout(Duration::from_millis(300), read_tls_record_opt(&mut sock))
+                                    .await
+                                    .is_ok_and(|r| r.is_ok_and(|o| o.is_some()))
+                                {
+                                    saw_blocked.store(true, Ordering::SeqCst);
+                                }
+                            } else {
+                                // Conn 2 (R14-Pr-M8): Reply to Turn 1 with terminal event AND
+                                // immediately send clean TCP FIN (half-close)!
+                                let _ = read_tls_record_opt(&mut sock).await?;
+                                let ev = serde_json::json!({
+                                    "type": "response.completed",
+                                    "response": {
+                                        "id": "resp_r14_m8",
+                                        "model": "gpt-6.2-astra",
+                                        "status": "completed",
+                                        "output": [{
+                                            "type": "message",
+                                            "role": "assistant",
+                                            "content": [{ "type": "output_text", "text": "clean eof" }]
+                                        }]
+                                    }
+                                })
+                                .to_string();
+                                let frame =
+                                    crate::ws::encode_ws_message(&WsMessage::Text(ev), false)?;
+                                let wframe = make_app_wire(&mut srv_app_seq, &frame);
+                                sock.write_all(&wframe).await?;
+                                sock.flush().await?;
+                                sock.shutdown().await?;
+                            }
+                            Ok::<(), anyhow::Error>(())
+                        }
+                        .await;
+                    });
+                }
+            });
+
+            let v_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let v_addr = v_listener.local_addr()?;
+            let kp_srv = kp.clone();
+            let v_task = tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = v_listener.accept().await else {
+                        break;
+                    };
+                    let kp_c = kp_srv.clone();
+                    tokio::spawn(async move {
+                        let mut vcfg = VerifierConfig::production(false);
+                        vcfg.allow_local_sim_no_webpki = true;
+                        let _ = run_verifier_connection(sock, kp_c, vcfg).await;
+                    });
+                }
+            });
+
+            let daemon = RelayDaemon::connect(RelayConfig {
+                verifier_addr: v_addr,
+                verifier_pubkey: Some(vk.clone()),
+                upstream_host: host.to_string(),
+                upstream_port: 443,
+                upstream_dial_override: Some(up_addr),
+                prefer_cnsa2: true,
+                strict_body_zk: false,
+                keep_alive: true,
+                audit_out_dir: None,
+                skip_webpki_for_sim: true,
+                task_id: None,
+                commit_before_decrypt: false,
+                tee_pin: None,
+                summary_only: false,
+                redact_summary_text: false,
+                repo_commit_sha: None,
+                ..test_relay_config()
+            })
+            .await?;
+
+            let jwt = make_test_chatgpt_jwt("user-r14-h1", "acct-r14-h1", "jti-h1", "sig-h1");
+            let ws_up_raw = format!(
+                "GET /backend-api/codex/responses HTTP/1.1\r\n\
+                 Host: 127.0.0.1:8443\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 Authorization: Bearer {jwt}\r\n\
+                 chatgpt-account-id: acct-r14-h1\r\n\
+                 \r\n"
+            );
+            let ws_split = parse_and_split_ws_upgrade(ws_up_raw.as_bytes(), host)?;
+            let mut ws1 = daemon.open_ws_session(&ws_split).await?.session;
+
+            // [R14-SC-H1] Post-lock pre-send guards on BOTH WS turn AND WS control frame!
+            let t1_req = serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-6.2-astra",
+                "input": [{ "role": "user", "content": "turn 1" }]
+            })
+            .to_string();
+            let mut sink = Vec::new();
+            let err_guard_turn = daemon
+                .execute_ws_turn_with_guards(
+                    &mut ws1,
+                    &t1_req,
+                    &mut sink,
+                    || bail!("ws_turn_post_lock_blocked"),
+                    |_| Ok(()),
+                )
+                .await
+                .err()
+                .expect("R14-SC-H1: execute_ws_turn_with_guards MUST abort on pre_send_admitted Err");
+            assert!(format!("{err_guard_turn:#}").contains("ws_turn_post_lock_blocked"));
+            let err_guard_ctrl = daemon
+                .send_ws_control_frame_with_guard(
+                    &mut ws1,
+                    &WsMessage::Ping(b"blocked".to_vec()),
+                    || bail!("ws_ctrl_post_lock_blocked"),
+                )
+                .await
+                .err()
+                .expect("R14-SC-H1: send_ws_control_frame_with_guard MUST abort on pre_send_admitted Err");
+            assert!(format!("{err_guard_ctrl:#}").contains("ws_ctrl_post_lock_blocked"));
+
+            // Session MUST still be clean and execute Turn 1 normally after pre-send rejections!
+            let r1 = daemon
+                .execute_ws_turn_with_guards(&mut ws1, &t1_req, &mut sink, || Ok(()), |_| Ok(()))
+                .await?;
+            assert_eq!(r1.payload().response_status_code, 200);
+
+            // Wait for the first 3 bytes of the unsolicited TLS record to arrive, read them into
+            // `upstream_read_buf` (simulating a partial TLS record left in `upstream_read_buf`!),
+            // then invoke Turn 2 -> MUST complete & audit the buffered TLS record in idle state
+            // and reject with `POLICY_REJECTED` BEFORE sending `WsStartTurn`!
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            {
+                let up = ws1.upstream.as_mut().unwrap();
+                let mut hdr = [0u8; 3];
+                up.tcp.read_exact(&mut hdr).await?;
+                up.upstream_read_buf.extend_from_slice(&hdr);
+            }
+            let t2_req = serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-6.2-astra",
+                "previous_response_id": "resp_r14_h1_1",
+                "input": [{ "role": "user", "content": "turn 2" }]
+            })
+            .to_string();
+            let err_h1 = daemon
+                .execute_ws_turn(&mut ws1, &t2_req, &mut sink)
+                .await
+                .err()
+                .expect("R14-Pr-H1: buffered partial TLS record in upstream_read_buf MUST be drained & rejected in idle state");
+            assert!(
+                format!("{err_h1:#}").contains("POLICY_REJECTED"),
+                "expected POLICY_REJECTED draining upstream_read_buf, got: {err_h1:#}"
+            );
+            assert!(
+                !up_saw_blocked_turn.load(Ordering::SeqCst),
+                "R14-Pr-H1: Turn 2 MUST NOT be sent upstream before upstream_read_buf is drained"
+            );
+            let _ = daemon.close_ws_session_and_audit(&mut ws1).await;
+
+            // Conn 2: [R14-Pr-M8] Clean TCP EOF right after terminal record MUST retire WS socket!
+            let mut ws2 = daemon.open_ws_session(&ws_split).await?.session;
+            sink.clear();
+            let r_eof = daemon.execute_ws_turn(&mut ws2, &t1_req, &mut sink).await?;
+            assert_eq!(r_eof.payload().response_status_code, 200);
+            assert!(
+                !r_eof.keep_alive_pooled && ws2.upstream.is_none(),
+                "R14-Pr-M8: speculative clean TCP EOF MUST retire half-closed WS socket after completed turn"
+            );
+            let _ = daemon.close_ws_session_and_audit(&mut ws2).await;
+            let _ = daemon.shutdown_and_audit(None).await;
+            v_task.abort();
+            up_task.abort();
+        }
+
+        // --------------------------------------------------------------------
+        // 3. [R14-Pr-H3] SignedPerTurn HTTP receipt MUST reject unsupported
+        //    `nullifier_source` when locally observed response omits org header!
+        // --------------------------------------------------------------------
+        {
+            let host = "api.openai.com";
+            let kp = Arc::new(PqDualKeypair::generate()?);
+            let vk = kp.verifying_key();
+
+            // Upstream OpenAI server that omits `openai-organization` header!
+            let up_h3_l = TcpListener::bind("127.0.0.1:0").await?;
+            let up_h3_addr = up_h3_l.local_addr()?;
+            let up_h3_task = tokio::spawn(async move {
+                if let Ok((mut sock, _)) = up_h3_l.accept().await {
+                    let _ = async move {
+                        sock.set_nodelay(true)?;
+                        let ch_rec = read_tls_record_opt(&mut sock).await?.unwrap();
+                        let (sid, cs, pq_share) = parse_client_hello_for_sim(&ch_rec.payload)?;
+                        let (srv_share, z64) = encapsulate_x25519_mlkem768_for_test(&pq_share)?;
+                        let mut srv_rand = [0u8; 32];
+                        fill_os_random(&mut srv_rand)?;
+                        let sh_hs = build_sim_server_hello(
+                            &srv_rand,
+                            &sid,
+                            cs,
+                            GROUP_X25519_MLKEM768,
+                            &srv_share,
+                        );
+                        let ee_msg = build_sim_encrypted_extensions_http11();
+                        let mut ch_sh = ch_rec.payload.clone();
+                        ch_sh.extend_from_slice(&sh_hs);
+                        let h_ch_sh = sha384_bytes(&ch_sh);
+                        let (_, _, s_hs) = derive_handshake_secrets_384(&z64, &h_ch_sh);
+                        let (s_hs_k, s_hs_iv) = derive_key_iv_256(&s_hs);
+                        let mut tr_ee = ch_sh.clone();
+                        tr_ee.extend_from_slice(&ee_msg);
+                        let sf_key: [u8; 48] =
+                            hkdf_expand_label_384(&s_hs, b"finished", b"", 48)
+                                .try_into()
+                                .unwrap();
+                        let mut sf_msg = vec![HS_FINISHED, 0, 0, 48];
+                        sf_msg.extend_from_slice(&hmac_sha384_native(
+                            &sf_key,
+                            &sha384_bytes(&tr_ee),
+                        ));
+                        let mut hs_flight = RawRecord {
+                            typ: CONTENT_HANDSHAKE,
+                            version: [3, 3],
+                            payload: sh_hs,
+                        }
+                        .to_wire();
+                        hs_flight.extend_from_slice(
+                            &encrypt_tls13_record_256(
+                                &s_hs_k,
+                                &s_hs_iv,
+                                0,
+                                CONTENT_HANDSHAKE,
+                                &ee_msg,
+                            )?
+                            .to_wire(),
+                        );
+                        hs_flight.extend_from_slice(
+                            &encrypt_tls13_record_256(
+                                &s_hs_k,
+                                &s_hs_iv,
+                                1,
+                                CONTENT_HANDSHAKE,
+                                &sf_msg,
+                            )?
+                            .to_wire(),
+                        );
+                        sock.write_all(&hs_flight).await?;
+                        sock.flush().await?;
+                        tr_ee.extend_from_slice(&sf_msg);
+                        let native =
+                            derive_all_native_secrets_384(&z64, &h_ch_sh, &sha384_bytes(&tr_ee));
+                        // Client Finished (skip any CCS) + Request Record 0 + Body
+                        loop {
+                            let r = read_tls_record_opt(&mut sock).await?.unwrap();
+                            if r.typ != CONTENT_CHANGE_CIPHER_SPEC {
+                                break;
+                            }
+                        }
+                        let _ = read_tls_record_opt(&mut sock).await?;
+                        let _ = read_tls_record_opt(&mut sock).await?;
+                        let body = serde_json::to_vec(&serde_json::json!({
+                            "id": "resp_h3_live",
+                            "object": "response",
+                            "model": "gpt-6.2-astra",
+                            "status": "completed",
+                            "output": [{
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{ "type": "output_text", "text": "ok" }]
+                            }]
+                        }))?;
+                        let mut resp = format!(
+                            "HTTP/1.1 200 OK\r\n\
+                             Content-Type: application/json\r\n\
+                             Content-Length: {}\r\n\
+                             Connection: close\r\n\
+                             \r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        resp.extend_from_slice(&body);
+                        let rec = encrypt_tls13_record_256(
+                            &native.server_key_0,
+                            &native.server_iv_0,
+                            0,
+                            CONTENT_APPLICATION_DATA,
+                            &resp,
+                        )?;
+                        sock.write_all(&rec.to_wire()).await?;
+                        sock.flush().await?;
+                        Ok::<(), anyhow::Error>(())
+                    }
+                    .await;
+                }
+            });
+
+            // Byzantine Verifier returning a valid Dual-PQ `SignedReceipt` that fabricates
+            // `nullifier_source: Some("openai-organization")` despite the locally observed HTTP
+            // 200 response having NO `openai-organization` header!
+            let v_h3_l = TcpListener::bind("127.0.0.1:0").await?;
+            let v_h3_addr = v_h3_l.local_addr()?;
+            let kp_byz = kp.clone();
+            let v_h3_task = tokio::spawn(async move {
+                let Ok((sock, _)) = v_h3_l.accept().await else {
+                    return;
+                };
+                let _ = async move {
+                    let pq = crate::pq::server_accept_pq_authenticated(sock, Some(&kp_byz)).await?;
+                    let (mux_h, _drv) = spawn_mux(pq)?;
+                    let mut ctrl = mux_h.new_stream(b"ctrl")?;
+                    let mpz_sess = build_mpz_session(mux_h.clone());
+                    let mut ferret = DualFerretServer::new();
+                    let mut pending_sh: Option<(u16, u16, Zeroizing<Vec<u8>>, Vec<u8>, Vec<u8>, [u8; 48])> =
+                        None;
+                    let mut keypair_kem: Option<EphemeralX25519MlKem768> = None;
+                    let mut active: Option<(
+                        Qs1ServerState,
+                        MpzContext,
+                        ServerTrafficState,
+                        ClientKeyMaterial,
+                        u64,
+                        String,
+                        [u8; 48],
+                    )> = None;
+                    while let Some(msg) =
+                        recv_ctrl_opt_with_timeout::<_, ClientMsg>(&mut ctrl, CTRL_READ_TIMEOUT)
+                            .await?
+                    {
+                        match msg {
+                            ClientMsg::DaemonHello { .. } => {
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::DaemonHello {
+                                        protocol_version: DAEMON_PROTOCOL_VERSION,
+                                        release_policy: ReleasePolicy::SignedPerTurn,
+                                        streaming_window_records: 64,
+                                        streaming_window_bytes: 1_048_576,
+                                        prewarm_qs1_cots: DEFAULT_PREWARM_QS1_COTS,
+                                        prewarm_qs2_cots: DEFAULT_PREWARM_QS2_COTS,
+                                        nullifier_domain_id_sha384_hex: "0".repeat(96),
+                                        prewarm_on_connect: false,
+                                        verifier_pubkey: kp_byz.verifying_key(),
+                                        zero_retention: false,
+                                        nullifier_epoch: DEFAULT_NULLIFIER_EPOCH.to_string(),
+                                        policy_hash_sha384_hex: canonical_policy_hash_sha384_hex(
+                                            None, false,
+                                        ),
+                                    },
+                                )
+                                .await?;
+                            }
+                            ClientMsg::PrewarmFerret { qs1_cots, qs2_cots } => {
+                                send_ctrl(&mut ctrl, &ServerMsg::PrewarmReady).await?;
+                                let mut ctx = mpz_sess.new_context()?;
+                                ferret.prewarm_sequential(&mut ctx, qs1_cots, qs2_cots).await?;
+                            }
+                            ClientMsg::OpenConnection { conn_id, .. } => {
+                                let (sk, pub_share) = EphemeralX25519MlKem768::generate()?;
+                                keypair_kem = Some(sk);
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::KeyShares {
+                                        conn_id,
+                                        x25519_mlkem768_share: pub_share,
+                                        x25519_pub: [0x11u8; 32],
+                                    },
+                                )
+                                .await?;
+                            }
+                            ClientMsg::ServerHello {
+                                conn_id,
+                                ch_hs,
+                                sh_hs,
+                            } => {
+                                let sk = keypair_kem.take().unwrap();
+                                let parsed = crate::tls13::parse_server_hello(&sh_hs)?;
+                                let z = sk.decapsulate(&parsed.server_key_share)?;
+                                let mut ch_sh = ch_hs.clone();
+                                ch_sh.extend_from_slice(&sh_hs);
+                                let h_ch_sh = sha384_bytes(&ch_sh);
+                                let (_, _, s_hs) = derive_handshake_secrets_384(&z, &h_ch_sh);
+                                pending_sh = Some((
+                                    parsed.cipher_suite,
+                                    parsed.key_share_group,
+                                    Zeroizing::new(z.to_vec()),
+                                    ch_hs,
+                                    sh_hs,
+                                    [0u8; 48],
+                                ));
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::ServerHandshakeKey {
+                                        conn_id,
+                                        cipher_suite: parsed.cipher_suite,
+                                        key_exchange_group: parsed.key_share_group,
+                                        s_hs_traffic: s_hs.to_vec(),
+                                    },
+                                )
+                                .await?;
+                            }
+                            ClientMsg::ServerHandshakeFlight {
+                                conn_id,
+                                enc_hs_records,
+                            } => {
+                                let (cs, grp, z, ch_hs, sh_hs, _) = pending_sh.take().unwrap();
+                                let mut ch_sh = ch_hs.clone();
+                                ch_sh.extend_from_slice(&sh_hs);
+                                let h_ch_sh = sha384_bytes(&ch_sh);
+                                let (_, c_hs, s_hs) = derive_handshake_secrets_384(&z, &h_ch_sh);
+                                let (h_ch_sf, leaf_sha) = verify_server_handshake_local_sim_384(
+                                    &ch_hs,
+                                    &sh_hs,
+                                    &enc_hs_records,
+                                    &s_hs,
+                                )?;
+                                let (c_hs_k, c_hs_iv) = derive_key_iv_256(&c_hs);
+                                let cf_key: [u8; 48] =
+                                    hkdf_expand_label_384(&c_hs, b"finished", b"", 48)
+                                        .try_into()
+                                        .unwrap();
+                                let cf_vd = hmac_sha384_native(&cf_key, &h_ch_sf);
+                                let mut cf_msg = vec![HS_FINISHED, 0, 0, 48];
+                                cf_msg.extend_from_slice(&cf_vd);
+                                let cf_rec = encrypt_tls13_record_256(
+                                    &c_hs_k,
+                                    &c_hs_iv,
+                                    0,
+                                    CONTENT_HANDSHAKE,
+                                    &cf_msg,
+                                )?;
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::HandshakeReady {
+                                        conn_id,
+                                        cipher_suite: cs,
+                                        key_exchange_group: grp,
+                                        z_len: z.len(),
+                                        client_finished_record: cf_rec,
+                                        h_ch_sh: h_ch_sh.to_vec(),
+                                        h_ch_sf: h_ch_sf.to_vec(),
+                                        server_cert_leaf_sha384: leaf_sha.to_vec(),
+                                    },
+                                )
+                                .await?;
+                                pending_sh = Some((
+                                    cs,
+                                    grp,
+                                    z,
+                                    h_ch_sh.to_vec(),
+                                    h_ch_sf.to_vec(),
+                                    leaf_sha,
+                                ));
+                            }
+                            ClientMsg::BeginQs1Init { conn_id } => {
+                                let (_, _, z, h_sh_v, h_sf_v, leaf_sha) =
+                                    pending_sh.take().unwrap();
+                                let h_sh: [u8; 48] = h_sh_v.try_into().unwrap();
+                                let h_sf: [u8; 48] = h_sf_v.try_into().unwrap();
+                                let native = derive_all_native_secrets_384(&z, &h_sh, &h_sf);
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::Qs1InitReady {
+                                        conn_id,
+                                        uid_nonce: [0; 32],
+                                    },
+                                )
+                                .await?;
+                                let mut ctx = mpz_sess.new_context()?;
+                                let params = HandshakeParams::Sha384 {
+                                    h_ch_sh: h_sh,
+                                    h_ch_sf: h_sf,
+                                    expected_s_hs_traffic: native.s_hs_traffic,
+                                };
+                                let qs1 = Qs1ServerState::init_connection_with_suite(
+                                    &mut ctx, &ferret, &z, &params,
+                                )
+                                .await?;
+                                active = Some((
+                                    qs1,
+                                    ctx,
+                                    ServerTrafficState::Aes256Sha384 {
+                                        app_secret: native.server_app_0,
+                                        key: native.server_key_0,
+                                        iv: native.server_iv_0,
+                                        seq: 0,
+                                    },
+                                    ClientKeyMaterial::Aes256 {
+                                        key: native.client_key_0,
+                                        iv: native.client_iv_0,
+                                    },
+                                    0,
+                                    hex::encode(leaf_sha),
+                                    h_sf,
+                                ));
+                            }
+                            ClientMsg::StartTurn {
+                                conn_id,
+                                turn_id,
+                                layout,
+                                body_delta,
+                                p_nonce,
+                                task_id,
+                                ..
+                            } => {
+                                let (qs1, ctx, srv, ckm, seq, leaf_hex, h_sf) =
+                                    active.as_mut().unwrap();
+                                let body = decode_body_delta(None, &body_delta)?;
+                                let v_nonce = [0x42u8; 32];
+                                let rec0_seq = *seq;
+                                *seq += 1;
+                                let body_cnt = body.len().div_ceil(MAX_TLS_PLAINTEXT);
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::TurnReady {
+                                        conn_id,
+                                        turn_id,
+                                        record0_seq: rec0_seq,
+                                        body_record_count: body_cnt,
+                                        v_nonce,
+                                        nullifier_salt: None,
+                                    },
+                                )
+                                .await?;
+                                let sid = derive_joint_turn_sid(
+                                    conn_id,
+                                    turn_id,
+                                    rec0_seq,
+                                    &layout.masked_inner_plaintext,
+                                    &p_nonce,
+                                    &v_nonce,
+                                );
+                                let _ = qs1
+                                    .prove_record0_with_nullifier(ctx, rec0_seq, &layout, sid, None)
+                                    .await?;
+                                let first_body_seq = *seq;
+                                let mut recs = Vec::new();
+                                for chunk in body.chunks(MAX_TLS_PLAINTEXT) {
+                                    recs.push(ckm.encrypt_app_record(*seq, chunk)?);
+                                    *seq += 1;
+                                }
+                                let commit =
+                                    compute_body_commit_sha384(conn_id, turn_id, &body, &recs);
+                                let cm = fast_body_commit_signing_msg(
+                                    conn_id,
+                                    turn_id,
+                                    first_body_seq,
+                                    &commit,
+                                );
+                                let sig = kp_byz
+                                    .sign_fast_mldsa87(FAST_BODY_COMMIT_SIG_CTX, &cm)?;
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::BodyRecords {
+                                        conn_id,
+                                        turn_id,
+                                        first_body_seq,
+                                        records: recs,
+                                        body_commit_sha384: commit.to_vec(),
+                                        commit_sig_mldsa87: sig,
+                                    },
+                                )
+                                .await?;
+                                let ClientMsg::ServerRecord {
+                                    record_ordinal,
+                                    record,
+                                    ..
+                                } = recv_ctrl(&mut ctrl).await?
+                                else {
+                                    bail!("expected ServerRecord");
+                                };
+                                let (_, pt) = srv.decrypt_record(&record)?;
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::ResponseChunk {
+                                        first_ordinal: record_ordinal,
+                                        consumed_through: record_ordinal,
+                                        conn_id,
+                                        turn_id,
+                                        plaintext: pt.clone(),
+                                        is_complete: true,
+                                        upstream_closed: false,
+                                    },
+                                )
+                                .await?;
+                                loop {
+                                    if matches!(
+                                        recv_ctrl::<_, ClientMsg>(&mut ctrl).await?,
+                                        ClientMsg::EndTurnStream { .. }
+                                    ) {
+                                        break;
+                                    }
+                                }
+                                let mut resp_tracker = HttpResponseStreamTracker::for_method("POST");
+                                resp_tracker.feed(&pt)?;
+                                let parsed_resp = resp_tracker.parsed_summary()?;
+                                let sanitized_resp = sanitize_response_body_for_receipt_with_framing(
+                                    host,
+                                    &parsed_resp.body,
+                                    ResponseBodyFraming::Json,
+                                );
+                                let payload = NoldorReceipt {
+                                    protocol: RECEIPT_PROTOCOL_ID.to_string(),
+                                    noldor_version: Some(crate::VERSION.to_string()),
+                                    host: host.to_string(),
+                                    conn_id,
+                                    verifier_conn_uid: Some(connection_uid(&[0; 32], h_sf, conn_id)),
+                                    turn_index: turn_id,
+                                    reused_tls_connection: false,
+                                    timestamp_utc: chrono::Utc::now().to_rfc3339(),
+                                    tls_version: "TLS 1.3".to_string(),
+                                    cipher_suite: cipher_suite_name(CIPHER_TLS_AES_256_GCM_SHA384)
+                                        .to_string(),
+                                    key_exchange_group: key_exchange_group_name(
+                                        GROUP_X25519_MLKEM768,
+                                    )
+                                    .to_string(),
+                                    base_ot: "ML-KEM-1024+ChouOrlandi".to_string(),
+                                    signature_scheme: "ML-DSA-87+SLH-DSA-SHA2-256f".to_string(),
+                                    server_cert_leaf_sha384: leaf_hex.clone(),
+                                    request_line: "POST /v1/responses HTTP/1.1".to_string(),
+                                    request_headers_masked: render_masked_headers(&layout),
+                                    record0_masked_sha384: hex::encode(sha384_bytes(
+                                        &layout.masked_inner_plaintext,
+                                    )),
+                                    secret_header_names: vec!["authorization".to_string()],
+                                    request_body_encoding: "identity".to_string(),
+                                    request_body_bytes: body.len(),
+                                    request_body_sha384: hex::encode(sha384_bytes(&body)),
+                                    request_model: Some("gpt-6.2-astra".to_string()),
+                                    request_prompt_preview: "hi h3".to_string(),
+                                    request_body_zstd_b64: base64_encode(&zstd::encode_all(
+                                        body.as_slice(),
+                                        1,
+                                    )?),
+                                    strict_body_zk: false,
+                                    body_commit_sha384: hex::encode(commit),
+                                    response_status: parsed_resp.status_line.clone(),
+                                    response_status_code: parsed_resp.status_code,
+                                    response_headers_redacted: redact_headers_for_receipt(
+                                        &parsed_resp.headers,
+                                    ),
+                                    response_model: Some("gpt-6.2-astra".to_string()),
+                                    request_reasoning_effort: None,
+                                    response_reasoning_effort: None,
+                                    raw_response_valid: Some(true),
+                                    response_body_bytes: sanitized_resp.len(),
+                                    response_body_sha384: hex::encode(sha384_bytes(
+                                        &sanitized_resp,
+                                    )),
+                                    response_text_preview: "ok".to_string(),
+                                    response_body_zstd_b64: base64_encode(&zstd::encode_all(
+                                        sanitized_resp.as_slice(),
+                                        1,
+                                    )?),
+                                    task_id,
+                                    // Fabricated attribution unsupported by response headers!
+                                    account_nullifier_sha384: Some("c".repeat(96)),
+                                    nullifier_source: Some("openai-organization".to_string()),
+                                    commit_before_decrypt: false,
+                                };
+                                let signed = SignedReceipt::sign(payload, &kp_byz)?;
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::TurnComplete {
+                                        conn_id,
+                                        turn_id,
+                                        signed_receipt_json: serde_json::to_vec(&signed)?,
+                                        keep_alive_ok: false,
+                                    },
+                                )
+                                .await?;
+                                let _ = recv_ctrl_opt_with_timeout::<_, ClientMsg>(
+                                    &mut ctrl,
+                                    Duration::from_secs(5),
+                                )
+                                .await;
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+            });
+
+            let daemon_h3 = RelayDaemon::connect(
+                RelayConfig {
+                    release_policy: ReleasePolicy::SignedPerTurn,
+                    verifier_addr: v_h3_addr,
+                    verifier_pubkey: Some(vk),
+                    upstream_host: host.to_string(),
+                    upstream_port: 443,
+                    upstream_dial_override: Some(up_h3_addr),
+                    prefer_cnsa2: true,
+                    strict_body_zk: false,
+                    keep_alive: false,
+                    audit_out_dir: None,
+                    skip_webpki_for_sim: true,
+                    task_id: None,
+                    commit_before_decrypt: false,
+                    tee_pin: None,
+                    summary_only: false,
+                    redact_summary_text: false,
+                    repo_commit_sha: None,
+                    ..test_relay_config()
+                }
+                .with_task_id(Some("task-h3".to_string())),
+            )
+            .await?;
+            let req_body = serde_json::to_vec(&serde_json::json!({
+                "model": "gpt-6.2-astra",
+                "input": [{ "role": "user", "content": "hi h3" }]
+            }))?;
+            let req_head = format!(
+                "POST /v1/responses HTTP/1.1\r\n\
+                 Host: 127.0.0.1:8443\r\n\
+                 Authorization: Bearer sk-openai-h3-test\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\
+                 \r\n",
+                req_body.len()
+            );
+            let split = parse_and_split_http_request(req_head.as_bytes(), req_body, host)?;
+            let mut sink = Vec::new();
+            let err_h3 = daemon_h3
+                .execute_turn(&split, &mut sink)
+                .await
+                .err()
+                .expect("R14-Pr-H3: SignedPerTurn receipt with unsupported nullifier_source MUST be rejected");
+            assert!(
+                format!("{err_h3:#}").contains("nullifier source differs"),
+                "unexpected H3 error: {err_h3:#}"
+            );
+            assert!(daemon_h3.inner.lock().await.daemon_broken);
+            v_h3_task.abort();
+            up_h3_task.abort();
+        }
+
+        // --------------------------------------------------------------------
+        // 4. [R14-Pr-M7 + R14-Pr-M10]
+        //    - M7a: Streaming forged `WsTurnPing` AFTER `ResponseChunk(Text only)` is rejected
+        //      BEFORE sending ANY Pong upstream (0 Pong records sent, `daemon_broken == true`)!
+        //    - M7b: Forged `WsTurnPing` BEFORE `ResponseChunk` followed by `ServerMsg::Error`
+        //      is treated as a link-integrity failure (`daemon_broken == true`)!
+        //    - M10: Early WS `Close` during active turn in streaming mode is REJECTED BEFORE
+        //      forwarding the Close frame to `local_writer`!
+        // --------------------------------------------------------------------
+        for mode in ["m7_post_release_forged_ping", "m7_error_uncorroborated_ping", "m10_early_close"] {
+            let kp = Arc::new(PqDualKeypair::generate()?);
+            let vk = kp.verifying_key();
+            let v_l = TcpListener::bind("127.0.0.1:0").await?;
+            let v_a = v_l.local_addr()?;
+            let kp_srv = kp.clone();
+            let mode_s = mode;
+            let saw_pong_ctrl = Arc::new(AtomicBool::new(false));
+            let saw_pong_ctrl_srv = saw_pong_ctrl.clone();
+            let v_task = tokio::spawn(async move {
+                let Ok((sock, _)) = v_l.accept().await else {
+                    return;
+                };
+                let _ = async move {
+                    let pq = crate::pq::server_accept_pq_authenticated(sock, Some(&kp_srv)).await?;
+                    let (mux, _drv) = spawn_mux(pq)?;
+                    let mut ctrl = mux.new_stream(b"ctrl")?;
+                    while let Some(msg) =
+                        recv_ctrl_opt_with_timeout::<_, ClientMsg>(&mut ctrl, Duration::from_secs(10))
+                            .await?
+                    {
+                        match msg {
+                            ClientMsg::DaemonHello { .. } => {
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::DaemonHello {
+                                        protocol_version: DAEMON_PROTOCOL_VERSION,
+                                        release_policy: ReleasePolicy::SignedPerTurn,
+                                        streaming_window_records: 64,
+                                        streaming_window_bytes: 1_048_576,
+                                        prewarm_qs1_cots: DEFAULT_PREWARM_QS1_COTS,
+                                        prewarm_qs2_cots: DEFAULT_PREWARM_QS2_COTS,
+                                        nullifier_domain_id_sha384_hex: "0".repeat(96),
+                                        prewarm_on_connect: false,
+                                        verifier_pubkey: kp_srv.verifying_key(),
+                                        zero_retention: false,
+                                        nullifier_epoch: DEFAULT_NULLIFIER_EPOCH.to_string(),
+                                        policy_hash_sha384_hex: canonical_policy_hash_sha384_hex(
+                                            None, false,
+                                        ),
+                                    },
+                                )
+                                .await?;
+                            }
+                            ClientMsg::WsStartTurn {
+                                conn_id,
+                                turn_id,
+                                body_delta,
+                                ..
+                            } => {
+                                let body_bytes = match body_delta {
+                                    BodyPayload::Raw(b) => b,
+                                    BodyPayload::ZstdFull(z) => zstd::decode_all(z.as_slice())?,
+                                    _ => bail!("unexpected delta"),
+                                };
+                                let mask = [1, 2, 3, 4];
+                                let frame = encode_ws_message_with_mask(
+                                    &WsMessage::Text(
+                                        String::from_utf8_lossy(&body_bytes).into_owned(),
+                                    ),
+                                    mask,
+                                )?;
+                                let recs = vec![RawRecord {
+                                    typ: CONTENT_APPLICATION_DATA,
+                                    version: [3, 3],
+                                    payload: vec![0x11; 32],
+                                }];
+                                let commit =
+                                    compute_body_commit_sha384(conn_id, turn_id, &frame, &recs);
+                                let sig = kp_srv.sign_fast_mldsa87(
+                                    FAST_BODY_COMMIT_SIG_CTX,
+                                    &fast_body_commit_signing_msg(conn_id, turn_id, 1, &commit),
+                                )?;
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::WsClientRecords {
+                                        conn_id,
+                                        turn_id,
+                                        first_body_seq: 1,
+                                        ws_mask_key: mask,
+                                        records: recs,
+                                        body_commit_sha384: commit.to_vec(),
+                                        commit_sig_mldsa87: sig,
+                                    },
+                                )
+                                .await?;
+                                let _ = recv_ctrl::<_, ClientMsg>(&mut ctrl).await?;
+                                match mode_s {
+                                    "m7_post_release_forged_ping" => {
+                                        let delta_ev = serde_json::json!({
+                                            "type": "response.output_text.delta",
+                                            "delta": "partial"
+                                        })
+                                        .to_string();
+                                        let f = crate::ws::encode_ws_message(
+                                            &WsMessage::Text(delta_ev),
+                                            false,
+                                        )?;
+                                        send_ctrl(
+                                            &mut ctrl,
+                                            &ServerMsg::ResponseChunk {
+                                                conn_id,
+                                                turn_id,
+                                                first_ordinal: 1,
+                                                consumed_through: 1,
+                                                plaintext: f,
+                                                is_complete: false,
+                                                upstream_closed: false,
+                                            },
+                                        )
+                                        .await?;
+                                        // Now claim a forged WsTurnPing for already-released ordinal 1!
+                                        send_ctrl(
+                                            &mut ctrl,
+                                            &ServerMsg::WsTurnPing {
+                                                conn_id,
+                                                turn_id,
+                                                ping_id: 1,
+                                                at_ordinal: 1,
+                                                payload: b"forged_post".to_vec(),
+                                            },
+                                        )
+                                        .await?;
+                                        if let Ok(Some(ClientMsg::WsSendControl { .. })) =
+                                            recv_ctrl_opt_with_timeout::<_, ClientMsg>(
+                                                &mut ctrl,
+                                                Duration::from_millis(300),
+                                            )
+                                            .await
+                                        {
+                                            saw_pong_ctrl_srv.store(true, Ordering::SeqCst);
+                                        }
+                                    }
+                                    "m7_error_uncorroborated_ping" => {
+                                        send_ctrl(
+                                            &mut ctrl,
+                                            &ServerMsg::WsTurnPing {
+                                                conn_id,
+                                                turn_id,
+                                                ping_id: 1,
+                                                at_ordinal: 1,
+                                                payload: b"forged_err".to_vec(),
+                                            },
+                                        )
+                                        .await?;
+                                        let ClientMsg::WsSendControl { payload: p, .. } =
+                                            recv_ctrl(&mut ctrl).await?
+                                        else {
+                                            bail!("expected pong");
+                                        };
+                                        let pf =
+                                            crate::ws::encode_ws_message(&WsMessage::Pong(p), true)?;
+                                        let precs = vec![RawRecord {
+                                            typ: CONTENT_APPLICATION_DATA,
+                                            version: [3, 3],
+                                            payload: vec![0x22; 32],
+                                        }];
+                                        let pc = compute_body_commit_sha384(conn_id, 0, &pf, &precs);
+                                        let psig = kp_srv.sign_fast_mldsa87(
+                                            FAST_BODY_COMMIT_SIG_CTX,
+                                            &fast_body_commit_signing_msg(conn_id, 0, 2, &pc),
+                                        )?;
+                                        send_ctrl(
+                                            &mut ctrl,
+                                            &ServerMsg::WsControlRecords {
+                                                conn_id,
+                                                first_seq: 2,
+                                                ws_frame_bytes: pf,
+                                                records: precs,
+                                                body_commit_sha384: pc.to_vec(),
+                                                commit_sig_mldsa87: psig,
+                                            },
+                                        )
+                                        .await?;
+                                        // Return ServerMsg::Error to try bypassing ping reconciliation!
+                                        send_ctrl(
+                                            &mut ctrl,
+                                            &ServerMsg::Error {
+                                                conn_id: Some(conn_id),
+                                                message: "transient error".to_string(),
+                                            },
+                                        )
+                                        .await?;
+                                        let _ = recv_ctrl_opt_with_timeout::<_, ClientMsg>(
+                                            &mut ctrl,
+                                            Duration::from_millis(300),
+                                        )
+                                        .await;
+                                    }
+                                    "m10_early_close" => {
+                                        let mut batch = crate::ws::encode_ws_message(
+                                            &WsMessage::Text(
+                                                serde_json::json!({
+                                                    "type": "response.output_text.delta",
+                                                    "delta": "incomplete"
+                                                })
+                                                .to_string(),
+                                            ),
+                                            false,
+                                        )?;
+                                        batch.extend_from_slice(&crate::ws::encode_ws_message(
+                                            &WsMessage::Close(Some(1000), "early".to_string()),
+                                            false,
+                                        )?);
+                                        send_ctrl(
+                                            &mut ctrl,
+                                            &ServerMsg::ResponseChunk {
+                                                conn_id,
+                                                turn_id,
+                                                first_ordinal: 1,
+                                                consumed_through: 1,
+                                                plaintext: batch,
+                                                is_complete: false,
+                                                upstream_closed: true,
+                                            },
+                                        )
+                                        .await?;
+                                        let _ = recv_ctrl_opt_with_timeout::<_, ClientMsg>(
+                                            &mut ctrl,
+                                            Duration::from_millis(300),
+                                        )
+                                        .await;
+                                    }
+                                    _ => unreachable!(),
+                                }
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+            });
+
+            let daemon = RelayDaemon::connect(RelayConfig {
+                verifier_addr: v_a,
+                verifier_pubkey: Some(vk),
+                upstream_host: "chatgpt.com".to_string(),
+                upstream_port: 443,
+                upstream_dial_override: None,
+                prefer_cnsa2: true,
+                strict_body_zk: false,
+                keep_alive: true,
+                audit_out_dir: None,
+                skip_webpki_for_sim: true,
+                task_id: None,
+                commit_before_decrypt: false,
+                tee_pin: None,
+                summary_only: false,
+                redact_summary_text: false,
+                repo_commit_sha: None,
+                ..test_relay_config()
+            })
+            .await?;
+
+            let dummy_l = TcpListener::bind("127.0.0.1:0").await?;
+            let dummy_cli = TcpStream::connect(dummy_l.local_addr()?).await?;
+            let (mut dummy_srv, _) = dummy_l.accept().await?;
+            let dummy_task = tokio::spawn(async move {
+                let _ = read_tls_record_opt(&mut dummy_srv).await;
+                let srec = RawRecord {
+                    typ: CONTENT_APPLICATION_DATA,
+                    version: [3, 3],
+                    payload: vec![0x33; 32],
+                };
+                let _ = dummy_srv.write_all(&srec.to_wire()).await;
+                let _ = dummy_srv.flush().await;
+                let _ = read_tls_record_opt(&mut dummy_srv).await;
+            });
+
+            let (daemon_id, link_generation, cancelled_close_state) = {
+                let mut inner = daemon.inner.lock().await;
+                let lg = inner.link_generation;
+                inner.active_ws_conns.insert((lg, 88));
+                (inner.daemon_id, lg, Arc::clone(&inner.cancelled_close_state))
+            };
+            let mut ws_h = WsSessionHandle {
+                daemon_id,
+                link_generation,
+                upstream: Some(PooledUpstream {
+                    record_ordinal: 0,
+                    google_project_id: None,
+                    upstream_read_buf: Vec::new(),
+                    unconsumed_server_records: VecDeque::new(),
+                    conn_id: 88,
+                    host: "chatgpt.com".to_string(),
+                    cipher_suite: CIPHER_TLS_AES_256_GCM_SHA384,
+                    key_exchange_group: GROUP_X25519_MLKEM768,
+                    local_leaf_sha: "0".repeat(96),
+                    h_ch_sh: vec![0u8; 48],
+                    h_ch_sf: vec![0u8; 48],
+                    s_hs_traffic: Zeroizing::new(vec![0u8; 48]),
+                    tcp: dummy_cli,
+                    qs1_ctx: None,
+                    qs1_state: None,
+                    last_request_body: None,
+                    client_seq: 1,
+                    turns_completed: 0,
+                    primary_turns_completed: 0,
+                    completed_ws_warmup: false,
+                    ws_warmup_seen: false,
+                    verifier_conn_uid: None,
+                    fast_body_log: Vec::new(),
+                    fast_body_audit_bytes: 0,
+                    server_audit_log: Vec::new(),
+                    server_audit_bytes: 0,
+                    server_audit_overflowed: false,
+                    observed_server_records_this_turn: false,
+                    unbatched_observed_server_records: 0,
+                    plaintext_released_to_local: false,
+                }),
+                conn_id: 88,
+                host: "chatgpt.com".to_string(),
+                turns_completed: 0,
+                pre_audited_report: None,
+                target: "/backend-api/codex/responses".to_string(),
+                upgrade_headers_masked: String::new(),
+                upgrade_record0_masked_sha384: "0".repeat(96),
+                upgrade_secret_header_names: Vec::new(),
+                upgrade_headers_redacted: Vec::new(),
+                upgrade_response_secret_values: Zeroizing::new(Vec::new()),
+                upgrade_response_secret_headers: Zeroizing::new(Vec::new()),
+                upgrade_request_header_bytes: 0,
+                local_server_decoder: WsStreamDecoder::new(false),
+                local_idle_control_buf: Zeroizing::new(Vec::new()),
+                pending_idle_audit_recs: Vec::new(),
+                pending_idle_audit_bytes: 0,
+                pending_idle_audit_hasher: Sha384::new(),
+                verifier_idle_partial_pending: false,
+                upstream_retired: false,
+                task_id: None,
+                account_nullifier_sha384: None,
+                nullifier_source: None,
+                qs2_jwt_proven: false,
+                cancelled_close_state,
+                audit_out_dir: None,
+            };
+            let req = serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-6.2-astra",
+                "input": [{ "role": "user", "content": "test" }]
+            })
+            .to_string();
+            let mut local_sink = Vec::new();
+            let err = daemon
+                .execute_ws_turn(&mut ws_h, &req, &mut local_sink)
+                .await
+                .err()
+                .expect("mode must fail closed");
+            assert!(
+                daemon.inner.lock().await.daemon_broken,
+                "{mode}: daemon_broken MUST be set on link-integrity failure (err={err:#})"
+            );
+            match mode {
+                "m7_post_release_forged_ping" => {
+                    assert!(
+                        !saw_pong_ctrl.load(Ordering::SeqCst),
+                        "R14-Pr-M7: forged post-release WsTurnPing MUST fail BEFORE sending Pong"
+                    );
+                }
+                "m7_error_uncorroborated_ping" => {
+                    assert!(
+                        format!("{err:#}").contains("uncorroborated active-turn WsTurnPing"),
+                        "unexpected M7 error-exit message: {err:#}"
+                    );
+                }
+                "m10_early_close" => {
+                    assert!(
+                        local_sink.is_empty(),
+                        "R14-Pr-M10: ZERO bytes of early-Close batch may be forwarded to local_writer"
+                    );
+                    assert!(
+                        format!("{err:#}").contains("WebSocket Close before Codex turn reached terminal event"),
+                        "unexpected M10 message: {err:#}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+            v_task.abort();
+            dummy_task.abort();
+        }
+
+        // --------------------------------------------------------------------
+        // 5. [R14-Pr-M9] `open_ws_session_locked` rejects unfinished partial control
+        //    frame bytes leaked in `WsUpgradeProgress::leftover_server_bytes`!
+        // --------------------------------------------------------------------
+        {
+            let host = "chatgpt.com";
+            let kp = Arc::new(PqDualKeypair::generate()?);
+            let vk = kp.verifying_key();
+            let up_l = TcpListener::bind("127.0.0.1:0").await?;
+            let up_a = up_l.local_addr()?;
+            let up_t = tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = up_l.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let _ = serve_simulated_tls13_ws_upstream(sock).await;
+                    });
+                }
+            });
+
+            let v_m9_l = TcpListener::bind("127.0.0.1:0").await?;
+            let v_m9_addr = v_m9_l.local_addr()?;
+            let kp_byz = kp.clone();
+            let v_m9_task = tokio::spawn(async move {
+                let Ok((sock, _)) = v_m9_l.accept().await else {
+                    return;
+                };
+                let _ = async move {
+                    let pq = crate::pq::server_accept_pq_authenticated(sock, Some(&kp_byz)).await?;
+                    let (mux_h, _drv) = spawn_mux(pq)?;
+                    let mut ctrl = mux_h.new_stream(b"ctrl")?;
+                    let mpz_sess = build_mpz_session(mux_h.clone());
+                    let mut ferret = DualFerretServer::new();
+                    let mut pending_sh: Option<(u16, u16, Zeroizing<Vec<u8>>, Vec<u8>, Vec<u8>)> =
+                        None;
+                    let mut keypair_kem: Option<EphemeralX25519MlKem768> = None;
+                    let mut active: Option<(Qs1ServerState, MpzContext, ServerTrafficState)> = None;
+                    let mut ws101_buf: Vec<u8> = Vec::new();
+                    while let Some(msg) =
+                        recv_ctrl_opt_with_timeout::<_, ClientMsg>(&mut ctrl, CTRL_READ_TIMEOUT)
+                            .await?
+                    {
+                        match msg {
+                            ClientMsg::DaemonHello { .. } => {
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::DaemonHello {
+                                        protocol_version: DAEMON_PROTOCOL_VERSION,
+                                        release_policy: ReleasePolicy::SignedPerTurn,
+                                        streaming_window_records: 64,
+                                        streaming_window_bytes: 1_048_576,
+                                        prewarm_qs1_cots: DEFAULT_PREWARM_QS1_COTS,
+                                        prewarm_qs2_cots: DEFAULT_PREWARM_QS2_COTS,
+                                        nullifier_domain_id_sha384_hex: "0".repeat(96),
+                                        prewarm_on_connect: false,
+                                        verifier_pubkey: kp_byz.verifying_key(),
+                                        zero_retention: false,
+                                        nullifier_epoch: DEFAULT_NULLIFIER_EPOCH.to_string(),
+                                        policy_hash_sha384_hex: canonical_policy_hash_sha384_hex(
+                                            None, false,
+                                        ),
+                                    },
+                                )
+                                .await?;
+                            }
+                            ClientMsg::PrewarmFerret { qs1_cots, qs2_cots } => {
+                                send_ctrl(&mut ctrl, &ServerMsg::PrewarmReady).await?;
+                                let mut ctx = mpz_sess.new_context()?;
+                                ferret.prewarm_sequential(&mut ctx, qs1_cots, qs2_cots).await?;
+                            }
+                            ClientMsg::OpenConnection { conn_id, .. } => {
+                                let (sk, pub_share) = EphemeralX25519MlKem768::generate()?;
+                                keypair_kem = Some(sk);
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::KeyShares {
+                                        conn_id,
+                                        x25519_mlkem768_share: pub_share,
+                                        x25519_pub: [0x11u8; 32],
+                                    },
+                                )
+                                .await?;
+                            }
+                            ClientMsg::ServerHello {
+                                conn_id,
+                                ch_hs,
+                                sh_hs,
+                            } => {
+                                let sk = keypair_kem.take().unwrap();
+                                let parsed = crate::tls13::parse_server_hello(&sh_hs)?;
+                                let z = sk.decapsulate(&parsed.server_key_share)?;
+                                let mut ch_sh = ch_hs.clone();
+                                ch_sh.extend_from_slice(&sh_hs);
+                                let h_ch_sh = sha384_bytes(&ch_sh);
+                                let (_, _, s_hs) = derive_handshake_secrets_384(&z, &h_ch_sh);
+                                pending_sh = Some((
+                                    parsed.cipher_suite,
+                                    parsed.key_share_group,
+                                    Zeroizing::new(z.to_vec()),
+                                    ch_hs,
+                                    sh_hs,
+                                ));
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::ServerHandshakeKey {
+                                        conn_id,
+                                        cipher_suite: parsed.cipher_suite,
+                                        key_exchange_group: parsed.key_share_group,
+                                        s_hs_traffic: s_hs.to_vec(),
+                                    },
+                                )
+                                .await?;
+                            }
+                            ClientMsg::ServerHandshakeFlight {
+                                conn_id,
+                                enc_hs_records,
+                            } => {
+                                let (cs, grp, z, ch_hs, sh_hs) = pending_sh.take().unwrap();
+                                let mut ch_sh = ch_hs.clone();
+                                ch_sh.extend_from_slice(&sh_hs);
+                                let h_ch_sh = sha384_bytes(&ch_sh);
+                                let (_, c_hs, s_hs) = derive_handshake_secrets_384(&z, &h_ch_sh);
+                                let (h_ch_sf, leaf_sha) = verify_server_handshake_local_sim_384(
+                                    &ch_hs,
+                                    &sh_hs,
+                                    &enc_hs_records,
+                                    &s_hs,
+                                )?;
+                                let (c_hs_k, c_hs_iv) = derive_key_iv_256(&c_hs);
+                                let cf_key: [u8; 48] =
+                                    hkdf_expand_label_384(&c_hs, b"finished", b"", 48)
+                                        .try_into()
+                                        .unwrap();
+                                let cf_vd = hmac_sha384_native(&cf_key, &h_ch_sf);
+                                let mut cf_msg = vec![HS_FINISHED, 0, 0, 48];
+                                cf_msg.extend_from_slice(&cf_vd);
+                                let cf_rec = encrypt_tls13_record_256(
+                                    &c_hs_k,
+                                    &c_hs_iv,
+                                    0,
+                                    CONTENT_HANDSHAKE,
+                                    &cf_msg,
+                                )?;
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::HandshakeReady {
+                                        conn_id,
+                                        cipher_suite: cs,
+                                        key_exchange_group: grp,
+                                        z_len: z.len(),
+                                        client_finished_record: cf_rec,
+                                        h_ch_sh: h_ch_sh.to_vec(),
+                                        h_ch_sf: h_ch_sf.to_vec(),
+                                        server_cert_leaf_sha384: leaf_sha.to_vec(),
+                                    },
+                                )
+                                .await?;
+                                pending_sh =
+                                    Some((cs, grp, z, h_ch_sh.to_vec(), h_ch_sf.to_vec()));
+                            }
+                            ClientMsg::BeginQs1Init { conn_id } => {
+                                let (_, _, z, h_sh_v, h_sf_v) = pending_sh.take().unwrap();
+                                let h_sh: [u8; 48] = h_sh_v.try_into().unwrap();
+                                let h_sf: [u8; 48] = h_sf_v.try_into().unwrap();
+                                let native = derive_all_native_secrets_384(&z, &h_sh, &h_sf);
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::Qs1InitReady {
+                                        conn_id,
+                                        uid_nonce: [0; 32],
+                                    },
+                                )
+                                .await?;
+                                let mut ctx = mpz_sess.new_context()?;
+                                let params = HandshakeParams::Sha384 {
+                                    h_ch_sh: h_sh,
+                                    h_ch_sf: h_sf,
+                                    expected_s_hs_traffic: native.s_hs_traffic,
+                                };
+                                let qs1 = Qs1ServerState::init_connection_with_suite(
+                                    &mut ctx, &ferret, &z, &params,
+                                )
+                                .await?;
+                                active = Some((
+                                    qs1,
+                                    ctx,
+                                    ServerTrafficState::Aes256Sha384 {
+                                        app_secret: native.server_app_0,
+                                        key: native.server_key_0,
+                                        iv: native.server_iv_0,
+                                        seq: 0,
+                                    },
+                                ));
+                            }
+                            ClientMsg::StartWsUpgrade {
+                                conn_id,
+                                layout,
+                                p_nonce,
+                                ..
+                            } => {
+                                let (qs1, ctx, _) = active.as_mut().unwrap();
+                                let v_nonce = [0x55u8; 32];
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::WsUpgradeReady {
+                                        conn_id,
+                                        record0_seq: 0,
+                                        v_nonce,
+                                        nullifier_salt: None,
+                                    },
+                                )
+                                .await?;
+                                let sid = derive_joint_turn_sid(
+                                    conn_id,
+                                    0,
+                                    0,
+                                    &layout.masked_inner_plaintext,
+                                    &p_nonce,
+                                    &v_nonce,
+                                );
+                                let _ = qs1
+                                    .prove_record0_with_nullifier(ctx, 0, &layout, sid, None)
+                                    .await?;
+                                send_ctrl(&mut ctrl, &ServerMsg::WsUpgradeRecord0Ok { conn_id })
+                                    .await?;
+                            }
+                            ClientMsg::WsServerRecord { conn_id, record } => {
+                                let (_, _, srv) = active.as_mut().unwrap();
+                                let (inner_ty, pt) = srv.decrypt_record(&record)?;
+                                if inner_ty != CONTENT_APPLICATION_DATA {
+                                    send_ctrl(
+                                        &mut ctrl,
+                                        &ServerMsg::WsUpgradeProgress {
+                                            conn_id,
+                                            ready_101: false,
+                                            raw_101_head: Vec::new(),
+                                            leftover_server_bytes: Vec::new(),
+                                            headers_redacted: Vec::new(),
+                                            account_nullifier_sha384: None,
+                                            nullifier_source: None,
+                                            partial_frame_pending: false,
+                                        },
+                                    )
+                                    .await?;
+                                    continue;
+                                }
+                                ws101_buf.extend_from_slice(&pt);
+                                let Some(v101) = parse_and_verify_ws_101_with_protocol_digests(
+                                    &ws101_buf,
+                                    "dGhlIHNhbXBsZSBub25jZQ==",
+                                    &[],
+                                )?
+                                else {
+                                    send_ctrl(
+                                        &mut ctrl,
+                                        &ServerMsg::WsUpgradeProgress {
+                                            conn_id,
+                                            ready_101: false,
+                                            raw_101_head: Vec::new(),
+                                            leftover_server_bytes: Vec::new(),
+                                            headers_redacted: Vec::new(),
+                                            account_nullifier_sha384: None,
+                                            nullifier_source: None,
+                                            partial_frame_pending: false,
+                                        },
+                                    )
+                                    .await?;
+                                    continue;
+                                };
+                                let mut bad_leftover = crate::ws::encode_ws_message(
+                                    &WsMessage::Ping(b"ok".to_vec()),
+                                    false,
+                                )?;
+                                // Byzantine Verifier leaks 2 unfinished partial Ping header bytes!
+                                bad_leftover.extend_from_slice(&[0x89, 0x04]);
+                                send_ctrl(
+                                    &mut ctrl,
+                                    &ServerMsg::WsUpgradeProgress {
+                                        conn_id,
+                                        ready_101: true,
+                                        raw_101_head: v101.raw_head,
+                                        leftover_server_bytes: bad_leftover,
+                                        headers_redacted: redact_headers_for_receipt(&v101.headers),
+                                        account_nullifier_sha384: None,
+                                        nullifier_source: None,
+                                        partial_frame_pending: true,
+                                    },
+                                )
+                                .await?;
+                                let _ = recv_ctrl_opt_with_timeout::<_, ClientMsg>(
+                                    &mut ctrl,
+                                    Duration::from_secs(5),
+                                )
+                                .await;
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+            });
+
+            let daemon_m9 = RelayDaemon::connect(RelayConfig {
+                verifier_addr: v_m9_addr,
+                verifier_pubkey: Some(vk),
+                upstream_host: host.to_string(),
+                upstream_port: 443,
+                upstream_dial_override: Some(up_a),
+                prefer_cnsa2: true,
+                strict_body_zk: false,
+                keep_alive: true,
+                audit_out_dir: None,
+                skip_webpki_for_sim: true,
+                task_id: None,
+                commit_before_decrypt: false,
+                tee_pin: None,
+                summary_only: false,
+                redact_summary_text: false,
+                repo_commit_sha: None,
+                ..test_relay_config()
+            })
+            .await?;
+            let jwt = make_test_chatgpt_jwt("user-r14-m9", "acct-m9", "jti-m9", "sig-m9");
+            let ws_up_raw = format!(
+                "GET /backend-api/codex/responses HTTP/1.1\r\n\
+                 Host: 127.0.0.1:8443\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 Authorization: Bearer {jwt}\r\n\
+                 chatgpt-account-id: acct-m9\r\n\
+                 \r\n"
+            );
+            let ws_split = parse_and_split_ws_upgrade(ws_up_raw.as_bytes(), host)?;
+            let err_m9 = daemon_m9
+                .open_ws_session(&ws_split)
+                .await
+                .err()
+                .expect("R14-Pr-M9: unfinished partial tail in WsUpgradeProgress MUST be rejected");
+            assert!(
+                format!("{err_m9:#}").contains("partial WS control tail"),
+                "unexpected M9 error: {err_m9:#}"
+            );
+            assert!(daemon_m9.inner.lock().await.daemon_broken);
+            v_m9_task.abort();
+            up_t.abort();
+        }
+
+        // --------------------------------------------------------------------
+        // 6. [R14-Pr-M11 + R14-Pr-M12 + R14-Pr-M13 + R14-Pr-M14 + R14-Pr-M15]
+        //    - M11: Live open warm-up pin (`is_closed == false`) survives `prune_stale_warmup_pins`
+        //      even after its reconnect `warmup_anchor` expires, preserving `tools_seen`!
+        //    - M12: Primary `SummaryPins` eviction runs at close time (`evict_closed_primary_pins_to_cap`),
+        //      NOT when a new open connection starts its first primary turn!
+        //    - M15: Query-only target path difference matches warm-up reconnect key identically to Verifier!
+        //    - M14: Premature `finalize_connection_summary` before warm-up close-audit fails locally
+        //      WITHOUT consuming summary -> closing warm-up & retrying SUCCEEDS!
+        //    - M13: Warm-up churn (`MAX_COMPLETED_SUMMARIES + 4` unrelated fast-body warm-ups) does
+        //      NOT evict a `verified_warmup_close_audits` proof still referenced by an unfinalized summary!
+        // --------------------------------------------------------------------
+        {
+            let host = "chatgpt.com";
+            let kp = Arc::new(PqDualKeypair::generate()?);
+            let vk = kp.verifying_key();
+            let up_l = TcpListener::bind("127.0.0.1:0").await?;
+            let up_a = up_l.local_addr()?;
+            let up_t = tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = up_l.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let _ = serve_simulated_tls13_ws_upstream(sock).await;
+                    });
+                }
+            });
+            let v_l = TcpListener::bind("127.0.0.1:0").await?;
+            let v_a = v_l.local_addr()?;
+            let kp_srv = kp.clone();
+            let v_t = tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = v_l.accept().await else {
+                        break;
+                    };
+                    let kp_c = kp_srv.clone();
+                    tokio::spawn(async move {
+                        let mut vcfg = VerifierConfig::production(false);
+                        vcfg.allow_local_sim_no_webpki = true;
+                        let _ = run_verifier_connection(sock, kp_c, vcfg).await;
+                    });
+                }
+            });
+
+            let make_ws_upgrade_with_target = |target: &str, jwt: &str| -> Result<SplitRequest> {
+                let raw = format!(
+                    "GET {target} HTTP/1.1\r\n\
+                     Host: 127.0.0.1:8443\r\n\
+                     Upgrade: websocket\r\n\
+                     Connection: Upgrade\r\n\
+                     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                     Sec-WebSocket-Version: 13\r\n\
+                     Authorization: Bearer {jwt}\r\n\
+                     chatgpt-account-id: acct-m11\r\n\
+                     \r\n"
+                );
+                parse_and_split_ws_upgrade(raw.as_bytes(), host)
+            };
+
+            let warmup_payload = serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-5.4-codex",
+                "generate": false,
+                "tools": [{ "type": "function", "name": "shell" }],
+                "input": []
+            })
+            .to_string();
+
+            // 6a. [R14-Pr-M14 + R14-Pr-M15]: Query-only target change + premature finalize recovery!
+            {
+                let jwt = make_test_chatgpt_jwt("user-r14-m14", "acct-m11", "jti-m14", "sig-m14");
+                let daemon = RelayDaemon::connect(
+                    RelayConfig {
+                        verifier_addr: v_a,
+                        verifier_pubkey: Some(vk.clone()),
+                        upstream_host: host.to_string(),
+                        upstream_port: 443,
+                        upstream_dial_override: Some(up_a),
+                        prefer_cnsa2: true,
+                        strict_body_zk: false, // fast-body warm-up
+                        keep_alive: true,
+                        audit_out_dir: None,
+                        skip_webpki_for_sim: true,
+                        task_id: None,
+                        commit_before_decrypt: false,
+                        tee_pin: None,
+                        summary_only: false,
+                        redact_summary_text: false,
+                        repo_commit_sha: None,
+                        ..test_relay_config()
+                    }
+                    .with_task_id(Some("task-r14-m14-m15".to_string())),
+                )
+                .await?;
+
+                let mut ws_warmup = daemon
+                    .open_ws_session(&make_ws_upgrade_with_target(
+                        "/backend-api/codex/responses?attempt=1",
+                        &jwt,
+                    )?)
+                    .await?
+                    .session;
+                let mut sink = Vec::new();
+                let rw = daemon
+                    .execute_ws_turn(&mut ws_warmup, &warmup_payload, &mut sink)
+                    .await?;
+                let warmup_resp = zstd_decode_bounded(
+                    &base64_decode(&rw.payload().response_body_zstd_b64)?,
+                    MAX_BODY_BYTES,
+                )?;
+                let warmup_rid =
+                    extract_response_id_from_response(&warmup_resp).expect("warmup rid");
+
+                // Switch to strict ZK on reconnect with a DIFFERENT query string (`?attempt=2`)!
+                daemon.inner.lock().await.config.strict_body_zk = true;
+                let mut ws_succ = daemon
+                    .open_ws_session(&make_ws_upgrade_with_target(
+                        "/backend-api/codex/responses?attempt=2",
+                        &jwt,
+                    )?)
+                    .await?
+                    .session;
+                let t1_payload = serde_json::json!({
+                    "type": "response.create",
+                    "model": "gpt-5.4-codex",
+                    "tools": [{ "type": "function", "name": "shell" }],
+                    "previous_response_id": warmup_rid,
+                    "input": [{ "role": "user", "content": "Turn 1 on normalized target" }]
+                })
+                .to_string();
+                sink.clear();
+                let rt1 = daemon
+                    .execute_ws_turn(&mut ws_succ, &t1_payload, &mut sink)
+                    .await?;
+                let succ_cid = rt1.payload().conn_id;
+                let _ = daemon.close_ws_session_and_audit(&mut ws_succ).await?;
+
+                // [R14-Pr-M15] Relay MUST have matched the warm-up across query-string difference!
+                {
+                    let inner = daemon.inner.lock().await;
+                    let succ_pins = inner.summary_pins.get(&succ_cid).expect("succ pins");
+                    assert_eq!(
+                        succ_pins.inherited_source,
+                        Some(ws_warmup.conn_id()),
+                        "R14-Pr-M15: normalized target path key MUST inherit warm-up dependency across query-only change"
+                    );
+                    assert!(
+                        succ_pins.tools_seen,
+                        "R14-Pr-M15: tools_seen from warm-up MUST propagate across query-only change"
+                    );
+                }
+
+                // [R14-Pr-M14] Premature finalize BEFORE closing warm-up MUST fail locally WITHOUT
+                // consuming Verifier's summary or Relay's pins!
+                let err_premature = daemon
+                    .finalize_connection_summary(succ_cid, false, None)
+                    .await
+                    .expect_err("R14-Pr-M14: premature finalize MUST fail");
+                assert!(
+                    format!("{err_premature:#}").contains("missing verified close audit for inherited warmup"),
+                    "unexpected M14 error: {err_premature:#}"
+                );
+                assert!(
+                    daemon.inner.lock().await.summary_pins.contains_key(&succ_cid),
+                    "R14-Pr-M14: local SummaryPins MUST remain intact after premature finalize error"
+                );
+
+                // Now close & audit warm-up, then RETRY finalize -> MUST SUCCEED!
+                let w_rep = daemon
+                    .close_ws_session_and_audit(&mut ws_warmup)
+                    .await?
+                    .expect("warmup close audit");
+                assert!(w_rep.anti_body_tamper_ok);
+
+                let recovered = daemon
+                    .finalize_connection_summary(succ_cid, false, None)
+                    .await?;
+                recovered.verify(Some(&vk))?;
+                assert!(recovered.payload.anti_body_tamper_ok);
+                assert_eq!(recovered.payload.tools_seen, Some(true));
+                assert_eq!(
+                    recovered.payload.anti_body_tamper_mode.as_deref(),
+                    Some(BODY_INTEGRITY_MODE_RELAY_ATTESTED_CLOSE_AUDIT)
+                );
+
+                // [R14-Pr-M11 + R14-Pr-M12] Direct unit checks on `RelayDaemonInner::summary_pins`!
+                {
+                    let mut inner = daemon.inner.lock().await;
+                    let live_wu_cid = 50_001u64;
+                    let sample_p = rt1.payload().clone();
+                    let mut live_p = sample_p.clone();
+                    live_p.conn_id = live_wu_cid;
+                    inner.summary_pins.insert(
+                        live_wu_cid,
+                        SummaryPins {
+                            cert: live_p.server_cert_leaf_sha384.clone(),
+                            suite: live_p.cipher_suite.clone(),
+                            group: live_p.key_exchange_group.clone(),
+                            task: None,
+                            nullifier: None,
+                            source: None,
+                            cbd: true,
+                            strict: false,
+                            all_turns_completed_2xx: true,
+                            tools_seen: true,
+                            models_used: Vec::new(),
+                            models_used_set: HashSet::new(),
+                            min_reasoning_effort: None,
+                            all_primary_requests_had_effort: true,
+                            initial: String::new(),
+                            captured_initial: false,
+                            output: String::new(),
+                            leaves: Vec::new(),
+                            audit_ok: None,
+                            is_closed: false, // LIVE open warm-up!
+                            warmup_anchor: None,
+                            inherited_source: None,
+                        },
+                    );
+                    inner.prune_stale_warmup_pins();
+                    assert!(
+                        inner.summary_pins.contains_key(&live_wu_cid),
+                        "R14-Pr-M11: prune_stale_warmup_pins MUST NOT delete live open warm-up pin"
+                    );
+                    // Closing it allows pruning:
+                    inner.summary_pins.get_mut(&live_wu_cid).unwrap().is_closed = true;
+                    inner.prune_stale_warmup_pins();
+                    assert!(!inner.summary_pins.contains_key(&live_wu_cid));
+
+                    // [R14-Pr-M12] Populate MAX_COMPLETED_SUMMARIES closed primary pins (60_000..),
+                    // start a new OPEN primary connection -> oldest closed pin MUST NOT be evicted
+                    // until the new connection closes (`evict_closed_primary_pins_to_cap`)!
+                    inner.summary_pins.clear();
+                    for i in 0..MAX_COMPLETED_SUMMARIES as u64 {
+                        let cid = 60_000 + i;
+                        inner.summary_pins.insert(
+                            cid,
+                            SummaryPins {
+                                cert: sample_p.server_cert_leaf_sha384.clone(),
+                                suite: sample_p.cipher_suite.clone(),
+                                group: sample_p.key_exchange_group.clone(),
+                                task: None,
+                                nullifier: None,
+                                source: None,
+                                cbd: true,
+                                strict: true,
+                                all_turns_completed_2xx: true,
+                                tools_seen: false,
+                                models_used: vec!["gpt-5.4-codex".to_string()],
+                                models_used_set: ["gpt-5.4-codex".to_string()].into_iter().collect(),
+                                min_reasoning_effort: None,
+                                all_primary_requests_had_effort: false,
+                                initial: String::new(),
+                                captured_initial: true,
+                                output: String::new(),
+                                leaves: vec![[1u8; 48]],
+                                audit_ok: Some(true),
+                                is_closed: true,
+                                warmup_anchor: None,
+                                inherited_source: None,
+                            },
+                        );
+                    }
+                    let next_open_cid = 60_000 + MAX_COMPLETED_SUMMARIES as u64;
+                    let mut open_p = sample_p.clone();
+                    open_p.conn_id = next_open_cid;
+                    inner.record_local_summary(
+                        &open_p,
+                        rt1.evidence(),
+                        TurnKind::Primary,
+                        None,
+                        b"",
+                        ResponseBodyFraming::Auto,
+                        false,
+                    )?;
+                    assert!(
+                        inner.summary_pins.contains_key(&60_000),
+                        "R14-Pr-M12: starting Turn 1 on open conn N+1 MUST NOT evict closed summary 1"
+                    );
+                    inner.summary_pins.get_mut(&next_open_cid).unwrap().is_closed = true;
+                    inner.evict_closed_primary_pins_to_cap();
+                    assert!(
+                        !inner.summary_pins.contains_key(&60_000),
+                        "R14-Pr-M12: closing conn N+1 MUST evict oldest closed summary 1"
+                    );
+                    inner.summary_pins.clear();
+                }
+
+                let _ = daemon.shutdown_and_audit(None).await?;
+            }
+
+            // 6b. [R14-Pr-M13] Warm-up churn MUST NOT evict a referenced `verified_warmup_close_audits` entry!
+            {
+                let jwt = make_test_chatgpt_jwt("user-r14-m13", "acct-m11", "jti-m13", "sig-m13");
+                let daemon = RelayDaemon::connect(RelayConfig {
+                    verifier_addr: v_a,
+                    verifier_pubkey: Some(vk.clone()),
+                    upstream_host: host.to_string(),
+                    upstream_port: 443,
+                    upstream_dial_override: Some(up_a),
+                    prefer_cnsa2: true,
+                    strict_body_zk: false,
+                    keep_alive: true,
+                    audit_out_dir: None,
+                    skip_webpki_for_sim: true,
+                    task_id: None,
+                    commit_before_decrypt: false,
+                    tee_pin: None,
+                    summary_only: false,
+                    redact_summary_text: false,
+                    repo_commit_sha: None,
+                    ..test_relay_config()
+                })
+                .await?;
+
+                let ws_up = make_ws_upgrade_with_target("/backend-api/codex/responses", &jwt)?;
+                let mut ws_wu0 = daemon.open_ws_session(&ws_up).await?.session;
+                let mut sink = Vec::new();
+                let rw0 = daemon
+                    .execute_ws_turn(&mut ws_wu0, &warmup_payload, &mut sink)
+                    .await?;
+                let wu0_resp = zstd_decode_bounded(
+                    &base64_decode(&rw0.payload().response_body_zstd_b64)?,
+                    MAX_BODY_BYTES,
+                )?;
+                let wu0_rid = extract_response_id_from_response(&wu0_resp).expect("wu0 rid");
+                // Close & audit ws_wu0 (inserts into Verifier's `verified_warmup_close_audits`).
+                let r_wu0 = daemon
+                    .close_ws_session_and_audit(&mut ws_wu0)
+                    .await?
+                    .expect("wu0 audit");
+                assert!(r_wu0.anti_body_tamper_ok);
+
+                // Reconnect with strict ZK -> summary references `ws_wu0.conn_id()`!
+                daemon.inner.lock().await.config.strict_body_zk = true;
+                let mut ws_prim = daemon.open_ws_session(&ws_up).await?.session;
+                let t1 = serde_json::json!({
+                    "type": "response.create",
+                    "model": "gpt-5.4-codex",
+                    "tools": [{ "type": "function", "name": "shell" }],
+                    "previous_response_id": wu0_rid,
+                    "input": [{ "role": "user", "content": "Referenced primary turn" }]
+                })
+                .to_string();
+                sink.clear();
+                let rp = daemon.execute_ws_turn(&mut ws_prim, &t1, &mut sink).await?;
+                let prim_cid = rp.payload().conn_id;
+                let _ = daemon.close_ws_session_and_audit(&mut ws_prim).await?;
+
+                // Flood `MAX_COMPLETED_SUMMARIES + 4` unrelated fast-body warm-ups -> close & ack!
+                daemon.inner.lock().await.config.strict_body_zk = false;
+                for _ in 0..(MAX_COMPLETED_SUMMARIES + 4) {
+                    let mut ws_churn = daemon.open_ws_session(&ws_up).await?.session;
+                    sink.clear();
+                    let _ = daemon
+                        .execute_ws_turn(&mut ws_churn, &warmup_payload, &mut sink)
+                        .await?;
+                    let c_rep = daemon
+                        .close_ws_session_and_audit(&mut ws_churn)
+                        .await?
+                        .expect("churn warmup audit");
+                    assert!(c_rep.anti_body_tamper_ok);
+                }
+
+                // Now finalize `prim_cid` -> Verifier MUST still hold `ws_wu0`'s proof!
+                let summary_m13 = daemon
+                    .finalize_connection_summary(prim_cid, false, None)
+                    .await?;
+                summary_m13.verify(Some(&vk))?;
+                assert!(
+                    summary_m13.payload.anti_body_tamper_ok,
+                    "R14-Pr-M13: warm-up churn MUST NOT evict referenced verified_warmup_close_audits entry"
+                );
+                assert_eq!(
+                    summary_m13.payload.anti_body_tamper_mode.as_deref(),
+                    Some(BODY_INTEGRITY_MODE_RELAY_ATTESTED_CLOSE_AUDIT)
+                );
+                let _ = daemon.shutdown_and_audit(None).await?;
+            }
+
+            v_t.abort();
+            up_t.abort();
+        }
+
+        // --------------------------------------------------------------------
+        // 7. [R14-Pr-M16] Hardware TEE attestation isolated on blocking pool &
+        //    bounded by `link_deadline`, AND PQ handshake clamped to `link_deadline`!
+        // --------------------------------------------------------------------
+        {
+            struct SleepTeeAttester(Duration);
+            impl TeeAttester for SleepTeeAttester {
+                fn backend(&self) -> Option<TeeBackend> {
+                    None
+                }
+                fn attest(
+                    &self,
+                    _binding_sha384: &[u8; 48],
+                    _nonce: Option<&[u8; 32]>,
+                ) -> Result<Option<TeeAttestationBundle>> {
+                    std::thread::sleep(self.0);
+                    Ok(None)
+                }
+            }
+
+            let kp = Arc::new(PqDualKeypair::generate()?);
+
+            // 7a. Stalled TEE attester (2s sleep) with 150ms `max_link_lifetime` -> MUST time out quickly!
+            {
+                let l = TcpListener::bind("127.0.0.1:0").await?;
+                let _cli = TcpStream::connect(l.local_addr()?).await?;
+                let (srv, _) = l.accept().await?;
+                let mut vcfg = VerifierConfig::production(false)
+                    .with_tee_attester(Arc::new(SleepTeeAttester(Duration::from_secs(2))));
+                vcfg.skip_per_conn_binding_check = true;
+                let t0 = Instant::now();
+                let res = run_verifier_connection_with_timeouts(
+                    srv,
+                    Arc::clone(&kp),
+                    vcfg,
+                    Duration::from_secs(5),
+                    Duration::from_millis(150),
+                )
+                .await;
+                let elapsed = t0.elapsed();
+                assert!(res.is_err(), "R14-Pr-M16: stalled TeeAttester MUST time out");
+                assert!(
+                    format!("{:#}", res.unwrap_err()).contains("TEE attestation timed out"),
+                    "R14-Pr-M16: expected TEE attestation timeout"
+                );
+                assert!(
+                    elapsed < Duration::from_millis(800),
+                    "R14-Pr-M16: stalled TeeAttester held connection too long: {elapsed:?}"
+                );
+            }
+
+            // 7b. Attester consumes 120ms of a 220ms `max_link_lifetime`, then peer stalls PQ
+            //     handshake -> PQ handshake MUST time out at remaining ~100ms (clamped to
+            //     absolute `link_deadline`, NOT a fresh 220ms or 15s)!
+            {
+                let l = TcpListener::bind("127.0.0.1:0").await?;
+                let _silent_cli = TcpStream::connect(l.local_addr()?).await?;
+                let (srv, _) = l.accept().await?;
+                let mut vcfg = VerifierConfig::production(false)
+                    .with_tee_attester(Arc::new(SleepTeeAttester(Duration::from_millis(120))));
+                vcfg.skip_per_conn_binding_check = true;
+                let t0 = Instant::now();
+                let res = run_verifier_connection_with_timeouts(
+                    srv,
+                    Arc::clone(&kp),
+                    vcfg,
+                    Duration::from_secs(5),
+                    Duration::from_millis(220),
+                )
+                .await;
+                let elapsed = t0.elapsed();
+                assert!(res.is_err(), "R14-Pr-M16: stalled PQ handshake MUST time out");
+                assert!(
+                    elapsed < Duration::from_millis(600),
+                    "R14-Pr-M16: PQ handshake exceeded clamped absolute link_deadline: {elapsed:?}"
+                );
+            }
         }
 
         Ok(())

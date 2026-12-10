@@ -197,16 +197,86 @@ fn unsupported_non_unix_private_write_err(path: &Path, op: &str) -> anyhow::Erro
     .into()
 }
 
-/// [R11-NS-H3 + R12-NS-H2 + R12-NS-M8] On macOS, inspects `ACL_TYPE_EXTENDED` (`0x100`) on an
-/// open file/directory descriptor via `acl_get_fd_np`.
+/// [R14] Validates macOS `statfs` mount flags and filesystem type: requires `MNT_LOCAL`
+/// (`0x1000`), forbids `MNT_IGNORE_OWNERSHIP` (`0x0020_0000` / `noowners`), and allows only local
+/// POSIX-enforcing macOS filesystems (`apfs`, `hfs`, `ufs`, `tmpfs`, `zfs`), rejecting network,
+/// FUSE, and non-POSIX filesystems (FAT/exFAT/NTFS/SMB/NFS/WebDAV/FUSE/etc.).
+#[cfg(any(target_os = "macos", test))]
+fn macos_mount_enforces_posix_permissions(
+    f_flags: u32,
+    fstype: &str,
+) -> std::result::Result<(), &'static str> {
+    const MACOS_MNT_LOCAL: u32 = 0x0000_1000;
+    const MACOS_MNT_IGNORE_OWNERSHIP: u32 = 0x0020_0000;
+    if (f_flags & MACOS_MNT_LOCAL) == 0 {
+        return Err("non-local mount (MNT_LOCAL not set)");
+    }
+    if (f_flags & MACOS_MNT_IGNORE_OWNERSHIP) != 0 {
+        return Err("mount ignores ownership/permissions (MNT_IGNORE_OWNERSHIP set)");
+    }
+    let lower = fstype.to_ascii_lowercase();
+    if !matches!(lower.as_str(), "apfs" | "hfs" | "ufs" | "tmpfs" | "zfs") {
+        return Err("non-POSIX or unsupported macOS filesystem type");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_mount_enforces_posix_permissions_on_fd(
+    fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+) -> Result<()> {
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is a valid open fd and `sfs` is writable memory.
+    if unsafe { libc::fstatfs(fd, &mut sfs) } != 0 {
+        let err = io::Error::last_os_error();
+        return Err(err).with_context(|| {
+            format!(
+                "failed to fstatfs {label} at {}",
+                display_path.display()
+            )
+        });
+    }
+    let fstype_bytes: Vec<u8> = sfs
+        .f_fstypename
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    let fstype = std::str::from_utf8(&fstype_bytes).unwrap_or("");
+    if let Err(reason) = macos_mount_enforces_posix_permissions(sfs.f_flags, fstype) {
+        bail!(
+            "refusing {label} at {} on untrusted macOS mount ({reason}; fstype={fstype:?}, f_flags=0x{:x})",
+            display_path.display(),
+            sfs.f_flags
+        );
+    }
+    Ok(())
+}
+
+/// [R11-NS-H3 + R12-NS-H2 + R12-NS-M8 + R14-H3] On macOS, inspects `ACL_TYPE_EXTENDED` (`0x100`)
+/// on an open file/directory descriptor via `acl_get_fd_np`.
+/// - When `allow_ancestor_read_only` is `false`, returns `Ok(true)` if ANY extended ACL entry is
+///   present.
+/// - When `allow_ancestor_read_only` is `true` (used strictly for traversed ancestor directories
+///   such as `/Users/<user>` with `group:everyone deny delete`), tolerates pure `ACL_EXTENDED_DENY`
+///   and read-only `ACL_EXTENDED_ALLOW` entries while failing closed on ANY write-granting or
+///   unrecognized ACE!
 #[cfg(target_os = "macos")]
 fn fd_has_extended_acl_macos(
     fd: std::os::fd::RawFd,
     display_path: &Path,
     label: &str,
+    allow_ancestor_read_only: bool,
 ) -> Result<bool> {
     const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
     const ACL_FIRST_ENTRY: libc::c_int = 0;
+    const ACL_NEXT_ENTRY: libc::c_int = -1;
+    const ACL_EXTENDED_ALLOW: libc::c_uint = 1;
+    const ACL_EXTENDED_DENY: libc::c_uint = 2;
+    const ACL_READ_ONLY_PERMS_MASK: u64 =
+        (1 << 1) | (1 << 3) | (1 << 7) | (1 << 9) | (1 << 11) | (1 << 20);
 
     type AclT = *mut libc::c_void;
     type AclEntryT = *mut libc::c_void;
@@ -219,6 +289,8 @@ fn fd_has_extended_acl_macos(
             entry_id: libc::c_int,
             entry_p: *mut AclEntryT,
         ) -> libc::c_int;
+        fn acl_get_tag_type(entry_d: AclEntryT, tag_type_p: *mut libc::c_uint) -> libc::c_int;
+        fn acl_get_permset_mask_np(entry_d: AclEntryT, mask_p: *mut u64) -> libc::c_int;
     }
 
     // SAFETY: `fd` is a valid open file descriptor.
@@ -239,16 +311,72 @@ fn fd_has_extended_acl_macos(
         });
     }
     let mut entry: AclEntryT = std::ptr::null_mut();
-    // SAFETY: `acl` is a non-null `acl_t` returned by `acl_get_fd_np`; freed below.
-    let has_entry = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) } == 0;
+    let mut entry_id = ACL_FIRST_ENTRY;
+    let mut unsafe_found = false;
+    let mut inspect_err: Option<anyhow::Error> = None;
+    loop {
+        // SAFETY: `acl` is a non-null `acl_t` returned by `acl_get_fd_np`; freed below.
+        let rc = unsafe { acl_get_entry(acl, entry_id, &mut entry) };
+        if rc == -1 {
+            break;
+        }
+        if rc != 0 {
+            inspect_err = Some(anyhow!(
+                "unexpected macOS acl_get_entry return value {rc} on {label} at {}",
+                display_path.display()
+            ));
+            break;
+        }
+        if !allow_ancestor_read_only {
+            unsafe_found = true;
+            break;
+        }
+        let mut tag: libc::c_uint = 0;
+        // SAFETY: `entry` was returned by `acl_get_entry` and `tag` is valid writable memory.
+        if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 {
+            inspect_err = Some(anyhow!(io::Error::last_os_error()).context(format!(
+                "failed to inspect macOS ACL entry tag on {label} at {}",
+                display_path.display()
+            )));
+            break;
+        }
+        if tag == ACL_EXTENDED_DENY {
+            entry_id = ACL_NEXT_ENTRY;
+            continue;
+        }
+        if tag == ACL_EXTENDED_ALLOW {
+            let mut perm_mask: u64 = 0;
+            // SAFETY: `entry` was returned by `acl_get_entry` and `perm_mask` is writable.
+            if unsafe { acl_get_permset_mask_np(entry, &mut perm_mask) } != 0 {
+                inspect_err = Some(anyhow!(io::Error::last_os_error()).context(format!(
+                    "failed to inspect macOS ACL permission mask on {label} at {}",
+                    display_path.display()
+                )));
+                break;
+            }
+            if (perm_mask & !ACL_READ_ONLY_PERMS_MASK) != 0 {
+                unsafe_found = true;
+                break;
+            }
+            entry_id = ACL_NEXT_ENTRY;
+            continue;
+        }
+        // Fail closed on any unrecognized macOS ACL tag.
+        unsafe_found = true;
+        break;
+    }
     // SAFETY: `acl` was returned by `acl_get_fd_np`.
     unsafe {
         acl_free(acl);
     }
-    Ok(has_entry)
+    if let Some(err) = inspect_err {
+        return Err(err);
+    }
+    Ok(unsafe_found)
 }
 
-/// [R12-NS-H2 + R12-NS-M8] Rejects any unsafe extended ACL on an open macOS descriptor.
+/// [R12-NS-H2 + R12-NS-M8 + R14] Rejects untrusted macOS mounts and any unsafe extended ACL on an
+/// open macOS descriptor.
 #[cfg(target_os = "macos")]
 fn verify_no_unsafe_acl_on_fd(
     fd: std::os::fd::RawFd,
@@ -256,7 +384,8 @@ fn verify_no_unsafe_acl_on_fd(
     label: &str,
     _is_dir: bool,
 ) -> Result<()> {
-    if fd_has_extended_acl_macos(fd, display_path, label)? {
+    verify_macos_mount_enforces_posix_permissions_on_fd(fd, display_path, label)?;
+    if fd_has_extended_acl_macos(fd, display_path, label, false)? {
         bail!(
             "refusing unsafe extended ACL on {label} at {}",
             display_path.display()
@@ -265,9 +394,27 @@ fn verify_no_unsafe_acl_on_fd(
     Ok(())
 }
 
-/// [R11-NS-H3 + R12-NS-H2] On macOS, strips any inherited extended ACL (`ACL_TYPE_EXTENDED`) from
-/// a newly created private file/directory descriptor BEFORE secret material is written, and
-/// re-verifies no extended ACL entries remain.
+/// [R14-H3] Rejects untrusted macOS mounts and write-granting extended ACLs on strict ancestor
+/// directories while tolerating non-granting DENY/read-only ACEs (e.g. `/Users/<user>`).
+#[cfg(target_os = "macos")]
+fn verify_no_unsafe_ancestor_acl_on_fd(
+    fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+) -> Result<()> {
+    verify_macos_mount_enforces_posix_permissions_on_fd(fd, display_path, label)?;
+    if fd_has_extended_acl_macos(fd, display_path, label, true)? {
+        bail!(
+            "refusing unsafe write-granting extended ACL on {label} at {}",
+            display_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// [R11-NS-H3 + R12-NS-H2 + R14] On macOS, verifies mount trust and strips any inherited extended
+/// ACL (`ACL_TYPE_EXTENDED`) from a newly created private file/directory descriptor BEFORE secret
+/// material is written, re-verifying no extended ACL entries remain.
 #[cfg(target_os = "macos")]
 fn clear_and_verify_no_unsafe_acl_on_fd(
     fd: std::os::fd::RawFd,
@@ -284,7 +431,8 @@ fn clear_and_verify_no_unsafe_acl_on_fd(
         fn acl_free(obj_p: *mut libc::c_void) -> libc::c_int;
     }
 
-    if !fd_has_extended_acl_macos(fd, display_path, label)? {
+    verify_macos_mount_enforces_posix_permissions_on_fd(fd, display_path, label)?;
+    if !fd_has_extended_acl_macos(fd, display_path, label, false)? {
         return Ok(());
     }
 
@@ -327,17 +475,101 @@ fn clear_and_verify_no_unsafe_acl_on_fd(
     })
 }
 
+/// [R14] Strict Linux `statfs::f_type` allowlist of local POSIX-enforcing filesystems whose
+/// ownership, mode bits, and POSIX ACL xattrs are reliably enforced by the kernel. Rejects
+/// FUSE/SSHFS, NFS, CIFS/SMB, VFAT, exFAT, NTFS, 9p, and all unknown filesystems (fail-closed).
 #[cfg(any(target_os = "linux", test))]
-fn linux_fs_type_uses_uninspected_remote_acls(f_type: i64) -> bool {
-    const NFS_SUPER_MAGIC: u64 = 0x6969;
-    const SMB_SUPER_MAGIC: u64 = 0x517B;
-    const CIFS_SUPER_MAGIC: u64 = 0xFF53_4D42;
-    const SMB2_SUPER_MAGIC: u64 = 0xFE53_4D42;
-    let magic = (f_type as u64) & 0xFFFF_FFFF;
+fn linux_fs_type_is_trusted_local_posix(f_type: i64) -> bool {
+    const EXT2_3_4_SUPER_MAGIC: u64 = 0x0000_EF53;
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
+    const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
+    const OVERLAYFS_SUPER_MAGIC: u64 = 0x794C_7630;
+    const ZFS_SUPER_MAGIC: u64 = 0x2FC1_2FC1;
+    const F2FS_SUPER_MAGIC: u64 = 0xF2F5_2010;
+    const RAMFS_MAGIC: u64 = 0x8584_58F6;
+    const BCACHEFS_SUPER_MAGIC: u64 = 0xCA45_1A4E;
+    const ECRYPTFS_SUPER_MAGIC: u64 = 0x0000_F15F;
+    const JFS_SUPER_MAGIC: u64 = 0x3153_464A;
+    const REISERFS_SUPER_MAGIC: u64 = 0x5265_4973;
+
+    let raw = f_type as u64;
+    let magic = if (raw >> 32) == 0xFFFF_FFFF {
+        raw & 0xFFFF_FFFF
+    } else {
+        raw
+    };
     matches!(
         magic,
-        NFS_SUPER_MAGIC | SMB_SUPER_MAGIC | CIFS_SUPER_MAGIC | SMB2_SUPER_MAGIC
+        EXT2_3_4_SUPER_MAGIC
+            | TMPFS_MAGIC
+            | XFS_SUPER_MAGIC
+            | BTRFS_SUPER_MAGIC
+            | OVERLAYFS_SUPER_MAGIC
+            | ZFS_SUPER_MAGIC
+            | F2FS_SUPER_MAGIC
+            | RAMFS_MAGIC
+            | BCACHEFS_SUPER_MAGIC
+            | ECRYPTFS_SUPER_MAGIC
+            | JFS_SUPER_MAGIC
+            | REISERFS_SUPER_MAGIC
     )
+}
+
+#[cfg(test)]
+fn linux_fs_type_uses_uninspected_remote_acls(f_type: i64) -> bool {
+    !linux_fs_type_is_trusted_local_posix(f_type)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_posix_acl_grants_non_owner_write(raw: &[u8]) -> bool {
+    const POSIX_ACL_XATTR_VERSION: u32 = 0x0002;
+    const ACL_USER_OBJ: u16 = 0x01;
+    const ACL_USER: u16 = 0x02;
+    const ACL_GROUP_OBJ: u16 = 0x04;
+    const ACL_GROUP: u16 = 0x08;
+    const ACL_MASK: u16 = 0x10;
+    const ACL_OTHER: u16 = 0x20;
+    const ACL_WRITE: u16 = 0x02;
+
+    if raw.len() < 4 || !(raw.len() - 4).is_multiple_of(8) {
+        return true;
+    }
+    let version = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if version != POSIX_ACL_XATTR_VERSION {
+        return true;
+    }
+    let mut mask: Option<u16> = None;
+    let mut entries = Vec::new();
+    for chunk in raw[4..].chunks_exact(8) {
+        let tag = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let perm = u16::from_le_bytes([chunk[2], chunk[3]]);
+        if tag == ACL_MASK {
+            mask = Some(perm);
+        }
+        entries.push((tag, perm));
+    }
+    for (tag, perm) in entries {
+        match tag {
+            ACL_USER_OBJ | ACL_MASK => {}
+            ACL_OTHER => {
+                if (perm & ACL_WRITE) != 0 {
+                    return true;
+                }
+            }
+            ACL_USER | ACL_GROUP_OBJ | ACL_GROUP => {
+                let effective = match mask {
+                    Some(m) => perm & m,
+                    None => perm,
+                };
+                if (effective & ACL_WRITE) != 0 {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -346,15 +578,11 @@ fn linux_fs_flags_indicate_casefold(flags: u32) -> bool {
     (flags & FS_CASEFOLD_FL) != 0
 }
 
-/// [R12-NS-H2 + R12-NS-M8 + R13-M3] On Linux, rejects any POSIX/NFSv4 ACL extended attribute
-/// (`system.posix_acl_access`, `system.posix_acl_default`, `system.nfs4_acl`) and remote
-/// NFS/SMB/CIFS filesystems whose ACL semantics cannot be safely verified on an open fd.
 #[cfg(target_os = "linux")]
-fn verify_no_unsafe_acl_on_fd(
+fn verify_linux_mount_enforces_posix_permissions_on_fd(
     fd: std::os::fd::RawFd,
     display_path: &Path,
     label: &str,
-    is_dir: bool,
 ) -> Result<()> {
     let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: `fd` is a valid open fd and `sfs` is writable memory.
@@ -367,40 +595,156 @@ fn verify_no_unsafe_acl_on_fd(
             )
         });
     }
-    if linux_fs_type_uses_uninspected_remote_acls(sfs.f_type as i64) {
+    if !linux_fs_type_is_trusted_local_posix(sfs.f_type as i64) {
         bail!(
-            "refusing {label} at {} on remote NFS/SMB/CIFS filesystem (f_type=0x{:x}; uninspected remote ACL semantics)",
+            "refusing {label} at {} on non-local or non-POSIX-allowlisted Linux filesystem (f_type=0x{:x})",
             display_path.display(),
-            (sfs.f_type as u64) & 0xFFFF_FFFF
+            sfs.f_type as u64
         );
     }
-    let check_xattr = |xattr: &std::ffi::CStr, kind: &str| -> Result<()> {
-        // SAFETY: `fd` is a valid open fd, `xattr` is NUL-terminated, NULL/0 queries size.
-        let rc = unsafe { libc::fgetxattr(fd, xattr.as_ptr(), std::ptr::null_mut(), 0) };
-        if rc >= 0 {
-            bail!(
-                "refusing unsafe {kind} ACL on {label} at {}",
-                display_path.display()
-            );
-        }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_read_xattr_bytes(
+    fd: std::os::fd::RawFd,
+    xattr: &std::ffi::CStr,
+    display_path: &Path,
+    label: &str,
+    kind: &str,
+) -> Result<Option<Vec<u8>>> {
+    // SAFETY: `fd` is a valid open fd, `xattr` is NUL-terminated, NULL/0 queries size.
+    let size = unsafe { libc::fgetxattr(fd, xattr.as_ptr(), std::ptr::null_mut(), 0) };
+    if size < 0 {
         let err = io::Error::last_os_error();
         if matches!(
             err.raw_os_error(),
             Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
         ) {
-            return Ok(());
+            return Ok(None);
         }
-        Err(err).with_context(|| {
+        return Err(err).with_context(|| {
             format!(
                 "failed to inspect {kind} ACL on {label} at {}",
                 display_path.display()
             )
-        })
+        });
+    }
+    let size = size as usize;
+    if size == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    if size > 65_536 {
+        bail!(
+            "{kind} ACL xattr on {label} at {} exceeds 64 KiB",
+            display_path.display()
+        );
+    }
+    let mut buf = vec![0u8; size];
+    // SAFETY: `buf` has `size` writable bytes and `fd`/`xattr` are valid.
+    let n = unsafe {
+        libc::fgetxattr(
+            fd,
+            xattr.as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len(),
+        )
     };
-    check_xattr(c"system.nfs4_acl", "NFSv4")?;
-    check_xattr(c"system.posix_acl_access", "POSIX access")?;
-    if is_dir {
-        check_xattr(c"system.posix_acl_default", "POSIX default")?;
+    if n < 0 {
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+        ) {
+            return Ok(None);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "failed to read {kind} ACL on {label} at {}",
+                display_path.display()
+            )
+        });
+    }
+    buf.truncate(n as usize);
+    Ok(Some(buf))
+}
+
+/// [R12-NS-H2 + R12-NS-M8 + R13-M3 + R14] On Linux, enforces the strict local POSIX filesystem
+/// allowlist and rejects any POSIX/NFSv4 ACL extended attribute (`system.posix_acl_access`,
+/// `system.posix_acl_default`, `system.nfs4_acl`).
+#[cfg(target_os = "linux")]
+fn verify_no_unsafe_acl_on_fd(
+    fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+    is_dir: bool,
+) -> Result<()> {
+    verify_linux_mount_enforces_posix_permissions_on_fd(fd, display_path, label)?;
+    if linux_read_xattr_bytes(fd, c"system.nfs4_acl", display_path, label, "NFSv4")?.is_some() {
+        bail!(
+            "refusing unsafe NFSv4 ACL on {label} at {}",
+            display_path.display()
+        );
+    }
+    if linux_read_xattr_bytes(
+        fd,
+        c"system.posix_acl_access",
+        display_path,
+        label,
+        "POSIX access",
+    )?
+    .is_some()
+    {
+        bail!(
+            "refusing unsafe POSIX access ACL on {label} at {}",
+            display_path.display()
+        );
+    }
+    if is_dir
+        && linux_read_xattr_bytes(
+            fd,
+            c"system.posix_acl_default",
+            display_path,
+            label,
+            "POSIX default",
+        )?
+        .is_some()
+    {
+        bail!(
+            "refusing unsafe POSIX default ACL on {label} at {}",
+            display_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// [R14-H3] On Linux, enforces the local POSIX filesystem allowlist and rejects NFSv4 ACLs or
+/// non-owner write-granting POSIX access ACLs on strict ancestor directories.
+#[cfg(target_os = "linux")]
+fn verify_no_unsafe_ancestor_acl_on_fd(
+    fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+) -> Result<()> {
+    verify_linux_mount_enforces_posix_permissions_on_fd(fd, display_path, label)?;
+    if linux_read_xattr_bytes(fd, c"system.nfs4_acl", display_path, label, "NFSv4")?.is_some() {
+        bail!(
+            "refusing unsafe NFSv4 ACL on {label} at {}",
+            display_path.display()
+        );
+    }
+    if let Some(raw) = linux_read_xattr_bytes(
+        fd,
+        c"system.posix_acl_access",
+        display_path,
+        label,
+        "POSIX access",
+    )? && linux_posix_acl_grants_non_owner_write(&raw)
+    {
+        bail!(
+            "refusing unsafe write-granting POSIX access ACL on {label} at {}",
+            display_path.display()
+        );
     }
     Ok(())
 }
@@ -451,6 +795,22 @@ fn verify_no_unsafe_acl_on_fd(
         io::ErrorKind::Unsupported,
         format!(
             "descriptor ACL inspection is not implemented on this Unix platform for {label} at {}",
+            display_path.display()
+        ),
+    )
+    .into())
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn verify_no_unsafe_ancestor_acl_on_fd(
+    _fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+) -> Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "ancestor ACL inspection is not implemented on this Unix platform for {label} at {}",
             display_path.display()
         ),
     )
@@ -531,62 +891,108 @@ pub fn verify_private_file_fd_owner_mode_and_acl(
     }
 }
 
-/// [R12-NS-H2 + R12-NS-H3 + R13-H5] Opens `parent` as an `O_DIRECTORY | O_CLOEXEC` descriptor and
-/// verifies BEFORE creating any private child file or directory that:
-/// 1. It is a trusted, non-replaceable staging namespace: either owned by `euid` with no
-///    group/world write bits (`uid == euid && mode & 0o022 == 0`), OR a sticky directory owned by
-///    `euid` or `root` (`mode & 0o1000 != 0 && (uid == euid || uid == 0)`), rejecting non-sticky
-///    group/world-writable directories where another writer could replace staged entries.
-/// 2. It carries NO unsafe extended/POSIX/NFSv4 ACL, eliminating the open-before-ACL-clear window.
 #[cfg(unix)]
-fn open_verified_parent_dir_no_acl(parent: &Path, label: &str) -> Result<fs::File> {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _};
-    use std::os::unix::ffi::OsStrExt as _;
+const MAX_SUMMARY_PARENT_WALK_SYMLINKS: usize = 16;
+
+#[cfg(unix)]
+enum SummaryParentWalkComp {
+    Parent,
+    Normal(std::ffi::OsString),
+}
+
+#[cfg(unix)]
+fn push_summary_walk_comps_back(path: &Path, queue: &mut VecDeque<SummaryParentWalkComp>) {
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            Component::ParentDir => queue.push_back(SummaryParentWalkComp::Parent),
+            Component::Normal(seg) => {
+                queue.push_back(SummaryParentWalkComp::Normal(seg.to_os_string()));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn push_summary_walk_comps_front(path: &Path, queue: &mut VecDeque<SummaryParentWalkComp>) {
+    let mut comps = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            Component::ParentDir => comps.push(SummaryParentWalkComp::Parent),
+            Component::Normal(seg) => {
+                comps.push(SummaryParentWalkComp::Normal(seg.to_os_string()));
+            }
+        }
+    }
+    for comp in comps.into_iter().rev() {
+        queue.push_front(comp);
+    }
+}
+
+#[cfg(unix)]
+fn verify_ancestor_dir_fd_safe_no_acl(
+    dir_file: &fs::File,
+    ancestor: &Path,
+    euid: libc::uid_t,
+    label: &str,
+) -> Result<()> {
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::MetadataExt as _;
 
-    let effective = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    };
-    let c_dir = CString::new(effective.as_os_str().as_bytes()).map_err(|_| {
-        anyhow!(
-            "parent directory path for {label} contains NUL byte: {}",
-            effective.display()
+    let meta = dir_file.metadata().with_context(|| {
+        format!(
+            "failed to fstat ancestor directory {} for {label}",
+            ancestor.display()
         )
     })?;
-    // SAFETY: `c_dir` is a valid NUL-terminated path.
-    let fd = unsafe {
-        libc::open(
-            c_dir.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        let err = io::Error::last_os_error();
-        return Err(err).with_context(|| {
-            format!(
-                "failed to open parent directory {} for {label}",
-                effective.display()
-            )
-        });
+    if !meta.file_type().is_dir() {
+        bail!(
+            "ancestor path {} for {label} is not a directory",
+            ancestor.display()
+        );
     }
-    // SAFETY: `fd` was just returned by `libc::open` and is exclusively owned here.
-    let dir_file = unsafe { fs::File::from_raw_fd(fd) };
+    let uid = meta.uid();
+    let mode = meta.mode() & 0o7777;
+    let trusted_owner = uid == euid || uid == 0;
+    let protected_write = (mode & 0o022) == 0 || (mode & 0o1000) != 0;
+    if !trusted_owner || !protected_write {
+        bail!(
+            "refusing untrusted/replaceable ancestor directory {} for {label} \
+             (uid={uid}, euid={euid}, mode={mode:04o}; requires owner/root and non-group/world-writable or sticky)",
+            ancestor.display()
+        );
+    }
+    verify_no_unsafe_ancestor_acl_on_fd(
+        dir_file.as_raw_fd(),
+        ancestor,
+        &format!("ancestor directory of {label}"),
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_final_parent_dir_fd_safe_no_acl(
+    dir_file: &fs::File,
+    parent: &Path,
+    euid: libc::uid_t,
+    label: &str,
+) -> Result<()> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+
     let meta = dir_file.metadata().with_context(|| {
         format!(
             "failed to fstat parent directory {} for {label}",
-            effective.display()
+            parent.display()
         )
     })?;
     if !meta.file_type().is_dir() {
         bail!(
             "parent path {} for {label} is not a directory",
-            effective.display()
+            parent.display()
         );
     }
-    // SAFETY: `geteuid()` has no preconditions and always succeeds.
-    let euid = unsafe { libc::geteuid() };
     let uid = meta.uid();
     let mode = meta.mode() & 0o7777;
     let owner_private_write = uid == euid && (mode & 0o022) == 0;
@@ -595,16 +1001,288 @@ fn open_verified_parent_dir_no_acl(parent: &Path, label: &str) -> Result<fs::Fil
         bail!(
             "refusing untrusted/replaceable parent directory {} for {label} \
              (uid={uid}, euid={euid}, mode={mode:04o}; requires owner-only write or sticky owner/root directory)",
-            effective.display()
+            parent.display()
         );
     }
     verify_no_unsafe_acl_on_fd(
         dir_file.as_raw_fd(),
-        effective,
+        parent,
         &format!("parent directory of {label}"),
         true,
     )?;
-    Ok(dir_file)
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_root_verified_summary_dir_fd(
+    euid: libc::uid_t,
+    is_final: bool,
+    label: &str,
+) -> Result<fs::File> {
+    use std::os::fd::FromRawFd as _;
+
+    // SAFETY: static NUL-terminated path `"/"`.
+    let fd = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("failed to open root directory '/' for {label}"));
+    }
+    // SAFETY: `fd` was just returned by `libc::open` and is exclusively owned here.
+    let root_file = unsafe { fs::File::from_raw_fd(fd) };
+    if is_final {
+        verify_final_parent_dir_fd_safe_no_acl(&root_file, Path::new("/"), euid, label)?;
+    } else {
+        verify_ancestor_dir_fd_safe_no_acl(&root_file, Path::new("/"), euid, label)?;
+    }
+    Ok(root_file)
+}
+
+#[cfg(unix)]
+fn readlinkat_summary_os_string(
+    dirfd: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    display_path: &Path,
+    label: &str,
+) -> Result<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let mut cap: usize = 256;
+    loop {
+        let mut buf = vec![0u8; cap];
+        // SAFETY: `dirfd` is an open directory fd, `name` is NUL-terminated, and `buf` is writable.
+        let n = unsafe {
+            libc::readlinkat(
+                dirfd,
+                name.as_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "failed to readlinkat ancestor symlink {} for {label}",
+                    display_path.display()
+                )
+            });
+        }
+        let n = n as usize;
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(std::ffi::OsString::from_vec(buf));
+        }
+        if cap >= 65_536 {
+            bail!(
+                "ancestor symlink target at {} for {label} exceeds 64 KiB",
+                display_path.display()
+            );
+        }
+        cap *= 2;
+    }
+}
+
+/// [R12-NS-H2 + R12-NS-H3 + R13-H5 + R14-H3] Walks from `/` down to `parent` component-by-component
+/// via `openat(cur_fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`:
+/// 1. Verifies EVERY traversed strict ancestor directory for ownership (`euid` or `root`),
+///    non-untrusted-writability (`mode & 0o022 == 0 || sticky`), trusted local POSIX mount, and
+///    absence of write-granting extended/POSIX/NFSv4 ACLs.
+/// 2. Follows symlinks (such as macOS `/var -> private/var`, `/tmp -> private/tmp`, or trusted
+///    owner-controlled directory aliases) ONLY up to bounded depth 16 when BOTH the enclosing
+///    directory and the symlink itself are owned by `euid` or `root` and the enclosing directory
+///    is non-untrusted-writable/sticky, walking every resolved target component through the exact
+///    same ancestor and final-parent verification!
+/// 3. Strictly verifies the final parent directory for trusted non-replaceable ownership/mode,
+///    trusted local POSIX mount, and ZERO extended/POSIX/NFSv4 ACLs before returning its pinned
+///    `fs::File` descriptor.
+#[cfg(unix)]
+fn open_verified_parent_dir_no_acl(parent: &Path, label: &str) -> Result<fs::File> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    // SAFETY: `geteuid()` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+
+    let effective = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let abs_parent = if effective.is_absolute() {
+        effective.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .with_context(|| {
+                format!(
+                    "failed to determine current working directory for {label} parent {}",
+                    effective.display()
+                )
+            })?
+            .join(effective)
+    };
+
+    let mut queue = VecDeque::new();
+    push_summary_walk_comps_back(&abs_parent, &mut queue);
+
+    let mut cur_file = open_root_verified_summary_dir_fd(euid, queue.is_empty(), label)?;
+    let mut cur_path = PathBuf::from("/");
+    let mut symlinks_followed: usize = 0;
+
+    while let Some(comp) = queue.pop_front() {
+        let is_final = queue.is_empty();
+        match comp {
+            SummaryParentWalkComp::Parent => {
+                let next_path = cur_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                // SAFETY: `cur_file` is an open verified directory fd and `".."` is NUL-terminated.
+                let fd = unsafe {
+                    libc::openat(
+                        cur_file.as_raw_fd(),
+                        c"..".as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    )
+                };
+                if fd < 0 {
+                    return Err(io::Error::last_os_error()).with_context(|| {
+                        format!(
+                            "failed to open '..' from {} for {label}",
+                            cur_path.display()
+                        )
+                    });
+                }
+                // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
+                let next_file = unsafe { fs::File::from_raw_fd(fd) };
+                if is_final {
+                    verify_final_parent_dir_fd_safe_no_acl(&next_file, &next_path, euid, label)?;
+                } else {
+                    verify_ancestor_dir_fd_safe_no_acl(&next_file, &next_path, euid, label)?;
+                }
+                cur_file = next_file;
+                cur_path = next_path;
+            }
+            SummaryParentWalkComp::Normal(seg) => {
+                let c_name = CString::new(seg.as_bytes()).map_err(|_| {
+                    anyhow!(
+                        "parent directory path component for {label} contains NUL byte: {}",
+                        effective.display()
+                    )
+                })?;
+                let next_path = cur_path.join(&seg);
+                // SAFETY: `cur_file` is a verified open directory fd and `c_name` is NUL-terminated.
+                let fd = unsafe {
+                    libc::openat(
+                        cur_file.as_raw_fd(),
+                        c_name.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if fd >= 0 {
+                    // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
+                    let next_file = unsafe { fs::File::from_raw_fd(fd) };
+                    if is_final {
+                        verify_final_parent_dir_fd_safe_no_acl(
+                            &next_file, &next_path, euid, label,
+                        )?;
+                    } else {
+                        verify_ancestor_dir_fd_safe_no_acl(&next_file, &next_path, euid, label)?;
+                    }
+                    cur_file = next_file;
+                    cur_path = next_path;
+                    continue;
+                }
+
+                let open_err = io::Error::last_os_error();
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                // SAFETY: `cur_file` is an open directory fd, `c_name` is NUL-terminated, `st` writable.
+                let lstat_ok = matches!(
+                    open_err.raw_os_error(),
+                    Some(libc::ELOOP | libc::ENOTDIR)
+                ) && unsafe {
+                    libc::fstatat(
+                        cur_file.as_raw_fd(),
+                        c_name.as_ptr(),
+                        &mut st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } == 0
+                    && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK;
+
+                if lstat_ok {
+                    let cur_meta = cur_file.metadata().with_context(|| {
+                        format!(
+                            "failed to fstat enclosing directory {} of symlink {} for {label}",
+                            cur_path.display(),
+                            next_path.display()
+                        )
+                    })?;
+                    let cur_mode = cur_meta.mode() & 0o7777;
+                    let cur_trusted = (cur_meta.uid() == 0 || cur_meta.uid() == euid)
+                        && ((cur_mode & 0o022) == 0 || (cur_mode & 0o1000) != 0);
+                    if !cur_trusted {
+                        bail!(
+                            "refusing symlink {} inside unprotected directory {} for {label} (uid={}, euid={euid}, mode={cur_mode:04o})",
+                            next_path.display(),
+                            cur_path.display(),
+                            cur_meta.uid()
+                        );
+                    }
+                    if st.st_uid != 0 && st.st_uid != euid {
+                        bail!(
+                            "refusing untrusted symlink {} for {label} owned by uid {} (expected euid {euid} or root)",
+                            next_path.display(),
+                            st.st_uid
+                        );
+                    }
+                    symlinks_followed += 1;
+                    if symlinks_followed > MAX_SUMMARY_PARENT_WALK_SYMLINKS {
+                        bail!(
+                            "too many symlinks (> {MAX_SUMMARY_PARENT_WALK_SYMLINKS}) while resolving parent directory {} for {label}",
+                            effective.display()
+                        );
+                    }
+                    let link_target = readlinkat_summary_os_string(
+                        cur_file.as_raw_fd(),
+                        &c_name,
+                        &next_path,
+                        label,
+                    )?;
+                    let target_bytes = link_target.as_bytes();
+                    if target_bytes.is_empty() {
+                        bail!(
+                            "symlink {} for {label} has an empty target",
+                            next_path.display()
+                        );
+                    }
+                    push_summary_walk_comps_front(Path::new(&link_target), &mut queue);
+                    if target_bytes[0] == b'/' {
+                        cur_file = open_root_verified_summary_dir_fd(euid, queue.is_empty(), label)?;
+                        cur_path = PathBuf::from("/");
+                    } else if queue.is_empty() {
+                        // Relative symlink resolving directly to `cur_file` (e.g., `alias -> .`).
+                        verify_final_parent_dir_fd_safe_no_acl(&cur_file, &cur_path, euid, label)?;
+                    }
+                    continue;
+                }
+
+                return Err(open_err).with_context(|| {
+                    format!(
+                        "failed to open {} directory {} for {label}",
+                        if is_final { "parent" } else { "ancestor" },
+                        next_path.display()
+                    )
+                });
+            }
+        }
+    }
+
+    Ok(cur_file)
 }
 
 #[cfg(test)]
@@ -2087,17 +2765,17 @@ pub fn collect_bundle_protected_paths(
             .filter(|d| !d.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         if let Some(ref sname) = manifest.summary_file_name
-            && is_safe_single_filename(sname)
+            && is_safe_manifest_entry_basename(sname)
         {
             push_unique(out, manifest_dir.join(sname));
         }
         if let Some(ref ename) = manifest.enc_file_name
-            && is_safe_single_filename(ename)
+            && is_safe_manifest_entry_basename(ename)
         {
             push_enc_and_sidecars(out, &manifest_dir.join(ename));
         }
         if let Some(ref kname) = manifest.key_file_name
-            && is_safe_single_filename(kname)
+            && is_safe_manifest_entry_basename(kname)
         {
             push_unique(out, manifest_dir.join(kname));
         }
@@ -4529,6 +5207,50 @@ pub fn paths_refer_to_same_target(a: &Path, b: &Path) -> Result<bool> {
     ))
 }
 
+/// [R14-M1 + R14-M2] Returns `true` ONLY when `a` and `b` name the exact same directory entry:
+/// matching parent directory identity (`(dev, ino)` on Unix via [`parent_dirs_match_for_alias`])
+/// AND matching directory-entry basename via [`names_match_in_dir`] (accounting for
+/// case-insensitive volumes and APFS NFC/NFD spelling aliases while REJECTING distinct hard-link
+/// names even when they share the same inode!).
+#[cfg_attr(not(unix), allow(dead_code))]
+fn paths_refer_to_same_dir_entry(a: &Path, b: &Path) -> Result<bool> {
+    let (parent_a, Some(name_a)) = split_canonical_parent_and_name(a)? else {
+        return Ok(false);
+    };
+    let (parent_b, Some(name_b)) = split_canonical_parent_and_name(b)? else {
+        return Ok(false);
+    };
+    if !parent_dirs_match_for_alias(&parent_a, &parent_b) {
+        return Ok(false);
+    }
+    if name_a == name_b {
+        return Ok(true);
+    }
+    if let (Some(sa), Some(sb)) = (name_a.to_str(), name_b.to_str()) {
+        return Ok(names_match_in_dir(&parent_a, sa, sb));
+    }
+    if !dir_is_case_sensitive(&parent_a) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let ba = name_a.as_bytes();
+            let bb = name_b.as_bytes();
+            return Ok(ba.len() == bb.len()
+                && ba
+                    .iter()
+                    .zip(bb.iter())
+                    .all(|(x, y)| x.to_ascii_lowercase() == y.to_ascii_lowercase()));
+        }
+        #[cfg(not(unix))]
+        {
+            return Ok(name_a
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&name_b.to_string_lossy()));
+        }
+    }
+    Ok(false)
+}
+
 fn validate_private_write_target(path: &Path, label: &str) -> Result<()> {
     if path.file_name().is_none() {
         bail!(
@@ -4581,11 +5303,6 @@ enum StagedCommitOutcome {
 }
 
 impl StagedPrivateFile {
-    #[cfg(unix)]
-    fn staged_file_name(&self) -> Option<&str> {
-        self.tmp_name.to_str().ok()
-    }
-
     #[cfg(test)]
     fn disarm_drop_for_sigkill_test(&mut self) {
         self.committed = true;
@@ -4772,6 +5489,136 @@ impl Drop for StagedPrivateFile {
     }
 }
 
+#[cfg(unix)]
+fn generate_staged_tmp_name(dst_name_os: &std::ffi::OsStr, label: &str) -> Result<String> {
+    // Sanitize prefix to safe ASCII characters (max 32 chars) so valid Unix target basenames
+    // containing `\` or non-UTF-8 bytes produce clean marker-safe staging filenames.
+    let safe_prefix: String = dst_name_os
+        .to_str()
+        .map(|s| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                .take(32)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty() && s != "." && s != "..")
+        .unwrap_or_else(|| "noldor-private".to_string());
+    let mut rand_suffix = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut rand_suffix)
+        .map_err(|_| anyhow!("OS CSPRNG failed for {label} temp file suffix"))?;
+    Ok(format!(
+        ".{safe_prefix}.tmp-{}-{}",
+        std::process::id(),
+        hex::encode(rand_suffix)
+    ))
+}
+
+/// [R14-H3 + R14-M3] Stages a private `0o600` ACL-free temporary file using a pre-chosen filename
+/// directly inside an ALREADY-PINNED, verified parent directory descriptor (`parent_dir_file`),
+/// NEVER reopening the parent pathname!
+#[cfg(unix)]
+fn stage_private_temp_file_in_pinned_dir(
+    parent_dir_file: &fs::File,
+    parent_path: &Path,
+    dst_name: CString,
+    tmp_name_str: String,
+    data: &[u8],
+    label: &str,
+) -> Result<StagedPrivateFile> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let cloned_parent = parent_dir_file.try_clone().with_context(|| {
+        format!(
+            "failed to duplicate pinned parent directory descriptor {} for {label}",
+            parent_path.display()
+        )
+    })?;
+    let c_tmp_name = CString::new(tmp_name_str.as_str()).map_err(|_| {
+        anyhow!(
+            "temporary {label} file name contains NUL byte: {}",
+            tmp_name_str
+        )
+    })?;
+    let tmp_path = parent_path.join(&tmp_name_str);
+
+    // SAFETY: `cloned_parent` is a verified ACL-free open directory fd, `c_tmp_name` is
+    // NUL-terminated, and variadic mode is promoted to `libc::c_uint`.
+    let tmp_fd = unsafe {
+        libc::openat(
+            cloned_parent.as_raw_fd(),
+            c_tmp_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if tmp_fd < 0 {
+        let err = io::Error::last_os_error();
+        return Err(err).with_context(|| {
+            format!(
+                "failed to create temporary {label} file at {}",
+                tmp_path.display()
+            )
+        });
+    }
+    // SAFETY: `tmp_fd` was just returned by `libc::openat` and is exclusively owned here.
+    let mut file = unsafe { fs::File::from_raw_fd(tmp_fd) };
+    let staged_meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => {
+            drop(file);
+            // SAFETY: `cloned_parent` is valid and `c_tmp_name` is NUL-terminated.
+            unsafe {
+                libc::unlinkat(cloned_parent.as_raw_fd(), c_tmp_name.as_ptr(), 0);
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to fstat temporary {label} file at {}",
+                    tmp_path.display()
+                )
+            });
+        }
+    };
+    let staged = StagedPrivateFile {
+        parent_dir_file: cloned_parent,
+        parent_path: parent_path.to_path_buf(),
+        tmp_name: c_tmp_name,
+        dst_name,
+        staged_inode: (staged_meta.dev(), staged_meta.ino()),
+        tmp_path,
+        committed: false,
+    };
+
+    // [R11-NS-H3 + R12-NS-H2] Enforce 0o600 via fchmod and verify/clear any extended ACL
+    // BEFORE writing secret bytes into the staging file.
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| {
+            format!(
+                "failed to fchmod 0600 temporary {label} file at {}",
+                staged.tmp_path.display()
+            )
+        })?;
+    clear_and_verify_no_unsafe_acl_on_fd(file.as_raw_fd(), &staged.tmp_path, label, false)?;
+
+    file.write_all(data).with_context(|| {
+        format!(
+            "failed to write temporary {label} file at {}",
+            staged.tmp_path.display()
+        )
+    })?;
+
+    file.sync_all().with_context(|| {
+        format!(
+            "failed to fsync temporary {label} file at {}",
+            staged.tmp_path.display()
+        )
+    })?;
+    drop(file);
+
+    Ok(staged)
+}
+
 fn stage_private_temp_file(path: &Path, data: &[u8], label: &str) -> Result<StagedPrivateFile> {
     #[cfg(not(unix))]
     {
@@ -4784,9 +5631,7 @@ fn stage_private_temp_file(path: &Path, data: &[u8], label: &str) -> Result<Stag
 
     #[cfg(unix)]
     {
-        use std::os::fd::{AsRawFd as _, FromRawFd as _};
         use std::os::unix::ffi::OsStrExt as _;
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
         validate_private_write_target(path, label)?;
 
@@ -4823,114 +5668,19 @@ fn stage_private_temp_file(path: &Path, data: &[u8], label: &str) -> Result<Stag
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
         };
-        // [R12-NS-H2 + R13-H5] Verify parent directory is a trusted non-replaceable staging
-        // namespace AND carries NO unsafe extended/POSIX/NFSv4 ACL BEFORE creating the temporary
-        // file, and retain this verified `dirfd` through commit and cleanup!
+        // [R12-NS-H2 + R13-H5 + R14-H3] Walk trusted ancestors and verify parent directory is a
+        // trusted non-replaceable staging namespace carrying NO unsafe extended/POSIX/NFSv4 ACL
+        // BEFORE creating the temporary file, retaining this verified `dirfd` through commit!
         let parent_dir_file = open_verified_parent_dir_no_acl(parent, label)?;
-
-        // Sanitize prefix to safe ASCII characters (max 32 chars) so valid Unix target basenames
-        // containing `\` or non-UTF-8 bytes produce clean marker-safe staging filenames.
-        let safe_prefix: String = dst_name_os
-            .to_str()
-            .map(|s| {
-                s.chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-                    .take(32)
-                    .collect::<String>()
-            })
-            .filter(|s| !s.is_empty() && s != "." && s != "..")
-            .unwrap_or_else(|| "noldor-private".to_string());
-        let mut rand_suffix = [0u8; 16];
-        SystemRandom::new()
-            .fill(&mut rand_suffix)
-            .map_err(|_| anyhow!("OS CSPRNG failed for {label} temp file suffix"))?;
-        let tmp_name_str = format!(
-            ".{safe_prefix}.tmp-{}-{}",
-            std::process::id(),
-            hex::encode(rand_suffix)
-        );
-        let c_tmp_name = CString::new(tmp_name_str.as_str()).map_err(|_| {
-            anyhow!(
-                "temporary {label} file name contains NUL byte: {}",
-                tmp_name_str
-            )
-        })?;
-        let tmp_path = parent.join(&tmp_name_str);
-
-        // SAFETY: `parent_dir_file` is a verified ACL-free open directory fd, `c_tmp_name` is
-        // NUL-terminated, and variadic mode is promoted to `libc::c_uint`.
-        let tmp_fd = unsafe {
-            libc::openat(
-                parent_dir_file.as_raw_fd(),
-                c_tmp_name.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if tmp_fd < 0 {
-            let err = io::Error::last_os_error();
-            return Err(err).with_context(|| {
-                format!(
-                    "failed to create temporary {label} file at {}",
-                    tmp_path.display()
-                )
-            });
-        }
-        // SAFETY: `tmp_fd` was just returned by `libc::openat` and is exclusively owned here.
-        let mut file = unsafe { fs::File::from_raw_fd(tmp_fd) };
-        let staged_meta = match file.metadata() {
-            Ok(m) => m,
-            Err(err) => {
-                drop(file);
-                // SAFETY: `parent_dir_file` is valid and `c_tmp_name` is NUL-terminated.
-                unsafe {
-                    libc::unlinkat(parent_dir_file.as_raw_fd(), c_tmp_name.as_ptr(), 0);
-                }
-                return Err(err).with_context(|| {
-                    format!(
-                        "failed to fstat temporary {label} file at {}",
-                        tmp_path.display()
-                    )
-                });
-            }
-        };
-        let staged = StagedPrivateFile {
-            parent_dir_file,
-            parent_path: parent.to_path_buf(),
-            tmp_name: c_tmp_name,
+        let tmp_name_str = generate_staged_tmp_name(dst_name_os, label)?;
+        stage_private_temp_file_in_pinned_dir(
+            &parent_dir_file,
+            parent,
             dst_name,
-            staged_inode: (staged_meta.dev(), staged_meta.ino()),
-            tmp_path,
-            committed: false,
-        };
-
-        // [R11-NS-H3 + R12-NS-H2] Enforce 0o600 via fchmod and verify/clear any extended ACL
-        // BEFORE writing secret bytes into the staging file.
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .with_context(|| {
-                format!(
-                    "failed to fchmod 0600 temporary {label} file at {}",
-                    staged.tmp_path.display()
-                )
-            })?;
-        clear_and_verify_no_unsafe_acl_on_fd(file.as_raw_fd(), &staged.tmp_path, label, false)?;
-
-        file.write_all(data).with_context(|| {
-            format!(
-                "failed to write temporary {label} file at {}",
-                staged.tmp_path.display()
-            )
-        })?;
-
-        file.sync_all().with_context(|| {
-            format!(
-                "failed to fsync temporary {label} file at {}",
-                staged.tmp_path.display()
-            )
-        })?;
-        drop(file);
-
-        Ok(staged)
+            tmp_name_str,
+            data,
+            label,
+        )
     }
 }
 
@@ -4948,6 +5698,7 @@ enum GenerationFault {
     FailOpenSyncDir,
     SimulateCrashAfterRenameIndex(usize),
     SimulateSigkillAfterRenameIndex(usize),
+    SimulateSigkillAfterStageIndex(usize),
     SimulateCrashBeforeTxUnlink,
     CreateTargetBeforeInstallIndex(usize),
     FailTxMarkerPostRenameSync,
@@ -6257,6 +7008,15 @@ fn resolve_actual_entry_basename_with_case(
     requested_name: &str,
     case_sensitive: bool,
 ) -> Option<String> {
+    resolve_actual_entry_basename_inner(path, requested_name, case_sensitive, cfg!(target_os = "macos"))
+}
+
+fn resolve_actual_entry_basename_inner(
+    path: &Path,
+    requested_name: &str,
+    case_sensitive: bool,
+    #[cfg_attr(not(unix), allow(unused_variables))] allow_canonicalize_fast_path: bool,
+) -> Option<String> {
     let lmeta = fs::symlink_metadata(path).ok()?;
     if lmeta.file_type().is_symlink() {
         return None;
@@ -6282,10 +7042,12 @@ fn resolve_actual_entry_basename_with_case(
         let target_dev = lmeta.dev();
         let target_ino = lmeta.ino();
 
-        // Fast path: when `nlink == 1`, there is a unique directory entry for `(dev, ino)` in the
-        // entire filesystem; on Darwin `fs::canonicalize` (`F_GETPATH`) returns the exact catalog
-        // entry spelling in O(1) (including NFC/NFD normalization and original case).
-        if lmeta.nlink() == 1
+        // [R14-L1] Fast path ONLY on macOS where Darwin's `fs::canonicalize` (`F_GETPATH`) returns
+        // the true APFS/HFS+ catalog entry spelling in O(1) when `nlink == 1`. On Linux (including
+        // glibc `realpath` on casefolded ext4/f2fs directories), `canonicalize` echoes the caller's
+        // spelling, so we MUST use the authoritative `read_dir(parent)` inode lookup below!
+        if allow_canonicalize_fast_path
+            && lmeta.nlink() == 1
             && let Ok(canon) = fs::canonicalize(path)
             && let Some(canon_name) = canon.file_name().and_then(|n| n.to_str())
             && allow_different_spelling(canon_name)
@@ -6297,9 +7059,9 @@ fn resolve_actual_entry_basename_with_case(
             return Some(canon_name.to_string());
         }
 
-        // Authoritative parent `read_dir` inode match (handles `nlink > 1` such as a live backup
-        // hard link in a child directory, as well as filesystems where `realpath` echoes the
-        // caller's spelling instead of the directory-entry spelling).
+        // Authoritative parent `read_dir` inode match (handles casefolded Linux ext4/f2fs
+        // directories, `nlink > 1` such as a live backup hard link in a child directory, and any
+        // filesystem where `realpath` echoes the caller's spelling).
         let parent = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
@@ -6326,6 +7088,17 @@ fn resolve_actual_entry_basename_with_case(
             // distinct hard-link entries coexist in `parent`, do NOT conflate them!).
             if inode_matches.len() == 1 && allow_different_spelling(&inode_matches[0]) {
                 return Some(inode_matches.remove(0));
+            }
+            // On case-insensitive/casefolded directories with multiple hard links to the same
+            // inode in `parent`, disambiguate via unique ASCII case-insensitive match.
+            if !case_sensitive {
+                let mut ci_matches: Vec<String> = inode_matches
+                    .into_iter()
+                    .filter(|ename| ename.eq_ignore_ascii_case(requested_name))
+                    .collect();
+                if ci_matches.len() == 1 {
+                    return Some(ci_matches.remove(0));
+                }
             }
         }
 
@@ -6599,6 +7372,21 @@ fn is_valid_backup_dir_name(name: &str) -> bool {
     matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
 }
 
+/// [R14-M8] Shared platform-aware single-component basename validator used identically by bundle
+/// manifest publication AND [`collect_bundle_protected_paths`] so every published compatibility
+/// target filename (including valid Unix basenames containing `\`) is protected against overwrite.
+fn is_safe_manifest_entry_basename(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return false;
+    }
+    #[cfg(not(unix))]
+    if name.contains('\\') {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
 fn is_safe_single_filename(name: &str) -> bool {
     !name.is_empty()
         && name != "."
@@ -6758,19 +7546,19 @@ impl Drop for DirAtCleanupGuard<'_> {
 /// 4. Applies `0o700` permissions (`fchmod`) and strips/verifies zero unsafe ACLs directly on the
 ///    verified child descriptor — NEVER calling path-based `fs::set_permissions`.
 #[cfg(unix)]
-fn create_private_subdir_at_parent_with_hook<F>(
+fn create_private_subdir_in_pinned_dir_with_hook<F>(
+    parent_file: &fs::File,
     parent_dir: &Path,
     dir_name: &str,
     label: &str,
     set_perms_fn: F,
-) -> Result<PathBuf>
+) -> Result<(fs::File, PathBuf)>
 where
     F: FnOnce(&fs::File) -> io::Result<()>,
 {
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
     use std::os::unix::fs::MetadataExt as _;
 
-    let parent_file = open_verified_parent_dir_no_acl(parent_dir, label)?;
     let c_name = CString::new(dir_name)
         .map_err(|_| anyhow!("{label} name contains NUL byte: {:?}", dir_name))?;
     let dir_path = parent_dir.join(dir_name);
@@ -6787,7 +7575,7 @@ where
         });
     }
     // [R11-NS-L11 + R12-NS-H3] Arm descriptor-anchored cleanup guard IMMEDIATELY after mkdirat.
-    let mut cleanup = DirAtCleanupGuard::new(&parent_file, c_name.clone());
+    let mut cleanup = DirAtCleanupGuard::new(parent_file, c_name.clone());
 
     // SAFETY: `parent_file` is a verified open directory fd and `c_name` is NUL-terminated.
     let child_fd = unsafe {
@@ -6833,8 +7621,29 @@ where
         )
     })?;
     clear_and_verify_no_unsafe_acl_on_fd(child_file.as_raw_fd(), &dir_path, label, true)?;
-    drop(child_file);
     cleanup.disarm();
+    Ok((child_file, dir_path))
+}
+
+#[cfg(unix)]
+fn create_private_subdir_at_parent_with_hook<F>(
+    parent_dir: &Path,
+    dir_name: &str,
+    label: &str,
+    set_perms_fn: F,
+) -> Result<PathBuf>
+where
+    F: FnOnce(&fs::File) -> io::Result<()>,
+{
+    let parent_file = open_verified_parent_dir_no_acl(parent_dir, label)?;
+    let (child_file, dir_path) = create_private_subdir_in_pinned_dir_with_hook(
+        &parent_file,
+        parent_dir,
+        dir_name,
+        label,
+        set_perms_fn,
+    )?;
+    drop(child_file);
     Ok(dir_path)
 }
 
@@ -8329,7 +9138,7 @@ fn recover_stale_standalone_audit_tx(
                 marker_sum_path.display()
             );
         };
-        if !paths_refer_to_same_target(marker_sum_path, req_sum_path)? {
+        if !paths_refer_to_same_dir_entry(marker_sum_path, req_sum_path)? {
             bail!(
                 "interrupted 3-file bundle transaction detected at {} for different summary target {} \
                  (expected {}); refusing to recover or modify unrelated summary file",
@@ -8395,10 +9204,15 @@ fn recover_stale_standalone_audit_tx(
         let _ = sync_directory(backup_parent, "output directory (tx recovery backup cleanup)");
     };
 
-    // [R13-M7] Clean up any transaction-owned staging temp files (including plaintext `audit.key`
-    // staging files) left behind by a hard crash (`SIGKILL`) after `.tx.json` publication!
-    let cleanup_staged_temp_files = |allow_committed_target_hardlink: bool| {
+    // [R13-M7 + R14-M2 + R14-M3] Clean up any transaction-owned staging temp files (including
+    // plaintext `audit.key` staging files — both complete and interrupted mid-write on rollback,
+    // AND `nlink == 2` hard links left by a Linux crash between `linkat` and `unlinkat` on
+    // committed recovery!) BEFORE retiring `.tx.json`, propagating unlink/fsync failures.
+    let cleanup_staged_temp_files = |allow_committed_target_hardlink: bool,
+                                     allow_partial_on_rollback: bool|
+     -> Result<()> {
         use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        use std::os::unix::ffi::OsStrExt as _;
         use std::os::unix::fs::MetadataExt as _;
 
         // SAFETY: `geteuid()` has no preconditions and always succeeds.
@@ -8416,19 +9230,19 @@ fn recover_stale_standalone_audit_tx(
                 _ => Path::new("."),
             };
             let staged_path = target_parent.join(staged_name);
-            if targets
-                .iter()
-                .any(|other| paths_refer_to_same_target(&staged_path, &other.path).unwrap_or(true))
-            {
+            // [R14-M2] Compare directory entries (parent + `names_match_in_dir`), NOT bare
+            // `(dev, ino)` equality, so a staging hard link sharing the live destination inode
+            // (`nlink == 2` after a crash between `linkat` and `unlinkat`) is NOT skipped!
+            if targets.iter().any(|other| {
+                paths_refer_to_same_dir_entry(&staged_path, &other.path).unwrap_or(true)
+            }) {
                 continue;
             }
             let Ok(c_staged) = CString::new(staged_name.as_str()) else {
                 continue;
             };
-            let Ok(dir_file) = open_verified_parent_dir_no_acl(target_parent, "staged temp cleanup")
-            else {
-                continue;
-            };
+            let dir_file =
+                open_verified_parent_dir_no_acl(target_parent, "staged temp cleanup")?;
             // SAFETY: `dir_file` is an open directory fd and `c_staged` is NUL-terminated.
             let fd = unsafe {
                 libc::openat(
@@ -8456,51 +9270,67 @@ fn recover_stale_standalone_audit_tx(
                 true
             } else if allow_committed_target_hardlink && meta.nlink() == 2 {
                 // Covers a crash on Linux `linkat(tmp, dst)` right before `unlinkat(tmp)`.
-                fs::symlink_metadata(&t.path).ok().is_some_and(|tmeta| {
-                    !tmeta.file_type().is_symlink()
-                        && tmeta.file_type().is_file()
-                        && tmeta.dev() == meta.dev()
-                        && tmeta.ino() == meta.ino()
-                        && t.path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|base| !names_match_in_dir(target_parent, staged_name, base))
-                })
+                t.path
+                    .file_name()
+                    .and_then(|n| CString::new(n.as_bytes()).ok().map(|c| (n, c)))
+                    .is_some_and(|(dst_os, c_dst)| {
+                        let mut t_st: libc::stat = unsafe { std::mem::zeroed() };
+                        // SAFETY: `dir_file` is open, `c_dst` is NUL-terminated, `t_st` writable.
+                        let rc = unsafe {
+                            libc::fstatat(
+                                dir_file.as_raw_fd(),
+                                c_dst.as_ptr(),
+                                &mut t_st,
+                                libc::AT_SYMLINK_NOFOLLOW,
+                            )
+                        };
+                        rc == 0
+                            && (t_st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                            && t_st.st_dev as u64 == meta.dev()
+                            && t_st.st_ino as u64 == meta.ino()
+                            && dst_os
+                                .to_str()
+                                .is_none_or(|base| !names_match_in_dir(target_parent, staged_name, base))
+                    })
             } else {
                 false
             };
             if !nlink_ok {
                 continue;
             }
-            let mut hasher = Sha256::new();
-            let mut total: usize = 0;
-            let mut buf = Zeroizing::new([0u8; 65_536]);
-            let mut read_ok = true;
-            loop {
-                match file.read(&mut buf[..]) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        total = total.saturating_add(n);
-                        if total > t.max_bytes {
+            if !allow_partial_on_rollback || meta.nlink() != 1 {
+                let mut hasher = Sha256::new();
+                let mut total: usize = 0;
+                let mut buf = Zeroizing::new([0u8; 65_536]);
+                let mut read_ok = true;
+                loop {
+                    match file.read(&mut buf[..]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            total = total.saturating_add(n);
+                            if total > t.max_bytes {
+                                read_ok = false;
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
                             read_ok = false;
                             break;
                         }
-                        hasher.update(&buf[..n]);
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        read_ok = false;
-                        break;
                     }
                 }
-            }
-            drop(file);
-            if !read_ok {
-                continue;
-            }
-            let digest = hasher.finalize();
-            if !bool::from(digest.as_slice().ct_eq(&t.expected_new_sha256)) {
-                continue;
+                drop(file);
+                if !read_ok {
+                    continue;
+                }
+                let digest = hasher.finalize();
+                if !bool::from(digest.as_slice().ct_eq(&t.expected_new_sha256)) {
+                    continue;
+                }
+            } else {
+                drop(file);
             }
             let mut st_now: libc::stat = unsafe { std::mem::zeroed() };
             // SAFETY: `dir_file` is valid, `c_staged` is NUL-terminated, `st_now` is writable.
@@ -8520,26 +9350,40 @@ fn recover_stale_standalone_audit_tx(
                 continue;
             }
             // SAFETY: `dir_file` is valid and `c_staged` is NUL-terminated.
-            if unsafe { libc::unlinkat(dir_file.as_raw_fd(), c_staged.as_ptr(), 0) } == 0
-                && !dirs_to_sync
-                    .iter()
-                    .any(|(seen, _)| dirs_match_platform(seen, target_parent))
+            let unlink_rc = unsafe { libc::unlinkat(dir_file.as_raw_fd(), c_staged.as_ptr(), 0) };
+            if unlink_rc != 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to unlink verified staging temp file {} during transaction recovery",
+                            staged_path.display()
+                        )
+                    });
+                }
+            } else if !dirs_to_sync
+                .iter()
+                .any(|(seen, _)| dirs_match_platform(seen, target_parent))
             {
                 dirs_to_sync.push((target_parent.to_path_buf(), dir_file));
             }
         }
         for (dir_path, dir_file) in &dirs_to_sync {
-            let _ = sync_dir_file(dir_file, dir_path, "output directory (tx staged temp cleanup)");
+            sync_dir_file(dir_file, dir_path, "output directory (tx staged temp cleanup)")?;
         }
+        Ok(())
     };
 
-    // Verify requested targets match the marker's lossless recorded targets BEFORE mutating
-    // anything or clearing the marker!
-    let mut targets_match_marker = paths_refer_to_same_target(&marker_enc_path, enc_path)?
-        && paths_refer_to_same_target(&marker_key_path, key_path)?;
+    // [R14-M1] Verify requested targets match the marker's lossless recorded targets by BOTH
+    // parent directory identity AND directory-entry name (rejecting distinct hard-link names even
+    // when they share an inode!) BEFORE mutating anything or clearing the marker!
+    let mut targets_match_marker = paths_refer_to_same_dir_entry(&marker_enc_path, enc_path)?
+        && paths_refer_to_same_dir_entry(&marker_key_path, key_path)?;
     if targets_match_marker && marker.has_summary_target() {
         targets_match_marker = match (marker_sum_path_opt.as_ref(), expected_summary_path) {
-            (Some(marker_sum), Some(req_sum)) => paths_refer_to_same_target(marker_sum, req_sum)?,
+            (Some(marker_sum), Some(req_sum)) => {
+                paths_refer_to_same_dir_entry(marker_sum, req_sum)?
+            }
             _ => false,
         };
     }
@@ -8554,6 +9398,9 @@ fn recover_stale_standalone_audit_tx(
         });
 
     if already_committed {
+        // [R14-M2] Remove any verified staging link (including `nlink == 2` hard link to a live
+        // plaintext key!) and durably sync all target parent directories BEFORE retiring `.tx.json`.
+        cleanup_staged_temp_files(true, false)?;
         sync_distinct_target_parents("audit transaction target parent (tx recovery)")?;
         fs::remove_file(tx_path).with_context(|| {
             format!(
@@ -8562,7 +9409,6 @@ fn recover_stale_standalone_audit_tx(
             )
         })?;
         sync_directory(tx_parent, "standalone audit transaction marker parent")?;
-        cleanup_staged_temp_files(true);
         if let Some(ref bdir_name) = marker.backup_dir_name {
             let bdir = backup_parent.join(bdir_name);
             if verify_private_backup_dir_for_recovery(&bdir).is_ok() {
@@ -8767,6 +9613,9 @@ fn recover_stale_standalone_audit_tx(
         }
     }
 
+    // [R14-M2 + R14-M3] Durably remove any leftover transaction-owned staging temp files
+    // (including full or partial plaintext `audit.key` staging files) BEFORE retiring `.tx.json`!
+    cleanup_staged_temp_files(false, true)?;
     sync_distinct_target_parents("audit transaction target parent (tx rollback recovery)")?;
     fs::remove_file(tx_path).with_context(|| {
         format!(
@@ -8775,7 +9624,6 @@ fn recover_stale_standalone_audit_tx(
         )
     })?;
     sync_directory(tx_parent, "standalone audit transaction marker parent")?;
-    cleanup_staged_temp_files(false);
 
     if let Some(ref bdir) = backup_dir_opt {
         cleanup_backup_dir_best_effort(bdir);
@@ -9008,26 +9856,29 @@ fn manifest_matches_requested_bundle(
     let Some(expected_sum) = manifest.summary_file_name.as_deref() else {
         return Ok(false);
     };
-    if !sum_name
-        .as_deref()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| names_match_in_dir(&sum_dir, n, expected_sum))
+    if !is_safe_manifest_entry_basename(expected_sum)
+        || !sum_name
+            .as_deref()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| names_match_in_dir(&sum_dir, n, expected_sum))
     {
         return Ok(false);
     }
     if let Some(expected_enc) = manifest.enc_file_name.as_deref()
-        && !enc_name
-            .as_deref()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| names_match_in_dir(&enc_dir, n, expected_enc))
+        && (!is_safe_manifest_entry_basename(expected_enc)
+            || !enc_name
+                .as_deref()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| names_match_in_dir(&enc_dir, n, expected_enc)))
     {
         return Ok(false);
     }
     if let Some(expected_key) = manifest.key_file_name.as_deref()
-        && !key_name
-            .as_deref()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| names_match_in_dir(&key_dir, n, expected_key))
+        && (!is_safe_manifest_entry_basename(expected_key)
+            || !key_name
+                .as_deref()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| names_match_in_dir(&key_dir, n, expected_key)))
     {
         return Ok(false);
     }
@@ -9762,6 +10613,21 @@ fn persist_summary_and_audit_bundle_atomic_inner(
             )
         })?
         .to_string();
+    // [R14-M8] Validate all three manifest-recorded basenames with the exact same platform-aware
+    // validator used by `collect_bundle_protected_paths` so publication can NEVER record a
+    // basename that verification output-collision protection would drop.
+    for &(basename, label) in &[
+        (summary_basename.as_str(), "summary receipt"),
+        (enc_basename.as_str(), "encrypted audit archive"),
+        (key_basename.as_str(), "audit archive key"),
+    ] {
+        if !is_safe_manifest_entry_basename(basename) {
+            bail!(
+                "refusing to publish {label} with unsafe manifest entry basename {:?}",
+                basename
+            );
+        }
+    }
 
     let files: [(&Path, &[u8], &str); 3] = [
         (enc_path, encrypted_audit_bytes, "encrypted audit archive"),
@@ -10134,7 +11000,7 @@ fn persist_summary_and_audit_bundle_atomic_inner(
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn create_private_backup_dir_with_perms_hook<F>(out_dir: &Path, set_perms_fn: F) -> Result<PathBuf>
 where
     F: FnOnce(&fs::File) -> io::Result<()>,
@@ -10156,6 +11022,7 @@ where
     )
 }
 
+#[cfg(test)]
 fn create_private_backup_dir(out_dir: &Path) -> Result<PathBuf> {
     #[cfg(not(unix))]
     {
@@ -10172,6 +11039,514 @@ fn create_private_backup_dir(out_dir: &Path) -> Result<PathBuf> {
             dir_file.set_permissions(fs::Permissions::from_mode(0o700))
         })
     }
+}
+
+/// [R14-H3] Creates a private `0o700` backup generation directory directly inside an
+/// ALREADY-PINNED `backup_parent_file` descriptor, returning `(backup_dir_name, backup_dir_file,
+/// backup_dir_path)` without reopening the parent pathname.
+#[cfg(unix)]
+fn create_private_backup_dir_in_pinned_parent(
+    backup_parent_file: &fs::File,
+    backup_parent_path: &Path,
+) -> Result<(String, fs::File, PathBuf)> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut nonce = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| anyhow!("OS CSPRNG failed for backup generation directory"))?;
+    let dir_name = format!(
+        ".conn-backup-{}-{}",
+        std::process::id(),
+        hex::encode(nonce)
+    );
+    let (dir_file, dir_path) = create_private_subdir_in_pinned_dir_with_hook(
+        backup_parent_file,
+        backup_parent_path,
+        &dir_name,
+        "backup generation directory",
+        |dir_file| dir_file.set_permissions(fs::Permissions::from_mode(0o700)),
+    )?;
+    Ok((dir_name, dir_file, dir_path))
+}
+
+/// [R14-H3] Snapshots an existing regular file directly from pinned `src_dir_file` (`src_name`)
+/// into pinned `backup_dir_file` (`bak_name`) via `linkat` (falling back to bounded `openat` +
+/// `fchmod(0600)` + ACL clear + streaming copy + `sync_all`) and returns its verified SHA-256
+/// digest, NEVER reopening any parent pathname!
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn backup_existing_file_in_pinned_dirs(
+    src_dir_file: &fs::File,
+    src_name: &std::ffi::CStr,
+    src_display: &Path,
+    backup_dir_file: &fs::File,
+    bak_name: &std::ffi::CStr,
+    bak_display: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<[u8; 32]> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let src_dir_fd = src_dir_file.as_raw_fd();
+    let bak_dir_fd = backup_dir_file.as_raw_fd();
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `src_dir_fd` is open, `src_name` is NUL-terminated, `st` is writable.
+    if unsafe {
+        libc::fstatat(
+            src_dir_fd,
+            src_name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error()).with_context(|| {
+            format!("failed to fstatat {label} at {}", src_display.display())
+        });
+    }
+    if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        bail!("refusing to backup symlink {label}: {}", src_display.display());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        bail!(
+            "refusing to backup non-regular {label}: {}",
+            src_display.display()
+        );
+    }
+
+    // Fast path: hard-link directly between the two pinned directory descriptors.
+    // SAFETY: both dirfds are open and both names are NUL-terminated.
+    if unsafe { libc::linkat(src_dir_fd, src_name.as_ptr(), bak_dir_fd, bak_name.as_ptr(), 0) } == 0
+    {
+        let hash_res: Result<[u8; 32]> = (|| {
+            // SAFETY: `bak_dir_fd` is open and `bak_name` is NUL-terminated.
+            let fd = unsafe {
+                libc::openat(
+                    bak_dir_fd,
+                    bak_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error()).with_context(|| {
+                    format!(
+                        "failed to open hard-linked backup of {label} at {}",
+                        bak_display.display()
+                    )
+                });
+            }
+            // SAFETY: `fd` was returned by `openat` and is exclusively owned here.
+            let mut f = unsafe { fs::File::from_raw_fd(fd) };
+            let meta = f.metadata().with_context(|| {
+                format!(
+                    "failed to fstat hard-linked backup of {label} at {}",
+                    bak_display.display()
+                )
+            })?;
+            if !meta.file_type().is_file() {
+                bail!("backup hard-link for {label} did not resolve to a regular file");
+            }
+            if meta.len() > max_bytes {
+                bail!(
+                    "backup {label} at {} exceeds maximum allowed size ({} > {max_bytes} bytes)",
+                    src_display.display(),
+                    meta.len()
+                );
+            }
+            let mut hasher = Sha256::new();
+            let mut total: u64 = 0;
+            let mut buf = Zeroizing::new([0u8; 65_536]);
+            loop {
+                let remaining = max_bytes.saturating_sub(total);
+                let to_read = usize::try_from(remaining.saturating_add(1))
+                    .unwrap_or(buf.len())
+                    .min(buf.len());
+                match f.read(&mut buf[..to_read]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let n_u64 = n as u64;
+                        if total.saturating_add(n_u64) > max_bytes {
+                            bail!(
+                                "backup {label} at {} exceeds maximum allowed size ({max_bytes} bytes)",
+                                src_display.display()
+                            );
+                        }
+                        hasher.update(&buf[..n]);
+                        total += n_u64;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "failed to hash hard-linked backup of {label} at {}",
+                                bak_display.display()
+                            )
+                        });
+                    }
+                }
+            }
+            let digest: [u8; 32] = hasher.finalize().into();
+            Ok(digest)
+        })();
+        if hash_res.is_err() {
+            // SAFETY: `bak_dir_fd` is open and `bak_name` is NUL-terminated.
+            unsafe {
+                libc::unlinkat(bak_dir_fd, bak_name.as_ptr(), 0);
+            }
+        }
+        return hash_res;
+    }
+
+    // Fallback: bounded copy directly between pinned directory descriptors (e.g., cross-device).
+    // SAFETY: `src_dir_fd` is open and `src_name` is NUL-terminated.
+    let src_fd = unsafe {
+        libc::openat(
+            src_dir_fd,
+            src_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if src_fd < 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("failed to open {label} at {}", src_display.display()));
+    }
+    // SAFETY: `src_fd` was returned by `openat` and is exclusively owned here.
+    let mut src_file = unsafe { fs::File::from_raw_fd(src_fd) };
+    let src_meta = src_file
+        .metadata()
+        .with_context(|| format!("failed to fstat {label} at {}", src_display.display()))?;
+    if !src_meta.is_file() {
+        bail!("{label} is not a regular file: {}", src_display.display());
+    }
+    if src_meta.len() > max_bytes {
+        bail!(
+            "{label} at {} exceeds maximum allowed size ({} > {max_bytes} bytes)",
+            src_display.display(),
+            src_meta.len()
+        );
+    }
+
+    // SAFETY: `bak_dir_fd` is open, `bak_name` is NUL-terminated, mode is `c_uint`.
+    let dst_fd = unsafe {
+        libc::openat(
+            bak_dir_fd,
+            bak_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if dst_fd < 0 {
+        return Err(io::Error::last_os_error()).with_context(|| {
+            format!(
+                "failed to create private copy of {label} at {}",
+                bak_display.display()
+            )
+        });
+    }
+    // SAFETY: `dst_fd` was returned by `openat` and is exclusively owned here.
+    let mut dst_file = unsafe { fs::File::from_raw_fd(dst_fd) };
+
+    let copy_res: Result<[u8; 32]> = (|| {
+        dst_file
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| {
+                format!(
+                    "failed to fchmod 0600 backup copy of {label} at {}",
+                    bak_display.display()
+                )
+            })?;
+        clear_and_verify_no_unsafe_acl_on_fd(dst_file.as_raw_fd(), bak_display, label, false)?;
+        let mut hasher = Sha256::new();
+        let mut total: u64 = 0;
+        let mut buf = Zeroizing::new([0u8; 65_536]);
+        loop {
+            let remaining = max_bytes.saturating_sub(total);
+            let to_read = usize::try_from(remaining.saturating_add(1))
+                .unwrap_or(buf.len())
+                .min(buf.len());
+            match src_file.read(&mut buf[..to_read]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let n_u64 = n as u64;
+                    if total.saturating_add(n_u64) > max_bytes {
+                        bail!(
+                            "{label} at {} exceeds maximum allowed size ({max_bytes} bytes) during backup copy",
+                            src_display.display()
+                        );
+                    }
+                    dst_file.write_all(&buf[..n]).with_context(|| {
+                        format!(
+                            "failed to copy {label} from {} to {}",
+                            src_display.display(),
+                            bak_display.display()
+                        )
+                    })?;
+                    hasher.update(&buf[..n]);
+                    total += n_u64;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to copy {label} from {} to {}",
+                            src_display.display(),
+                            bak_display.display()
+                        )
+                    });
+                }
+            }
+        }
+        dst_file.sync_all().with_context(|| {
+            format!(
+                "failed to fsync backup copy of {label} at {}",
+                bak_display.display()
+            )
+        })?;
+        let digest: [u8; 32] = hasher.finalize().into();
+        Ok(digest)
+    })();
+    drop(dst_file);
+    if copy_res.is_err() {
+        // SAFETY: `bak_dir_fd` is valid and `bak_name` is NUL-terminated.
+        unsafe {
+            libc::unlinkat(bak_dir_fd, bak_name.as_ptr(), 0);
+        }
+    }
+    copy_res
+}
+
+/// [R14-H3] Restores a backed-up regular file directly from pinned `backup_dir_file` (`bak_name`)
+/// into pinned `target_dir_file` (`dst_name`) via `linkat`/`openat` + `renameat`, NEVER reopening
+/// any parent pathname!
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn restore_from_backup_in_pinned_dirs(
+    backup_dir_file: &fs::File,
+    bak_name: &std::ffi::CStr,
+    bak_display: &Path,
+    target_dir_file: &fs::File,
+    dst_name: &std::ffi::CStr,
+    target_display: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<()> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let bak_dir_fd = backup_dir_file.as_raw_fd();
+    let dst_dir_fd = target_dir_file.as_raw_fd();
+
+    // [R12-NS-L1] If destination ALREADY points to the exact same regular inode as the backup,
+    // skip hard-link + rename completely so POSIX same-inode rename cannot leave a temp link.
+    let mut b_st: libc::stat = unsafe { std::mem::zeroed() };
+    let mut t_st: libc::stat = unsafe { std::mem::zeroed() };
+    let b_ok = unsafe {
+        libc::fstatat(
+            bak_dir_fd,
+            bak_name.as_ptr(),
+            &mut b_st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0;
+    let t_ok = unsafe {
+        libc::fstatat(
+            dst_dir_fd,
+            dst_name.as_ptr(),
+            &mut t_st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0;
+    if b_ok
+        && t_ok
+        && (b_st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && (t_st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && b_st.st_dev == t_st.st_dev
+        && b_st.st_ino == t_st.st_ino
+    {
+        return Ok(());
+    }
+
+    let safe_prefix: String = target_display
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                .take(32)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty() && s != "." && s != "..")
+        .unwrap_or_else(|| "noldor-restore".to_string());
+    let mut nonce = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| anyhow!("OS CSPRNG failed for restore temp file suffix"))?;
+    let restore_name_str = format!(
+        ".{safe_prefix}.restore-{}-{}",
+        std::process::id(),
+        hex::encode(nonce)
+    );
+    let c_restore = CString::new(restore_name_str.as_str())
+        .map_err(|_| anyhow!("restore temporary filename contains NUL byte"))?;
+
+    // SAFETY: both dirfds are open and names are NUL-terminated.
+    let linked =
+        unsafe { libc::linkat(bak_dir_fd, bak_name.as_ptr(), dst_dir_fd, c_restore.as_ptr(), 0) }
+            == 0;
+    if !linked {
+        // Fallback bounded copy directly between pinned descriptors.
+        let src_fd = unsafe {
+            libc::openat(
+                bak_dir_fd,
+                bak_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if src_fd < 0 {
+            return Err(io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "failed to open backup {label} at {}",
+                    bak_display.display()
+                )
+            });
+        }
+        let mut src_file = unsafe { fs::File::from_raw_fd(src_fd) };
+        let src_meta = src_file.metadata().with_context(|| {
+            format!(
+                "failed to fstat backup {label} at {}",
+                bak_display.display()
+            )
+        })?;
+        if !src_meta.is_file() || src_meta.len() > max_bytes {
+            bail!(
+                "backup {label} at {} is invalid or exceeds maximum size ({max_bytes} bytes)",
+                bak_display.display()
+            );
+        }
+        let tmp_fd = unsafe {
+            libc::openat(
+                dst_dir_fd,
+                c_restore.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if tmp_fd < 0 {
+            return Err(io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "failed to create restore temp for {label} at {}",
+                    target_display.display()
+                )
+            });
+        }
+        let mut tmp_file = unsafe { fs::File::from_raw_fd(tmp_fd) };
+        let copy_res: Result<()> = (|| {
+            tmp_file
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("failed to fchmod 0600 restore temp for {label}"))?;
+            clear_and_verify_no_unsafe_acl_on_fd(
+                tmp_file.as_raw_fd(),
+                target_display,
+                label,
+                false,
+            )?;
+            let mut total: u64 = 0;
+            let mut buf = Zeroizing::new([0u8; 65_536]);
+            loop {
+                let remaining = max_bytes.saturating_sub(total);
+                let to_read = usize::try_from(remaining.saturating_add(1))
+                    .unwrap_or(buf.len())
+                    .min(buf.len());
+                match src_file.read(&mut buf[..to_read]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let n_u64 = n as u64;
+                        if total.saturating_add(n_u64) > max_bytes {
+                            bail!("backup {label} exceeded max size during restore");
+                        }
+                        tmp_file.write_all(&buf[..n])?;
+                        total += n_u64;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            tmp_file.sync_all()?;
+            Ok(())
+        })();
+        drop(tmp_file);
+        if let Err(err) = copy_res {
+            unsafe {
+                libc::unlinkat(dst_dir_fd, c_restore.as_ptr(), 0);
+            }
+            return Err(err);
+        }
+    }
+
+    // SAFETY: `dst_dir_fd` is open and both names are NUL-terminated.
+    let rc = unsafe { libc::renameat(dst_dir_fd, c_restore.as_ptr(), dst_dir_fd, dst_name.as_ptr()) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::unlinkat(dst_dir_fd, c_restore.as_ptr(), 0);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "failed to restore {label} from {} to {}",
+                bak_display.display(),
+                target_display.display()
+            )
+        });
+    }
+    // Belt-and-suspenders: if `renameat` was a same-inode no-op, remove leftover restore link.
+    let unlink_rc = unsafe { libc::unlinkat(dst_dir_fd, c_restore.as_ptr(), 0) };
+    if unlink_rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOENT) {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to remove leftover restore temporary {restore_name_str} after restoring {label}"
+                )
+            });
+        }
+    }
+    Ok(())
+}
+
+/// [R14-H3] Safely removes known `bak-{idx}.bin` entries inside pinned `backup_dir_file`, removes
+/// `backup_dir_name` via `unlinkat(AT_REMOVEDIR)` on pinned `backup_parent_file`, and syncs
+/// `backup_parent_file`.
+#[cfg(unix)]
+fn remove_backup_dir_in_pinned_parent(
+    backup_parent_file: &fs::File,
+    backup_parent_path: &Path,
+    backup_dir_file: &fs::File,
+    backup_dir_name: &std::ffi::CStr,
+    file_count: usize,
+    sync_label: &str,
+) {
+    use std::os::fd::AsRawFd as _;
+
+    for idx in 0..file_count {
+        if let Ok(c_bak) = CString::new(format!("bak-{idx}.bin")) {
+            // SAFETY: `backup_dir_file` is open and `c_bak` is NUL-terminated.
+            unsafe {
+                libc::unlinkat(backup_dir_file.as_raw_fd(), c_bak.as_ptr(), 0);
+            }
+        }
+    }
+    // SAFETY: `backup_parent_file` is open and `backup_dir_name` is NUL-terminated.
+    unsafe {
+        libc::unlinkat(
+            backup_parent_file.as_raw_fd(),
+            backup_dir_name.as_ptr(),
+            libc::AT_REMOVEDIR,
+        );
+    }
+    let _ = sync_dir_file(backup_parent_file, backup_parent_path, sync_label);
 }
 
 fn copy_regular_file_nofollow_to_private(
@@ -10330,6 +11705,7 @@ fn copy_regular_file_nofollow_to_private(
     }
 }
 
+#[cfg(test)]
 #[cfg_attr(not(unix), allow(dead_code))]
 fn backup_existing_file(
     target: &Path,
@@ -10615,6 +11991,10 @@ fn commit_generation_files_atomic_with_tx(
 
     #[cfg(unix)]
     {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+
     // 1. Reject any pairwise target alias (lexical, symlinked parent, hard-link, or case-insensitive).
     for i in 0..files.len() {
         for j in (i + 1)..files.len() {
@@ -10630,13 +12010,27 @@ fn commit_generation_files_atomic_with_tx(
         }
     }
 
-    // 2. Pre-validate every target path before mutating disk.
+    // 2. Pre-validate every target path and extract NUL-free basenames before mutating disk.
+    let mut dst_names: Vec<CString> = Vec::with_capacity(files.len());
     for &(path, _, label) in files {
         validate_private_write_target(path, label)?;
+        let fname = path.file_name().ok_or_else(|| {
+            anyhow!(
+                "refusing to write {label} to path without a regular file name: {}",
+                path.display()
+            )
+        })?;
+        let c_name = CString::new(fname.as_bytes()).map_err(|_| {
+            anyhow!(
+                "destination {label} file name contains NUL byte: {}",
+                path.display()
+            )
+        })?;
+        dst_names.push(c_name);
     }
 
     // 3. [R10-NS-M9] Ensure `backup_parent` (`tx_path.parent()` when transactional, else `out_dir`)
-    //    AND every distinct target parent directory exists durably before staging any temp files.
+    //    AND every distinct target parent directory exists durably before pinning descriptors.
     let out_dir_parent = if out_dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -10673,134 +12067,248 @@ fn commit_generation_files_atomic_with_tx(
         }
     }
 
-    // 4. Stage & fsync ALL new temp files BEFORE touching any existing destination.
-    let mut staged: Vec<Option<StagedPrivateFile>> = Vec::with_capacity(files.len());
-    for &(path, data, label) in files {
-        staged.push(Some(stage_private_temp_file(path, data, label)?));
+    // 4. [R10-NS-L1 + R14-H3] Walk trusted ancestors and pin ALL distinct parent directories
+    //    (targets, `backup_parent`, and `tx_parent`) ONCE via `open_verified_parent_dir_no_acl`,
+    //    deduplicating by actual `(dev, ino)`. Reuse these EXACT SAME pinned descriptors across
+    //    destination checks, backup creation, `.tx.json` publication, staging, installation,
+    //    rollback, and final `sync_all()` — NEVER reopening parent pathnames!
+    struct PinnedDir {
+        path: PathBuf,
+        file: fs::File,
+        dev: u64,
+        ino: u64,
     }
-
-    // 5. Re-validate all targets right before opening sync descriptors, backup & rename.
-    for &(path, _, label) in files {
-        validate_private_write_target(path, label)?;
-    }
-
-    // 6. [R10-NS-L1] Pre-open all distinct target parent directories (plus `backup_parent`) for
-    //    post-rename/rollback fsync BEFORE creating `backup_dir` so an `open_dir_for_sync` error
-    //    can NEVER orphan a backup directory containing a previous audit key on disk.
-    let sync_dirs: Vec<(PathBuf, fs::File)> = {
-        let mut dir_paths: Vec<PathBuf> = Vec::new();
-        for &(path, _, _) in files {
-            let p = match path.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-                _ => PathBuf::from("."),
-            };
-            if !dir_paths.contains(&p) {
-                dir_paths.push(p);
-            }
+    let mut pinned_dirs: Vec<PinnedDir> = Vec::new();
+    let mut pin_dir = |dir_path: &Path, label: &str| -> Result<usize> {
+        #[cfg(test)]
+        if fault == GenerationFault::FailOpenSyncDir {
+            bail!(
+                "injected open_dir_for_sync failure for generation target directory {}",
+                dir_path.display()
+            );
         }
-        let bp = backup_parent.to_path_buf();
-        if !dir_paths.contains(&bp) {
-            dir_paths.push(bp);
+        let dir_file = open_verified_parent_dir_no_acl(dir_path, label)?;
+        let meta = dir_file.metadata().with_context(|| {
+            format!(
+                "failed to fstat pinned parent directory {} for {label}",
+                dir_path.display()
+            )
+        })?;
+        let dev = meta.dev();
+        let ino = meta.ino();
+        if let Some(existing_idx) = pinned_dirs
+            .iter()
+            .position(|d| d.dev == dev && d.ino == ino)
+        {
+            return Ok(existing_idx);
         }
-        let mut opened = Vec::with_capacity(dir_paths.len());
-        for d in dir_paths {
-            #[cfg(test)]
-            if fault == GenerationFault::FailOpenSyncDir {
-                bail!(
-                    "injected open_dir_for_sync failure for generation target directory {}",
-                    d.display()
-                );
-            }
-            let f = open_dir_for_sync(&d, "generation target directory")?;
-            opened.push((d, f));
-        }
-        opened
+        let idx = pinned_dirs.len();
+        pinned_dirs.push(PinnedDir {
+            path: dir_path.to_path_buf(),
+            file: dir_file,
+            dev,
+            ino,
+        });
+        Ok(idx)
     };
 
-    // 7. Snapshot any pre-existing targets into a private 0o700 backup generation directory
-    //    and fsync both the backup dir and `backup_parent` BEFORE modifying any target.
-    let mut existed = Vec::with_capacity(files.len());
+    let mut target_dir_idxs: Vec<usize> = Vec::with_capacity(files.len());
     for &(path, _, label) in files {
-        match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    bail!(
-                        "refusing to replace non-regular or symlink {label} at {}",
-                        path.display()
-                    );
-                }
-                existed.push(true);
+        let target_parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        target_dir_idxs.push(pin_dir(target_parent, label)?);
+    }
+    let backup_parent_dir_idx = pin_dir(backup_parent, "backup generation directory")?;
+    let tx_pin_info: Option<(usize, CString, PathBuf)> = if let Some(ref ctx) = tx_ctx {
+        let tx_parent = ctx
+            .tx_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(backup_parent);
+        let tx_name_os = ctx.tx_path.file_name().ok_or_else(|| {
+            anyhow!(
+                "standalone audit transaction marker path {} has no file name",
+                ctx.tx_path.display()
+            )
+        })?;
+        let c_tx_name = CString::new(tx_name_os.as_bytes()).map_err(|_| {
+            anyhow!(
+                "standalone audit transaction marker file name contains NUL byte: {}",
+                ctx.tx_path.display()
+            )
+        })?;
+        let tx_dir_idx = pin_dir(tx_parent, "standalone audit transaction marker")?;
+        Some((tx_dir_idx, c_tx_name, tx_parent.to_path_buf()))
+    } else {
+        None
+    };
+
+    // 5. [R14-H3] Inspect destination existence strictly through the pinned `parent_dir_file`
+    //    descriptors via `fstatat(AT_SYMLINK_NOFOLLOW)` BEFORE creating backups or `.tx.json`.
+    let mut existed = Vec::with_capacity(files.len());
+    for (idx, &(path, _, label)) in files.iter().enumerate() {
+        let dir_fd = pinned_dirs[target_dir_idxs[idx]].file.as_raw_fd();
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir_fd` is a pinned open dirfd, `dst_names[idx]` is NUL-terminated.
+        let rc = unsafe {
+            libc::fstatat(
+                dir_fd,
+                dst_names[idx].as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                bail!(
+                    "refusing to replace non-regular or symlink {label} at {}",
+                    path.display()
+                );
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => existed.push(false),
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("failed to stat {label} at {}", path.display()));
+            existed.push(true);
+        } else {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                existed.push(false);
+            } else {
+                return Err(err).with_context(|| {
+                    format!("failed to fstatat {label} at {}", path.display())
+                });
             }
         }
     }
 
-    // [R12-NS-L2] RAII cleanup guard for the newly created backup directory: stays ARMED across
-    // snapshotting, previous-file SHA-256 hashing, marker serialization, and marker staging until
-    // `.tx.json` publication (or destination mutation when non-transactional) takes ownership of
-    // the backup directory!
+    // 6. [R12-NS-L2 + R14-H3] Snapshot any pre-existing targets into a private 0o700 backup
+    //    generation directory created directly inside the pinned `backup_parent` descriptor,
+    //    retaining `backup_dir_file` + `backup_dir_name` and computing `prev_sha256` directly!
+    struct PinnedBackupDir {
+        name: String,
+        c_name: CString,
+        path: PathBuf,
+        file: fs::File,
+    }
     struct BackupDirCleanupGuard {
-        backup_dir: Option<PathBuf>,
-        backup_parent: PathBuf,
+        armed: bool,
+        backup_parent_file: fs::File,
+        backup_parent_path: PathBuf,
+        backup_dir_file: fs::File,
+        backup_dir_c_name: CString,
+        file_count: usize,
     }
     impl BackupDirCleanupGuard {
-        fn new(backup_dir: PathBuf, backup_parent: &Path) -> Self {
-            Self {
-                backup_dir: Some(backup_dir),
-                backup_parent: backup_parent.to_path_buf(),
-            }
+        fn new(
+            backup_parent_file: &fs::File,
+            backup_parent_path: &Path,
+            backup_dir_file: &fs::File,
+            backup_dir_c_name: CString,
+            file_count: usize,
+        ) -> Result<Self> {
+            Ok(Self {
+                armed: true,
+                backup_parent_file: backup_parent_file.try_clone()?,
+                backup_parent_path: backup_parent_path.to_path_buf(),
+                backup_dir_file: backup_dir_file.try_clone()?,
+                backup_dir_c_name,
+                file_count,
+            })
         }
         fn disarm(&mut self) {
-            self.backup_dir = None;
+            self.armed = false;
         }
     }
     impl Drop for BackupDirCleanupGuard {
         fn drop(&mut self) {
-            if let Some(ref bdir) = self.backup_dir {
-                let _ = fs::remove_dir_all(bdir);
-                let _ = sync_directory(&self.backup_parent, "output directory (pre-tx backup cleanup)");
+            if self.armed {
+                remove_backup_dir_in_pinned_parent(
+                    &self.backup_parent_file,
+                    &self.backup_parent_path,
+                    &self.backup_dir_file,
+                    &self.backup_dir_c_name,
+                    self.file_count,
+                    "output directory (pre-tx backup cleanup)",
+                );
             }
         }
     }
 
-    let mut backup_dir_opt: Option<PathBuf> = None;
+    let mut backup_dir_opt: Option<PinnedBackupDir> = None;
     let mut backup_guard: Option<BackupDirCleanupGuard> = None;
-    let mut backup_files: Vec<Option<PathBuf>> = vec![None; files.len()];
+    let mut backup_file_names: Vec<Option<(String, CString, PathBuf)>> = vec![None; files.len()];
+    let mut prev_sha256s: Vec<Option<[u8; 32]>> = vec![None; files.len()];
     if existed.iter().any(|&e| e) {
-        let backup_dir = create_private_backup_dir(backup_parent)?;
-        backup_guard = Some(BackupDirCleanupGuard::new(backup_dir.clone(), backup_parent));
+        let (bdir_name, bdir_file, bdir_path) = create_private_backup_dir_in_pinned_parent(
+            &pinned_dirs[backup_parent_dir_idx].file,
+            &pinned_dirs[backup_parent_dir_idx].path,
+        )?;
+        let c_bdir_name = CString::new(bdir_name.as_str())
+            .map_err(|_| anyhow!("backup directory name contains NUL byte"))?;
+        backup_guard = Some(BackupDirCleanupGuard::new(
+            &pinned_dirs[backup_parent_dir_idx].file,
+            &pinned_dirs[backup_parent_dir_idx].path,
+            &bdir_file,
+            c_bdir_name.clone(),
+            files.len(),
+        )?);
         for (idx, &(path, _, label)) in files.iter().enumerate() {
             if !existed[idx] {
                 continue;
             }
-            // [R13-L1] Use fixed safe index-based backup filenames (`bak-0.bin`, `bak-1.bin`,
-            // `bak-2.bin`) instead of embedding destination basenames so valid Unix basenames
-            // containing `\` never fail marker validation!
-            let backup_file = backup_dir.join(format!("bak-{idx}.bin"));
+            // [R13-L1] Fixed safe index-based backup filenames (`bak-0.bin`, `bak-1.bin`, ...).
+            let bak_name_str = format!("bak-{idx}.bin");
+            let c_bak_name = CString::new(bak_name_str.as_str())
+                .map_err(|_| anyhow!("backup file name contains NUL byte"))?;
+            let bak_display = bdir_path.join(&bak_name_str);
             let max_bytes = max_backup_bytes_for_tx_target(idx, label, tx_ctx.as_ref());
-            backup_existing_file(path, &backup_file, max_bytes, label)?;
-            backup_files[idx] = Some(backup_file);
+            let prev_digest = backup_existing_file_in_pinned_dirs(
+                &pinned_dirs[target_dir_idxs[idx]].file,
+                &dst_names[idx],
+                path,
+                &bdir_file,
+                &c_bak_name,
+                &bak_display,
+                max_bytes,
+                label,
+            )?;
+            backup_file_names[idx] = Some((bak_name_str, c_bak_name, bak_display));
+            prev_sha256s[idx] = Some(prev_digest);
         }
-        sync_directory(&backup_dir, "backup generation directory")?;
-        sync_directory(backup_parent, "output directory (pre-commit)")?;
-        backup_dir_opt = Some(backup_dir);
+        sync_dir_file(&bdir_file, &bdir_path, "backup generation directory")?;
+        sync_dir_file(
+            &pinned_dirs[backup_parent_dir_idx].file,
+            &pinned_dirs[backup_parent_dir_idx].path,
+            "output directory (pre-commit)",
+        )?;
+        backup_dir_opt = Some(PinnedBackupDir {
+            name: bdir_name,
+            c_name: c_bdir_name,
+            path: bdir_path,
+            file: bdir_file,
+        });
     }
 
-    // 7.5. [R11-NS-M8 + R12-NS-M4 + R12-NS-M6 + R12-NS-M7 + R12-NS-L2] For transactional
-    //      rotations, write and durably fsync `.{enc_name}.tx.json` (plus its parent directory)
-    //      via `commit_detailed` BEFORE mutating any destination:
-    //      - Keeps `backup_guard` ARMED across previous-file hashing and marker staging so an
-    //        oversized existing file or staging error NEVER leaks `backup_dir`.
-    //      - On `PostRenameSyncErr` (indeterminate durability), DISARMS `backup_guard` so the
-    //        backup directory is RETAINED while `.tx.json` is visible on disk!
-    //      - Encodes all Unix paths losslessly in hex (`*_path_hex`) and includes optional
-    //        `summary` target metadata for 3-file bundle compatibility transactions!
+    // 7. [R14-M3] Pre-choose CSPRNG staging temp filenames UPFRONT, and for transactional
+    //    rotations publish & durably sync `.{enc_name}.tx.json` (recording exact pre-chosen
+    //    staging filenames + expected SHA-256 digests + backup metadata) FIRST — BEFORE creating
+    //    or writing ANY named staging file (especially plaintext `audit.key`) on disk! That way,
+    //    a crash (`SIGKILL`) at ANY instant after key bytes hit disk is ALWAYS discovered and
+    //    cleaned up by `recover_stale_standalone_audit_tx`!
+    let mut planned_tmp_names: Vec<String> = Vec::with_capacity(files.len());
+    for &(path, _, label) in files {
+        let fname = path.file_name().ok_or_else(|| {
+            anyhow!(
+                "refusing to stage {label} for path without a file name: {}",
+                path.display()
+            )
+        })?;
+        planned_tmp_names.push(generate_staged_tmp_name(fname, label)?);
+    }
+
     let mut tx_marker_written = false;
-    if let Some(ref ctx) = tx_ctx {
+    if let (Some(ctx), Some((tx_dir_idx, c_tx_name, tx_parent_path))) =
+        (tx_ctx.as_ref(), tx_pin_info.as_ref())
+    {
         let (enc_target, enc_data, _) = files[ctx.enc_idx];
         let (key_target, key_data, _) = files[ctx.key_idx];
         let canon_path = |target: &Path| -> Result<PathBuf> {
@@ -10812,24 +12320,8 @@ fn commit_generation_files_atomic_with_tx(
         };
         let canon_enc = canon_path(enc_target)?;
         let canon_key = canon_path(key_target)?;
-        let prev_enc_sha256 = if let Some(ref bfile) = backup_files[ctx.enc_idx] {
-            Some(hex::encode(sha256_regular_file_nofollow(
-                bfile,
-                MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES,
-                "backup encrypted audit archive",
-            )?))
-        } else {
-            None
-        };
-        let prev_key_sha256 = if let Some(ref bfile) = backup_files[ctx.key_idx] {
-            Some(hex::encode(sha256_regular_file_nofollow(
-                bfile,
-                MAX_AUDIT_KEY_FILE_BYTES,
-                "backup audit archive key",
-            )?))
-        } else {
-            None
-        };
+        let prev_enc_sha256 = prev_sha256s[ctx.enc_idx].map(hex::encode);
+        let prev_key_sha256 = prev_sha256s[ctx.key_idx].map(hex::encode);
         let (
             summary_path_display,
             summary_path_hex,
@@ -10840,20 +12332,8 @@ fn commit_generation_files_atomic_with_tx(
         ) = if let Some(sidx) = ctx.summary_idx {
             let (sum_target, sum_data, _) = files[sidx];
             let canon_sum = canon_path(sum_target)?;
-            let prev_sum = if let Some(ref bfile) = backup_files[sidx] {
-                Some(hex::encode(sha256_regular_file_nofollow(
-                    bfile,
-                    MAX_GEN_SUMMARY_FILE_BYTES,
-                    "backup summary receipt",
-                )?))
-            } else {
-                None
-            };
-            let bname = backup_files[sidx]
-                .as_ref()
-                .and_then(|f| f.file_name())
-                .and_then(|n| n.to_str())
-                .map(str::to_owned);
+            let prev_sum = prev_sha256s[sidx].map(hex::encode);
+            let bname = backup_file_names[sidx].as_ref().map(|(n, _, _)| n.clone());
             (
                 Some(canon_sum.to_string_lossy().into_owned()),
                 Some(encode_path_bytes_hex(&canon_sum)),
@@ -10881,37 +12361,20 @@ fn commit_generation_files_atomic_with_tx(
             had_prev_summary,
             backup_summary_file,
             prev_summary_sha256,
-            backup_dir_name: backup_dir_opt
+            backup_dir_name: backup_dir_opt.as_ref().map(|d| d.name.clone()),
+            backup_enc_file: backup_file_names[ctx.enc_idx]
                 .as_ref()
-                .and_then(|d| d.file_name())
-                .and_then(|n| n.to_str())
-                .map(str::to_owned),
-            backup_enc_file: backup_files[ctx.enc_idx]
+                .map(|(n, _, _)| n.clone()),
+            backup_key_file: backup_file_names[ctx.key_idx]
                 .as_ref()
-                .and_then(|f| f.file_name())
-                .and_then(|n| n.to_str())
-                .map(str::to_owned),
-            backup_key_file: backup_files[ctx.key_idx]
-                .as_ref()
-                .and_then(|f| f.file_name())
-                .and_then(|n| n.to_str())
-                .map(str::to_owned),
+                .map(|(n, _, _)| n.clone()),
             prev_enc_sha256,
             prev_key_sha256,
-            staged_enc_file: staged[ctx.enc_idx]
-                .as_ref()
-                .and_then(|s| s.staged_file_name())
-                .map(str::to_owned),
-            staged_key_file: staged[ctx.key_idx]
-                .as_ref()
-                .and_then(|s| s.staged_file_name())
-                .map(str::to_owned),
-            staged_summary_file: ctx.summary_idx.and_then(|sidx| {
-                staged[sidx]
-                    .as_ref()
-                    .and_then(|s| s.staged_file_name())
-                    .map(str::to_owned)
-            }),
+            staged_enc_file: Some(planned_tmp_names[ctx.enc_idx].clone()),
+            staged_key_file: Some(planned_tmp_names[ctx.key_idx].clone()),
+            staged_summary_file: ctx
+                .summary_idx
+                .map(|sidx| planned_tmp_names[sidx].clone()),
         };
         let marker_bytes = serde_json::to_vec_pretty(&marker)
             .context("serialize standalone audit transaction marker JSON")?;
@@ -10921,8 +12384,15 @@ fn commit_generation_files_atomic_with_tx(
                 marker_bytes.len()
             );
         }
-        let staged_tx = stage_private_temp_file(
-            ctx.tx_path,
+        let tx_tmp_name = generate_staged_tmp_name(
+            ctx.tx_path.file_name().unwrap_or_default(),
+            "standalone audit transaction marker",
+        )?;
+        let staged_tx = stage_private_temp_file_in_pinned_dir(
+            &pinned_dirs[*tx_dir_idx].file,
+            tx_parent_path,
+            c_tx_name.clone(),
+            tx_tmp_name,
             &marker_bytes,
             "standalone audit transaction marker",
         )?;
@@ -10958,37 +12428,108 @@ fn commit_generation_files_atomic_with_tx(
             }
         }
 
-        // [R12-NS-M3] Verify NO publication target aliases the freshly published `.tx.json` inode
-        // (defeating initially-absent APFS Unicode normalization aliases before any target is written).
-        if let Err(alias_err) = ensure_targets_do_not_alias_existing_sidecar(
-            files,
-            ctx.tx_path,
-            "standalone audit transaction marker",
-        ) {
-            let tx_parent = ctx
-                .tx_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(backup_parent);
-            if fs::remove_file(ctx.tx_path).is_ok()
-                && sync_directory(tx_parent, "standalone audit transaction marker parent").is_ok()
-                && let Some(ref backup_dir) = backup_dir_opt
-            {
-                let _ = fs::remove_dir_all(backup_dir);
-                let _ = sync_directory(backup_parent, "output directory (tx alias cleanup)");
+        // [R12-NS-M3 + R14-H3] Verify via pinned descriptors that NO publication target aliases
+        // the freshly published `.tx.json` inode (defeating initially-absent APFS Unicode
+        // normalization aliases before ANY staging file or target is written).
+        let mut tx_st: libc::stat = unsafe { std::mem::zeroed() };
+        let tx_stat_rc = unsafe {
+            libc::fstatat(
+                pinned_dirs[*tx_dir_idx].file.as_raw_fd(),
+                c_tx_name.as_ptr(),
+                &mut tx_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        let alias_err: Option<anyhow::Error> = if tx_stat_rc != 0 {
+            Some(anyhow!(io::Error::last_os_error()).context(format!(
+                "failed to fstatat standalone audit transaction marker {}",
+                ctx.tx_path.display()
+            )))
+        } else {
+            let tx_inode = (tx_st.st_dev as u64, tx_st.st_ino as u64);
+            let mut found_alias = None;
+            for (idx, &(target_path, _, target_label)) in files.iter().enumerate() {
+                let mut t_st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe {
+                    libc::fstatat(
+                        pinned_dirs[target_dir_idxs[idx]].file.as_raw_fd(),
+                        dst_names[idx].as_ptr(),
+                        &mut t_st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } == 0
+                    && (t_st.st_dev as u64, t_st.st_ino as u64) == tx_inode
+                {
+                    found_alias = Some(anyhow!(
+                        "{target_label} path {} aliases internal standalone audit transaction marker {} (same filesystem inode {:?})",
+                        target_path.display(),
+                        ctx.tx_path.display(),
+                        tx_inode
+                    ));
+                    break;
+                }
             }
-            return Err(alias_err);
+            found_alias
+        };
+        if let Some(err) = alias_err {
+            if unsafe {
+                libc::unlinkat(
+                    pinned_dirs[*tx_dir_idx].file.as_raw_fd(),
+                    c_tx_name.as_ptr(),
+                    0,
+                )
+            } == 0
+                && sync_dir_file(
+                    &pinned_dirs[*tx_dir_idx].file,
+                    tx_parent_path,
+                    "standalone audit transaction marker parent",
+                )
+                .is_ok()
+                && let Some(ref bdir) = backup_dir_opt
+            {
+                remove_backup_dir_in_pinned_parent(
+                    &pinned_dirs[backup_parent_dir_idx].file,
+                    &pinned_dirs[backup_parent_dir_idx].path,
+                    &bdir.file,
+                    &bdir.c_name,
+                    files.len(),
+                    "output directory (tx alias cleanup)",
+                );
+            }
+            return Err(err);
         }
     } else if let Some(ref mut g) = backup_guard {
         // Non-transactional commit now takes ownership of the backup directory across step 8/9.
         g.disarm();
     }
 
-    // 8. Install all staged files into place (exclusive no-replace for initially absent targets to
-    //    catch APFS Unicode normalization collisions; atomic rename for pre-existing backed-up
-    //    targets) and fsync all parent directories.
+    // 8. [R14-H3 + R14-M3] Stage all files using their pre-chosen marker-recorded names directly
+    //    inside the pinned parent descriptors, install all staged files into place (exclusive
+    //    no-replace for initially absent targets; atomic `renameat` for pre-existing backed-up
+    //    targets), and fsync ALL pinned parent directories via the EXACT SAME descriptors!
+    let mut staged: Vec<Option<StagedPrivateFile>> = (0..files.len()).map(|_| None).collect();
     let mut renamed = vec![false; files.len()];
     let commit_res: Result<()> = (|| {
+        for (idx, &(_target, data, label)) in files.iter().enumerate() {
+            let dir_idx = target_dir_idxs[idx];
+            let st_file = stage_private_temp_file_in_pinned_dir(
+                &pinned_dirs[dir_idx].file,
+                &pinned_dirs[dir_idx].path,
+                dst_names[idx].clone(),
+                planned_tmp_names[idx].clone(),
+                data,
+                label,
+            )?;
+            staged[idx] = Some(st_file);
+
+            #[cfg(test)]
+            if fault == GenerationFault::SimulateSigkillAfterStageIndex(idx) {
+                return Err(anyhow!(
+                    "simulated SIGKILL after staging {label} (index {idx}) before any rename"
+                ));
+            }
+        }
+
         for (idx, &(target, _, label)) in files.iter().enumerate() {
             #[cfg(test)]
             if let GenerationFault::FailBeforeRenameIndexAndTargetBecomesDir(fail_idx, dir_idx) =
@@ -11048,24 +12589,29 @@ fn commit_generation_files_atomic_with_tx(
             bail!("injected post-rename directory fsync failure");
         }
 
-        for (dir_path, dir_file) in &sync_dirs {
-            sync_dir_file(dir_file, dir_path, "generation target directory")?;
+        for pinned in &pinned_dirs {
+            sync_dir_file(&pinned.file, &pinned.path, "generation target directory")?;
         }
         Ok(())
     })();
 
-    // [R11-NS-M8 + R13-M7] Test-only crash simulation: return immediately without in-process
-    // rollback or tx-marker cleanup so recovery and direct-reader fail-closed paths can be tested.
-    // `SimulateSigkillAfterRenameIndex` additionally disarms `StagedPrivateFile::Drop` so remaining
-    // uncommitted staging temp files remain on disk just like a real `SIGKILL`!
+    // [R11-NS-M8 + R13-M7 + R14-M3] Test-only crash simulation: return immediately without
+    // in-process rollback or tx-marker cleanup so recovery and direct-reader fail-closed paths can
+    // be tested. `SimulateSigkillAfterStageIndex` / `SimulateSigkillAfterRenameIndex` disarm
+    // `StagedPrivateFile::Drop` so remaining staged files stay on disk just like a real `SIGKILL`!
     #[cfg(test)]
     if matches!(
         fault,
         GenerationFault::SimulateCrashAfterRenameIndex(_)
             | GenerationFault::SimulateSigkillAfterRenameIndex(_)
+            | GenerationFault::SimulateSigkillAfterStageIndex(_)
     ) && let Err(crash_err) = commit_res
     {
-        if matches!(fault, GenerationFault::SimulateSigkillAfterRenameIndex(_)) {
+        if matches!(
+            fault,
+            GenerationFault::SimulateSigkillAfterRenameIndex(_)
+                | GenerationFault::SimulateSigkillAfterStageIndex(_)
+        ) {
             for maybe_st in &mut staged {
                 if let Some(st) = maybe_st.as_mut() {
                     st.disarm_drop_for_sigkill_test();
@@ -11081,27 +12627,42 @@ fn commit_generation_files_atomic_with_tx(
         bail!("simulated crash after durable commit before unlinking transaction marker");
     }
 
-    // 9. On ANY rename or fsync error, roll back all renamed targets from the backup generation.
-    //    [R7-N-M5 + R9-NS-M6] Attempt removal of newly installed targets directly (accepting ONLY
-    //    `NotFound` as already removed — never skipping removal on a metadata error), NEVER discard
-    //    the backup directory or tx marker while ANY rollback error occurred, and propagate
-    //    collected rollback errors regardless of whether a backup directory exists.
+    // 9. On ANY staging, rename, or fsync error, roll back all installed targets strictly through
+    //    the pinned descriptors, unlink uncommitted staged files, and fsync all pinned dirs!
     if let Err(commit_err) = commit_res {
         let mut rollback_errors: Vec<String> = Vec::new();
         for (idx, &(target, _, label)) in files.iter().enumerate() {
             if !renamed[idx] {
                 continue;
             }
-            if let Some(ref backup_file) = backup_files[idx] {
+            if let (Some(bdir), Some((_, c_bak_name, bak_display))) =
+                (backup_dir_opt.as_ref(), backup_file_names[idx].as_ref())
+            {
                 let max_bytes = max_backup_bytes_for_tx_target(idx, label, tx_ctx.as_ref());
-                if let Err(re) = restore_from_backup(backup_file, target, max_bytes, label) {
+                if let Err(re) = restore_from_backup_in_pinned_dirs(
+                    &bdir.file,
+                    c_bak_name,
+                    bak_display,
+                    &pinned_dirs[target_dir_idxs[idx]].file,
+                    &dst_names[idx],
+                    target,
+                    max_bytes,
+                    label,
+                ) {
                     rollback_errors.push(format!("{label} ({}): {re:#}", target.display()));
                 }
             } else {
-                match fs::remove_file(target) {
-                    Ok(()) => {}
-                    Err(re) if re.kind() == io::ErrorKind::NotFound => {}
-                    Err(re) => {
+                // SAFETY: pinned target dirfd is open and `dst_names[idx]` is NUL-terminated.
+                let rc = unsafe {
+                    libc::unlinkat(
+                        pinned_dirs[target_dir_idxs[idx]].file.as_raw_fd(),
+                        dst_names[idx].as_ptr(),
+                        0,
+                    )
+                };
+                if rc != 0 {
+                    let re = io::Error::last_os_error();
+                    if re.raw_os_error() != Some(libc::ENOENT) {
                         rollback_errors.push(format!(
                             "remove newly created {label} ({}): {re}",
                             target.display()
@@ -11110,6 +12671,10 @@ fn commit_generation_files_atomic_with_tx(
                 }
             }
         }
+        // Drop remaining uncommitted staged temp files (unlinking via their pinned parent dirfds)
+        // BEFORE syncing `&pinned_dirs` so those unlinks are also durably flushed!
+        drop(staged);
+
         #[cfg(test)]
         if matches!(
             fault,
@@ -11131,24 +12696,25 @@ fn commit_generation_files_atomic_with_tx(
                 backup_parent.display()
             ));
         }
-        for (dir_path, dir_file) in &sync_dirs {
-            if let Err(re) = sync_dir_file(dir_file, dir_path, "generation rollback directory") {
+        for pinned in &pinned_dirs {
+            if let Err(re) =
+                sync_dir_file(&pinned.file, &pinned.path, "generation rollback directory")
+            {
                 rollback_errors.push(format!(
                     "fsync rollback directory {}: {re:#}",
-                    dir_path.display()
+                    pinned.path.display()
                 ));
             }
         }
-        drop(staged);
 
         if !rollback_errors.is_empty() {
-            if let Some(ref backup_dir) = backup_dir_opt {
+            if let Some(ref bdir) = backup_dir_opt {
                 return Err(commit_err).with_context(|| {
                     format!(
                         "atomic generation commit failed and rollback reported errors ({}); \
                          intact previous generation preserved in {}",
                         rollback_errors.join("; "),
-                        backup_dir.display()
+                        bdir.path.display()
                     )
                 });
             }
@@ -11160,17 +12726,12 @@ fn commit_generation_files_atomic_with_tx(
             });
         }
 
-        // [R12-NS-M4] Rollback durably restored previous state -> ONLY remove backup directory
-        // AFTER `unlink(.tx.json)` AND `fsync(tx_parent)` BOTH succeed durably! If either fails,
-        // preserve the backup directory and propagate the failure.
+        // [R12-NS-M4 + R14-H3] Rollback durably restored previous state -> ONLY remove backup
+        // directory AFTER `unlinkat(.tx.json)` AND `sync_dir_file(pinned_tx_parent)` BOTH succeed!
         if tx_marker_written
-            && let Some(ref ctx) = tx_ctx
+            && let (Some(ctx), Some((tx_dir_idx, c_tx_name, tx_parent_path))) =
+                (tx_ctx.as_ref(), tx_pin_info.as_ref())
         {
-            let tx_parent = ctx
-                .tx_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(backup_parent);
             let unlink_res: Result<()> = {
                 #[cfg(test)]
                 if matches!(fault, GenerationFault::FailTxUnlinkOnRollback(_)) {
@@ -11179,27 +12740,53 @@ fn commit_generation_files_atomic_with_tx(
                         ctx.tx_path.display()
                     ))
                 } else {
-                    match fs::remove_file(ctx.tx_path) {
-                        Ok(()) => Ok(()),
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                        Err(e) => Err(e).with_context(|| {
-                            format!(
-                                "failed to remove standalone audit transaction marker {} after rollback",
-                                ctx.tx_path.display()
-                            )
-                        }),
+                    let rc = unsafe {
+                        libc::unlinkat(
+                            pinned_dirs[*tx_dir_idx].file.as_raw_fd(),
+                            c_tx_name.as_ptr(),
+                            0,
+                        )
+                    };
+                    if rc == 0 {
+                        Ok(())
+                    } else {
+                        let e = io::Error::last_os_error();
+                        if e.raw_os_error() == Some(libc::ENOENT) {
+                            Ok(())
+                        } else {
+                            Err(e).with_context(|| {
+                                format!(
+                                    "failed to remove standalone audit transaction marker {} after rollback",
+                                    ctx.tx_path.display()
+                                )
+                            })
+                        }
                     }
                 }
                 #[cfg(not(test))]
-                match fs::remove_file(ctx.tx_path) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                    Err(e) => Err(e).with_context(|| {
-                        format!(
-                            "failed to remove standalone audit transaction marker {} after rollback",
-                            ctx.tx_path.display()
+                {
+                    let rc = unsafe {
+                        libc::unlinkat(
+                            pinned_dirs[*tx_dir_idx].file.as_raw_fd(),
+                            c_tx_name.as_ptr(),
+                            0,
                         )
-                    }),
+                    };
+                    if rc == 0 {
+                        Ok(())
+                    } else {
+                        let e = io::Error::last_os_error();
+                        if e.raw_os_error() == Some(libc::ENOENT) {
+                            Ok(())
+                        } else {
+                            Err(e).with_context(|| {
+                                format!(
+                                    "failed to remove standalone audit transaction marker {} after rollback",
+                                    ctx.tx_path.display()
+                                )
+                            })
+                        }
+                    }
                 }
             };
             if let Err(marker_err) = unlink_res {
@@ -11214,13 +12801,21 @@ fn commit_generation_files_atomic_with_tx(
                 if matches!(fault, GenerationFault::FailTxUnlinkSyncOnRollback(_)) {
                     Err(anyhow!(
                         "injected transaction marker parent fsync failure on rollback for {}",
-                        tx_parent.display()
+                        tx_parent_path.display()
                     ))
                 } else {
-                    sync_directory(tx_parent, "standalone audit transaction marker parent")
+                    sync_dir_file(
+                        &pinned_dirs[*tx_dir_idx].file,
+                        tx_parent_path,
+                        "standalone audit transaction marker parent",
+                    )
                 }
                 #[cfg(not(test))]
-                sync_directory(tx_parent, "standalone audit transaction marker parent")
+                sync_dir_file(
+                    &pinned_dirs[*tx_dir_idx].file,
+                    tx_parent_path,
+                    "standalone audit transaction marker parent",
+                )
             };
             if let Err(sync_err) = sync_res {
                 return Err(commit_err).with_context(|| {
@@ -11230,41 +12825,64 @@ fn commit_generation_files_atomic_with_tx(
                 });
             }
         }
-        if let Some(ref backup_dir) = backup_dir_opt {
-            let _ = fs::remove_dir_all(backup_dir);
-            let _ = sync_directory(backup_parent, "output directory (post-rollback)");
+        if let Some(ref bdir) = backup_dir_opt {
+            remove_backup_dir_in_pinned_parent(
+                &pinned_dirs[backup_parent_dir_idx].file,
+                &pinned_dirs[backup_parent_dir_idx].path,
+                &bdir.file,
+                &bdir.c_name,
+                files.len(),
+                "output directory (post-rollback)",
+            );
         }
         return Err(commit_err);
     }
 
-    // 10. [R12-NS-M4] ONLY AFTER all renames AND directory fsyncs succeed, remove the transaction
-    //     marker AND durably fsync its parent directory; ONLY THEN clean up the backup directory!
+    // 10. [R12-NS-M4 + R14-H3] ONLY AFTER all renames AND pinned directory fsyncs succeed,
+    //     unlink `.tx.json` through its pinned parent descriptor AND durably fsync that pinned
+    //     parent descriptor; ONLY THEN clean up the backup directory through its pinned parent!
     if tx_marker_written
-        && let Some(ref ctx) = tx_ctx
+        && let (Some(ctx), Some((tx_dir_idx, c_tx_name, tx_parent_path))) =
+            (tx_ctx.as_ref(), tx_pin_info.as_ref())
     {
-        fs::remove_file(ctx.tx_path).with_context(|| {
-            format!(
-                "failed to remove completed standalone audit transaction marker {}",
-                ctx.tx_path.display()
+        let rc = unsafe {
+            libc::unlinkat(
+                pinned_dirs[*tx_dir_idx].file.as_raw_fd(),
+                c_tx_name.as_ptr(),
+                0,
             )
-        })?;
-        let tx_parent = ctx
-            .tx_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(backup_parent);
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to remove completed standalone audit transaction marker {}",
+                    ctx.tx_path.display()
+                )
+            });
+        }
         #[cfg(test)]
         if fault == GenerationFault::FailTxUnlinkSyncOnCommit {
             bail!(
                 "injected transaction marker parent fsync failure after commit for {} (preserving backup directory)",
-                tx_parent.display()
+                tx_parent_path.display()
             );
         }
-        sync_directory(tx_parent, "standalone audit transaction marker parent")?;
+        sync_dir_file(
+            &pinned_dirs[*tx_dir_idx].file,
+            tx_parent_path,
+            "standalone audit transaction marker parent",
+        )?;
     }
-    if let Some(ref backup_dir) = backup_dir_opt {
-        let _ = fs::remove_dir_all(backup_dir);
-        let _ = sync_directory(backup_parent, "output directory (post-cleanup)");
+    if let Some(ref bdir) = backup_dir_opt {
+        remove_backup_dir_in_pinned_parent(
+            &pinned_dirs[backup_parent_dir_idx].file,
+            &pinned_dirs[backup_parent_dir_idx].path,
+            &bdir.file,
+            &bdir.c_name,
+            files.len(),
+            "output directory (post-cleanup)",
+        );
     }
 
     Ok(())
@@ -18337,6 +19955,460 @@ pub(crate) mod tests {
             write_encrypted_audit_files(&make_arch(42), &enc_path, &key_path)
                 .expect("recovery for backslash basename MUST succeed");
             assert!(!tx_path.exists());
+        }
+    }
+
+    #[test]
+    fn test_r14_h3_m1_m2_m3_m8_l1_summary_hardening_and_mount_allowlists() {
+        let make_arch = |conn_id: u64| LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            conn_id,
+            host: "api.anthropic.com".to_string(),
+            turns: vec![],
+        };
+
+        // --------------------------------------------------------------------
+        // 1. [R14] Hardened macOS & Linux mount-permission classifiers.
+        // --------------------------------------------------------------------
+        {
+            const MNT_LOCAL: u32 = 0x0000_1000;
+            const MNT_IGNORE_OWNERSHIP: u32 = 0x0020_0000;
+            for ok_fs in ["apfs", "APFS", "hfs", "ufs", "tmpfs", "zfs"] {
+                assert!(macos_mount_enforces_posix_permissions(MNT_LOCAL, ok_fs).is_ok());
+                assert!(macos_mount_enforces_posix_permissions(0, ok_fs).is_err());
+                assert!(
+                    macos_mount_enforces_posix_permissions(MNT_LOCAL | MNT_IGNORE_OWNERSHIP, ok_fs)
+                        .is_err()
+                );
+            }
+            for bad_fs in [
+                "msdos", "exfat", "ntfs", "smbfs", "nfs", "afpfs", "webdav", "fuse", "macfuse",
+                "osxfuse", "lifs", "devfs", "",
+            ] {
+                assert!(macos_mount_enforces_posix_permissions(MNT_LOCAL, bad_fs).is_err());
+            }
+
+            for ok_magic in [
+                0x0000_EF53i64,
+                0x0102_1994i64,
+                0x5846_5342i64,
+                0x9123_683Eu32 as i64,
+                (0x9123_683Eu32 as i32) as i64,
+                0x794C_7630i64,
+                0x2FC1_2FC1i64,
+                0xF2F5_2010u32 as i64,
+                (0xF2F5_2010u32 as i32) as i64,
+                0x8584_58F6u32 as i64,
+                (0x8584_58F6u32 as i32) as i64,
+                0xCA45_1A4Eu32 as i64,
+                (0xCA45_1A4Eu32 as i32) as i64,
+                0x0000_F15Fi64,
+                0x3153_464Ai64,
+                0x5265_4973i64,
+            ] {
+                assert!(linux_fs_type_is_trusted_local_posix(ok_magic));
+            }
+            for bad_magic in [
+                0x6573_5546i64,                  // FUSE / SSHFS
+                0x0000_6969i64,                  // NFS
+                0x0000_517Bi64,                  // SMB
+                0xFF53_4D42u32 as i64,           // CIFS
+                (0xFF53_4D42u32 as i32) as i64,  // CIFS sign-extended
+                (0xFE53_4D42u32 as i32) as i64,  // SMB2 sign-extended
+                0x0000_4D44i64,                  // VFAT / MSDOS
+                0x2011_BAB0i64,                  // exFAT
+                0x5346_544Ei64,                  // NTFS
+                0x7366_746Ei64,                  // NTFS3
+                0x0102_1997i64,                  // 9p
+                0x0001_0000_0000_EF53u64 as i64, // upper-bit spoof
+            ] {
+                assert!(!linux_fs_type_is_trusted_local_posix(bad_magic));
+            }
+
+            // Linux ancestor POSIX ACL parser: read-only non-owner ACE passes, write ACE fails,
+            // malformed payload fails closed.
+            let build_acl = |entries: &[(u16, u16)]| {
+                let mut out = Vec::new();
+                out.extend_from_slice(&2u32.to_le_bytes());
+                for &(tag, perm) in entries {
+                    out.extend_from_slice(&tag.to_le_bytes());
+                    out.extend_from_slice(&perm.to_le_bytes());
+                    out.extend_from_slice(&u32::MAX.to_le_bytes());
+                }
+                out
+            };
+            assert!(linux_posix_acl_grants_non_owner_write(b"bad"));
+            assert!(!linux_posix_acl_grants_non_owner_write(&build_acl(&[
+                (0x01, 0x07), // ACL_USER_OBJ rwx
+                (0x04, 0x05), // ACL_GROUP_OBJ r-x
+                (0x10, 0x05), // ACL_MASK r-x
+                (0x20, 0x05), // ACL_OTHER r-x
+            ])));
+            assert!(linux_posix_acl_grants_non_owner_write(&build_acl(&[
+                (0x01, 0x07), // ACL_USER_OBJ rwx
+                (0x02, 0x06), // ACL_USER rw-
+                (0x10, 0x06), // ACL_MASK rw-
+            ])));
+        }
+
+        // --------------------------------------------------------------------
+        // 2. [R14-H3] Root-anchored trusted ancestor walk in
+        //    `open_verified_parent_dir_no_acl`: rejects group/world-writable
+        //    non-sticky ancestors even when the final parent is 0o700, and
+        //    accepts sticky / owner-only ancestors; rejects symlink loops!
+        // --------------------------------------------------------------------
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let dir = TestTempDir::new("r14-h3-ancestor-walk");
+            let replaceable_ancestor = dir.path().join("replaceable-ancestor");
+            let private_child = replaceable_ancestor.join("private-child");
+            fs::create_dir(&replaceable_ancestor).unwrap();
+            fs::create_dir(&private_child).unwrap();
+            fs::set_permissions(&private_child, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&replaceable_ancestor, fs::Permissions::from_mode(0o775)).unwrap();
+
+            let err = open_verified_parent_dir_no_acl(&private_child, "audit key")
+                .expect_err("non-sticky group-writable strict ancestor MUST be rejected");
+            assert!(
+                format!("{err:#}").contains("ancestor directory"),
+                "unexpected error: {err:#}"
+            );
+            assert!(
+                write_private_file_atomic(&private_child.join("k.key"), b"secret").is_err(),
+                "private write under replaceable ancestor MUST fail closed"
+            );
+
+            // Setting sticky bit (0o1775) protects ancestor against untrusted rename/replacement.
+            fs::set_permissions(&replaceable_ancestor, fs::Permissions::from_mode(0o1775)).unwrap();
+            open_verified_parent_dir_no_acl(&private_child, "audit key")
+                .expect("sticky ancestor + 0o700 parent MUST pass ancestor walk");
+            fs::set_permissions(&replaceable_ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+
+            // Symlink cycle in parent path fails closed cleanly.
+            let loop_a = dir.path().join("loop_a");
+            let loop_b = dir.path().join("loop_b");
+            std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+            std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+            let err_loop = open_verified_parent_dir_no_acl(&loop_a, "audit key")
+                .expect_err("symlink loop in parent path MUST fail closed");
+            assert!(
+                format!("{err_loop:#}").contains("too many symlinks"),
+                "unexpected loop error: {err_loop:#}"
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // 3. [R14-M1] Recovery binds to recorded parent + directory entry,
+        //    rejecting distinct hard-link names even when sharing `(dev, ino)`!
+        // --------------------------------------------------------------------
+        #[cfg(unix)]
+        {
+            let dir = TestTempDir::new("r14-m1-hardlink-recovery-binding");
+            let enc_path = dir.path().join("m1.audit.enc");
+            let key_path = dir.path().join("m1.audit.key");
+            let evil_key_hardlink = dir.path().join("evil-hardlink.audit.key");
+            let tx_path = standalone_audit_tx_path(&enc_path).unwrap();
+
+            write_encrypted_audit_files(&make_arch(50), &enc_path, &key_path).unwrap();
+            assert!(
+                write_encrypted_audit_files_inner(
+                    &make_arch(51),
+                    &enc_path,
+                    &key_path,
+                    GenerationFault::SimulateCrashAfterRenameIndex(0),
+                )
+                .is_err()
+            );
+            assert!(tx_path.is_file());
+
+            // Create a hard link to `key_path` under a DIFFERENT directory-entry name.
+            fs::hard_link(&key_path, &evil_key_hardlink).unwrap();
+            assert!(
+                paths_refer_to_same_target(&key_path, &evil_key_hardlink).unwrap(),
+                "paths_refer_to_same_target matches hard links by inode"
+            );
+            assert!(
+                !paths_refer_to_same_dir_entry(&key_path, &evil_key_hardlink).unwrap(),
+                "paths_refer_to_same_dir_entry MUST reject distinct hard-link names"
+            );
+
+            let err = recover_stale_standalone_audit_tx(
+                &tx_path,
+                dir.path(),
+                &enc_path,
+                &evil_key_hardlink,
+                None,
+            )
+            .expect_err("recovery MUST reject a different hard-link name for the recorded key");
+            assert!(
+                format!("{err:#}").contains("different targets"),
+                "unexpected error: {err:#}"
+            );
+            assert!(
+                tx_path.is_file(),
+                "rejected hard-link recovery MUST leave .tx.json intact"
+            );
+
+            // Real target names still recover cleanly!
+            recover_stale_standalone_audit_tx(&tx_path, dir.path(), &enc_path, &key_path, None)
+                .expect("recovery with exact recorded target names must succeed");
+            assert!(!tx_path.exists());
+
+            // Also verify 3-file bundle recovery rejects a hard-linked summary alias!
+            let sum_path = dir.path().join("m1-bundle.summary.receipt.json");
+            let b_enc = dir.path().join("m1-bundle.audit.enc");
+            let b_key = dir.path().join("m1-bundle.audit.key");
+            let evil_sum_hardlink = dir.path().join("evil-hardlink.summary.receipt.json");
+            let b_tx = standalone_audit_tx_path(&b_enc).unwrap();
+            let valid_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+            persist_summary_and_audit_bundle_atomic(
+                dir.path(),
+                &sum_path,
+                &b_enc,
+                &b_key,
+                b"v1-sum",
+                b"v1-enc",
+                valid_key,
+            )
+            .unwrap();
+            assert!(
+                commit_generation_files_atomic_with_tx(
+                    dir.path(),
+                    &[
+                        (&b_enc, b"v2-enc", "encrypted audit archive"),
+                        (&b_key, valid_key, "audit archive key"),
+                        (&sum_path, b"v2-sum", "summary receipt"),
+                    ],
+                    Some(StandaloneTxContext {
+                        tx_path: &b_tx,
+                        enc_idx: 0,
+                        key_idx: 1,
+                        summary_idx: Some(2),
+                    }),
+                    GenerationFault::SimulateCrashAfterRenameIndex(0),
+                )
+                .is_err()
+            );
+            fs::hard_link(&sum_path, &evil_sum_hardlink).unwrap();
+            let err_sum = recover_stale_standalone_audit_tx(
+                &b_tx,
+                dir.path(),
+                &b_enc,
+                &b_key,
+                Some(&evil_sum_hardlink),
+            )
+            .expect_err("3-file recovery MUST reject distinct hard-link summary name");
+            assert!(
+                format!("{err_sum:#}").contains("different summary target"),
+                "unexpected summary hard-link error: {err_sum:#}"
+            );
+            assert!(b_tx.is_file());
+            recover_stale_standalone_audit_tx(&b_tx, dir.path(), &b_enc, &b_key, Some(&sum_path))
+                .expect("3-file recovery with exact summary name must succeed");
+            assert!(!b_tx.exists());
+        }
+
+        // --------------------------------------------------------------------
+        // 4. [R14-M2] Committed recovery removes a verified staging hard link
+        //    sharing the live destination inode (`nlink == 2`, crash between
+        //    `linkat` and `unlinkat`) BEFORE retiring `.tx.json`!
+        // --------------------------------------------------------------------
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+
+            let dir = TestTempDir::new("r14-m2-committed-hardlink-staging-cleanup");
+            let enc_path = dir.path().join("m2.audit.enc");
+            let key_path = dir.path().join("m2.audit.key");
+            let tx_path = standalone_audit_tx_path(&enc_path).unwrap();
+
+            assert!(
+                write_encrypted_audit_files_inner(
+                    &make_arch(60),
+                    &enc_path,
+                    &key_path,
+                    GenerationFault::SimulateCrashBeforeTxUnlink,
+                )
+                .is_err()
+            );
+            assert!(tx_path.is_file());
+            let marker = read_and_validate_standalone_tx_marker(&tx_path)
+                .unwrap()
+                .unwrap();
+            let staged_key_name = marker.staged_key_file.expect("marker records staged_key_file");
+            let staged_key_path = dir.path().join(&staged_key_name);
+            let expected_key_bytes = fs::read(&key_path).unwrap();
+
+            // Simulate Linux crash right after `linkat(staged_key, key_path)` and before
+            // `unlinkat(staged_key)`: BOTH names point to the EXACT SAME inode (`nlink == 2`)!
+            fs::hard_link(&key_path, &staged_key_path).unwrap();
+            let kmeta_before = fs::symlink_metadata(&key_path).unwrap();
+            let smeta_before = fs::symlink_metadata(&staged_key_path).unwrap();
+            assert_eq!(kmeta_before.nlink(), 2);
+            assert_eq!(
+                (kmeta_before.dev(), kmeta_before.ino()),
+                (smeta_before.dev(), smeta_before.ino())
+            );
+
+            recover_stale_standalone_audit_tx(&tx_path, dir.path(), &enc_path, &key_path, None)
+                .expect("committed recovery MUST unlink verified nlink==2 staging hard link");
+            assert!(!tx_path.exists());
+            assert!(
+                !staged_key_path.exists(),
+                "committed recovery MUST remove verified staging hard link sharing live key inode"
+            );
+            let kmeta_after = fs::symlink_metadata(&key_path).unwrap();
+            assert_eq!(
+                kmeta_after.nlink(),
+                1,
+                "live audit.key MUST return to nlink == 1 after staging link removal"
+            );
+            assert_eq!(fs::read(&key_path).unwrap(), expected_key_bytes);
+        }
+
+        // --------------------------------------------------------------------
+        // 5. [R14-M3] `.tx.json` is durably published BEFORE any named
+        //    plaintext `audit.key` staging file hits disk, so SIGKILL right
+        //    after staging (before ANY rename!) — full OR partial write — is
+        //    always discovered and cleaned up by recovery!
+        // --------------------------------------------------------------------
+        #[cfg(unix)]
+        {
+            let dir = TestTempDir::new("r14-m3-tx-before-staging-key");
+            let enc_path = dir.path().join("m3.audit.enc");
+            let key_path = dir.path().join("m3.audit.key");
+            let tx_path = standalone_audit_tx_path(&enc_path).unwrap();
+
+            write_encrypted_audit_files(&make_arch(70), &enc_path, &key_path).unwrap();
+            let v1_enc = fs::read(&enc_path).unwrap();
+            let v1_key = fs::read(&key_path).unwrap();
+
+            // Simulate SIGKILL right after staging index 1 (`audit.key`), BEFORE ANY rename!
+            assert!(
+                write_encrypted_audit_files_inner(
+                    &make_arch(71),
+                    &enc_path,
+                    &key_path,
+                    GenerationFault::SimulateSigkillAfterStageIndex(1),
+                )
+                .is_err()
+            );
+            assert!(
+                tx_path.is_file(),
+                ".tx.json MUST ALREADY be published before plaintext audit.key staging file is written"
+            );
+            let marker = read_and_validate_standalone_tx_marker(&tx_path)
+                .unwrap()
+                .unwrap();
+            let staged_enc = dir.path().join(marker.staged_enc_file.as_ref().unwrap());
+            let staged_key = dir.path().join(marker.staged_key_file.as_ref().unwrap());
+            assert!(staged_enc.is_file());
+            assert!(staged_key.is_file());
+
+            // Also simulate a mid-write crash (truncated partial plaintext key prefix on disk!).
+            fs::write(&staged_key, b"partial-key-prefix").unwrap();
+            recover_stale_standalone_audit_tx(&tx_path, dir.path(), &enc_path, &key_path, None)
+                .expect("rollback recovery MUST clean up pre-rename staged key (including partial)");
+            assert!(!tx_path.exists());
+            assert!(
+                !staged_key.exists(),
+                "pre-rename staged plaintext key MUST be removed by crash recovery"
+            );
+            assert!(
+                !staged_enc.exists(),
+                "pre-rename staged enc MUST be removed by crash recovery"
+            );
+            assert_eq!(fs::read(&enc_path).unwrap(), v1_enc);
+            assert_eq!(fs::read(&key_path).unwrap(), v1_key);
+        }
+
+        // --------------------------------------------------------------------
+        // 6. [R14-M8] Unified platform-aware basename validation between
+        //    manifest publication and `collect_bundle_protected_paths`!
+        // --------------------------------------------------------------------
+        {
+            assert!(!is_safe_manifest_entry_basename(""));
+            assert!(!is_safe_manifest_entry_basename("."));
+            assert!(!is_safe_manifest_entry_basename(".."));
+            assert!(!is_safe_manifest_entry_basename("a/b"));
+            assert!(!is_safe_manifest_entry_basename("a\0b"));
+            #[cfg(unix)]
+            assert!(is_safe_manifest_entry_basename("key\\slash.audit.key"));
+            #[cfg(not(unix))]
+            assert!(!is_safe_manifest_entry_basename("key\\slash.audit.key"));
+
+            #[cfg(unix)]
+            {
+                let dir = TestTempDir::new("r14-m8-backslash-key-protected");
+                let sum_path = dir.path().join("m8.summary.receipt.json");
+                let enc_path = dir.path().join("m8.audit.enc");
+                let key_path = dir.path().join("key\\slash.audit.key");
+                let valid_key =
+                    b"2222222222222222222222222222222222222222222222222222222222222222\n";
+
+                persist_summary_and_audit_bundle_atomic(
+                    dir.path(),
+                    &sum_path,
+                    &enc_path,
+                    &key_path,
+                    b"m8-sum",
+                    b"m8-enc",
+                    valid_key,
+                )
+                .expect("Unix bundle with backslash key basename must publish cleanly");
+
+                // Pass ONLY `sum_path` (no `audit_key_path`) so protection MUST come from the
+                // manifest's `key_file_name` via `is_safe_manifest_entry_basename`!
+                let protected = collect_bundle_protected_paths(&sum_path, &sum_path, None, None);
+                assert!(
+                    protected
+                        .iter()
+                        .any(|p| paths_refer_to_same_dir_entry(p, &key_path).unwrap_or(false)),
+                    "collect_bundle_protected_paths MUST protect manifest-recorded backslash key {} (got {protected:?})",
+                    key_path.display()
+                );
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // 7. [R14-L1] Directory-entry `read_dir` lookup on casefolded Linux
+        //    directories (when `allow_canonicalize_fast_path == false`)!
+        // --------------------------------------------------------------------
+        #[cfg(unix)]
+        {
+            let dir = TestTempDir::new("r14-l1-casefold-readdir-lookup");
+            let real_name = "conn-001.summary.receipt.json";
+            let upper_alias = "CONN-001.SUMMARY.RECEIPT.JSON";
+            let real_path = dir.path().join(real_name);
+            let upper_path = dir.path().join(upper_alias);
+            fs::write(&real_path, b"summary").unwrap();
+
+            // Always resolves exact spelling via `read_dir` when fast path is disabled.
+            assert_eq!(
+                resolve_actual_entry_basename_inner(&real_path, real_name, false, false),
+                Some(real_name.to_string())
+            );
+
+            // On case-insensitive volumes (and simulated Linux casefolded directories),
+            // `resolve_actual_entry_basename_inner(..., case_sensitive=false, allow_canonicalize_fast_path=false)`
+            // MUST retrieve the true on-disk spelling via `read_dir` BOTH for `nlink == 1` AND
+            // when a distinct hard-link sibling exists in the same directory (`nlink == 2`)!
+            if fs::symlink_metadata(&upper_path).is_ok() {
+                assert_eq!(
+                    resolve_actual_entry_basename_inner(&upper_path, upper_alias, false, false),
+                    Some(real_name.to_string()),
+                    "casefolded Linux read_dir path MUST return true on-disk spelling for nlink == 1"
+                );
+                let sibling_link = dir.path().join("other-hardlink.json");
+                fs::hard_link(&real_path, &sibling_link).unwrap();
+                assert_eq!(
+                    resolve_actual_entry_basename_inner(&upper_path, upper_alias, false, false),
+                    Some(real_name.to_string()),
+                    "casefolded Linux read_dir path MUST disambiguate unique case-insensitive match when nlink == 2"
+                );
+            }
         }
     }
 }
