@@ -14,8 +14,8 @@
 //!   **ALWAYS fails closed** when:
 //!   1. No attestation bundle was presented (`TEE_ATTESTATION_MISSING`),
 //!   2. The bundle is malformed or fails backend / measurement / key-binding validation, OR
-//!   3. No hardware root-of-trust quote verification backend (`tee-tdx`, `tee-sev-snp`, or
-//!      `tee-nitro`) is compiled into this binary (`TEE_CRYPTO_VERIFY_UNSUPPORTED`).
+//!   3. No hardware root-of-trust quote verification backend is enabled in this build
+//!      (`TEE_CRYPTO_VERIFY_UNSUPPORTED`).
 //!
 //! Structural metadata matching NEVER substitutes for cryptographic hardware root-of-trust
 //! signature verification over the quote / report / COSE_Sign1 document.
@@ -401,8 +401,8 @@ pub fn validate_tee_bundle_metadata(
 /// 2. Structural well-formedness, backend match, and constant-time SHA-384 measurement &
 ///    key-binding equality via [`validate_tee_bundle_metadata`], AND
 /// 3. Cryptographic hardware root-of-trust quote/report/COSE verification — which **always fails
-///    closed** with `TEE_CRYPTO_VERIFY_UNSUPPORTED` unless compiled with a real hardware root-of-trust
-///    verifier backend (`tee-tdx` / `tee-sev-snp` / `tee-nitro`).
+///    closed** with `TEE_CRYPTO_VERIFY_UNSUPPORTED` because this build has no hardware TEE quote
+///    verifier backend enabled.
 ///
 /// **NEVER** accepts an unverified quote solely because JSON metadata fields matched.
 pub fn verify_tee_attestation_pin(
@@ -420,7 +420,7 @@ pub fn verify_tee_attestation_pin(
     validate_tee_bundle_metadata(bundle, pin, expected_binding_sha384_hex)?;
 
     bail!(
-        "TEE_CRYPTO_VERIFY_UNSUPPORTED: hardware root-of-trust quote verification for {} requires compiling with the corresponding hardware verifier backend (tee-tdx / tee-sev-snp / tee-nitro); structural fields matched but cryptographic quote signature was NOT verified",
+        "TEE_CRYPTO_VERIFY_UNSUPPORTED: this build has no hardware TEE quote verifier backend enabled for {}; structural fields matched but cryptographic quote signature was NOT verified",
         bundle.backend()
     )
 }
@@ -919,7 +919,9 @@ mod tests {
         // 2. Metadata validation succeeds when backend, measurement, and binding match.
         validate_tee_bundle_metadata(&matching_tdx, &pin_tdx, &binding).unwrap();
 
-        // 3. CRITICAL: verify_tee_attestation_pin MUST STILL FAIL CLOSED with TEE_CRYPTO_VERIFY_UNSUPPORTED!
+        // 3. CRITICAL: verify_tee_attestation_pin MUST STILL FAIL CLOSED with TEE_CRYPTO_VERIFY_UNSUPPORTED
+        //    and accurately state that no hardware TEE quote verifier backend is enabled (without
+        //    referencing nonexistent Cargo features).
         let err_unverified = verify_tee_attestation_pin(Some(&matching_tdx), &pin_tdx, &binding)
             .unwrap_err()
             .to_string();
@@ -928,7 +930,14 @@ mod tests {
             "MUST NEVER accept unverified hardware quote: {err_unverified}"
         );
         assert!(err_unverified.contains("intel-tdx"));
+        assert!(err_unverified.contains("no hardware TEE quote verifier backend enabled"));
         assert!(err_unverified.contains("NOT verified"));
+        for nonexistent_feat in ["tee-tdx", "tee-sev-snp", "tee-nitro"] {
+            assert!(
+                !err_unverified.contains(nonexistent_feat),
+                "diagnostic must not reference nonexistent Cargo feature {nonexistent_feat:?}: {err_unverified}"
+            );
+        }
 
         // Verify the same fail-closed guarantee for AMD SEV-SNP and AWS Nitro as well.
         let pin_any = TeePolicyPin::parse_measurement(&meas, None).unwrap();
@@ -944,6 +953,8 @@ mod tests {
             .to_string();
         assert!(err_sev.contains("TEE_CRYPTO_VERIFY_UNSUPPORTED"));
         assert!(err_sev.contains("amd-sev-snp"));
+        assert!(err_sev.contains("no hardware TEE quote verifier backend enabled"));
+        assert!(!err_sev.contains("tee-sev-snp"));
 
         let matching_nitro = TeeAttestationBundle::AwsNitro {
             cose_sign1_b64: encode_std_b64(b"fake-unverified-nitro-cose"),
@@ -956,6 +967,8 @@ mod tests {
             .to_string();
         assert!(err_nitro.contains("TEE_CRYPTO_VERIFY_UNSUPPORTED"));
         assert!(err_nitro.contains("aws-nitro"));
+        assert!(err_nitro.contains("no hardware TEE quote verifier backend enabled"));
+        assert!(!err_nitro.contains("tee-nitro"));
 
         // 4. Wrong backend MUST fail with TEE_BACKEND_MISMATCH.
         let err_backend = verify_tee_attestation_pin(Some(&matching_sev), &pin_tdx, &binding)

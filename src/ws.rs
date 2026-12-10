@@ -4,16 +4,24 @@
 //! Zero extra crate dependencies: includes a pure-Rust RFC 3174 SHA-1 + standard Base64
 //! implementation for `Sec-WebSocket-Key` validation and `Sec-WebSocket-Accept` verification.
 
-use std::collections::VecDeque;
+use std::{
+    collections::{HashSet, VecDeque},
+    fmt,
+};
 
 use anyhow::{Context, Result, anyhow, bail};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde_json::Value;
+use sha2::{Digest as _, Sha384};
+use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    http::{SplitRequest, check_no_sensitive_query_params, is_secret_request_header},
+    http::{
+        SplitRequest, check_no_sensitive_query_params, is_secret_request_header, parse_host_port,
+        validate_request_target,
+    },
     types::{Record0Layout, SecretSpan},
 };
 
@@ -32,11 +40,19 @@ const MAX_WS_UPGRADE_HEADER_BYTES: usize = 16384;
 /// Upper bound on HTTP 101 Switching Protocols response header block size (`64 KiB`).
 const MAX_WS_101_HEADER_BYTES: usize = 64 * 1024;
 
+/// Maximum bounded number of interim `1xx` informational responses (`100`, `102`, `103`, etc.)
+/// accepted before the final `101 Switching Protocols` head (`[R9-HTTP-M3]`).
+const MAX_WS_INTERIM_RESPONSES: usize = 16;
+
 /// Maximum total canonical NDJSON bytes accumulated for one Codex WebSocket turn (`64 MiB`).
 const MAX_CODEX_TURN_NDJSON_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum preview length (in Unicode scalar values) for Codex WebSocket turn response summaries.
 const PREVIEW_MAX_CHARS: usize = 240;
+
+/// Maximum byte length of a server-attested `response.id` retained for `previous_response_id`
+/// continuity anchoring (bounds Verifier RAM in `TurnContinuityAnchor` and `CodexWsTurnTracker`).
+pub const MAX_ANCHOR_RESPONSE_ID_BYTES: usize = 512;
 
 /// RFC 6455 §1.3 globally unique identifier appended to `Sec-WebSocket-Key`.
 const WS_ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -278,104 +294,10 @@ fn split_strict_crlf_lines(bytes: &[u8]) -> Result<Vec<(usize, usize)>> {
 /// Parses a strict RFC 9110 `Content-Length` value: non-empty ASCII digits ONLY.
 fn parse_strict_content_length(val: &str) -> Result<usize> {
     if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-        bail!("invalid Content-Length (must be strict ASCII digits): {val:?}");
+        bail!("invalid Content-Length (must be strict ASCII digits)");
     }
     val.parse::<usize>()
-        .with_context(|| format!("Content-Length overflow: {val:?}"))
-}
-
-fn validate_request_target(target: &str) -> Result<()> {
-    if !target.starts_with('/') || !target.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-        bail!("invalid HTTP origin-form request target: {target:?}");
-    }
-    if target.contains('#') {
-        bail!("HTTP origin-form request target must not contain '#': {target:?}");
-    }
-    let path = target.split_once('?').map_or(target, |(p, _)| p);
-    if path.contains("//") {
-        bail!("non-canonical HTTP request target path (duplicate '//'): {target:?}");
-    }
-    if path.contains('\\') {
-        bail!("non-canonical HTTP request target path (backslash): {target:?}");
-    }
-    if path.contains(';') {
-        bail!("non-canonical HTTP request target path (path parameter ';'): {target:?}");
-    }
-    if path.split('/').any(|seg| seg == "." || seg == "..") {
-        bail!("non-canonical HTTP request target path (dot segment): {target:?}");
-    }
-    if path.contains('%') {
-        bail!(
-            "non-canonical HTTP request target path (percent-encoding in path is forbidden): {target:?}"
-        );
-    }
-    Ok(())
-}
-
-fn validate_port_str(p: &str) -> Result<u16> {
-    if p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()) {
-        bail!("invalid port in host: {p:?}");
-    }
-    if p.len() > 1 && p.starts_with('0') {
-        bail!("leading zero in host port: {p:?}");
-    }
-    let port: u16 = p
-        .parse()
-        .with_context(|| format!("port out of u16 range: {p:?}"))?;
-    if port == 0 {
-        bail!("port 0 is not allowed in host");
-    }
-    Ok(port)
-}
-
-/// Strictly validates a `host[:port]` authority (DNS name, IPv4, or bracketed IPv6 literal)
-/// and returns `(host_part, optional_port_str)`.
-fn parse_host_port(s: &str) -> Result<(&str, Option<&str>)> {
-    if s.is_empty() || s.len() > 255 {
-        bail!("invalid host length: {s:?}");
-    }
-    if let Some(rest) = s.strip_prefix('[') {
-        let Some(close) = rest.find(']') else {
-            bail!("unclosed IPv6 bracket in host: {s:?}");
-        };
-        let ipv6 = &rest[..close];
-        if ipv6.is_empty()
-            || !ipv6
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-        {
-            bail!("invalid IPv6 literal in host: {s:?}");
-        }
-        let after = &rest[close + 1..];
-        let port = if after.is_empty() {
-            None
-        } else if let Some(p) = after.strip_prefix(':') {
-            validate_port_str(p)?;
-            Some(p)
-        } else {
-            bail!("invalid trailing characters after IPv6 host: {s:?}");
-        };
-        Ok((&s[..=close + 1], port))
-    } else {
-        let (host, port) = match s.rsplit_once(':') {
-            Some((h, p)) => {
-                validate_port_str(p)?;
-                (h, Some(p))
-            }
-            None => (s, None),
-        };
-        if host.is_empty()
-            || host.starts_with('.')
-            || host.ends_with('.')
-            || host.contains("..")
-            || !host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-        {
-            bail!("invalid host name: {s:?}");
-        }
-        Ok((host, port))
-    }
+        .map_err(|_| anyhow!("Content-Length overflow"))
 }
 
 /// Validates a WebSocket `Connection` header value, permitting ONLY `upgrade`, `keep-alive`,
@@ -494,15 +416,15 @@ pub struct ValidatedWsUpgrade {
     pub secret_header_names: Vec<String>,
 }
 
-struct ParsedWsUpgradeHead {
-    request_line: String,
-    method: String,
-    target: String,
-    headers: Vec<(String, String)>,
+struct ParsedWsUpgradeHead<'a> {
+    request_line: &'a str,
+    method: &'a str,
+    target: &'a str,
+    headers: Vec<(&'a str, &'a str)>,
     host_count: usize,
 }
 
-fn parse_strict_ws_upgrade_head(raw_head: &[u8]) -> Result<ParsedWsUpgradeHead> {
+fn parse_strict_ws_upgrade_head(raw_head: &[u8]) -> Result<ParsedWsUpgradeHead<'_>> {
     if raw_head.len() > MAX_WS_UPGRADE_HEADER_BYTES {
         bail!("WebSocket upgrade headers exceed {MAX_WS_UPGRADE_HEADER_BYTES} bytes");
     }
@@ -545,18 +467,18 @@ fn parse_strict_ws_upgrade_head(raw_head: &[u8]) -> Result<ParsedWsUpgradeHead> 
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("missing HTTP version in WebSocket upgrade request line"))?;
     if rl_parts.next().is_some() {
-        bail!("invalid WebSocket upgrade request line (extra spaces): {rl_str:?}");
+        bail!("invalid WebSocket upgrade request line (extra spaces)");
     }
     if method != "GET" {
-        bail!("WebSocket upgrade request must use GET method (got {method:?})");
+        bail!("WebSocket upgrade request must use GET method");
     }
     validate_request_target(target)?;
     check_no_sensitive_query_params(target)?;
     if version != "HTTP/1.1" {
-        bail!("WebSocket upgrade request must use HTTP/1.1 (got {version:?})");
+        bail!("WebSocket upgrade request must use HTTP/1.1");
     }
 
-    let mut headers: Vec<(String, String)> = Vec::with_capacity(lines.len().saturating_sub(1));
+    let mut headers: Vec<(&str, &str)> = Vec::with_capacity(lines.len().saturating_sub(1));
     let mut host_count = 0usize;
     let mut auth_count = 0usize;
     let mut saw_content_length = false;
@@ -574,44 +496,40 @@ fn parse_strict_ws_upgrade_head(raw_head: &[u8]) -> Result<ParsedWsUpgradeHead> 
         };
         let name_bytes = &line[..colon];
         if name_bytes.is_empty() || !name_bytes.iter().all(|&b| is_http_tchar(b)) {
-            bail!(
-                "invalid WebSocket upgrade header name (must be RFC 9110 tchar, no whitespace): {:?}",
-                String::from_utf8_lossy(name_bytes)
-            );
+            bail!("invalid WebSocket upgrade header name (must be RFC 9110 tchar, no whitespace)");
         }
         let name = std::str::from_utf8(name_bytes).expect("ASCII tchar");
-        let lower = name.to_ascii_lowercase();
 
         let val_bytes = &line[colon + 1..];
         if !val_bytes
             .iter()
             .all(|&b| b == 0x09 || (0x20..=0x7e).contains(&b))
         {
-            bail!(
-                "WebSocket upgrade header {name:?} contains invalid byte outside HTAB / 0x20..=0x7E"
-            );
+            bail!("WebSocket upgrade header value contains invalid byte outside HTAB / 0x20..=0x7E");
         }
         let raw_val = std::str::from_utf8(val_bytes).expect("ASCII header value");
         let val = trim_http_ows(raw_val);
 
-        if matches!(
-            lower.as_str(),
-            "transfer-encoding" | "expect" | "proxy-connection" | "proxy-authorization" | "te"
-        ) {
-            bail!("forbidden HTTP header in WebSocket upgrade request: {name:?}");
+        if name.eq_ignore_ascii_case("transfer-encoding")
+            || name.eq_ignore_ascii_case("expect")
+            || name.eq_ignore_ascii_case("proxy-connection")
+            || name.eq_ignore_ascii_case("proxy-authorization")
+            || name.eq_ignore_ascii_case("te")
+        {
+            bail!("forbidden HTTP header in WebSocket upgrade request");
         }
 
-        if lower == "host" {
+        if name.eq_ignore_ascii_case("host") {
             host_count += 1;
             if host_count > 1 {
                 bail!("duplicate Host header in WebSocket upgrade request ({host_count})");
             }
-        } else if lower == "authorization" {
+        } else if name.eq_ignore_ascii_case("authorization") {
             auth_count += 1;
             if auth_count > 1 {
                 bail!("duplicate Authorization header in WebSocket upgrade request ({auth_count})");
             }
-        } else if lower == "content-length" {
+        } else if name.eq_ignore_ascii_case("content-length") {
             if saw_content_length {
                 bail!("duplicate Content-Length header in WebSocket upgrade request");
             }
@@ -624,13 +542,13 @@ fn parse_strict_ws_upgrade_head(raw_head: &[u8]) -> Result<ParsedWsUpgradeHead> 
             saw_content_length = true;
         }
 
-        headers.push((name.to_string(), val.to_string()));
+        headers.push((name, val));
     }
 
     Ok(ParsedWsUpgradeHead {
-        request_line: rl_str.to_string(),
-        method: method.to_string(),
-        target: target.to_string(),
+        request_line: rl_str,
+        method,
+        target,
         headers,
         host_count,
     })
@@ -658,7 +576,10 @@ pub fn parse_and_split_ws_upgrade(raw_head: &[u8], upstream_host: &str) -> Resul
 
     let mut masked = Vec::with_capacity(raw_head.len().saturating_add(64));
     let mut secret_spans: Vec<SecretSpan> = Vec::new();
-    let mut secret_bytes = Zeroizing::new(Vec::<u8>::new());
+    // [R10-HTTP-L3] Pre-reserve the already-bounded raw head length before appending credentials
+    // so `secret_bytes` never reallocates and drops an unwiped backing buffer during growth.
+    let mut secret_bytes = Zeroizing::new(Vec::<u8>::with_capacity(raw_head.len()));
+    let mut secret_span_full_values: Vec<Option<Zeroizing<Vec<u8>>>> = Vec::new();
     let mut secret_header_names: Vec<String> = Vec::new();
 
     masked.extend_from_slice(parsed.request_line.as_bytes());
@@ -670,7 +591,7 @@ pub fn parse_and_split_ws_upgrade(raw_head: &[u8], upstream_host: &str) -> Resul
         masked.extend_from_slice(b"\r\n");
     }
 
-    for (name, val) in &parsed.headers {
+    for &(name, val) in &parsed.headers {
         let lower = name.to_ascii_lowercase();
 
         // Strip WebSocket extension offers so upstream sends uncompressed frames (RSV1/2/3 == 0).
@@ -719,6 +640,11 @@ pub fn parse_and_split_ws_upgrade(raw_head: &[u8], upstream_host: &str) -> Resul
                     end,
                 });
                 secret_bytes.extend_from_slice(secret_slice);
+                secret_span_full_values.push(if public_prefix_len > 0 {
+                    Some(Zeroizing::new(vb.to_vec()))
+                } else {
+                    None
+                });
                 secret_header_names.push(lower);
             }
 
@@ -748,12 +674,13 @@ pub fn parse_and_split_ws_upgrade(raw_head: &[u8], upstream_host: &str) -> Resul
     validate_ws_upgrade_layout(&record0_layout, upstream_host)?;
 
     Ok(SplitRequest {
-        request_line: parsed.request_line,
-        method: parsed.method,
-        target: parsed.target,
+        request_line: parsed.request_line.to_string(),
+        method: parsed.method.to_string(),
+        target: parsed.target.to_string(),
         host: upstream_host.to_string(),
         record0_layout,
         secret_bytes: std::mem::take(&mut *secret_bytes),
+        secret_span_full_values,
         secret_header_names,
         body: Vec::new(),
         content_encoding: None,
@@ -799,8 +726,9 @@ pub fn validate_ws_upgrade_layout(
             );
         }
     }
+    let is_secret_byte = layout.secret_byte_bitmap();
     for (pos, &b) in head.iter().enumerate() {
-        if b == 0 && !layout.is_secret_byte(pos) {
+        if b == 0 && !is_secret_byte[pos] {
             bail!("Record 0 contains NUL byte outside secret_spans at offset {pos}");
         }
     }
@@ -819,11 +747,7 @@ pub fn validate_ws_upgrade_layout(
     if rl_start == rl_end {
         bail!("Record 0 contains empty HTTP request line");
     }
-    if layout
-        .secret_spans
-        .iter()
-        .any(|s| s.start < rl_end && s.end > rl_start)
-    {
+    if is_secret_byte[rl_start..rl_end].iter().any(|&s| s) {
         bail!("SecretSpan may not overlap HTTP request line");
     }
     let rl_bytes = &head[rl_start..rl_end];
@@ -845,15 +769,15 @@ pub fn validate_ws_upgrade_layout(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("missing HTTP version in Record 0 request line"))?;
     if rl_parts.next().is_some() {
-        bail!("invalid Record 0 HTTP request line (extra spaces): {rl_str:?}");
+        bail!("invalid Record 0 HTTP request line (extra spaces)");
     }
     if method != "GET" {
-        bail!("Record 0 WebSocket upgrade method must be GET (got {method:?})");
+        bail!("Record 0 WebSocket upgrade method must be GET");
     }
     validate_request_target(target)?;
     check_no_sensitive_query_params(target)?;
     if version != "HTTP/1.1" {
-        bail!("invalid Record 0 HTTP version (only HTTP/1.1 is allowed): {version:?}");
+        bail!("invalid Record 0 HTTP version (only HTTP/1.1 is allowed)");
     }
     let request_line = rl_str.to_string();
     let target = target.to_string();
@@ -869,6 +793,7 @@ pub fn validate_ws_upgrade_layout(
     let mut saw_content_length = false;
     let mut matched_spans = 0usize;
     let mut secret_header_names = Vec::new();
+    let mut span_cursor = 0usize;
 
     for &(line_start, line_end) in &lines[1..] {
         if line_start == line_end {
@@ -882,11 +807,7 @@ pub fn validate_ws_upgrade_layout(
             bail!("malformed header line in Record 0 (missing ':')");
         };
         let colon_abs = line_start + colon_rel;
-        if layout
-            .secret_spans
-            .iter()
-            .any(|s| s.start <= colon_abs && s.end > line_start)
-        {
+        if is_secret_byte[line_start..=colon_abs].iter().any(|&s| s) {
             bail!("SecretSpan may not overlap header name or ':'");
         }
 
@@ -902,7 +823,7 @@ pub fn validate_ws_upgrade_layout(
 
         // Validate EVERY non-secret byte across the entire header value region.
         for pos in (colon_abs + 1)..line_end {
-            if !layout.is_secret_byte(pos) {
+            if !is_secret_byte[pos] {
                 let b = head[pos];
                 if !(b == 0x09 || (0x20..=0x7e).contains(&b)) {
                     bail!(
@@ -941,11 +862,18 @@ pub fn validate_ws_upgrade_layout(
             }
         }
 
-        let line_spans: Vec<&SecretSpan> = layout
-            .secret_spans
-            .iter()
-            .filter(|s| s.start < line_end && s.end > line_start)
-            .collect();
+        while span_cursor < layout.secret_spans.len()
+            && layout.secret_spans[span_cursor].end <= line_start
+        {
+            span_cursor += 1;
+        }
+        let line_span_start = span_cursor;
+        while span_cursor < layout.secret_spans.len()
+            && layout.secret_spans[span_cursor].start < line_end
+        {
+            span_cursor += 1;
+        }
+        let line_spans = &layout.secret_spans[line_span_start..span_cursor];
 
         let is_protected_ws_public_header = matches!(
             lower.as_str(),
@@ -965,7 +893,7 @@ pub fn validate_ws_upgrade_layout(
             if is_protected_ws_public_header || !is_secret {
                 bail!("SecretSpan placed inside non-secret or WebSocket framing header {name:?}");
             }
-            for span in &line_spans {
+            for span in line_spans {
                 if span.header_name != lower {
                     bail!(
                         "SecretSpan header_name {:?} does not match header {:?}",
@@ -989,8 +917,8 @@ pub fn validate_ws_upgrade_layout(
                     || prefix.eq_ignore_ascii_case(b"Basic ");
                 if !valid_prefix {
                     bail!(
-                        "Record 0 Authorization SecretSpan has disallowed public prefix: {:?}",
-                        String::from_utf8_lossy(prefix)
+                        "Record 0 Authorization SecretSpan #{line_span_start} has disallowed public prefix ({} B at offset {val_start})",
+                        prefix.len()
                     );
                 }
                 if line_spans.len() != 1 || line_spans[0].end != val_end {
@@ -1101,16 +1029,216 @@ pub fn validate_ws_upgrade_layout(
 
 /// Verified HTTP/1.1 `101 Switching Protocols` WebSocket handshake response plus any trailing
 /// WebSocket frame bytes that arrived in the same TLS record.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Ws101Response {
     pub status_line: String,
     pub headers: Vec<(String, String)>,
+    /// Complete consumed upgrade response header bytes from offset `0` through the terminating
+    /// `\r\n\r\n` of the `101 Switching Protocols` head (including any validated preceding `1xx`
+    /// interim heads so transcript hashes cover every consumed wire byte).
     pub raw_head: Vec<u8>,
+    /// Byte offset within `raw_head` where the final `101 Switching Protocols` header block
+    /// begins (`0` when no preceding `1xx` interim responses were sent).
+    pub raw_101_offset: usize,
+    /// Deduplicated raw `(normalized_header_name, raw_value_bytes)` credential entries captured
+    /// verbatim from any validated interim `1xx` response heads preceding `101` (never exposed
+    /// in `Debug`).
+    pub interim_secret_headers: Vec<(String, Vec<u8>)>,
     pub leftover: Vec<u8>,
 }
 
+impl fmt::Debug for Ws101Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ws101Response")
+            .field("status_line", &self.status_line)
+            .field("header_count", &self.headers.len())
+            .field("raw_head_len", &self.raw_head.len())
+            .field("raw_101_offset", &self.raw_101_offset)
+            .field(
+                "interim_secret_header_count",
+                &self.interim_secret_headers.len(),
+            )
+            .field("leftover_len", &self.leftover.len())
+            .finish()
+    }
+}
+
+impl Ws101Response {
+    /// Returns total consumed upgrade response bytes (all preceding `1xx` interim heads plus the
+    /// final `101 Switching Protocols` head).
+    pub fn consumed_len(&self) -> usize {
+        self.raw_head.len()
+    }
+
+    /// Returns the single negotiated `Sec-WebSocket-Protocol` subprotocol token if present.
+    pub fn negotiated_protocol(&self) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-protocol"))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Returns deduplicated typed `(normalized_header_name, raw_value_bytes)` credential entries
+    /// captured directly from BOTH any validated interim `1xx` heads AND the final `101` head in
+    /// `self.raw_head` BEFORE any lossy UTF-8 string conversion (falling back to `self.headers` if
+    /// the final `101` slice of `self.raw_head` is absent).
+    pub fn all_secret_response_headers(&self) -> Vec<(String, Vec<u8>)> {
+        let final_raw = self
+            .raw_head
+            .get(self.raw_101_offset..)
+            .unwrap_or(&self.raw_head);
+        let mut out = if let Some(head) = final_raw.strip_suffix(b"\r\n\r\n")
+            && let Ok(lines) = split_strict_crlf_lines(head)
+            && lines.len() > 1
+        {
+            let mut raw_pairs: Vec<(&str, &[u8])> = Vec::with_capacity(lines.len() - 1);
+            for &(line_start, line_end) in &lines[1..] {
+                let line = &head[line_start..line_end];
+                if let Some(colon) = line.iter().position(|&b| b == b':')
+                    && let Ok(name) = std::str::from_utf8(&line[..colon])
+                {
+                    raw_pairs.push((name, &line[colon + 1..]));
+                }
+            }
+            crate::http::extract_secret_response_headers_raw(raw_pairs)
+        } else {
+            crate::http::extract_secret_response_headers(&self.headers)
+        };
+
+        if !self.interim_secret_headers.is_empty() {
+            let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(out.len());
+            for (name, val) in &out {
+                seen.insert(crate::http::secret_header_dedup_digest(name, val));
+            }
+            for (name, val) in &self.interim_secret_headers {
+                if !val.is_empty()
+                    && seen.insert(crate::http::secret_header_dedup_digest(name, val))
+                {
+                    out.push((name.clone(), val.clone()));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Computes the canonical SHA-384 digest of a single RFC 6455 `Sec-WebSocket-Protocol` token
+/// so the Verifier can validate the server's selected subprotocol without seeing plaintext
+/// credential-bearing subprotocol offers from masked Record 0.
+pub fn hash_ws_protocol_token_sha384(token: &str) -> [u8; 48] {
+    Sha384::digest(token.as_bytes()).into()
+}
+
+fn collect_ws_protocol_token_sha384s(
+    header_val: &str,
+    out: &mut Vec<[u8; 48]>,
+    seen: &mut HashSet<[u8; 48]>,
+) {
+    for part in header_val.split(',') {
+        let tok = trim_http_ows(part);
+        if !tok.is_empty() && tok.bytes().all(is_http_tchar) {
+            let digest = hash_ws_protocol_token_sha384(tok);
+            if seen.insert(digest) {
+                out.push(digest);
+            }
+        }
+    }
+}
+
+/// Extracts SHA-384 digests of all valid RFC 6455 `Sec-WebSocket-Protocol` subprotocol tokens
+/// offered in a parsed header list (preserving privacy for credential-bearing tokens).
+pub fn extract_offered_ws_protocol_sha384s(headers: &[(String, String)]) -> Vec<[u8; 48]> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<[u8; 48]> = HashSet::new();
+    for (name, val) in headers {
+        if name.eq_ignore_ascii_case("sec-websocket-protocol") {
+            collect_ws_protocol_token_sha384s(val, &mut out, &mut seen);
+        }
+    }
+    out
+}
+
+/// Extracts SHA-384 digests of all valid RFC 6455 `Sec-WebSocket-Protocol` subprotocol tokens
+/// directly from a raw (or `Record0Layout`-masked) WebSocket HTTP/1.1 upgrade request head,
+/// borrowing without copying secret header values into temporary `String`s.
+///
+/// Tolerates `0x00`-masked bytes inside *other* headers (such as masked `Authorization` / `Cookie`
+/// spans in `Record0Layout::masked_inner_plaintext`) while strictly validating every
+/// `Sec-WebSocket-Protocol` header line (rejecting NUL/control bytes or invalid tokens).
+pub fn extract_offered_ws_protocol_sha384s_from_raw_head(
+    raw_head: &[u8],
+) -> Result<Vec<[u8; 48]>> {
+    if raw_head.len() > MAX_WS_UPGRADE_HEADER_BYTES {
+        bail!("WebSocket upgrade headers exceed {MAX_WS_UPGRADE_HEADER_BYTES} bytes");
+    }
+    let Some(head_body) = raw_head.strip_suffix(b"\r\n\r\n") else {
+        bail!("WebSocket upgrade headers must terminate with \\r\\n\\r\\n");
+    };
+    if find_sub(head_body, b"\r\n\r\n", 0).is_some() {
+        bail!("WebSocket upgrade headers contain embedded \\r\\n\\r\\n");
+    }
+    let lines = split_strict_crlf_lines(head_body)?;
+    if lines.is_empty() {
+        bail!("empty WebSocket upgrade request header block");
+    }
+
+    let mut out = Vec::new();
+    let mut seen: HashSet<[u8; 48]> = HashSet::new();
+    for &(line_start, line_end) in &lines[1..] {
+        if line_start == line_end {
+            bail!("empty line inside WebSocket upgrade header block");
+        }
+        let line = &head_body[line_start..line_end];
+        if line[0] == b' ' || line[0] == b'\t' {
+            bail!("obs-fold continuation header is forbidden in WebSocket upgrade request");
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            bail!("malformed WebSocket upgrade header line (missing ':')");
+        };
+        let name_bytes = &line[..colon];
+        if name_bytes.is_empty() || !name_bytes.iter().all(|&b| is_http_tchar(b)) {
+            bail!("invalid WebSocket upgrade header name");
+        }
+        if name_bytes.eq_ignore_ascii_case(b"sec-websocket-protocol") {
+            let val_bytes = &line[colon + 1..];
+            if !val_bytes
+                .iter()
+                .all(|&b| b == 0x09 || (0x20..=0x7e).contains(&b))
+            {
+                bail!(
+                    "Sec-WebSocket-Protocol header value contains invalid or masked byte outside HTAB / 0x20..=0x7E"
+                );
+            }
+            let val = std::str::from_utf8(val_bytes).expect("ASCII header value");
+            collect_ws_protocol_token_sha384s(val, &mut out, &mut seen);
+        }
+    }
+    Ok(out)
+}
+
+/// Extracts SHA-384 digests of all valid RFC 6455 `Sec-WebSocket-Protocol` subprotocol tokens
+/// from a [`SplitRequest`] produced by [`parse_and_split_ws_upgrade`], allowing callers that only
+/// hold `SplitRequest` to forward privacy-preserving subprotocol offer digests to the Verifier.
+pub fn extract_offered_ws_protocol_sha384s_from_split(split: &SplitRequest) -> Vec<[u8; 48]> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<[u8; 48]> = HashSet::new();
+    for (span, slice) in split
+        .record0_layout
+        .secret_spans
+        .iter()
+        .zip(split.secret_slices())
+    {
+        if span.header_name.eq_ignore_ascii_case("sec-websocket-protocol")
+            && let Ok(val) = std::str::from_utf8(slice)
+        {
+            collect_ws_protocol_token_sha384s(val, &mut out, &mut seen);
+        }
+    }
+    out
+}
+
 /// Parses and cryptographically verifies an upstream HTTP/1.1 `101 Switching Protocols` response
-/// against `expected_ws_key`.
+/// against `expected_ws_key`, rejecting any unsolicited `Sec-WebSocket-Protocol` header.
 ///
 /// - Returns `Ok(None)` if the `\r\n\r\n` header terminator has not yet been received (enforcing
 ///   a strict 64 KiB header cap).
@@ -1121,160 +1249,482 @@ pub fn parse_and_verify_ws_101(
     raw_bytes: &[u8],
     expected_ws_key: &str,
 ) -> Result<Option<Ws101Response>> {
+    parse_and_verify_ws_101_with_protocol_digests(raw_bytes, expected_ws_key, &[])
+}
+
+/// Incremental variant of [`parse_and_verify_ws_101`] that retains `scan_offset` across reads
+/// (with a 3-byte overlap) so small reads cannot trigger quadratic `\r\n\r\n` prefix rescans.
+pub fn parse_and_verify_ws_101_incremental(
+    raw_bytes: &[u8],
+    expected_ws_key: &str,
+    scan_offset: &mut usize,
+) -> Result<Option<Ws101Response>> {
+    parse_and_verify_ws_101_with_protocol_digests_incremental(
+        raw_bytes,
+        expected_ws_key,
+        &[],
+        scan_offset,
+    )
+}
+
+/// Parses and cryptographically verifies an upstream HTTP/1.1 `101 Switching Protocols` response
+/// against `expected_ws_key` and an explicit list of client-`offered` `Sec-WebSocket-Protocol`
+/// subprotocol tokens (RFC 6455 §4.1 / §4.2.2).
+///
+/// - Rejects duplicate `Sec-WebSocket-Protocol` headers.
+/// - Rejects any `Sec-WebSocket-Protocol` header when `offered` is empty.
+/// - When `Sec-WebSocket-Protocol` is present and `offered` is non-empty, requires the value to
+///   be a single valid RFC 9110 `tchar` token matching an exact entry in `offered`.
+pub fn parse_and_verify_ws_101_with_protocols(
+    raw_bytes: &[u8],
+    expected_ws_key: &str,
+    offered: &[String],
+) -> Result<Option<Ws101Response>> {
+    let digests: Vec<[u8; 48]> = offered
+        .iter()
+        .filter(|p| !p.is_empty() && p.bytes().all(is_http_tchar))
+        .map(|p| hash_ws_protocol_token_sha384(p))
+        .collect();
+    parse_and_verify_ws_101_with_protocol_digests(raw_bytes, expected_ws_key, &digests)
+}
+
+/// Returns `true` if `layout` contains any `SecretSpan` masking a `Sec-WebSocket-Protocol`
+/// header.
+///
+/// When `Sec-WebSocket-Protocol` is ZK-masked inside Record 0, the Verifier cannot
+/// cryptographically bind an unauthenticated Relay-supplied digest list to the authenticated
+/// request bytes, so the Verifier MUST pass `&[]` as `offered_protocol_sha384s` (rejecting any
+/// server-negotiated `Sec-WebSocket-Protocol` in `101` while still accepting `101` responses that
+/// do not echo a subprotocol, such as Codex WebSocket turns).
+pub fn record0_has_masked_ws_protocol(layout: &Record0Layout) -> bool {
+    layout
+        .secret_spans
+        .iter()
+        .any(|s| s.header_name.eq_ignore_ascii_case("sec-websocket-protocol"))
+}
+
+/// Derives the cryptographically bound `offered_protocol_sha384s` list for Verifier-side `101`
+/// verification directly from an authenticated `Record0Layout`:
+/// - If `Sec-WebSocket-Protocol` is masked in `layout.secret_spans`, returns `Ok(Vec::new())`
+///   so any server-echoed `Sec-WebSocket-Protocol` is rejected fail-closed.
+/// - Otherwise extracts SHA-384 digests strictly from the public unmasked `Record0Layout` bytes.
+pub fn verified_offered_ws_protocol_sha384s_for_record0(
+    layout: &Record0Layout,
+) -> Result<Vec<[u8; 48]>> {
+    if record0_has_masked_ws_protocol(layout) {
+        return Ok(Vec::new());
+    }
+    if layout.header_len > layout.masked_inner_plaintext.len() {
+        bail!("Record0Layout header_len exceeds masked_inner_plaintext length");
+    }
+    extract_offered_ws_protocol_sha384s_from_raw_head(
+        &layout.masked_inner_plaintext[..layout.header_len],
+    )
+}
+
+/// Strictly validates a raw unmasked HTTP/1.1 WebSocket upgrade request head and returns
+/// `(sec_websocket_key, offered_protocol_sha384s)` for local proxy `101` handshake verification.
+pub fn extract_ws_key_and_protocol_digests_from_raw_head(
+    raw_head: &[u8],
+) -> Result<(String, Vec<[u8; 48]>)> {
+    let parsed = parse_strict_ws_upgrade_head(raw_head)?;
+    let mut upgrade_count = 0usize;
+    let mut has_conn_upgrade = false;
+    let mut ws_version_count = 0usize;
+    let mut ws_key_count = 0usize;
+    let mut ws_key: Option<String> = None;
+    let mut offered_protocol_sha384s = Vec::new();
+    let mut offered_protocol_seen: HashSet<[u8; 48]> = HashSet::new();
+
+    for &(name, val) in &parsed.headers {
+        let lower = name.to_ascii_lowercase();
+        match lower.as_str() {
+            "upgrade" => {
+                upgrade_count += 1;
+                if upgrade_count > 1 {
+                    bail!("duplicate Upgrade header in WebSocket upgrade request");
+                }
+                validate_ws_upgrade_header(val)?;
+            }
+            "connection" => {
+                if validate_ws_connection_header(val)? {
+                    has_conn_upgrade = true;
+                }
+            }
+            "sec-websocket-version" => {
+                ws_version_count += 1;
+                if ws_version_count > 1 {
+                    bail!("duplicate Sec-WebSocket-Version header in WebSocket upgrade request");
+                }
+                if val != "13" {
+                    bail!("unsupported Sec-WebSocket-Version (expected '13', got {val:?})");
+                }
+            }
+            "sec-websocket-key" => {
+                ws_key_count += 1;
+                if ws_key_count > 1 {
+                    bail!("duplicate Sec-WebSocket-Key header in WebSocket upgrade request");
+                }
+                validate_sec_websocket_key(val)?;
+                ws_key = Some(val.to_string());
+            }
+            "sec-websocket-protocol" => {
+                collect_ws_protocol_token_sha384s(
+                    val,
+                    &mut offered_protocol_sha384s,
+                    &mut offered_protocol_seen,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    if upgrade_count != 1 {
+        bail!("WebSocket upgrade request missing required Upgrade: websocket header");
+    }
+    if !has_conn_upgrade {
+        bail!("WebSocket upgrade request missing required Connection: Upgrade token");
+    }
+    if ws_version_count != 1 {
+        bail!("WebSocket upgrade request missing required Sec-WebSocket-Version: 13 header");
+    }
+    let key = ws_key
+        .ok_or_else(|| anyhow!("WebSocket upgrade request missing required Sec-WebSocket-Key"))?;
+    Ok((key, offered_protocol_sha384s))
+}
+
+/// Parses and cryptographically verifies an upstream HTTP/1.1 `101 Switching Protocols` response
+/// against `expected_ws_key` and SHA-384 digests of the client's offered `Sec-WebSocket-Protocol`
+/// subprotocol tokens.
+///
+/// Verifier callers MUST cryptographically bind `offered_protocol_sha384s` to Record 0 and pass
+/// `&[]` whenever [`record0_has_masked_ws_protocol`] returns `true` (or use
+/// [`parse_and_verify_ws_101_for_record0_incremental`]).
+pub fn parse_and_verify_ws_101_with_protocol_digests(
+    buf: &[u8],
+    expected_ws_key: &str,
+    offered_protocol_sha384s: &[[u8; 48]],
+) -> Result<Option<Ws101Response>> {
+    let mut scan_offset = 0usize;
+    parse_and_verify_ws_101_with_protocol_digests_incremental(
+        buf,
+        expected_ws_key,
+        offered_protocol_sha384s,
+        &mut scan_offset,
+    )
+}
+
+/// Incremental Verifier-side `101 Switching Protocols` verifier that binds allowed negotiated
+/// `Sec-WebSocket-Protocol` tokens directly to `layout` via
+/// [`verified_offered_ws_protocol_sha384s_for_record0`] (rejecting any echoed subprotocol when
+/// `Sec-WebSocket-Protocol` was masked in Record 0).
+pub fn parse_and_verify_ws_101_for_record0_incremental(
+    raw_bytes: &[u8],
+    layout: &Record0Layout,
+    expected_ws_key: &str,
+    scan_offset: &mut usize,
+) -> Result<Option<Ws101Response>> {
+    let bound_digests = verified_offered_ws_protocol_sha384s_for_record0(layout)?;
+    parse_and_verify_ws_101_with_protocol_digests_incremental(
+        raw_bytes,
+        expected_ws_key,
+        &bound_digests,
+        scan_offset,
+    )
+}
+
+struct ZeroizingWsSecretHeaders(Vec<(String, Vec<u8>)>);
+
+impl Drop for ZeroizingWsSecretHeaders {
+    fn drop(&mut self) {
+        for (k, v) in &mut self.0 {
+            k.zeroize();
+            v.zeroize();
+        }
+    }
+}
+
+/// Incremental variant of [`parse_and_verify_ws_101_with_protocol_digests`] retaining `scan_offset`
+/// across chunked appends with a 3-byte overlap to avoid quadratic `\r\n\r\n` prefix scans, while
+/// strictly validating and skipping bounded `1xx` informational responses (`100`, `102`, `103`,
+/// etc., up to [`MAX_WS_INTERIM_RESPONSES`]) and capturing their raw credential header bytes
+/// before verifying the final `101 Switching Protocols` head (`[R9-HTTP-M3]`).
+pub fn parse_and_verify_ws_101_with_protocol_digests_incremental(
+    raw_bytes: &[u8],
+    expected_ws_key: &str,
+    offered_protocol_sha384s: &[[u8; 48]],
+    scan_offset: &mut usize,
+) -> Result<Option<Ws101Response>> {
     if expected_ws_key.trim().is_empty() {
         bail!("expected_ws_key must not be empty");
     }
 
-    let Some(head_end) = find_sub(raw_bytes, b"\r\n\r\n", 0) else {
+    let search_from = (*scan_offset).min(raw_bytes.len());
+    if find_sub(raw_bytes, b"\r\n\r\n", search_from).is_none() {
+        *scan_offset = raw_bytes.len().saturating_sub(3).max(search_from);
         if raw_bytes.len() > MAX_WS_101_HEADER_BYTES {
             bail!(
                 "WebSocket 101 response headers exceed {MAX_WS_101_HEADER_BYTES} bytes without terminator"
             );
         }
         return Ok(None);
-    };
-
-    let raw_head_len = head_end + 4;
-    if raw_head_len > MAX_WS_101_HEADER_BYTES {
-        bail!(
-            "WebSocket 101 response headers ({raw_head_len} B) exceed limit ({MAX_WS_101_HEADER_BYTES} B)"
-        );
     }
 
-    let head = &raw_bytes[..head_end];
-    let lines = split_strict_crlf_lines(head)?;
-    if lines.is_empty() {
-        bail!("empty WebSocket 101 response");
-    }
+    let mut block_start = 0usize;
+    let mut interim_count = 0usize;
+    let mut interim_secret_headers = ZeroizingWsSecretHeaders(Vec::new());
+    let mut interim_secret_seen: HashSet<[u8; 32]> = HashSet::new();
+    let mut interim_secret_bytes = 0usize;
 
-    let (sl_start, sl_end) = lines[0];
-    if sl_start == sl_end {
-        bail!("empty WebSocket 101 status line");
-    }
-    let sl_bytes = &head[sl_start..sl_end];
-    if !sl_bytes
-        .iter()
-        .all(|&b| b == 0x09 || (0x20..=0x7e).contains(&b))
-    {
-        bail!("WebSocket 101 status line contains invalid non-ASCII or control byte");
-    }
-    let status_line = std::str::from_utf8(sl_bytes)
-        .expect("ASCII status line")
-        .to_string();
-
-    if !status_line.starts_with("HTTP/1.1 ") {
-        bail!("WebSocket 101 response must use HTTP/1.1 (got {status_line:?})");
-    }
-    if status_line.len() < 12 {
-        bail!("truncated WebSocket 101 status line: {status_line:?}");
-    }
-    let code_str = &status_line[9..12];
-    if code_str != "101" {
-        bail!("expected HTTP 101 Switching Protocols for WebSocket upgrade (got {status_line:?})");
-    }
-    let reason_rest = &status_line[12..];
-    if !reason_rest.is_empty() && !reason_rest.starts_with(' ') {
-        bail!("invalid WebSocket 101 status line after status code: {status_line:?}");
-    }
-
-    let mut headers = Vec::with_capacity(lines.len().saturating_sub(1));
-    let mut has_upgrade_ws = false;
-    let mut has_conn_upgrade = false;
-    let mut accept_value: Option<String> = None;
-
-    for &(line_start, line_end) in &lines[1..] {
-        if line_start == line_end {
-            bail!("empty line inside WebSocket 101 response headers");
-        }
-        let line = &head[line_start..line_end];
-        if line[0] == b' ' || line[0] == b'\t' {
-            bail!("obs-fold continuation header is forbidden in WebSocket 101 response");
-        }
-        let Some(colon) = line.iter().position(|&b| b == b':') else {
-            bail!("malformed WebSocket 101 header line (missing ':')");
+    loop {
+        let Some(head_end) = find_sub(raw_bytes, b"\r\n\r\n", block_start) else {
+            *scan_offset = raw_bytes.len().saturating_sub(3).max(block_start);
+            if raw_bytes.len() > MAX_WS_101_HEADER_BYTES {
+                bail!(
+                    "WebSocket 101 response headers exceed {MAX_WS_101_HEADER_BYTES} bytes without terminator"
+                );
+            }
+            return Ok(None);
         };
-        let name_bytes = &line[..colon];
-        if name_bytes.is_empty() || !name_bytes.iter().all(|&b| is_http_tchar(b)) {
+
+        let consumed_len = head_end + 4;
+        if consumed_len > MAX_WS_101_HEADER_BYTES {
             bail!(
-                "invalid WebSocket 101 response header name: {:?}",
-                String::from_utf8_lossy(name_bytes)
+                "WebSocket 101 response headers ({consumed_len} B) exceed limit ({MAX_WS_101_HEADER_BYTES} B)"
             );
         }
-        let name = std::str::from_utf8(name_bytes)
-            .expect("ASCII tchar")
-            .to_string();
-        let lower = name.to_ascii_lowercase();
 
-        let val_bytes = &line[colon + 1..];
-        if val_bytes
+        let head = &raw_bytes[block_start..head_end];
+        let lines = split_strict_crlf_lines(head)?;
+        if lines.is_empty() {
+            bail!("empty WebSocket 101 response");
+        }
+
+        let (sl_start, sl_end) = lines[0];
+        if sl_start == sl_end {
+            bail!("empty WebSocket 101 status line");
+        }
+        let sl_bytes = &head[sl_start..sl_end];
+        if !sl_bytes
             .iter()
-            .any(|&b| b == 0 || (b < 0x20 && b != 0x09) || b == 0x7f)
+            .all(|&b| b == 0x09 || (0x20..=0x7e).contains(&b))
         {
-            bail!("WebSocket 101 response header {name:?} contains control/NUL byte");
+            bail!("WebSocket 101 status line contains invalid non-ASCII or control byte");
         }
-        let val = trim_http_ows(&String::from_utf8_lossy(val_bytes)).to_string();
+        let status_line = std::str::from_utf8(sl_bytes)
+            .expect("ASCII status line")
+            .to_string();
 
-        match lower.as_str() {
-            "upgrade" => {
-                validate_ws_upgrade_header(&val)?;
-                has_upgrade_ws = true;
+        if !status_line.starts_with("HTTP/1.1 ") {
+            bail!("WebSocket 101 response must use HTTP/1.1 (got {status_line:?})");
+        }
+        if status_line.len() < 12 {
+            bail!("truncated WebSocket 101 status line: {status_line:?}");
+        }
+        let code_str = &status_line[9..12];
+        if !code_str.bytes().all(|b| b.is_ascii_digit()) {
+            bail!(
+                "expected HTTP 101 Switching Protocols for WebSocket upgrade (got {status_line:?})"
+            );
+        }
+        let status_code: u16 = code_str.parse()?;
+        let reason_rest = &status_line[12..];
+        if !reason_rest.is_empty() && !reason_rest.starts_with(' ') {
+            bail!("invalid WebSocket 101 status line after status code: {status_line:?}");
+        }
+
+        // [R9-HTTP-M3] Validate and skip bounded interim 1xx informational heads (e.g. 100/102/103)
+        // before verifying the final 101 Switching Protocols head, retaining raw credential bytes.
+        if (100..200).contains(&status_code) && status_code != 101 {
+            interim_count += 1;
+            if interim_count > MAX_WS_INTERIM_RESPONSES {
+                bail!(
+                    "too many interim 1xx HTTP responses before WebSocket 101 (exceeded {MAX_WS_INTERIM_RESPONSES})"
+                );
             }
-            "connection" => {
-                if val
-                    .split(',')
-                    .any(|tok| trim_http_ows(tok).eq_ignore_ascii_case("upgrade"))
+            for &(line_start, line_end) in &lines[1..] {
+                if line_start == line_end {
+                    bail!("empty line inside interim {status_code} response headers");
+                }
+                let line = &head[line_start..line_end];
+                if line[0] == b' ' || line[0] == b'\t' {
+                    bail!(
+                        "obs-fold continuation header is forbidden in interim {status_code} response"
+                    );
+                }
+                let Some(colon) = line.iter().position(|&b| b == b':') else {
+                    bail!("malformed interim {status_code} header line (missing ':')");
+                };
+                let name_bytes = &line[..colon];
+                if name_bytes.is_empty() || !name_bytes.iter().all(|&b| is_http_tchar(b)) {
+                    bail!(
+                        "invalid interim {status_code} response header name: {:?}",
+                        String::from_utf8_lossy(name_bytes)
+                    );
+                }
+                let name = std::str::from_utf8(name_bytes).expect("ASCII tchar");
+                let val_bytes = &line[colon + 1..];
+                if val_bytes
+                    .iter()
+                    .any(|&b| b == 0 || (b < 0x20 && b != 0x09) || b == 0x7f)
                 {
-                    has_conn_upgrade = true;
+                    bail!(
+                        "interim {status_code} response header {name:?} contains control/NUL byte"
+                    );
                 }
-            }
-            "sec-websocket-accept" => {
-                if accept_value.is_some() {
-                    bail!("duplicate Sec-WebSocket-Accept header in 101 response");
+                if name.eq_ignore_ascii_case("transfer-encoding")
+                    || name.eq_ignore_ascii_case("content-length")
+                {
+                    bail!(
+                        "interim {status_code} HTTP response must not carry Transfer-Encoding or Content-Length"
+                    );
                 }
-                accept_value = Some(val.clone());
+                crate::http::record_accumulated_response_secret(
+                    &mut interim_secret_headers.0,
+                    &mut interim_secret_seen,
+                    &mut interim_secret_bytes,
+                    name,
+                    val_bytes,
+                )?;
             }
-            "sec-websocket-extensions" => {
-                if !val.is_empty() {
-                    bail!("unexpected unnegotiated Sec-WebSocket-Extensions in 101 response: {val:?}");
-                }
-            }
-            "transfer-encoding" => {
-                bail!("forbidden Transfer-Encoding header in WebSocket 101 response");
-            }
-            "content-length" => {
-                let cl = parse_strict_content_length(&val)?;
-                if cl != 0 {
-                    bail!("forbidden non-zero Content-Length ({cl}) in WebSocket 101 response");
-                }
-            }
-            _ => {}
+            block_start = consumed_len;
+            continue;
         }
 
-        headers.push((name, val));
-    }
+        if status_code != 101 {
+            bail!(
+                "expected HTTP 101 Switching Protocols for WebSocket upgrade (got {status_line:?})"
+            );
+        }
 
-    if !has_upgrade_ws {
-        bail!("WebSocket 101 response missing Upgrade: websocket header");
-    }
-    if !has_conn_upgrade {
-        bail!("WebSocket 101 response missing Connection: upgrade token");
-    }
+        *scan_offset = consumed_len;
 
-    let expected_accept = compute_ws_accept_key(expected_ws_key);
-    let actual_accept = accept_value
-        .ok_or_else(|| anyhow!("WebSocket 101 response missing Sec-WebSocket-Accept header"))?;
-    if actual_accept != expected_accept {
-        bail!(
-            "Sec-WebSocket-Accept mismatch: expected {expected_accept:?}, got {actual_accept:?}"
-        );
-    }
+        let mut headers = Vec::with_capacity(lines.len().saturating_sub(1));
+        let mut has_upgrade_ws = false;
+        let mut has_conn_upgrade = false;
+        let mut accept_value: Option<String> = None;
+        let mut protocol_value: Option<String> = None;
 
-    Ok(Some(Ws101Response {
-        status_line,
-        headers,
-        raw_head: raw_bytes[..raw_head_len].to_vec(),
-        leftover: raw_bytes[raw_head_len..].to_vec(),
-    }))
+        for &(line_start, line_end) in &lines[1..] {
+            if line_start == line_end {
+                bail!("empty line inside WebSocket 101 response headers");
+            }
+            let line = &head[line_start..line_end];
+            if line[0] == b' ' || line[0] == b'\t' {
+                bail!("obs-fold continuation header is forbidden in WebSocket 101 response");
+            }
+            let Some(colon) = line.iter().position(|&b| b == b':') else {
+                bail!("malformed WebSocket 101 header line (missing ':')");
+            };
+            let name_bytes = &line[..colon];
+            if name_bytes.is_empty() || !name_bytes.iter().all(|&b| is_http_tchar(b)) {
+                bail!(
+                    "invalid WebSocket 101 response header name: {:?}",
+                    String::from_utf8_lossy(name_bytes)
+                );
+            }
+            let name = std::str::from_utf8(name_bytes)
+                .expect("ASCII tchar")
+                .to_string();
+            let lower = name.to_ascii_lowercase();
+
+            let val_bytes = &line[colon + 1..];
+            if val_bytes
+                .iter()
+                .any(|&b| b == 0 || (b < 0x20 && b != 0x09) || b == 0x7f)
+            {
+                bail!("WebSocket 101 response header {name:?} contains control/NUL byte");
+            }
+            let val = trim_http_ows(&String::from_utf8_lossy(val_bytes)).to_string();
+
+            match lower.as_str() {
+                "upgrade" => {
+                    validate_ws_upgrade_header(&val)?;
+                    has_upgrade_ws = true;
+                }
+                "connection" => {
+                    if val
+                        .split(',')
+                        .any(|tok| trim_http_ows(tok).eq_ignore_ascii_case("upgrade"))
+                    {
+                        has_conn_upgrade = true;
+                    }
+                }
+                "sec-websocket-accept" => {
+                    if accept_value.is_some() {
+                        bail!("duplicate Sec-WebSocket-Accept header in 101 response");
+                    }
+                    accept_value = Some(val.clone());
+                }
+                "sec-websocket-protocol" => {
+                    if protocol_value.is_some() {
+                        bail!("duplicate Sec-WebSocket-Protocol header in 101 response");
+                    }
+                    protocol_value = Some(val.clone());
+                }
+                "sec-websocket-extensions" => {
+                    if !val.is_empty() {
+                        bail!(
+                            "unexpected unnegotiated Sec-WebSocket-Extensions in 101 response: {val:?}"
+                        );
+                    }
+                }
+                "transfer-encoding" => {
+                    bail!("forbidden Transfer-Encoding header in WebSocket 101 response");
+                }
+                "content-length" => {
+                    // RFC 9110 §8.6: 1xx responses MUST NOT carry any Content-Length header (even 0).
+                    bail!("forbidden Content-Length header in WebSocket 101 response");
+                }
+                _ => {}
+            }
+
+            headers.push((name, val));
+        }
+
+        if !has_upgrade_ws {
+            bail!("WebSocket 101 response missing Upgrade: websocket header");
+        }
+        if !has_conn_upgrade {
+            bail!("WebSocket 101 response missing Connection: upgrade token");
+        }
+
+        if let Some(ref proto) = protocol_value {
+            if offered_protocol_sha384s.is_empty() {
+                bail!("unexpected unnegotiated Sec-WebSocket-Protocol header in 101 response");
+            }
+            if proto.is_empty() || !proto.bytes().all(is_http_tchar) {
+                bail!("invalid Sec-WebSocket-Protocol token in 101 response");
+            }
+            let proto_digest = hash_ws_protocol_token_sha384(proto);
+            if !offered_protocol_sha384s
+                .iter()
+                .any(|d| bool::from(d.ct_eq(&proto_digest)))
+            {
+                bail!(
+                    "Sec-WebSocket-Protocol in 101 response does not match any offered subprotocol"
+                );
+            }
+        }
+
+        let expected_accept = compute_ws_accept_key(expected_ws_key);
+        let actual_accept = accept_value
+            .ok_or_else(|| anyhow!("WebSocket 101 response missing Sec-WebSocket-Accept header"))?;
+        if actual_accept != expected_accept {
+            bail!(
+                "Sec-WebSocket-Accept mismatch: expected {expected_accept:?}, got {actual_accept:?}"
+            );
+        }
+
+        return Ok(Some(Ws101Response {
+            status_line,
+            headers,
+            raw_head: raw_bytes[..consumed_len].to_vec(),
+            raw_101_offset: block_start,
+            interim_secret_headers: std::mem::take(&mut interim_secret_headers.0),
+            leftover: raw_bytes[consumed_len..].to_vec(),
+        }));
+    }
 }
 
 // ============================================================================
@@ -1443,8 +1893,8 @@ fn apply_ws_mask(buf: &mut [u8], key: [u8; 4]) {
 }
 
 /// Incremental RFC 6455 WebSocket byte-stream decoder supporting arbitrary TCP/TLS splits,
-/// multi-frame fragmentation reassembly, and control-frame interleaving.
-#[derive(Debug, Clone)]
+/// multi-frame fragmentation reassembly, control-frame interleaving, and post-`Close` latching.
+#[derive(Clone)]
 pub struct WsStreamDecoder {
     expect_masked: bool,
     buf: Vec<u8>,
@@ -1452,7 +1902,31 @@ pub struct WsStreamDecoder {
     frag_opcode: Option<WsOpcode>,
     frag_buf: Vec<u8>,
     pending: VecDeque<WsMessage>,
+    peer_closed: bool,
     poisoned: bool,
+}
+
+impl fmt::Debug for WsStreamDecoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WsStreamDecoder")
+            .field("expect_masked", &self.expect_masked)
+            .field("buf_len", &self.buf.len())
+            .field("cursor", &self.cursor)
+            .field("frag_opcode", &self.frag_opcode)
+            .field("frag_buf_len", &self.frag_buf.len())
+            .field("pending_len", &self.pending.len())
+            .field("peer_closed", &self.peer_closed)
+            .field("poisoned", &self.poisoned)
+            .finish()
+    }
+}
+
+fn zeroize_ws_message(msg: &mut WsMessage) {
+    match msg {
+        WsMessage::Text(s) => s.zeroize(),
+        WsMessage::Binary(b) | WsMessage::Ping(b) | WsMessage::Pong(b) => b.zeroize(),
+        WsMessage::Close(_, reason) => reason.zeroize(),
+    }
 }
 
 impl Drop for WsStreamDecoder {
@@ -1460,11 +1934,7 @@ impl Drop for WsStreamDecoder {
         self.buf.zeroize();
         self.frag_buf.zeroize();
         for msg in &mut self.pending {
-            match msg {
-                WsMessage::Text(s) => s.zeroize(),
-                WsMessage::Binary(b) | WsMessage::Ping(b) | WsMessage::Pong(b) => b.zeroize(),
-                WsMessage::Close(_, reason) => reason.zeroize(),
-            }
+            zeroize_ws_message(msg);
         }
         self.pending.clear();
     }
@@ -1483,8 +1953,14 @@ impl WsStreamDecoder {
             frag_opcode: None,
             frag_buf: Vec::new(),
             pending: VecDeque::new(),
+            peer_closed: false,
             poisoned: false,
         }
+    }
+
+    /// Returns `true` once a `Close` frame has been decoded from this peer direction.
+    pub fn is_peer_closed(&self) -> bool {
+        self.peer_closed
     }
 
     /// Feeds raw wire bytes and returns all complete WebSocket messages decoded so far.
@@ -1496,6 +1972,7 @@ impl WsStreamDecoder {
     /// - Minimal payload length encoding & `payload_len <= MAX_WS_FRAME_BYTES`
     /// - Reassembled fragmented message length `<= MAX_WS_MESSAGE_BYTES`
     /// - Valid UTF-8 on `Text` messages and `Close` reason strings
+    /// - No data frames (`Text`/`Binary`/`Continuation`) permitted after a `Close` frame
     pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<WsMessage>> {
         if self.poisoned {
             bail!("WsStreamDecoder is poisoned after a prior protocol error");
@@ -1513,12 +1990,21 @@ impl WsStreamDecoder {
         match self.decode_available(&mut out) {
             Ok(()) => {
                 if self.cursor == self.buf.len() {
-                    self.buf.zeroize();
+                    if !self.buf.is_empty() {
+                        self.buf.as_mut_slice().zeroize();
+                        self.buf.clear();
+                    }
                     self.cursor = 0;
                 }
                 Ok(out)
             }
             Err(err) => {
+                for msg in &mut out {
+                    zeroize_ws_message(msg);
+                }
+                self.buf.zeroize();
+                self.frag_buf.zeroize();
+                self.cursor = 0;
                 self.poisoned = true;
                 Err(err)
             }
@@ -1545,17 +2031,19 @@ impl WsStreamDecoder {
         }
 
         // First drain any complete message already present in `self.buf`.
-        let already = self.feed(&[])?;
-        if !already.is_empty() {
-            let mut iter = already.into_iter();
-            let first = iter.next().expect("non-empty vec");
-            self.pending.extend(iter);
-            return Ok(Some(first));
+        if self.cursor < self.buf.len() {
+            let already = self.feed(&[])?;
+            if !already.is_empty() {
+                let mut iter = already.into_iter();
+                let first = iter.next().expect("non-empty vec");
+                self.pending.extend(iter);
+                return Ok(Some(first));
+            }
         }
 
-        let mut chunk = [0u8; 16 * 1024];
+        let mut chunk = Zeroizing::new([0u8; 16 * 1024]);
         loop {
-            let n = r.read(&mut chunk).await?;
+            let n = r.read(&mut chunk[..]).await?;
             if n == 0 {
                 if self.cursor < self.buf.len() || self.frag_opcode.is_some() {
                     self.poisoned = true;
@@ -1578,7 +2066,10 @@ impl WsStreamDecoder {
             return;
         }
         if self.cursor >= self.buf.len() {
-            self.buf.zeroize();
+            if !self.buf.is_empty() {
+                self.buf.as_mut_slice().zeroize();
+                self.buf.clear();
+            }
             self.cursor = 0;
         } else if self.cursor >= 64 * 1024 && self.cursor.saturating_mul(2) >= self.buf.len() {
             let remaining = self.buf.len() - self.cursor;
@@ -1607,6 +2098,14 @@ impl WsStreamDecoder {
             }
 
             let opcode = WsOpcode::from_u8(b0 & 0x0f)?;
+            if self.peer_closed
+                && matches!(
+                    opcode,
+                    WsOpcode::Text | WsOpcode::Binary | WsOpcode::Continuation
+                )
+            {
+                bail!("unexpected WebSocket data frame ({opcode:?}) received after Close frame");
+            }
             let masked = (b1 & 0x80) != 0;
             if masked != self.expect_masked {
                 bail!(
@@ -1725,58 +2224,80 @@ impl WsStreamDecoder {
                 return Ok(());
             }
 
-            let mut payload = avail[header_len..total_frame_len].to_vec();
+            let mut payload = Zeroizing::new(avail[header_len..total_frame_len].to_vec());
             if let Some(key) = mask_key {
                 apply_ws_mask(&mut payload, key);
             }
             self.cursor += total_frame_len;
 
             match opcode {
-                WsOpcode::Ping => out.push(WsMessage::Ping(payload)),
-                WsOpcode::Pong => out.push(WsMessage::Pong(payload)),
+                WsOpcode::Ping => out.push(WsMessage::Ping(std::mem::take(&mut *payload))),
+                WsOpcode::Pong => out.push(WsMessage::Pong(std::mem::take(&mut *payload))),
                 WsOpcode::Close => {
                     if payload.is_empty() {
+                        self.peer_closed = true;
+                        // [R7-H-L1] RFC 6455 §5.4: clear and zeroize any abandoned in-progress
+                        // fragmented message on valid Close so clean EOF is not misreported as
+                        // truncation and partial payload bytes do not linger in RAM.
+                        self.frag_opcode = None;
+                        self.frag_buf.zeroize();
+                        self.frag_buf.clear();
                         out.push(WsMessage::Close(None, String::new()));
                     } else if payload.len() == 1 {
                         bail!("invalid 1-byte WebSocket Close frame payload");
                     } else {
                         let code = u16::from_be_bytes([payload[0], payload[1]]);
                         validate_wire_close_code(code)?;
-                        let reason = String::from_utf8(payload[2..].to_vec())
-                            .context("invalid UTF-8 in WebSocket Close frame reason")?;
+                        let reason = std::str::from_utf8(&payload[2..])
+                            .context("invalid UTF-8 in WebSocket Close frame reason")?
+                            .to_string();
+                        self.peer_closed = true;
+                        self.frag_opcode = None;
+                        self.frag_buf.zeroize();
+                        self.frag_buf.clear();
                         out.push(WsMessage::Close(Some(code), reason));
                     }
                 }
                 WsOpcode::Text => {
                     if fin {
-                        let text = String::from_utf8(payload)
-                            .context("invalid UTF-8 in WebSocket Text frame")?;
+                        let text = String::from_utf8(std::mem::take(&mut *payload)).map_err(|e| {
+                            let mut bytes = e.into_bytes();
+                            bytes.zeroize();
+                            anyhow!("invalid UTF-8 in WebSocket Text frame")
+                        })?;
                         out.push(WsMessage::Text(text));
                     } else {
                         self.frag_opcode = Some(WsOpcode::Text);
-                        self.frag_buf = payload;
+                        self.frag_buf = std::mem::take(&mut *payload);
                     }
                 }
                 WsOpcode::Binary => {
                     if fin {
-                        out.push(WsMessage::Binary(payload));
+                        out.push(WsMessage::Binary(std::mem::take(&mut *payload)));
                     } else {
                         self.frag_opcode = Some(WsOpcode::Binary);
-                        self.frag_buf = payload;
+                        self.frag_buf = std::mem::take(&mut *payload);
                     }
                 }
                 WsOpcode::Continuation => {
                     self.frag_buf.extend_from_slice(&payload);
+                    // `payload` is a `Zeroizing<Vec<u8>>` and is zeroized on every exit path.
                     if fin {
                         let frag_op = self.frag_opcode.take().expect("checked frag_opcode");
-                        let full = std::mem::take(&mut self.frag_buf);
+                        let mut full = Zeroizing::new(std::mem::take(&mut self.frag_buf));
                         match frag_op {
                             WsOpcode::Text => {
-                                let text = String::from_utf8(full)
-                                    .context("invalid UTF-8 in fragmented WebSocket Text message")?;
+                                let text =
+                                    String::from_utf8(std::mem::take(&mut *full)).map_err(|e| {
+                                        let mut bytes = e.into_bytes();
+                                        bytes.zeroize();
+                                        anyhow!("invalid UTF-8 in fragmented WebSocket Text message")
+                                    })?;
                                 out.push(WsMessage::Text(text));
                             }
-                            WsOpcode::Binary => out.push(WsMessage::Binary(full)),
+                            WsOpcode::Binary => {
+                                out.push(WsMessage::Binary(std::mem::take(&mut *full)));
+                            }
                             _ => unreachable!("frag_opcode is only Text or Binary"),
                         }
                     }
@@ -1806,41 +2327,166 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
+fn append_preview_bounded(preview: &mut String, preview_chars: &mut usize, s: &str) {
+    if *preview_chars >= PREVIEW_MAX_CHARS {
+        return;
+    }
+    let remaining = PREVIEW_MAX_CHARS - *preview_chars;
+    for ch in s.chars().take(remaining) {
+        preview.push(ch);
+        *preview_chars += 1;
+    }
+}
+
 fn extract_response_output_text(ev: &Value) -> Option<String> {
     let resp = ev.get("response").unwrap_or(ev);
     if let Some(s) = resp.get("output_text").and_then(Value::as_str)
         && !s.is_empty()
     {
-        return Some(s.to_string());
+        return Some(truncate_chars(s, PREVIEW_MAX_CHARS));
     }
     let output = resp.get("output").and_then(Value::as_array)?;
     let mut text = String::new();
+    let mut text_chars = 0usize;
     for item in output {
+        if text_chars >= PREVIEW_MAX_CHARS {
+            break;
+        }
         if let Some(parts) = item.get("content").and_then(Value::as_array) {
             for part in parts {
+                if text_chars >= PREVIEW_MAX_CHARS {
+                    break;
+                }
                 if let Some(s) = part.get("text").and_then(Value::as_str) {
-                    text.push_str(s);
+                    append_preview_bounded(&mut text, &mut text_chars, s);
                 }
             }
         } else if let Some(s) = item.get("text").and_then(Value::as_str) {
-            text.push_str(s);
+            append_preview_bounded(&mut text, &mut text_chars, s);
         }
     }
     if text.is_empty() { None } else { Some(text) }
 }
 
+/// Returns `true` iff `ev_type` is an authoritative OpenAI Responses lifecycle event whose
+/// `response.model` and `response.id` metadata are trusted for turn attribution and continuity.
+fn is_authoritative_response_lifecycle_event(ev_type: &str) -> bool {
+    matches!(
+        ev_type,
+        "response.created"
+            | "response.in_progress"
+            | "response.queued"
+            | "response.completed"
+            | "response.done"
+            | "response.failed"
+            | "response.incomplete"
+    )
+}
+
+/// Maps an OpenAI Responses / Codex WebSocket server event `(ev_type, val)` to its canonical
+/// terminal event label and HTTP-equivalent status code (`200`, `206`, or `500`), or `None` if
+/// the event is non-terminal.
+///
+/// Handles `"response.done"` identically to `"response.completed"`, inspecting embedded
+/// `/response/status`, `/status`, `/response/error`, and `/error` so live WebSocket tracking and
+/// offline receipt verification agree 100%. Distinguishes absent/`null` optional `status` from
+/// present non-string, blank, or unrecognized `status` values (mapping any malformed/unrecognized
+/// present `status` to `("malformed_status", 500)` instead of `200`).
+pub fn map_codex_ws_terminal_event(ev_type: &str, val: &Value) -> Option<(&'static str, u16)> {
+    match ev_type {
+        "response.completed" | "response.done" => {
+            let has_non_null_error = val.pointer("/response/error").is_some_and(|v| !v.is_null())
+                || val.pointer("/error").is_some_and(|v| !v.is_null());
+            let mut saw_failed = has_non_null_error;
+            let mut saw_malformed = false;
+            let mut saw_incomplete = false;
+            for ptr in ["/response/status", "/status"] {
+                let Some(raw_status) = val.pointer(ptr) else {
+                    continue;
+                };
+                if raw_status.is_null() {
+                    continue;
+                }
+                let Some(st_raw) = raw_status.as_str() else {
+                    // Present non-string status (number, bool, array, object) is malformed!
+                    saw_malformed = true;
+                    continue;
+                };
+                let st = st_raw.trim();
+                if st.is_empty() {
+                    // Present blank/whitespace-only status is malformed!
+                    saw_malformed = true;
+                } else if st.eq_ignore_ascii_case("completed") {
+                    // Valid completed status.
+                } else if st.eq_ignore_ascii_case("failed")
+                    || st.eq_ignore_ascii_case("cancelled")
+                    || st.eq_ignore_ascii_case("canceled")
+                {
+                    saw_failed = true;
+                } else if st.eq_ignore_ascii_case("incomplete")
+                    || st.eq_ignore_ascii_case("in_progress")
+                    || st.eq_ignore_ascii_case("queued")
+                {
+                    saw_incomplete = true;
+                } else {
+                    // Any unrecognized present status value fails closed as malformed.
+                    saw_malformed = true;
+                }
+            }
+            if saw_failed {
+                Some(("response.failed", 500))
+            } else if saw_malformed {
+                Some(("malformed_status", 500))
+            } else if saw_incomplete {
+                Some(("response.incomplete", 206))
+            } else if ev_type == "response.done" {
+                Some(("response.done", 200))
+            } else {
+                Some(("response.completed", 200))
+            }
+        }
+        "response.incomplete" => Some(("response.incomplete", 206)),
+        "response.failed" => Some(("response.failed", 500)),
+        "error" => Some(("error", 500)),
+        _ => None,
+    }
+}
+
 /// Tracks ONE client `response.create` / `response.append` turn on a Codex Responses WebSocket
 /// connection, accumulating server JSON events into canonical NDJSON for attestation receipts.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct CodexWsTurnTracker {
     ndjson: Vec<u8>,
     model: Option<String>,
+    observed_model_raw: Option<String>,
+    observed_model_canonical: Option<String>,
+    model_conflict: Option<String>,
     response_id: Option<String>,
+    invalidated_response_id: bool,
     delta_text: String,
+    delta_text_chars: usize,
     done_text: String,
+    done_text_chars: usize,
     final_output_text: Option<String>,
     error_message: Option<String>,
     terminal_event: Option<String>,
+}
+
+impl fmt::Debug for CodexWsTurnTracker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodexWsTurnTracker")
+            .field("ndjson_len", &self.ndjson.len())
+            .field("model", &self.model)
+            .field("has_model_conflict", &self.model_conflict.is_some())
+            .field("has_response_id", &self.response_id.is_some())
+            .field("invalidated_response_id", &self.invalidated_response_id)
+            .field("delta_text_len", &self.delta_text.len())
+            .field("done_text_len", &self.done_text.len())
+            .field("has_final_output_text", &self.final_output_text.is_some())
+            .field("has_error_message", &self.error_message.is_some())
+            .field("terminal_event", &self.terminal_event)
+            .finish()
+    }
 }
 
 impl Drop for CodexWsTurnTracker {
@@ -1860,6 +2506,15 @@ impl Drop for CodexWsTurnTracker {
         if let Some(ref mut s) = self.model {
             s.zeroize();
         }
+        if let Some(ref mut s) = self.observed_model_raw {
+            s.zeroize();
+        }
+        if let Some(ref mut s) = self.observed_model_canonical {
+            s.zeroize();
+        }
+        if let Some(ref mut s) = self.model_conflict {
+            s.zeroize();
+        }
         if let Some(ref mut s) = self.terminal_event {
             s.zeroize();
         }
@@ -1871,10 +2526,49 @@ impl CodexWsTurnTracker {
         Self::default()
     }
 
+    fn observe_lifecycle_model(&mut self, raw: &str, credit_primary: bool) {
+        if self.model_conflict.is_some() {
+            return;
+        }
+        let m = raw.trim();
+        if m.is_empty() {
+            return;
+        }
+        let (canon, _) = crate::policy::canonicalize_model_id(m);
+        if canon.is_empty() {
+            return;
+        }
+        match self.observed_model_canonical.as_deref() {
+            None => {
+                self.observed_model_raw = Some(m.to_string());
+                self.observed_model_canonical = Some(canon);
+                if credit_primary {
+                    self.model = Some(m.to_string());
+                }
+            }
+            Some(existing_canon) if existing_canon == canon => {
+                if credit_primary && self.model.is_none() {
+                    self.model = Some(m.to_string());
+                }
+            }
+            Some(_) => {
+                let existing_raw = self.observed_model_raw.as_deref().unwrap_or("");
+                let conflict = format!(
+                    "conflicting WebSocket lifecycle response models: {existing_raw:?} vs {m:?}"
+                );
+                if let Some(ref mut prev) = self.model {
+                    prev.zeroize();
+                }
+                self.model = None;
+                self.model_conflict = Some(conflict);
+            }
+        }
+    }
+
     /// Feeds one server WebSocket `Text` frame (JSON event) for the current turn.
     ///
     /// Returns `Ok(true)` once the turn reaches a terminal event (`"response.completed"`,
-    /// `"response.failed"`, `"response.incomplete"`, or `"error"`).
+    /// `"response.done"`, `"response.failed"`, `"response.incomplete"`, or `"error"`).
     pub fn feed_server_text(&mut self, json_text: &str) -> Result<bool> {
         if self.terminal_event.is_some() {
             bail!("CodexWsTurnTracker already reached terminal event");
@@ -1908,71 +2602,91 @@ impl CodexWsTurnTracker {
         self.ndjson.push(b'\n');
 
         let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        let is_lifecycle = is_authoritative_response_lifecycle_event(ev_type);
 
-        // Extract `response.model` (or top-level `model`) from `response.created` / `response.completed` / etc.
-        if let Some(m) = val
-            .pointer("/response/model")
-            .or_else(|| val.get("model"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            self.model = Some(m.to_string());
+        // [R6-H-M10 / R11-WS-H1 / R11-WS-M6] Accept authoritative positive serving model ONLY
+        // from `/response/model` on OpenAI Responses lifecycle events (never crediting a
+        // non-authoritative top-level `/model` for positive attribution), comparing canonical
+        // model IDs while preserving the original raw spelling for display, and still latching
+        // `model_conflict` if a non-authoritative top-level `/model` disagrees with `/response/model`.
+        if is_lifecycle {
+            if let Some(m) = val.pointer("/response/model").and_then(Value::as_str) {
+                self.observe_lifecycle_model(m, true);
+            }
+            if let Some(m) = val.get("model").and_then(Value::as_str) {
+                self.observe_lifecycle_model(m, false);
+            }
         }
 
-        // Extract `response.id` from `response.created` / `response.completed` / `response.incomplete` / `response.failed`.
-        if let Some(rid) = val
-            .pointer("/response/id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+        // [A5-M9] Accept `response.id` ONLY on lifecycle events, require consistency across the
+        // turn, and latch `invalidated_response_id = true` + clear `response_id = None` on any
+        // conflicting or oversized (> MAX_ANCHOR_RESPONSE_ID_BYTES) lifecycle `response.id`.
+        if is_lifecycle
+            && let Some(rid) = val.pointer("/response/id").and_then(Value::as_str)
+            && !rid.is_empty()
         {
-            self.response_id = Some(rid.to_string());
+            if rid.len() > MAX_ANCHOR_RESPONSE_ID_BYTES {
+                if let Some(ref mut prev) = self.response_id {
+                    prev.zeroize();
+                }
+                self.response_id = None;
+                self.invalidated_response_id = true;
+            } else if !self.invalidated_response_id {
+                match self.response_id.as_deref() {
+                    None => {
+                        self.response_id = Some(rid.to_string());
+                    }
+                    Some(existing) if existing == rid => {}
+                    Some(_) => {
+                        if let Some(ref mut prev) = self.response_id {
+                            prev.zeroize();
+                        }
+                        self.response_id = None;
+                        self.invalidated_response_id = true;
+                    }
+                }
+            }
         }
 
+        // [R11-WS-L10] Cap each preview buffer incrementally to `PREVIEW_MAX_CHARS` as text
+        // arrives so large multi-megabyte turns never retain redundant plaintext copies alongside
+        // canonical NDJSON.
         match ev_type {
             "response.output_text.delta" => {
                 if let Some(delta) = val.get("delta").and_then(Value::as_str) {
-                    self.delta_text.push_str(delta);
+                    append_preview_bounded(&mut self.delta_text, &mut self.delta_text_chars, delta);
                 }
             }
             "response.output_text.done" => {
                 if let Some(text) = val.get("text").and_then(Value::as_str) {
-                    self.done_text.push_str(text);
+                    append_preview_bounded(&mut self.done_text, &mut self.done_text_chars, text);
                 }
             }
-            "response.completed" => {
-                if let Some(out) = extract_response_output_text(&val) {
-                    self.final_output_text = Some(out);
+            _ => {
+                if let Some((terminal, _code)) = map_codex_ws_terminal_event(ev_type, &val) {
+                    match terminal {
+                        "response.completed" | "response.done" | "response.incomplete" => {
+                            if let Some(out) = extract_response_output_text(&val) {
+                                self.final_output_text = Some(out);
+                            }
+                        }
+                        "response.failed" | "error" => {
+                            if let Some(msg) = val
+                                .pointer("/response/error/message")
+                                .or_else(|| val.pointer("/error/message"))
+                                .or_else(|| val.get("message"))
+                                .and_then(Value::as_str)
+                            {
+                                let max_err_chars =
+                                    PREVIEW_MAX_CHARS.saturating_sub("[error] ".len());
+                                self.error_message = Some(truncate_chars(msg, max_err_chars));
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.terminal_event = Some(terminal.to_string());
                 }
-                self.terminal_event = Some("response.completed".to_string());
             }
-            "response.incomplete" => {
-                if let Some(out) = extract_response_output_text(&val) {
-                    self.final_output_text = Some(out);
-                }
-                self.terminal_event = Some("response.incomplete".to_string());
-            }
-            "response.failed" => {
-                if let Some(msg) = val
-                    .pointer("/response/error/message")
-                    .or_else(|| val.pointer("/error/message"))
-                    .or_else(|| val.get("message"))
-                    .and_then(Value::as_str)
-                {
-                    self.error_message = Some(msg.to_string());
-                }
-                self.terminal_event = Some("response.failed".to_string());
-            }
-            "error" => {
-                if let Some(msg) = val
-                    .pointer("/error/message")
-                    .or_else(|| val.get("message"))
-                    .and_then(Value::as_str)
-                {
-                    self.error_message = Some(msg.to_string());
-                }
-                self.terminal_event = Some("error".to_string());
-            }
-            _ => {}
         }
 
         Ok(self.terminal_event.is_some())
@@ -1983,11 +2697,36 @@ impl CodexWsTurnTracker {
     }
 
     pub fn response_model(&self) -> Option<&str> {
-        self.model.as_deref()
+        if self.model_conflict.is_some() {
+            None
+        } else {
+            self.model.as_deref()
+        }
+    }
+
+    /// Returns a diagnostic description if two authoritative lifecycle events reported conflicting
+    /// response models during this turn.
+    pub fn model_conflict(&self) -> Option<&str> {
+        self.model_conflict.as_deref()
     }
 
     pub fn response_id(&self) -> Option<&str> {
-        self.response_id.as_deref()
+        if self.invalidated_response_id {
+            None
+        } else {
+            self.response_id.as_deref()
+        }
+    }
+
+    /// Returns `true` if a conflicting or oversized lifecycle `response.id` invalidated continuity
+    /// anchoring for this turn; callers MUST treat `response_id() == None` as authoritative absence
+    /// rather than re-scraping the receipt body.
+    pub fn response_id_invalidated(&self) -> bool {
+        self.invalidated_response_id
+    }
+
+    pub fn is_response_id_invalidated(&self) -> bool {
+        self.invalidated_response_id
     }
 
     pub fn response_text_preview(&self) -> String {
@@ -2018,9 +2757,9 @@ impl CodexWsTurnTracker {
 
     pub fn status_code_equivalent(&self) -> u16 {
         match self.terminal_event.as_deref() {
-            Some("response.completed") => 200,
+            Some("response.completed" | "response.done") => 200,
             Some("response.incomplete") => 206,
-            Some("response.failed") | Some("error") => 500,
+            Some("response.failed" | "error" | "malformed_status") => 500,
             _ => 0,
         }
     }
@@ -3051,5 +3790,1346 @@ mod tests {
         assert_eq!(msgs2, vec![WsMessage::Text(second_payload.to_string())]);
         assert_eq!(dec.cursor, 0);
         assert!(dec.buf.is_empty());
+    }
+
+    #[test]
+    fn codex_ws_turn_tracker_bounds_response_id_length() {
+        // [R4-M1] Exact 512-byte response.id is accepted; 513-byte response.id is ignored.
+        let ok_id = "r".repeat(MAX_ANCHOR_RESPONSE_ID_BYTES);
+        let ok_ev = serde_json::json!({
+            "type": "response.completed",
+            "response": { "id": ok_id, "model": "gpt-6.2-astra", "output": [] }
+        })
+        .to_string();
+        let mut tracker_ok = CodexWsTurnTracker::new();
+        tracker_ok.feed_server_text(&ok_ev).unwrap();
+        assert_eq!(tracker_ok.response_id(), Some(ok_id.as_str()));
+
+        let too_long_id = "r".repeat(MAX_ANCHOR_RESPONSE_ID_BYTES + 1);
+        let long_ev = serde_json::json!({
+            "type": "response.completed",
+            "response": { "id": too_long_id, "model": "gpt-6.2-astra", "output": [] }
+        })
+        .to_string();
+        let mut tracker_long = CodexWsTurnTracker::new();
+        tracker_long.feed_server_text(&long_ev).unwrap();
+        assert_eq!(
+            tracker_long.response_id(),
+            None,
+            "CodexWsTurnTracker MUST ignore response.id > MAX_ANCHOR_RESPONSE_ID_BYTES"
+        );
+    }
+
+    #[test]
+    fn test_a5_m3_ws_oauth_code_and_code_verifier_rejection() {
+        let ok_req = concat!(
+            "GET /backend-api/codex/responses?encode=true&codec=json HTTP/1.1\r\n",
+            "Host: chatgpt.com\r\n",
+            "Connection: Upgrade\r\n",
+            "Upgrade: websocket\r\n",
+            "Sec-WebSocket-Version: 13\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "\r\n",
+        );
+        assert!(parse_and_split_ws_upgrade(ok_req.as_bytes(), "chatgpt.com").is_ok());
+
+        for (target, secret_val) in [
+            ("/backend-api/codex/responses?code=OAUTH_WS_SECRET_CODE_777", "OAUTH_WS_SECRET_CODE_777"),
+            ("/backend-api/codex/responses?CODE=OAUTH_WS_SECRET_CODE_777", "OAUTH_WS_SECRET_CODE_777"),
+            ("/backend-api/codex/responses?%63%6f%64%65=OAUTH_WS_SECRET_CODE_777", "OAUTH_WS_SECRET_CODE_777"),
+            ("/backend-api/codex/responses?code_verifier=PKCE_WS_SECRET_888", "PKCE_WS_SECRET_888"),
+            ("/backend-api/codex/responses?Code_Verifier=PKCE_WS_SECRET_888", "PKCE_WS_SECRET_888"),
+            ("/backend-api/codex/responses?%63ode_%76erifier=PKCE_WS_SECRET_888", "PKCE_WS_SECRET_888"),
+        ] {
+            let raw = format!(
+                "GET {target} HTTP/1.1\r\n\
+                 Host: chatgpt.com\r\n\
+                 Connection: Upgrade\r\n\
+                 Upgrade: websocket\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 \r\n"
+            );
+            let err = parse_and_split_ws_upgrade(raw.as_bytes(), "chatgpt.com")
+                .expect_err(&format!("WS upgrade must reject {target:?}"));
+            assert!(
+                !format!("{err:#}").contains(secret_val),
+                "WS upgrade error MUST NOT echo secret parameter value: {err:#}"
+            );
+
+            let mut masked = raw.into_bytes();
+            let header_len = masked.len();
+            masked.push(CONTENT_APPLICATION_DATA);
+            let layout = Record0Layout {
+                header_len,
+                secret_spans: vec![],
+                masked_inner_plaintext: masked,
+            };
+            let v_err = validate_ws_upgrade_layout(&layout, "chatgpt.com")
+                .expect_err(&format!("Verifier WS layout must reject {target:?}"));
+            assert!(
+                !format!("{v_err:#}").contains(secret_val),
+                "Verifier WS layout error MUST NOT echo secret parameter value: {v_err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a5_m8_ws_101_sec_websocket_protocol_validation() {
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+
+        let make_101 = |extra_headers: &str| -> Vec<u8> {
+            format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\
+                 {extra_headers}\
+                 \r\n"
+            )
+            .into_bytes()
+        };
+
+        // 1. Default parse_and_verify_ws_101 (no offered protocols) rejects ANY Sec-WebSocket-Protocol.
+        assert!(parse_and_verify_ws_101(&make_101("Sec-WebSocket-Protocol: realtime\r\n"), key).is_err());
+        assert!(parse_and_verify_ws_101(&make_101("Sec-WebSocket-Protocol: \r\n"), key).is_err());
+
+        // 2. Duplicate Sec-WebSocket-Protocol headers are always rejected.
+        let offered = vec!["realtime".to_string(), "chat.v1".to_string()];
+        let dup_101 = make_101("Sec-WebSocket-Protocol: realtime\r\nSec-WebSocket-Protocol: realtime\r\n");
+        assert!(parse_and_verify_ws_101_with_protocols(&dup_101, key, &offered).is_err());
+
+        // 3. Exact single matching offered protocol succeeds.
+        let ok_101 = make_101("Sec-WebSocket-Protocol: realtime\r\n");
+        let parsed = parse_and_verify_ws_101_with_protocols(&ok_101, key, &offered)
+            .expect("exact offered protocol must succeed")
+            .expect("complete 101");
+        assert_eq!(parsed.negotiated_protocol(), Some("realtime"));
+
+        // 4. Omitted Sec-WebSocket-Protocol is permitted even when protocols were offered.
+        let no_proto = make_101("");
+        let parsed_none = parse_and_verify_ws_101_with_protocols(&no_proto, key, &offered)
+            .expect("omitted protocol must succeed")
+            .expect("complete 101");
+        assert_eq!(parsed_none.negotiated_protocol(), None);
+
+        // 5. Unoffered, case-mismatched, comma-list, empty, or non-tchar values are rejected.
+        for bad_hdr in [
+            "Sec-WebSocket-Protocol: other\r\n",
+            "Sec-WebSocket-Protocol: REALTIME\r\n",
+            "Sec-WebSocket-Protocol: realtime, chat.v1\r\n",
+            "Sec-WebSocket-Protocol: \r\n",
+            "Sec-WebSocket-Protocol: real time\r\n",
+        ] {
+            assert!(
+                parse_and_verify_ws_101_with_protocols(&make_101(bad_hdr), key, &offered).is_err(),
+                "must reject invalid/unmatched Sec-WebSocket-Protocol header: {bad_hdr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a5_m9_codex_ws_turn_tracker_response_id_lifecycle_and_invalidation() {
+        // 1. Non-lifecycle events carrying /response/id MUST NOT set or overwrite response_id.
+        let mut t_non_lifecycle = CodexWsTurnTracker::new();
+        t_non_lifecycle
+            .feed_server_text(r#"{"type":"codex.rate_limits","response":{"id":"spoof_1"}}"#)
+            .unwrap();
+        assert_eq!(t_non_lifecycle.response_id(), None);
+        t_non_lifecycle
+            .feed_server_text(r#"{"type":"response.output_text.delta","delta":"hi","response":{"id":"spoof_2"}}"#)
+            .unwrap();
+        assert_eq!(t_non_lifecycle.response_id(), None);
+        t_non_lifecycle
+            .feed_server_text(r#"{"type":"response.created","response":{"id":"resp_real","model":"gpt-6.2-astra"}}"#)
+            .unwrap();
+        assert_eq!(t_non_lifecycle.response_id(), Some("resp_real"));
+        // Subsequent non-lifecycle event with different /response/id must NOT overwrite or poison.
+        t_non_lifecycle
+            .feed_server_text(r#"{"type":"response.output_item.added","response":{"id":"spoof_3"}}"#)
+            .unwrap();
+        assert_eq!(t_non_lifecycle.response_id(), Some("resp_real"));
+        assert!(!t_non_lifecycle.is_response_id_invalidated());
+        t_non_lifecycle
+            .feed_server_text(r#"{"type":"response.in_progress","response":{"id":"resp_real"}}"#)
+            .unwrap();
+        let done_completed = t_non_lifecycle
+            .feed_server_text(r#"{"type":"response.completed","response":{"id":"resp_real"}}"#)
+            .unwrap();
+        assert!(done_completed);
+        assert_eq!(t_non_lifecycle.response_id(), Some("resp_real"));
+        assert!(!t_non_lifecycle.is_response_id_invalidated());
+        assert!(!t_non_lifecycle.response_id_invalidated());
+
+        // `response.done` is also a terminal lifecycle event preserving consistent response_id.
+        let mut t_done = CodexWsTurnTracker::new();
+        assert!(!t_done
+            .feed_server_text(r#"{"type":"response.created","response":{"id":"resp_real"}}"#)
+            .unwrap());
+        assert!(t_done
+            .feed_server_text(r#"{"type":"response.done","response":{"id":"resp_real","status":"completed"}}"#)
+            .unwrap());
+        assert_eq!(t_done.response_id(), Some("resp_real"));
+        assert!(!t_done.response_id_invalidated());
+
+        // 2. Conflicting lifecycle response_ids latch invalidated_response_id = true and clear ID.
+        let mut t_conflict = CodexWsTurnTracker::new();
+        t_conflict
+            .feed_server_text(r#"{"type":"response.created","response":{"id":"resp_first"}}"#)
+            .unwrap();
+        assert_eq!(t_conflict.response_id(), Some("resp_first"));
+        t_conflict
+            .feed_server_text(r#"{"type":"response.in_progress","response":{"id":"resp_second"}}"#)
+            .unwrap();
+        assert_eq!(t_conflict.response_id(), None);
+        assert!(t_conflict.is_response_id_invalidated());
+        // Later lifecycle event cannot un-invalidate it.
+        t_conflict
+            .feed_server_text(r#"{"type":"response.completed","response":{"id":"resp_first"}}"#)
+            .unwrap();
+        assert_eq!(t_conflict.response_id(), None);
+        assert!(t_conflict.is_response_id_invalidated());
+
+        // 3. Oversized lifecycle response_id (> 512 B) after a valid one clears and latches invalidation.
+        let mut t_oversized = CodexWsTurnTracker::new();
+        t_oversized
+            .feed_server_text(r#"{"type":"response.created","response":{"id":"resp_ok"}}"#)
+            .unwrap();
+        assert_eq!(t_oversized.response_id(), Some("resp_ok"));
+        let too_long = "z".repeat(MAX_ANCHOR_RESPONSE_ID_BYTES + 1);
+        t_oversized
+            .feed_server_text(
+                &serde_json::json!({
+                    "type": "response.in_progress",
+                    "response": { "id": too_long }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(t_oversized.response_id(), None);
+        assert!(t_oversized.is_response_id_invalidated());
+        t_oversized
+            .feed_server_text(r#"{"type":"response.completed","response":{"id":"resp_ok"}}"#)
+            .unwrap();
+        assert_eq!(t_oversized.response_id(), None);
+        assert!(t_oversized.is_response_id_invalidated());
+    }
+
+    #[test]
+    fn test_a5_m10_ws_stream_decoder_slice_zeroize_on_drain_retains_capacity() {
+        let mut dec = WsStreamDecoder::new(false);
+        let large_msg = "X".repeat(128 * 1024);
+        let large_frame = encode_ws_message(&WsMessage::Text(large_msg.clone()), false).unwrap();
+        let msgs = dec.feed(&large_frame).unwrap();
+        assert_eq!(msgs, vec![WsMessage::Text(large_msg)]);
+        assert!(dec.buf.is_empty());
+        assert_eq!(dec.cursor, 0);
+        let cap_after_large = dec.buf.capacity();
+        assert!(cap_after_large >= 128 * 1024);
+
+        // Empty drains and many small frames reuse buffer cleanly with slice-only zeroize.
+        assert!(dec.feed(&[]).unwrap().is_empty());
+        let small = encode_ws_message(&WsMessage::Text("hi".to_string()), false).unwrap();
+        for _ in 0..200 {
+            let out = dec.feed(&small).unwrap();
+            assert_eq!(out, vec![WsMessage::Text("hi".to_string())]);
+            assert!(dec.buf.is_empty());
+            assert_eq!(dec.cursor, 0);
+        }
+        assert_eq!(dec.buf.capacity(), cap_after_large);
+        drop(dec);
+    }
+
+    #[test]
+    fn test_a5_m11_ws_validate_layout_linear_dense_secret_spans() {
+        let mut raw = String::from(
+            "GET /backend-api/codex/responses HTTP/1.1\r\n\
+             Host: chatgpt.com\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        );
+        let mut secret_hdrs = 0usize;
+        while raw.len() < 15_500 {
+            raw.push_str(&format!("X-Api-Key: wssec{secret_hdrs:04}\r\n"));
+            secret_hdrs += 1;
+        }
+        raw.push_str("\r\n");
+
+        let split = parse_and_split_ws_upgrade(raw.as_bytes(), "chatgpt.com")
+            .expect("dense secret-header WS upgrade Record 0 should validate in O(N)");
+        assert_eq!(split.record0_layout.secret_spans.len(), secret_hdrs);
+        let validated = validate_ws_upgrade_layout(&split.record0_layout, "chatgpt.com")
+            .expect("Verifier O(N) WS upgrade validation should succeed");
+        assert_eq!(validated.secret_header_names.len(), secret_hdrs);
+
+        let mut bad_nul = split.record0_layout.clone();
+        bad_nul.masked_inner_plaintext[0] = 0;
+        assert!(validate_ws_upgrade_layout(&bad_nul, "chatgpt.com").is_err());
+
+        let mut bad_overlap = split.record0_layout.clone();
+        bad_overlap.secret_spans[0].start -= 2;
+        bad_overlap.masked_inner_plaintext
+            [bad_overlap.secret_spans[0].start..bad_overlap.secret_spans[0].end]
+            .fill(0);
+        assert!(validate_ws_upgrade_layout(&bad_overlap, "chatgpt.com").is_err());
+    }
+
+    #[test]
+    fn test_r6_h1_m10_m11_codex_ws_tracker_lifecycle_model_and_response_done() {
+        // 1. [R6-H-M10] Non-lifecycle events MUST NOT set or overwrite response_model.
+        let mut t = CodexWsTurnTracker::new();
+        t.feed_server_text(r#"{"type":"codex.rate_limits","model":"spoofed-low","response":{"model":"spoofed-nested"}}"#)
+            .unwrap();
+        assert_eq!(t.response_model(), None);
+        assert_eq!(t.model_conflict(), None);
+
+        t.feed_server_text(
+            r#"{"type":"response.created","response":{"id":"resp_1","model":"gpt-6.2-astra","status":"in_progress"}}"#,
+        )
+        .unwrap();
+        assert_eq!(t.response_model(), Some("gpt-6.2-astra"));
+        assert_eq!(t.model_conflict(), None);
+
+        // Non-lifecycle event with a different model MUST be ignored (no overwrite, no false conflict).
+        t.feed_server_text(
+            r#"{"type":"response.output_text.delta","delta":"hi","model":"spoofed-delta"}"#,
+        )
+        .unwrap();
+        assert_eq!(t.response_model(), Some("gpt-6.2-astra"));
+        assert_eq!(t.model_conflict(), None);
+
+        // Authoritative lifecycle event with conflicting model latches conflict & clears model.
+        let mut t_conflict = CodexWsTurnTracker::new();
+        t_conflict
+            .feed_server_text(
+                r#"{"type":"response.created","response":{"id":"resp_1","model":"gpt-6.2-astra"}}"#,
+            )
+            .unwrap();
+        assert!(t_conflict
+            .feed_server_text(
+                r#"{"type":"response.completed","response":{"id":"resp_1","model":"gpt-4o-mini","status":"completed"}}"#,
+            )
+            .unwrap());
+        assert_eq!(t_conflict.response_model(), None);
+        assert!(
+            t_conflict
+                .model_conflict()
+                .is_some_and(|c| c.contains("gpt-6.2-astra") && c.contains("gpt-4o-mini"))
+        );
+
+        // 2. [R6-H-H1] `response_id_invalidated()` reports authoritative absence on conflict/oversize.
+        let mut t_inv = CodexWsTurnTracker::new();
+        t_inv
+            .feed_server_text(r#"{"type":"response.created","response":{"id":"resp_a"}}"#)
+            .unwrap();
+        assert!(!t_inv.response_id_invalidated());
+        t_inv
+            .feed_server_text(r#"{"type":"response.completed","response":{"id":"resp_b"}}"#)
+            .unwrap();
+        assert!(t_inv.response_id_invalidated());
+        assert_eq!(t_inv.response_id(), None);
+
+        // 3. [R6-H-M11] `response.done` handles completed / failed / cancelled / incomplete identically to `response.completed`.
+        let mut t_done_ok = CodexWsTurnTracker::new();
+        assert!(t_done_ok
+            .feed_server_text(
+                r#"{"type":"response.done","response":{"id":"resp_ok","model":"gpt-6.2-astra","status":"completed","output_text":"done text"}}"#
+            )
+            .unwrap());
+        assert!(t_done_ok.is_complete());
+        assert_eq!(t_done_ok.terminal_event_type(), Some("response.done"));
+        assert_eq!(t_done_ok.status_code_equivalent(), 200);
+        assert_eq!(t_done_ok.response_model(), Some("gpt-6.2-astra"));
+        assert_eq!(t_done_ok.response_text_preview(), "done text");
+
+        for bad_status in ["failed", "cancelled"] {
+            let mut t_done_fail = CodexWsTurnTracker::new();
+            let ev = serde_json::json!({
+                "type": "response.done",
+                "response": {
+                    "id": "resp_fail",
+                    "model": "gpt-6.2-astra",
+                    "status": bad_status,
+                    "error": { "message": "upstream aborted" }
+                }
+            })
+            .to_string();
+            assert!(t_done_fail.feed_server_text(&ev).unwrap());
+            assert_eq!(t_done_fail.terminal_event_type(), Some("response.failed"));
+            assert_eq!(t_done_fail.status_code_equivalent(), 500);
+            assert_eq!(t_done_fail.response_text_preview(), "[error] upstream aborted");
+        }
+
+        for inc_status in ["incomplete", "in_progress", "queued"] {
+            let mut t_done_inc = CodexWsTurnTracker::new();
+            let ev = serde_json::json!({
+                "type": "response.done",
+                "response": {
+                    "id": "resp_inc",
+                    "model": "gpt-6.2-astra",
+                    "status": inc_status,
+                    "output_text": "partial"
+                }
+            })
+            .to_string();
+            assert!(t_done_inc.feed_server_text(&ev).unwrap());
+            assert_eq!(t_done_inc.terminal_event_type(), Some("response.incomplete"));
+            assert_eq!(t_done_inc.status_code_equivalent(), 206);
+        }
+
+        // `response.completed` with embedded `status: "failed"` also maps to failed (500).
+        let mut t_comp_fail = CodexWsTurnTracker::new();
+        assert!(t_comp_fail
+            .feed_server_text(
+                r#"{"type":"response.completed","response":{"id":"resp_cf","status":"failed","error":{"message":"boom"}}}"#
+            )
+            .unwrap());
+        assert_eq!(t_comp_fail.terminal_event_type(), Some("response.failed"));
+        assert_eq!(t_comp_fail.status_code_equivalent(), 500);
+    }
+
+    #[test]
+    fn test_r6_m8_m9_l1_l2_l7_l10_ws_subprotocol_digests_close_latch_and_debug() {
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let accept = compute_ws_accept_key(key);
+
+        // 1. [R6-H-M8] Privacy-preserving SHA-384 subprotocol offer verification works even when
+        //    Sec-WebSocket-Protocol is ZK-masked in Record 0!
+        let raw_upgrade = concat!(
+            "GET /backend-api/codex/responses HTTP/1.1\r\n",
+            "Host: chatgpt.com\r\n",
+            "Connection: Upgrade\r\n",
+            "Upgrade: websocket\r\n",
+            "Sec-WebSocket-Version: 13\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "Sec-WebSocket-Protocol: realtime, openai-insecure-api-key.sk-proj-secret12345\r\n",
+            "\r\n",
+        );
+        let digests_from_raw =
+            extract_offered_ws_protocol_sha384s_from_raw_head(raw_upgrade.as_bytes()).unwrap();
+        let split = parse_and_split_ws_upgrade(raw_upgrade.as_bytes(), "chatgpt.com").unwrap();
+        let digests_from_split = extract_offered_ws_protocol_sha384s_from_split(&split);
+        let digests_from_hdrs = extract_offered_ws_protocol_sha384s(&[(
+            "Sec-WebSocket-Protocol".into(),
+            "realtime, openai-insecure-api-key.sk-proj-secret12345".into(),
+        )]);
+        assert_eq!(digests_from_raw.len(), 2);
+        assert_eq!(digests_from_raw, digests_from_split);
+        assert_eq!(digests_from_raw, digests_from_hdrs);
+
+        // Also works on a Record0Layout-masked head where Authorization contains 0x00 masked bytes
+        // while Sec-WebSocket-Protocol itself is unmasked, and rejects masked Sec-WebSocket-Protocol.
+        let masked_other_hdr = concat!(
+            "GET /backend-api/codex/responses HTTP/1.1\r\n",
+            "Host: chatgpt.com\r\n",
+            "Authorization: Bearer \0\0\0\0\0\0\r\n",
+            "Sec-WebSocket-Protocol: realtime\r\n",
+            "\r\n",
+        );
+        assert_eq!(
+            extract_offered_ws_protocol_sha384s_from_raw_head(masked_other_hdr.as_bytes()).unwrap(),
+            vec![hash_ws_protocol_token_sha384("realtime")]
+        );
+        assert!(
+            extract_offered_ws_protocol_sha384s_from_raw_head(
+                &split.record0_layout.masked_inner_plaintext[..split.record0_layout.header_len]
+            )
+            .is_err(),
+            "masked Sec-WebSocket-Protocol containing 0x00 must not silently parse"
+        );
+
+        let resp_ok = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\
+             Sec-WebSocket-Protocol: realtime\r\n\
+             \r\n"
+        );
+        let parsed_101 = parse_and_verify_ws_101_with_protocol_digests(
+            resp_ok.as_bytes(),
+            key,
+            &digests_from_raw,
+        )
+        .unwrap()
+        .expect("valid negotiated subprotocol");
+        assert_eq!(parsed_101.negotiated_protocol(), Some("realtime"));
+
+        // Unoffered protocol rejected.
+        let resp_bad = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\
+             Sec-WebSocket-Protocol: unoffered\r\n\
+             \r\n"
+        );
+        assert!(
+            parse_and_verify_ws_101_with_protocol_digests(
+                resp_bad.as_bytes(),
+                key,
+                &digests_from_raw
+            )
+            .is_err()
+        );
+
+        // 2. [R6-H-L1] Incremental 101 parser finds \r\n\r\n split across 1-byte appends without rescanning.
+        let mut inc_buf = Vec::new();
+        let mut scan_off = 0usize;
+        let mut got_inc = None;
+        for &b in resp_ok.as_bytes() {
+            inc_buf.push(b);
+            if let Some(p) = parse_and_verify_ws_101_with_protocol_digests_incremental(
+                &inc_buf,
+                key,
+                &digests_from_raw,
+                &mut scan_off,
+            )
+            .unwrap()
+            {
+                got_inc = Some(p);
+                break;
+            }
+        }
+        assert_eq!(got_inc.unwrap().negotiated_protocol(), Some("realtime"));
+
+        // 3. [R6-H-L2] WebSocket 101 MUST reject Content-Length: 0 (RFC 9110 §8.6).
+        let resp_cl0 = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\
+             Content-Length: 0\r\n\
+             \r\n"
+        );
+        assert!(parse_and_verify_ws_101(resp_cl0.as_bytes(), key).is_err());
+
+        // 4. [R6-H-M9] WsStreamDecoder rejects ANY data frame after Close (even in the same batch!).
+        let close_frame = encode_ws_message(&WsMessage::Close(Some(1000), "bye".into()), false).unwrap();
+        let text_frame = encode_ws_message(
+            &WsMessage::Text(r#"{"type":"response.completed"}"#.into()),
+            false,
+        )
+        .unwrap();
+        let mut batched = close_frame.clone();
+        batched.extend_from_slice(&text_frame);
+        let mut dec_batch = WsStreamDecoder::new(false);
+        assert!(
+            dec_batch.feed(&batched).is_err(),
+            "R6-H-M9: Text frame batched after Close MUST fail closed"
+        );
+        // Also fails when split across separate feed() calls.
+        let mut dec_split = WsStreamDecoder::new(false);
+        let msgs = dec_split.feed(&close_frame).unwrap();
+        assert_eq!(msgs, vec![WsMessage::Close(Some(1000), "bye".into())]);
+        assert!(dec_split.is_peer_closed());
+        assert!(
+            dec_split.feed(&text_frame).is_err(),
+            "R6-H-M9: Text frame in subsequent read after Close MUST fail closed"
+        );
+
+        // 5. [R6-H-L7] Redacted Debug on Ws101Response, CodexWsTurnTracker, and WsStreamDecoder.
+        let ws101_dbg = format!("{parsed_101:?}");
+        assert!(!ws101_dbg.contains(&accept));
+        assert!(ws101_dbg.contains("header_count"));
+
+        let mut tracker_dbg = CodexWsTurnTracker::new();
+        tracker_dbg
+            .feed_server_text(
+                r#"{"type":"response.completed","response":{"id":"resp_secret_id","model":"gpt-6.2-astra","output_text":"PRIVATE_WS_ANSWER_999"}}"#,
+            )
+            .unwrap();
+        let td = format!("{tracker_dbg:?}");
+        assert!(!td.contains("PRIVATE_WS_ANSWER_999"));
+        assert!(!td.contains("resp_secret_id"));
+
+        // 6. [R6-H-L10] Invalid bracketed IPv6 host rejected in WS upgrade.
+        let bad_v6_ws = concat!(
+            "GET /backend-api/codex/responses HTTP/1.1\r\n",
+            "Host: [::::]\r\n",
+            "Connection: Upgrade\r\n",
+            "Upgrade: websocket\r\n",
+            "Sec-WebSocket-Version: 13\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "\r\n",
+        );
+        assert!(parse_and_split_ws_upgrade(bad_v6_ws.as_bytes(), "[::::]").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_r7_m5_m7_l1_l2_ws_protocol_binding_malformed_status_close_frag_and_redaction() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let accept = compute_ws_accept_key(key);
+
+        // 1. [R7-H-M5] Record 0 with masked Sec-WebSocket-Protocol rejects echoed 101 subprotocol
+        //    on the Verifier side, while still accepting 101 with NO echoed subprotocol.
+        let raw_with_proto = concat!(
+            "GET /backend-api/codex/responses HTTP/1.1\r\n",
+            "Host: chatgpt.com\r\n",
+            "Connection: Upgrade\r\n",
+            "Upgrade: websocket\r\n",
+            "Sec-WebSocket-Version: 13\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "Sec-WebSocket-Protocol: realtime, openai-insecure-api-key.sk-proj-secret12345\r\n",
+            "\r\n",
+        );
+        let split_masked =
+            parse_and_split_ws_upgrade(raw_with_proto.as_bytes(), "chatgpt.com").unwrap();
+        assert!(record0_has_masked_ws_protocol(&split_masked.record0_layout));
+        assert!(
+            verified_offered_ws_protocol_sha384s_for_record0(&split_masked.record0_layout)
+                .unwrap()
+                .is_empty()
+        );
+        let resp_echo = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\
+             Sec-WebSocket-Protocol: realtime\r\n\
+             \r\n"
+        );
+        let mut off = 0usize;
+        assert!(
+            parse_and_verify_ws_101_for_record0_incremental(
+                resp_echo.as_bytes(),
+                &split_masked.record0_layout,
+                key,
+                &mut off,
+            )
+            .is_err(),
+            "R7-H-M5: Verifier must reject echoed Sec-WebSocket-Protocol when offer is masked in Record 0"
+        );
+        let resp_no_proto = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\
+             \r\n"
+        );
+        let mut off2 = 0usize;
+        assert!(
+            parse_and_verify_ws_101_for_record0_incremental(
+                resp_no_proto.as_bytes(),
+                &split_masked.record0_layout,
+                key,
+                &mut off2,
+            )
+            .unwrap()
+            .is_some(),
+            "R7-H-M5: 101 without echoed Sec-WebSocket-Protocol must succeed"
+        );
+        // Unmasked raw upgrade head helper (used by agy_proxy) extracts key + digests cleanly.
+        let (extracted_key, extracted_digests) =
+            extract_ws_key_and_protocol_digests_from_raw_head(raw_with_proto.as_bytes()).unwrap();
+        assert_eq!(extracted_key, key);
+        assert_eq!(extracted_digests.len(), 2);
+
+        // 2. [R7-H-M7] Present non-string, blank, or unrecognized status maps to ("malformed_status", 500),
+        //    while absent or null optional status still maps to 200.
+        for ok_ev in [
+            serde_json::json!({"type": "response.completed", "response": {"id": "r1"}}),
+            serde_json::json!({"type": "response.completed", "response": {"id": "r1", "status": null}}),
+            serde_json::json!({"type": "response.done", "response": {"id": "r1", "status": "completed"}}),
+        ] {
+            let ev_type = ok_ev["type"].as_str().unwrap();
+            let (_, code) = map_codex_ws_terminal_event(ev_type, &ok_ev).unwrap();
+            assert_eq!(code, 200);
+        }
+        for bad_ev in [
+            serde_json::json!({"type": "response.completed", "response": {"status": ""}}),
+            serde_json::json!({"type": "response.completed", "response": {"status": "   "}}),
+            serde_json::json!({"type": "response.done", "response": {"status": 123}}),
+            serde_json::json!({"type": "response.done", "response": {"status": true}}),
+            serde_json::json!({"type": "response.completed", "response": {"status": {}}}),
+            serde_json::json!({"type": "response.done", "status": []}),
+            serde_json::json!({"type": "response.done", "response": {"status": "unexpected_state"}}),
+            serde_json::json!({"type": "response.completed", "response": {"status": "completed"}, "status": ""}),
+        ] {
+            let ev_type = bad_ev["type"].as_str().unwrap();
+            assert_eq!(
+                map_codex_ws_terminal_event(ev_type, &bad_ev),
+                Some(("malformed_status", 500)),
+                "R7-H-M7: malformed/unrecognized status must map to (malformed_status, 500): {bad_ev}"
+            );
+            let mut tracker = CodexWsTurnTracker::new();
+            assert!(tracker.feed_server_text(&bad_ev.to_string()).unwrap());
+            assert_eq!(tracker.terminal_event_type(), Some("malformed_status"));
+            assert_eq!(tracker.status_code_equivalent(), 500);
+        }
+
+        // 3. [R7-H-L1] Valid Close during an in-progress fragmented message clears & zeroizes
+        //    frag_opcode/frag_buf so subsequent clean EOF returns Ok(None) instead of truncation.
+        let mut frag_start_frame = vec![0x01u8, 0x05u8]; // FIN=0, Text, len=5
+        frag_start_frame.extend_from_slice(b"hello");
+        let close_frame =
+            encode_ws_message(&WsMessage::Close(Some(1000), "done".into()), false).unwrap();
+
+        let (mut writer, mut reader) = tokio::io::duplex(256);
+        writer.write_all(&frag_start_frame).await.unwrap();
+        writer.write_all(&close_frame).await.unwrap();
+        drop(writer);
+
+        let mut dec = WsStreamDecoder::new(false);
+        let first = dec.read_next_message(&mut reader).await.unwrap();
+        assert_eq!(first, Some(WsMessage::Close(Some(1000), "done".into())));
+        assert!(
+            !dec.has_buffered_incomplete(),
+            "R7-H-L1: abandoned fragmentation state must be cleared on valid Close"
+        );
+        assert!(
+            dec.read_next_message(&mut reader).await.unwrap().is_none(),
+            "R7-H-L1: clean EOF after valid Close mid-fragmentation must return Ok(None)"
+        );
+
+        // 4. [R7-H-L2] validate_ws_upgrade_layout MUST NOT echo rejected Authorization prefix bytes.
+        let leaked_prefix = "Token WS_SECRET_PREFIX_999 ";
+        let mut masked = format!(
+            "GET /backend-api/codex/responses HTTP/1.1\r\n\
+             Host: chatgpt.com\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: {key}\r\n\
+             Authorization: {leaked_prefix}"
+        )
+        .into_bytes();
+        let span_start = masked.len();
+        masked.extend_from_slice(&[0u8; 8]);
+        let span_end = masked.len();
+        masked.extend_from_slice(b"\r\n\r\n");
+        let header_len = masked.len();
+        masked.push(CONTENT_APPLICATION_DATA);
+        let bad_layout = Record0Layout {
+            header_len,
+            secret_spans: vec![SecretSpan {
+                header_name: "authorization".into(),
+                start: span_start,
+                end: span_end,
+            }],
+            masked_inner_plaintext: masked,
+        };
+        let err = validate_ws_upgrade_layout(&bad_layout, "chatgpt.com")
+            .expect_err("disallowed Authorization prefix must fail validation");
+        let err_msg = format!("{err:#}");
+        assert!(
+            !err_msg.contains("WS_SECRET_PREFIX_999") && !err_msg.contains("Token "),
+            "R7-H-L2: WS validation error must NEVER echo rejected Authorization prefix bytes: {err_msg}"
+        );
+        assert!(err_msg.contains("disallowed public prefix"));
+    }
+
+    #[test]
+    fn test_r8_ws_m2_m3_raw_101_secret_headers_and_multi_protocol_leak_scan() {
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let accept = compute_ws_accept_key(key);
+
+        // 1. [R8-HTTP-M1/M2] Ws101Response::all_secret_response_headers preserves exact raw
+        //    non-UTF-8 wire bytes (obs-text) and Set-Cookie header type context.
+        let mut raw_101 = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n"
+        )
+        .into_bytes();
+        raw_101.extend_from_slice(b"X-Auth-Token: ws101\xff\xfeRawToken\r\n");
+        raw_101.extend_from_slice(
+            b"Set-Cookie: ws_sid=wsCookie\x80Secret; Path=/; ExtAttr=PublicWsExt123\r\n\r\n",
+        );
+        let parsed = parse_and_verify_ws_101(&raw_101, key)
+            .expect("valid 101 response")
+            .expect("complete 101 response");
+        let typed = parsed.all_secret_response_headers();
+        assert!(typed.contains(&("x-auth-token".to_string(), b"ws101\xff\xfeRawToken".to_vec())));
+        assert!(typed.contains(&(
+            "set-cookie".to_string(),
+            b"ws_sid=wsCookie\x80Secret; Path=/; ExtAttr=PublicWsExt123".to_vec(),
+        )));
+
+        let slices: Vec<crate::http::TypedSecretSlice<'_>> = typed
+            .iter()
+            .map(|(k, v)| crate::http::TypedSecretSlice {
+                header_name: k.as_str(),
+                value: v.as_slice(),
+            })
+            .collect();
+        assert!(
+            !crate::http::scan_for_typed_secret_leaks(&[("h", b"echo ws101\xff\xfeRawToken")], &slices)
+                .is_empty()
+        );
+        assert!(
+            crate::http::scan_for_typed_secret_leaks(&[("h", b"PublicWsExt123")], &slices)
+                .is_empty()
+        );
+
+        // 2. [R8-HTTP-M3] Multi-offer Sec-WebSocket-Protocol split via parse_and_split_ws_upgrade
+        //    matches collect_ws_protocol_token_sha384s AND detects individual reflected offers!
+        let upgrade_req = format!(
+            "GET /v1/realtime HTTP/1.1\r\n\
+             Host: api.openai.com\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: {key}\r\n\
+             Sec-WebSocket-Protocol: realtime, opaque-ws-secret-alpha, second-ws-secret-beta\r\n\r\n"
+        );
+        let split = parse_and_split_ws_upgrade(upgrade_req.as_bytes(), "api.openai.com")
+            .expect("valid WS upgrade");
+        let digests = extract_offered_ws_protocol_sha384s_from_split(&split);
+        assert_eq!(digests.len(), 3);
+        assert!(digests.contains(&hash_ws_protocol_token_sha384("opaque-ws-secret-alpha")));
+        assert!(digests.contains(&hash_ws_protocol_token_sha384("second-ws-secret-beta")));
+
+        let typed_req = split.typed_secret_slices();
+        assert!(
+            !crate::http::scan_for_typed_secret_leaks(
+                &[("receipt", b"leaked opaque-ws-secret-alpha here")],
+                &typed_req
+            )
+            .is_empty(),
+            "R8-HTTP-M3: individual Sec-WebSocket-Protocol offer #2 must be caught"
+        );
+        assert!(
+            !crate::http::scan_for_typed_secret_leaks(
+                &[("receipt", b"leaked second-ws-secret-beta here")],
+                &typed_req
+            )
+            .is_empty(),
+            "R8-HTTP-M3: individual Sec-WebSocket-Protocol offer #3 must be caught"
+        );
+    }
+
+    #[test]
+    fn test_r9_ws_m1_m3_dpop_masking_and_1xx_interim_responses() {
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let accept = compute_ws_accept_key(key);
+
+        // 1. [R9-HTTP-M1] RFC 9449 `DPoP` header on a WebSocket upgrade request MUST be masked in
+        //    Record 0 and rejected if left unmasked.
+        let dpop_jwt = "eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVTMjU2In0.eyJqdGkiOiJ3cy0xMjMifQ.wsDPoPSig999";
+        let req_with_dpop = format!(
+            "GET /v1/realtime HTTP/1.1\r\n\
+             Host: api.openai.com\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: {key}\r\n\
+             DPoP: {dpop_jwt}\r\n\r\n"
+        );
+        let split = parse_and_split_ws_upgrade(req_with_dpop.as_bytes(), "api.openai.com")
+            .expect("valid WS upgrade with DPoP");
+        assert!(split.secret_header_names.contains(&"dpop".to_string()));
+        assert!(
+            !split
+                .record0_layout
+                .masked_inner_plaintext
+                .windows(12)
+                .any(|w| w == b"wsDPoPSig999"),
+            "R9-HTTP-M1: DPoP proof JWT must never remain in masked WS Record 0"
+        );
+        let mut unmasked_ws = req_with_dpop.into_bytes();
+        let ws_hdr_len = unmasked_ws.len();
+        unmasked_ws.push(CONTENT_APPLICATION_DATA);
+        let bad_ws_layout = Record0Layout {
+            header_len: ws_hdr_len,
+            secret_spans: Vec::new(),
+            masked_inner_plaintext: unmasked_ws,
+        };
+        assert!(
+            validate_ws_upgrade_layout(&bad_ws_layout, "api.openai.com").is_err(),
+            "R9-HTTP-M1: unmasked DPoP header must fail validate_ws_upgrade_layout"
+        );
+
+        // 2. [R9-HTTP-M3] Bounded 1xx interim responses (100/102/103) before 101 Switching
+        //    Protocols succeed in BOTH one-shot and incremental chunked parsing, preserve raw
+        //    non-UTF-8 credential bytes from BOTH interim 1xx and final 101 heads, and accurately
+        //    report total `raw_head` / `consumed_len` / `leftover`.
+        let mut interim_103 = b"HTTP/1.1 103 Early Hints\r\nLink: </ws>; rel=preload\r\n".to_vec();
+        interim_103.extend_from_slice(b"X-Auth-Token: interim\xff\xfeWsSecret\r\n");
+        interim_103.extend_from_slice(b"Set-Cookie: pre_sid=pre\x80Cookie; Path=/\r\n\r\n");
+        let interim_102 = b"HTTP/1.1 102 Processing\r\nX-Trace: step1\r\n\r\n";
+        let mut head_101 = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n"
+        )
+        .into_bytes();
+        head_101.extend_from_slice(b"X-Session-Token: final\xfe\xffWsToken\r\n\r\n");
+        let trailing_frame = encode_ws_message(&WsMessage::Text("hi-after-103".into()), false)
+            .expect("encode trailing frame");
+
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&interim_103);
+        combined.extend_from_slice(interim_102);
+        let expected_101_offset = combined.len();
+        combined.extend_from_slice(&head_101);
+        let expected_consumed = combined.len();
+        combined.extend_from_slice(&trailing_frame);
+
+        let parsed_once = parse_and_verify_ws_101(&combined, key)
+            .expect("103 + 102 + 101 must verify cleanly")
+            .expect("complete 101 response");
+        assert_eq!(parsed_once.status_line, "HTTP/1.1 101 Switching Protocols");
+        assert_eq!(parsed_once.raw_head, combined[..expected_consumed]);
+        assert_eq!(parsed_once.consumed_len(), expected_consumed);
+        assert_eq!(parsed_once.raw_101_offset, expected_101_offset);
+        assert_eq!(parsed_once.leftover, trailing_frame);
+
+        // Incremental 3-byte trickle feed must yield identical results without rescanning bugs.
+        let mut inc_buf = Vec::new();
+        let mut scan_offset = 0usize;
+        let mut parsed_inc = None;
+        for chunk in combined.chunks(3) {
+            inc_buf.extend_from_slice(chunk);
+            if let Some(p) = parse_and_verify_ws_101_incremental(&inc_buf, key, &mut scan_offset)
+                .expect("incremental 103 + 102 + 101 must verify cleanly")
+            {
+                parsed_inc = Some(p);
+                break;
+            }
+        }
+        let parsed_inc = parsed_inc.expect("incremental parser must complete on 101");
+        assert_eq!(parsed_inc.raw_head, combined[..expected_consumed]);
+        assert_eq!(parsed_inc.consumed_len(), expected_consumed);
+        assert_eq!(parsed_inc.raw_101_offset, expected_101_offset);
+        assert_eq!(scan_offset, expected_consumed);
+
+        // Both interim 1xx AND final 101 raw credential bytes MUST appear in
+        // `all_secret_response_headers()`, while `Debug` MUST remain redacted!
+        let all_secrets = parsed_once.all_secret_response_headers();
+        assert!(all_secrets.contains(&(
+            "x-auth-token".to_string(),
+            b"interim\xff\xfeWsSecret".to_vec(),
+        )));
+        assert!(all_secrets.contains(&(
+            "set-cookie".to_string(),
+            b"pre_sid=pre\x80Cookie; Path=/".to_vec(),
+        )));
+        assert!(all_secrets.contains(&(
+            "x-session-token".to_string(),
+            b"final\xfe\xffWsToken".to_vec(),
+        )));
+        let dbg = format!("{parsed_once:?}");
+        assert!(!dbg.contains("WsSecret") && !dbg.contains("WsToken"));
+        assert!(dbg.contains("interim_secret_header_count: 2"));
+
+        // 3. Exact `MAX_WS_INTERIM_RESPONSES` (16) interims succeed; 17 fails closed.
+        let mut sixteen = Vec::new();
+        for _ in 0..MAX_WS_INTERIM_RESPONSES {
+            sixteen.extend_from_slice(b"HTTP/1.1 103 Early Hints\r\n\r\n");
+        }
+        sixteen.extend_from_slice(&head_101);
+        assert!(
+            parse_and_verify_ws_101(&sixteen, key)
+                .expect("exactly 16 interim heads must succeed")
+                .is_some()
+        );
+        let mut seventeen = b"HTTP/1.1 103 Early Hints\r\n\r\n".to_vec();
+        seventeen.extend_from_slice(&sixteen);
+        assert!(
+            parse_and_verify_ws_101(&seventeen, key).is_err(),
+            "R9-HTTP-M3: exceeding MAX_WS_INTERIM_RESPONSES (17) must fail closed"
+        );
+
+        // 4. Malformed interim 1xx heads (Content-Length, Transfer-Encoding, obs-fold, bare LF,
+        //    HTTP/1.0, or credential cap overflow) fail closed immediately even before 101 arrives.
+        let malformed_interims: &[&[u8]] = &[
+            b"HTTP/1.1 103 Early Hints\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"HTTP/1.1 103 Early Hints\r\n X-Obs-Fold: bad\r\n\r\n",
+            b"HTTP/1.1 103 Early Hints\nLink: </a.css>\r\n\r\n",
+            b"HTTP/1.0 103 Early Hints\r\n\r\n",
+            b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
+        ];
+        for bad in malformed_interims {
+            assert!(
+                parse_and_verify_ws_101(bad, key).is_err(),
+                "R9-HTTP-M3: malformed interim head must fail closed: {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        let mut cred_overflow_103 = b"HTTP/1.1 103 Early Hints\r\n".to_vec();
+        for idx in 0..65 {
+            cred_overflow_103.extend_from_slice(format!("X-Auth-Token: tok-{idx}\r\n").as_bytes());
+        }
+        cred_overflow_103.extend_from_slice(b"\r\n");
+        assert!(
+            parse_and_verify_ws_101(&cred_overflow_103, key).is_err(),
+            "R9-HTTP-M3: >64 distinct interim 1xx credential headers must fail closed"
+        );
+
+        // Oversized interim + 101 exceeding MAX_WS_101_HEADER_BYTES fails closed.
+        let mut oversized = b"HTTP/1.1 103 Early Hints\r\nX-Pad: ".to_vec();
+        oversized.resize(oversized.len() + MAX_WS_101_HEADER_BYTES, b'A');
+        oversized.extend_from_slice(b"\r\n\r\n");
+        oversized.extend_from_slice(&head_101);
+        assert!(parse_and_verify_ws_101(&oversized, key).is_err());
+    }
+
+    #[test]
+    fn test_r10_ws_m8_h2_l2_l3_queued_lifecycle_query_guard_dedup_and_secret_capacity() {
+        // 1. [R10-HTTP-M8] `response.queued` participates in authoritative model conflict
+        //    detection and `response.id` continuity / invalidation tracking.
+        let mut t_queued_ok = CodexWsTurnTracker::new();
+        assert!(
+            !t_queued_ok
+                .feed_server_text(
+                    r#"{"type":"response.queued","response":{"id":"resp_q1","model":"gpt-6.2-astra"}}"#
+                )
+                .unwrap()
+        );
+        assert_eq!(t_queued_ok.response_model(), Some("gpt-6.2-astra"));
+        assert_eq!(t_queued_ok.response_id(), Some("resp_q1"));
+        assert!(!t_queued_ok.response_id_invalidated());
+        assert!(
+            t_queued_ok
+                .feed_server_text(
+                    r#"{"type":"response.completed","response":{"id":"resp_q1","model":"gpt-6.2-astra","output_text":"ok"}}"#
+                )
+                .unwrap()
+        );
+        assert_eq!(t_queued_ok.response_model(), Some("gpt-6.2-astra"));
+        assert_eq!(t_queued_ok.response_id(), Some("resp_q1"));
+        assert!(t_queued_ok.model_conflict().is_none());
+        assert!(!t_queued_ok.response_id_invalidated());
+
+        // Queued model conflicting with later `response.completed` model must latch conflict.
+        let mut t_queued_model_conflict = CodexWsTurnTracker::new();
+        t_queued_model_conflict
+            .feed_server_text(
+                r#"{"type":"response.queued","response":{"id":"resp_q2","model":"gpt-5-mini"}}"#,
+            )
+            .unwrap();
+        t_queued_model_conflict
+            .feed_server_text(
+                r#"{"type":"response.completed","response":{"id":"resp_q2","model":"gpt-6.2-astra"}}"#,
+            )
+            .unwrap();
+        assert_eq!(t_queued_model_conflict.response_model(), None);
+        assert!(
+            t_queued_model_conflict.model_conflict().is_some(),
+            "R10-HTTP-M8: response.queued model conflict must latch model_conflict"
+        );
+
+        // Queued response.id conflicting with later `response.completed` must invalidate continuity.
+        let mut t_queued_id_conflict = CodexWsTurnTracker::new();
+        t_queued_id_conflict
+            .feed_server_text(
+                r#"{"type":"response.queued","response":{"id":"resp_q_first","model":"gpt-6.2-astra"}}"#,
+            )
+            .unwrap();
+        t_queued_id_conflict
+            .feed_server_text(
+                r#"{"type":"response.completed","response":{"id":"resp_q_second","model":"gpt-6.2-astra"}}"#,
+            )
+            .unwrap();
+        assert_eq!(t_queued_id_conflict.response_id(), None);
+        assert!(
+            t_queued_id_conflict.response_id_invalidated(),
+            "R10-HTTP-M8: conflicting response.queued id must set response_id_invalidated"
+        );
+
+        // Oversized response.id on `response.queued` must also latch `response_id_invalidated`.
+        let mut t_queued_oversized = CodexWsTurnTracker::new();
+        let long_id = "q".repeat(MAX_ANCHOR_RESPONSE_ID_BYTES + 1);
+        let ev_long = serde_json::json!({
+            "type": "response.queued",
+            "response": { "id": long_id, "model": "gpt-6.2-astra" }
+        })
+        .to_string();
+        t_queued_oversized.feed_server_text(&ev_long).unwrap();
+        assert_eq!(t_queued_oversized.response_id(), None);
+        assert!(t_queued_oversized.response_id_invalidated());
+
+        // 2. [R10-HTTP-H2 / M7] Shared HTTP/WS query guard rejects newly added secret prefixes
+        //    and unsecured RFC 7519 §6 JWTs in WebSocket upgrade targets (keys & values).
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let bad_ws_targets = [
+            format!("/v1/realtime?beta={}Secret123456", concat!("sk-", "svcacct-")),
+            format!("/v1/realtime?beta={}Secret123456", concat!("sk-", "admin-")),
+            format!("/v1/realtime?beta={}Secret123456", concat!("sk-", "org-")),
+            format!("/v1/realtime?beta={}123456789012-123456", concat!("xox", "b-")),
+            format!("/v1/realtime?beta={}IOSFODNN7EXAMPLE", concat!("AS", "IA")),
+            format!("/v1/realtime?{}Secret123456=1", concat!("rk_", "live_")),
+            "/v1/realtime?ref=eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1c2VyIn0.".to_string(),
+        ];
+        for target in &bad_ws_targets {
+            let req = format!(
+                "GET {target} HTTP/1.1\r\n\
+                 Host: api.openai.com\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: {key}\r\n\r\n"
+            );
+            assert!(
+                parse_and_split_ws_upgrade(req.as_bytes(), "api.openai.com").is_err(),
+                "R10-HTTP-H2/M7: WS upgrade query must reject sensitive target"
+            );
+        }
+
+        // 3. [R10-HTTP-L2] O(1) HashSet deduplication in `collect_ws_protocol_token_sha384s`
+        //    preserves exact first-seen order across comma-separated lists and multiple headers.
+        let mut proto_hdrs = Vec::new();
+        let mut line1 = Vec::new();
+        for i in 0..200 {
+            line1.push(format!("proto-{i}"));
+        }
+        proto_hdrs.push(("Sec-WebSocket-Protocol".to_string(), line1.join(", ")));
+        // Duplicate earlier tokens + new token in second header line.
+        proto_hdrs.push((
+            "Sec-WebSocket-Protocol".to_string(),
+            "proto-0, proto-199, proto-new, proto-new".to_string(),
+        ));
+        let digests = extract_offered_ws_protocol_sha384s(&proto_hdrs);
+        assert_eq!(digests.len(), 201);
+        assert_eq!(digests[0], hash_ws_protocol_token_sha384("proto-0"));
+        assert_eq!(digests[199], hash_ws_protocol_token_sha384("proto-199"));
+        assert_eq!(digests[200], hash_ws_protocol_token_sha384("proto-new"));
+
+        // 4. [R10-HTTP-L3] `parse_and_split_ws_upgrade` pre-reserves `secret_bytes` capacity to
+        //    at least `raw_head.len()` so credential accumulation never reallocates.
+        let mut ws_multi_sec = format!(
+            "GET /v1/realtime HTTP/1.1\r\n\
+             Host: api.openai.com\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: {key}\r\n"
+        );
+        for i in 0..20 {
+            ws_multi_sec.push_str(&format!("X-Custom-Secret-{i}: ws-secret-val-{i:04}\r\n"));
+        }
+        ws_multi_sec.push_str("\r\n");
+        let split = parse_and_split_ws_upgrade(ws_multi_sec.as_bytes(), "api.openai.com")
+            .expect("multi-secret WS upgrade splits cleanly");
+        assert!(
+            split.secret_bytes.capacity() >= ws_multi_sec.len(),
+            "R10-HTTP-L3: WS secret_bytes must be pre-reserved to >= raw_head.len()"
+        );
+    }
+
+    #[test]
+    fn test_r11_ws_h1_m6_l10_tracker_authoritative_model_canonical_cmp_and_preview_cap() {
+        // 1. [R11-WS-H1] Non-authoritative top-level `model` on OpenAI Responses lifecycle events
+        //    MUST NEVER grant positive `response_model()` attribution when `/response/model` is
+        //    absent.
+        for lifecycle_ev in [
+            "response.created",
+            "response.queued",
+            "response.in_progress",
+            "response.completed",
+            "response.done",
+            "response.incomplete",
+            "response.failed",
+        ] {
+            let mut t = CodexWsTurnTracker::new();
+            let ev = serde_json::json!({
+                "type": lifecycle_ev,
+                "model": "gpt-6.2-astra",
+                "response": { "id": "resp_h1", "status": "completed", "output_text": "ok" }
+            })
+            .to_string();
+            let _ = t.feed_server_text(&ev).unwrap();
+            assert_eq!(
+                t.response_model(),
+                None,
+                "R11-WS-H1: top-level model on {lifecycle_ev} must NOT set positive response_model"
+            );
+            assert_eq!(t.model_conflict(), None);
+        }
+
+        // A disagreeing non-authoritative top-level `model` vs `/response/model` still latches
+        // `model_conflict` and clears `response_model()`.
+        let mut t_top_conflict = CodexWsTurnTracker::new();
+        t_top_conflict
+            .feed_server_text(
+                r#"{"type":"response.created","model":"gpt-5-mini","response":{"id":"resp_c1"}}"#,
+            )
+            .unwrap();
+        assert_eq!(t_top_conflict.response_model(), None);
+        t_top_conflict
+            .feed_server_text(
+                r#"{"type":"response.completed","response":{"id":"resp_c1","model":"gpt-6.2-astra","status":"completed"}}"#,
+            )
+            .unwrap();
+        assert_eq!(t_top_conflict.response_model(), None);
+        assert!(
+            t_top_conflict.model_conflict().is_some(),
+            "R11-WS-H1: conflicting top-level model vs /response/model must latch conflict"
+        );
+
+        // Same-event conflicting top-level `model` vs `/response/model` also latches conflict.
+        let mut t_same_ev_conflict = CodexWsTurnTracker::new();
+        t_same_ev_conflict
+            .feed_server_text(
+                r#"{"type":"response.completed","model":"gpt-4o-mini","response":{"id":"resp_c2","model":"gpt-6.2-astra","status":"completed"}}"#,
+            )
+            .unwrap();
+        assert_eq!(t_same_ev_conflict.response_model(), None);
+        assert!(t_same_ev_conflict.model_conflict().is_some());
+
+        // Agreeing top-level `model` followed by authoritative `/response/model` sets positive model.
+        let mut t_agree = CodexWsTurnTracker::new();
+        t_agree
+            .feed_server_text(
+                r#"{"type":"response.created","model":"GPT-6.2-ASTRA","response":{"id":"resp_ok"}}"#,
+            )
+            .unwrap();
+        assert_eq!(t_agree.response_model(), None);
+        t_agree
+            .feed_server_text(
+                r#"{"type":"response.completed","response":{"id":"resp_ok","model":"gpt-6.2-astra","status":"completed"}}"#,
+            )
+            .unwrap();
+        assert_eq!(t_agree.response_model(), Some("gpt-6.2-astra"));
+        assert_eq!(t_agree.model_conflict(), None);
+
+        // 2. [R11-WS-M6] Canonical model ID comparison avoids false conflicts on casing-only
+        //    (and snapshot-date / prefix canonical-equivalent) changes while preserving raw spelling.
+        let mut t_case = CodexWsTurnTracker::new();
+        t_case
+            .feed_server_text(
+                r#"{"type":"response.created","response":{"id":"resp_m6","model":"GPT-5"}}"#,
+            )
+            .unwrap();
+        t_case
+            .feed_server_text(
+                r#"{"type":"response.completed","response":{"id":"resp_m6","model":"gpt-5","status":"completed"}}"#,
+            )
+            .unwrap();
+        assert_eq!(t_case.model_conflict(), None);
+        assert_eq!(
+            t_case.response_model(),
+            Some("GPT-5"),
+            "R11-WS-M6: must preserve original raw spelling for display"
+        );
+
+        let mut t_snap = CodexWsTurnTracker::new();
+        t_snap
+            .feed_server_text(
+                r#"{"type":"response.created","response":{"id":"resp_m6b","model":"claude-opus-5-5-20261101"}}"#,
+            )
+            .unwrap();
+        t_snap
+            .feed_server_text(
+                r#"{"type":"response.completed","response":{"id":"resp_m6b","model":"CLAUDE-OPUS-5-5","status":"completed"}}"#,
+            )
+            .unwrap();
+        assert_eq!(t_snap.model_conflict(), None);
+        assert_eq!(t_snap.response_model(), Some("claude-opus-5-5-20261101"));
+
+        // Distinct canonical models MUST still conflict.
+        let mut t_diff = CodexWsTurnTracker::new();
+        t_diff
+            .feed_server_text(
+                r#"{"type":"response.created","response":{"id":"resp_m6c","model":"GPT-5"}}"#,
+            )
+            .unwrap();
+        t_diff
+            .feed_server_text(
+                r#"{"type":"response.completed","response":{"id":"resp_m6c","model":"gpt-4o-mini","status":"completed"}}"#,
+            )
+            .unwrap();
+        assert_eq!(t_diff.response_model(), None);
+        assert!(t_diff.model_conflict().is_some());
+
+        // 3. [R11-WS-L10] Incremental capping of delta, done, terminal output, and error preview
+        //    buffers prevents multi-megabyte duplicate plaintext retention.
+        let mut t_delta = CodexWsTurnTracker::new();
+        let chunk = "é".repeat(100); // 200 UTF-8 bytes, 100 chars
+        for _ in 0..50 {
+            let ev = serde_json::json!({
+                "type": "response.output_text.delta",
+                "delta": chunk
+            })
+            .to_string();
+            t_delta.feed_server_text(&ev).unwrap();
+        }
+        let done_big = "D".repeat(10_000);
+        t_delta
+            .feed_server_text(
+                &serde_json::json!({
+                    "type": "response.output_text.done",
+                    "text": done_big
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let final_big = "F".repeat(10_000);
+        t_delta
+            .feed_server_text(
+                &serde_json::json!({
+                    "type": "response.completed",
+                    "response": { "id": "resp_l10", "model": "gpt-6.2-astra", "output_text": final_big }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(t_delta.delta_text.chars().count(), PREVIEW_MAX_CHARS);
+        assert_eq!(t_delta.done_text.chars().count(), PREVIEW_MAX_CHARS);
+        assert_eq!(
+            t_delta.final_output_text.as_deref().unwrap().chars().count(),
+            PREVIEW_MAX_CHARS
+        );
+        assert_eq!(
+            t_delta.response_text_preview(),
+            "é".repeat(PREVIEW_MAX_CHARS)
+        );
+
+        // Multi-part `output[].content[].text` also caps incrementally at PREVIEW_MAX_CHARS.
+        let mut t_parts = CodexWsTurnTracker::new();
+        let part_big = "P".repeat(2000);
+        t_parts
+            .feed_server_text(
+                &serde_json::json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_l10p",
+                        "model": "gpt-6.2-astra",
+                        "output": [
+                            { "type": "message", "content": [{ "text": "HEAD-" }, { "text": part_big }] },
+                            { "type": "message", "content": [{ "text": part_big }] }
+                        ]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let parts_preview = t_parts.response_text_preview();
+        assert_eq!(parts_preview.chars().count(), PREVIEW_MAX_CHARS);
+        assert!(parts_preview.starts_with("HEAD-PPPPP"));
+        assert_eq!(
+            t_parts.final_output_text.as_deref().unwrap().chars().count(),
+            PREVIEW_MAX_CHARS
+        );
+
+        // Huge terminal error message is also bounded incrementally.
+        let mut t_err = CodexWsTurnTracker::new();
+        let huge_err = format!("ERR-START-{}", "X".repeat(10_000));
+        t_err
+            .feed_server_text(
+                &serde_json::json!({
+                    "type": "response.failed",
+                    "response": { "id": "resp_l10e", "error": { "message": huge_err } }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert!(
+            t_err.error_message.as_deref().unwrap().chars().count()
+                <= PREVIEW_MAX_CHARS.saturating_sub("[error] ".len())
+        );
+        let err_preview = t_err.response_text_preview();
+        assert_eq!(err_preview.chars().count(), PREVIEW_MAX_CHARS);
+        assert!(err_preview.starts_with("[error] ERR-START-"));
     }
 }

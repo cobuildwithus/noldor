@@ -4,7 +4,7 @@
 //! `TLS_AES_128_GCM_SHA256` support).
 //!
 //! # Architecture
-//! - **Persistent Post-Quantum Dual-Ferret RCOT Pool (`BorrowedRcot<T>`, `DualFerretClient`, `DualFerretServer`):**
+//! - **Persistent Post-Quantum Dual-Ferret RCOT Pool (`BorrowedRcotSender<T>`, `BorrowedRcotReceiver<T>`, `DualFerretClient`, `DualFerretServer`):**
 //!   - Uses `HybridPqBaseOtSender` / `HybridPqBaseOtReceiver` (`ML-KEM-1024` FIPS 203 + Chou-Orlandi)
 //!     -> `kos` -> `ferret`.
 //!   - **QS-1 (`V` = ZK-Prover, `P` = ZK-Verifier):**
@@ -45,16 +45,24 @@
 
 use std::{
     array::from_fn,
+    collections::HashMap,
+    future::Future,
+    marker::PhantomData,
+    pin::Pin,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    task::{Context as TaskContext, Poll, Waker},
 };
 
 use anyhow::{Context as AnyhowContext, Result, anyhow, bail};
 use async_trait::async_trait;
 use mpz_circuits::{AES128_KS, AES128_POST_KS, Circuit, CircuitBuilder, circuits::xor};
-use mpz_common::{Context, Flush};
+use mpz_common::{
+    Context, Flush,
+    future::{Canceled as OutputCanceled, Output as MpzOutput, new_output},
+};
 use mpz_core::{Block, bitvec::BitVec};
 use mpz_hash::sha256::Sha256 as MpcSha256;
 use mpz_memory_core::{
@@ -72,7 +80,7 @@ use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use serio::{SinkExt, stream::IoStreamExt};
 use subtle::ConstantTimeEq;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     cnsa2_circuits::{
@@ -109,10 +117,98 @@ const MASCOT_OLE_SID_DOMAIN: &[u8] = b"noldor/mascot-ole-sid-v1";
 pub const MAX_PREWARM_QS1_COTS: usize = 20_000_000;
 /// Maximum QS-2 RCOTs allowed per `prewarm` / `prewarm_sequential` call.
 pub const MAX_PREWARM_QS2_COTS: usize = 5_000_000;
-/// Cumulative AES-GCM blocks ceiling per persistent QS-1 VM (~130 MB RAM bound).
-pub const MAX_QS1_BLOCKS_PER_CONN: usize = 65_536;
+/// Cumulative 16-byte (128-bit) persistent QS-1 VM allocation-unit ceiling per connection
+/// (`32,768` units = `524,288` VM bytes = `4,194,304` VM bits).
+///
+/// Sized for Rust `Vec` doubling (`RawVec::grow_amortized` reserves `< 2 * len` elements even
+/// under non-power-of-two growth trajectories such as SHA-384 with 32-byte `Z`):
+/// - `ProverStore::mac_store` (`Vec<Mac>`, 16 B/bit): `< 2^23 * 16` = `<= 128 MiB`
+/// - `ProverStore::mask_store` + `data_store` (`BitVec<u32>`): `<= 1 MiB + 1 MiB`
+/// - Total persistent MPZ store reserved capacity strictly `<= 130 MiB` (`136,314,880` bytes).
+pub const MAX_QS1_BLOCKS_PER_CONN: usize = 32_768;
 /// Conservative AES-GCM per-key record sequence limit ($2^{24}$ records).
 pub const MAX_AEAD_RECORDS_PER_KEY: u64 = 1u64 << 24;
+
+/// Persistent QS-1 VM byte allocations during `init_connection_with_suite` for
+/// `TLS_AES_256_GCM_SHA384` (both 32-byte and 64-byte `Z`):
+/// `464` (`Z` + `handshake_secret`) + `8 * 304` (partial HMAC states)
+/// + `6 * 336` (HKDF/HMAC expansions) + `272` (AES-256 key schedule + `H`) = `5,184` B (`324` units).
+const QS1_INIT_SHA384_VM_BYTES: usize = 5_184;
+/// Persistent QS-1 VM byte allocations during `init_connection_with_suite` for
+/// `TLS_AES_128_GCM_SHA256` with 32-byte `Z`: exact measured VM allocation `3,888` B (`243` units).
+const QS1_INIT_SHA256_Z32_VM_BYTES: usize = 3_888;
+/// Persistent QS-1 VM byte allocations during `init_connection_with_suite` for
+/// `TLS_AES_128_GCM_SHA256` with 64-byte `Z` (adds 1 extra SHA-256 compression + 32B extra `Z`/pad):
+/// `3,984` B (`249` units).
+const QS1_INIT_SHA256_Z64_VM_BYTES: usize = 3_984;
+
+/// Computes the persistent QS-1 VM memory charge in 16-byte (128-bit) block-equivalents
+/// for one connection initialization (`init_connection_with_suite`).
+fn qs1_init_vm_block_units(cipher_suite: CipherSuiteMode, z_len: usize) -> usize {
+    let init_bytes = match (cipher_suite, z_len) {
+        (CipherSuiteMode::Aes256GcmSha384, 32 | 64) => QS1_INIT_SHA384_VM_BYTES,
+        (CipherSuiteMode::Aes128GcmSha256, 32) => QS1_INIT_SHA256_Z32_VM_BYTES,
+        (CipherSuiteMode::Aes128GcmSha256, 64) => QS1_INIT_SHA256_Z64_VM_BYTES,
+        _ => unreachable!("QS-1 init_connection_with_suite validates z_len is 32 or 64"),
+    };
+    init_bytes.div_ceil(16)
+}
+
+/// Fixed persistent QS-1 VM byte allocations per record before per-block allocations:
+/// - `seq_mask` (12 B) + `nonce_ref` (12 B) + `ctr1` (4 B) + `E_K(J_0)` (16 B) = 44 B
+/// - Extra GHASH power `H^{m+2}` (16 B) + QuickSilver quadratic mask `r_mask` (16 B) = 32 B
+const QS1_RECORD_FIXED_VM_BYTES: usize = 12 + 12 + 4 + 16 + 16 + 16;
+/// Optional per-record persistent QS-1 VM byte allocation for `ole_chk_mask` when `k > 0`.
+const QS1_RECORD_OLE_MASK_VM_BYTES: usize = 16;
+/// Per-block persistent QS-1 VM byte allocations present for every ciphertext block `0..m`:
+/// - `ctr_ref` (4 B) + `ks_ref` (16 B) + GHASH power `H^{blk+2}` (16 B) = 36 B
+const QS1_PER_BLOCK_BASE_VM_BYTES: usize = 4 + 16 + 16;
+
+/// Computes the persistent QS-1 VM memory charge in 16-byte (128-bit) block-equivalents
+/// for one record (`inner_len` bytes, `m = inner_len.div_ceil(16)` blocks, `secret_blocks` indices).
+///
+/// Accounts for BOTH fixed per-record allocations (`seq_mask`, `nonce_ref`, `ctr1`, `E_K(J_0)`,
+/// extra GHASH power `H^{m+2}`, `r_mask`, and `ole_chk_mask` when `!secret_blocks.is_empty()`)
+/// AND per-block allocations (`ctr_ref`, `ks_ref`, `H^2..H^{m+1}`, plus `m_pub_ref` and `c_pub_ref`
+/// for every non-secret block) so cumulative persistent MPZ MAC/mask/data memory strictly stays
+/// within the ~130 MiB bound at [`MAX_QS1_BLOCKS_PER_CONN`], even for many 1-block records.
+fn qs1_record_vm_block_units(
+    inner_len: usize,
+    m: usize,
+    secret_blocks: &[usize],
+) -> Result<usize> {
+    let mut secret_block_bytes = 0usize;
+    for &blk in secret_blocks {
+        let start = blk
+            .checked_mul(16)
+            .ok_or_else(|| anyhow!("QS-1 VM accounting: secret block offset overflow"))?;
+        let end = blk
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(16))
+            .ok_or_else(|| anyhow!("QS-1 VM accounting: secret block end overflow"))?
+            .min(inner_len);
+        secret_block_bytes = secret_block_bytes
+            .checked_add(end.saturating_sub(start))
+            .ok_or_else(|| anyhow!("QS-1 VM accounting: secret byte sum overflow"))?;
+    }
+    let pub_bytes = inner_len.saturating_sub(secret_block_bytes);
+    let fixed_bytes = if secret_blocks.is_empty() {
+        QS1_RECORD_FIXED_VM_BYTES
+    } else {
+        QS1_RECORD_FIXED_VM_BYTES + QS1_RECORD_OLE_MASK_VM_BYTES
+    };
+    let per_block_bytes = m
+        .checked_mul(QS1_PER_BLOCK_BASE_VM_BYTES)
+        .ok_or_else(|| anyhow!("QS-1 VM accounting: per-block byte count overflow"))?;
+    let pub_splice_bytes = pub_bytes
+        .checked_mul(2)
+        .ok_or_else(|| anyhow!("QS-1 VM accounting: public splice byte count overflow"))?;
+    let total_vm_bytes = fixed_bytes
+        .checked_add(per_block_bytes)
+        .and_then(|n| n.checked_add(pub_splice_bytes))
+        .ok_or_else(|| anyhow!("QS-1 VM accounting: total byte count overflow"))?;
+    Ok(total_vm_bytes.div_ceil(16))
+}
 
 #[inline]
 fn zeroize_delta(d: &mut Delta) {
@@ -204,6 +300,40 @@ impl Drop for ZeroizeBlockVec {
     }
 }
 
+/// Drop-zeroized container for secret `(block_idx, [u8; 16])` AES-CTR keystream blocks,
+/// wiping every accumulated block on both normal drop and partial-error unwind paths.
+struct ZeroizeIndexedBlocks(Vec<(usize, [u8; 16])>);
+
+impl ZeroizeIndexedBlocks {
+    fn with_capacity(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
+    }
+}
+
+impl std::ops::Deref for ZeroizeIndexedBlocks {
+    type Target = [(usize, [u8; 16])];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Zeroize for ZeroizeIndexedBlocks {
+    fn zeroize(&mut self) {
+        for (idx, blk) in &mut self.0 {
+            idx.zeroize();
+            blk.zeroize();
+        }
+    }
+}
+
+impl Drop for ZeroizeIndexedBlocks {
+    fn drop(&mut self) {
+        self.zeroize();
+        self.0.clear();
+    }
+}
+
 /// Derives the post-commitment degree-2 QuickSilver transcript seed binding the TLS 1.3
 /// handshake transcript `h_ch_sf`, session `sid`, `record_seq`, and fresh post-commitment
 /// verifier challenge `quad_challenge`.
@@ -233,15 +363,274 @@ fn derive_mascot_ole_sid(h_ch_sf: &[u8], sid: &[u8; 32], record_seq: u64) -> [u8
     *hasher.finalize().as_bytes()
 }
 
+/// Shared poison state for a persistent `DualFerret` RCOT pool and all handles/queued output
+/// futures derived from it.
+///
+/// Tracks both the atomic `poisoned` flag and a registry of pending [`PoisonAwareRcotFuture`]
+/// wakers so poisoning immediately wakes and cancels every pending consumer without leaking
+/// wakers across completed futures.
+struct RcotPoisonState {
+    poisoned: AtomicBool,
+    next_waiter_id: AtomicU64,
+    wakers: StdMutex<HashMap<u64, Waker>>,
+}
+
+impl RcotPoisonState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            poisoned: AtomicBool::new(false),
+            next_waiter_id: AtomicU64::new(1),
+            wakers: StdMutex::new(HashMap::new()),
+        })
+    }
+
+    #[inline]
+    fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    /// Permanently transitions the pool to poisoned and wakes all registered pending consumers.
+    fn poison(&self) {
+        let drained = {
+            let mut guard = self.wakers.lock().unwrap_or_else(|e| e.into_inner());
+            self.poisoned.store(true, Ordering::Release);
+            std::mem::take(&mut *guard)
+        };
+        for (_, waker) in drained {
+            waker.wake();
+        }
+    }
+}
+
+/// RAII waker slot registration tied to one [`PoisonAwareRcotFuture`].
+struct PoisonWaiter {
+    state: Arc<RcotPoisonState>,
+    id: Option<u64>,
+}
+
+impl PoisonWaiter {
+    fn new(state: Arc<RcotPoisonState>) -> Self {
+        Self { state, id: None }
+    }
+
+    #[inline]
+    fn is_poisoned(&self) -> bool {
+        self.state.is_poisoned()
+    }
+
+    /// Registers `waker` to be woken if/when the pool is poisoned.
+    ///
+    /// Returns `true` if the pool is already poisoned (synchronizing with [`RcotPoisonState::poison`]
+    /// under the waker mutex so no wakeup can be missed), or `false` if registered while unpoisoned.
+    fn register(&mut self, waker: &Waker) -> bool {
+        if self.state.is_poisoned() {
+            self.clear();
+            return true;
+        }
+        let mut guard = self.state.wakers.lock().unwrap_or_else(|e| e.into_inner());
+        if self.state.is_poisoned() {
+            if let Some(id) = self.id.take() {
+                guard.remove(&id);
+            }
+            return true;
+        }
+        let id = *self
+            .id
+            .get_or_insert_with(|| self.state.next_waiter_id.fetch_add(1, Ordering::Relaxed));
+        match guard.get_mut(&id) {
+            Some(existing) => {
+                if !existing.will_wake(waker) {
+                    *existing = waker.clone();
+                }
+            }
+            None => {
+                guard.insert(id, waker.clone());
+            }
+        }
+        false
+    }
+
+    fn clear(&mut self) {
+        if let Some(id) = self.id.take() {
+            let mut guard = self.state.wakers.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&id);
+        }
+    }
+}
+
+impl Drop for PoisonWaiter {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+#[inline]
+fn canceled_rcot_output() -> OutputCanceled {
+    let (tx, mut rx) = new_output::<()>();
+    drop(tx);
+    rx.try_recv()
+        .expect_err("dropped mpz_common output sender always yields Canceled")
+}
+
+#[inline]
+fn scrub_rcot_sender_output(out: &mut RCOTSenderOutput<Block>) {
+    for key in &mut out.keys {
+        zeroize_block(key);
+    }
+    out.keys.clear();
+}
+
+#[inline]
+fn scrub_rcot_receiver_output(out: &mut RCOTReceiverOutput<bool, Block>) {
+    out.choices.zeroize();
+    out.choices.clear();
+    for msg in &mut out.msgs {
+        zeroize_block(msg);
+    }
+    out.msgs.clear();
+}
+
+pin_project_lite::pin_project! {
+    /// Poison-aware wrapper around a queued RCOT output future (`RCOTSender::Future` or
+    /// `RCOTReceiver::Future`).
+    ///
+    /// Gates BOTH [`Future::poll`] and [`mpz_common::future::Output::try_recv`] against the
+    /// parent RCOT pool's shared poison state so an in-flight flush completing after a sibling
+    /// poisons the pool can never deliver RCOT correlations, and wakes pending consumers
+    /// immediately upon pool poisoning.
+    pub struct PoisonAwareRcotFuture<F, O> {
+        #[pin]
+        inner: Option<F>,
+        waiter: PoisonWaiter,
+        scrub: fn(&mut O),
+        _marker: PhantomData<fn() -> O>,
+    }
+}
+
+impl<F, O> PoisonAwareRcotFuture<F, O> {
+    fn new(inner: F, poison: Arc<RcotPoisonState>, scrub: fn(&mut O)) -> Self {
+        Self {
+            inner: Some(inner),
+            waiter: PoisonWaiter::new(poison),
+            scrub,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<F, O> std::fmt::Debug for PoisonAwareRcotFuture<F, O> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoisonAwareRcotFuture")
+            .field("active", &self.inner.is_some())
+            .field("poisoned", &self.waiter.is_poisoned())
+            .finish()
+    }
+}
+
+impl<F, O> Future for PoisonAwareRcotFuture<F, O>
+where
+    F: MpzOutput<O>,
+{
+    type Output = std::result::Result<O, OutputCanceled>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let mut this = self.project();
+        if this.waiter.is_poisoned() {
+            this.inner.set(None);
+            this.waiter.clear();
+            return Poll::Ready(Err(canceled_rcot_output()));
+        }
+        let poll_res = match this.inner.as_mut().as_pin_mut() {
+            Some(inner) => inner.poll(cx),
+            None => {
+                this.waiter.clear();
+                return Poll::Ready(Err(canceled_rcot_output()));
+            }
+        };
+        match poll_res {
+            Poll::Ready(Ok(mut output)) => {
+                this.inner.set(None);
+                this.waiter.clear();
+                if this.waiter.is_poisoned() {
+                    (*this.scrub)(&mut output);
+                    return Poll::Ready(Err(canceled_rcot_output()));
+                }
+                Poll::Ready(Ok(output))
+            }
+            Poll::Ready(Err(canceled)) => {
+                this.inner.set(None);
+                this.waiter.clear();
+                Poll::Ready(Err(canceled))
+            }
+            Poll::Pending => {
+                if this.waiter.register(cx.waker()) {
+                    this.inner.set(None);
+                    return Poll::Ready(Err(canceled_rcot_output()));
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl<F, O> MpzOutput<O> for PoisonAwareRcotFuture<F, O>
+where
+    F: MpzOutput<O>,
+{
+    fn try_recv(&mut self) -> std::result::Result<Option<O>, OutputCanceled> {
+        if self.waiter.is_poisoned() {
+            if let Some(mut inner) = self.inner.take()
+                && let Ok(Some(mut output)) = inner.try_recv()
+            {
+                (self.scrub)(&mut output);
+            }
+            self.waiter.clear();
+            return Err(canceled_rcot_output());
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            self.waiter.clear();
+            return Err(canceled_rcot_output());
+        };
+        match inner.try_recv() {
+            Ok(Some(mut output)) => {
+                self.inner = None;
+                self.waiter.clear();
+                if self.waiter.is_poisoned() {
+                    (self.scrub)(&mut output);
+                    return Err(canceled_rcot_output());
+                }
+                Ok(Some(output))
+            }
+            Ok(None) => {
+                if self.waiter.is_poisoned() {
+                    if let Some(mut inner) = self.inner.take()
+                        && let Ok(Some(mut output)) = inner.try_recv()
+                    {
+                        (self.scrub)(&mut output);
+                    }
+                    self.waiter.clear();
+                    return Err(canceled_rcot_output());
+                }
+                Ok(None)
+            }
+            Err(canceled) => {
+                self.inner = None;
+                self.waiter.clear();
+                Err(canceled)
+            }
+        }
+    }
+}
+
 /// RAII guard that permanently poisons a `DualFerret` pool if an OT/ZK phase returns an error
 /// or is cancelled mid-flight, unless explicitly disarmed upon clean completion.
 struct PoisonGuard {
-    poisoned: Arc<AtomicBool>,
+    poisoned: Arc<RcotPoisonState>,
     armed: bool,
 }
 
 impl PoisonGuard {
-    fn new(poisoned: &Arc<AtomicBool>) -> Self {
+    fn new(poisoned: &Arc<RcotPoisonState>) -> Self {
         Self {
             poisoned: poisoned.clone(),
             armed: true,
@@ -256,7 +645,7 @@ impl PoisonGuard {
 impl Drop for PoisonGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.poisoned.store(true, Ordering::Release);
+            self.poisoned.poison();
         }
     }
 }
@@ -272,7 +661,7 @@ pub enum CipherSuiteMode {
 }
 
 /// Handshake transcript hashes and expected `s_hs_traffic` binding `Z` inside QS-1.
-#[derive(Debug, Clone)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub enum HandshakeParams {
     Sha384 {
         h_ch_sh: [u8; 48],
@@ -284,6 +673,29 @@ pub enum HandshakeParams {
         h_ch_sf: [u8; 32],
         expected_s_hs_traffic: [u8; 32],
     },
+}
+
+impl std::fmt::Debug for HandshakeParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sha384 {
+                h_ch_sh, h_ch_sf, ..
+            } => f
+                .debug_struct("HandshakeParams::Sha384")
+                .field("h_ch_sh", &hex::encode(h_ch_sh))
+                .field("h_ch_sf", &hex::encode(h_ch_sf))
+                .field("expected_s_hs_traffic", &"<redacted>")
+                .finish(),
+            Self::Sha256 {
+                h_ch_sh, h_ch_sf, ..
+            } => f
+                .debug_struct("HandshakeParams::Sha256")
+                .field("h_ch_sh", &hex::encode(h_ch_sh))
+                .field("h_ch_sf", &hex::encode(h_ch_sf))
+                .field("expected_s_hs_traffic", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 impl HandshakeParams {
@@ -299,110 +711,363 @@ impl HandshakeParams {
 // 1. Persistent Dual-Ferret RCOT Pool
 // ============================================================================
 
-/// Shared handle to a persistent Ferret RCOT instance so `ZkProver`, `ZkVerifier`,
-/// and MASCOT OLE can draw correlations from the same long-lived pool across turns
-/// and connections without re-bootstrapping KOS.
+/// Error returned by [`BorrowedRcotSender`] and [`BorrowedRcotReceiver`] operations,
+/// distinguishing mutex contention (pool busy across concurrent handles) and pool poisoning
+/// (desynchronized OT stream after error/cancellation) from underlying RCOT or flush errors.
 #[derive(Debug)]
-pub struct BorrowedRcot<T>(pub Arc<tokio::sync::Mutex<T>>);
+pub enum BorrowedRcotError<E> {
+    /// Another handle currently holds exclusive access to the underlying RCOT pool.
+    Contended,
+    /// The underlying RCOT pool has been poisoned and cannot be reused.
+    Poisoned,
+    /// Underlying RCOT or flush error.
+    Inner(E),
+}
 
-impl<T> Clone for BorrowedRcot<T> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
+impl<E: std::fmt::Display> std::fmt::Display for BorrowedRcotError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Contended => write!(f, "BorrowedRcot pool is busy (mutex contended)"),
+            Self::Poisoned => write!(f, "BorrowedRcot pool is poisoned and cannot be reused"),
+            Self::Inner(e) => write!(f, "{e}"),
+        }
     }
 }
 
-impl<T: RCOTSender<Block>> RCOTSender<Block> for BorrowedRcot<T> {
-    type Error = T::Error;
-    type Future = T::Future;
+impl<E: std::error::Error + 'static> std::error::Error for BorrowedRcotError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Contended | Self::Poisoned => None,
+            Self::Inner(e) => Some(e),
+        }
+    }
+}
+
+/// Shared sender-role handle to a persistent Ferret RCOT instance so `ZkVerifier`
+/// and MASCOT OLE can draw sender correlations from the same long-lived pool across turns
+/// and connections without re-bootstrapping KOS.
+///
+/// The sender role is encoded directly in this type so every sender-capable wrapper
+/// unconditionally caches its immutable correlation `delta: Block` at construction time,
+/// making [`RCOTSender::delta`] infallible even under mutex contention.
+///
+/// Shares the parent pool's atomic `poisoned` flag and checks it under the pool mutex before
+/// allocating, consuming, or flushing correlations so a poisoned pool can never be reused via
+/// previously cloned handles.
+pub struct BorrowedRcotSender<T> {
+    inner: Arc<tokio::sync::Mutex<T>>,
+    cached_delta: Block,
+    poisoned: Arc<RcotPoisonState>,
+}
+
+impl<T> BorrowedRcotSender<T> {
+    /// Creates a shared sender-role RCOT handle, caching its immutable correlation `delta`
+    /// so [`RCOTSender::delta`] never blocks or panics under mutex contention.
+    pub fn new(inner: T) -> Self
+    where
+        T: RCOTSender<Block>,
+    {
+        Self::new_with_poison(inner, RcotPoisonState::new())
+    }
+
+    fn new_with_poison(inner: T, poisoned: Arc<RcotPoisonState>) -> Self
+    where
+        T: RCOTSender<Block>,
+    {
+        let cached_delta = inner.delta();
+        Self {
+            inner: Arc::new(tokio::sync::Mutex::new(inner)),
+            cached_delta,
+            poisoned,
+        }
+    }
+
+    /// Alias for [`Self::new`].
+    pub fn new_sender(inner: T) -> Self
+    where
+        T: RCOTSender<Block>,
+    {
+        Self::new(inner)
+    }
+
+    /// Returns `true` if the backing RCOT pool has been poisoned.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.is_poisoned()
+    }
+}
+
+impl<T> Drop for BorrowedRcotSender<T> {
+    fn drop(&mut self) {
+        zeroize_block(&mut self.cached_delta);
+    }
+}
+
+impl<T> std::fmt::Debug for BorrowedRcotSender<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BorrowedRcotSender")
+            .field("inner", &"<redacted>")
+            .field("poisoned", &self.is_poisoned())
+            .finish()
+    }
+}
+
+impl<T> Clone for BorrowedRcotSender<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            cached_delta: self.cached_delta,
+            poisoned: self.poisoned.clone(),
+        }
+    }
+}
+
+impl<T: RCOTSender<Block>> RCOTSender<Block> for BorrowedRcotSender<T> {
+    type Error = BorrowedRcotError<T::Error>;
+    type Future = PoisonAwareRcotFuture<T::Future, RCOTSenderOutput<Block>>;
 
     fn alloc(&mut self, count: usize) -> std::result::Result<(), Self::Error> {
-        self.0
+        let mut guard = self
+            .inner
             .try_lock()
-            .expect("BorrowedRcot sender mutex contended")
-            .alloc(count)
+            .map_err(|_| BorrowedRcotError::Contended)?;
+        if self.poisoned.is_poisoned() {
+            return Err(BorrowedRcotError::Poisoned);
+        }
+        guard.alloc(count).map_err(BorrowedRcotError::Inner)
     }
 
     fn available(&self) -> usize {
-        self.0
+        self.inner
             .try_lock()
-            .expect("BorrowedRcot sender mutex contended")
-            .available()
+            .ok()
+            .filter(|_| !self.poisoned.is_poisoned())
+            .map(|guard| guard.available())
+            .unwrap_or(0)
     }
 
     fn delta(&self) -> Block {
-        self.0
-            .try_lock()
-            .expect("BorrowedRcot sender mutex contended")
-            .delta()
+        self.cached_delta
     }
 
     fn try_send_rcot(
         &mut self,
         count: usize,
     ) -> std::result::Result<RCOTSenderOutput<Block>, Self::Error> {
-        self.0
+        let mut guard = self
+            .inner
             .try_lock()
-            .expect("BorrowedRcot sender mutex contended")
-            .try_send_rcot(count)
+            .map_err(|_| BorrowedRcotError::Contended)?;
+        if self.poisoned.is_poisoned() {
+            return Err(BorrowedRcotError::Poisoned);
+        }
+        guard.try_send_rcot(count).map_err(BorrowedRcotError::Inner)
     }
 
     fn queue_send_rcot(&mut self, count: usize) -> std::result::Result<Self::Future, Self::Error> {
-        self.0
+        let mut guard = self
+            .inner
             .try_lock()
-            .expect("BorrowedRcot sender mutex contended")
+            .map_err(|_| BorrowedRcotError::Contended)?;
+        if self.poisoned.is_poisoned() {
+            return Err(BorrowedRcotError::Poisoned);
+        }
+        let inner_fut = guard
             .queue_send_rcot(count)
+            .map_err(BorrowedRcotError::Inner)?;
+        Ok(PoisonAwareRcotFuture::new(
+            inner_fut,
+            self.poisoned.clone(),
+            scrub_rcot_sender_output,
+        ))
     }
 }
 
-impl<T: RCOTReceiver<bool, Block>> RCOTReceiver<bool, Block> for BorrowedRcot<T> {
-    type Error = T::Error;
-    type Future = T::Future;
+#[async_trait]
+impl<T: Flush + Send> Flush for BorrowedRcotSender<T> {
+    type Error = BorrowedRcotError<T::Error>;
+
+    fn wants_flush(&self) -> bool {
+        // Return `true` on contention or poisoning so callers invoke the fallible `flush()`,
+        // which reports `Contended` / `Poisoned` cleanly rather than skipping pending work.
+        self.inner
+            .try_lock()
+            .map(|guard| self.poisoned.is_poisoned() || guard.wants_flush())
+            .unwrap_or(true)
+    }
+
+    async fn flush(&mut self, ctx: &mut Context) -> std::result::Result<(), Self::Error> {
+        let mut guard = self
+            .inner
+            .try_lock()
+            .map_err(|_| BorrowedRcotError::Contended)?;
+        if self.poisoned.is_poisoned() {
+            return Err(BorrowedRcotError::Poisoned);
+        }
+        let poison_guard = PoisonGuard::new(&self.poisoned);
+        let res = guard.flush(ctx).await.map_err(BorrowedRcotError::Inner);
+        if res.is_ok() {
+            if self.poisoned.is_poisoned() {
+                return Err(BorrowedRcotError::Poisoned);
+            }
+            poison_guard.disarm();
+        }
+        res
+    }
+}
+
+/// Shared receiver-role handle to a persistent Ferret RCOT instance so `ZkProver`
+/// and MASCOT OLE can draw receiver correlations from the same long-lived pool across turns
+/// and connections without re-bootstrapping KOS.
+///
+/// The receiver role is encoded directly in this type so it never implements [`RCOTSender`],
+/// even if the underlying backend implements both RCOT traits.
+///
+/// Shares the parent pool's atomic `poisoned` flag and checks it under the pool mutex before
+/// allocating, consuming, or flushing correlations so a poisoned pool can never be reused via
+/// previously cloned handles.
+pub struct BorrowedRcotReceiver<T> {
+    inner: Arc<tokio::sync::Mutex<T>>,
+    poisoned: Arc<RcotPoisonState>,
+}
+
+impl<T> BorrowedRcotReceiver<T> {
+    /// Creates a shared receiver-role RCOT handle (never implements [`RCOTSender`]).
+    pub fn new(inner: T) -> Self
+    where
+        T: RCOTReceiver<bool, Block>,
+    {
+        Self::new_with_poison(inner, RcotPoisonState::new())
+    }
+
+    fn new_with_poison(inner: T, poisoned: Arc<RcotPoisonState>) -> Self
+    where
+        T: RCOTReceiver<bool, Block>,
+    {
+        Self {
+            inner: Arc::new(tokio::sync::Mutex::new(inner)),
+            poisoned,
+        }
+    }
+
+    /// Alias for [`Self::new`].
+    pub fn new_receiver(inner: T) -> Self
+    where
+        T: RCOTReceiver<bool, Block>,
+    {
+        Self::new(inner)
+    }
+
+    /// Returns `true` if the backing RCOT pool has been poisoned.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.is_poisoned()
+    }
+}
+
+impl<T> std::fmt::Debug for BorrowedRcotReceiver<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BorrowedRcotReceiver")
+            .field("inner", &"<redacted>")
+            .field("poisoned", &self.is_poisoned())
+            .finish()
+    }
+}
+
+impl<T> Clone for BorrowedRcotReceiver<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            poisoned: self.poisoned.clone(),
+        }
+    }
+}
+
+impl<T: RCOTReceiver<bool, Block>> RCOTReceiver<bool, Block> for BorrowedRcotReceiver<T> {
+    type Error = BorrowedRcotError<T::Error>;
+    type Future = PoisonAwareRcotFuture<T::Future, RCOTReceiverOutput<bool, Block>>;
 
     fn alloc(&mut self, count: usize) -> std::result::Result<(), Self::Error> {
-        self.0
+        let mut guard = self
+            .inner
             .try_lock()
-            .expect("BorrowedRcot receiver mutex contended")
-            .alloc(count)
+            .map_err(|_| BorrowedRcotError::Contended)?;
+        if self.poisoned.is_poisoned() {
+            return Err(BorrowedRcotError::Poisoned);
+        }
+        guard.alloc(count).map_err(BorrowedRcotError::Inner)
     }
 
     fn available(&self) -> usize {
-        self.0
+        self.inner
             .try_lock()
-            .expect("BorrowedRcot receiver mutex contended")
-            .available()
+            .ok()
+            .filter(|_| !self.poisoned.is_poisoned())
+            .map(|guard| guard.available())
+            .unwrap_or(0)
     }
 
     fn try_recv_rcot(
         &mut self,
         count: usize,
     ) -> std::result::Result<RCOTReceiverOutput<bool, Block>, Self::Error> {
-        self.0
+        let mut guard = self
+            .inner
             .try_lock()
-            .expect("BorrowedRcot receiver mutex contended")
-            .try_recv_rcot(count)
+            .map_err(|_| BorrowedRcotError::Contended)?;
+        if self.poisoned.is_poisoned() {
+            return Err(BorrowedRcotError::Poisoned);
+        }
+        guard.try_recv_rcot(count).map_err(BorrowedRcotError::Inner)
     }
 
     fn queue_recv_rcot(&mut self, count: usize) -> std::result::Result<Self::Future, Self::Error> {
-        self.0
+        let mut guard = self
+            .inner
             .try_lock()
-            .expect("BorrowedRcot receiver mutex contended")
+            .map_err(|_| BorrowedRcotError::Contended)?;
+        if self.poisoned.is_poisoned() {
+            return Err(BorrowedRcotError::Poisoned);
+        }
+        let inner_fut = guard
             .queue_recv_rcot(count)
+            .map_err(BorrowedRcotError::Inner)?;
+        Ok(PoisonAwareRcotFuture::new(
+            inner_fut,
+            self.poisoned.clone(),
+            scrub_rcot_receiver_output,
+        ))
     }
 }
 
 #[async_trait]
-impl<T: Flush + Send> Flush for BorrowedRcot<T> {
-    type Error = T::Error;
+impl<T: Flush + Send> Flush for BorrowedRcotReceiver<T> {
+    type Error = BorrowedRcotError<T::Error>;
 
     fn wants_flush(&self) -> bool {
-        self.0
+        // Return `true` on contention or poisoning so callers invoke the fallible `flush()`,
+        // which reports `Contended` / `Poisoned` cleanly rather than skipping pending work.
+        self.inner
             .try_lock()
-            .expect("BorrowedRcot flush mutex contended")
-            .wants_flush()
+            .map(|guard| self.poisoned.is_poisoned() || guard.wants_flush())
+            .unwrap_or(true)
     }
 
     async fn flush(&mut self, ctx: &mut Context) -> std::result::Result<(), Self::Error> {
-        self.0.lock().await.flush(ctx).await
+        let mut guard = self
+            .inner
+            .try_lock()
+            .map_err(|_| BorrowedRcotError::Contended)?;
+        if self.poisoned.is_poisoned() {
+            return Err(BorrowedRcotError::Poisoned);
+        }
+        let poison_guard = PoisonGuard::new(&self.poisoned);
+        let res = guard.flush(ctx).await.map_err(BorrowedRcotError::Inner);
+        if res.is_ok() {
+            if self.poisoned.is_poisoned() {
+                return Err(BorrowedRcotError::Poisoned);
+            }
+            poison_guard.disarm();
+        }
+        res
     }
 }
 
@@ -410,11 +1075,14 @@ impl<T: Flush + Send> Flush for BorrowedRcot<T> {
 ///
 /// - `qs1_sender` (`delta_p`): acts as ZK-Verifier RCOT sender for QS-1 (`V -> P`).
 /// - `qs2_receiver`: acts as ZK-Prover & MASCOT OLE RCOT receiver for QS-2 (`P -> V`).
+///
+/// All handle and correlation `Delta` fields are private so external callers cannot replace a
+/// handle with one bound to another pool's poison flag or mismatched `Delta`.
 pub struct DualFerretClient {
-    pub delta_p: Delta,
-    pub qs1_sender: BorrowedRcot<FerretSender>,
-    pub qs2_receiver: BorrowedRcot<FerretReceiver>,
-    poisoned: Arc<AtomicBool>,
+    delta_p: Delta,
+    qs1_sender: BorrowedRcotSender<FerretSender>,
+    qs2_receiver: BorrowedRcotReceiver<FerretReceiver>,
+    poisoned: Arc<RcotPoisonState>,
 }
 
 impl std::fmt::Debug for DualFerretClient {
@@ -442,39 +1110,63 @@ impl DualFerretClient {
     pub fn new() -> Self {
         let mut rng = rand::rng();
         let delta_p = Delta::new(Block::random(&mut rng));
-        let qs1_sender = BorrowedRcot(Arc::new(tokio::sync::Mutex::new(ferret::Sender::new(
-            ferret::FerretConfig::default(),
-            Block::random(&mut rng),
-            kos::Sender::new(
-                kos::SenderConfig::default(),
-                delta_p.into_inner(),
-                HybridPqBaseOtReceiver::default(),
+        let poisoned = RcotPoisonState::new();
+        let qs1_sender = BorrowedRcotSender::new_with_poison(
+            ferret::Sender::new(
+                ferret::FerretConfig::default(),
+                Block::random(&mut rng),
+                kos::Sender::new(
+                    kos::SenderConfig::default(),
+                    delta_p.into_inner(),
+                    HybridPqBaseOtReceiver::default(),
+                ),
             ),
-        ))));
-        let qs2_receiver = BorrowedRcot(Arc::new(tokio::sync::Mutex::new(ferret::Receiver::new(
-            ferret::FerretConfig::default(),
-            Block::random(&mut rng),
-            kos::Receiver::new(
-                kos::ReceiverConfig::default(),
-                HybridPqBaseOtSender::default(),
+            poisoned.clone(),
+        );
+        let qs2_receiver = BorrowedRcotReceiver::new_with_poison(
+            ferret::Receiver::new(
+                ferret::FerretConfig::default(),
+                Block::random(&mut rng),
+                kos::Receiver::new(
+                    kos::ReceiverConfig::default(),
+                    HybridPqBaseOtSender::default(),
+                ),
             ),
-        ))));
+            poisoned.clone(),
+        );
         Self {
             delta_p,
             qs1_sender,
             qs2_receiver,
-            poisoned: Arc::new(AtomicBool::new(false)),
+            poisoned,
         }
     }
 
     /// Returns `true` if this RCOT pool has been poisoned by a mid-OT/ZK error.
     pub fn is_poisoned(&self) -> bool {
-        self.poisoned.load(Ordering::Acquire)
+        self.poisoned.is_poisoned()
     }
 
     /// Permanently poisons this RCOT pool so a potentially desynchronized OT stream cannot be reused.
     pub fn poison(&self) {
-        self.poisoned.store(true, Ordering::Release);
+        self.poisoned.poison();
+    }
+
+    /// Returns this pool's immutable QS-1 correlation `Delta`.
+    pub fn delta_p(&self) -> Delta {
+        self.delta_p
+    }
+
+    /// Returns a read-only reference to this pool's QS-1 RCOT sender handle (bound to this pool's
+    /// poison flag and [`Self::delta_p`]); callers needing an owned handle may `.clone()` it.
+    pub fn qs1_sender(&self) -> &BorrowedRcotSender<FerretSender> {
+        &self.qs1_sender
+    }
+
+    /// Returns a read-only reference to this pool's QS-2 / MASCOT OLE RCOT receiver handle (bound
+    /// to this pool's poison flag); callers needing an owned handle may `.clone()` it.
+    pub fn qs2_receiver(&self) -> &BorrowedRcotReceiver<FerretReceiver> {
+        &self.qs2_receiver
     }
 
     /// Number of immediately available QS-1 RCOTs in the buffer.
@@ -506,22 +1198,51 @@ impl DualFerretClient {
             bail!("prewarm qs2_cots ({qs2_cots}) exceeds cap ({MAX_PREWARM_QS2_COTS})");
         }
 
-        let guard = PoisonGuard::new(&self.poisoned);
-        if qs1_cots > 0 && self.qs1_sender.available() < qs1_cots {
-            self.qs1_sender.alloc(qs1_cots)?;
-            self.qs1_sender
-                .flush(ctx_qs1)
-                .await
-                .context("prewarm client qs1_sender")?;
+        if qs1_cots > 0 {
+            let mut qs1 = self
+                .qs1_sender
+                .inner
+                .try_lock()
+                .map_err(|_| anyhow!("client qs1_sender RCOT pool is busy (mutex contended)"))?;
+            if self.is_poisoned() {
+                bail!("DualFerretClient is poisoned and cannot be reused");
+            }
+            if qs1.available() < qs1_cots {
+                let guard = PoisonGuard::new(&self.poisoned);
+                qs1.alloc(qs1_cots)?;
+                qs1.flush(ctx_qs1)
+                    .await
+                    .context("prewarm client qs1_sender")?;
+                if self.is_poisoned() {
+                    bail!("DualFerretClient is poisoned and cannot be reused");
+                }
+                guard.disarm();
+            }
         }
-        if qs2_cots > 0 && self.qs2_receiver.available() < qs2_cots {
-            self.qs2_receiver.alloc(qs2_cots)?;
-            self.qs2_receiver
-                .flush(ctx_qs2)
-                .await
-                .context("prewarm client qs2_receiver")?;
+        if qs2_cots > 0 {
+            let mut qs2 = self
+                .qs2_receiver
+                .inner
+                .try_lock()
+                .map_err(|_| anyhow!("client qs2_receiver RCOT pool is busy (mutex contended)"))?;
+            if self.is_poisoned() {
+                bail!("DualFerretClient is poisoned and cannot be reused");
+            }
+            if qs2.available() < qs2_cots {
+                let guard = PoisonGuard::new(&self.poisoned);
+                qs2.alloc(qs2_cots)?;
+                qs2.flush(ctx_qs2)
+                    .await
+                    .context("prewarm client qs2_receiver")?;
+                if self.is_poisoned() {
+                    bail!("DualFerretClient is poisoned and cannot be reused");
+                }
+                guard.disarm();
+            }
         }
-        guard.disarm();
+        if self.is_poisoned() {
+            bail!("DualFerretClient is poisoned and cannot be reused");
+        }
         Ok(())
     }
 
@@ -542,22 +1263,51 @@ impl DualFerretClient {
             bail!("prewarm qs2_cots ({qs2_cots}) exceeds cap ({MAX_PREWARM_QS2_COTS})");
         }
 
-        let guard = PoisonGuard::new(&self.poisoned);
-        if qs1_cots > 0 && self.qs1_sender.available() < qs1_cots {
-            self.qs1_sender.alloc(qs1_cots)?;
-            self.qs1_sender
-                .flush(ctx)
-                .await
-                .context("prewarm client qs1_sender")?;
+        if qs1_cots > 0 {
+            let mut qs1 = self
+                .qs1_sender
+                .inner
+                .try_lock()
+                .map_err(|_| anyhow!("client qs1_sender RCOT pool is busy (mutex contended)"))?;
+            if self.is_poisoned() {
+                bail!("DualFerretClient is poisoned and cannot be reused");
+            }
+            if qs1.available() < qs1_cots {
+                let guard = PoisonGuard::new(&self.poisoned);
+                qs1.alloc(qs1_cots)?;
+                qs1.flush(ctx)
+                    .await
+                    .context("prewarm client qs1_sender")?;
+                if self.is_poisoned() {
+                    bail!("DualFerretClient is poisoned and cannot be reused");
+                }
+                guard.disarm();
+            }
         }
-        if qs2_cots > 0 && self.qs2_receiver.available() < qs2_cots {
-            self.qs2_receiver.alloc(qs2_cots)?;
-            self.qs2_receiver
-                .flush(ctx)
-                .await
-                .context("prewarm client qs2_receiver")?;
+        if qs2_cots > 0 {
+            let mut qs2 = self
+                .qs2_receiver
+                .inner
+                .try_lock()
+                .map_err(|_| anyhow!("client qs2_receiver RCOT pool is busy (mutex contended)"))?;
+            if self.is_poisoned() {
+                bail!("DualFerretClient is poisoned and cannot be reused");
+            }
+            if qs2.available() < qs2_cots {
+                let guard = PoisonGuard::new(&self.poisoned);
+                qs2.alloc(qs2_cots)?;
+                qs2.flush(ctx)
+                    .await
+                    .context("prewarm client qs2_receiver")?;
+                if self.is_poisoned() {
+                    bail!("DualFerretClient is poisoned and cannot be reused");
+                }
+                guard.disarm();
+            }
         }
-        guard.disarm();
+        if self.is_poisoned() {
+            bail!("DualFerretClient is poisoned and cannot be reused");
+        }
         Ok(())
     }
 }
@@ -566,11 +1316,14 @@ impl DualFerretClient {
 ///
 /// - `qs1_receiver`: acts as ZK-Prover RCOT receiver for QS-1 (`V -> P`).
 /// - `qs2_sender` (`delta_v`): acts as ZK-Verifier & MASCOT OLE RCOT sender for QS-2 (`P -> V`).
+///
+/// All handle and correlation `Delta` fields are private so external callers cannot replace a
+/// handle with one bound to another pool's poison flag or mismatched `Delta`.
 pub struct DualFerretServer {
-    pub delta_v: Delta,
-    pub qs1_receiver: BorrowedRcot<FerretReceiver>,
-    pub qs2_sender: BorrowedRcot<FerretSender>,
-    poisoned: Arc<AtomicBool>,
+    delta_v: Delta,
+    qs1_receiver: BorrowedRcotReceiver<FerretReceiver>,
+    qs2_sender: BorrowedRcotSender<FerretSender>,
+    poisoned: Arc<RcotPoisonState>,
 }
 
 impl std::fmt::Debug for DualFerretServer {
@@ -598,39 +1351,64 @@ impl DualFerretServer {
     pub fn new() -> Self {
         let mut rng = rand::rng();
         let delta_v = Delta::new(Block::random(&mut rng));
-        let qs1_receiver = BorrowedRcot(Arc::new(tokio::sync::Mutex::new(ferret::Receiver::new(
-            ferret::FerretConfig::default(),
-            Block::random(&mut rng),
-            kos::Receiver::new(
-                kos::ReceiverConfig::default(),
-                HybridPqBaseOtSender::default(),
+        let poisoned = RcotPoisonState::new();
+        let qs1_receiver = BorrowedRcotReceiver::new_with_poison(
+            ferret::Receiver::new(
+                ferret::FerretConfig::default(),
+                Block::random(&mut rng),
+                kos::Receiver::new(
+                    kos::ReceiverConfig::default(),
+                    HybridPqBaseOtSender::default(),
+                ),
             ),
-        ))));
-        let qs2_sender = BorrowedRcot(Arc::new(tokio::sync::Mutex::new(ferret::Sender::new(
-            ferret::FerretConfig::default(),
-            Block::random(&mut rng),
-            kos::Sender::new(
-                kos::SenderConfig::default(),
-                delta_v.into_inner(),
-                HybridPqBaseOtReceiver::default(),
+            poisoned.clone(),
+        );
+        let qs2_sender = BorrowedRcotSender::new_with_poison(
+            ferret::Sender::new(
+                ferret::FerretConfig::default(),
+                Block::random(&mut rng),
+                kos::Sender::new(
+                    kos::SenderConfig::default(),
+                    delta_v.into_inner(),
+                    HybridPqBaseOtReceiver::default(),
+                ),
             ),
-        ))));
+            poisoned.clone(),
+        );
         Self {
             delta_v,
             qs1_receiver,
             qs2_sender,
-            poisoned: Arc::new(AtomicBool::new(false)),
+            poisoned,
         }
     }
 
     /// Returns `true` if this RCOT pool has been poisoned by a mid-OT/ZK error.
     pub fn is_poisoned(&self) -> bool {
-        self.poisoned.load(Ordering::Acquire)
+        self.poisoned.is_poisoned()
     }
 
     /// Permanently poisons this RCOT pool so a potentially desynchronized OT stream cannot be reused.
     pub fn poison(&self) {
-        self.poisoned.store(true, Ordering::Release);
+        self.poisoned.poison();
+    }
+
+    /// Returns this pool's immutable QS-2 / MASCOT OLE correlation `Delta`.
+    pub fn delta_v(&self) -> Delta {
+        self.delta_v
+    }
+
+    /// Returns a read-only reference to this pool's QS-1 RCOT receiver handle (bound to this pool's
+    /// poison flag); callers needing an owned handle may `.clone()` it.
+    pub fn qs1_receiver(&self) -> &BorrowedRcotReceiver<FerretReceiver> {
+        &self.qs1_receiver
+    }
+
+    /// Returns a read-only reference to this pool's QS-2 / MASCOT OLE RCOT sender handle (bound
+    /// to this pool's poison flag and [`Self::delta_v`]); callers needing an owned handle may
+    /// `.clone()` it.
+    pub fn qs2_sender(&self) -> &BorrowedRcotSender<FerretSender> {
+        &self.qs2_sender
     }
 
     /// Number of immediately available QS-1 RCOTs in the buffer.
@@ -662,22 +1440,51 @@ impl DualFerretServer {
             bail!("prewarm qs2_cots ({qs2_cots}) exceeds cap ({MAX_PREWARM_QS2_COTS})");
         }
 
-        let guard = PoisonGuard::new(&self.poisoned);
-        if qs1_cots > 0 && self.qs1_receiver.available() < qs1_cots {
-            self.qs1_receiver.alloc(qs1_cots)?;
-            self.qs1_receiver
-                .flush(ctx_qs1)
-                .await
-                .context("prewarm server qs1_receiver")?;
+        if qs1_cots > 0 {
+            let mut qs1 = self
+                .qs1_receiver
+                .inner
+                .try_lock()
+                .map_err(|_| anyhow!("server qs1_receiver RCOT pool is busy (mutex contended)"))?;
+            if self.is_poisoned() {
+                bail!("DualFerretServer is poisoned and cannot be reused");
+            }
+            if qs1.available() < qs1_cots {
+                let guard = PoisonGuard::new(&self.poisoned);
+                qs1.alloc(qs1_cots)?;
+                qs1.flush(ctx_qs1)
+                    .await
+                    .context("prewarm server qs1_receiver")?;
+                if self.is_poisoned() {
+                    bail!("DualFerretServer is poisoned and cannot be reused");
+                }
+                guard.disarm();
+            }
         }
-        if qs2_cots > 0 && self.qs2_sender.available() < qs2_cots {
-            self.qs2_sender.alloc(qs2_cots)?;
-            self.qs2_sender
-                .flush(ctx_qs2)
-                .await
-                .context("prewarm server qs2_sender")?;
+        if qs2_cots > 0 {
+            let mut qs2 = self
+                .qs2_sender
+                .inner
+                .try_lock()
+                .map_err(|_| anyhow!("server qs2_sender RCOT pool is busy (mutex contended)"))?;
+            if self.is_poisoned() {
+                bail!("DualFerretServer is poisoned and cannot be reused");
+            }
+            if qs2.available() < qs2_cots {
+                let guard = PoisonGuard::new(&self.poisoned);
+                qs2.alloc(qs2_cots)?;
+                qs2.flush(ctx_qs2)
+                    .await
+                    .context("prewarm server qs2_sender")?;
+                if self.is_poisoned() {
+                    bail!("DualFerretServer is poisoned and cannot be reused");
+                }
+                guard.disarm();
+            }
         }
-        guard.disarm();
+        if self.is_poisoned() {
+            bail!("DualFerretServer is poisoned and cannot be reused");
+        }
         Ok(())
     }
 
@@ -698,56 +1505,247 @@ impl DualFerretServer {
             bail!("prewarm qs2_cots ({qs2_cots}) exceeds cap ({MAX_PREWARM_QS2_COTS})");
         }
 
-        let guard = PoisonGuard::new(&self.poisoned);
-        if qs1_cots > 0 && self.qs1_receiver.available() < qs1_cots {
-            self.qs1_receiver.alloc(qs1_cots)?;
-            self.qs1_receiver
-                .flush(ctx)
-                .await
-                .context("prewarm server qs1_receiver")?;
+        if qs1_cots > 0 {
+            let mut qs1 = self
+                .qs1_receiver
+                .inner
+                .try_lock()
+                .map_err(|_| anyhow!("server qs1_receiver RCOT pool is busy (mutex contended)"))?;
+            if self.is_poisoned() {
+                bail!("DualFerretServer is poisoned and cannot be reused");
+            }
+            if qs1.available() < qs1_cots {
+                let guard = PoisonGuard::new(&self.poisoned);
+                qs1.alloc(qs1_cots)?;
+                qs1.flush(ctx)
+                    .await
+                    .context("prewarm server qs1_receiver")?;
+                if self.is_poisoned() {
+                    bail!("DualFerretServer is poisoned and cannot be reused");
+                }
+                guard.disarm();
+            }
         }
-        if qs2_cots > 0 && self.qs2_sender.available() < qs2_cots {
-            self.qs2_sender.alloc(qs2_cots)?;
-            self.qs2_sender
-                .flush(ctx)
-                .await
-                .context("prewarm server qs2_sender")?;
+        if qs2_cots > 0 {
+            let mut qs2 = self
+                .qs2_sender
+                .inner
+                .try_lock()
+                .map_err(|_| anyhow!("server qs2_sender RCOT pool is busy (mutex contended)"))?;
+            if self.is_poisoned() {
+                bail!("DualFerretServer is poisoned and cannot be reused");
+            }
+            if qs2.available() < qs2_cots {
+                let guard = PoisonGuard::new(&self.poisoned);
+                qs2.alloc(qs2_cots)?;
+                qs2.flush(ctx)
+                    .await
+                    .context("prewarm server qs2_sender")?;
+                if self.is_poisoned() {
+                    bail!("DualFerretServer is poisoned and cannot be reused");
+                }
+                guard.disarm();
+            }
         }
-        guard.disarm();
+        if self.is_poisoned() {
+            bail!("DualFerretServer is poisoned and cannot be reused");
+        }
         Ok(())
     }
 }
 
-async fn take_sender_rcots(
-    ot: &mut BorrowedRcot<FerretSender>,
+async fn take_sender_rcots<T>(
+    ot: &mut BorrowedRcotSender<T>,
     ctx: &mut Context,
     count: usize,
-) -> Result<RCOTSenderOutput<Block>> {
+) -> Result<RCOTSenderOutput<Block>>
+where
+    T: RCOTSender<Block> + Flush + Send,
+    <T as RCOTSender<Block>>::Error: std::error::Error + Send + Sync + 'static,
+    <T as Flush>::Error: std::error::Error + Send + Sync + 'static,
+{
+    let mut guard = ot
+        .inner
+        .try_lock()
+        .map_err(|_| anyhow!("sender RCOT pool is busy (mutex contended)"))?;
+    if ot.poisoned.is_poisoned() {
+        bail!("sender RCOT pool is poisoned and cannot be reused");
+    }
     if count == 0 {
-        return Ok(ot.try_send_rcot(0)?);
+        return Ok(guard.try_send_rcot(0)?);
     }
-    if ot.available() < count {
-        ot.alloc(count)?;
-        ot.flush(ctx).await.context("flush sender RCOTs for OLE")?;
+    if guard.available() < count {
+        let poison_guard = PoisonGuard::new(&ot.poisoned);
+        guard.alloc(count)?;
+        guard
+            .flush(ctx)
+            .await
+            .context("flush sender RCOTs for OLE")?;
+        if ot.poisoned.is_poisoned() {
+            bail!("sender RCOT pool is poisoned and cannot be reused");
+        }
+        poison_guard.disarm();
     }
-    Ok(ot.try_send_rcot(count)?)
+    // [R10-C-M1] Recheck the shared pool poison flag under the held mutex immediately before
+    // consuming correlations so a concurrent poison during `flush(ctx).await` can never yield
+    // RCOTs to OLE.
+    if ot.poisoned.is_poisoned() {
+        bail!("sender RCOT pool is poisoned and cannot be reused");
+    }
+    Ok(guard.try_send_rcot(count)?)
 }
 
-async fn take_receiver_rcots(
-    ot: &mut BorrowedRcot<FerretReceiver>,
+async fn take_receiver_rcots<T>(
+    ot: &mut BorrowedRcotReceiver<T>,
     ctx: &mut Context,
     count: usize,
-) -> Result<RCOTReceiverOutput<bool, Block>> {
-    if count == 0 {
-        return Ok(ot.try_recv_rcot(0)?);
+) -> Result<RCOTReceiverOutput<bool, Block>>
+where
+    T: RCOTReceiver<bool, Block> + Flush + Send,
+    <T as RCOTReceiver<bool, Block>>::Error: std::error::Error + Send + Sync + 'static,
+    <T as Flush>::Error: std::error::Error + Send + Sync + 'static,
+{
+    let mut guard = ot
+        .inner
+        .try_lock()
+        .map_err(|_| anyhow!("receiver RCOT pool is busy (mutex contended)"))?;
+    if ot.poisoned.is_poisoned() {
+        bail!("receiver RCOT pool is poisoned and cannot be reused");
     }
-    if ot.available() < count {
-        ot.alloc(count)?;
-        ot.flush(ctx)
+    if count == 0 {
+        return Ok(guard.try_recv_rcot(0)?);
+    }
+    if guard.available() < count {
+        let poison_guard = PoisonGuard::new(&ot.poisoned);
+        guard.alloc(count)?;
+        guard
+            .flush(ctx)
             .await
             .context("flush receiver RCOTs for OLE")?;
+        if ot.poisoned.is_poisoned() {
+            bail!("receiver RCOT pool is poisoned and cannot be reused");
+        }
+        poison_guard.disarm();
     }
-    Ok(ot.try_recv_rcot(count)?)
+    // [R10-C-M1] Recheck the shared pool poison flag under the held mutex immediately before
+    // consuming correlations so a concurrent poison during `flush(ctx).await` can never yield
+    // RCOTs to OLE.
+    if ot.poisoned.is_poisoned() {
+        bail!("receiver RCOT pool is poisoned and cannot be reused");
+    }
+    Ok(guard.try_recv_rcot(count)?)
+}
+
+/// Drop-zeroized wrapper around a Noldor-owned `BitVec` that scrubs every backing `u32`
+/// word via `zeroize` before release so temporary bit buffers never drop unzeroized.
+struct ZeroizingBitVec(BitVec);
+
+impl ZeroizingBitVec {
+    #[inline]
+    fn from_single_bit(bit: bool) -> Self {
+        let mut bv = BitVec::with_capacity(1);
+        bv.push(bit);
+        Self(bv)
+    }
+
+    /// Transfers ownership of the inner `BitVec` across the upstream `Memory::assign_raw`
+    /// boundary, leaving an empty `BitVec` inside `self`.
+    #[inline]
+    fn into_inner(mut self) -> BitVec {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Zeroize for ZeroizingBitVec {
+    fn zeroize(&mut self) {
+        self.0.as_raw_mut_slice().zeroize();
+        self.0.clear();
+    }
+}
+
+impl Drop for ZeroizingBitVec {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+/// Assigns `secret` into `raw` one bit at a time via `Slice::split_at(1)`.
+///
+/// Every Noldor-owned temporary byte/bit buffer (`Zeroizing<u8>`, `Zeroizing<bool>`, and
+/// [`ZeroizingBitVec`]) is zeroized on drop and no multi-bit packed witness `BitVec` is ever
+/// constructed in Noldor.
+///
+/// # Upstream MPZ Storage Boundary
+/// Pinned `mpz_zk::Prover` / `mpz_zk_core::store::ProverStore` (exposed via `mpz_vm_core::Memory`)
+/// takes each 1-bit `BitVec` by value in `assign_raw` and copies assigned bits into its private
+/// internal `BitStore`, retaining internal witness storage (without wiping on internal growth or
+/// drop) until the VM itself is dropped.
+fn assign_secret_raw<M>(vm: &mut M, raw: Slice, secret: &[u8]) -> Result<()>
+where
+    M: mpz_memory_core::Memory<Binary>,
+    M::Error: std::error::Error + Send + Sync + 'static,
+{
+    let expected_bits = secret
+        .len()
+        .checked_mul(8)
+        .ok_or_else(|| anyhow!("assign secret witness bytes: bit length overflow"))?;
+    if raw.len() != expected_bits {
+        bail!(
+            "assign secret witness bytes: raw slice bit length {} != {} bits",
+            raw.len(),
+            expected_bits
+        );
+    }
+    if secret.is_empty() {
+        let empty = ZeroizingBitVec(BitVec::new());
+        vm.assign_raw(raw, empty.into_inner())
+            .map_err(|e| anyhow!("assign secret witness bytes: {e}"))?;
+        return Ok(());
+    }
+    let mut rest = raw;
+    for &raw_byte in secret {
+        let mut byte = Zeroizing::new(raw_byte);
+        for _ in 0..8 {
+            let (bit_slice, tail) = rest.split_at(1);
+            rest = tail;
+            let bit = Zeroizing::new((*byte & 1) != 0);
+            *byte >>= 1;
+            let single_bit = ZeroizingBitVec::from_single_bit(*bit);
+            vm.assign_raw(bit_slice, single_bit.into_inner())
+                .map_err(|e| anyhow!("assign secret witness bytes: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Assigns a secret byte witness into a `Vector<U8>` via [`assign_secret_raw`].
+fn assign_secret_bytes<M>(vm: &mut M, target: Vector<U8>, secret: &[u8]) -> Result<()>
+where
+    M: mpz_memory_core::Memory<Binary>,
+    M::Error: std::error::Error + Send + Sync + 'static,
+{
+    if secret.len() != target.len() {
+        bail!(
+            "assign secret witness bytes: length mismatch ({} bytes vs target {} bytes)",
+            secret.len(),
+            target.len()
+        );
+    }
+    assign_secret_raw(vm, target.to_raw(), secret)
+}
+
+/// Assigns a fixed-size secret array witness into an `Array<U8, N>` via [`assign_secret_raw`],
+/// avoiding multi-bit packed `BitVec` witness buffers for GHASH powers and QuickSilver masks.
+fn assign_secret_array<const N: usize, M>(
+    vm: &mut M,
+    target: Array<U8, N>,
+    secret: &[u8; N],
+) -> Result<()>
+where
+    M: mpz_memory_core::Memory<Binary>,
+    M::Error: std::error::Error + Send + Sync + 'static,
+{
+    assign_secret_raw(vm, target.to_raw(), secret)
 }
 
 // ============================================================================
@@ -1302,15 +2300,45 @@ fn collect_padded_blocks(
 ) -> Result<Vec<(usize, [u8; 16])>> {
     let mut out = Vec::with_capacity(futs.len());
     for (blk, take, mut fut) in futs {
-        let bytes = fut
-            .try_recv()?
-            .ok_or_else(|| anyhow!("{label} block {blk} was not decoded"))?;
+        let bytes = Zeroizing::new(
+            fut.try_recv()?
+                .ok_or_else(|| anyhow!("{label} block {blk} was not decoded"))?,
+        );
+        if take > 16 {
+            bail!("{label} block {blk} requested {take} bytes (> 16)");
+        }
         if bytes.len() != take {
             bail!("{label} block {blk} decoded {} bytes, expected {take}", bytes.len());
         }
         let mut padded = [0u8; 16];
         padded[..take].copy_from_slice(&bytes);
         out.push((blk, padded));
+    }
+    Ok(out)
+}
+
+/// Decodes secret AES-CTR keystream blocks into a drop-zeroized [`ZeroizeIndexedBlocks`],
+/// guarding both decoded `Vec<u8>` temporaries and the accumulated secret block vector so
+/// secret keystream bytes are wiped on drop across both success and partial-error paths.
+fn collect_secret_padded_blocks(
+    futs: Vec<(usize, usize, DecodeFutureTyped<BitVec, Vec<u8>>)>,
+    label: &str,
+) -> Result<ZeroizeIndexedBlocks> {
+    let mut out = ZeroizeIndexedBlocks::with_capacity(futs.len());
+    for (blk, take, mut fut) in futs {
+        let bytes = Zeroizing::new(
+            fut.try_recv()?
+                .ok_or_else(|| anyhow!("{label} block {blk} was not decoded"))?,
+        );
+        if take > 16 {
+            bail!("{label} block {blk} requested {take} bytes (> 16)");
+        }
+        if bytes.len() != take {
+            bail!("{label} block {blk} decoded {} bytes, expected {take}", bytes.len());
+        }
+        let mut padded = Zeroizing::new([0u8; 16]);
+        padded[..take].copy_from_slice(&bytes);
+        out.0.push((blk, *padded));
     }
     Ok(out)
 }
@@ -1370,7 +2398,7 @@ fn build_qs2_circuit(
     let xor_128 = Arc::new(xor(128));
     let mut c_block_refs = Vec::with_capacity(ks_secret_blocks.len());
 
-    for &(blk, ks_padded) in ks_secret_blocks {
+    for &(blk, ref ks_padded) in ks_secret_blocks {
         let mut m_slices: Vec<Slice> = Vec::new();
         let mut j = 0usize;
         while j < 16 {
@@ -1421,7 +2449,7 @@ fn build_qs2_circuit(
             }
         }
 
-        let ks_pub_ref = alloc_pub_array(vm, ks_padded)?;
+        let ks_pub_ref = alloc_pub_array(vm, *ks_padded)?;
         let mut cb = Call::builder(xor_128.clone());
         for s in m_slices {
             cb = cb.arg(s);
@@ -1461,7 +2489,7 @@ pub struct ServerRecord0Out {
 /// [`Qs1ServerState::init_connection`]) and reused across all turns on that keep-alive connection
 /// with **0 SHA-384 / SHA-256 compressions** on Turns 2..N.
 pub struct Qs1ServerState {
-    vm: ZkProver<BorrowedRcot<FerretReceiver>>,
+    vm: ZkProver<BorrowedRcotReceiver<FerretReceiver>>,
     cipher_suite: CipherSuiteMode,
     h_ch_sf: Vec<u8>,
     round_keys: AesRoundKeys,
@@ -1471,10 +2499,10 @@ pub struct Qs1ServerState {
     client_iv_0: [u8; 12],
     h_bytes: [u8; 16],
     delta_v: Delta,
-    qs2_sender: BorrowedRcot<FerretSender>,
+    qs2_sender: BorrowedRcotSender<FerretSender>,
     min_next_seq: u64,
     total_blocks_proven: usize,
-    poisoned: Arc<AtomicBool>,
+    poisoned: Arc<RcotPoisonState>,
 }
 
 impl Drop for Qs1ServerState {
@@ -1514,7 +2542,10 @@ impl Qs1ServerState {
 
         let z_ref: Vector<U8> = vm.alloc_vec(z_len)?;
         vm.mark_private(z_ref)?;
-        vm.assign(z_ref, z.to_vec())?;
+        // Note: Noldor-owned temporary witness buffers are zeroized inside `assign_secret_bytes`,
+        // while upstream pinned `mpz_zk_core::store::ProverStore` retains internal witness storage
+        // until `Qs1ServerState::vm` is dropped when this TLS connection closes.
+        assign_secret_bytes(&mut vm, z_ref, z)?;
         vm.commit(z_ref)?;
 
         let handles = match params {
@@ -1540,15 +2571,11 @@ impl Qs1ServerState {
                     },
                     DecodedServerHsTraffic::Sha384(mut fut),
                 ) => {
-                    let decoded_s_hs = fut.try_recv()?.ok_or_else(|| {
+                    let decoded_s_hs = Zeroizing::new(fut.try_recv()?.ok_or_else(|| {
                         anyhow!("QS-1 server (SHA-384): s_hs_traffic was not decoded")
-                    })?;
+                    })?);
                     if !bool::from(decoded_s_hs.ct_eq(expected_s_hs_traffic)) {
-                        bail!(
-                            "QS-1 server (SHA-384): derived s_hs_traffic ({}) != expected ({})",
-                            hex::encode(decoded_s_hs),
-                            hex::encode(expected_s_hs_traffic)
-                        );
+                        bail!("QS-1 server (SHA-384): derived s_hs_traffic mismatch");
                     }
                     let native = derive_all_native_secrets_384(z, h_ch_sh, h_ch_sf);
                     let h_bytes = aes256_ecb_block(&native.client_key_0, &[0u8; 16]);
@@ -1568,15 +2595,11 @@ impl Qs1ServerState {
                     },
                     DecodedServerHsTraffic::Sha256(mut fut),
                 ) => {
-                    let decoded_s_hs = fut.try_recv()?.ok_or_else(|| {
+                    let decoded_s_hs = Zeroizing::new(fut.try_recv()?.ok_or_else(|| {
                         anyhow!("QS-1 server (SHA-256): s_hs_traffic was not decoded")
-                    })?;
+                    })?);
                     if !bool::from(decoded_s_hs.ct_eq(expected_s_hs_traffic)) {
-                        bail!(
-                            "QS-1 server (SHA-256): derived s_hs_traffic ({}) != expected ({})",
-                            hex::encode(decoded_s_hs),
-                            hex::encode(expected_s_hs_traffic)
-                        );
+                        bail!("QS-1 server (SHA-256): derived s_hs_traffic mismatch");
                     }
                     let native = derive_all_native_secrets_z(z, h_ch_sh, h_ch_sf);
                     let h_bytes = aes128_ecb_block(&native.client_key_0, &[0u8; 16]);
@@ -1600,6 +2623,11 @@ impl Qs1ServerState {
             mac: macs_to_ghash_vole(h_macs),
         };
 
+        let init_vm_bits = handles.h_ref.to_raw().to_range().end;
+        let expected_init_blocks = qs1_init_vm_block_units(cipher_suite, z_len);
+        debug_assert_eq!(init_vm_bits, expected_init_blocks * 128);
+        let init_blocks = init_vm_bits.div_ceil(128).max(expected_init_blocks);
+
         guard.disarm();
         Ok(Self {
             vm,
@@ -1614,7 +2642,7 @@ impl Qs1ServerState {
             delta_v: dual.delta_v,
             qs2_sender: dual.qs2_sender.clone(),
             min_next_seq: 0,
-            total_blocks_proven: 0,
+            total_blocks_proven: init_blocks,
             poisoned: dual.poisoned.clone(),
         })
     }
@@ -1649,10 +2677,11 @@ impl Qs1ServerState {
 
     /// Returns `true` if the backing `DualFerretServer` pool has been poisoned.
     pub fn is_poisoned(&self) -> bool {
-        self.poisoned.load(Ordering::Acquire)
+        self.poisoned.is_poisoned()
     }
 
-    /// Cumulative AES-GCM blocks proven on this persistent QS-1 VM.
+    /// Cumulative 16-byte persistent QS-1 VM allocation units charged on this connection
+    /// (initialized with key-schedule handshake allocations and incremented per proven record).
     pub fn total_blocks_proven(&self) -> usize {
         self.total_blocks_proven
     }
@@ -1754,15 +2783,6 @@ impl Qs1ServerState {
         }
         let inner_len = layout.inner_len();
         let m = layout.num_blocks();
-        let new_total_blocks = self
-            .total_blocks_proven
-            .checked_add(m)
-            .ok_or_else(|| anyhow!("QS-1 server: cumulative block count overflow"))?;
-        if new_total_blocks > MAX_QS1_BLOCKS_PER_CONN {
-            bail!(
-                "QS-1 server: connection RAM budget exceeded ({new_total_blocks} > {MAX_QS1_BLOCKS_PER_CONN} blocks; rotate connection)"
-            );
-        }
         let secret_blocks = layout.secret_block_indices();
         if let Some((spec, _)) = jwt_nullifier {
             validate_jwt_nullifier_spec(layout, spec)?;
@@ -1771,6 +2791,16 @@ impl Qs1ServerState {
                     "QS-1 server: jwt_nullifier requested but Record0Layout has no secret blocks (cannot skip QS-2)"
                 );
             }
+        }
+        let vm_units = qs1_record_vm_block_units(inner_len, m, &secret_blocks)?;
+        let new_total_blocks = self
+            .total_blocks_proven
+            .checked_add(vm_units)
+            .ok_or_else(|| anyhow!("QS-1 server: cumulative block count overflow"))?;
+        if new_total_blocks > MAX_QS1_BLOCKS_PER_CONN {
+            bail!(
+                "QS-1 server: connection RAM budget exceeded ({new_total_blocks} > {MAX_QS1_BLOCKS_PER_CONN} blocks; rotate connection)"
+            );
         }
 
         // Advance monotonic sequence watermark & RAM accounting BEFORE any ZK/OT calls so a
@@ -1829,10 +2859,10 @@ impl Qs1ServerState {
 
         // Commit H^2..H^{m+2} (m + 1 private blocks, 0 AND gates)
         let mut h_pow_refs: Vec<Array<U8, 16>> = Vec::with_capacity(m + 1);
-        for &hp in &h_pow_bytes[1..] {
+        for hp in &h_pow_bytes[1..] {
             let r: Array<U8, 16> = self.vm.alloc()?;
             self.vm.mark_private(r)?;
-            self.vm.assign(r, hp)?;
+            assign_secret_array(&mut self.vm, r, hp)?;
             self.vm.commit(r)?;
             h_pow_refs.push(r);
         }
@@ -1841,7 +2871,7 @@ impl Qs1ServerState {
         let r_mask_bytes: Zeroizing<[u8; 16]> = Zeroizing::new(rand::rng().random());
         let r_mask_ref: Array<U8, 16> = self.vm.alloc()?;
         self.vm.mark_private(r_mask_ref)?;
-        self.vm.assign(r_mask_ref, *r_mask_bytes)?;
+        assign_secret_array(&mut self.vm, r_mask_ref, &*r_mask_bytes)?;
         self.vm.commit(r_mask_ref)?;
 
         // When k > 0, commit a fresh single-use random private mask `ole_chk_mask` for the
@@ -1850,7 +2880,7 @@ impl Qs1ServerState {
             let bytes: Zeroizing<[u8; 16]> = Zeroizing::new(rand::rng().random());
             let r: Array<U8, 16> = self.vm.alloc()?;
             self.vm.mark_private(r)?;
-            self.vm.assign(r, *bytes)?;
+            assign_secret_array(&mut self.vm, r, &*bytes)?;
             self.vm.commit(r)?;
             Some((r, bytes))
         } else {
@@ -1874,7 +2904,8 @@ impl Qs1ServerState {
             derive_quad_transcript_seed(&self.h_ch_sf, &sid, record_seq, &quad_challenge);
 
         let pub_ct_blocks = collect_padded_blocks(rec_handles.pub_ct_futs, "QS-1 server C_pub")?;
-        let sec_ks_blocks = collect_padded_blocks(rec_handles.sec_ks_futs, "QS-1 server KS_sec")?;
+        let sec_ks_blocks =
+            collect_secret_padded_blocks(rec_handles.sec_ks_futs, "QS-1 server KS_sec")?;
 
         // Extract AuthElemProver for E_K(J_0), H^1..H^{m+2}, and r_mask
         let nonce = gcm_nonce(&self.client_iv_0, record_seq);
@@ -1988,6 +3019,7 @@ impl Qs1ServerState {
         qs2.commit(secret_ref)?;
 
         let mut qs2_handles = build_qs2_circuit(&mut qs2, layout, secret_ref, &sec_ks_blocks)?;
+        drop(sec_ks_blocks);
         let jwt_nullifier_handles = match jwt_nullifier {
             Some((spec, nullifier_salt)) => Some(queue_qs2_jwt_nullifier(
                 &mut qs2,
@@ -2030,6 +3062,7 @@ impl Qs1ServerState {
                 key: keys_to_ghash_vole(keys),
             });
         }
+        drop(qs2);
 
         // --- Step C: MASCOT tau=3 Authenticated OLE-GHASH ---
         // For secret block `blk`, its GHASH power is H^{m + 1 - blk} = h_powers[m - blk].
@@ -2146,9 +3179,10 @@ impl Qs1ServerState {
             );
         }
         let m = inner_len.div_ceil(16);
+        let vm_units = qs1_record_vm_block_units(inner_len, m, &[])?;
         let new_total_blocks = self
             .total_blocks_proven
-            .checked_add(m)
+            .checked_add(vm_units)
             .ok_or_else(|| anyhow!("QS-1 server: cumulative block count overflow"))?;
         if new_total_blocks > MAX_QS1_BLOCKS_PER_CONN {
             bail!(
@@ -2194,10 +3228,10 @@ impl Qs1ServerState {
         }
 
         let mut h_pow_refs: Vec<Array<U8, 16>> = Vec::with_capacity(m + 1);
-        for &hp in &h_pow_bytes[1..] {
+        for hp in &h_pow_bytes[1..] {
             let r: Array<U8, 16> = self.vm.alloc()?;
             self.vm.mark_private(r)?;
-            self.vm.assign(r, hp)?;
+            assign_secret_array(&mut self.vm, r, hp)?;
             self.vm.commit(r)?;
             h_pow_refs.push(r);
         }
@@ -2205,7 +3239,7 @@ impl Qs1ServerState {
         let r_mask_bytes: Zeroizing<[u8; 16]> = Zeroizing::new(rand::rng().random());
         let r_mask_ref: Array<U8, 16> = self.vm.alloc()?;
         self.vm.mark_private(r_mask_ref)?;
-        self.vm.assign(r_mask_ref, *r_mask_bytes)?;
+        assign_secret_array(&mut self.vm, r_mask_ref, &*r_mask_bytes)?;
         self.vm.commit(r_mask_ref)?;
 
         self.vm
@@ -2313,17 +3347,17 @@ impl Qs1ServerState {
 /// [`Qs1ClientState::init_connection`]) and reused across all turns on that keep-alive connection
 /// with **0 SHA-384 / SHA-256 compressions** on Turns 2..N.
 pub struct Qs1ClientState {
-    vm: ZkVerifier<BorrowedRcot<FerretSender>>,
+    vm: ZkVerifier<BorrowedRcotSender<FerretSender>>,
     cipher_suite: CipherSuiteMode,
     h_ch_sf: Vec<u8>,
     delta_p: Delta,
     round_keys: AesRoundKeys,
     client_iv_0_ref: Array<U8, 12>,
     h_auth: AuthElemVerifier,
-    qs2_receiver: BorrowedRcot<FerretReceiver>,
+    qs2_receiver: BorrowedRcotReceiver<FerretReceiver>,
     min_next_seq: u64,
     total_blocks_proven: usize,
-    poisoned: Arc<AtomicBool>,
+    poisoned: Arc<RcotPoisonState>,
 }
 
 impl Drop for Qs1ClientState {
@@ -2382,15 +3416,13 @@ impl Qs1ClientState {
                 },
                 DecodedServerHsTraffic::Sha384(mut fut),
             ) => {
-                let decoded_s_hs = fut
-                    .try_recv()?
-                    .ok_or_else(|| anyhow!("QS-1 client (SHA-384): s_hs_traffic was not decoded"))?;
+                let decoded_s_hs = Zeroizing::new(
+                    fut.try_recv()?.ok_or_else(|| {
+                        anyhow!("QS-1 client (SHA-384): s_hs_traffic was not decoded")
+                    })?,
+                );
                 if !bool::from(decoded_s_hs.ct_eq(expected_s_hs_traffic)) {
-                    bail!(
-                        "QS-1 client (SHA-384) rejected Z: derived s_hs_traffic ({}) != expected ({})",
-                        hex::encode(decoded_s_hs),
-                        hex::encode(expected_s_hs_traffic)
-                    );
+                    bail!("QS-1 client (SHA-384) rejected Z: derived s_hs_traffic mismatch");
                 }
                 (CipherSuiteMode::Aes256GcmSha384, h_ch_sf.to_vec())
             }
@@ -2402,15 +3434,13 @@ impl Qs1ClientState {
                 },
                 DecodedServerHsTraffic::Sha256(mut fut),
             ) => {
-                let decoded_s_hs = fut
-                    .try_recv()?
-                    .ok_or_else(|| anyhow!("QS-1 client (SHA-256): s_hs_traffic was not decoded"))?;
+                let decoded_s_hs = Zeroizing::new(
+                    fut.try_recv()?.ok_or_else(|| {
+                        anyhow!("QS-1 client (SHA-256): s_hs_traffic was not decoded")
+                    })?,
+                );
                 if !bool::from(decoded_s_hs.ct_eq(expected_s_hs_traffic)) {
-                    bail!(
-                        "QS-1 client (SHA-256) rejected Z: derived s_hs_traffic ({}) != expected ({})",
-                        hex::encode(decoded_s_hs),
-                        hex::encode(expected_s_hs_traffic)
-                    );
+                    bail!("QS-1 client (SHA-256) rejected Z: derived s_hs_traffic mismatch");
                 }
                 (CipherSuiteMode::Aes128GcmSha256, h_ch_sf.to_vec())
             }
@@ -2424,6 +3454,11 @@ impl Qs1ClientState {
             key: keys_to_ghash_vole(h_keys),
         };
 
+        let init_vm_bits = handles.h_ref.to_raw().to_range().end;
+        let expected_init_blocks = qs1_init_vm_block_units(cipher_suite, z_len);
+        debug_assert_eq!(init_vm_bits, expected_init_blocks * 128);
+        let init_blocks = init_vm_bits.div_ceil(128).max(expected_init_blocks);
+
         guard.disarm();
         Ok(Self {
             vm,
@@ -2435,7 +3470,7 @@ impl Qs1ClientState {
             h_auth,
             qs2_receiver: dual.qs2_receiver.clone(),
             min_next_seq: 0,
-            total_blocks_proven: 0,
+            total_blocks_proven: init_blocks,
             poisoned: dual.poisoned.clone(),
         })
     }
@@ -2469,10 +3504,11 @@ impl Qs1ClientState {
 
     /// Returns `true` if the backing `DualFerretClient` pool has been poisoned.
     pub fn is_poisoned(&self) -> bool {
-        self.poisoned.load(Ordering::Acquire)
+        self.poisoned.is_poisoned()
     }
 
-    /// Cumulative AES-GCM blocks verified on this persistent QS-1 VM.
+    /// Cumulative 16-byte persistent QS-1 VM allocation units charged on this connection
+    /// (initialized with key-schedule handshake allocations and incremented per verified record).
     pub fn total_blocks_proven(&self) -> usize {
         self.total_blocks_proven
     }
@@ -2537,15 +3573,6 @@ impl Qs1ClientState {
 
         let inner_len = layout.inner_len();
         let m = layout.num_blocks();
-        let new_total_blocks = self
-            .total_blocks_proven
-            .checked_add(m)
-            .ok_or_else(|| anyhow!("QS-1 client: cumulative block count overflow"))?;
-        if new_total_blocks > MAX_QS1_BLOCKS_PER_CONN {
-            bail!(
-                "QS-1 client: connection RAM budget exceeded ({new_total_blocks} > {MAX_QS1_BLOCKS_PER_CONN} blocks; rotate connection)"
-            );
-        }
         let secret_blocks = layout.secret_block_indices();
         if let Some((spec, _)) = jwt_nullifier {
             validate_jwt_nullifier_spec(layout, spec)?;
@@ -2554,6 +3581,16 @@ impl Qs1ClientState {
                     "QS-1 client: jwt_nullifier requested but Record0Layout has no secret blocks (cannot skip QS-2)"
                 );
             }
+        }
+        let vm_units = qs1_record_vm_block_units(inner_len, m, &secret_blocks)?;
+        let new_total_blocks = self
+            .total_blocks_proven
+            .checked_add(vm_units)
+            .ok_or_else(|| anyhow!("QS-1 client: cumulative block count overflow"))?;
+        if new_total_blocks > MAX_QS1_BLOCKS_PER_CONN {
+            bail!(
+                "QS-1 client: connection RAM budget exceeded ({new_total_blocks} > {MAX_QS1_BLOCKS_PER_CONN} blocks; rotate connection)"
+            );
         }
 
         // Advance monotonic sequence watermark & RAM accounting BEFORE any ZK/OT calls.
@@ -2641,7 +3678,8 @@ impl Qs1ClientState {
             derive_quad_transcript_seed(&self.h_ch_sf, &sid, record_seq, &quad_challenge);
 
         let pub_ct_blocks = collect_padded_blocks(rec_handles.pub_ct_futs, "QS-1 client C_pub")?;
-        let sec_ks_blocks = collect_padded_blocks(rec_handles.sec_ks_futs, "QS-1 client KS_sec")?;
+        let sec_ks_blocks =
+            collect_secret_padded_blocks(rec_handles.sec_ks_futs, "QS-1 client KS_sec")?;
 
         let e_k_j0_keys = self
             .vm
@@ -2746,10 +3784,15 @@ impl Qs1ClientState {
         let total_secret = layout.total_secret_bytes();
         let secret_ref: Vector<U8> = qs2.alloc_vec(total_secret)?;
         qs2.mark_private(secret_ref)?;
-        qs2.assign(secret_ref, secret_bytes.to_vec())?;
+        // Note: Noldor-owned temporary witness buffers are zeroized inside `assign_secret_bytes`,
+        // while upstream pinned `mpz_zk_core::store::ProverStore` retains internal witness storage
+        // until `qs2` is dropped right after extracting `c_elems` MACs below.
+        assign_secret_bytes(&mut qs2, secret_ref, secret_bytes)?;
         qs2.commit(secret_ref)?;
 
         let mut qs2_handles = build_qs2_circuit(&mut qs2, layout, secret_ref, &sec_ks_blocks)?;
+        let sec_blk_indices: Vec<usize> = sec_ks_blocks.iter().map(|&(blk, _)| blk).collect();
+        drop(sec_ks_blocks);
         let jwt_nullifier_handles = match jwt_nullifier {
             Some((spec, nullifier_salt)) => Some(queue_qs2_jwt_nullifier(
                 &mut qs2,
@@ -2783,30 +3826,22 @@ impl Qs1ClientState {
             None => None,
         };
 
-        // Compute native secret ciphertext blocks `C_secret_t = M_secret_t ^ KS_t` (zeroed past inner_len)
-        let plain_sec_blocks = Zeroizing::new(layout.build_secret_plaintext_blocks(secret_bytes)?);
+        // Obtain authenticated secret ciphertext blocks `C_secret_t = M_secret_t ^ KS_t` directly
+        // from QS-2 output MAC pointer bits without constructing an extra plaintext block vector.
         let mut c_secret_bytes: Vec<(usize, [u8; 16])> = Vec::with_capacity(k);
         let mut c_elems = ZeroizeAuthProverVec(Vec::with_capacity(k));
-        for ((&(blk, ks_padded), pt_blk), &c_ref) in sec_ks_blocks
-            .iter()
-            .zip(plain_sec_blocks.iter())
-            .zip(qs2_handles.c_block_refs.iter())
-        {
-            let mut ct_blk = [0u8; 16];
-            for i in 0..16 {
-                ct_blk[i] = pt_blk[i] ^ ks_padded[i];
-            }
+        for (&blk, &c_ref) in sec_blk_indices.iter().zip(qs2_handles.c_block_refs.iter()) {
             let macs = qs2
                 .get_macs(c_ref)
                 .map_err(|e| anyhow!("QS-2 client get_macs(C_sec): {e}"))?;
-            debug_assert_eq!(macs_to_bytes_16(macs), ct_blk);
+            let ct_blk = macs_to_bytes_16(macs);
             c_elems.0.push(AuthElemProver {
                 val: bytes_to_ghash_block(&ct_blk),
                 mac: macs_to_ghash_vole(macs),
             });
             c_secret_bytes.push((blk, ct_blk));
         }
-        drop(plain_sec_blocks);
+        drop(qs2);
 
         // --- Step C: MASCOT tau=3 Authenticated OLE-GHASH ---
         let k_h_sec_powers = ZeroizeAuthVerifierVec(
@@ -2951,9 +3986,10 @@ impl Qs1ClientState {
             );
         }
         let m = inner_len.div_ceil(16);
+        let vm_units = qs1_record_vm_block_units(inner_len, m, &[])?;
         let new_total_blocks = self
             .total_blocks_proven
-            .checked_add(m)
+            .checked_add(vm_units)
             .ok_or_else(|| anyhow!("QS-1 client: cumulative block count overflow"))?;
         if new_total_blocks > MAX_QS1_BLOCKS_PER_CONN {
             bail!(
@@ -4627,8 +5663,10 @@ mod tests {
             !qs1_v.is_poisoned() && !qs1_p.is_poisoned(),
             "pre-execution spec validation failures must NOT poison the DualFerret pool"
         );
-        assert_eq!(qs1_v.total_blocks_proven(), 0);
-        assert_eq!(qs1_p.total_blocks_proven(), 0);
+        let expected_init_blocks = qs1_init_vm_block_units(CipherSuiteMode::Aes256GcmSha384, z.len());
+        assert_eq!(expected_init_blocks, 324);
+        assert_eq!(qs1_v.total_blocks_proven(), expected_init_blocks);
+        assert_eq!(qs1_p.total_blocks_proven(), expected_init_blocks);
 
         // 5. Honest CNSA 2.0 Record 0 + QS-2 JWT nullifier proof at record_seq = 0.
         let ((rec0, client_hash), srv_out) = tokio::try_join!(
@@ -4696,6 +5734,1777 @@ mod tests {
         );
 
         wire.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn redacted_s_hs_traffic_debug_and_mismatch_errors() -> Result<()> {
+        let true_z256 = [0x42u8; 32];
+        let mut wrong_z256 = true_z256;
+        wrong_z256[0] ^= 0x80;
+        let h_ch_sh_256 = [0x11u8; 32];
+        let h_ch_sf_256 = [0x22u8; 32];
+        let true_s256 = derive_all_native_secrets(&true_z256, &h_ch_sh_256, &h_ch_sf_256);
+        let wrong_s256 = derive_all_native_secrets(&wrong_z256, &h_ch_sh_256, &h_ch_sf_256);
+
+        let params256 = HandshakeParams::Sha256 {
+            h_ch_sh: h_ch_sh_256,
+            h_ch_sf: h_ch_sf_256,
+            expected_s_hs_traffic: true_s256.s_hs_traffic,
+        };
+        let dbg256 = format!("{params256:?}");
+        assert!(dbg256.contains("<redacted>"));
+        assert!(!dbg256.contains(&hex::encode(true_s256.s_hs_traffic)));
+        assert!(!dbg256.contains(&format!("{:?}", true_s256.s_hs_traffic)));
+
+        let true_z384 = [0x63u8; 64];
+        let mut wrong_z384 = true_z384;
+        wrong_z384[0] ^= 0x80;
+        let h_ch_sh_384 = [0x33u8; 48];
+        let h_ch_sf_384 = [0x44u8; 48];
+        let true_s384 = derive_all_native_secrets_384(&true_z384, &h_ch_sh_384, &h_ch_sf_384);
+        let wrong_s384 = derive_all_native_secrets_384(&wrong_z384, &h_ch_sh_384, &h_ch_sf_384);
+
+        let params384 = HandshakeParams::Sha384 {
+            h_ch_sh: h_ch_sh_384,
+            h_ch_sf: h_ch_sf_384,
+            expected_s_hs_traffic: true_s384.s_hs_traffic,
+        };
+        let dbg384 = format!("{params384:?}");
+        assert!(dbg384.contains("<redacted>"));
+        assert!(!dbg384.contains(&hex::encode(true_s384.s_hs_traffic)));
+        assert!(!dbg384.contains(&format!("{:?}", true_s384.s_hs_traffic)));
+
+        // SHA-256 mismatch on BOTH client and server must NOT leak expected or decoded hex.
+        {
+            let wire = WirePair::new()?;
+            let mut ctx_p = wire.p_session.new_context()?;
+            let mut ctx_v = wire.v_session.new_context()?;
+            let ferret_p = DualFerretClient::new();
+            let ferret_v = DualFerretServer::new();
+
+            let (res_p, res_v) = tokio::join!(
+                Qs1ClientState::init_connection_with_suite(
+                    &mut ctx_p,
+                    &ferret_p,
+                    32,
+                    &params256,
+                ),
+                Qs1ServerState::init_connection_with_suite(
+                    &mut ctx_v,
+                    &ferret_v,
+                    &wrong_z256,
+                    &params256,
+                ),
+            );
+            let err_p = match res_p {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("expected SHA-256 client s_hs_traffic mismatch error"),
+            };
+            let err_v = match res_v {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("expected SHA-256 server s_hs_traffic mismatch error"),
+            };
+            for err in [&err_p, &err_v] {
+                assert!(err.contains("SHA-256"), "missing suite in error: {err}");
+                assert!(err.contains("mismatch"), "missing mismatch in error: {err}");
+                assert!(
+                    !err.contains(&hex::encode(true_s256.s_hs_traffic)),
+                    "error leaked expected s_hs_traffic hex: {err}"
+                );
+                assert!(
+                    !err.contains(&hex::encode(wrong_s256.s_hs_traffic)),
+                    "error leaked derived s_hs_traffic hex: {err}"
+                );
+            }
+            wire.close().await;
+        }
+
+        // SHA-384 mismatch on BOTH client and server must NOT leak expected or decoded hex.
+        {
+            let wire = WirePair::new()?;
+            let mut ctx_p = wire.p_session.new_context()?;
+            let mut ctx_v = wire.v_session.new_context()?;
+            let ferret_p = DualFerretClient::new();
+            let ferret_v = DualFerretServer::new();
+
+            let (res_p, res_v) = tokio::join!(
+                Qs1ClientState::init_connection_with_suite(
+                    &mut ctx_p,
+                    &ferret_p,
+                    64,
+                    &params384,
+                ),
+                Qs1ServerState::init_connection_with_suite(
+                    &mut ctx_v,
+                    &ferret_v,
+                    &wrong_z384,
+                    &params384,
+                ),
+            );
+            let err_p = match res_p {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("expected SHA-384 client s_hs_traffic mismatch error"),
+            };
+            let err_v = match res_v {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("expected SHA-384 server s_hs_traffic mismatch error"),
+            };
+            for err in [&err_p, &err_v] {
+                assert!(err.contains("SHA-384"), "missing suite in error: {err}");
+                assert!(err.contains("mismatch"), "missing mismatch in error: {err}");
+                assert!(
+                    !err.contains(&hex::encode(true_s384.s_hs_traffic)),
+                    "error leaked expected s_hs_traffic hex: {err}"
+                );
+                assert!(
+                    !err.contains(&hex::encode(wrong_s384.s_hs_traffic)),
+                    "error leaked derived s_hs_traffic hex: {err}"
+                );
+            }
+            wire.close().await;
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn contended_rcot_availability_and_wants_flush_do_not_panic() {
+        let client = DualFerretClient::new();
+        let server = DualFerretServer::new();
+
+        {
+            let _g = client.qs1_sender.inner.lock().await;
+            assert_eq!(client.qs1_available(), 0);
+            assert_eq!(client.qs1_sender.available(), 0);
+            assert_eq!(client.qs1_sender.delta(), client.delta_p.into_inner());
+            assert!(
+                client.qs1_sender.wants_flush(),
+                "contended wants_flush must return true so fallible flush() reports Contended"
+            );
+        }
+        {
+            let _g = client.qs2_receiver.inner.lock().await;
+            assert_eq!(client.qs2_available(), 0);
+            assert_eq!(client.qs2_receiver.available(), 0);
+            assert!(client.qs2_receiver.wants_flush());
+        }
+        {
+            let _g = server.qs1_receiver.inner.lock().await;
+            assert_eq!(server.qs1_available(), 0);
+            assert_eq!(server.qs1_receiver.available(), 0);
+            assert!(server.qs1_receiver.wants_flush());
+        }
+        {
+            let _g = server.qs2_sender.inner.lock().await;
+            assert_eq!(server.qs2_available(), 0);
+            assert_eq!(server.qs2_sender.available(), 0);
+            assert_eq!(server.qs2_sender.delta(), server.delta_v.into_inner());
+            assert!(server.qs2_sender.wants_flush());
+        }
+    }
+
+    #[tokio::test]
+    async fn borrowed_rcot_debug_redacts_delta_and_inner_state() {
+        let client = DualFerretClient::new();
+        let server = DualFerretServer::new();
+
+        let delta_p_dbg = format!("{:?}", client.delta_p.into_inner());
+        let delta_v_dbg = format!("{:?}", server.delta_v.into_inner());
+
+        // Unlocked formatting MUST redact inner Ferret state (including correlation deltas).
+        for dbg in [
+            format!("{:?}", client.qs1_sender),
+            format!("{:?}", client.qs2_receiver),
+            format!("{:?}", server.qs1_receiver),
+            format!("{:?}", server.qs2_sender),
+        ] {
+            assert!(dbg.contains("BorrowedRcot"), "unexpected Debug output: {dbg}");
+            assert!(dbg.contains("<redacted>"), "missing redaction marker: {dbg}");
+            assert!(!dbg.contains(&delta_p_dbg), "Debug output leaked delta_p: {dbg}");
+            assert!(!dbg.contains(&delta_v_dbg), "Debug output leaked delta_v: {dbg}");
+            assert!(!dbg.contains("delta"), "Debug output exposed delta field: {dbg}");
+        }
+
+        // Locked formatting MUST also stay redacted without blocking or panicking.
+        let _g = client.qs1_sender.inner.lock().await;
+        let locked_dbg = format!("{:?}", client.qs1_sender);
+        assert!(locked_dbg.contains("BorrowedRcot"));
+        assert!(locked_dbg.contains("<redacted>"));
+        assert!(!locked_dbg.contains(&delta_p_dbg));
+    }
+
+    #[tokio::test]
+    async fn contended_rcot_operations_return_busy_error_instead_of_panicking() -> Result<()> {
+        let wire = WirePair::new()?;
+        let mut ctx_p = wire.p_session.new_context()?;
+        let mut ctx_v = wire.v_session.new_context()?;
+
+        let mut client = DualFerretClient::new();
+        let mut server = DualFerretServer::new();
+
+        let mut sender_clone = server.qs2_sender.clone();
+        let mut receiver_clone = client.qs2_receiver.clone();
+        let client_qs1_lock = client.qs1_sender.clone();
+        let server_qs1_lock = server.qs1_receiver.clone();
+
+        // Contended sender handle: delta() uses cached delta without panicking, wants_flush()
+        // returns true so flush() surfaces Contended, and all fallible methods return Err.
+        {
+            let _held = server.qs2_sender.inner.lock().await;
+            assert_eq!(sender_clone.delta(), server.delta_v.into_inner());
+            assert!(sender_clone.wants_flush());
+            assert!(matches!(
+                sender_clone.alloc(1),
+                Err(BorrowedRcotError::Contended)
+            ));
+            assert!(matches!(
+                sender_clone.try_send_rcot(1),
+                Err(BorrowedRcotError::Contended)
+            ));
+            assert!(matches!(
+                sender_clone.queue_send_rcot(1),
+                Err(BorrowedRcotError::Contended)
+            ));
+            assert!(matches!(
+                sender_clone.flush(&mut ctx_v).await,
+                Err(BorrowedRcotError::Contended)
+            ));
+            let err0 = take_sender_rcots(&mut sender_clone, &mut ctx_v, 0)
+                .await
+                .unwrap_err();
+            assert!(err0.to_string().contains("busy"));
+            let err1 = take_sender_rcots(&mut sender_clone, &mut ctx_v, 1)
+                .await
+                .unwrap_err();
+            assert!(err1.to_string().contains("busy"));
+        }
+
+        // Contended receiver handle: trait methods and take_receiver_rcots MUST return Err, not panic.
+        {
+            let _held = client.qs2_receiver.inner.lock().await;
+            assert!(receiver_clone.wants_flush());
+            assert!(matches!(
+                receiver_clone.alloc(1),
+                Err(BorrowedRcotError::Contended)
+            ));
+            assert!(matches!(
+                receiver_clone.try_recv_rcot(1),
+                Err(BorrowedRcotError::Contended)
+            ));
+            assert!(matches!(
+                receiver_clone.queue_recv_rcot(1),
+                Err(BorrowedRcotError::Contended)
+            ));
+            assert!(matches!(
+                receiver_clone.flush(&mut ctx_p).await,
+                Err(BorrowedRcotError::Contended)
+            ));
+            let err0 = take_receiver_rcots(&mut receiver_clone, &mut ctx_p, 0)
+                .await
+                .unwrap_err();
+            assert!(err0.to_string().contains("busy"));
+            let err1 = take_receiver_rcots(&mut receiver_clone, &mut ctx_p, 1)
+                .await
+                .unwrap_err();
+            assert!(err1.to_string().contains("busy"));
+        }
+
+        // Contended prewarm_sequential MUST return busy error WITHOUT poisoning the pool.
+        {
+            let _held_c = client_qs1_lock.inner.lock().await;
+            let err_c = client
+                .prewarm_sequential(&mut ctx_p, 16, 0)
+                .await
+                .unwrap_err();
+            assert!(err_c.to_string().contains("busy"));
+            assert!(!client.is_poisoned());
+        }
+        {
+            let _held_s = server_qs1_lock.inner.lock().await;
+            let err_s = server
+                .prewarm_sequential(&mut ctx_v, 16, 0)
+                .await
+                .unwrap_err();
+            assert!(err_s.to_string().contains("busy"));
+            assert!(!server.is_poisoned());
+        }
+
+        wire.close().await;
+        Ok(())
+    }
+
+    #[test]
+    fn assign_secret_bytes_avoids_packed_witness_bitvec_and_roundtrips() {
+        struct RecordingMemory {
+            next_bit: usize,
+            assigned_bits: Vec<(usize, bool)>,
+            max_chunk_bits: usize,
+            fail_at_call: Option<usize>,
+            calls: usize,
+        }
+
+        impl mpz_memory_core::Memory<Binary> for RecordingMemory {
+            type Error = std::io::Error;
+
+            fn is_alloc_raw(&self, slice: Slice) -> bool {
+                slice.to_range().end <= self.next_bit
+            }
+
+            fn alloc_raw(&mut self, size: usize) -> std::result::Result<Slice, Self::Error> {
+                let start = self.next_bit;
+                self.next_bit += size;
+                Ok(Slice::from_range_unchecked(start..self.next_bit))
+            }
+
+            fn is_assigned_raw(&self, _slice: Slice) -> bool {
+                false
+            }
+
+            fn assign_raw(
+                &mut self,
+                slice: Slice,
+                data: BitVec,
+            ) -> std::result::Result<(), Self::Error> {
+                self.calls += 1;
+                if self.fail_at_call == Some(self.calls) {
+                    return Err(std::io::Error::other("injected assign error"));
+                }
+                self.max_chunk_bits = self.max_chunk_bits.max(data.len());
+                assert_eq!(slice.len(), data.len());
+                let start = slice.to_range().start;
+                for (i, bit) in data.iter().enumerate() {
+                    self.assigned_bits.push((start + i, *bit));
+                }
+                Ok(())
+            }
+
+            fn is_committed_raw(&self, _slice: Slice) -> bool {
+                false
+            }
+
+            fn commit_raw(&mut self, _slice: Slice) -> std::result::Result<(), Self::Error> {
+                Ok(())
+            }
+
+            fn get_raw(
+                &self,
+                _slice: Slice,
+            ) -> std::result::Result<Option<BitVec>, Self::Error> {
+                Ok(None)
+            }
+
+            fn decode_raw(
+                &mut self,
+                _slice: Slice,
+            ) -> std::result::Result<mpz_memory_core::DecodeFuture<BitVec>, Self::Error>
+            {
+                Err(std::io::Error::other("unused in test"))
+            }
+        }
+
+        let secret = b"sk-test-secret-0123456789abcdef";
+
+        // 1. Verify no call to assign_raw ever receives a multi-bit packed witness BitVec.
+        let mut rec = RecordingMemory {
+            next_bit: 0,
+            assigned_bits: Vec::new(),
+            max_chunk_bits: 0,
+            fail_at_call: None,
+            calls: 0,
+        };
+        let target: Vector<U8> = rec.alloc_vec(secret.len()).unwrap();
+        assign_secret_bytes(&mut rec, target, secret).unwrap();
+        assert_eq!(rec.max_chunk_bits, 1);
+        assert_eq!(rec.assigned_bits.len(), secret.len() * 8);
+
+        let mut reconstructed = vec![0u8; secret.len()];
+        for &(idx, bit) in &rec.assigned_bits {
+            if bit {
+                reconstructed[idx / 8] |= 1u8 << (idx % 8);
+            }
+        }
+        assert_eq!(reconstructed.as_slice(), secret);
+
+        // 2. Length mismatch and mid-assignment errors fail cleanly without multi-bit chunks.
+        let bad_target: Vector<U8> = rec.alloc_vec(secret.len() - 1).unwrap();
+        assert!(assign_secret_bytes(&mut rec, bad_target, secret).is_err());
+
+        let mut failing = RecordingMemory {
+            next_bit: 0,
+            assigned_bits: Vec::new(),
+            max_chunk_bits: 0,
+            fail_at_call: Some(5),
+            calls: 0,
+        };
+        let fail_target: Vector<U8> = failing.alloc_vec(secret.len()).unwrap();
+        assert!(assign_secret_bytes(&mut failing, fail_target, secret).is_err());
+        assert_eq!(failing.max_chunk_bits, 1);
+
+        // 3. Real ZkProver round-trip: assign_secret_bytes + commit + get recovers exact bytes.
+        let ferret_v = DualFerretServer::new();
+        let mut vm = ZkProver::new(Default::default(), ferret_v.qs1_receiver.clone());
+        let z_ref: Vector<U8> = vm.alloc_vec(secret.len()).unwrap();
+        vm.mark_private(z_ref).unwrap();
+        assign_secret_bytes(&mut vm, z_ref, secret).unwrap();
+        vm.commit(z_ref).unwrap();
+        assert_eq!(vm.get(z_ref).unwrap(), Some(secret.to_vec()));
+    }
+
+    #[test]
+    fn handshake_params_zeroize_on_drop_wipes_traffic_secrets() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<HandshakeParams>();
+
+        let mut p384 = HandshakeParams::Sha384 {
+            h_ch_sh: [0x11u8; 48],
+            h_ch_sf: [0x22u8; 48],
+            expected_s_hs_traffic: [0x33u8; 48],
+        };
+        p384.zeroize();
+        match &p384 {
+            HandshakeParams::Sha384 {
+                h_ch_sh,
+                h_ch_sf,
+                expected_s_hs_traffic,
+            } => {
+                assert_eq!(h_ch_sh, &[0u8; 48]);
+                assert_eq!(h_ch_sf, &[0u8; 48]);
+                assert_eq!(expected_s_hs_traffic, &[0u8; 48]);
+            }
+            _ => unreachable!(),
+        }
+
+        let mut p256 = HandshakeParams::Sha256 {
+            h_ch_sh: [0x44u8; 32],
+            h_ch_sf: [0x55u8; 32],
+            expected_s_hs_traffic: [0x66u8; 32],
+        };
+        p256.zeroize();
+        match &p256 {
+            HandshakeParams::Sha256 {
+                h_ch_sh,
+                h_ch_sf,
+                expected_s_hs_traffic,
+            } => {
+                assert_eq!(h_ch_sh, &[0u8; 32]);
+                assert_eq!(h_ch_sf, &[0u8; 32]);
+                assert_eq!(expected_s_hs_traffic, &[0u8; 32]);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn collect_secret_padded_blocks_zeroizes_and_handles_partial_errors() {
+        let make_ready_fut = |data: &[u8]| -> DecodeFutureTyped<BitVec, Vec<u8>> {
+            let mut bv = BitVec::with_capacity(data.len() * 8);
+            for &byte in data {
+                for bit_idx in 0..8 {
+                    bv.push(((byte >> bit_idx) & 1) != 0);
+                }
+            }
+            let (raw_fut, mut op) = mpz_memory_core::DecodeFuture::<BitVec>::new(
+                Slice::from_range_unchecked(0..bv.len()),
+            );
+            op.send(bv).unwrap();
+            DecodeFutureTyped::new(raw_fut, |bits: BitVec| {
+                let mut out = vec![0u8; bits.len() / 8];
+                for (i, bit) in bits.iter().enumerate() {
+                    if *bit {
+                        out[i / 8] |= 1u8 << (i % 8);
+                    }
+                }
+                out
+            })
+        };
+
+        // 1. Valid multi-block decode zero-pads short trailing block and wipes cleanly on zeroize.
+        let ks0 = [0xa5u8; 16];
+        let ks1 = [0x11u8, 0x22, 0x33, 0x44, 0x55];
+        let mut blocks = collect_secret_padded_blocks(
+            vec![
+                (2, 16, make_ready_fut(&ks0)),
+                (7, 5, make_ready_fut(&ks1)),
+            ],
+            "test KS_sec",
+        )
+        .unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0], (2, ks0));
+        let mut expected_ks1 = [0u8; 16];
+        expected_ks1[..5].copy_from_slice(&ks1);
+        assert_eq!(blocks[1], (7, expected_ks1));
+
+        blocks.zeroize();
+        assert_eq!(blocks[0], (0, [0u8; 16]));
+        assert_eq!(blocks[1], (0, [0u8; 16]));
+
+        // 2. Partial error (second block unready) fails cleanly and drops accumulated blocks.
+        let (pending_raw, _pending_op) =
+            mpz_memory_core::DecodeFuture::<BitVec>::new(Slice::from_range_unchecked(0..8));
+        let pending_fut = DecodeFutureTyped::new(pending_raw, |_bits: BitVec| Vec::new());
+        let err_unready = collect_secret_padded_blocks(
+            vec![(1, 16, make_ready_fut(&ks0)), (2, 16, pending_fut)],
+            "test KS_sec",
+        )
+        .err()
+        .expect("expected unready decode error");
+        assert!(err_unready.to_string().contains("was not decoded"));
+
+        // 3. Length mismatch and take > 16 fail closed cleanly.
+        let err_len = collect_secret_padded_blocks(
+            vec![(3, 16, make_ready_fut(&ks1))],
+            "test KS_sec",
+        )
+        .err()
+        .expect("expected length mismatch error");
+        assert!(err_len.to_string().contains("expected 16"));
+
+        let err_take = collect_secret_padded_blocks(
+            vec![(4, 17, make_ready_fut(&[0x99u8; 17]))],
+            "test KS_sec",
+        )
+        .err()
+        .expect("expected oversized block error");
+        assert!(err_take.to_string().contains("> 16"));
+    }
+
+    #[tokio::test]
+    async fn qs1_vm_ram_accounting_charges_fixed_and_per_block_allocations() -> Result<()> {
+        // 1. Unit math checks: init allocations and per-record allocations (fixed + per-block)
+        //    are charged into MAX_QS1_BLOCKS_PER_CONN = 32,768 (4,194,304 VM bits) so even worst-case
+        //    Rust Vec capacity doubling stays strictly <= 130 MiB (136,314,880 B).
+        assert_eq!(qs1_init_vm_block_units(CipherSuiteMode::Aes256GcmSha384, 64), 324);
+        assert_eq!(qs1_init_vm_block_units(CipherSuiteMode::Aes256GcmSha384, 32), 324);
+        assert_eq!(qs1_init_vm_block_units(CipherSuiteMode::Aes128GcmSha256, 32), 243);
+        assert_eq!(qs1_init_vm_block_units(CipherSuiteMode::Aes128GcmSha256, 64), 249);
+
+        let one_byte_units = qs1_record_vm_block_units(1, 1, &[])?;
+        assert_eq!(one_byte_units, 8); // (76 + 36 + 2 = 114 B) -> ceil(114/16) = 8
+        let one_full_blk_units = qs1_record_vm_block_units(16, 1, &[])?;
+        assert_eq!(one_full_blk_units, 9); // (76 + 36 + 32 = 144 B) -> ceil(144/16) = 9
+        let one_sec_blk_units = qs1_record_vm_block_units(16, 1, &[0])?;
+        assert_eq!(one_sec_blk_units, 8); // (92 + 36 + 0 = 128 B) -> ceil(128/16) = 8
+
+        // Analytical worst-case Vec doubling bound across ANY chunk sequence up to
+        // MAX_QS1_BLOCKS_PER_CONN: cap(Vec<Mac>) < 2 * max_bits (<= 128 MiB) and
+        // cap(mask BitStore) + cap(data BitStore) <= 2 MiB => total <= 130 MiB.
+        let max_bits = MAX_QS1_BLOCKS_PER_CONN * 128;
+        let worst_case_doubled_bytes = (2 * max_bits) * 65 / 4;
+        assert!(
+            worst_case_doubled_bytes <= 130 * 1024 * 1024,
+            "worst-case doubled MPZ store capacity must stay <= 130 MiB, got {worst_case_doubled_bytes} bytes"
+        );
+
+        // Simulate actual Rust RawVec::grow_amortized (cap = max(cap * 2, len + add)) for every
+        // init trajectory (including SHA-384 + 32B Z's non-power-of-two 768 * 2^k trajectory!)
+        // followed by 1-block records up to the MAX_QS1_BLOCKS_PER_CONN admission cap.
+        let simulate_reserved_bytes = |init_chunks_bits: &[usize], init_units: usize| -> usize {
+            let mut mac_len = 0usize;
+            let mut mac_cap = 0usize;
+            let mut bit_words_cap = 0usize;
+            let mut push_alloc = |bits: usize| {
+                let new_len = mac_len + bits;
+                if new_len > mac_cap {
+                    mac_cap = (mac_cap * 2).max(new_len).max(4);
+                }
+                let new_words = new_len.div_ceil(32);
+                if new_words > bit_words_cap {
+                    bit_words_cap = (bit_words_cap * 2).max(new_words).max(4);
+                }
+                mac_len = new_len;
+            };
+            for &chunk in init_chunks_bits {
+                push_alloc(chunk);
+            }
+            let mut charged_units = init_units;
+            while charged_units + one_full_blk_units <= MAX_QS1_BLOCKS_PER_CONN {
+                // One 16-byte public record: 12+12+4+16+4+16+16+16+16+16+16 = 144 B = 1,152 bits.
+                for &b in &[96, 96, 32, 128, 32, 128, 128, 128, 128, 128, 128] {
+                    push_alloc(b);
+                }
+                charged_units += one_full_blk_units;
+            }
+            // ProverStore holds mac_store (16 B/Mac) + mask_store (4 B/u32) + data_store (4 B/u32).
+            mac_cap * 16 + bit_words_cap * 4 * 2
+        };
+
+        // SHA-384 with 32B Z starts with 256 then 512 -> cap = 768 (3 * 2^8), doubling along 3 * 2^k.
+        let mut sha384_z32_init = vec![256usize, 512, 512];
+        sha384_z32_init.extend(std::iter::repeat_n(512usize, (5_184 * 8 - 1_280) / 512));
+        sha384_z32_init.push((5_184 * 8 - 1_280) % 512);
+        assert_eq!(sha384_z32_init.iter().sum::<usize>(), 5_184 * 8);
+        let sha384_z32_reserved = simulate_reserved_bytes(
+            &sha384_z32_init,
+            qs1_init_vm_block_units(CipherSuiteMode::Aes256GcmSha384, 32),
+        );
+        // SHA-384 with 64B Z starts with 512 then 512 -> pure power-of-two trajectory.
+        let sha384_z64_init = vec![512usize; (5_184 * 8) / 512];
+        assert_eq!(sha384_z64_init.iter().sum::<usize>(), 5_184 * 8);
+        let sha384_z64_reserved = simulate_reserved_bytes(
+            &sha384_z64_init,
+            qs1_init_vm_block_units(CipherSuiteMode::Aes256GcmSha384, 64),
+        );
+        assert!(
+            sha384_z32_reserved <= 130 * 1024 * 1024,
+            "SHA-384 (32B Z) reserved capacity must stay <= 130 MiB, got {sha384_z32_reserved} bytes"
+        );
+        assert!(
+            sha384_z64_reserved <= 130 * 1024 * 1024,
+            "SHA-384 (64B Z) reserved capacity must stay <= 130 MiB, got {sha384_z64_reserved} bytes"
+        );
+
+        // 2. Live Qs1ServerState & Qs1ClientState charge init allocations on BOTH roles and
+        //    enforce the budget before mutating min_next_seq / total_blocks_proven or poisoning.
+        let wire = WirePair::new()?;
+        let mut ctx_p = wire.p_session.new_context()?;
+        let mut ctx_v = wire.v_session.new_context()?;
+        let ferret_p = DualFerretClient::new();
+        let ferret_v = DualFerretServer::new();
+
+        let z = [0x21u8; 32];
+        let h_ch_sh = [0x22u8; 32];
+        let h_ch_sf = [0x23u8; 32];
+        let secrets = derive_all_native_secrets(&z, &h_ch_sh, &h_ch_sf);
+        let (mut qs1_p, mut qs1_v) = tokio::try_join!(
+            Qs1ClientState::init_connection(
+                &ferret_p,
+                &mut ctx_p,
+                h_ch_sh,
+                h_ch_sf,
+                secrets.s_hs_traffic,
+            ),
+            Qs1ServerState::init_connection(
+                &ferret_v,
+                &mut ctx_v,
+                z,
+                h_ch_sh,
+                h_ch_sf,
+                secrets.s_hs_traffic,
+            ),
+        )?;
+
+        // Both roles MUST charge SHA-256 (32B Z) initialization allocations immediately after init.
+        let expected_sha256_init = qs1_init_vm_block_units(CipherSuiteMode::Aes128GcmSha256, 32);
+        assert_eq!(expected_sha256_init, 243);
+        assert_eq!(qs1_v.total_blocks_proven(), expected_sha256_init);
+        assert_eq!(qs1_p.total_blocks_proven(), expected_sha256_init);
+
+        // With only 1 block of headroom left, a 1-block plaintext record (cost = 8 units > 1)
+        // MUST be rejected on BOTH client and server (pre-fix would have accepted it for cost=1!).
+        qs1_v.total_blocks_proven = MAX_QS1_BLOCKS_PER_CONN - 1;
+        qs1_p.total_blocks_proven = MAX_QS1_BLOCKS_PER_CONN - 1;
+
+        let tiny_inner = [CONTENT_APPLICATION_DATA];
+        let sid = [0x44u8; 32];
+        let err_v = qs1_v
+            .prove_plaintext_record(&mut ctx_v, 0, &tiny_inner, sid)
+            .await
+            .unwrap_err();
+        assert!(err_v.to_string().contains("RAM budget exceeded"));
+        let err_p = qs1_p
+            .verify_plaintext_record(&mut ctx_p, 0, &tiny_inner, sid)
+            .await
+            .unwrap_err();
+        assert!(err_p.to_string().contains("RAM budget exceeded"));
+
+        assert_eq!(qs1_v.total_blocks_proven(), MAX_QS1_BLOCKS_PER_CONN - 1);
+        assert_eq!(qs1_p.total_blocks_proven(), MAX_QS1_BLOCKS_PER_CONN - 1);
+        assert_eq!(qs1_v.min_next_seq, 0);
+        assert_eq!(qs1_p.min_next_seq, 0);
+        assert!(!qs1_v.is_poisoned() && !qs1_p.is_poisoned());
+
+        // Same enforcement on Record 0 path when headroom < fixed + per-block cost.
+        let (layout, secret_bytes, _) = make_http_record0(b"GET / HTTP/1.1\r\n\r\n", &[], b"");
+        let rec0_units =
+            qs1_record_vm_block_units(layout.inner_len(), layout.num_blocks(), &[])?;
+        assert!(rec0_units > layout.num_blocks());
+        qs1_v.total_blocks_proven = MAX_QS1_BLOCKS_PER_CONN - layout.num_blocks();
+        qs1_p.total_blocks_proven = MAX_QS1_BLOCKS_PER_CONN - layout.num_blocks();
+        assert!(qs1_v.prove_record0(&mut ctx_v, 0, &layout, sid).await.is_err());
+        assert!(
+            qs1_p
+                .verify_record0(&mut ctx_p, 0, &layout, &secret_bytes, sid)
+                .await
+                .is_err()
+        );
+        assert!(!qs1_v.is_poisoned() && !qs1_p.is_poisoned());
+
+        wire.close().await;
+        Ok(())
+    }
+
+    #[test]
+    fn zeroizing_bitvec_wipes_backing_storage_and_assign_secret_array_uses_single_bits() {
+        // 1. Verify ZeroizingBitVec wipes its backing u32 word in place before clear/drop.
+        let mut zbv = ZeroizingBitVec::from_single_bit(true);
+        assert_eq!(zbv.0.as_raw_slice(), &[1u32]);
+        zbv.0.as_raw_mut_slice().zeroize();
+        assert_eq!(zbv.0.as_raw_slice(), &[0u32]);
+        zbv.zeroize();
+        assert!(zbv.0.is_empty());
+
+        // 2. Verify assign_secret_array roundtrips cleanly on real ZkProver.
+        let secret_arr = [0xA5u8; 16];
+        let ferret_v = DualFerretServer::new();
+        let mut vm = ZkProver::new(Default::default(), ferret_v.qs1_receiver.clone());
+        let arr_ref: Array<U8, 16> = vm.alloc().unwrap();
+        vm.mark_private(arr_ref).unwrap();
+        assign_secret_array(&mut vm, arr_ref, &secret_arr).unwrap();
+        vm.commit(arr_ref).unwrap();
+        assert_eq!(vm.get(arr_ref).unwrap(), Some(secret_arr));
+    }
+
+    #[tokio::test]
+    async fn dual_role_rcot_backend_cannot_panic_on_delta_under_contention() -> Result<()> {
+        struct DualRoleMockRcot {
+            delta: Block,
+        }
+
+        impl RCOTSender<Block> for DualRoleMockRcot {
+            type Error = std::io::Error;
+            type Future = mpz_common::future::MaybeDone<RCOTSenderOutput<Block>>;
+
+            fn alloc(&mut self, _count: usize) -> std::result::Result<(), Self::Error> {
+                Ok(())
+            }
+            fn available(&self) -> usize {
+                0
+            }
+            fn delta(&self) -> Block {
+                self.delta
+            }
+            fn try_send_rcot(
+                &mut self,
+                _count: usize,
+            ) -> std::result::Result<RCOTSenderOutput<Block>, Self::Error> {
+                Err(std::io::Error::other("mock sender"))
+            }
+            fn queue_send_rcot(
+                &mut self,
+                _count: usize,
+            ) -> std::result::Result<Self::Future, Self::Error> {
+                Err(std::io::Error::other("mock sender"))
+            }
+        }
+
+        impl RCOTReceiver<bool, Block> for DualRoleMockRcot {
+            type Error = std::io::Error;
+            type Future = mpz_common::future::MaybeDone<RCOTReceiverOutput<bool, Block>>;
+
+            fn alloc(&mut self, _count: usize) -> std::result::Result<(), Self::Error> {
+                Ok(())
+            }
+            fn available(&self) -> usize {
+                0
+            }
+            fn try_recv_rcot(
+                &mut self,
+                _count: usize,
+            ) -> std::result::Result<RCOTReceiverOutput<bool, Block>, Self::Error> {
+                Err(std::io::Error::other("mock receiver"))
+            }
+            fn queue_recv_rcot(
+                &mut self,
+                _count: usize,
+            ) -> std::result::Result<Self::Future, Self::Error> {
+                Err(std::io::Error::other("mock receiver"))
+            }
+        }
+
+        #[async_trait]
+        impl Flush for DualRoleMockRcot {
+            type Error = std::io::Error;
+
+            fn wants_flush(&self) -> bool {
+                false
+            }
+
+            async fn flush(&mut self, _ctx: &mut Context) -> std::result::Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        let delta = Block::new([0x5Cu8; 16]);
+        let sender = BorrowedRcotSender::new(DualRoleMockRcot { delta });
+        let mut sender_clone = sender.clone();
+        {
+            let _held = sender.inner.lock().await;
+            // Sender wrapper always caches delta and NEVER panics under contention.
+            assert_eq!(sender_clone.delta(), delta);
+            assert!(matches!(
+                sender_clone.alloc(1),
+                Err(BorrowedRcotError::Contended)
+            ));
+        }
+
+        // Receiver wrapper encodes the receiver role at the type level (does not implement
+        // RCOTSender) and cleanly surfaces Contended on receiver operations.
+        let receiver = BorrowedRcotReceiver::new(DualRoleMockRcot { delta });
+        let mut receiver_clone = receiver.clone();
+        {
+            let _held = receiver.inner.lock().await;
+            assert!(receiver_clone.wants_flush());
+            assert!(matches!(
+                receiver_clone.alloc(1),
+                Err(BorrowedRcotError::Contended)
+            ));
+            assert!(matches!(
+                receiver_clone.try_recv_rcot(1),
+                Err(BorrowedRcotError::Contended)
+            ));
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn poisoned_dual_ferret_pool_blocks_previously_cloned_rcot_handles() -> Result<()> {
+        let wire = WirePair::new()?;
+        let mut ctx_p = wire.p_session.new_context()?;
+        let mut ctx_v = wire.v_session.new_context()?;
+
+        let mut client = DualFerretClient::new();
+        let mut server = DualFerretServer::new();
+
+        // Prewarm both pools so buffered RCOT correlations are immediately available before poison.
+        tokio::try_join!(
+            client.prewarm_sequential(&mut ctx_p, 1_024, 1_024),
+            server.prewarm_sequential(&mut ctx_v, 1_024, 1_024),
+        )?;
+        assert!(client.qs1_available() >= 1_024);
+        assert!(client.qs2_available() >= 1_024);
+        assert!(server.qs1_available() >= 1_024);
+        assert!(server.qs2_available() >= 1_024);
+
+        // Clone all four handles BEFORE poisoning the parent pools.
+        let mut c_qs1 = client.qs1_sender.clone();
+        let mut c_qs2 = client.qs2_receiver.clone();
+        let mut s_qs1 = server.qs1_receiver.clone();
+        let mut s_qs2 = server.qs2_sender.clone();
+
+        // Poison the parent pools; every previously cloned handle MUST immediately refuse reuse.
+        client.poison();
+        server.poison();
+
+        assert!(c_qs1.is_poisoned() && c_qs2.is_poisoned());
+        assert!(s_qs1.is_poisoned() && s_qs2.is_poisoned());
+        assert_eq!(c_qs1.available(), 0);
+        assert_eq!(c_qs2.available(), 0);
+        assert_eq!(s_qs1.available(), 0);
+        assert_eq!(s_qs2.available(), 0);
+        assert_eq!(client.qs1_available(), 0);
+        assert_eq!(client.qs2_available(), 0);
+        assert_eq!(server.qs1_available(), 0);
+        assert_eq!(server.qs2_available(), 0);
+
+        // Sender handles (client qs1_sender and server qs2_sender) reject all operations.
+        for (handle, ctx) in [(&mut c_qs1, &mut ctx_p), (&mut s_qs2, &mut ctx_v)] {
+            assert!(handle.wants_flush());
+            assert!(matches!(handle.alloc(1), Err(BorrowedRcotError::Poisoned)));
+            assert!(matches!(
+                handle.try_send_rcot(1),
+                Err(BorrowedRcotError::Poisoned)
+            ));
+            assert!(matches!(
+                handle.try_send_rcot(0),
+                Err(BorrowedRcotError::Poisoned)
+            ));
+            assert!(matches!(
+                handle.queue_send_rcot(1),
+                Err(BorrowedRcotError::Poisoned)
+            ));
+            assert!(matches!(
+                handle.flush(ctx).await,
+                Err(BorrowedRcotError::Poisoned)
+            ));
+            assert!(
+                take_sender_rcots(handle, ctx, 0)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("poisoned")
+            );
+            assert!(
+                take_sender_rcots(handle, ctx, 1)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("poisoned")
+            );
+        }
+
+        // Receiver handles (server qs1_receiver and client qs2_receiver) reject all operations.
+        for (handle, ctx) in [(&mut s_qs1, &mut ctx_v), (&mut c_qs2, &mut ctx_p)] {
+            assert!(handle.wants_flush());
+            assert!(matches!(handle.alloc(1), Err(BorrowedRcotError::Poisoned)));
+            assert!(matches!(
+                handle.try_recv_rcot(1),
+                Err(BorrowedRcotError::Poisoned)
+            ));
+            assert!(matches!(
+                handle.try_recv_rcot(0),
+                Err(BorrowedRcotError::Poisoned)
+            ));
+            assert!(matches!(
+                handle.queue_recv_rcot(1),
+                Err(BorrowedRcotError::Poisoned)
+            ));
+            assert!(matches!(
+                handle.flush(ctx).await,
+                Err(BorrowedRcotError::Poisoned)
+            ));
+            assert!(
+                take_receiver_rcots(handle, ctx, 0)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("poisoned")
+            );
+            assert!(
+                take_receiver_rcots(handle, ctx, 1)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("poisoned")
+            );
+        }
+
+        // Direct flush failure on a BorrowedRcot handle also poisons all sibling clones.
+        struct FailingFlushMock(Block);
+
+        impl RCOTSender<Block> for FailingFlushMock {
+            type Error = std::io::Error;
+            type Future = mpz_common::future::MaybeDone<RCOTSenderOutput<Block>>;
+
+            fn alloc(&mut self, _count: usize) -> std::result::Result<(), Self::Error> {
+                Ok(())
+            }
+            fn available(&self) -> usize {
+                16
+            }
+            fn delta(&self) -> Block {
+                self.0
+            }
+            fn try_send_rcot(
+                &mut self,
+                _count: usize,
+            ) -> std::result::Result<RCOTSenderOutput<Block>, Self::Error> {
+                Err(std::io::Error::other("unused"))
+            }
+            fn queue_send_rcot(
+                &mut self,
+                _count: usize,
+            ) -> std::result::Result<Self::Future, Self::Error> {
+                Err(std::io::Error::other("unused"))
+            }
+        }
+
+        #[async_trait]
+        impl Flush for FailingFlushMock {
+            type Error = std::io::Error;
+
+            fn wants_flush(&self) -> bool {
+                true
+            }
+
+            async fn flush(&mut self, _ctx: &mut Context) -> std::result::Result<(), Self::Error> {
+                Err(std::io::Error::other("injected flush failure"))
+            }
+        }
+
+        let mut mock_sender = BorrowedRcotSender::new(FailingFlushMock(Block::new([0x33u8; 16])));
+        let mut mock_clone = mock_sender.clone();
+        assert_eq!(mock_clone.available(), 16);
+        assert!(matches!(
+            mock_sender.flush(&mut ctx_p).await,
+            Err(BorrowedRcotError::Inner(_))
+        ));
+        assert!(mock_sender.is_poisoned() && mock_clone.is_poisoned());
+        assert_eq!(mock_clone.available(), 0);
+        assert!(matches!(
+            mock_clone.try_send_rcot(1),
+            Err(BorrowedRcotError::Poisoned)
+        ));
+
+        wire.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn take_rcots_rejects_pool_poisoned_during_flush_await() -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+
+        struct PoisonDuringFlushMock {
+            delta: Block,
+            avail: usize,
+            pending_alloc: usize,
+            shared_poison: Arc<RcotPoisonState>,
+            consume_calls: Arc<AtomicUsize>,
+            flush_entered: Arc<tokio::sync::Notify>,
+            allow_flush_finish: Arc<tokio::sync::Notify>,
+        }
+
+        impl RCOTSender<Block> for PoisonDuringFlushMock {
+            type Error = std::io::Error;
+            type Future = mpz_common::future::MaybeDone<RCOTSenderOutput<Block>>;
+
+            fn alloc(&mut self, count: usize) -> std::result::Result<(), Self::Error> {
+                self.pending_alloc += count;
+                Ok(())
+            }
+            fn available(&self) -> usize {
+                self.avail
+            }
+            fn delta(&self) -> Block {
+                self.delta
+            }
+            fn try_send_rcot(
+                &mut self,
+                _count: usize,
+            ) -> std::result::Result<RCOTSenderOutput<Block>, Self::Error> {
+                self.consume_calls.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::other(
+                    "unexpected try_send_rcot after poison",
+                ))
+            }
+            fn queue_send_rcot(
+                &mut self,
+                _count: usize,
+            ) -> std::result::Result<Self::Future, Self::Error> {
+                Err(std::io::Error::other("unused"))
+            }
+        }
+
+        impl RCOTReceiver<bool, Block> for PoisonDuringFlushMock {
+            type Error = std::io::Error;
+            type Future = mpz_common::future::MaybeDone<RCOTReceiverOutput<bool, Block>>;
+
+            fn alloc(&mut self, count: usize) -> std::result::Result<(), Self::Error> {
+                self.pending_alloc += count;
+                Ok(())
+            }
+            fn available(&self) -> usize {
+                self.avail
+            }
+            fn try_recv_rcot(
+                &mut self,
+                _count: usize,
+            ) -> std::result::Result<RCOTReceiverOutput<bool, Block>, Self::Error> {
+                self.consume_calls.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::other(
+                    "unexpected try_recv_rcot after poison",
+                ))
+            }
+            fn queue_recv_rcot(
+                &mut self,
+                _count: usize,
+            ) -> std::result::Result<Self::Future, Self::Error> {
+                Err(std::io::Error::other("unused"))
+            }
+        }
+
+        #[async_trait]
+        impl Flush for PoisonDuringFlushMock {
+            type Error = std::io::Error;
+
+            fn wants_flush(&self) -> bool {
+                self.pending_alloc > 0
+            }
+
+            async fn flush(&mut self, _ctx: &mut Context) -> std::result::Result<(), Self::Error> {
+                self.flush_entered.notify_one();
+                self.allow_flush_finish.notified().await;
+                assert!(
+                    self.shared_poison.is_poisoned(),
+                    "sibling task must have poisoned shared pool during flush await"
+                );
+                self.avail += self.pending_alloc;
+                self.pending_alloc = 0;
+                Ok(())
+            }
+        }
+
+        let wire = WirePair::new()?;
+        let mut ctx_p = wire.p_session.new_context()?;
+        let mut ctx_v = wire.v_session.new_context()?;
+
+        // 1. Sender path (`take_sender_rcots`): poisoned concurrently during flush(ctx).await
+        //    MUST fail with "poisoned" and NEVER invoke `try_send_rcot`.
+        {
+            let shared_poison = RcotPoisonState::new();
+            let consume_calls = Arc::new(AtomicUsize::new(0));
+            let flush_entered = Arc::new(tokio::sync::Notify::new());
+            let allow_flush_finish = Arc::new(tokio::sync::Notify::new());
+
+            let mock = PoisonDuringFlushMock {
+                delta: Block::new([0xAAu8; 16]),
+                avail: 0,
+                pending_alloc: 0,
+                shared_poison: shared_poison.clone(),
+                consume_calls: consume_calls.clone(),
+                flush_entered: flush_entered.clone(),
+                allow_flush_finish: allow_flush_finish.clone(),
+            };
+            let mut sender = BorrowedRcotSender::new_with_poison(mock, shared_poison.clone());
+
+            let sibling = tokio::spawn(async move {
+                flush_entered.notified().await;
+                shared_poison.poison();
+                allow_flush_finish.notify_one();
+            });
+
+            let err = take_sender_rcots(&mut sender, &mut ctx_v, 16)
+                .await
+                .unwrap_err();
+            sibling.await?;
+            assert!(
+                err.to_string().contains("poisoned"),
+                "expected poisoned error from take_sender_rcots, got: {err}"
+            );
+            assert_eq!(
+                consume_calls.load(Ordering::SeqCst),
+                0,
+                "take_sender_rcots must NOT call try_send_rcot after mid-flush poison"
+            );
+        }
+
+        // 2. Receiver path (`take_receiver_rcots`): poisoned concurrently during flush(ctx).await
+        //    MUST fail with "poisoned" and NEVER invoke `try_recv_rcot`.
+        {
+            let shared_poison = RcotPoisonState::new();
+            let consume_calls = Arc::new(AtomicUsize::new(0));
+            let flush_entered = Arc::new(tokio::sync::Notify::new());
+            let allow_flush_finish = Arc::new(tokio::sync::Notify::new());
+
+            let mock = PoisonDuringFlushMock {
+                delta: Block::new([0xBBu8; 16]),
+                avail: 0,
+                pending_alloc: 0,
+                shared_poison: shared_poison.clone(),
+                consume_calls: consume_calls.clone(),
+                flush_entered: flush_entered.clone(),
+                allow_flush_finish: allow_flush_finish.clone(),
+            };
+            let mut receiver = BorrowedRcotReceiver::new_with_poison(mock, shared_poison.clone());
+
+            let sibling = tokio::spawn(async move {
+                flush_entered.notified().await;
+                shared_poison.poison();
+                allow_flush_finish.notify_one();
+            });
+
+            let err = take_receiver_rcots(&mut receiver, &mut ctx_p, 16)
+                .await
+                .unwrap_err();
+            sibling.await?;
+            assert!(
+                err.to_string().contains("poisoned"),
+                "expected poisoned error from take_receiver_rcots, got: {err}"
+            );
+            assert_eq!(
+                consume_calls.load(Ordering::SeqCst),
+                0,
+                "take_receiver_rcots must NOT call try_recv_rcot after mid-flush poison"
+            );
+        }
+
+        // 3. Direct BorrowedRcotSender::flush / BorrowedRcotReceiver::flush also surface
+        //    BorrowedRcotError::Poisoned if another handle poisoned the pool during await.
+        {
+            let shared_poison = RcotPoisonState::new();
+            let flush_entered = Arc::new(tokio::sync::Notify::new());
+            let allow_flush_finish = Arc::new(tokio::sync::Notify::new());
+            let mock = PoisonDuringFlushMock {
+                delta: Block::new([0xCCu8; 16]),
+                avail: 0,
+                pending_alloc: 1,
+                shared_poison: shared_poison.clone(),
+                consume_calls: Arc::new(AtomicUsize::new(0)),
+                flush_entered: flush_entered.clone(),
+                allow_flush_finish: allow_flush_finish.clone(),
+            };
+            let mut sender = BorrowedRcotSender::new_with_poison(mock, shared_poison.clone());
+            let sibling = tokio::spawn(async move {
+                flush_entered.notified().await;
+                shared_poison.poison();
+                allow_flush_finish.notify_one();
+            });
+            let res = sender.flush(&mut ctx_v).await;
+            sibling.await?;
+            assert!(matches!(res, Err(BorrowedRcotError::Poisoned)));
+        }
+        {
+            let shared_poison = RcotPoisonState::new();
+            let flush_entered = Arc::new(tokio::sync::Notify::new());
+            let allow_flush_finish = Arc::new(tokio::sync::Notify::new());
+            let mock = PoisonDuringFlushMock {
+                delta: Block::new([0xDDu8; 16]),
+                avail: 0,
+                pending_alloc: 1,
+                shared_poison: shared_poison.clone(),
+                consume_calls: Arc::new(AtomicUsize::new(0)),
+                flush_entered: flush_entered.clone(),
+                allow_flush_finish: allow_flush_finish.clone(),
+            };
+            let mut receiver = BorrowedRcotReceiver::new_with_poison(mock, shared_poison.clone());
+            let sibling = tokio::spawn(async move {
+                flush_entered.notified().await;
+                shared_poison.poison();
+                allow_flush_finish.notify_one();
+            });
+            let res = receiver.flush(&mut ctx_p).await;
+            sibling.await?;
+            assert!(matches!(res, Err(BorrowedRcotError::Poisoned)));
+        }
+
+        wire.close().await;
+        Ok(())
+    }
+
+    #[test]
+    fn dual_ferret_read_only_accessors_preserve_pool_poison_and_delta_binding() {
+        let client_a = DualFerretClient::new();
+        let client_b = DualFerretClient::new();
+        let server_a = DualFerretServer::new();
+        let server_b = DualFerretServer::new();
+
+        // Read-only accessors expose each pool's paired Delta and handles without allowing
+        // external callers to replace fields or detach a handle from its owning poison flag.
+        assert_eq!(
+            client_a.qs1_sender().delta(),
+            client_a.delta_p().into_inner()
+        );
+        assert_eq!(
+            client_b.qs1_sender().delta(),
+            client_b.delta_p().into_inner()
+        );
+        assert_eq!(
+            server_a.qs2_sender().delta(),
+            server_a.delta_v().into_inner()
+        );
+        assert_eq!(
+            server_b.qs2_sender().delta(),
+            server_b.delta_v().into_inner()
+        );
+
+        let c_qs1 = client_a.qs1_sender().clone();
+        let c_qs2 = client_a.qs2_receiver().clone();
+        let s_qs1 = server_a.qs1_receiver().clone();
+        let s_qs2 = server_a.qs2_sender().clone();
+
+        assert!(!c_qs1.is_poisoned() && !c_qs2.is_poisoned());
+        assert!(!s_qs1.is_poisoned() && !s_qs2.is_poisoned());
+
+        client_a.poison();
+        server_a.poison();
+
+        assert!(client_a.qs1_sender().is_poisoned() && client_a.qs2_receiver().is_poisoned());
+        assert!(c_qs1.is_poisoned() && c_qs2.is_poisoned());
+        assert!(
+            !client_b.is_poisoned()
+                && !client_b.qs1_sender().is_poisoned()
+                && !client_b.qs2_receiver().is_poisoned()
+        );
+
+        assert!(server_a.qs1_receiver().is_poisoned() && server_a.qs2_sender().is_poisoned());
+        assert!(s_qs1.is_poisoned() && s_qs2.is_poisoned());
+        assert!(
+            !server_b.is_poisoned()
+                && !server_b.qs1_receiver().is_poisoned()
+                && !server_b.qs2_sender().is_poisoned()
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_rcot_future_rejects_output_and_wakes_pending_waiters_on_pool_poison()
+    -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::Wake;
+
+        struct CountingWaker {
+            wakes: AtomicUsize,
+        }
+
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.wakes.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.wakes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct QueuedMockRcot {
+            delta: Block,
+            sender_txs: Vec<mpz_common::future::Sender<RCOTSenderOutput<Block>>>,
+            receiver_txs: Vec<mpz_common::future::Sender<RCOTReceiverOutput<bool, Block>>>,
+            fail_flush: bool,
+        }
+
+        impl RCOTSender<Block> for QueuedMockRcot {
+            type Error = std::io::Error;
+            type Future = mpz_common::future::MaybeDone<RCOTSenderOutput<Block>>;
+
+            fn alloc(&mut self, _count: usize) -> std::result::Result<(), Self::Error> {
+                Ok(())
+            }
+            fn available(&self) -> usize {
+                0
+            }
+            fn delta(&self) -> Block {
+                self.delta
+            }
+            fn try_send_rcot(
+                &mut self,
+                _count: usize,
+            ) -> std::result::Result<RCOTSenderOutput<Block>, Self::Error> {
+                Err(std::io::Error::other("unused"))
+            }
+            fn queue_send_rcot(
+                &mut self,
+                _count: usize,
+            ) -> std::result::Result<Self::Future, Self::Error> {
+                let (tx, rx) = new_output();
+                self.sender_txs.push(tx);
+                Ok(rx)
+            }
+        }
+
+        impl RCOTReceiver<bool, Block> for QueuedMockRcot {
+            type Error = std::io::Error;
+            type Future = mpz_common::future::MaybeDone<RCOTReceiverOutput<bool, Block>>;
+
+            fn alloc(&mut self, _count: usize) -> std::result::Result<(), Self::Error> {
+                Ok(())
+            }
+            fn available(&self) -> usize {
+                0
+            }
+            fn try_recv_rcot(
+                &mut self,
+                _count: usize,
+            ) -> std::result::Result<RCOTReceiverOutput<bool, Block>, Self::Error> {
+                Err(std::io::Error::other("unused"))
+            }
+            fn queue_recv_rcot(
+                &mut self,
+                _count: usize,
+            ) -> std::result::Result<Self::Future, Self::Error> {
+                let (tx, rx) = new_output();
+                self.receiver_txs.push(tx);
+                Ok(rx)
+            }
+        }
+
+        #[async_trait]
+        impl Flush for QueuedMockRcot {
+            type Error = std::io::Error;
+
+            fn wants_flush(&self) -> bool {
+                self.fail_flush
+            }
+
+            async fn flush(&mut self, _ctx: &mut Context) -> std::result::Result<(), Self::Error> {
+                if self.fail_flush {
+                    Err(std::io::Error::other("simulated flush failure"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        // 1. Unpoisoned happy path: pending queued futures deliver outputs and clean up wakers.
+        {
+            let shared_poison = RcotPoisonState::new();
+            let mut sender = BorrowedRcotSender::new_with_poison(
+                QueuedMockRcot {
+                    delta: Block::new([0x11u8; 16]),
+                    sender_txs: Vec::new(),
+                    receiver_txs: Vec::new(),
+                    fail_flush: false,
+                },
+                shared_poison.clone(),
+            );
+            let mut receiver = BorrowedRcotReceiver::new_with_poison(
+                QueuedMockRcot {
+                    delta: Block::new([0x22u8; 16]),
+                    sender_txs: Vec::new(),
+                    receiver_txs: Vec::new(),
+                    fail_flush: false,
+                },
+                shared_poison.clone(),
+            );
+
+            let mut s_fut = sender.queue_send_rcot(1).unwrap();
+            let mut r_fut = receiver.queue_recv_rcot(1).unwrap();
+            assert!(matches!(s_fut.try_recv(), Ok(None)));
+            assert!(matches!(r_fut.try_recv(), Ok(None)));
+
+            let w_s = Arc::new(CountingWaker {
+                wakes: AtomicUsize::new(0),
+            });
+            let w_r = Arc::new(CountingWaker {
+                wakes: AtomicUsize::new(0),
+            });
+            let waker_s = Waker::from(w_s.clone());
+            let waker_r = Waker::from(w_r.clone());
+            let mut cx_s = TaskContext::from_waker(&waker_s);
+            let mut cx_r = TaskContext::from_waker(&waker_r);
+            assert!(Pin::new(&mut s_fut).poll(&mut cx_s).is_pending());
+            assert!(Pin::new(&mut r_fut).poll(&mut cx_r).is_pending());
+            assert_eq!(shared_poison.wakers.lock().unwrap().len(), 2);
+
+            let key = Block::new([0x42u8; 16]);
+            sender
+                .inner
+                .try_lock()
+                .unwrap()
+                .sender_txs
+                .pop()
+                .unwrap()
+                .send(RCOTSenderOutput {
+                    id: Default::default(),
+                    keys: vec![key],
+                });
+            receiver
+                .inner
+                .try_lock()
+                .unwrap()
+                .receiver_txs
+                .pop()
+                .unwrap()
+                .send(RCOTReceiverOutput {
+                    id: Default::default(),
+                    choices: vec![true],
+                    msgs: vec![key],
+                });
+
+            let s_out = s_fut.await.unwrap();
+            let r_out = r_fut.await.unwrap();
+            assert_eq!(s_out.keys, vec![key]);
+            assert_eq!(r_out.choices, vec![true]);
+            assert_eq!(r_out.msgs, vec![key]);
+            assert!(
+                shared_poison.wakers.lock().unwrap().is_empty(),
+                "completed queued futures must unregister their poison waker slots"
+            );
+        }
+
+        // 2. Poisoning wakes pending consumers AND blocks delivery even when the underlying
+        //    flush fulfills the raw oneshot channel afterward (both `poll` and `try_recv`).
+        {
+            let shared_poison = RcotPoisonState::new();
+            let mut sender = BorrowedRcotSender::new_with_poison(
+                QueuedMockRcot {
+                    delta: Block::new([0x33u8; 16]),
+                    sender_txs: Vec::new(),
+                    receiver_txs: Vec::new(),
+                    fail_flush: false,
+                },
+                shared_poison.clone(),
+            );
+            let mut receiver = BorrowedRcotReceiver::new_with_poison(
+                QueuedMockRcot {
+                    delta: Block::new([0x44u8; 16]),
+                    sender_txs: Vec::new(),
+                    receiver_txs: Vec::new(),
+                    fail_flush: false,
+                },
+                shared_poison.clone(),
+            );
+
+            let mut s_poll_fut = sender.queue_send_rcot(1).unwrap();
+            let mut s_try_fut = sender.queue_send_rcot(1).unwrap();
+            let mut r_poll_fut = receiver.queue_recv_rcot(1).unwrap();
+            let mut r_try_fut = receiver.queue_recv_rcot(1).unwrap();
+
+            let w_s = Arc::new(CountingWaker {
+                wakes: AtomicUsize::new(0),
+            });
+            let w_r = Arc::new(CountingWaker {
+                wakes: AtomicUsize::new(0),
+            });
+            let waker_s = Waker::from(w_s.clone());
+            let waker_r = Waker::from(w_r.clone());
+            let mut cx_s = TaskContext::from_waker(&waker_s);
+            let mut cx_r = TaskContext::from_waker(&waker_r);
+
+            assert!(Pin::new(&mut s_poll_fut).poll(&mut cx_s).is_pending());
+            assert!(Pin::new(&mut r_poll_fut).poll(&mut cx_r).is_pending());
+            assert_eq!(w_s.wakes.load(Ordering::SeqCst), 0);
+            assert_eq!(w_r.wakes.load(Ordering::SeqCst), 0);
+
+            // Sibling poisons the pool -> BOTH pending consumers must be woken immediately.
+            shared_poison.poison();
+            assert_eq!(
+                w_s.wakes.load(Ordering::SeqCst),
+                1,
+                "poisoning pool must wake pending sender RCOT consumer"
+            );
+            assert_eq!(
+                w_r.wakes.load(Ordering::SeqCst),
+                1,
+                "poisoning pool must wake pending receiver RCOT consumer"
+            );
+
+            // Simulate an in-flight flush fulfilling ALL four raw Ferret oneshot senders AFTER poison.
+            for tx in sender.inner.try_lock().unwrap().sender_txs.drain(..) {
+                tx.send(RCOTSenderOutput {
+                    id: Default::default(),
+                    keys: vec![Block::new([0xAAu8; 16])],
+                });
+            }
+            for tx in receiver.inner.try_lock().unwrap().receiver_txs.drain(..) {
+                tx.send(RCOTReceiverOutput {
+                    id: Default::default(),
+                    choices: vec![true],
+                    msgs: vec![Block::new([0xBBu8; 16])],
+                });
+            }
+
+            // BOTH `try_recv()` AND `Future::poll` / `.await` MUST reject with Canceled (never Ok!).
+            assert!(
+                s_try_fut.try_recv().is_err(),
+                "sender try_recv must reject correlations fulfilled after pool poison"
+            );
+            assert!(
+                r_try_fut.try_recv().is_err(),
+                "receiver try_recv must reject correlations fulfilled after pool poison"
+            );
+            assert!(
+                s_poll_fut.await.is_err(),
+                "sender poll/await must reject correlations fulfilled after pool poison"
+            );
+            assert!(
+                r_poll_fut.await.is_err(),
+                "receiver poll/await must reject correlations fulfilled after pool poison"
+            );
+        }
+
+        // 3. A failing flush on a sibling handle drops its armed PoisonGuard, which wakes
+        //    and cancels pending queued futures awaited in another task.
+        {
+            let wire = WirePair::new()?;
+            let mut ctx = wire.p_session.new_context()?;
+
+            let shared_poison = RcotPoisonState::new();
+            let mut sender = BorrowedRcotSender::new_with_poison(
+                QueuedMockRcot {
+                    delta: Block::new([0x55u8; 16]),
+                    sender_txs: Vec::new(),
+                    receiver_txs: Vec::new(),
+                    fail_flush: true,
+                },
+                shared_poison.clone(),
+            );
+            let mut receiver = BorrowedRcotReceiver::new_with_poison(
+                QueuedMockRcot {
+                    delta: Block::new([0x66u8; 16]),
+                    sender_txs: Vec::new(),
+                    receiver_txs: Vec::new(),
+                    fail_flush: false,
+                },
+                shared_poison,
+            );
+
+            let r_fut = receiver.queue_recv_rcot(1).unwrap();
+            let consumer = tokio::spawn(async move { r_fut.await });
+            tokio::task::yield_now().await;
+
+            // Flush failure on sender triggers PoisonGuard::drop -> poisons pool & wakes consumer.
+            assert!(matches!(
+                sender.flush(&mut ctx).await,
+                Err(BorrowedRcotError::Inner(_))
+            ));
+            let res = tokio::time::timeout(std::time::Duration::from_secs(2), consumer)
+                .await
+                .expect("pending queued RCOT future must wake immediately on flush poison")?;
+            assert!(
+                res.is_err(),
+                "queued RCOT future must fail closed with Canceled after sibling flush poison"
+            );
+
+            wire.close().await;
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dual_ferret_prewarm_and_prewarm_sequential_reject_mid_flush_poison() -> Result<()> {
+        // Test all 4 DualFerret prewarm methods (`DualFerretClient::{prewarm, prewarm_sequential}`
+        // and `DualFerretServer::{prewarm, prewarm_sequential}`) when a sibling poisons the pool
+        // WHILE the final Ferret flush is in-flight and returns `Ok(())`.
+        // Runs on tokio's default single-threaded `current_thread` runtime so observing the held
+        // inner mutex guarantees `prewarm` has passed its pre-flush poison check and is parked
+        // inside `flush(...).await`.
+
+        // 1. DualFerretClient::prewarm (qs2 final flush)
+        {
+            let wire = WirePair::new()?;
+            let mut ctx_p1 = wire.p_session.new_context()?;
+            let mut ctx_p2 = wire.p_session.new_context()?;
+            let mut ctx_v1 = wire.v_session.new_context()?;
+            let mut ctx_v2 = wire.v_session.new_context()?;
+
+            let mut client = DualFerretClient::new();
+            let mut server = DualFerretServer::new();
+            let client_poison = client.poisoned.clone();
+            let qs2_mutex = client.qs2_receiver.inner.clone();
+            let allow_server = Arc::new(tokio::sync::Notify::new());
+            let allow_server_peer = allow_server.clone();
+
+            let peer = tokio::spawn(async move {
+                allow_server_peer.notified().await;
+                server.prewarm(&mut ctx_v1, &mut ctx_v2, 0, 1).await
+            });
+            let poisoner = tokio::spawn(async move {
+                while qs2_mutex.try_lock().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+                client_poison.poison();
+                allow_server.notify_one();
+            });
+
+            let err = client
+                .prewarm(&mut ctx_p1, &mut ctx_p2, 0, 1)
+                .await
+                .unwrap_err();
+            poisoner.await?;
+            peer.await??;
+            assert!(err.to_string().contains("poisoned"), "got: {err}");
+            assert!(client.is_poisoned());
+            assert!(
+                client.qs2_receiver.inner.try_lock().unwrap().available() >= 1,
+                "control check: inner qs2 flush actually completed before post-flush poison recheck"
+            );
+            wire.close().await;
+        }
+
+        // 2. DualFerretClient::prewarm_sequential (qs1-only final flush)
+        {
+            let wire = WirePair::new()?;
+            let mut ctx_p = wire.p_session.new_context()?;
+            let mut ctx_v = wire.v_session.new_context()?;
+
+            let mut client = DualFerretClient::new();
+            let mut server = DualFerretServer::new();
+            let client_poison = client.poisoned.clone();
+            let qs1_mutex = client.qs1_sender.inner.clone();
+            let allow_server = Arc::new(tokio::sync::Notify::new());
+            let allow_server_peer = allow_server.clone();
+
+            let peer = tokio::spawn(async move {
+                allow_server_peer.notified().await;
+                server.prewarm_sequential(&mut ctx_v, 1, 0).await
+            });
+            let poisoner = tokio::spawn(async move {
+                while qs1_mutex.try_lock().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+                client_poison.poison();
+                allow_server.notify_one();
+            });
+
+            let err = client
+                .prewarm_sequential(&mut ctx_p, 1, 0)
+                .await
+                .unwrap_err();
+            poisoner.await?;
+            peer.await??;
+            assert!(err.to_string().contains("poisoned"), "got: {err}");
+            assert!(client.is_poisoned());
+            assert!(
+                client.qs1_sender.inner.try_lock().unwrap().available() >= 1,
+                "control check: inner qs1 flush actually completed before post-flush poison recheck"
+            );
+            wire.close().await;
+        }
+
+        // 3. DualFerretServer::prewarm (qs2 final flush)
+        {
+            let wire = WirePair::new()?;
+            let mut ctx_p1 = wire.p_session.new_context()?;
+            let mut ctx_p2 = wire.p_session.new_context()?;
+            let mut ctx_v1 = wire.v_session.new_context()?;
+            let mut ctx_v2 = wire.v_session.new_context()?;
+
+            let mut client = DualFerretClient::new();
+            let mut server = DualFerretServer::new();
+            let server_poison = server.poisoned.clone();
+            let qs2_mutex = server.qs2_sender.inner.clone();
+            let allow_client = Arc::new(tokio::sync::Notify::new());
+            let allow_client_peer = allow_client.clone();
+
+            let peer = tokio::spawn(async move {
+                allow_client_peer.notified().await;
+                client.prewarm(&mut ctx_p1, &mut ctx_p2, 0, 1).await
+            });
+            let poisoner = tokio::spawn(async move {
+                while qs2_mutex.try_lock().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+                server_poison.poison();
+                allow_client.notify_one();
+            });
+
+            let err = server
+                .prewarm(&mut ctx_v1, &mut ctx_v2, 0, 1)
+                .await
+                .unwrap_err();
+            poisoner.await?;
+            peer.await??;
+            assert!(err.to_string().contains("poisoned"), "got: {err}");
+            assert!(server.is_poisoned());
+            assert!(
+                server.qs2_sender.inner.try_lock().unwrap().available() >= 1,
+                "control check: inner server qs2 flush completed before post-flush poison recheck"
+            );
+            wire.close().await;
+        }
+
+        // 4. DualFerretServer::prewarm_sequential (qs1-only final flush)
+        {
+            let wire = WirePair::new()?;
+            let mut ctx_p = wire.p_session.new_context()?;
+            let mut ctx_v = wire.v_session.new_context()?;
+
+            let mut client = DualFerretClient::new();
+            let mut server = DualFerretServer::new();
+            let server_poison = server.poisoned.clone();
+            let qs1_mutex = server.qs1_receiver.inner.clone();
+            let allow_client = Arc::new(tokio::sync::Notify::new());
+            let allow_client_peer = allow_client.clone();
+
+            let peer = tokio::spawn(async move {
+                allow_client_peer.notified().await;
+                client.prewarm_sequential(&mut ctx_p, 1, 0).await
+            });
+            let poisoner = tokio::spawn(async move {
+                while qs1_mutex.try_lock().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+                server_poison.poison();
+                allow_client.notify_one();
+            });
+
+            let err = server
+                .prewarm_sequential(&mut ctx_v, 1, 0)
+                .await
+                .unwrap_err();
+            poisoner.await?;
+            peer.await??;
+            assert!(err.to_string().contains("poisoned"), "got: {err}");
+            assert!(server.is_poisoned());
+            assert!(
+                server.qs1_receiver.inner.try_lock().unwrap().available() >= 1,
+                "control check: inner server qs1 flush completed before post-flush poison recheck"
+            );
+            wire.close().await;
+        }
+
         Ok(())
     }
 }

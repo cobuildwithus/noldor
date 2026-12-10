@@ -43,6 +43,65 @@ pub(crate) fn zeroize_block(b: &mut Block) {
     b.as_mut().zeroize();
 }
 
+/// Drop guard that runs `T`'s destructor and then overwrites every byte of its inline
+/// `MaybeUninit<T>` storage with volatile zero writes.
+///
+/// Used for secret-bearing inline types whose pinned upstream crates do not enable
+/// `ZeroizeOnDrop` (e.g., `blake3::Hasher`, `blake3::OutputReader`, `blake3::Hash`,
+/// and `aes_gcm::AesGcm`'s internal `GHash`/`Polyval` subkey).
+pub(crate) struct ZeroizeRawGuard<T>(std::mem::MaybeUninit<T>);
+
+impl<T> ZeroizeRawGuard<T> {
+    #[inline]
+    pub(crate) fn new(val: T) -> Self {
+        Self(std::mem::MaybeUninit::new(val))
+    }
+}
+
+impl<T> std::ops::Deref for ZeroizeRawGuard<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        // SAFETY: `self.0` is always initialized in `Self::new` and only dropped in `Drop::drop`.
+        unsafe { self.0.assume_init_ref() }
+    }
+}
+
+impl<T> std::ops::DerefMut for ZeroizeRawGuard<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: `self.0` is always initialized in `Self::new` and only dropped in `Drop::drop`.
+        unsafe { self.0.assume_init_mut() }
+    }
+}
+
+impl<T> Drop for ZeroizeRawGuard<T> {
+    fn drop(&mut self) {
+        // SAFETY: Run `T`'s destructor while validly initialized, then scrub every byte of
+        // the now-uninitialized `MaybeUninit<T>` storage with volatile zero writes.
+        unsafe {
+            self.0.assume_init_drop();
+            let base = std::ptr::addr_of_mut!(self.0).cast::<u8>();
+            let len = std::mem::size_of::<T>();
+            let mut offset = 0usize;
+            if std::mem::align_of::<T>() >= std::mem::align_of::<usize>() {
+                let word_ptr = base.cast::<usize>();
+                let words = len / std::mem::size_of::<usize>();
+                for w in 0..words {
+                    std::ptr::write_volatile(word_ptr.add(w), 0usize);
+                }
+                offset = words * std::mem::size_of::<usize>();
+            }
+            while offset < len {
+                std::ptr::write_volatile(base.add(offset), 0u8);
+                offset += 1;
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[inline]
 fn ct_block_eq(a: Block, b: Block) -> bool {
     bool::from(a.to_bytes().ct_eq(&b.to_bytes()))
@@ -101,8 +160,12 @@ pub fn macs_to_ghash_vole(macs: &[Mac]) -> Block {
     );
     // `Array<U8, 16>` stores bytes 0..16 with each byte's bits in Lsb0 order (bit 0..7).
     // GHASH bit `k = 8*q + r` corresponds to byte `q`, bit `(7 - r)` = index `8*q + (7 - r) = k ^ 7`.
-    let permuted: [Block; 128] = std::array::from_fn(|k| *macs[k ^ 7].as_block());
-    Block::inn_prdt_red(&permuted, &Block::MONOMIAL)
+    let mut permuted: [Block; 128] = std::array::from_fn(|k| *macs[k ^ 7].as_block());
+    let result = Block::inn_prdt_red(&permuted, &Block::MONOMIAL);
+    for blk in &mut permuted {
+        zeroize_block(blk);
+    }
+    result
 }
 
 /// Packs 128 per-bit `mpz_zk` Keys for an `Array<U8, 16>` into a single $\mathbb{F}_{2^{128}}$
@@ -120,8 +183,12 @@ pub fn keys_to_ghash_vole(keys: &[Key]) -> Block {
         "keys_to_ghash_vole requires exactly 128 keys, got {}",
         keys.len()
     );
-    let permuted: [Block; 128] = std::array::from_fn(|k| *keys[k ^ 7].as_block());
-    Block::inn_prdt_red(&permuted, &Block::MONOMIAL)
+    let mut permuted: [Block; 128] = std::array::from_fn(|k| *keys[k ^ 7].as_block());
+    let result = Block::inn_prdt_red(&permuted, &Block::MONOMIAL);
+    for blk in &mut permuted {
+        zeroize_block(blk);
+    }
+    result
 }
 
 /// Packs 128 RCOT sender keys into a single extension-field VOLE key in $\mathbb{F}_{2^{128}}$.
@@ -148,16 +215,33 @@ pub fn pack_rcot_block_receiver(choices: &[bool; 128], msgs: &[Block; 128]) -> (
 // ============================================================================
 
 /// Prover's share of an IT-MAC authenticated $\mathbb{F}_{2^{128}}$ element (`mac == key ^ val * delta`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct AuthElemProver {
     pub val: Block,
     pub mac: Block,
 }
 
+impl std::fmt::Debug for AuthElemProver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthElemProver")
+            .field("val", &"<redacted>")
+            .field("mac", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Verifier's share of an IT-MAC authenticated $\mathbb{F}_{2^{128}}$ element (`mac == key ^ val * delta`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct AuthElemVerifier {
     pub key: Block,
+}
+
+impl std::fmt::Debug for AuthElemVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthElemVerifier")
+            .field("key", &"<redacted>")
+            .finish()
+    }
 }
 
 /// 32-byte degree-2 QuickSilver proof over $\mathbb{F}_{2^{128}}$ proving an arbitrary batch
@@ -537,17 +621,18 @@ impl Drop for MascotProverState {
 
 /// Tweakable correlation-robust hash built from BLAKE3 with explicit domain & tweak separation.
 #[inline]
-fn tcr_hash(sid: &[u8; 32], t: u32, j: u8, i: u8, is_mac: u8, x: Block) -> Block {
-    let mut hasher = Hasher::new();
+fn tcr_hash(sid: &[u8; 32], t: u32, j: u8, i: u8, is_mac: u8, mut x: Block) -> Block {
+    let mut hasher = ZeroizeRawGuard::new(Hasher::new());
     hasher.update(MASCOT_TCR_DOMAIN);
     hasher.update(sid);
     hasher.update(&t.to_le_bytes());
     hasher.update(&[j, i, is_mac]);
     hasher.update(x.as_bytes());
-    let digest = hasher.finalize();
-    let mut out = [0u8; 16];
+    zeroize_block(&mut x);
+    let digest = ZeroizeRawGuard::new(hasher.finalize());
+    let mut out = Zeroizing::new([0u8; 16]);
     out.copy_from_slice(&digest.as_bytes()[..16]);
-    Block::new(out)
+    Block::new(*out)
 }
 
 /// Expands `(r_seed, ole_nonce, effective_sid)` into `k * MASCOT_TAU` non-zero
@@ -2169,5 +2254,62 @@ mod tests {
                 assert_eq!(((val_bytes[i / 8] >> (i % 8)) & 1) != 0, c);
             }
         }
+    }
+
+    #[test]
+    fn test_auth_elem_debug_redacts_secrets() {
+        let val = Block::new([0xde; 16]);
+        let mac = Block::new([0xad; 16]);
+        let key = Block::new([0xbe; 16]);
+
+        let prover = AuthElemProver { val, mac };
+        let verifier = AuthElemVerifier { key };
+
+        let dbg_p = format!("{prover:?}");
+        assert!(dbg_p.contains("AuthElemProver"));
+        assert!(dbg_p.contains("<redacted>"));
+        assert!(!dbg_p.contains(&format!("{val:?}")));
+        assert!(!dbg_p.contains(&format!("{mac:?}")));
+        assert!(!dbg_p.contains("222")); // 0xde decimal
+        assert!(!dbg_p.contains("173")); // 0xad decimal
+        assert!(!dbg_p.contains("dead"));
+
+        let dbg_v = format!("{verifier:?}");
+        assert!(dbg_v.contains("AuthElemVerifier"));
+        assert!(dbg_v.contains("<redacted>"));
+        assert!(!dbg_v.contains(&format!("{key:?}")));
+        assert!(!dbg_v.contains("190")); // 0xbe decimal
+        assert!(!dbg_v.contains("bebe"));
+    }
+
+    #[test]
+    fn test_zeroize_raw_guard_scrubs_inline_bytes_and_tcr_hash_matches_blake3() {
+        // 1. Verify ZeroizeRawGuard::drop overwrites every byte of its inline storage.
+        let mut slot = std::mem::MaybeUninit::new(ZeroizeRawGuard::new([0xA5u8; 64]));
+        assert_eq!(&**unsafe { slot.assume_init_ref() }, &[0xA5u8; 64]);
+        unsafe {
+            std::ptr::drop_in_place(slot.as_mut_ptr());
+            let raw = std::slice::from_raw_parts(
+                slot.as_ptr().cast::<u8>(),
+                std::mem::size_of::<ZeroizeRawGuard<[u8; 64]>>(),
+            );
+            assert!(
+                raw.iter().all(|&b| b == 0),
+                "ZeroizeRawGuard::drop must scrub all inline bytes"
+            );
+        }
+
+        // 2. Verify guarded tcr_hash produces the exact reference BLAKE3 digest prefix.
+        let sid = [0x33u8; 32];
+        let x = Block::new([0x7Au8; 16]);
+        let got = tcr_hash(&sid, 7, 2, 19, 1, x);
+        let mut ref_h = Hasher::new();
+        ref_h.update(MASCOT_TCR_DOMAIN);
+        ref_h.update(&sid);
+        ref_h.update(&7u32.to_le_bytes());
+        ref_h.update(&[2u8, 19, 1]);
+        ref_h.update(x.as_bytes());
+        let expected: [u8; 16] = ref_h.finalize().as_bytes()[..16].try_into().unwrap();
+        assert_eq!(got.to_bytes(), expected);
     }
 }

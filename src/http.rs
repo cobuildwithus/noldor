@@ -3,16 +3,22 @@
 //! incremental live-streaming HTTP/1.1 response tracker, receipt summaries, and leak scanning.
 
 use std::{
+    collections::{HashSet, VecDeque},
     fmt,
     io::{self, Read as _},
+    net::Ipv6Addr,
     sync::OnceLock,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    time::timeout,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::types::{BodyPayload, Record0Layout, SecretSpan};
@@ -29,8 +35,36 @@ const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
 /// Upper bound on HTTP request/response body size (64 MiB).
 const MAX_BODY_BYTES: usize = 64 << 20;
 
+/// Maximum cumulative wire bytes (chunk framing, extensions, data, CRLFs, and trailers) accepted
+/// while reading a chunked HTTP request body (`MAX_BODY_BYTES + 16 MiB`).
+const MAX_CHUNKED_WIRE_BYTES: usize = MAX_BODY_BYTES + 16 * 1024 * 1024;
+
+/// Maximum cumulative raw wire bytes accepted for one HTTP response (interim + final headers plus
+/// body / chunk framing overhead), kept separate from `MAX_BODY_BYTES` so a valid response whose
+/// `Content-Length == MAX_BODY_BYTES` is not rejected once its header bytes are included.
+const MAX_RESPONSE_WIRE_BYTES: usize =
+    MAX_CHUNKED_WIRE_BYTES + (MAX_INTERIM_RESPONSES as usize + 1) * MAX_RESPONSE_HEADER_BYTES;
+
+/// Minimum credential/password slice length tracked by secret leak scanning.
+const MIN_SECRET_SLICE_LEN: usize = 6;
+
+/// Maximum number of non-terminal chunks accepted in a chunked HTTP request body.
+const MAX_HTTP_CHUNKS: usize = 262_144;
+
 /// Upper bound on decompressed gzip/zstd payload size for receipt summary parsing (64 MiB).
 const MAX_DECOMPRESSED_BYTES: usize = 64 << 20;
+
+/// Maximum number of SSE events inspected when building a response receipt summary.
+const MAX_SUMMARY_EVENTS: usize = 16_384;
+
+/// Maximum number of derived secret candidate needles retained per secret header value.
+const MAX_SECRET_CANDIDATES: usize = 256;
+
+/// Maximum total raw candidate bytes accumulated per secret header value (64 KiB).
+const MAX_SECRET_CANDIDATE_TOTAL_BYTES: usize = 64 * 1024;
+
+/// Maximum total encoded needle bytes (raw + hex + base64 + URL + JSON) per secret (256 KiB).
+const MAX_ENCODED_CANDIDATE_BYTES: usize = 256 * 1024;
 
 /// Maximum zstd decoder window log (`2^25 = 32 MiB`) to prevent window-memory OOM bombs.
 const ZSTD_WINDOW_LOG_MAX: u32 = 25;
@@ -46,6 +80,14 @@ const MAX_TRAILER_BYTES: usize = 16 * 1024;
 
 /// Maximum number of interim `1xx` HTTP responses before a final response.
 const MAX_INTERIM_RESPONSES: u8 = 8;
+
+/// Maximum number of distinct credential header entries accumulated across interim `1xx`
+/// response blocks and chunked trailers on one [`HttpResponseStreamTracker`].
+const MAX_ACCUMULATED_RESPONSE_SECRETS: usize = 64;
+
+/// Maximum aggregate value bytes accumulated across interim `1xx` response blocks and chunked
+/// trailers on one [`HttpResponseStreamTracker`] (64 KiB).
+const MAX_ACCUMULATED_RESPONSE_SECRET_BYTES: usize = 64 * 1024;
 
 /// Maximum number of stacked non-identity `Content-Encoding` decompression layers.
 const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
@@ -120,6 +162,7 @@ pub fn is_secret_request_header(name: &str) -> bool {
         norm.as_str(),
         "authorization"
             | "proxy-authorization"
+            | "dpop"
             | "x-api-key"
             | "x-goog-api-key"
             | "x-goog-user-project"
@@ -178,67 +221,103 @@ pub fn is_secret_request_header(name: &str) -> bool {
     norm.contains("token") && !norm.contains("ratelimit")
 }
 
-/// Returns `true` for masked request headers whose values are either low-entropy SDK runtime
-/// metadata (`x-stainless-*`) or non-credential tracking/session IDs that provider CLIs
-/// legitimately mirror inside JSON request bodies (such as Codex's `prompt_cache_key` or
-/// `client_metadata["x-codex-turn-metadata"]`, which `PiiGuard` replaces with random per-run IDs).
+/// Returns `true` for masked request headers whose values are either explicitly allowlisted
+/// low-entropy Stainless SDK telemetry headers or non-credential tracking/session IDs that
+/// provider CLIs legitimately mirror inside JSON request bodies (such as Codex's
+/// `prompt_cache_key` or `client_metadata["x-codex-turn-metadata"]`, which `PiiGuard` replaces
+/// with random per-run IDs).
 ///
 /// These headers remain ZK-masked in `Record0Layout` (and scanned against `record0_masked`),
 /// while body/receipt credential leak scanners exclude them to prevent false positives against
-/// scrubbed ephemeral IDs or SDK version strings.
+/// scrubbed ephemeral IDs or SDK version strings. Credential-named headers such as
+/// `x-stainless-auth` or `x-stainless-token` are NEVER excluded.
 pub fn is_body_mirrored_or_low_entropy_masked_header(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    n.starts_with("x-stainless-")
-        || matches!(
-            n.as_str(),
-            "x-codex-turn-metadata"
-                | "x-codex-installation-id"
-                | "x-installation-id"
-                | "x-codex-window-id"
-                | "x-codex-thread-id"
-                | "thread-id"
-                | "session_id"
-                | "session-id"
-                | "x-codex-session-id"
-                | "x-claude-code-session-id"
-                | "conversation_id"
-                | "conversation-id"
-                | "x-conversation-id"
-                | "x-client-request-id"
-                | "x-request-id"
-                | "oai-device-id"
-                | "x-device-id"
-                | "device-id"
-                | "x-machine-id"
-                | "x-trace-id"
-                | "x-user-id"
-                | "x-goog-request-params"
-        )
+    let norm = name.to_ascii_lowercase().replace('_', "-");
+    matches!(
+        norm.as_str(),
+        "x-stainless-lang"
+            | "x-stainless-package-version"
+            | "x-stainless-os"
+            | "x-stainless-arch"
+            | "x-stainless-runtime"
+            | "x-stainless-runtime-version"
+            | "x-stainless-retry-count"
+            | "x-stainless-timeout"
+            | "x-stainless-helper-method"
+            | "x-stainless-async"
+            | "x-stainless-read-timeout"
+            | "x-stainless-raw-response"
+            | "x-codex-turn-metadata"
+            | "x-codex-installation-id"
+            | "x-installation-id"
+            | "x-codex-window-id"
+            | "x-codex-thread-id"
+            | "thread-id"
+            | "session-id"
+            | "x-codex-session-id"
+            | "x-claude-code-session-id"
+            | "conversation-id"
+            | "x-conversation-id"
+            | "x-client-request-id"
+            | "x-request-id"
+            | "oai-device-id"
+            | "x-device-id"
+            | "device-id"
+            | "x-machine-id"
+            | "x-trace-id"
+            | "x-user-id"
+            | "x-goog-request-params"
+    )
+}
+
+/// Shared normalized predicate for credential / identity-bearing response header names
+/// (expecting lowercased ASCII with `_` normalized to `-`).
+///
+/// Shared between [`is_secret_response_header`] (redaction) and
+/// [`extract_secret_response_header_values`] (post-turn receipt leak scanning) so every
+/// credential/auth/token/cookie/session/key/secret family is BOTH redacted AND scanned.
+fn is_credential_response_header_name(norm: &str) -> bool {
+    if matches!(
+        norm,
+        "authorization"
+            | "proxy-authorization"
+            | "dpop"
+            | "x-api-key"
+            | "api-key"
+            | "apikey"
+            | "x-goog-api-key"
+            | "x-goog-user-project"
+            | "cookie"
+            | "set-cookie"
+            | "openai-organization"
+            | "openai-project"
+            | "anthropic-organization-id"
+            | "anthropic-workspace-id"
+            | "chatgpt-account-id"
+            | "x-codex-turn-state"
+            | "sec-websocket-protocol"
+    ) {
+        return true;
+    }
+    if ALWAYS_SECRET_HEADER_SUBSTRINGS
+        .iter()
+        .any(|k| norm.contains(k))
+    {
+        return true;
+    }
+    norm.contains("token") && !norm.contains("ratelimit") && !norm.contains("rate-limit")
 }
 
 /// Secret response header names redacted when building shareable/saved receipts.
 pub fn is_secret_response_header(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    let norm = n.replace('_', "-");
+    let norm = name.to_ascii_lowercase().replace('_', "-");
+    if is_credential_response_header_name(&norm) {
+        return true;
+    }
     if matches!(
         norm.as_str(),
-        "set-cookie"
-            | "cookie"
-            | "authorization"
-            | "proxy-authorization"
-            | "x-api-key"
-            | "x-goog-api-key"
-            | "x-goog-user-project"
-            | "api-key"
-            | "apikey"
-            | "chatgpt-account-id"
-            | "anthropic-organization-id"
-            | "anthropic-workspace-id"
-            | "openai-organization"
-            | "openai-project"
-            | "cf-ray"
+        "cf-ray"
             | "location"
-            | "x-codex-turn-state"
             | "x-codex-plan-type"
             | "x-codex-credits"
             | "x-oai-request-id"
@@ -249,7 +328,6 @@ pub fn is_secret_response_header(name: &str) -> bool {
             | "x-models-etag"
             | "report-to"
             | "nel"
-            | "sec-websocket-protocol"
             | "x-forwarded-for"
             | "cf-connecting-ip"
             | "true-client-ip"
@@ -268,47 +346,96 @@ pub fn is_secret_response_header(name: &str) -> bool {
     if norm.starts_with("x-codex-") {
         return true;
     }
-    if ALWAYS_SECRET_HEADER_SUBSTRINGS
-        .iter()
-        .any(|k| norm.contains(k))
-    {
-        return true;
-    }
-    norm.contains("token") || norm.contains("ratelimit") || norm.contains("rate-limit")
+    norm.contains("ratelimit") || norm.contains("rate-limit")
 }
 
-/// Extracts raw values of auth/identity response headers so post-turn secret-leak scanning
-/// can verify none of them leaked into shareable receipts or metadata.
-pub fn extract_secret_response_header_values(headers: &[(String, String)]) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    for (k, v) in headers {
-        let lower = k.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "set-cookie"
-                | "anthropic-organization-id"
-                | "anthropic-workspace-id"
-                | "openai-organization"
-                | "openai-project"
-                | "x-codex-turn-state"
-                | "authorization"
-                | "sec-websocket-protocol"
-        ) {
-            let trimmed = trim_http_ows(v);
-            if !trimmed.is_empty() {
-                let bytes = trimmed.as_bytes().to_vec();
-                if !out.contains(&bytes) {
-                    out.push(bytes);
-                }
+/// Computes a collision-resistant length-prefixed SHA-256 deduplication key for a
+/// `(normalized_header_name, trimmed_raw_value_bytes)` credential pair without storing raw
+/// secret copies in a hash table.
+pub(crate) fn secret_header_dedup_digest(norm_name: &str, trimmed_val: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update((norm_name.len() as u64).to_le_bytes());
+    h.update(norm_name.as_bytes());
+    h.update((trimmed_val.len() as u64).to_le_bytes());
+    h.update(trimmed_val);
+    h.finalize().into()
+}
+
+fn secret_value_dedup_digest(val: &[u8]) -> [u8; 32] {
+    Sha256::digest(val).into()
+}
+
+/// Extracts typed `(normalized_header_name, trimmed_raw_value_bytes)` pairs for auth/identity
+/// response headers directly from raw HTTP header value bytes (BEFORE any lossy UTF-8 string
+/// conversion), preserving exact wire bytes including RFC 9110 `obs-text` (`0x80..=0xFF`).
+pub fn extract_secret_response_headers_raw<'a>(
+    headers: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+) -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    for (k, raw_v) in headers {
+        let norm = k.to_ascii_lowercase().replace('_', "-");
+        if is_credential_response_header_name(&norm) {
+            let trimmed = trim_ascii_ows_bytes(raw_v);
+            if !trimmed.is_empty() && seen.insert(secret_header_dedup_digest(&norm, trimmed)) {
+                out.push((norm, trimmed.to_vec()));
             }
         }
     }
     out
 }
 
+/// Extracts typed `(normalized_header_name, trimmed_value_bytes)` pairs for auth/identity
+/// response headers (preserving `"set-cookie"` vs `"cookie"` vs `"authorization"` vs generic
+/// header context) so post-turn secret-leak scanning can parse `Set-Cookie` attributes separately
+/// from request `Cookie` pairs and `Authorization: Basic` credentials.
+pub fn extract_secret_response_headers(headers: &[(String, String)]) -> Vec<(String, Vec<u8>)> {
+    extract_secret_response_headers_raw(headers.iter().map(|(k, v)| (k.as_str(), v.as_bytes())))
+}
+
+/// Extracts raw values of auth/identity response headers so post-turn secret-leak scanning
+/// can verify none of them leaked into shareable receipts or metadata.
+pub fn extract_secret_response_header_values(headers: &[(String, String)]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    for (_, bytes) in extract_secret_response_headers(headers) {
+        if seen.insert(secret_value_dedup_digest(&bytes)) {
+            out.push(bytes);
+        }
+    }
+    out
+}
+
+/// Extracts typed response credential entries (`(normalized_header_name, value_bytes)`) with
+/// explicit `Set-Cookie` vs non-cookie header awareness, suitable for building
+/// [`TypedSecretSlice`] inputs to [`scan_for_typed_secret_leaks`].
+pub fn response_credential_values(headers: &[(String, String)]) -> Vec<(String, Vec<u8>)> {
+    extract_secret_response_headers(headers)
+}
+
 // ============================================================================
 // 2. Unmodified header-order splitting & strict Verifier Record 0 validation
 // ============================================================================
+
+/// Secret byte slice annotated with its normalized HTTP header name (or `""` when untyped),
+/// preserving request `Cookie` vs response `Set-Cookie` vs `Authorization` scheme context
+/// through secret-leak candidate extraction.
+///
+/// Implements redacted [`fmt::Debug`] (never prints `value` bytes).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TypedSecretSlice<'a> {
+    pub header_name: &'a str,
+    pub value: &'a [u8],
+}
+
+impl fmt::Debug for TypedSecretSlice<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TypedSecretSlice")
+            .field("header_name", &self.header_name)
+            .field("value", &format_args!("<REDACTED {} B>", self.value.len()))
+            .finish()
+    }
+}
 
 /// Parsed and split HTTP/1.1 request ready for Record 0 secret-span attestation + body records.
 ///
@@ -322,6 +449,10 @@ pub struct SplitRequest {
     pub host: String,
     pub record0_layout: Record0Layout,
     pub secret_bytes: Vec<u8>,
+    /// Per-span full header value (preserving public `Authorization` scheme prefixes like
+    /// `"Basic "` / `"Bearer "` that remained in `record0_layout.masked_inner_plaintext`),
+    /// stored ONLY for spans with a non-empty public prefix and automatically zeroized on drop.
+    pub(crate) secret_span_full_values: Vec<Option<Zeroizing<Vec<u8>>>>,
     pub secret_header_names: Vec<String>,
     pub body: Vec<u8>,
     pub content_encoding: Option<String>,
@@ -347,6 +478,7 @@ impl SplitRequest {
         }
         out
     }
+
     /// Returns secret slices strictly for high-value credential/auth headers (excluding
     /// low-entropy `x-stainless-*` metadata and body-mirrored tracking IDs), suitable for
     /// scanning request/response bodies and receipts without false positives.
@@ -363,6 +495,66 @@ impl SplitRequest {
             }
             if !is_body_mirrored_or_low_entropy_masked_header(&span.header_name) {
                 out.push(&self.secret_bytes[off..end]);
+            }
+            off = end;
+        }
+        out
+    }
+
+    /// Returns all secret slices annotated with their normalized header name and full
+    /// `Authorization` scheme prefix (`Basic ` / `Bearer `) when split into Record 0 public bytes.
+    pub fn typed_secret_slices(&self) -> Vec<TypedSecretSlice<'_>> {
+        let mut out = Vec::with_capacity(self.record0_layout.secret_spans.len());
+        let mut off = 0usize;
+        for (idx, span) in self.record0_layout.secret_spans.iter().enumerate() {
+            let n = span.end.saturating_sub(span.start);
+            let Some(end) = off.checked_add(n) else {
+                break;
+            };
+            if end > self.secret_bytes.len() {
+                break;
+            }
+            let value = self
+                .secret_span_full_values
+                .get(idx)
+                .and_then(|opt| opt.as_deref())
+                .map(Vec::as_slice)
+                .unwrap_or(&self.secret_bytes[off..end]);
+            out.push(TypedSecretSlice {
+                header_name: span.header_name.as_str(),
+                value,
+            });
+            off = end;
+        }
+        out
+    }
+
+    /// Returns typed secret slices strictly for high-value credential/auth headers (excluding
+    /// low-entropy `x-stainless-*` metadata and body-mirrored tracking IDs), preserving header
+    /// names (`cookie`, `authorization`, etc.) and `Authorization` scheme prefixes (`Basic ` /
+    /// `Bearer `) for accurate RFC 7617 / RFC 6265 leak scanning.
+    pub fn credential_typed_secret_slices(&self) -> Vec<TypedSecretSlice<'_>> {
+        let mut out = Vec::with_capacity(self.record0_layout.secret_spans.len());
+        let mut off = 0usize;
+        for (idx, span) in self.record0_layout.secret_spans.iter().enumerate() {
+            let n = span.end.saturating_sub(span.start);
+            let Some(end) = off.checked_add(n) else {
+                break;
+            };
+            if end > self.secret_bytes.len() {
+                break;
+            }
+            if !is_body_mirrored_or_low_entropy_masked_header(&span.header_name) {
+                let value = self
+                    .secret_span_full_values
+                    .get(idx)
+                    .and_then(|opt| opt.as_deref())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&self.secret_bytes[off..end]);
+                out.push(TypedSecretSlice {
+                    header_name: span.header_name.as_str(),
+                    value,
+                });
             }
             off = end;
         }
@@ -418,7 +610,7 @@ fn find_sub(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 }
 
 /// RFC 9110 §5.6.2 `tchar` token byte predicate for HTTP header field names and tokens.
-fn is_http_tchar(b: u8) -> bool {
+pub(crate) fn is_http_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(
             b,
@@ -471,10 +663,10 @@ fn split_strict_crlf_lines(bytes: &[u8]) -> Result<Vec<(usize, usize)>> {
 /// Parses a strict RFC 9110 `Content-Length` value: non-empty ASCII digits ONLY (no `+`, `-`, spaces).
 fn parse_strict_content_length(val: &str) -> Result<usize> {
     if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-        bail!("invalid Content-Length (must be strict ASCII digits): {val:?}");
+        bail!("invalid Content-Length (must be strict ASCII digits)");
     }
     val.parse::<usize>()
-        .with_context(|| format!("Content-Length overflow: {val:?}"))
+        .map_err(|_| anyhow::anyhow!("Content-Length overflow"))
 }
 
 fn validate_request_method(method: &str) -> Result<()> {
@@ -482,35 +674,33 @@ fn validate_request_method(method: &str) -> Result<()> {
         method,
         "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
     ) {
-        bail!("disallowed HTTP request method: {method:?}");
+        bail!("disallowed HTTP request method");
     }
     Ok(())
 }
 
-fn validate_request_target(target: &str) -> Result<()> {
+pub(crate) fn validate_request_target(target: &str) -> Result<()> {
     if !target.starts_with('/') || !target.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-        bail!("invalid HTTP origin-form request target: {target:?}");
+        bail!("invalid HTTP origin-form request target");
     }
     if target.contains('#') {
-        bail!("HTTP origin-form request target must not contain '#': {target:?}");
+        bail!("HTTP origin-form request target must not contain '#'");
     }
     let path = target.split_once('?').map_or(target, |(p, _)| p);
     if path.contains("//") {
-        bail!("non-canonical HTTP request target path (duplicate '//'): {target:?}");
+        bail!("non-canonical HTTP request target path (duplicate '//')");
     }
     if path.contains('\\') {
-        bail!("non-canonical HTTP request target path (backslash): {target:?}");
+        bail!("non-canonical HTTP request target path (backslash)");
     }
     if path.contains(';') {
-        bail!("non-canonical HTTP request target path (path parameter ';'): {target:?}");
+        bail!("non-canonical HTTP request target path (path parameter ';')");
     }
     if path.split('/').any(|seg| seg == "." || seg == "..") {
-        bail!("non-canonical HTTP request target path (dot segment): {target:?}");
+        bail!("non-canonical HTTP request target path (dot segment)");
     }
     if path.contains('%') {
-        bail!(
-            "non-canonical HTTP request target path (percent-encoding in path is forbidden): {target:?}"
-        );
+        bail!("non-canonical HTTP request target path (percent-encoding in path is forbidden)");
     }
     Ok(())
 }
@@ -548,6 +738,10 @@ fn percent_decode_strict(s: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Exact (case-insensitive, after percent-decoding) query parameter names rejected because they
+/// carry OAuth authorization codes or PKCE verifiers (without false-positiving on e.g. `encode`).
+const SENSITIVE_QUERY_EXACT_KEYS: &[&str] = &["code", "code_verifier", "code-verifier"];
+
 const SENSITIVE_QUERY_KEY_SUBSTRINGS: &[&str] = &[
     "key",
     "token",
@@ -575,36 +769,488 @@ const SENSITIVE_QUERY_KEY_SUBSTRINGS: &[&str] = &[
     "jwt",
 ];
 
+/// High-confidence API key/token prefixes rejected in HTTP and WebSocket query keys/values
+/// (`[R10-HTTP-H2]`). Prefixes are split with `concat!` so source literals never trip secret
+/// scanners. Note `sk-ant-` covers `sk-ant-admin01-`, `sk-ant-api03-`, `sk-ant-oat01-`, and
+/// `sk-ant-ort01-`.
 const EMBEDDED_QUERY_SECRET_PREFIXES: &[&str] = &[
-    "sk-ant-",
-    "sk-proj-",
-    "sk_live_",
-    "AIza",
-    "ya29.",
-    "AKIA",
-    "ghp_",
-    "github_pat_",
+    // Anthropic API keys & OAuth tokens
+    concat!("sk-", "ant-"),
+    // OpenAI API keys (project, service-account, admin, organization)
+    concat!("sk-", "proj-"),
+    concat!("sk-", "svcacct-"),
+    concat!("sk-", "admin-"),
+    concat!("sk-", "org-"),
+    // Stripe live / restricted / webhook keys
+    concat!("sk_", "live_"),
+    concat!("rk_", "live_"),
+    concat!("wh", "sec_"),
+    // Google / GCP API keys & OAuth tokens
+    concat!("AI", "za"),
+    concat!("ya", "29."),
+    concat!("GOC", "SPX-"),
+    // AWS long-lived access key IDs (`ASIA...` temporary STS keys are matched separately below
+    // so benign values such as `?region=ASIA` do not false-positive)
+    concat!("AK", "IA"),
+    // GitHub personal / OAuth / app / fine-grained tokens
+    concat!("gh", "p_"),
+    concat!("gh", "o_"),
+    concat!("gh", "u_"),
+    concat!("gh", "s_"),
+    concat!("gh", "r_"),
+    concat!("github_", "pat_"),
+    // Slack bot / user / app / refresh / session tokens
+    concat!("xox", "b-"),
+    concat!("xox", "p-"),
+    concat!("xox", "a-"),
+    concat!("xox", "r-"),
+    concat!("xox", "s-"),
+    concat!("xap", "p-"),
 ];
 
+/// Maximum decoded byte length of a candidate JWT protected header inspected by
+/// [`contains_embedded_jwt`] (2 KiB).
+const MAX_JWT_HEADER_DECODED_BYTES: usize = 2048;
+
+/// Maximum Base64URL-encoded byte length corresponding to [`MAX_JWT_HEADER_DECODED_BYTES`]
+/// (`ceil(2048 / 3) * 4 = 2732`).
+const MAX_JWT_HEADER_ENCODED_BYTES: usize = MAX_JWT_HEADER_DECODED_BYTES.div_ceil(3) * 4;
+
+/// Maximum number of delimiter-prefixed plausible JOSE suffixes inspected per dotted segment
+/// before failing closed (`[R10-HTTP-M7]`).
+const MAX_JOSE_SUFFIX_INSPECTIONS: usize = 8;
+
+/// Recognized RFC 7515 / RFC 7516 / RFC 7519 JOSE header parameter names used to structurally
+/// identify a Base64URL-encoded JSON protected header object without false positives on ordinary
+/// dotted tokens.
+const RECOGNIZED_JOSE_HEADER_KEYS: &[&str] = &[
+    "alg",
+    "typ",
+    "kid",
+    "enc",
+    "jwk",
+    "jku",
+    "x5u",
+    "x5c",
+    "x5t",
+    "x5t#S256",
+    "cty",
+    "crit",
+    "zip",
+];
+
+fn is_jwt_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'=')
+}
+
+fn is_plausible_b64url_json_object_start(slice: &[u8]) -> bool {
+    if slice.len() < 4 {
+        return false;
+    }
+    match (slice[0], slice[1]) {
+        // `{` (0x7B = 011110_11): 1st sextet 30 ('e'), 2nd sextet 48..=63.
+        (b'e', b'w'..=b'z' | b'0'..=b'9' | b'-' | b'_') => true,
+        // ' ' (0x20 = 001000_00): 1st sextet 8 ('I'), 2nd sextet 0..=15.
+        (b'I', b'A'..=b'P') => true,
+        // '\t' (0x09) or '\n' (0x0A): 1st sextet 2 ('C'), 2nd sextet 16..=47.
+        (b'C', b'Q'..=b'Z' | b'a'..=b'v') => true,
+        // '\r' (0x0D): 1st sextet 3 ('D'), 2nd sextet 16..=31.
+        (b'D', b'Q'..=b'Z' | b'a'..=b'f') => true,
+        // UTF-8 BOM 0xEF 0xBB 0xBF -> "77u_".
+        (b'7', b'7') => slice.starts_with(b"77u_"),
+        _ => false,
+    }
+}
+
+enum Base64UrlDecodeOutcome {
+    Decoded(Zeroizing<Vec<u8>>),
+    OverBudget,
+    Invalid,
+}
+
+fn decode_b64url_sextet(b: u8) -> Option<u32> {
+    match b {
+        b'A'..=b'Z' => Some((b - b'A') as u32),
+        b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+        b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+/// Returns `true` iff `input` is a syntactically valid RFC 4648 §5 Base64URL segment (optional
+/// canonical trailing `=` / `==` padding, no interior `=`, non-empty decoded payload).
+fn is_valid_b64url_segment(input: &[u8], min_len: usize) -> bool {
+    if input.len() < min_len {
+        return false;
+    }
+    let no_pad = if let Some(stripped) = input.strip_suffix(b"==") {
+        if input.len() % 4 != 0 {
+            return false;
+        }
+        stripped
+    } else if let Some(stripped) = input.strip_suffix(b"=") {
+        if input.len() % 4 != 0 {
+            return false;
+        }
+        stripped
+    } else {
+        input
+    };
+    if no_pad.len() < 2 || no_pad.len() % 4 == 1 {
+        return false;
+    }
+    no_pad
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Strictly decodes RFC 4648 §5 Base64URL bytes (with optional trailing `=` / `==` padding)
+/// up to `max_decoded_bytes` decoded bytes, distinguishing syntactically valid over-budget inputs
+/// from invalid Base64URL so callers can fail closed (`[R10-HTTP-M7]`).
+fn base64url_decode_bounded(input: &[u8], max_decoded_bytes: usize) -> Base64UrlDecodeOutcome {
+    if input.len() < 4 {
+        return Base64UrlDecodeOutcome::Invalid;
+    }
+    let no_pad = if let Some(stripped) = input.strip_suffix(b"==") {
+        if input.len() % 4 != 0 {
+            return Base64UrlDecodeOutcome::Invalid;
+        }
+        stripped
+    } else if let Some(stripped) = input.strip_suffix(b"=") {
+        if input.len() % 4 != 0 {
+            return Base64UrlDecodeOutcome::Invalid;
+        }
+        stripped
+    } else {
+        input
+    };
+    if no_pad.is_empty() || no_pad.len() % 4 == 1 {
+        return Base64UrlDecodeOutcome::Invalid;
+    }
+    let decoded_len = (no_pad.len() / 4) * 3
+        + match no_pad.len() % 4 {
+            0 => 0,
+            2 => 1,
+            3 => 2,
+            _ => unreachable!(),
+        };
+    if decoded_len == 0 {
+        return Base64UrlDecodeOutcome::Invalid;
+    }
+    if input.len() > MAX_JWT_HEADER_ENCODED_BYTES || decoded_len > max_decoded_bytes {
+        return if no_pad.iter().all(|&b| decode_b64url_sextet(b).is_some()) {
+            Base64UrlDecodeOutcome::OverBudget
+        } else {
+            Base64UrlDecodeOutcome::Invalid
+        };
+    }
+
+    let mut out = Zeroizing::new(Vec::with_capacity(decoded_len));
+    let mut i = 0usize;
+    while i + 4 <= no_pad.len() {
+        let (Some(a), Some(b), Some(c), Some(d)) = (
+            decode_b64url_sextet(no_pad[i]),
+            decode_b64url_sextet(no_pad[i + 1]),
+            decode_b64url_sextet(no_pad[i + 2]),
+            decode_b64url_sextet(no_pad[i + 3]),
+        ) else {
+            return Base64UrlDecodeOutcome::Invalid;
+        };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push((n >> 16) as u8);
+        out.push((n >> 8) as u8);
+        out.push(n as u8);
+        i += 4;
+    }
+    match no_pad.len() - i {
+        0 => {}
+        2 => {
+            let (Some(a), Some(b)) = (
+                decode_b64url_sextet(no_pad[i]),
+                decode_b64url_sextet(no_pad[i + 1]),
+            ) else {
+                return Base64UrlDecodeOutcome::Invalid;
+            };
+            let n = (a << 18) | (b << 12);
+            out.push((n >> 16) as u8);
+        }
+        3 => {
+            let (Some(a), Some(b), Some(c)) = (
+                decode_b64url_sextet(no_pad[i]),
+                decode_b64url_sextet(no_pad[i + 1]),
+                decode_b64url_sextet(no_pad[i + 2]),
+            ) else {
+                return Base64UrlDecodeOutcome::Invalid;
+            };
+            let n = (a << 18) | (b << 12) | (c << 6);
+            out.push((n >> 16) as u8);
+            out.push((n >> 8) as u8);
+        }
+        _ => unreachable!(),
+    }
+    Base64UrlDecodeOutcome::Decoded(out)
+}
+
+/// Checks the first 64 Base64URL chars (48 decoded bytes) of an over-budget candidate so
+/// oversized JSON-object JOSE headers (including BOM / leading-whitespace padded headers) fail
+/// closed without false-positiving on random long Base64URL tokens (`[R10-HTTP-M7]`).
+fn over_budget_prefix_looks_like_json_object(candidate: &[u8]) -> bool {
+    let prefix_len = candidate.len().min(64) & !3;
+    if prefix_len < 4 {
+        return false;
+    }
+    let Base64UrlDecodeOutcome::Decoded(decoded) =
+        base64url_decode_bounded(&candidate[..prefix_len], 48)
+    else {
+        return false;
+    };
+    let mut rest = decoded
+        .as_slice()
+        .strip_prefix(&[0xef, 0xbb, 0xbf])
+        .unwrap_or(decoded.as_slice());
+    while let Some((&b, tail)) = rest.split_first() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    // Entire 48-byte decoded prefix was BOM / JSON whitespace -> plausible padded JSON object.
+    let Some((&first, after_brace)) = rest.split_first() else {
+        return true;
+    };
+    if first != b'{' {
+        return false;
+    }
+    let mut after = after_brace;
+    while let Some((&b, tail)) = after.split_first() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            after = tail;
+        } else {
+            break;
+        }
+    }
+    // After `{` + optional JSON whitespace, valid JSON objects begin with `"` or `}` (or continue
+    // with whitespace past the 48-byte prefix).
+    after.is_empty() || matches!(after[0], b'"' | b'}')
+}
+
+fn is_jose_protected_header_b64url(candidate: &[u8]) -> bool {
+    if !is_plausible_b64url_json_object_start(candidate) {
+        return false;
+    }
+    match base64url_decode_bounded(candidate, MAX_JWT_HEADER_DECODED_BYTES) {
+        Base64UrlDecodeOutcome::Decoded(decoded) => {
+            let raw_decoded: &[u8] = decoded.as_slice();
+            let json_bytes = raw_decoded
+                .strip_prefix(&[0xef, 0xbb, 0xbf])
+                .unwrap_or(raw_decoded);
+            match serde_json::from_slice::<Value>(json_bytes) {
+                Ok(Value::Object(map)) => RECOGNIZED_JOSE_HEADER_KEYS
+                    .iter()
+                    .any(|key| map.contains_key(*key)),
+                Ok(_) => false,
+                Err(err) => {
+                    // [R11-HTTP-M4] Fail closed when a decoded JSON object exhausts `serde_json`'s
+                    // recursion/nesting limit within the 2 KiB decode budget rather than
+                    // classifying an uninspected deeply-nested JOSE header as non-sensitive.
+                    let starts_with_object = json_bytes
+                        .iter()
+                        .copied()
+                        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                        == Some(b'{');
+                    starts_with_object
+                        && err.is_syntax()
+                        && err.to_string().contains("recursion limit")
+                }
+            }
+        }
+        // [R10-HTTP-M7] Fail closed when a syntactically valid Base64URL candidate whose decoded
+        // prefix starts like a JSON object exceeds the 2 KiB structural decode budget.
+        Base64UrlDecodeOutcome::OverBudget => over_budget_prefix_looks_like_json_object(candidate),
+        Base64UrlDecodeOutcome::Invalid => false,
+    }
+}
+
+/// Structurally recognizes a Base64URL-encoded RFC 7515 / 7516 / 7519 JOSE protected header
+/// (direct or delimiter-prefixed with `_`, `-`, or `=`), failing closed whenever the 2 KiB
+/// decode budget or per-segment suffix inspection budget is exhausted on plausible JOSE inputs
+/// (`[R10-HTTP-M7]`).
+fn segment_carries_structural_jose_header(h_slice: &[u8]) -> bool {
+    if h_slice.len() < 4 {
+        return false;
+    }
+    if is_jose_protected_header_b64url(h_slice) {
+        return true;
+    }
+    // Skip any prefix positions before an interior `=` (since a Base64URL suffix cannot contain
+    // interior `=`), while still inspecting immediately after the last interior `=` (e.g. `k=ew...`).
+    let no_pad_end = if h_slice.ends_with(b"==") {
+        h_slice.len().saturating_sub(2)
+    } else if h_slice.ends_with(b"=") {
+        h_slice.len().saturating_sub(1)
+    } else {
+        h_slice.len()
+    };
+    let start_pos = h_slice[..no_pad_end]
+        .iter()
+        .rposition(|&b| b == b'=')
+        .unwrap_or(0);
+    let max_delim_pos = h_slice.len().saturating_sub(4);
+    let mut attempts = 0usize;
+    for pos in start_pos..max_delim_pos {
+        if matches!(h_slice[pos], b'_' | b'-' | b'=') {
+            let suffix = &h_slice[pos + 1..];
+            if is_plausible_b64url_json_object_start(suffix) {
+                if is_jose_protected_header_b64url(suffix) {
+                    return true;
+                }
+                attempts += 1;
+                if attempts >= MAX_JOSE_SUFFIX_INSPECTIONS {
+                    // [R10-HTTP-M7] Inspection budget exhausted on plausible JOSE candidates;
+                    // fail closed rather than classifying an uninspected candidate as safe.
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn segment_carries_jose_header(h_slice: &[u8]) -> bool {
+    if h_slice.len() < 4 {
+        return false;
+    }
+    // 1. Fast prefix/embedded `eyJ` heuristic leaving >= 4 bytes before the first dot.
+    if find_sub(&h_slice[..h_slice.len() - 1], b"eyJ", 0).is_some() {
+        return true;
+    }
+    // 2. Bounded structural RFC 7515/7516/7519 Base64URL JOSE JSON header recognition (catches
+    //    whitespace-padded, newline-formatted, BOM-prefixed, arbitrarily serialized, and
+    //    over-budget JOSE protected headers that do not start with `eyJ`).
+    segment_carries_structural_jose_header(h_slice)
+}
+
+/// Returns `true` iff `(h, p)` forms the header and payload segments of a structurally valid
+/// RFC 7519 §6 unsecured 3-segment JWT (`h.p.` with an empty 3rd signature segment): `p` is valid
+/// Base64URL and `h` structurally decodes to a JOSE protected header (or exhausts the bounded
+/// decode / recursion / suffix inspection limits). Shared by query screening and header leak
+/// claim extraction (`[R10-HTTP-M7 / R11-HTTP-M5]`).
+fn is_structural_unsecured_jwt_segments(h: &[u8], p: &[u8]) -> bool {
+    h.len() >= 4
+        && is_valid_b64url_segment(p, 2)
+        && segment_carries_structural_jose_header(h)
+}
+
+/// Detects an embedded compact JWT — signed 3-segment JWS (`hdr.payload.sig`), RFC 7519 §6
+/// unsecured 3-segment JWT (`hdr.payload.` with empty signature when `hdr` structurally decodes to
+/// a JOSE header object or exhausts JOSE inspection budget and `payload` is valid Base64URL), AND
+/// 5-segment compact JWE (`hdr.enc_key.iv.ct.tag`, RFC 7516 §§5.1, 7.1, including direct-encryption
+/// JWE `hdr..iv.ct.tag` and empty-plaintext AEAD JWE `hdr..iv..tag`) — across EVERY 3- and
+/// 5-segment sliding window of each dotted run in ONE strict `O(N)` forward pass over `s`.
 fn contains_embedded_jwt(s: &str) -> bool {
-    let mut rest = s;
-    while let Some(idx) = rest.find("eyJ") {
-        let candidate = &rest[idx..];
-        let token_len = candidate
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'='))
-            .count();
-        let token = &candidate[..token_len];
-        let mut parts = token.split('.');
-        if let (Some(h), Some(p), Some(sig), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-            && h.len() >= 4
-            && !p.is_empty()
-            && !sig.is_empty()
+    let bytes = s.as_bytes();
+    let is_jws_window = |h: (usize, usize), p: (usize, usize), sig: (usize, usize)| -> bool {
+        if p.0 >= p.1 || h.1 < h.0 + 4 {
+            return false;
+        }
+        if sig.0 < sig.1 {
+            segment_carries_jose_header(&bytes[h.0..h.1])
+        } else {
+            // [R10-HTTP-M7] RFC 7519 §6 unsecured JWT (`hdr.payload.` with empty 3rd segment):
+            // require valid Base64URL payload + structurally verified (or budget-overflow) JOSE
+            // header so truncated non-JSON strings like `eyJ1.p.` never false-positive.
+            is_structural_unsecured_jwt_segments(&bytes[h.0..h.1], &bytes[p.0..p.1])
+        }
+    };
+    let is_jwe_window = |h: (usize, usize),
+                         enc_key: (usize, usize),
+                         iv: (usize, usize),
+                         ct: (usize, usize),
+                         tag: (usize, usize)|
+     -> bool {
+        // When both `enc_key` and `iv` are non-empty, `is_jws_window(h, enc_key, iv)` already
+        // evaluated `h` two segments earlier; checking only the empty-`enc_key` (direct JWE,
+        // RFC 7516 §5.1) and empty-`iv` shapes guarantees each segment's JOSE header is checked
+        // at most once across the entire string while catching every compact JWE form.
+        let valid_jwe_shape = tag.0 < tag.1
+            && ((enc_key.0 == enc_key.1 && iv.0 < iv.1)
+                || (enc_key.0 < enc_key.1 && iv.0 == iv.1 && ct.0 < ct.1));
+        valid_jwe_shape && h.1 >= h.0 + 4 && segment_carries_jose_header(&bytes[h.0..h.1])
+    };
+    let check_windows = |prev4: Option<(usize, usize)>,
+                         prev3: Option<(usize, usize)>,
+                         prev2: Option<(usize, usize)>,
+                         prev1: Option<(usize, usize)>,
+                         curr: (usize, usize)|
+     -> bool {
+        if let (Some(h), Some(p)) = (prev2, prev1)
+            && is_jws_window(h, p, curr)
         {
             return true;
         }
-        rest = &candidate[3..];
+        if let (Some(h), Some(enc_key), Some(iv), Some(ct)) = (prev4, prev3, prev2, prev1)
+            && is_jwe_window(h, enc_key, iv, ct, curr)
+        {
+            return true;
+        }
+        false
+    };
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && !is_jwt_token_byte(bytes[i]) {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let mut seg_start = i;
+        let mut prev4: Option<(usize, usize)> = None;
+        let mut prev3: Option<(usize, usize)> = None;
+        let mut prev2: Option<(usize, usize)> = None;
+        let mut prev1: Option<(usize, usize)> = None;
+        while i < bytes.len() && is_jwt_token_byte(bytes[i]) {
+            if bytes[i] == b'.' {
+                let curr = (seg_start, i);
+                if check_windows(prev4, prev3, prev2, prev1, curr) {
+                    return true;
+                }
+                prev4 = prev3;
+                prev3 = prev2;
+                prev2 = prev1;
+                prev1 = Some(curr);
+                seg_start = i + 1;
+            }
+            i += 1;
+        }
+        let curr = (seg_start, i);
+        if check_windows(prev4, prev3, prev2, prev1, curr) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects AWS STS temporary access key IDs (`ASIA` followed by >= 8 uppercase ASCII alphanumerics)
+/// without false-positiving on benign region names such as `?region=ASIA` or `?tz=ASIA/Tokyo`.
+fn has_aws_temp_key_prefix(s: &str) -> bool {
+    let pfx = concat!("AS", "IA");
+    let bytes = s.as_bytes();
+    let mut off = 0usize;
+    while let Some(rel) = s[off..].find(pfx) {
+        let start = off + rel;
+        let tail_start = start + pfx.len();
+        if tail_start + 8 <= bytes.len()
+            && bytes[tail_start..tail_start + 8]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return true;
+        }
+        off = tail_start;
     }
     false
 }
@@ -613,6 +1259,8 @@ fn contains_embedded_query_secret(s: &str) -> bool {
     EMBEDDED_QUERY_SECRET_PREFIXES
         .iter()
         .any(|pfx| s.contains(pfx))
+        || has_aws_temp_key_prefix(s)
+        || !crate::sandbox::detect_embedded_secrets(s).is_empty()
         || contains_embedded_jwt(s)
 }
 
@@ -631,13 +1279,14 @@ pub(crate) fn check_no_sensitive_query_params(target: &str) -> Result<()> {
         let decoded_key_bytes = percent_decode_strict(raw_key)?;
         let decoded_key_orig = String::from_utf8_lossy(&decoded_key_bytes);
         let key = decoded_key_orig.to_ascii_lowercase();
-        if SENSITIVE_QUERY_KEY_SUBSTRINGS
-            .iter()
-            .any(|sub| key.contains(sub))
+        if SENSITIVE_QUERY_EXACT_KEYS.contains(&key.as_str())
+            || SENSITIVE_QUERY_KEY_SUBSTRINGS
+                .iter()
+                .any(|sub| key.contains(sub))
             || contains_embedded_query_secret(&decoded_key_orig)
         {
             bail!(
-                "sensitive query parameter {raw_key:?} in request target is rejected to prevent credential leaks; pass credentials via HTTP headers (e.g. Authorization or x-api-key) instead"
+                "sensitive query parameter in request target is rejected to prevent credential leaks; pass credentials via HTTP headers (e.g. Authorization or x-api-key) instead"
             );
         }
         if let Some(rv) = raw_val {
@@ -645,7 +1294,7 @@ pub(crate) fn check_no_sensitive_query_params(target: &str) -> Result<()> {
             let decoded_val = String::from_utf8_lossy(&decoded_val_bytes);
             if contains_embedded_query_secret(&decoded_val) {
                 bail!(
-                    "query parameter {raw_key:?} carries a credential/token value and is rejected to prevent credential leaks; pass credentials via HTTP headers (e.g. Authorization or x-api-key) instead"
+                    "sensitive query parameter value carries a credential/token and is rejected to prevent credential leaks; pass credentials via HTTP headers (e.g. Authorization or x-api-key) instead"
                 );
             }
         }
@@ -671,21 +1320,17 @@ fn validate_port_str(p: &str) -> Result<u16> {
 
 /// Strictly validates a `host[:port]` authority (DNS name, IPv4, or bracketed IPv6 literal)
 /// and returns `(host_part, optional_port_str)`.
-fn parse_host_port(s: &str) -> Result<(&str, Option<&str>)> {
+pub(crate) fn parse_host_port(s: &str) -> Result<(&str, Option<&str>)> {
     if s.is_empty() || s.len() > 255 {
-        bail!("invalid host length: {s:?}");
+        bail!("invalid host length");
     }
     if let Some(rest) = s.strip_prefix('[') {
         let Some(close) = rest.find(']') else {
-            bail!("unclosed IPv6 bracket in host: {s:?}");
+            bail!("unclosed IPv6 bracket in host");
         };
         let ipv6 = &rest[..close];
-        if ipv6.is_empty()
-            || !ipv6
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-        {
-            bail!("invalid IPv6 literal in host: {s:?}");
+        if ipv6.parse::<Ipv6Addr>().is_err() {
+            bail!("invalid IPv6 literal in host");
         }
         let after = &rest[close + 1..];
         let port = if after.is_empty() {
@@ -694,7 +1339,7 @@ fn parse_host_port(s: &str) -> Result<(&str, Option<&str>)> {
             validate_port_str(p)?;
             Some(p)
         } else {
-            bail!("invalid trailing characters after IPv6 host: {s:?}");
+            bail!("invalid trailing characters after IPv6 host");
         };
         Ok((&s[..=close + 1], port))
     } else {
@@ -713,7 +1358,7 @@ fn parse_host_port(s: &str) -> Result<(&str, Option<&str>)> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
         {
-            bail!("invalid host name: {s:?}");
+            bail!("invalid host name");
         }
         Ok((host, port))
     }
@@ -750,7 +1395,7 @@ fn parse_transfer_encoding_tokens(te_values: &[&str]) -> Result<Vec<String>> {
                 continue;
             }
             if !t.bytes().all(is_http_tchar) {
-                bail!("invalid Transfer-Encoding token: {t:?}");
+                bail!("invalid Transfer-Encoding token");
             }
             tokens.push(t.to_ascii_lowercase());
             saw_any = true;
@@ -762,11 +1407,94 @@ fn parse_transfer_encoding_tokens(te_values: &[&str]) -> Result<Vec<String>> {
     Ok(tokens)
 }
 
+/// Validates RFC 9112 §7.1.1 chunk extensions strictly:
+/// `*( BWS ";" BWS chunk-ext-name [ BWS "=" BWS ( token / quoted-string ) ] )`
+/// (ASCII-only `0x09 | 0x20..=0x7E`, no empty names, no unterminated quoted strings).
+fn validate_chunk_extensions(ext: &[u8]) -> Result<()> {
+    let skip_bws = |s: &[u8], i: &mut usize| {
+        while *i < s.len() && (s[*i] == b' ' || s[*i] == b'\t') {
+            *i += 1;
+        }
+    };
+
+    let mut i = 0usize;
+    while i < ext.len() {
+        if ext[i] != b';' {
+            bail!("malformed chunk extension (expected ';')");
+        }
+        i += 1;
+        skip_bws(ext, &mut i);
+
+        // chunk-ext-name = 1*tchar
+        let name_start = i;
+        while i < ext.len() && is_http_tchar(ext[i]) {
+            i += 1;
+        }
+        if i == name_start {
+            bail!("malformed chunk extension (empty or invalid extension name)");
+        }
+        skip_bws(ext, &mut i);
+
+        if i < ext.len() && ext[i] == b'=' {
+            i += 1;
+            skip_bws(ext, &mut i);
+            if i >= ext.len() {
+                bail!("malformed chunk extension (missing value after '=')");
+            }
+            if ext[i] == b'"' {
+                // quoted-string = DQUOTE *( qdtext / quoted-pair ) DQUOTE
+                i += 1;
+                let mut closed = false;
+                while i < ext.len() {
+                    let b = ext[i];
+                    if b == b'\\' {
+                        i += 1;
+                        if i >= ext.len() {
+                            bail!("unterminated escape in chunk extension quoted-string");
+                        }
+                        let esc = ext[i];
+                        if !(esc == 0x09 || (0x20..=0x7e).contains(&esc)) {
+                            bail!("invalid escaped byte in chunk extension quoted-string");
+                        }
+                        i += 1;
+                    } else if b == b'"' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else if b == 0x09 || (0x20..=0x7e).contains(&b) {
+                        i += 1;
+                    } else {
+                        bail!("invalid byte in chunk extension quoted-string");
+                    }
+                }
+                if !closed {
+                    bail!("unterminated quoted-string in chunk extension");
+                }
+            } else {
+                // token = 1*tchar
+                let val_start = i;
+                while i < ext.len() && is_http_tchar(ext[i]) {
+                    i += 1;
+                }
+                if i == val_start {
+                    bail!("malformed chunk extension (invalid token value)");
+                }
+            }
+            skip_bws(ext, &mut i);
+        }
+
+        if i < ext.len() && ext[i] != b';' {
+            bail!("malformed chunk extension (unexpected trailing byte)");
+        }
+    }
+    Ok(())
+}
+
 /// Strictly validates a chunk size line (before `\r\n`):
 /// - Rejects bare CR/LF
 /// - Rejects leading whitespace, `+`, `-`, `0x`
 /// - Allows ONLY `1*HEXDIG` (max 16 digits) + optional trailing SP/HTAB immediately before `;`
-/// - Validates chunk-extension bytes (if present) are `0x09` or `0x20..=0x7E`.
+/// - Validates chunk-extension syntax strictly per RFC 9112 §7.1.1.
 fn parse_chunk_size_line(line: &[u8]) -> Result<usize> {
     if line.iter().any(|&b| b == b'\r' || b == b'\n') {
         bail!("chunk size line contains bare CR/LF");
@@ -775,12 +1503,8 @@ fn parse_chunk_size_line(line: &[u8]) -> Result<usize> {
         Some(semi) => (&line[..semi], Some(&line[semi..])),
         None => (line, None),
     };
-    if let Some(ext) = ext_opt
-        && ext
-            .iter()
-            .any(|&b| !(b == 0x09 || (0x20..=0x7e).contains(&b)))
-    {
-        bail!("chunk extension contains invalid byte");
+    if let Some(ext) = ext_opt {
+        validate_chunk_extensions(ext)?;
     }
     let hex_bytes = if ext_opt.is_some() {
         let mut end = size_bytes.len();
@@ -792,17 +1516,14 @@ fn parse_chunk_size_line(line: &[u8]) -> Result<usize> {
         size_bytes
     };
     if hex_bytes.is_empty() || !hex_bytes.iter().all(|b| b.is_ascii_hexdigit()) {
-        bail!(
-            "invalid hex chunk size: {:?}",
-            String::from_utf8_lossy(size_bytes)
-        );
+        bail!("invalid hex chunk size");
     }
     if hex_bytes.len() > 16 {
         bail!("chunk size hex exceeds 16 digits");
     }
     let hex_str = std::str::from_utf8(hex_bytes).expect("ASCII hex digits");
     usize::from_str_radix(hex_str, 16)
-        .with_context(|| format!("invalid hex chunk size: {hex_str:?}"))
+        .map_err(|_| anyhow::anyhow!("invalid hex chunk size"))
 }
 
 /// Validates a non-empty chunked trailer header line (no bare CR/LF, no obs-fold, strict `tchar` name).
@@ -833,19 +1554,30 @@ fn validate_trailer_line(line: &[u8]) -> Result<()> {
     Ok(())
 }
 
-struct ParsedRequestHead {
-    request_line: String,
-    method: String,
-    target: String,
-    headers: Vec<(String, String)>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpectHeader {
+    Continue100,
+    Unsupported,
+}
+
+struct ParsedRequestHead<'a> {
+    request_line: &'a str,
+    method: &'a str,
+    target: &'a str,
+    headers: Vec<(&'a str, &'a str)>,
     host_count: usize,
     is_chunked: bool,
     content_length: Option<usize>,
+    expect: Option<ExpectHeader>,
 }
 
-/// Unified strict CRLF-only HTTP/1.1 request header parser shared by [`read_http_request`] and
-/// [`parse_and_split_http_request`].
-fn parse_strict_http_request_head(raw_head: &[u8]) -> Result<ParsedRequestHead> {
+/// Unified strict CRLF-only HTTP/1.1 request header parser shared by [`read_http_request`],
+/// [`read_http_request_with_expect`], and [`parse_and_split_http_request`].
+///
+/// Borrows all validated header slices directly from `raw_head` (creating zero temporary heap
+/// `String` copies of secret header values) and emits ONLY fixed diagnostic error strings
+/// (never echoing raw request targets, query strings, or request lines).
+fn parse_strict_http_request_head(raw_head: &[u8]) -> Result<ParsedRequestHead<'_>> {
     if raw_head.len() > MAX_HEADER_BYTES {
         bail!("HTTP request headers exceed {MAX_HEADER_BYTES} bytes");
     }
@@ -876,32 +1608,30 @@ fn parse_strict_http_request_head(raw_head: &[u8]) -> Result<ParsedRequestHead> 
     let method = rl_parts
         .next()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("missing HTTP method in request line: {rl_str:?}"))?;
+        .ok_or_else(|| anyhow::anyhow!("missing HTTP method in request line"))?;
     let target = rl_parts
         .next()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("missing HTTP target in request line: {rl_str:?}"))?;
+        .ok_or_else(|| anyhow::anyhow!("missing HTTP target in request line"))?;
     let version = rl_parts
         .next()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("missing HTTP version in request line: {rl_str:?}"))?;
+        .ok_or_else(|| anyhow::anyhow!("missing HTTP version in request line"))?;
     if rl_parts.next().is_some() {
-        bail!("invalid HTTP request line (extra spaces): {rl_str:?}");
+        bail!("invalid HTTP request line (extra spaces)");
     }
     validate_request_method(method)?;
     validate_request_target(target)?;
     if version != "HTTP/1.1" {
-        bail!("unsupported HTTP request version (only HTTP/1.1 is allowed): {version:?}");
+        bail!("unsupported HTTP request version (only HTTP/1.1 is allowed)");
     }
-    let request_line = rl_str.to_string();
-    let method = method.to_string();
-    let target = target.to_string();
 
-    let mut headers: Vec<(String, String)> = Vec::with_capacity(lines.len().saturating_sub(1));
+    let mut headers: Vec<(&str, &str)> = Vec::with_capacity(lines.len().saturating_sub(1));
     let mut host_count = 0usize;
     let mut auth_count = 0usize;
     let mut te_values: Vec<&str> = Vec::new();
     let mut content_length: Option<usize> = None;
+    let mut expect: Option<ExpectHeader> = None;
 
     for &(line_start, line_end) in &lines[1..] {
         if line_start == line_end {
@@ -916,10 +1646,7 @@ fn parse_strict_http_request_head(raw_head: &[u8]) -> Result<ParsedRequestHead> 
         };
         let name_bytes = &line[..colon];
         if name_bytes.is_empty() || !name_bytes.iter().all(|&b| is_http_tchar(b)) {
-            bail!(
-                "invalid HTTP header name (must be RFC 9110 tchar, no whitespace): {:?}",
-                String::from_utf8_lossy(name_bytes)
-            );
+            bail!("invalid HTTP header name (must be RFC 9110 tchar, no whitespace)");
         }
         let name = std::str::from_utf8(name_bytes).expect("ASCII tchar");
 
@@ -928,7 +1655,7 @@ fn parse_strict_http_request_head(raw_head: &[u8]) -> Result<ParsedRequestHead> 
             .iter()
             .all(|&b| b == 0x09 || (0x20..=0x7e).contains(&b))
         {
-            bail!("HTTP header {name:?} contains invalid byte outside HTAB / 0x20..=0x7E");
+            bail!("HTTP header value contains invalid byte outside HTAB / 0x20..=0x7E");
         }
         let raw_val = std::str::from_utf8(val_bytes).expect("ASCII header value");
         let val = trim_http_ows(raw_val);
@@ -954,9 +1681,17 @@ fn parse_strict_http_request_head(raw_head: &[u8]) -> Result<ParsedRequestHead> 
                 bail!("HTTP request Content-Length ({cl} B) exceeds limit ({MAX_BODY_BYTES} B)");
             }
             content_length = Some(cl);
+        } else if name.eq_ignore_ascii_case("expect") && !val.is_empty() {
+            if val.eq_ignore_ascii_case("100-continue") {
+                if expect.is_none() {
+                    expect = Some(ExpectHeader::Continue100);
+                }
+            } else {
+                expect = Some(ExpectHeader::Unsupported);
+            }
         }
 
-        headers.push((name.to_string(), val.to_string()));
+        headers.push((name, val));
     }
 
     let is_chunked = if te_values.is_empty() {
@@ -967,19 +1702,20 @@ fn parse_strict_http_request_head(raw_head: &[u8]) -> Result<ParsedRequestHead> 
         }
         let tokens = parse_transfer_encoding_tokens(&te_values)?;
         if tokens.len() != 1 || tokens[0] != "chunked" {
-            bail!("unsupported request Transfer-Encoding token list: {tokens:?}");
+            bail!("unsupported request Transfer-Encoding token list");
         }
         true
     };
 
     Ok(ParsedRequestHead {
-        request_line,
+        request_line: rl_str,
         method,
         target,
         headers,
         host_count,
         is_chunked,
         content_length,
+        expect,
     })
 }
 
@@ -1023,8 +1759,9 @@ pub fn verifier_validate_record0_layout(
             );
         }
     }
+    let is_secret_byte = layout.secret_byte_bitmap();
     for (pos, &b) in head.iter().enumerate() {
-        if b == 0 && !layout.is_secret_byte(pos) {
+        if b == 0 && !is_secret_byte[pos] {
             bail!("Record 0 contains NUL byte outside secret_spans at offset {pos}");
         }
     }
@@ -1043,11 +1780,7 @@ pub fn verifier_validate_record0_layout(
     if rl_start == rl_end {
         bail!("Record 0 contains empty HTTP request line");
     }
-    if layout
-        .secret_spans
-        .iter()
-        .any(|s| s.start < rl_end && s.end > rl_start)
-    {
+    if is_secret_byte[rl_start..rl_end].iter().any(|&s| s) {
         bail!("SecretSpan may not overlap HTTP request line");
     }
     let rl_bytes = &head[rl_start..rl_end];
@@ -1069,13 +1802,13 @@ pub fn verifier_validate_record0_layout(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("missing HTTP version in Record 0 request line"))?;
     if rl_parts.next().is_some() {
-        bail!("invalid Record 0 HTTP request line (extra spaces): {rl_str:?}");
+        bail!("invalid Record 0 HTTP request line (extra spaces)");
     }
     validate_request_method(method)?;
     validate_request_target(target)?;
     check_no_sensitive_query_params(target)?;
     if version != "HTTP/1.1" {
-        bail!("invalid Record 0 HTTP version (only HTTP/1.1 is allowed): {version:?}");
+        bail!("invalid Record 0 HTTP version (only HTTP/1.1 is allowed)");
     }
     let request_line = rl_str.to_string();
     let method = method.to_string();
@@ -1088,6 +1821,7 @@ pub fn verifier_validate_record0_layout(
     let mut content_encoding: Option<String> = None;
     let mut matched_spans = 0usize;
     let mut secret_header_names = Vec::new();
+    let mut span_cursor = 0usize;
 
     for &(line_start, line_end) in &lines[1..] {
         if line_start == line_end {
@@ -1101,11 +1835,7 @@ pub fn verifier_validate_record0_layout(
             bail!("malformed header line in Record 0 (missing ':')");
         };
         let colon_abs = line_start + colon_rel;
-        if layout
-            .secret_spans
-            .iter()
-            .any(|s| s.start <= colon_abs && s.end > line_start)
-        {
+        if is_secret_byte[line_start..=colon_abs].iter().any(|&s| s) {
             bail!("SecretSpan may not overlap header name or ':'");
         }
 
@@ -1122,7 +1852,7 @@ pub fn verifier_validate_record0_layout(
         // Validate EVERY non-secret byte across the entire header value region (including any
         // public prefix, gap, or suffix bytes on secret header lines).
         for pos in (colon_abs + 1)..line_end {
-            if !layout.is_secret_byte(pos) {
+            if !is_secret_byte[pos] {
                 let b = head[pos];
                 if !(b == 0x09 || (0x20..=0x7e).contains(&b)) {
                     bail!(
@@ -1148,7 +1878,10 @@ pub fn verifier_validate_record0_layout(
                 | "upgrade"
                 | "proxy-connection"
                 | "proxy-authorization"
+                | "keep-alive"
                 | "te"
+                | "trailer"
+                | "trailers"
         ) {
             bail!("forbidden HTTP header in Record 0: {name:?}");
         }
@@ -1160,18 +1893,27 @@ pub fn verifier_validate_record0_layout(
             }
         }
 
-        let line_spans: Vec<&SecretSpan> = layout
-            .secret_spans
-            .iter()
-            .filter(|s| s.start < line_end && s.end > line_start)
-            .collect();
+        // Advance monotonic span cursor over strictly sorted, non-overlapping secret spans
+        // so matching spans per header line is O(1) amortized (O(N) total across Record 0).
+        while span_cursor < layout.secret_spans.len()
+            && layout.secret_spans[span_cursor].end <= line_start
+        {
+            span_cursor += 1;
+        }
+        let line_span_start = span_cursor;
+        while span_cursor < layout.secret_spans.len()
+            && layout.secret_spans[span_cursor].start < line_end
+        {
+            span_cursor += 1;
+        }
+        let line_spans = &layout.secret_spans[line_span_start..span_cursor];
         let is_secret = is_secret_request_header(&lower);
 
         if !line_spans.is_empty() {
             if !is_secret {
                 bail!("SecretSpan placed inside non-secret header {name:?}");
             }
-            for span in &line_spans {
+            for span in line_spans {
                 if span.header_name != lower {
                     bail!(
                         "SecretSpan header_name {:?} does not match header {:?}",
@@ -1195,8 +1937,8 @@ pub fn verifier_validate_record0_layout(
                     || prefix.eq_ignore_ascii_case(b"Basic ");
                 if !valid_prefix {
                     bail!(
-                        "Record 0 Authorization SecretSpan has disallowed public prefix: {:?}",
-                        String::from_utf8_lossy(prefix)
+                        "Record 0 Authorization SecretSpan #{line_span_start} has disallowed public prefix ({} B at offset {val_start})",
+                        prefix.len()
                     );
                 }
                 if line_spans.len() != 1 || line_spans[0].end != val_end {
@@ -1329,7 +2071,7 @@ pub fn parse_and_split_http_request(
     }
 
     let parsed = parse_strict_http_request_head(raw_head)?;
-    check_no_sensitive_query_params(&parsed.target)?;
+    check_no_sensitive_query_params(parsed.target)?;
 
     if !parsed.is_chunked
         && let Some(cl) = parsed.content_length
@@ -1343,7 +2085,10 @@ pub fn parse_and_split_http_request(
 
     let mut masked = Vec::with_capacity(raw_head.len().saturating_add(64));
     let mut secret_spans: Vec<SecretSpan> = Vec::new();
-    let mut secret_bytes = Zeroizing::new(Vec::<u8>::new());
+    // [R10-HTTP-L3] Pre-reserve the already-bounded raw head length before appending credentials
+    // so `secret_bytes` never reallocates and drops an unwiped backing buffer during growth.
+    let mut secret_bytes = Zeroizing::new(Vec::<u8>::with_capacity(raw_head.len()));
+    let mut secret_span_full_values: Vec<Option<Zeroizing<Vec<u8>>>> = Vec::new();
     let mut secret_header_names: Vec<String> = Vec::new();
     let mut content_encoding: Option<String> = None;
     let mut emitted_cl = false;
@@ -1358,18 +2103,21 @@ pub fn parse_and_split_http_request(
         masked.extend_from_slice(b"\r\n");
     }
 
-    for (name, val) in &parsed.headers {
+    for &(name, val) in &parsed.headers {
         let lower = name.to_ascii_lowercase();
 
-        if lower == "proxy-connection" || lower == "proxy-authorization" {
+        if matches!(
+            lower.as_str(),
+            "proxy-connection" | "proxy-authorization" | "keep-alive" | "trailer" | "trailers"
+        ) {
             continue;
         }
 
         if lower == "expect" {
-            if val.eq_ignore_ascii_case("100-continue") {
+            if val.is_empty() || val.eq_ignore_ascii_case("100-continue") {
                 continue;
             }
-            bail!("unsupported HTTP Expect header value: {val:?}");
+            bail!("unsupported HTTP Expect header value");
         }
 
         if lower == "upgrade" || lower == "te" {
@@ -1416,7 +2164,7 @@ pub fn parse_and_split_http_request(
                 existing.push_str(", ");
                 existing.push_str(val);
             } else {
-                content_encoding = Some(val.clone());
+                content_encoding = Some(val.to_string());
             }
         }
 
@@ -1453,6 +2201,11 @@ pub fn parse_and_split_http_request(
                     end,
                 });
                 secret_bytes.extend_from_slice(secret_slice);
+                secret_span_full_values.push(if public_prefix_len > 0 {
+                    Some(Zeroizing::new(vb.to_vec()))
+                } else {
+                    None
+                });
                 secret_header_names.push(lower);
             }
 
@@ -1485,12 +2238,13 @@ pub fn parse_and_split_http_request(
     verifier_validate_record0_layout(&record0_layout, upstream_host, body.len())?;
 
     Ok(SplitRequest {
-        request_line: parsed.request_line,
-        method: parsed.method,
-        target: parsed.target,
+        request_line: parsed.request_line.to_string(),
+        method: parsed.method.to_string(),
+        target: parsed.target.to_string(),
         host: upstream_host.to_string(),
         record0_layout,
         secret_bytes: std::mem::take(&mut *secret_bytes),
+        secret_span_full_values,
         secret_header_names,
         body,
         content_encoding,
@@ -1501,6 +2255,208 @@ pub fn parse_and_split_http_request(
 // ============================================================================
 // 3. Local HTTP/1.1 request reader (`read_http_request`)
 // ============================================================================
+
+/// Structured error returned by [`read_http_request_with_expect`] so callers can cleanly map
+/// idle timeouts, `417 Expectation Failed`, transport I/O errors, and malformed HTTP requests
+/// without ever echoing raw request bytes into logs.
+#[derive(Debug)]
+pub enum HttpRequestReadError {
+    /// Per-read idle timeout elapsed without receiving progress from the peer.
+    IdleTimeout,
+    /// Client sent an unsupported non-empty `Expect` header (respond `417 Expectation Failed`).
+    ExpectationFailed,
+    /// Underlying async transport I/O error.
+    Io(io::Error),
+    /// Malformed HTTP/1.1 request syntax or framing error (fixed sanitized diagnostic).
+    Malformed(anyhow::Error),
+}
+
+impl HttpRequestReadError {
+    /// Fixed static diagnostic reason code suitable for structured warning logs without risking
+    /// raw request-target or query-string leakage.
+    pub fn reason_code(&self) -> &'static str {
+        match self {
+            Self::IdleTimeout => "idle_read_timeout",
+            Self::ExpectationFailed => "expectation_failed",
+            Self::Io(_) => "transport_io_error",
+            Self::Malformed(_) => "malformed_http_request",
+        }
+    }
+}
+
+impl fmt::Display for HttpRequestReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IdleTimeout => f.write_str("HTTP request read idle timeout"),
+            Self::ExpectationFailed => f.write_str("unsupported HTTP Expect header"),
+            Self::Io(err) => write!(f, "HTTP request I/O error: {err}"),
+            Self::Malformed(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for HttpRequestReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+async fn read_with_idle_timeout<R: AsyncRead + Unpin>(
+    r: &mut R,
+    dst: &mut [u8],
+    idle_timeout: Option<Duration>,
+) -> std::result::Result<usize, HttpRequestReadError> {
+    match idle_timeout {
+        Some(limit) => match timeout(limit, r.read(dst)).await {
+            Ok(Ok(n)) => Ok(n),
+            Ok(Err(err)) => Err(HttpRequestReadError::Io(err)),
+            Err(_) => Err(HttpRequestReadError::IdleTimeout),
+        },
+        None => r.read(dst).await.map_err(HttpRequestReadError::Io),
+    }
+}
+
+async fn read_http_head_with_timeout<R: AsyncRead + Unpin>(
+    r: &mut R,
+    idle_timeout: Option<Duration>,
+) -> std::result::Result<Option<Zeroizing<Vec<u8>>>, HttpRequestReadError> {
+    // [R11-HTTP-L9] Pre-reserve the full `MAX_HEADER_BYTES` (16 KiB) budget upfront so
+    // credential-bearing request headers never reallocate and release an unwiped buffer before
+    // `Zeroizing` drops.
+    let mut raw_head = Zeroizing::new(Vec::with_capacity(MAX_HEADER_BYTES));
+    let mut byte = [0u8; 1];
+
+    loop {
+        let n = read_with_idle_timeout(r, &mut byte, idle_timeout).await?;
+        if n == 0 {
+            if raw_head.is_empty() {
+                return Ok(None);
+            }
+            return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                "EOF before HTTP header terminator"
+            )));
+        }
+        if raw_head.len() >= MAX_HEADER_BYTES {
+            return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                "HTTP request headers exceed {MAX_HEADER_BYTES} bytes"
+            )));
+        }
+        raw_head.push(byte[0]);
+        if raw_head.len() >= 4 && &raw_head[raw_head.len() - 4..] == b"\r\n\r\n" {
+            return Ok(Some(raw_head));
+        }
+    }
+}
+
+/// Result of reading and strictly validating ONLY an HTTP/1.1 request head without sending
+/// `100 Continue` or reading any upload body bytes (R8-Proxy-M5).
+pub(crate) struct ReadHttpRequestHead {
+    pub raw_head: Zeroizing<Vec<u8>>,
+    pub is_chunked: bool,
+    pub content_length: Option<usize>,
+}
+
+/// Reads and strictly validates ONLY an HTTP/1.1 request head (`<= 16 KiB`) without acknowledging
+/// `Expect: 100-continue` or consuming any request body bytes.
+///
+/// Used by strictly bodyless routes (such as the inspected OAuth endpoint) so disallowed methods,
+/// paths, hosts, upgrades, or non-empty body framing can be rejected from the head before any
+/// upload body is acknowledged or buffered.
+pub(crate) async fn read_http_request_head_only<R: AsyncRead + Unpin>(
+    r: &mut R,
+    idle_read_timeout: Option<Duration>,
+) -> std::result::Result<Option<ReadHttpRequestHead>, HttpRequestReadError> {
+    let Some(raw_head) = read_http_head_with_timeout(r, idle_read_timeout).await? else {
+        return Ok(None);
+    };
+    let (is_chunked, content_length, expect) = {
+        let parsed =
+            parse_strict_http_request_head(&raw_head).map_err(HttpRequestReadError::Malformed)?;
+        (parsed.is_chunked, parsed.content_length, parsed.expect)
+    };
+    if matches!(expect, Some(ExpectHeader::Unsupported)) {
+        return Err(HttpRequestReadError::ExpectationFailed);
+    }
+    Ok(Some(ReadHttpRequestHead {
+        raw_head,
+        is_chunked,
+        content_length,
+    }))
+}
+
+/// Reads one complete HTTP/1.1 request `(raw_head, body)` from a bidirectional local stream,
+/// handling `Expect: 100-continue` immediately after validating headers (before reading the body)
+/// and enforcing `idle_read_timeout` per individual read operation so active large uploads never
+/// time out while stalled clients close promptly.
+///
+/// - If `Expect` is `100-continue` (case-insensitive), writes `HTTP/1.1 100 Continue\r\n\r\n`
+///   and flushes before reading the body.
+/// - If `Expect` has any other non-empty value, returns `Err(HttpRequestReadError::ExpectationFailed)`
+///   before reading any body bytes so the caller can reply `HTTP/1.1 417 Expectation Failed`.
+pub async fn read_http_request_with_expect<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    idle_read_timeout: Option<Duration>,
+    interim_write_timeout: Option<Duration>,
+) -> std::result::Result<Option<(Vec<u8>, Vec<u8>)>, HttpRequestReadError> {
+    let Some(mut raw_head) = read_http_head_with_timeout(stream, idle_read_timeout).await? else {
+        return Ok(None);
+    };
+
+    let (is_chunked, content_length, expect) = {
+        let parsed =
+            parse_strict_http_request_head(&raw_head).map_err(HttpRequestReadError::Malformed)?;
+        (parsed.is_chunked, parsed.content_length, parsed.expect)
+    };
+
+    if !is_chunked
+        && let Some(cl) = content_length
+        && cl > MAX_BODY_BYTES
+    {
+        return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+            "HTTP request body ({cl} B) exceeds limit ({MAX_BODY_BYTES} B)"
+        )));
+    }
+
+    match expect {
+        Some(ExpectHeader::Unsupported) => {
+            return Err(HttpRequestReadError::ExpectationFailed);
+        }
+        Some(ExpectHeader::Continue100) => {
+            let write_fut = async {
+                stream
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .await?;
+                stream.flush().await
+            };
+            match interim_write_timeout {
+                Some(limit) => match timeout(limit, write_fut).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => return Err(HttpRequestReadError::Io(err)),
+                    Err(_) => return Err(HttpRequestReadError::IdleTimeout),
+                },
+                None => write_fut.await.map_err(HttpRequestReadError::Io)?,
+            }
+        }
+        None => {}
+    }
+
+    if is_chunked {
+        let body = read_chunked_body_exact_with_timeout(stream, idle_read_timeout).await?;
+        return Ok(Some((std::mem::take(&mut *raw_head), body)));
+    }
+
+    let cl = content_length.unwrap_or(0);
+    let mut body = Vec::new();
+    if cl > 0 {
+        let mut scratch = Zeroizing::new(vec![0u8; cl.min(READ_CHUNK_BYTES)]);
+        read_exact_incremental_with_timeout(stream, &mut body, cl, idle_read_timeout, &mut scratch)
+            .await?;
+    }
+    Ok(Some((std::mem::take(&mut *raw_head), body)))
+}
 
 /// Reads one complete HTTP/1.1 request `(raw_head, body)` from an async stream.
 ///
@@ -1514,72 +2470,91 @@ pub fn parse_and_split_http_request(
 pub async fn read_http_request<R: AsyncRead + Unpin>(
     r: &mut R,
 ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-    let mut raw_head = Zeroizing::new(Vec::with_capacity(2048));
-    let mut byte = [0u8; 1];
-
-    loop {
-        let n = r.read(&mut byte).await?;
-        if n == 0 {
-            if raw_head.is_empty() {
-                return Ok(None);
+    let map_err = |err: HttpRequestReadError| -> anyhow::Error {
+        match err {
+            HttpRequestReadError::Io(io_err) => anyhow::Error::new(io_err),
+            HttpRequestReadError::Malformed(e) => e,
+            HttpRequestReadError::ExpectationFailed => {
+                anyhow::anyhow!("unsupported HTTP Expect header value")
             }
-            bail!("EOF before HTTP header terminator");
+            HttpRequestReadError::IdleTimeout => anyhow::anyhow!("HTTP request read idle timeout"),
         }
-        if raw_head.len() >= MAX_HEADER_BYTES {
-            bail!("HTTP request headers exceed {MAX_HEADER_BYTES} bytes");
-        }
-        raw_head.push(byte[0]);
-        if raw_head.len() >= 4 && &raw_head[raw_head.len() - 4..] == b"\r\n\r\n" {
-            break;
-        }
+    };
+
+    let Some(mut raw_head) = read_http_head_with_timeout(r, None)
+        .await
+        .map_err(map_err)?
+    else {
+        return Ok(None);
+    };
+
+    let (is_chunked, content_length, expect) = {
+        let parsed = parse_strict_http_request_head(&raw_head)?;
+        (parsed.is_chunked, parsed.content_length, parsed.expect)
+    };
+
+    if expect == Some(ExpectHeader::Unsupported) {
+        bail!("unsupported HTTP Expect header value");
     }
 
-    let parsed = parse_strict_http_request_head(&raw_head)?;
-
-    if parsed.is_chunked {
-        let body = read_chunked_body_exact(r).await?;
+    if is_chunked {
+        let body = read_chunked_body_exact_with_timeout(r, None)
+            .await
+            .map_err(map_err)?;
         return Ok(Some((std::mem::take(&mut *raw_head), body)));
     }
 
-    let cl = parsed.content_length.unwrap_or(0);
+    let cl = content_length.unwrap_or(0);
     if cl > MAX_BODY_BYTES {
         bail!("HTTP request body ({cl} B) exceeds limit ({MAX_BODY_BYTES} B)");
     }
     let mut body = Vec::new();
     if cl > 0 {
-        read_exact_incremental(r, &mut body, cl)
+        let mut scratch = Zeroizing::new(vec![0u8; cl.min(READ_CHUNK_BYTES)]);
+        read_exact_incremental_with_timeout(r, &mut body, cl, None, &mut scratch)
             .await
+            .map_err(map_err)
             .with_context(|| format!("EOF reading {cl}-byte HTTP request body"))?;
     }
     Ok(Some((std::mem::take(&mut *raw_head), body)))
 }
 
-async fn read_exact_incremental<R: AsyncRead + Unpin>(
+async fn read_exact_incremental_with_timeout<R: AsyncRead + Unpin>(
     r: &mut R,
     out: &mut Vec<u8>,
     len: usize,
-) -> Result<()> {
+    idle_timeout: Option<Duration>,
+    scratch: &mut [u8],
+) -> std::result::Result<(), HttpRequestReadError> {
+    debug_assert!(!scratch.is_empty());
     let mut remaining = len;
-    let mut buf = [0u8; READ_CHUNK_BYTES];
     while remaining > 0 {
-        let want = remaining.min(buf.len());
-        let n = r.read(&mut buf[..want]).await?;
+        let want = remaining.min(scratch.len());
+        let n = read_with_idle_timeout(r, &mut scratch[..want], idle_timeout).await?;
         if n == 0 {
-            bail!("unexpected EOF reading HTTP body ({remaining} of {len} bytes remaining)");
+            return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                "unexpected EOF reading HTTP body ({remaining} of {len} bytes remaining)"
+            )));
         }
-        out.extend_from_slice(&buf[..n]);
+        out.extend_from_slice(&scratch[..n]);
         remaining -= n;
     }
     Ok(())
 }
 
-async fn read_crlf_line<R: AsyncRead + Unpin>(r: &mut R, max_len: usize) -> Result<Vec<u8>> {
+async fn read_crlf_line_with_timeout<R: AsyncRead + Unpin>(
+    r: &mut R,
+    max_len: usize,
+    idle_timeout: Option<Duration>,
+) -> std::result::Result<Vec<u8>, HttpRequestReadError> {
     let mut line = Vec::with_capacity(64);
     let mut byte = [0u8; 1];
     loop {
-        let n = r.read(&mut byte).await?;
+        let n = read_with_idle_timeout(r, &mut byte, idle_timeout).await?;
         if n == 0 {
-            bail!("unexpected EOF inside chunked HTTP request body");
+            return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                "unexpected EOF inside chunked HTTP request body"
+            )));
         }
         let b = byte[0];
         if line.last() == Some(&b'\r') {
@@ -1587,66 +2562,194 @@ async fn read_crlf_line<R: AsyncRead + Unpin>(r: &mut R, max_len: usize) -> Resu
                 line.pop();
                 return Ok(line);
             }
-            bail!("bare CR inside chunked framing line");
+            return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                "bare CR inside chunked framing line"
+            )));
         }
         if b == b'\n' {
-            bail!("bare LF inside chunked framing line");
+            return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                "bare LF inside chunked framing line"
+            )));
         }
         if b != b'\r' && line.len() >= max_len {
-            bail!("chunked framing line exceeds {max_len} bytes");
+            return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                "chunked framing line exceeds {max_len} bytes"
+            )));
         }
         line.push(b);
     }
 }
 
-async fn read_chunked_body_exact<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>> {
+async fn read_chunked_body_exact_with_timeout<R: AsyncRead + Unpin>(
+    r: &mut R,
+    idle_timeout: Option<Duration>,
+) -> std::result::Result<Vec<u8>, HttpRequestReadError> {
     let mut out = Vec::new();
+    let mut wire_bytes = 0usize;
+    let mut chunk_count = 0usize;
+    // [R10-HTTP-M10] Allocate a single 64-KiB scratch buffer once per chunked request (lazily on
+    // the first non-empty chunk) instead of re-zeroing 64 KiB on every data chunk.
+    let mut scratch: Option<Zeroizing<Vec<u8>>> = None;
     loop {
-        let size_line = read_crlf_line(r, 8192).await?;
-        let chunk_size = parse_chunk_size_line(&size_line)?;
+        let remaining_wire = MAX_CHUNKED_WIRE_BYTES.saturating_sub(wire_bytes);
+        if remaining_wire < 2 {
+            return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                "chunked request wire bytes ({wire_bytes} B) exceed limit ({MAX_CHUNKED_WIRE_BYTES} B)"
+            )));
+        }
+        let max_line_by_wire = remaining_wire - 2;
+        let max_line_len = 8192usize.min(max_line_by_wire);
+        let size_line = read_crlf_line_with_timeout(r, max_line_len, idle_timeout)
+            .await
+            .map_err(|e| match e {
+                HttpRequestReadError::Malformed(inner)
+                    if max_line_by_wire < 8192
+                        && format!("{inner:#}").contains("chunked framing line exceeds") =>
+                {
+                    HttpRequestReadError::Malformed(anyhow::anyhow!(
+                        "chunked request wire bytes exceed limit ({MAX_CHUNKED_WIRE_BYTES} B)"
+                    ))
+                }
+                HttpRequestReadError::Malformed(inner) => HttpRequestReadError::Malformed(inner),
+                other => other,
+            })?;
+        let line_wire = size_line.len().checked_add(2).ok_or_else(|| {
+            HttpRequestReadError::Malformed(anyhow::anyhow!("chunked wire length overflow"))
+        })?;
+        wire_bytes = wire_bytes.checked_add(line_wire).ok_or_else(|| {
+            HttpRequestReadError::Malformed(anyhow::anyhow!("chunked wire length overflow"))
+        })?;
+        if wire_bytes > MAX_CHUNKED_WIRE_BYTES {
+            return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                "chunked request wire bytes ({wire_bytes} B) exceed limit ({MAX_CHUNKED_WIRE_BYTES} B)"
+            )));
+        }
+        let chunk_size =
+            parse_chunk_size_line(&size_line).map_err(HttpRequestReadError::Malformed)?;
 
         if chunk_size == 0 {
             // Consume bounded optional trailer header lines until empty `\r\n`.
             let mut trailer_lines = 0usize;
             let mut trailer_bytes = 0usize;
             loop {
-                let remaining_bytes = MAX_TRAILER_BYTES.saturating_sub(trailer_bytes);
-                let trailer = read_crlf_line(r, remaining_bytes).await?;
+                let remaining_wire = MAX_CHUNKED_WIRE_BYTES.saturating_sub(wire_bytes);
+                if remaining_wire < 2 {
+                    return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                        "chunked request wire bytes ({wire_bytes} B) exceed limit ({MAX_CHUNKED_WIRE_BYTES} B)"
+                    )));
+                }
+                let max_trailer_by_wire = remaining_wire - 2;
+                let max_trailer_by_cap = MAX_TRAILER_BYTES.saturating_sub(trailer_bytes);
+                let remaining_bytes = max_trailer_by_cap.min(max_trailer_by_wire);
+                let trailer = read_crlf_line_with_timeout(r, remaining_bytes, idle_timeout)
+                    .await
+                    .map_err(|e| match e {
+                        HttpRequestReadError::Malformed(inner)
+                            if max_trailer_by_wire < max_trailer_by_cap
+                                && format!("{inner:#}")
+                                    .contains("chunked framing line exceeds") =>
+                        {
+                            HttpRequestReadError::Malformed(anyhow::anyhow!(
+                                "chunked request wire bytes exceed limit ({MAX_CHUNKED_WIRE_BYTES} B)"
+                            ))
+                        }
+                        HttpRequestReadError::Malformed(inner) => {
+                            HttpRequestReadError::Malformed(inner)
+                        }
+                        other => other,
+                    })?;
+                let trailer_wire = trailer.len().checked_add(2).ok_or_else(|| {
+                    HttpRequestReadError::Malformed(anyhow::anyhow!("chunked wire length overflow"))
+                })?;
+                wire_bytes = wire_bytes.checked_add(trailer_wire).ok_or_else(|| {
+                    HttpRequestReadError::Malformed(anyhow::anyhow!("chunked wire length overflow"))
+                })?;
+                if wire_bytes > MAX_CHUNKED_WIRE_BYTES {
+                    return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                        "chunked request wire bytes ({wire_bytes} B) exceed limit ({MAX_CHUNKED_WIRE_BYTES} B)"
+                    )));
+                }
                 if trailer.is_empty() {
                     return Ok(out);
                 }
-                validate_trailer_line(&trailer)?;
+                validate_trailer_line(&trailer).map_err(HttpRequestReadError::Malformed)?;
                 trailer_lines += 1;
                 if trailer_lines > MAX_TRAILER_LINES {
-                    bail!("chunked request trailers exceed {MAX_TRAILER_LINES} lines");
+                    return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                        "chunked request trailers exceed {MAX_TRAILER_LINES} lines"
+                    )));
                 }
-                trailer_bytes = trailer_bytes.saturating_add(trailer.len().saturating_add(2));
+                trailer_bytes = trailer_bytes.saturating_add(trailer_wire);
                 if trailer_bytes > MAX_TRAILER_BYTES {
-                    bail!("chunked request trailers exceed {MAX_TRAILER_BYTES} bytes");
+                    return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                        "chunked request trailers exceed {MAX_TRAILER_BYTES} bytes"
+                    )));
                 }
             }
         }
 
-        let new_len = out
-            .len()
-            .checked_add(chunk_size)
-            .ok_or_else(|| anyhow::anyhow!("chunked body length overflow"))?;
-        if new_len > MAX_BODY_BYTES {
-            bail!("chunked request body exceeds limit ({MAX_BODY_BYTES} B)");
+        chunk_count += 1;
+        if chunk_count > MAX_HTTP_CHUNKS {
+            return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                "chunked request exceeds maximum chunk count ({MAX_HTTP_CHUNKS})"
+            )));
         }
 
-        read_exact_incremental(r, &mut out, chunk_size)
-            .await
-            .context("EOF inside chunked request data")?;
+        let new_len = out.len().checked_add(chunk_size).ok_or_else(|| {
+            HttpRequestReadError::Malformed(anyhow::anyhow!("chunked body length overflow"))
+        })?;
+        if new_len > MAX_BODY_BYTES {
+            return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                "chunked request body exceeds limit ({MAX_BODY_BYTES} B)"
+            )));
+        }
+
+        let chunk_wire = chunk_size.checked_add(2).ok_or_else(|| {
+            HttpRequestReadError::Malformed(anyhow::anyhow!("chunked wire length overflow"))
+        })?;
+        wire_bytes = wire_bytes.checked_add(chunk_wire).ok_or_else(|| {
+            HttpRequestReadError::Malformed(anyhow::anyhow!("chunked wire length overflow"))
+        })?;
+        if wire_bytes > MAX_CHUNKED_WIRE_BYTES {
+            return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                "chunked request wire bytes ({wire_bytes} B) exceed limit ({MAX_CHUNKED_WIRE_BYTES} B)"
+            )));
+        }
+
+        let buf = scratch.get_or_insert_with(|| Zeroizing::new(vec![0u8; READ_CHUNK_BYTES]));
+        read_exact_incremental_with_timeout(r, &mut out, chunk_size, idle_timeout, buf).await?;
 
         let mut crlf = [0u8; 2];
-        r.read_exact(&mut crlf)
-            .await
-            .context("EOF reading CRLF after chunk data")?;
+        let mut got = 0usize;
+        while got < 2 {
+            let n = read_with_idle_timeout(r, &mut crlf[got..], idle_timeout).await?;
+            if n == 0 {
+                return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                    "EOF reading CRLF after chunk data"
+                )));
+            }
+            got += n;
+        }
         if &crlf != b"\r\n" {
-            bail!("missing CRLF after chunk data");
+            return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                "missing CRLF after chunk data"
+            )));
         }
     }
+}
+
+#[cfg(test)]
+async fn read_chunked_body_exact<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>> {
+    read_chunked_body_exact_with_timeout(r, None)
+        .await
+        .map_err(|err| match err {
+            HttpRequestReadError::Io(io_err) => anyhow::Error::new(io_err),
+            HttpRequestReadError::Malformed(e) => e,
+            HttpRequestReadError::ExpectationFailed => {
+                anyhow::anyhow!("unsupported HTTP Expect header value")
+            }
+            HttpRequestReadError::IdleTimeout => anyhow::anyhow!("HTTP request read idle timeout"),
+        })
 }
 
 // ============================================================================
@@ -1863,15 +2966,96 @@ fn longest_common_suffix(a: &[u8], b: &[u8]) -> usize {
 // ============================================================================
 
 /// Summary of a completed HTTP/1.1 response, suitable for attestation receipts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ParsedHttpResponse {
     pub status_line: String,
     pub status_code: u16,
     pub headers: Vec<(String, String)>,
+    /// Typed `(normalized_header_name, raw_value_bytes)` credential entries captured verbatim from
+    /// the final HTTP response header block BEFORE lossy UTF-8 string conversion (never exposed in
+    /// `Debug`).
+    #[serde(default)]
+    pub raw_final_secret_headers: Vec<(String, Vec<u8>)>,
+    /// Credential/auth header values collected from accepted interim `1xx` response blocks and
+    /// validated chunked trailers (bounded accumulator; never exposed in `Debug`).
+    #[serde(default)]
+    pub extra_secret_header_values: Vec<Vec<u8>>,
+    /// Typed `(normalized_header_name, value_bytes)` credential entries collected from accepted
+    /// interim `1xx` response blocks and validated chunked trailers (never exposed in `Debug`).
+    #[serde(default)]
+    pub extra_secret_headers: Vec<(String, Vec<u8>)>,
     pub body: Vec<u8>,
     pub response_model: Option<String>,
+    /// `true` when authoritative lifecycle events reported conflicting models OR when bounded
+    /// SSE/NDJSON summary caps left trailing input unexamined (so callers MUST NOT fall back to
+    /// secondary model extraction).
+    #[serde(default)]
+    pub response_model_conflict: bool,
     pub response_text_preview: String,
     pub keep_alive: bool,
+}
+
+impl ParsedHttpResponse {
+    /// Returns all deduplicated credential/auth response header values collected across final
+    /// response headers, accepted interim `1xx` response blocks, and validated chunked trailers,
+    /// preserving exact raw wire bytes captured before lossy UTF-8 conversion.
+    pub fn all_secret_response_header_values(&self) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        let mut seen: HashSet<[u8; 32]> = HashSet::new();
+        for (_, val) in self.all_secret_response_headers() {
+            if !val.is_empty() && seen.insert(secret_value_dedup_digest(&val)) {
+                out.push(val);
+            }
+        }
+        for val in &self.extra_secret_header_values {
+            if !val.is_empty() && seen.insert(secret_value_dedup_digest(val)) {
+                out.push(val.clone());
+            }
+        }
+        out
+    }
+
+    /// Returns all deduplicated typed `(normalized_header_name, raw_value_bytes)` credential
+    /// entries collected across final response headers, accepted interim `1xx` response blocks,
+    /// and validated chunked trailers (preserving exact wire bytes captured before lossy UTF-8
+    /// conversion), ready for [`scan_for_typed_secret_leaks`].
+    pub fn all_secret_response_headers(&self) -> Vec<(String, Vec<u8>)> {
+        let mut out = if !self.raw_final_secret_headers.is_empty() {
+            self.raw_final_secret_headers.clone()
+        } else {
+            extract_secret_response_headers(&self.headers)
+        };
+        let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(out.len());
+        for (name, val) in &out {
+            seen.insert(secret_header_dedup_digest(name, val));
+        }
+        for (name, val) in &self.extra_secret_headers {
+            if !val.is_empty() && seen.insert(secret_header_dedup_digest(name, val)) {
+                out.push((name.clone(), val.clone()));
+            }
+        }
+        out
+    }
+}
+
+impl fmt::Debug for ParsedHttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedHttpResponse")
+            .field("status_line", &self.status_line)
+            .field("status_code", &self.status_code)
+            .field("header_count", &self.headers.len())
+            .field(
+                "raw_final_secret_header_count",
+                &self.raw_final_secret_headers.len(),
+            )
+            .field("extra_secret_header_count", &self.extra_secret_headers.len())
+            .field("body_len", &self.body.len())
+            .field("response_model", &self.response_model)
+            .field("response_model_conflict", &self.response_model_conflict)
+            .field("response_text_preview_len", &self.response_text_preview.len())
+            .field("keep_alive", &self.keep_alive)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1883,17 +3067,23 @@ enum ChunkPhase {
     Done,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct ChunkedTracker {
     cursor: usize,
     scan_pos: usize,
     phase: ChunkPhase,
     decoded_body: Vec<u8>,
+    /// Cumulative decoded body bytes seen across all chunks (maintained even in framing-only mode
+    /// when `decoded_body` is not populated).
+    decoded_body_len: usize,
     trailer_lines: usize,
     trailer_bytes: usize,
+    /// Stream-absolute byte offset where validated chunked trailers begin (immediately after the
+    /// terminal `0[;ext]\r\n` chunk size line).
+    trailers_start: Option<usize>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum ResponseFraming {
     ReadingHeaders,
     ZeroBody,
@@ -1902,24 +3092,121 @@ enum ResponseFraming {
     UntilEof,
 }
 
+pub(crate) fn record_accumulated_response_secret(
+    acc: &mut Vec<(String, Vec<u8>)>,
+    seen: &mut HashSet<[u8; 32]>,
+    total_bytes: &mut usize,
+    header_name: &str,
+    raw_val: &[u8],
+) -> Result<()> {
+    let norm = header_name.to_ascii_lowercase().replace('_', "-");
+    if !is_credential_response_header_name(&norm) {
+        return Ok(());
+    }
+    let trimmed = trim_ascii_ows_bytes(raw_val);
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let digest = secret_header_dedup_digest(&norm, trimmed);
+    if seen.contains(&digest) {
+        return Ok(());
+    }
+    if acc.len() >= MAX_ACCUMULATED_RESPONSE_SECRETS {
+        bail!(
+            "accumulated response credential headers exceed maximum entry count ({MAX_ACCUMULATED_RESPONSE_SECRETS})"
+        );
+    }
+    let next_total = total_bytes
+        .checked_add(trimmed.len())
+        .ok_or_else(|| anyhow::anyhow!("accumulated response credential header byte length overflow"))?;
+    if next_total > MAX_ACCUMULATED_RESPONSE_SECRET_BYTES {
+        bail!(
+            "accumulated response credential header bytes ({next_total} B) exceed limit ({MAX_ACCUMULATED_RESPONSE_SECRET_BYTES} B)"
+        );
+    }
+    *total_bytes = next_total;
+    seen.insert(digest);
+    acc.push((norm, trimmed.to_vec()));
+    Ok(())
+}
+
+struct ZeroizingSecretHeaders(Vec<(String, Vec<u8>)>);
+
+impl Drop for ZeroizingSecretHeaders {
+    fn drop(&mut self) {
+        for (k, v) in &mut self.0 {
+            k.zeroize();
+            v.zeroize();
+        }
+    }
+}
+
 /// Incremental HTTP/1.1 response parser and framing tracker for live SSE streaming over
 /// persistent keep-alive TLS 1.3 connections.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpResponseStreamTracker {
     raw: Vec<u8>,
     framing: ResponseFraming,
     parse_offset: usize,
     header_scan_pos: usize,
+    /// Stream-absolute byte offset where the final HTTP response body begins.
     body_start: usize,
     status_line: Option<String>,
     status_code: Option<u16>,
     headers: Vec<(String, String)>,
+    /// Typed `(normalized_header_name, raw_value_bytes)` credential entries captured verbatim from
+    /// the final HTTP response header block before lossy UTF-8 string conversion.
+    final_secret_headers: Vec<(String, Vec<u8>)>,
+    /// Bounded accumulator of typed `(normalized_header_name, value_bytes)` credential headers
+    /// observed in accepted interim `1xx` response blocks and validated chunked trailers.
+    accumulated_extra_secret_headers: Vec<(String, Vec<u8>)>,
+    accumulated_extra_secret_seen: HashSet<[u8; 32]>,
+    accumulated_extra_secret_bytes: usize,
+    /// When `true` ([`Self::new_framing_only`]), tracks response headers, chunk framing, EOF, and
+    /// keep-alive without retaining decoded chunked body copies or forbidding wire release via
+    /// [`Self::release_forwarded_wire`].
+    framing_only: bool,
+    /// Cumulative prefix bytes released from `self.raw` via [`Self::release_forwarded_wire`]
+    /// (always `0` in retaining mode).
+    drained_wire_bytes: usize,
+    /// Total wire bytes fed into this tracker (`drained_wire_bytes + raw.len()`).
+    total_wire_bytes: usize,
     keep_alive: bool,
     complete: bool,
     poisoned: bool,
     request_is_head: bool,
     interim_count: u8,
-    max_response_bytes: usize,
+    max_body_bytes: usize,
+    max_wire_bytes: usize,
+}
+
+impl fmt::Debug for HttpResponseStreamTracker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let framing_kind = match &self.framing {
+            ResponseFraming::ReadingHeaders => "ReadingHeaders",
+            ResponseFraming::ZeroBody => "ZeroBody",
+            ResponseFraming::ContentLength(_) => "ContentLength",
+            ResponseFraming::Chunked(_) => "Chunked",
+            ResponseFraming::UntilEof => "UntilEof",
+        };
+        f.debug_struct("HttpResponseStreamTracker")
+            .field("raw_len", &self.raw.len())
+            .field("drained_wire_bytes", &self.drained_wire_bytes)
+            .field("total_wire_bytes", &self.total_wire_bytes)
+            .field("framing_only", &self.framing_only)
+            .field("framing", &framing_kind)
+            .field("status_code", &self.status_code)
+            .field("header_count", &self.headers.len())
+            .field("final_secret_header_count", &self.final_secret_headers.len())
+            .field(
+                "accumulated_extra_secret_count",
+                &self.accumulated_extra_secret_headers.len(),
+            )
+            .field("keep_alive", &self.keep_alive)
+            .field("complete", &self.complete)
+            .field("poisoned", &self.poisoned)
+            .finish()
+    }
 }
 
 impl Default for HttpResponseStreamTracker {
@@ -1941,6 +3228,15 @@ impl Drop for HttpResponseStreamTracker {
             k.zeroize();
             v.zeroize();
         }
+        for (k, v) in &mut self.final_secret_headers {
+            k.zeroize();
+            v.zeroize();
+        }
+        for (k, v) in &mut self.accumulated_extra_secret_headers {
+            k.zeroize();
+            v.zeroize();
+        }
+        self.accumulated_extra_secret_seen.clear();
     }
 }
 
@@ -1961,13 +3257,44 @@ impl HttpResponseStreamTracker {
             status_line: None,
             status_code: None,
             headers: Vec::new(),
+            final_secret_headers: Vec::new(),
+            accumulated_extra_secret_headers: Vec::new(),
+            accumulated_extra_secret_seen: HashSet::new(),
+            accumulated_extra_secret_bytes: 0,
+            framing_only: false,
+            drained_wire_bytes: 0,
+            total_wire_bytes: 0,
             keep_alive: false,
             complete: false,
             poisoned: false,
             request_is_head: method.eq_ignore_ascii_case("HEAD"),
             interim_count: 0,
-            max_response_bytes: MAX_BODY_BYTES,
+            max_body_bytes: MAX_BODY_BYTES,
+            max_wire_bytes: MAX_RESPONSE_WIRE_BYTES,
         }
+    }
+
+    /// Creates a framing-only HTTP/1.1 response tracker (R8-Proxy-M9) that validates response
+    /// headers, chunked framing, body/wire caps, EOF, and keep-alive WITHOUT accumulating decoded
+    /// chunked body copies and allowing callers to release forwarded wire bytes incrementally via
+    /// [`Self::release_forwarded_wire`].
+    pub fn new_framing_only(method: &str) -> Self {
+        let mut tracker = Self::for_method(method);
+        tracker.framing_only = true;
+        tracker
+    }
+
+    /// Returns `true` if this tracker was constructed in framing-only mode.
+    pub fn is_framing_only(&self) -> bool {
+        self.framing_only
+    }
+
+    #[cfg(test)]
+    fn with_limits(method: &str, max_body_bytes: usize, max_wire_bytes: usize) -> Self {
+        let mut s = Self::for_method(method);
+        s.max_body_bytes = max_body_bytes;
+        s.max_wire_bytes = max_wire_bytes;
+        s
     }
 
     /// Returns `true` if the response body is delimited by transport EOF (no `Content-Length`
@@ -2003,18 +3330,18 @@ impl HttpResponseStreamTracker {
         }
 
         let new_len = self
-            .raw
-            .len()
+            .total_wire_bytes
             .checked_add(chunk.len())
             .ok_or_else(|| anyhow::anyhow!("HTTP response byte length overflow"))?;
-        if new_len > self.max_response_bytes {
+        if new_len > self.max_wire_bytes {
             bail!(
-                "HTTP response ({new_len} B) exceeds limit ({} B)",
-                self.max_response_bytes
+                "HTTP response wire size ({new_len} B) exceeds limit ({} B)",
+                self.max_wire_bytes
             );
         }
 
         self.raw.extend_from_slice(chunk);
+        self.total_wire_bytes = new_len;
 
         // Loop to consume any interim 1xx response headers (100/102/103/etc.) until the final
         // response header block is parsed or more bytes are needed.
@@ -2075,9 +3402,10 @@ impl HttpResponseStreamTracker {
     }
 
     /// Returns the parsed final HTTP response headers as soon as headers complete (before the
-    /// response body finishes streaming), or `None` if headers are incomplete or the tracker is poisoned.
+    /// response body finishes streaming), or `None` if headers are incomplete, in framing-only mode,
+    /// or the tracker is poisoned.
     pub fn raw_response_headers(&self) -> Option<&[(String, String)]> {
-        if self.headers_complete() {
+        if !self.framing_only && self.headers_complete() {
             Some(&self.headers)
         } else {
             None
@@ -2096,9 +3424,143 @@ impl HttpResponseStreamTracker {
         &self.raw
     }
 
+    /// Returns the number of prefix wire bytes already released in framing-only mode (always `0`
+    /// in retaining mode).
+    pub fn drained_wire_len(&self) -> usize {
+        self.drained_wire_bytes
+    }
+
+    /// Returns the cumulative number of wire bytes fed into this tracker (including bytes released
+    /// via [`Self::release_forwarded_wire`]).
+    pub fn total_wire_bytes(&self) -> usize {
+        self.total_wire_bytes
+    }
+
+    /// Returns a slice of retained wire bytes for the stream-absolute byte range
+    /// `abs_start..abs_end`, or `None` if the range falls outside the currently retained buffer.
+    pub fn wire_slice(&self, abs_start: usize, abs_end: usize) -> Option<&[u8]> {
+        if abs_start > abs_end {
+            return None;
+        }
+        let rel_start = abs_start.checked_sub(self.drained_wire_bytes)?;
+        let rel_end = abs_end.checked_sub(self.drained_wire_bytes)?;
+        self.raw.get(rel_start..rel_end)
+    }
+
+    /// Releases and zeroizes already-forwarded validated wire bytes up to stream-absolute offset
+    /// `abs_end` when running in framing-only mode ([`Self::new_framing_only`]), keeping peak proxy
+    /// streaming memory bounded to the active read/framing window. No-op in retaining mode or if
+    /// poisoned.
+    pub fn release_forwarded_wire(&mut self, abs_end: usize) {
+        if !self.framing_only || self.poisoned {
+            return;
+        }
+        let max_releasable = self.validated_wire_len();
+        let target_abs = abs_end.min(max_releasable);
+        let Some(n) = target_abs.checked_sub(self.drained_wire_bytes) else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        debug_assert!(n <= self.raw.len());
+        self.raw[..n].zeroize();
+        self.raw.drain(..n);
+        self.drained_wire_bytes += n;
+        self.parse_offset = self.parse_offset.saturating_sub(n);
+        self.header_scan_pos = self.header_scan_pos.saturating_sub(n);
+        if let ResponseFraming::Chunked(ref mut st) = self.framing {
+            st.cursor = st.cursor.saturating_sub(n);
+            st.scan_pos = st.scan_pos.saturating_sub(n);
+        }
+        if self.raw.is_empty() && self.raw.capacity() > 64 * 1024 {
+            self.raw.shrink_to(64 * 1024);
+        }
+    }
+
+    /// Returns the stream-absolute byte offset where the final HTTP response body begins
+    /// (immediately after the final header block's `\r\n\r\n`), or `None` while still reading
+    /// headers or if poisoned.
+    pub fn body_start(&self) -> Option<usize> {
+        if self.headers_complete() {
+            Some(self.body_start)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` if the final HTTP response uses `Transfer-Encoding: chunked`.
+    pub fn is_chunked(&self) -> bool {
+        !self.poisoned && matches!(self.framing, ResponseFraming::Chunked(_))
+    }
+
+    /// For a chunked HTTP response, returns the stream-absolute byte offset where the trailer
+    /// section starts (immediately after the terminal `0[;ext]\r\n` chunk size line), once the
+    /// terminal chunk size line has been validated.
+    pub fn chunked_trailers_start(&self) -> Option<usize> {
+        if self.poisoned {
+            return None;
+        }
+        match &self.framing {
+            ResponseFraming::Chunked(st) => st.trailers_start,
+            _ => None,
+        }
+    }
+
+    /// Returns all deduplicated typed `(normalized_header_name, raw_value_bytes)` credential
+    /// entries accumulated across accepted interim `1xx` headers, final response headers, and
+    /// validated chunked trailers (preserving exact raw wire bytes captured before UTF-8 conversion).
+    pub fn accumulated_secret_headers(&self) -> Vec<(String, Vec<u8>)> {
+        let mut out = self.final_secret_headers.clone();
+        let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(out.len());
+        for (name, val) in &out {
+            seen.insert(secret_header_dedup_digest(name, val));
+        }
+        for (name, val) in &self.accumulated_extra_secret_headers {
+            if !val.is_empty() && seen.insert(secret_header_dedup_digest(name, val)) {
+                out.push((name.clone(), val.clone()));
+            }
+        }
+        out
+    }
+
+    /// Returns all deduplicated credential/auth response header values accumulated across
+    /// accepted interim `1xx` headers, final response headers, and validated chunked trailers.
+    pub fn accumulated_secret_header_values(&self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<[u8; 32]> = HashSet::new();
+        for (_, val) in self.accumulated_secret_headers() {
+            if !val.is_empty() && seen.insert(secret_value_dedup_digest(&val)) {
+                out.push(val);
+            }
+        }
+        out
+    }
+
+    /// Returns the stream-absolute number of leading wire bytes that belong to completely
+    /// validated interim (`1xx`) or final HTTP response header block(s) plus validated body
+    /// bytes. While an interim/final response head or chunk framing syntax (size line, data CRLF,
+    /// trailer line) is still incomplete, unvalidated trailing bytes remain buffered and are not
+    /// released until validation succeeds.
+    pub fn validated_wire_len(&self) -> usize {
+        if self.poisoned {
+            return 0;
+        }
+        match &self.framing {
+            ResponseFraming::ReadingHeaders => self.drained_wire_bytes + self.parse_offset,
+            ResponseFraming::Chunked(st) => self.drained_wire_bytes + st.cursor,
+            ResponseFraming::ZeroBody
+            | ResponseFraming::ContentLength(_)
+            | ResponseFraming::UntilEof => self.total_wire_bytes,
+        }
+    }
+
     /// Produces a structured `ParsedHttpResponse` (dechunked and decompressed if `gzip`/`zstd`)
     /// once the response is complete. Propagates decompression errors instead of swallowing them.
     pub fn parsed_summary(&self) -> Result<ParsedHttpResponse> {
+        if self.framing_only {
+            bail!("HTTP response stream tracker is in framing-only mode (summary unavailable)");
+        }
         if self.poisoned {
             bail!("HTTP response stream tracker is poisoned after a prior framing error");
         }
@@ -2144,24 +3606,43 @@ impl HttpResponseStreamTracker {
         let content_type = self
             .headers
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .rev()
+            .find(|(k, v)| {
+                k.eq_ignore_ascii_case("content-type")
+                    && !v.split(';').next().unwrap_or(v).trim().is_empty()
+            })
             .map(|(_, v)| v.as_str())
             .unwrap_or("");
-        let (response_model, full_text) = response_model_text(content_type, &decoded_body);
-        let response_text_preview = truncate_chars(&full_text, PREVIEW_MAX_CHARS);
+        let summary = summarize_response_body(content_type, &decoded_body);
+        let response_text_preview = truncate_chars(&summary.text, PREVIEW_MAX_CHARS);
+
+        let mut extra_secret_header_values: Vec<Vec<u8>> =
+            Vec::with_capacity(self.accumulated_extra_secret_headers.len());
+        let mut seen_extra_values: HashSet<[u8; 32]> =
+            HashSet::with_capacity(self.accumulated_extra_secret_headers.len());
+        for (_, v) in &self.accumulated_extra_secret_headers {
+            if seen_extra_values.insert(secret_value_dedup_digest(v)) {
+                extra_secret_header_values.push(v.clone());
+            }
+        }
 
         Ok(ParsedHttpResponse {
             status_line,
             status_code,
             headers: self.headers.clone(),
+            raw_final_secret_headers: self.final_secret_headers.clone(),
+            extra_secret_header_values,
+            extra_secret_headers: self.accumulated_extra_secret_headers.clone(),
             body: decoded_body,
-            response_model,
+            response_model: summary.model,
+            response_model_conflict: summary.model_conflict,
             response_text_preview,
             keep_alive: self.keep_alive,
         })
     }
 
     fn parse_response_headers(&mut self, head_end: usize) -> Result<()> {
+        let framing_only = self.framing_only;
         let head = &self.raw[self.parse_offset..head_end];
         let lines = split_strict_crlf_lines(head)?;
         if lines.is_empty() {
@@ -2206,7 +3687,22 @@ impl HttpResponseStreamTracker {
             bail!("invalid HTTP status line after status code: {status_line:?}");
         }
 
-        let mut headers = Vec::with_capacity(lines.len().saturating_sub(1));
+        if status_code == 101 {
+            bail!("HTTP 101 Switching Protocols is not supported");
+        }
+        let is_interim = (100..200).contains(&status_code);
+        if is_interim && self.interim_count >= MAX_INTERIM_RESPONSES {
+            bail!("too many interim 1xx HTTP responses (exceeded {MAX_INTERIM_RESPONSES})");
+        }
+
+        let retain_headers = !framing_only && !is_interim;
+        let mut headers = if retain_headers {
+            Vec::with_capacity(lines.len().saturating_sub(1))
+        } else {
+            Vec::new()
+        };
+        let mut block_raw_secrets = ZeroizingSecretHeaders(Vec::new());
+        let mut block_raw_secret_seen: HashSet<[u8; 32]> = HashSet::new();
         let mut te_values: Vec<String> = Vec::new();
         let mut content_length: Option<usize> = None;
         let mut has_conn_close = false;
@@ -2230,34 +3726,66 @@ impl HttpResponseStreamTracker {
                     String::from_utf8_lossy(name_bytes)
                 );
             }
-            let name = std::str::from_utf8(name_bytes)
-                .expect("ASCII tchar")
-                .to_string();
+            let name_str = std::str::from_utf8(name_bytes).expect("ASCII tchar");
 
             let val_bytes = &line[colon + 1..];
             if val_bytes
                 .iter()
                 .any(|&b| b == 0 || (b < 0x20 && b != 0x09) || b == 0x7f)
             {
-                bail!("HTTP response header {name:?} contains control/NUL byte");
+                bail!("HTTP response header {name_str:?} contains control/NUL byte");
             }
+
+            if is_interim {
+                if name_str.eq_ignore_ascii_case("transfer-encoding")
+                    || name_str.eq_ignore_ascii_case("content-length")
+                {
+                    bail!(
+                        "interim {status_code} HTTP response must not carry Transfer-Encoding or Content-Length"
+                    );
+                }
+                // [R7-H-M4 / R8-HTTP-H1 / R8-HTTP-M2 / R9-HTTP-M8] Retain exact raw credential
+                // bytes from interim 1xx blocks with O(1) hash deduplication and enforce the
+                // 64-entry / 64-KiB interim cap inline as each credential field is recognized.
+                if !framing_only {
+                    record_accumulated_response_secret(
+                        &mut self.accumulated_extra_secret_headers,
+                        &mut self.accumulated_extra_secret_seen,
+                        &mut self.accumulated_extra_secret_bytes,
+                        name_str,
+                        val_bytes,
+                    )?;
+                }
+                continue;
+            }
+
+            // [R8-HTTP-M2 / R9-HTTP-M8] Capture raw credential header value bytes BEFORE lossy
+            // UTF-8 text conversion using O(1) hash-based deduplication so exact wire bytes
+            // (including RFC 9110 obs-text) are preserved without O(N^2) scanning.
+            if !framing_only {
+                let norm = name_str.to_ascii_lowercase().replace('_', "-");
+                if is_credential_response_header_name(&norm) {
+                    let raw_trimmed = trim_ascii_ows_bytes(val_bytes);
+                    if !raw_trimmed.is_empty()
+                        && block_raw_secret_seen
+                            .insert(secret_header_dedup_digest(&norm, raw_trimmed))
+                    {
+                        block_raw_secrets.0.push((norm, raw_trimmed.to_vec()));
+                    }
+                }
+            }
+
             let val = trim_http_ows(&String::from_utf8_lossy(val_bytes)).to_string();
 
-            if name.eq_ignore_ascii_case("transfer-encoding") {
+            if name_str.eq_ignore_ascii_case("transfer-encoding") {
                 te_values.push(val.clone());
-            } else if name.eq_ignore_ascii_case("content-length") {
+            } else if name_str.eq_ignore_ascii_case("content-length") {
                 if content_length.is_some() {
                     bail!("duplicate response Content-Length header");
                 }
                 let cl = parse_strict_content_length(&val)?;
-                if cl > self.max_response_bytes {
-                    bail!(
-                        "response Content-Length ({cl} B) exceeds limit ({} B)",
-                        self.max_response_bytes
-                    );
-                }
                 content_length = Some(cl);
-            } else if name.eq_ignore_ascii_case("connection") {
+            } else if name_str.eq_ignore_ascii_case("connection") {
                 for tok in val.split(',') {
                     let t = trim_http_ows(tok);
                     if t.eq_ignore_ascii_case("close") {
@@ -2268,30 +3796,32 @@ impl HttpResponseStreamTracker {
                 }
             }
 
-            headers.push((name, val));
+            if retain_headers {
+                headers.push((name_str.to_string(), val));
+            }
         }
 
-        // Handle interim 1xx responses before setting final framing.
-        if status_code == 101 {
-            bail!("HTTP 101 Switching Protocols is not supported");
-        }
-        if (100..200).contains(&status_code) {
-            if !te_values.is_empty() || content_length.is_some() {
-                bail!("interim {status_code} HTTP response must not carry Transfer-Encoding or Content-Length");
-            }
+        // Complete accepted interim 1xx response before waiting for the next header block.
+        if is_interim {
             self.interim_count = self.interim_count.saturating_add(1);
-            if self.interim_count > MAX_INTERIM_RESPONSES {
-                bail!(
-                    "too many interim 1xx HTTP responses (exceeded {MAX_INTERIM_RESPONSES})"
-                );
-            }
             self.parse_offset = head_end + 4;
             self.header_scan_pos = self.parse_offset;
             self.status_line = None;
             self.status_code = None;
             self.headers.clear();
+            self.final_secret_headers.clear();
             self.framing = ResponseFraming::ReadingHeaders;
             return Ok(());
+        }
+
+        // RFC 9110 §8.6 & RFC 9112 §6.1: 204 No Content MUST NOT carry Content-Length or Transfer-Encoding.
+        if status_code == 204 && (!te_values.is_empty() || content_length.is_some()) {
+            bail!("HTTP 204 No Content response must not carry Transfer-Encoding or Content-Length");
+        }
+
+        // RFC 9112 §6.1: HTTP/1.0 responses MUST NOT carry Transfer-Encoding.
+        if is_http_1_0 && !te_values.is_empty() {
+            bail!("HTTP/1.0 response must not carry Transfer-Encoding");
         }
 
         // RFC 9112 §6.3: Reject responses carrying BOTH Transfer-Encoding and Content-Length.
@@ -2305,16 +3835,17 @@ impl HttpResponseStreamTracker {
             let te_refs: Vec<&str> = te_values.iter().map(String::as_str).collect();
             let tokens = parse_transfer_encoding_tokens(&te_refs)?;
             if tokens.len() != 1 || tokens[0] != "chunked" {
-                bail!("unsupported response Transfer-Encoding token list: {tokens:?}");
+                bail!("unsupported response Transfer-Encoding token list");
             }
             true
         };
 
-        let body_start = head_end + 4;
-        self.body_start = body_start;
+        let body_start_buf = head_end + 4;
+        self.body_start = self.drained_wire_bytes + body_start_buf;
         self.status_line = Some(status_line);
         self.status_code = Some(status_code);
         self.headers = headers;
+        self.final_secret_headers = std::mem::take(&mut block_raw_secrets.0);
 
         let default_keep_alive = if has_conn_close {
             false
@@ -2325,19 +3856,29 @@ impl HttpResponseStreamTracker {
         };
 
         if self.request_is_head || status_code == 204 || status_code == 304 {
+            // Bodyless responses (`HEAD`, `204`, `304`) never read a message body on the wire, so
+            // representation `Content-Length` metadata on `HEAD`/`304` is NOT capped to `max_body_bytes`.
             self.framing = ResponseFraming::ZeroBody;
             self.keep_alive = default_keep_alive;
         } else if is_chunked {
             self.framing = ResponseFraming::Chunked(ChunkedTracker {
-                cursor: body_start,
-                scan_pos: body_start,
+                cursor: body_start_buf,
+                scan_pos: body_start_buf,
                 phase: ChunkPhase::ReadingSizeLine,
                 decoded_body: Vec::new(),
+                decoded_body_len: 0,
                 trailer_lines: 0,
                 trailer_bytes: 0,
+                trailers_start: None,
             });
             self.keep_alive = default_keep_alive;
         } else if let Some(cl) = content_length {
+            if cl > self.max_body_bytes {
+                bail!(
+                    "response Content-Length ({cl} B) exceeds limit ({} B)",
+                    self.max_body_bytes
+                );
+            }
             self.framing = ResponseFraming::ContentLength(cl);
             self.keep_alive = default_keep_alive;
         } else {
@@ -2349,14 +3890,17 @@ impl HttpResponseStreamTracker {
     }
 
     fn advance_body(&mut self) -> Result<()> {
-        let max_response_bytes = self.max_response_bytes;
+        let max_body_bytes = self.max_body_bytes;
+        let framing_only = self.framing_only;
+        let total_wire_bytes = self.total_wire_bytes;
+        let drained_wire_bytes = self.drained_wire_bytes;
         match &mut self.framing {
             ResponseFraming::ReadingHeaders => Ok(()),
             ResponseFraming::ZeroBody => {
-                if self.raw.len() > self.body_start {
+                if total_wire_bytes > self.body_start {
                     bail!(
                         "unexpected {} body bytes on {}-status zero-body response",
-                        self.raw.len() - self.body_start,
+                        total_wire_bytes - self.body_start,
                         self.status_code.unwrap_or(0)
                     );
                 }
@@ -2364,7 +3908,7 @@ impl HttpResponseStreamTracker {
                 Ok(())
             }
             ResponseFraming::ContentLength(cl) => {
-                let got = self.raw.len() - self.body_start;
+                let got = total_wire_bytes - self.body_start;
                 if got > *cl {
                     bail!("response body ({got} B) exceeds Content-Length ({cl} B)");
                 }
@@ -2373,15 +3917,39 @@ impl HttpResponseStreamTracker {
                 }
                 Ok(())
             }
-            ResponseFraming::UntilEof => Ok(()),
+            ResponseFraming::UntilEof => {
+                let body_len = total_wire_bytes - self.body_start;
+                if body_len > max_body_bytes {
+                    bail!(
+                        "HTTP response body ({body_len} B) exceeds limit ({max_body_bytes} B)"
+                    );
+                }
+                Ok(())
+            }
             ResponseFraming::Chunked(st) => {
+                let chunked_wire_len = total_wire_bytes - self.body_start;
+                if chunked_wire_len > MAX_CHUNKED_WIRE_BYTES {
+                    bail!(
+                        "chunked response wire bytes ({chunked_wire_len} B) exceed limit ({MAX_CHUNKED_WIRE_BYTES} B)"
+                    );
+                }
                 loop {
                     match st.phase {
                         ChunkPhase::ReadingSizeLine => {
                             let search_from = st.scan_pos.max(st.cursor);
                             let Some(crlf_pos) = find_sub(&self.raw, b"\r\n", search_from) else {
                                 st.scan_pos = self.raw.len().saturating_sub(1).max(st.cursor);
-                                if self.raw.len() - st.cursor > 8192 {
+                                let pending_len = self.raw.len() - st.cursor;
+                                // Exclude a lone trailing '\r' whose matching '\n' may arrive in
+                                // the next read so exact 8,192-byte size lines never depend on
+                                // read boundaries.
+                                let effective_len =
+                                    if pending_len > 0 && self.raw.last() == Some(&b'\r') {
+                                        pending_len - 1
+                                    } else {
+                                        pending_len
+                                    };
+                                if effective_len > 8192 {
                                     bail!("chunk size line exceeds 8192 bytes");
                                 }
                                 break;
@@ -2391,21 +3959,23 @@ impl HttpResponseStreamTracker {
                             }
                             let line = &self.raw[st.cursor..crlf_pos];
                             let size = parse_chunk_size_line(line)?;
-                            st.cursor = crlf_pos + 2;
-                            st.scan_pos = st.cursor;
                             if size == 0 {
+                                st.cursor = crlf_pos + 2;
+                                st.scan_pos = st.cursor;
+                                st.trailers_start = Some(drained_wire_bytes + st.cursor);
                                 st.phase = ChunkPhase::ReadingTrailers;
                             } else {
                                 let next_total = st
-                                    .decoded_body
-                                    .len()
+                                    .decoded_body_len
                                     .checked_add(size)
                                     .ok_or_else(|| anyhow::anyhow!("chunked response body overflow"))?;
-                                if next_total > max_response_bytes {
+                                if next_total > max_body_bytes {
                                     bail!(
-                                        "chunked response body ({next_total} B) exceeds limit ({max_response_bytes} B)"
+                                        "chunked response body ({next_total} B) exceeds limit ({max_body_bytes} B)"
                                     );
                                 }
+                                st.cursor = crlf_pos + 2;
+                                st.scan_pos = st.cursor;
                                 st.phase = ChunkPhase::ReadingData { remaining: size };
                             }
                         }
@@ -2415,8 +3985,11 @@ impl HttpResponseStreamTracker {
                                 break;
                             }
                             let take = avail.min(*remaining);
-                            st.decoded_body
-                                .extend_from_slice(&self.raw[st.cursor..st.cursor + take]);
+                            if !framing_only {
+                                st.decoded_body
+                                    .extend_from_slice(&self.raw[st.cursor..st.cursor + take]);
+                            }
+                            st.decoded_body_len += take;
                             st.cursor += take;
                             *remaining -= take;
                             if *remaining == 0 {
@@ -2440,7 +4013,16 @@ impl HttpResponseStreamTracker {
                             let search_from = st.scan_pos.max(st.cursor);
                             let Some(crlf_pos) = find_sub(&self.raw, b"\r\n", search_from) else {
                                 st.scan_pos = self.raw.len().saturating_sub(1).max(st.cursor);
-                                if st.trailer_bytes.saturating_add(self.raw.len() - st.cursor)
+                                let pending_len = self.raw.len() - st.cursor;
+                                // Exclude a lone trailing '\r' (which may begin the final blank
+                                // "\r\n" terminator after exactly MAX_TRAILER_BYTES).
+                                let effective_pending =
+                                    if pending_len > 0 && self.raw.last() == Some(&b'\r') {
+                                        pending_len - 1
+                                    } else {
+                                        pending_len
+                                    };
+                                if st.trailer_bytes.saturating_add(effective_pending)
                                     > MAX_TRAILER_BYTES
                                 {
                                     bail!(
@@ -2451,21 +4033,37 @@ impl HttpResponseStreamTracker {
                             };
                             if crlf_pos == st.cursor {
                                 // Empty trailer line terminates the chunked body.
-                                // Check for unexpected trailing bytes BEFORE marking complete!
-                                st.cursor = crlf_pos + 2;
-                                st.scan_pos = st.cursor;
-                                if st.cursor < self.raw.len() {
+                                // Check for unexpected trailing bytes BEFORE advancing `st.cursor`
+                                // or marking complete!
+                                let next_cursor = crlf_pos + 2;
+                                if next_cursor < self.raw.len() {
                                     bail!(
                                         "received {} unexpected trailing bytes after terminal chunk",
-                                        self.raw.len() - st.cursor
+                                        self.raw.len() - next_cursor
                                     );
                                 }
+                                st.cursor = next_cursor;
+                                st.scan_pos = st.cursor;
                                 st.phase = ChunkPhase::Done;
                                 self.complete = true;
                                 break;
                             }
                             let trailer_line = &self.raw[st.cursor..crlf_pos];
                             validate_trailer_line(trailer_line)?;
+                            // [R7-H-M4 / R8-HTTP-H1] Retain exact raw credential/auth header value
+                            // bytes from validated chunked trailers and fail closed on cap overflow.
+                            if !framing_only
+                                && let Some(colon) = trailer_line.iter().position(|&b| b == b':')
+                                && let Ok(name) = std::str::from_utf8(&trailer_line[..colon])
+                            {
+                                record_accumulated_response_secret(
+                                    &mut self.accumulated_extra_secret_headers,
+                                    &mut self.accumulated_extra_secret_seen,
+                                    &mut self.accumulated_extra_secret_bytes,
+                                    name,
+                                    &trailer_line[colon + 1..],
+                                )?;
+                            }
                             st.trailer_lines += 1;
                             if st.trailer_lines > MAX_TRAILER_LINES {
                                 bail!(
@@ -2539,7 +4137,8 @@ pub fn parse_request_model_and_summary(
         }
     };
 
-    let Ok(val) = serde_json::from_slice::<Value>(json_bytes) else {
+    let trimmed_json = json_bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(json_bytes);
+    let Ok(val) = crate::policy::parse_json_value_no_duplicate_keys(trimmed_json) else {
         return (None, String::new());
     };
 
@@ -2731,16 +4330,387 @@ fn trim_ascii_ows_bytes(mut s: &[u8]) -> &[u8] {
     s
 }
 
-fn push_unique_candidate(out: &mut Vec<Vec<u8>>, val: Vec<u8>) {
-    if val.len() >= 6 && !out.contains(&val) {
-        out.push(val);
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[derive(Default)]
+struct AggregateCandidateBudget {
+    count: usize,
+    total_bytes: usize,
+    exceeded: bool,
+}
+
+#[derive(Default)]
+struct SecretCandidateSet {
+    items: Vec<Vec<u8>>,
+    seen_hashes: HashSet<u64>,
+    #[cfg(test)]
+    total_bytes: usize,
+    budget_exceeded: bool,
+}
+
+impl Drop for SecretCandidateSet {
+    fn drop(&mut self) {
+        for v in &mut self.items {
+            v.zeroize();
+        }
     }
 }
 
-fn push_unique_vec(out: &mut Vec<Vec<u8>>, val: Vec<u8>) {
-    if !val.is_empty() && !out.contains(&val) {
-        out.push(val);
+impl SecretCandidateSet {
+    fn push_slice_with_budget(
+        &mut self,
+        val: &[u8],
+        agg: &mut AggregateCandidateBudget,
+    ) -> bool {
+        if val.len() < MIN_SECRET_SLICE_LEN {
+            return true;
+        }
+        if self.budget_exceeded || agg.exceeded {
+            self.budget_exceeded = true;
+            agg.exceeded = true;
+            return false;
+        }
+        let h = fnv1a_64(val);
+        if self.seen_hashes.contains(&h)
+            && self.items.iter().any(|existing| existing.as_slice() == val)
+        {
+            return true;
+        }
+        if agg.count >= MAX_SECRET_CANDIDATES
+            || agg
+                .total_bytes
+                .checked_add(val.len())
+                .is_none_or(|n| n > MAX_SECRET_CANDIDATE_TOTAL_BYTES)
+        {
+            self.budget_exceeded = true;
+            agg.exceeded = true;
+            return false;
+        }
+        agg.count += 1;
+        agg.total_bytes += val.len();
+        #[cfg(test)]
+        {
+            self.total_bytes += val.len();
+        }
+        self.seen_hashes.insert(h);
+        self.items.push(val.to_vec());
+        true
     }
+}
+
+#[derive(Default)]
+struct EncodedNeedles {
+    raw: Vec<Vec<u8>>,
+    hex_lower: Vec<Vec<u8>>,
+    hex_upper: Vec<Vec<u8>>,
+    b64_std: Vec<Vec<u8>>,
+    b64_url: Vec<Vec<u8>>,
+    url: Vec<Vec<u8>>,
+    json: Vec<Vec<u8>>,
+}
+
+impl Drop for EncodedNeedles {
+    fn drop(&mut self) {
+        for list in [
+            &mut self.raw,
+            &mut self.hex_lower,
+            &mut self.hex_upper,
+            &mut self.b64_std,
+            &mut self.b64_url,
+            &mut self.url,
+            &mut self.json,
+        ] {
+            for v in list.iter_mut() {
+                v.zeroize();
+            }
+        }
+    }
+}
+
+const LEAK_KIND_RAW: u8 = 1 << 0;
+const LEAK_KIND_HEX_LOWER: u8 = 1 << 1;
+const LEAK_KIND_HEX_UPPER: u8 = 1 << 2;
+const LEAK_KIND_B64_STD: u8 = 1 << 3;
+const LEAK_KIND_B64_URL: u8 = 1 << 4;
+const LEAK_KIND_URL: u8 = 1 << 5;
+const LEAK_KIND_JSON: u8 = 1 << 6;
+const LEAK_KIND_DECODED_MASK: u8 = LEAK_KIND_RAW
+    | LEAK_KIND_HEX_LOWER
+    | LEAK_KIND_HEX_UPPER
+    | LEAK_KIND_B64_STD
+    | LEAK_KIND_B64_URL;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LeakMatchTag {
+    secret_idx: u32,
+    kind: u8,
+}
+
+struct AcNode {
+    edges: Vec<(u8, u32)>,
+    fail: u32,
+    dict_link: u32,
+    output_start: u32,
+    output_len: u32,
+}
+
+#[inline]
+fn ac_lookup_edge(edges: &[(u8, u32)], b: u8) -> Option<u32> {
+    if edges.len() <= 8 {
+        for &(k, next) in edges {
+            if k == b {
+                return Some(next);
+            }
+            if k > b {
+                break;
+            }
+        }
+        None
+    } else {
+        edges
+            .binary_search_by_key(&b, |&(k, _)| k)
+            .ok()
+            .map(|pos| edges[pos].1)
+    }
+}
+
+struct SecretAhoCorasickBuilder {
+    nodes: Vec<AcNode>,
+    node_outputs: Vec<Vec<LeakMatchTag>>,
+}
+
+impl Drop for SecretAhoCorasickBuilder {
+    fn drop(&mut self) {
+        for node in &mut self.nodes {
+            for (b, next) in &mut node.edges {
+                b.zeroize();
+                next.zeroize();
+            }
+            node.edges.clear();
+        }
+    }
+}
+
+impl SecretAhoCorasickBuilder {
+    fn new() -> Self {
+        Self {
+            nodes: vec![AcNode {
+                edges: Vec::new(),
+                fail: 0,
+                dict_link: 0,
+                output_start: 0,
+                output_len: 0,
+            }],
+            node_outputs: vec![Vec::new()],
+        }
+    }
+
+    fn insert(&mut self, pattern: &[u8], tag: LeakMatchTag) {
+        if pattern.is_empty() {
+            return;
+        }
+        let mut state: usize = 0;
+        for &b in pattern {
+            match self.nodes[state].edges.binary_search_by_key(&b, |&(k, _)| k) {
+                Ok(pos) => {
+                    state = self.nodes[state].edges[pos].1 as usize;
+                }
+                Err(insert_pos) => {
+                    let next_id = self.nodes.len() as u32;
+                    self.nodes[state].edges.insert(insert_pos, (b, next_id));
+                    self.nodes.push(AcNode {
+                        edges: Vec::new(),
+                        fail: 0,
+                        dict_link: 0,
+                        output_start: 0,
+                        output_len: 0,
+                    });
+                    self.node_outputs.push(Vec::new());
+                    state = next_id as usize;
+                }
+            }
+        }
+        let outs = &mut self.node_outputs[state];
+        if !outs.contains(&tag) {
+            outs.push(tag);
+        }
+    }
+
+    fn build(mut self) -> SecretAhoCorasick {
+        let mut nodes = std::mem::take(&mut self.nodes);
+        let node_outputs = std::mem::take(&mut self.node_outputs);
+
+        let mut root_goto = [0u32; 256];
+        let mut queue: VecDeque<u32> = VecDeque::new();
+
+        for &(b, child) in &nodes[0].edges {
+            root_goto[b as usize] = child;
+            queue.push_back(child);
+        }
+
+        while let Some(u) = queue.pop_front() {
+            let u_idx = u as usize;
+            let edge_count = nodes[u_idx].edges.len();
+            for ei in 0..edge_count {
+                let (b, v) = nodes[u_idx].edges[ei];
+                let mut f = nodes[u_idx].fail;
+                let fail_target = loop {
+                    if f == 0 {
+                        break root_goto[b as usize];
+                    }
+                    if let Some(next) = ac_lookup_edge(&nodes[f as usize].edges, b) {
+                        break next;
+                    }
+                    f = nodes[f as usize].fail;
+                };
+                let v_idx = v as usize;
+                nodes[v_idx].fail = fail_target;
+                let ft_idx = fail_target as usize;
+                nodes[v_idx].dict_link = if !node_outputs[ft_idx].is_empty() {
+                    fail_target
+                } else {
+                    nodes[ft_idx].dict_link
+                };
+                queue.push_back(v);
+            }
+        }
+
+        let mut outputs: Vec<LeakMatchTag> = Vec::new();
+        for (idx, outs) in node_outputs.into_iter().enumerate() {
+            if !outs.is_empty() {
+                nodes[idx].output_start = outputs.len() as u32;
+                nodes[idx].output_len = outs.len() as u32;
+                outputs.extend(outs);
+            }
+        }
+
+        SecretAhoCorasick {
+            root_goto,
+            nodes,
+            outputs,
+        }
+    }
+}
+
+/// Pure-Rust sparse-edge Aho-Corasick multi-pattern matcher with dictionary suffix links and
+/// generation-stamped output deduplication (`O(N + total_outputs)` per haystack pass) plus full
+/// `Drop` zeroization of all pattern transition bytes.
+struct SecretAhoCorasick {
+    root_goto: [u32; 256],
+    nodes: Vec<AcNode>,
+    outputs: Vec<LeakMatchTag>,
+}
+
+impl Drop for SecretAhoCorasick {
+    fn drop(&mut self) {
+        self.root_goto.zeroize();
+        for node in &mut self.nodes {
+            for (b, next) in &mut node.edges {
+                b.zeroize();
+                next.zeroize();
+            }
+            node.edges.clear();
+            node.fail.zeroize();
+            node.dict_link.zeroize();
+        }
+    }
+}
+
+impl SecretAhoCorasick {
+    fn is_empty(&self) -> bool {
+        self.outputs.is_empty()
+    }
+
+    fn scan_into(
+        &self,
+        hay: &[u8],
+        kind_filter: u8,
+        hit_masks: &mut [u8],
+        seen_gen: &mut [u32],
+        cur_gen: &mut u32,
+    ) {
+        if self.outputs.is_empty() || hay.is_empty() {
+            return;
+        }
+        if *cur_gen == u32::MAX {
+            seen_gen.fill(0);
+            *cur_gen = 1;
+        } else {
+            *cur_gen += 1;
+        }
+        let pass_gen = *cur_gen;
+
+        let mut state: u32 = 0;
+        for &b in hay {
+            state = loop {
+                if state == 0 {
+                    break self.root_goto[b as usize];
+                }
+                if let Some(next) = ac_lookup_edge(&self.nodes[state as usize].edges, b) {
+                    break next;
+                }
+                state = self.nodes[state as usize].fail;
+            };
+
+            let s_idx = state as usize;
+            let mut out_state = if self.nodes[s_idx].output_len > 0 {
+                state
+            } else {
+                self.nodes[s_idx].dict_link
+            };
+            while out_state != 0 {
+                let o_idx = out_state as usize;
+                if seen_gen[o_idx] == pass_gen {
+                    break;
+                }
+                seen_gen[o_idx] = pass_gen;
+                let node = &self.nodes[o_idx];
+                let start = node.output_start as usize;
+                let end = start + node.output_len as usize;
+                for tag in &self.outputs[start..end] {
+                    let bits = tag.kind & kind_filter;
+                    if bits != 0 {
+                        hit_masks[tag.secret_idx as usize] |= bits;
+                    }
+                }
+                out_state = node.dict_link;
+            }
+        }
+    }
+}
+
+fn push_encoded_needle(
+    list: &mut Vec<Vec<u8>>,
+    total_bytes: &mut usize,
+    budget_exceeded: &mut bool,
+    mut val: Vec<u8>,
+) -> bool {
+    if *budget_exceeded {
+        val.zeroize();
+        return false;
+    }
+    if val.is_empty() || list.contains(&val) {
+        val.zeroize();
+        return true;
+    }
+    if total_bytes
+        .checked_add(val.len())
+        .is_none_or(|n| n > MAX_ENCODED_CANDIDATE_BYTES)
+    {
+        val.zeroize();
+        *budget_exceeded = true;
+        return false;
+    }
+    *total_bytes += val.len();
+    list.push(val);
+    true
 }
 
 fn base64_decode_flexible(input: &[u8]) -> Option<Vec<u8>> {
@@ -2812,12 +4782,21 @@ fn is_base64_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'/' | b'=')
 }
 
-fn parse_three_segment_jwt(cand: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+fn parse_three_segment_jwt(cand: &[u8]) -> Option<(&[u8], &[u8], Option<&[u8]>)> {
     let mut parts = cand.split(|&b| b == b'.');
     let h = parts.next()?;
     let p = parts.next()?;
     let s = parts.next()?;
-    if parts.next().is_some() || h.is_empty() || p.is_empty() || s.is_empty() {
+    if parts.next().is_some() || h.is_empty() || p.is_empty() {
+        return None;
+    }
+    if s.is_empty() {
+        // [R11-HTTP-M5] Recognize RFC 7519 §6 unsecured 3-segment JWTs (`header.payload.` with
+        // empty signature segment) using the same structural JOSE header + Base64URL payload check
+        // as query screening so identity claims in their payload are still scanned for leaks.
+        if h.iter().all(|&b| is_base64_token_byte(b)) && is_structural_unsecured_jwt_segments(h, p) {
+            return Some((h, p, None));
+        }
         return None;
     }
     if !h.iter().all(|&b| is_base64_token_byte(b))
@@ -2826,28 +4805,51 @@ fn parse_three_segment_jwt(cand: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     {
         return None;
     }
-    Some((h, p, s))
+    Some((h, p, Some(s)))
 }
 
-fn collect_jwt_claim_strings(val: &Value, depth: usize, out: &mut Vec<Vec<u8>>) {
+fn collect_jwt_claim_strings(
+    val: &Value,
+    depth: usize,
+    out: &mut SecretCandidateSet,
+    agg: &mut AggregateCandidateBudget,
+) {
+    if out.budget_exceeded || agg.exceeded {
+        return;
+    }
     let Some(map) = val.as_object() else {
         return;
     };
     for (k, v) in map {
-        if matches!(k.as_str(), "email" | "chatgpt_user_id" | "sub" | "name") {
+        if out.budget_exceeded || agg.exceeded {
+            return;
+        }
+        if matches!(
+            k.as_str(),
+            "email" | "chatgpt_user_id" | "sub" | "name" | "preferred_username"
+        ) {
             if let Some(s) = v.as_str() {
                 let t = s.trim();
-                if t.len() >= 6 {
-                    push_unique_candidate(out, t.as_bytes().to_vec());
+                if t.len() >= MIN_SECRET_SLICE_LEN
+                    && !out.push_slice_with_budget(t.as_bytes(), agg)
+                {
+                    return;
                 }
             }
         } else if depth < 4 && v.is_object() {
-            collect_jwt_claim_strings(v, depth + 1, out);
+            collect_jwt_claim_strings(v, depth + 1, out, agg);
         }
     }
 }
 
-fn extract_jwt_claim_needles(payload_b64: &[u8], out: &mut Vec<Vec<u8>>) {
+fn extract_jwt_claim_needles(
+    payload_b64: &[u8],
+    out: &mut SecretCandidateSet,
+    agg: &mut AggregateCandidateBudget,
+) {
+    if out.budget_exceeded || agg.exceeded {
+        return;
+    }
     let Some(raw) = base64_decode_flexible(payload_b64) else {
         return;
     };
@@ -2855,51 +4857,73 @@ fn extract_jwt_claim_needles(payload_b64: &[u8], out: &mut Vec<Vec<u8>>) {
     let Ok(val) = serde_json::from_slice::<Value>(&decoded) else {
         return;
     };
-    collect_jwt_claim_strings(&val, 0, out);
+    collect_jwt_claim_strings(&val, 0, out, agg);
 }
 
-fn extract_basic_auth_needles(secret: &[u8], out: &mut Vec<Vec<u8>>) {
-    let push_basic_decoded = |b64: &[u8], require_printable_colon: bool, out: &mut Vec<Vec<u8>>| {
+fn extract_basic_auth_needles(
+    secret: &[u8],
+    out: &mut SecretCandidateSet,
+    agg: &mut AggregateCandidateBudget,
+) {
+    let push_basic_decoded = |b64: &[u8],
+                              require_utf8_colon: bool,
+                              out: &mut SecretCandidateSet,
+                              agg: &mut AggregateCandidateBudget| {
+        if out.budget_exceeded || agg.exceeded {
+            return;
+        }
         let Some(raw) = base64_decode_flexible(b64) else {
             return;
         };
         let decoded = Zeroizing::new(raw);
-        if require_printable_colon {
-            if decoded.len() < 8 || !decoded.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
+        if require_utf8_colon {
+            if decoded.len() < MIN_SECRET_SLICE_LEN {
+                return;
+            }
+            // Allow RFC 7617 UTF-8 `user:password` credentials (without C0/C1/DEL control
+            // chars) while rejecting arbitrary binary blobs.
+            let Ok(decoded_str) = std::str::from_utf8(&decoded) else {
+                return;
+            };
+            if decoded_str.chars().any(char::is_control) {
                 return;
             }
             let Some(colon) = decoded.iter().position(|&b| b == b':') else {
                 return;
             };
-            if colon == 0 || colon + 1 >= decoded.len() {
+            if colon + 1 >= decoded.len() {
                 return;
             }
         }
-        if decoded.len() >= 8 {
-            push_unique_candidate(out, decoded.to_vec());
+        if decoded.len() >= MIN_SECRET_SLICE_LEN && !out.push_slice_with_budget(&decoded, agg) {
+            return;
         }
         if let Some(colon) = decoded.iter().position(|&b| b == b':') {
             let pw = &decoded[colon + 1..];
-            if pw.len() >= 8 {
-                push_unique_candidate(out, pw.to_vec());
+            if pw.len() >= MIN_SECRET_SLICE_LEN {
+                let _ = out.push_slice_with_budget(pw, agg);
             }
         }
     };
 
     let trimmed = trim_ascii_ows_bytes(secret);
-    let rest = if trimmed.len() > 14 && trimmed[..14].eq_ignore_ascii_case(b"authorization:") {
+    let rest = if trimmed.len() > 20 && trimmed[..20].eq_ignore_ascii_case(b"proxy-authorization:") {
+        trim_ascii_ows_bytes(&trimmed[20..])
+    } else if trimmed.len() > 14 && trimmed[..14].eq_ignore_ascii_case(b"authorization:") {
         trim_ascii_ows_bytes(&trimmed[14..])
     } else {
         trimmed
     };
 
     if rest.len() > 6 && rest[..6].eq_ignore_ascii_case(b"basic ") {
+        // Known RFC 7617 Basic scheme: decode unconditionally (supporting UTF-8, ISO-8859-1,
+        // and empty-username `:password` credentials without ASCII-only heuristics).
         let b64 = trim_ascii_ows_bytes(&rest[6..]);
-        push_basic_decoded(b64, false, out);
+        push_basic_decoded(b64, false, out, agg);
     } else {
-        // Also handle standalone `<b64>` slices (e.g., from `SplitRequest::secret_slices()` where
-        // `"Basic "` remained in the public header template).
-        push_basic_decoded(trimmed, true, out);
+        // Untyped fallback for standalone `<b64>` slices (e.g., from `SplitRequest::secret_slices()`
+        // where `"Basic "` remained in the public header template).
+        push_basic_decoded(trimmed, true, out, agg);
     }
 }
 
@@ -2912,34 +4936,288 @@ const API_KEY_PREFIXES: &[&[u8]] = &[
     b"ya29.",
 ];
 
-fn extract_embedded_api_key_needles(buf: &[u8], out: &mut Vec<Vec<u8>>) {
-    for &pfx in API_KEY_PREFIXES {
-        let mut from = 0usize;
-        while let Some(pos) = find_sub(buf, pfx, from) {
-            if pos == 0 || !buf[pos - 1].is_ascii_alphanumeric() {
-                let tail = &buf[pos..];
-                let tok_len = tail
-                    .iter()
-                    .take_while(|&&b| {
-                        !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'"' | b'\'' | b'<' | b'>')
-                    })
-                    .count();
-                let tok = &tail[..tok_len];
-                if tok.len() >= 12 {
-                    push_unique_candidate(out, tok.to_vec());
-                    push_unique_candidate(out, tok[..12].to_vec());
+fn is_api_key_token_delim(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'"' | b'\'' | b'<' | b'>'
+    )
+}
+
+fn extract_embedded_api_key_needles(
+    buf: &[u8],
+    out: &mut SecretCandidateSet,
+    agg: &mut AggregateCandidateBudget,
+) {
+    // Scan ALL candidate key boundaries across every token in ONE single forward pass, emitting a
+    // bounded fixed-length 12-byte needle per distinct match (deduplicated in O(1) so repeated
+    // prefixes like `sk-sk-sk-...` stay O(N), while distinct later keys in the same token are
+    // never silently dropped and overflow triggers fail-closed budget exhaustion).
+    let mut i = 0usize;
+    while i < buf.len() {
+        if out.budget_exceeded || agg.exceeded {
+            return;
+        }
+        while i < buf.len() && is_api_key_token_delim(buf[i]) {
+            i += 1;
+        }
+        let tok_start = i;
+        while i < buf.len() && !is_api_key_token_delim(buf[i]) {
+            i += 1;
+        }
+        let token = &buf[tok_start..i];
+        if token.len() < 12 {
+            continue;
+        }
+
+        let max_start = token.len() - 12;
+        for rel in 0..=max_start {
+            if out.budget_exceeded || agg.exceeded {
+                return;
+            }
+            if rel == 0 || !token[rel - 1].is_ascii_alphanumeric() {
+                let tail = &token[rel..];
+                if API_KEY_PREFIXES.iter().any(|pfx| tail.starts_with(pfx))
+                    && !out.push_slice_with_budget(&tail[..12], agg)
+                {
+                    return;
                 }
             }
-            from = pos + pfx.len();
         }
     }
 }
 
-fn percent_decode_lenient(hay: &[u8]) -> Option<Vec<u8>> {
+#[cfg(test)]
+fn extract_secret_candidates(secret: &[u8]) -> SecretCandidateSet {
+    let mut agg = AggregateCandidateBudget::default();
+    extract_typed_secret_candidates_with_budget(None, secret, &mut agg)
+}
+
+fn is_public_http_auth_scheme(bytes: &[u8]) -> bool {
+    let trimmed = trim_ascii_ows_bytes(bytes);
+    const SCHEMES: &[&[u8]] = &[
+        b"bearer",
+        b"basic",
+        b"digest",
+        b"hoba",
+        b"mutual",
+        b"negotiate",
+        b"oauth",
+        b"scram-sha-256",
+        b"vapid",
+    ];
+    SCHEMES.iter().any(|s| trimmed.eq_ignore_ascii_case(s))
+}
+
+fn extract_typed_secret_candidates_with_budget(
+    header_name: Option<&str>,
+    secret: &[u8],
+    agg: &mut AggregateCandidateBudget,
+) -> SecretCandidateSet {
+    let mut candidates = SecretCandidateSet::default();
+    if secret.len() < MIN_SECRET_SLICE_LEN {
+        return candidates;
+    }
+
+    let norm_header = header_name
+        .filter(|h| !h.is_empty())
+        .map(|h| h.to_ascii_lowercase().replace('_', "-"));
+    let is_request_cookie = norm_header.as_deref() == Some("cookie");
+    let is_response_set_cookie = norm_header.as_deref() == Some("set-cookie");
+    let is_ws_protocol = norm_header.as_deref() == Some("sec-websocket-protocol");
+    let is_auth_challenge = matches!(
+        norm_header.as_deref(),
+        Some("www-authenticate" | "proxy-authenticate")
+    );
+    let is_untyped = norm_header.is_none();
+
+    // [R8-HTTP-L3] Scheme-only `WWW-Authenticate` / `Proxy-Authenticate` challenges (e.g.
+    // `WWW-Authenticate: Bearer` or `WWW-Authenticate: Bearer, Digest`) contain only public
+    // HTTP authentication scheme keywords and must not become standalone secret candidates.
+    if is_auth_challenge
+        && secret.split(|&b| b == b',').all(|part| {
+            let trimmed = trim_ascii_ows_bytes(part);
+            trimmed.is_empty() || is_public_http_auth_scheme(trimmed)
+        })
+    {
+        return candidates;
+    }
+
+    let push_candidate = |candidates: &mut SecretCandidateSet,
+                          slice: &[u8],
+                          agg: &mut AggregateCandidateBudget|
+     -> bool {
+        if is_auth_challenge && is_public_http_auth_scheme(slice) {
+            return true;
+        }
+        candidates.push_slice_with_budget(slice, agg)
+    };
+
+    // 1. Collect base candidates: full secret, post-scheme token (trimming extra spaces),
+    //    `Sec-WebSocket-Protocol` comma-separated offers (R8-HTTP-M3), Base64-decoded Basic
+    //    credentials, and cookie/Set-Cookie values parsed strictly according to header context
+    //    (RFC 6265 §4.1.1 vs §4.2.1).
+    let is_structured_cookie = if is_ws_protocol {
+        false
+    } else if is_request_cookie || is_response_set_cookie {
+        secret.contains(&b';') || secret.contains(&b'=')
+    } else {
+        secret.contains(&b';')
+            && secret
+                .split(|&b| b == b';')
+                .any(|part| part.contains(&b'='))
+    };
+
+    if is_ws_protocol {
+        if !candidates.push_slice_with_budget(secret, agg) {
+            return candidates;
+        }
+        for part in secret.split(|&b| b == b',') {
+            let tok = trim_ascii_ows_bytes(part);
+            if !tok.is_empty() && !candidates.push_slice_with_budget(tok, agg) {
+                return candidates;
+            }
+        }
+    } else if !is_structured_cookie {
+        if !push_candidate(&mut candidates, secret, agg) {
+            return candidates;
+        }
+        if let Some(sp) = secret.iter().position(|&b| b == b' ') {
+            let tail = trim_ascii_ows_bytes(&secret[sp + 1..]);
+            if !push_candidate(&mut candidates, tail, agg) {
+                return candidates;
+            }
+        }
+    }
+
+    extract_basic_auth_needles(secret, &mut candidates, agg);
+    if candidates.budget_exceeded || agg.exceeded {
+        return candidates;
+    }
+
+    if is_response_set_cookie {
+        // RFC 6265 §4.1.1: ONLY the first `;`-delimited component of `Set-Cookie` is the
+        // `cookie-pair` (`name=value`); every subsequent component is a `Set-Cookie` metadata
+        // attribute (`Path`, `Domain`, `Expires`, `Max-Age`, `SameSite`, `HttpOnly`, `Secure`,
+        // etc.) and must be skipped. The first pair is NEVER skipped even if its cookie name
+        // happens to match a `Set-Cookie` attribute name (e.g., `Set-Cookie: Path=secret; Path=/`).
+        if let Some(first_pair) = secret.split(|&b| b == b';').next() {
+            let pair = trim_ascii_ows_bytes(first_pair);
+            if let Some(eq) = pair.iter().position(|&b| b == b'=') {
+                let mut val = trim_ascii_ows_bytes(&pair[eq + 1..]);
+                if val.len() >= 2 && val.first() == Some(&b'"') && val.last() == Some(&b'"') {
+                    val = &val[1..val.len() - 1];
+                }
+                if !candidates.push_slice_with_budget(val, agg) {
+                    return candidates;
+                }
+            } else if !candidates.push_slice_with_budget(pair, agg) {
+                return candidates;
+            }
+        }
+    } else if !is_ws_protocol && (is_request_cookie || secret.contains(&b';') || secret.contains(&b'='))
+    {
+        // RFC 6265 §4.2.1: Request `Cookie` headers contain ONLY `cookie-name=cookie-value`
+        // pairs (never `Set-Cookie` attributes), so cookies named `Path`, `Domain`, `HttpOnly`,
+        // etc. MUST NEVER be skipped. For untyped callers (`scan_for_secret_leaks`), skip
+        // `Set-Cookie` attributes ONLY after the first `;` (`idx > 0`), since `Set-Cookie`
+        // attributes cannot appear at `idx == 0`.
+        for (idx, pair) in secret.split(|&b| b == b';').enumerate() {
+            let pair = trim_ascii_ows_bytes(pair);
+            if let Some(eq) = pair.iter().position(|&b| b == b'=') {
+                let key = trim_ascii_ows_bytes(&pair[..eq]);
+                if is_untyped && idx > 0 && is_set_cookie_attr_name(key) {
+                    continue;
+                }
+                let mut val = trim_ascii_ows_bytes(&pair[eq + 1..]);
+                if val.len() >= 2 && val.first() == Some(&b'"') && val.last() == Some(&b'"') {
+                    val = &val[1..val.len() - 1];
+                }
+                if !push_candidate(&mut candidates, val, agg) {
+                    return candidates;
+                }
+            } else {
+                if is_untyped && idx > 0 && is_set_cookie_flag(pair) {
+                    continue;
+                }
+                if !push_candidate(&mut candidates, pair, agg) {
+                    return candidates;
+                }
+            }
+        }
+    }
+
+    // 2. Expand 3-segment JWT `.`-separated segments (both signed JWS and RFC 7519 §6 unsecured
+    //    `header.payload.` JWTs) and decoded identity claims (`email`, `chatgpt_user_id`, `sub`,
+    //    `name`, `preferred_username`), plus high-entropy API key 12-byte prefixes.
+    let base_count = candidates.items.len();
+    for idx in 0..base_count {
+        if candidates.budget_exceeded || agg.exceeded {
+            return candidates;
+        }
+        let cand = Zeroizing::new(candidates.items[idx].clone());
+        if let Some((h, p, sig)) = parse_three_segment_jwt(&cand) {
+            if !candidates.push_slice_with_budget(h, agg)
+                || !candidates.push_slice_with_budget(p, agg)
+                || sig.is_some_and(|s| !candidates.push_slice_with_budget(s, agg))
+            {
+                return candidates;
+            }
+            extract_jwt_claim_needles(p, &mut candidates, agg);
+            if candidates.budget_exceeded || agg.exceeded {
+                return candidates;
+            }
+        }
+        if API_KEY_PREFIXES.iter().any(|pfx| cand.starts_with(pfx))
+            && cand.len() >= 12
+            && !candidates.push_slice_with_budget(&cand[..12], agg)
+        {
+            return candidates;
+        }
+    }
+    let embedded_key_source = if is_response_set_cookie {
+        secret.split(|&b| b == b';').next().unwrap_or(secret)
+    } else {
+        secret
+    };
+    extract_embedded_api_key_needles(embedded_key_source, &mut candidates, agg);
+    if candidates.budget_exceeded || agg.exceeded {
+        return candidates;
+    }
+
+    // 3. Add 16-byte slices for long candidates (>= 24 bytes).
+    let expanded_count = candidates.items.len();
+    for idx in 0..expanded_count {
+        if candidates.budget_exceeded || agg.exceeded {
+            return candidates;
+        }
+        let cand_len = candidates.items[idx].len();
+        if cand_len >= 24 {
+            for off in [0, cand_len / 4, cand_len / 2, cand_len - 16] {
+                if off + 16 <= cand_len {
+                    let mut slice = Zeroizing::new([0u8; 16]);
+                    slice.copy_from_slice(&candidates.items[idx][off..off + 16]);
+                    if !candidates.push_slice_with_budget(slice.as_slice(), agg) {
+                        return candidates;
+                    }
+                }
+            }
+        }
+    }
+
+    // Always keep the full raw secret as a whole-string needle even for structured cookies,
+    // without slicing across cookie attribute metadata.
+    if is_structured_cookie {
+        let _ = push_candidate(&mut candidates, secret, agg);
+    }
+
+    candidates
+}
+
+fn percent_decode_lenient(hay: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     if !hay.contains(&b'%') {
         return None;
     }
-    let mut out = Vec::with_capacity(hay.len());
+    let mut out = Zeroizing::new(Vec::with_capacity(hay.len()));
     let mut changed = false;
     let mut i = 0usize;
     while i < hay.len() {
@@ -2958,6 +5236,37 @@ fn percent_decode_lenient(hay: &[u8]) -> Option<Vec<u8>> {
     if changed { Some(out) } else { None }
 }
 
+/// Leniently percent-decodes `buf` in place (`%XX` -> 1 byte, always shrinking `w <= r`),
+/// zeroizing any trailing freed bytes before truncating. Returns `true` if any escape was decoded.
+fn percent_decode_in_place(buf: &mut Vec<u8>) -> bool {
+    if !buf.contains(&b'%') {
+        return false;
+    }
+    let mut r = 0usize;
+    let mut w = 0usize;
+    let mut changed = false;
+    while r < buf.len() {
+        if buf[r] == b'%'
+            && r + 2 < buf.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(buf[r + 1]), hex_nibble(buf[r + 2]))
+        {
+            buf[w] = (hi << 4) | lo;
+            changed = true;
+            r += 3;
+            w += 1;
+        } else {
+            buf[w] = buf[r];
+            r += 1;
+            w += 1;
+        }
+    }
+    if changed {
+        buf[w..].zeroize();
+        buf.truncate(w);
+    }
+    changed
+}
+
 fn parse_hex_u16(bytes: &[u8]) -> Option<u16> {
     if bytes.len() != 4 {
         return None;
@@ -2969,11 +5278,11 @@ fn parse_hex_u16(bytes: &[u8]) -> Option<u16> {
     Some((d0 << 12) | (d1 << 8) | (d2 << 4) | d3)
 }
 
-fn json_unescape_haystack(hay: &[u8]) -> Option<Vec<u8>> {
+fn json_unescape_haystack(hay: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     if !hay.contains(&b'\\') {
         return None;
     }
-    let mut out = Vec::with_capacity(hay.len());
+    let mut out = Zeroizing::new(Vec::with_capacity(hay.len()));
     let mut changed = false;
     let mut i = 0usize;
     while i < hay.len() {
@@ -3102,7 +5411,315 @@ fn json_escape_bytes(input: &[u8], escape_html: bool, escape_slash: bool) -> Vec
     out
 }
 
-/// Scans `haystacks` (labeled byte buffers) for any leak of `secrets` (length >= 6 bytes)
+/// Scans `haystacks` (labeled byte buffers) for any leak of typed `secrets` (preserving header
+/// name and `Authorization` scheme context across request `Cookie`, response `Set-Cookie`, RFC
+/// 7617 Basic auth, and generic credential headers).
+///
+/// Builds the multi-pattern Aho-Corasick automaton FIRST (returning immediately with zero
+/// haystack scratch allocations if no eligible needles exist), then processes ONE haystack at a
+/// time — immediately zeroizing and releasing each decoded scratch view before creating the next
+/// (decoding `json_then_percent` in place so peak scratch memory is bounded by at most ONE single
+/// haystack).
+///
+/// Never includes secret bytes in the returned diagnostic strings.
+pub fn scan_for_typed_secret_leaks(
+    haystacks: &[(&str, &[u8])],
+    secrets: &[TypedSecretSlice<'_>],
+) -> Vec<String> {
+    let mut leaks: Vec<String> = Vec::new();
+
+    if !haystacks.iter().any(|(_, hay)| !hay.is_empty()) {
+        return leaks;
+    }
+
+    // Build ONE aggregate-budgeted multi-pattern Aho-Corasick automaton across ALL secrets
+    // combined (failing closed immediately if aggregate raw-candidate or encoded-needle budgets
+    // are exceeded) BEFORE allocating any decoded haystack scratch buffers.
+    let mut agg_raw_budget = AggregateCandidateBudget::default();
+    let mut agg_encoded_bytes = 0usize;
+    let mut agg_encoded_exceeded = false;
+    let mut ac_builder = SecretAhoCorasickBuilder::new();
+
+    for (secret_idx, typed) in secrets.iter().enumerate() {
+        let secret = typed.value;
+        if secret.len() < MIN_SECRET_SLICE_LEN {
+            continue;
+        }
+
+        // 1-3. Extract strictly aggregate-budgeted candidate slices (aggregate count <=
+        //      MAX_SECRET_CANDIDATES, aggregate bytes <= MAX_SECRET_CANDIDATE_TOTAL_BYTES).
+        let hdr_ctx = (!typed.header_name.is_empty()).then_some(typed.header_name);
+        let candidates =
+            extract_typed_secret_candidates_with_budget(hdr_ctx, secret, &mut agg_raw_budget);
+        if candidates.budget_exceeded || agg_raw_budget.exceeded {
+            leaks.push(format!(
+                "secret #{secret_idx}: secret scan candidate budget exceeded (fail-closed)"
+            ));
+            return leaks;
+        }
+
+        // 4. Expand encoded needles under ONE aggregate MAX_ENCODED_CANDIDATE_BYTES cap across
+        //    all secrets, inserting into the shared automaton and immediately zeroizing temporary
+        //    per-secret buffers on drop.
+        let mut encoded = EncodedNeedles::default();
+
+        for c in &candidates.items {
+            if agg_encoded_exceeded {
+                break;
+            }
+            if c.len() < MIN_SECRET_SLICE_LEN {
+                continue;
+            }
+            if !push_encoded_needle(
+                &mut encoded.raw,
+                &mut agg_encoded_bytes,
+                &mut agg_encoded_exceeded,
+                c.clone(),
+            ) {
+                break;
+            }
+            let hl = hex::encode(c);
+            if !push_encoded_needle(
+                &mut encoded.hex_lower,
+                &mut agg_encoded_bytes,
+                &mut agg_encoded_exceeded,
+                hl.into_bytes(),
+            ) {
+                break;
+            }
+            let hu = hex::encode_upper(c);
+            if !push_encoded_needle(
+                &mut encoded.hex_upper,
+                &mut agg_encoded_bytes,
+                &mut agg_encoded_exceeded,
+                hu.into_bytes(),
+            ) {
+                break;
+            }
+
+            // Alignment-invariant base64 cores for all 3 possible byte offsets (0, 1, 2 mod 3).
+            for shift in 0..3usize {
+                let mut core = base64_invariant_core(c, shift);
+                if core.len() >= 7 {
+                    let mut url_core: Vec<u8> = core
+                        .iter()
+                        .map(|&b| match b {
+                            b'+' => b'-',
+                            b'/' => b'_',
+                            other => other,
+                        })
+                        .collect();
+                    if !push_encoded_needle(
+                        &mut encoded.b64_std,
+                        &mut agg_encoded_bytes,
+                        &mut agg_encoded_exceeded,
+                        core,
+                    ) {
+                        url_core.zeroize();
+                        break;
+                    }
+                    if !push_encoded_needle(
+                        &mut encoded.b64_url,
+                        &mut agg_encoded_bytes,
+                        &mut agg_encoded_exceeded,
+                        url_core,
+                    ) {
+                        break;
+                    }
+                } else {
+                    core.zeroize();
+                }
+            }
+            if agg_encoded_exceeded {
+                break;
+            }
+
+            // URL-encoded variants (uppercase `%XX` and lowercase `%xx`), only when distinct from raw.
+            let mut url_upper = url_encode_bytes(c, true);
+            if url_upper.as_slice() != c.as_slice() {
+                if !push_encoded_needle(
+                    &mut encoded.url,
+                    &mut agg_encoded_bytes,
+                    &mut agg_encoded_exceeded,
+                    url_upper,
+                ) {
+                    break;
+                }
+                let url_lower = url_encode_bytes(c, false);
+                if !push_encoded_needle(
+                    &mut encoded.url,
+                    &mut agg_encoded_bytes,
+                    &mut agg_encoded_exceeded,
+                    url_lower,
+                ) {
+                    break;
+                }
+            } else {
+                url_upper.zeroize();
+            }
+
+            // JSON-escaped variants (standard, HTML-safe `<>&`, and slash-escaped `\/`).
+            for (esc_html, esc_slash) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let mut je = json_escape_bytes(c, esc_html, esc_slash);
+                if je.as_slice() != c.as_slice() {
+                    if !push_encoded_needle(
+                        &mut encoded.json,
+                        &mut agg_encoded_bytes,
+                        &mut agg_encoded_exceeded,
+                        je,
+                    ) {
+                        break;
+                    }
+                } else {
+                    je.zeroize();
+                }
+            }
+        }
+
+        if agg_encoded_exceeded {
+            leaks.push(format!(
+                "secret #{secret_idx}: secret scan encoded needle budget exceeded (fail-closed)"
+            ));
+            return leaks;
+        }
+
+        let sec_u32 = secret_idx as u32;
+        for (list, kind) in [
+            (&encoded.raw, LEAK_KIND_RAW),
+            (&encoded.hex_lower, LEAK_KIND_HEX_LOWER),
+            (&encoded.hex_upper, LEAK_KIND_HEX_UPPER),
+            (&encoded.b64_std, LEAK_KIND_B64_STD),
+            (&encoded.b64_url, LEAK_KIND_B64_URL),
+            (&encoded.url, LEAK_KIND_URL),
+            (&encoded.json, LEAK_KIND_JSON),
+        ] {
+            let tag = LeakMatchTag {
+                secret_idx: sec_u32,
+                kind,
+            };
+            for needle in list {
+                ac_builder.insert(needle, tag);
+            }
+        }
+        // `candidates` and `encoded` automatically zeroize all derived needle buffers on Drop.
+    }
+
+    let ac = ac_builder.build();
+    if ac.is_empty() {
+        return leaks;
+    }
+
+    let mut seen_gen = vec![0u32; ac.nodes.len()];
+    let mut cur_gen = 0u32;
+    let mut raw_hits = vec![0u8; secrets.len()];
+    let mut pd_hits = vec![0u8; secrets.len()];
+    let mut ju_hits = vec![0u8; secrets.len()];
+    let mut jp_hits = vec![0u8; secrets.len()];
+
+    // [R7-H-M8] Process ONE haystack at a time, immediately zeroizing and dropping each decoded
+    // scratch copy before allocating the next so peak scratch memory is bounded by at most ONE
+    // single haystack (never all haystacks × 3 copies simultaneously).
+    for &(label, raw) in haystacks {
+        if raw.is_empty() {
+            continue;
+        }
+
+        raw_hits.fill(0);
+        ac.scan_into(raw, 0xff, &mut raw_hits, &mut seen_gen, &mut cur_gen);
+
+        let has_pd = if let Some(pd) = percent_decode_lenient(raw) {
+            pd_hits.fill(0);
+            ac.scan_into(
+                &pd,
+                LEAK_KIND_DECODED_MASK,
+                &mut pd_hits,
+                &mut seen_gen,
+                &mut cur_gen,
+            );
+            true
+            // `pd` is zeroized and freed right here before `json_unescape_haystack` runs!
+        } else {
+            false
+        };
+
+        let (has_ju, has_jp) = if let Some(mut ju) = json_unescape_haystack(raw) {
+            ju_hits.fill(0);
+            ac.scan_into(
+                &ju,
+                LEAK_KIND_DECODED_MASK,
+                &mut ju_hits,
+                &mut seen_gen,
+                &mut cur_gen,
+            );
+            let has_jp = if percent_decode_in_place(&mut ju) {
+                jp_hits.fill(0);
+                ac.scan_into(
+                    &ju,
+                    LEAK_KIND_RAW,
+                    &mut jp_hits,
+                    &mut seen_gen,
+                    &mut cur_gen,
+                );
+                true
+            } else {
+                false
+            };
+            (true, has_jp)
+            // `ju` is zeroized and freed right here before advancing to the next haystack!
+        } else {
+            (false, false)
+        };
+
+        for secret_idx in 0..secrets.len() {
+            let mask = raw_hits[secret_idx];
+            let hit_raw = (mask & LEAK_KIND_RAW) != 0;
+            if hit_raw {
+                leaks.push(format!("{label}: leaked secret #{secret_idx} (raw)"));
+            }
+            if (mask & LEAK_KIND_HEX_LOWER) != 0 {
+                leaks.push(format!("{label}: leaked secret #{secret_idx} (hex)"));
+            } else if (mask & LEAK_KIND_HEX_UPPER) != 0 {
+                leaks.push(format!("{label}: leaked secret #{secret_idx} (hex-upper)"));
+            }
+            if (mask & LEAK_KIND_B64_STD) != 0 {
+                leaks.push(format!("{label}: leaked secret #{secret_idx} (base64)"));
+            } else if (mask & LEAK_KIND_B64_URL) != 0 {
+                leaks.push(format!("{label}: leaked secret #{secret_idx} (base64-url)"));
+            }
+            if (mask & LEAK_KIND_URL) != 0 {
+                leaks.push(format!("{label}: leaked secret #{secret_idx} (url-encoded)"));
+            }
+            if (mask & LEAK_KIND_JSON) != 0 {
+                leaks.push(format!("{label}: leaked secret #{secret_idx} (json-escaped)"));
+            }
+
+            let mut hit_decoded = false;
+            if !hit_raw && has_pd && (pd_hits[secret_idx] & LEAK_KIND_DECODED_MASK) != 0 {
+                leaks.push(format!(
+                    "{label}: leaked secret #{secret_idx} (percent-decoded)"
+                ));
+                hit_decoded = true;
+            }
+            if !hit_raw && has_ju && (ju_hits[secret_idx] & LEAK_KIND_DECODED_MASK) != 0 {
+                leaks.push(format!(
+                    "{label}: leaked secret #{secret_idx} (json-unescaped)"
+                ));
+                hit_decoded = true;
+            }
+            if !hit_raw && !hit_decoded && has_jp && (jp_hits[secret_idx] & LEAK_KIND_RAW) != 0 {
+                leaks.push(format!(
+                    "{label}: leaked secret #{secret_idx} (json-percent-decoded)"
+                ));
+            }
+        }
+    }
+
+    leaks
+}
+
+/// Scans `haystacks` (labeled byte buffers) for any leak of untyped `secrets` (length >= 6 bytes)
 /// in raw form, hex form (lowercase or uppercase), alignment-independent base64 substrings
 /// (both standard and URL-safe alphabets), URL-encoded form, JSON-escaped form, percent-decoded
 /// haystack copies, and JSON-unescaped haystack copies, including post-scheme tokens, Base64-decoded
@@ -3111,282 +5728,14 @@ fn json_escape_bytes(input: &[u8], escape_html: bool, escape_slash: bool) -> Vec
 ///
 /// Never includes secret bytes in the returned diagnostic strings.
 pub fn scan_for_secret_leaks(haystacks: &[(&str, &[u8])], secrets: &[&[u8]]) -> Vec<String> {
-    let mut leaks: Vec<String> = Vec::new();
-
-    // Precompute percent-decoded and JSON-unescaped copies once per haystack.
-    struct PreparedHaystack<'a> {
-        label: &'a str,
-        raw: &'a [u8],
-        percent_decoded: Option<Vec<u8>>,
-        json_unescaped: Option<Vec<u8>>,
-        json_then_percent: Option<Vec<u8>>,
-    }
-
-    impl Drop for PreparedHaystack<'_> {
-        fn drop(&mut self) {
-            if let Some(ref mut v) = self.percent_decoded {
-                v.zeroize();
-            }
-            if let Some(ref mut v) = self.json_unescaped {
-                v.zeroize();
-            }
-            if let Some(ref mut v) = self.json_then_percent {
-                v.zeroize();
-            }
-        }
-    }
-
-    let prepared_haystacks: Vec<PreparedHaystack<'_>> = haystacks
+    let typed: Vec<TypedSecretSlice<'_>> = secrets
         .iter()
-        .filter(|(_, hay)| !hay.is_empty())
-        .map(|&(label, raw)| {
-            let percent_decoded = percent_decode_lenient(raw);
-            let json_unescaped = json_unescape_haystack(raw);
-            let json_then_percent = json_unescaped
-                .as_deref()
-                .and_then(percent_decode_lenient);
-            PreparedHaystack {
-                label,
-                raw,
-                percent_decoded,
-                json_unescaped,
-                json_then_percent,
-            }
+        .map(|&value| TypedSecretSlice {
+            header_name: "",
+            value,
         })
         .collect();
-
-    if prepared_haystacks.is_empty() {
-        return leaks;
-    }
-
-    for (secret_idx, &secret) in secrets.iter().enumerate() {
-        if secret.len() < 6 {
-            continue;
-        }
-
-        // 1. Collect base candidates: full secret, post-scheme token (trimming extra spaces),
-        //    Base64-decoded Basic credentials, and multi-cookie `;`/`=` values (skipping
-        //    non-secret `Set-Cookie` metadata attributes like `path`, `domain`, `HttpOnly`).
-        let is_structured_cookie = secret.contains(&b';')
-            && secret
-                .split(|&b| b == b';')
-                .any(|part| part.contains(&b'='));
-
-        let mut base_candidates: Vec<Vec<u8>> = Vec::new();
-        if !is_structured_cookie {
-            push_unique_candidate(&mut base_candidates, secret.to_vec());
-            if let Some(sp) = secret.iter().position(|&b| b == b' ') {
-                let tail = trim_ascii_ows_bytes(&secret[sp + 1..]);
-                push_unique_candidate(&mut base_candidates, tail.to_vec());
-            }
-        }
-
-        extract_basic_auth_needles(secret, &mut base_candidates);
-
-        if secret.contains(&b';') || secret.contains(&b'=') {
-            for pair in secret.split(|&b| b == b';') {
-                let pair = trim_ascii_ows_bytes(pair);
-                if let Some(eq) = pair.iter().position(|&b| b == b'=') {
-                    let key = trim_ascii_ows_bytes(&pair[..eq]);
-                    if is_set_cookie_attr_name(key) {
-                        continue;
-                    }
-                    let mut val = trim_ascii_ows_bytes(&pair[eq + 1..]);
-                    if val.len() >= 2 && val.first() == Some(&b'"') && val.last() == Some(&b'"') {
-                        val = &val[1..val.len() - 1];
-                    }
-                    push_unique_candidate(&mut base_candidates, val.to_vec());
-                } else if !is_set_cookie_flag(pair) {
-                    push_unique_candidate(&mut base_candidates, pair.to_vec());
-                }
-            }
-        }
-
-        // 2. Expand 3-segment JWT `.`-separated segments and decoded identity claims
-        //    (`email`, `chatgpt_user_id`, `sub`, `name`), plus high-entropy API key 12-byte prefixes.
-        let mut candidates: Vec<Vec<u8>> = base_candidates.clone();
-        for cand in &base_candidates {
-            if let Some((h, p, s)) = parse_three_segment_jwt(cand) {
-                push_unique_candidate(&mut candidates, h.to_vec());
-                push_unique_candidate(&mut candidates, p.to_vec());
-                push_unique_candidate(&mut candidates, s.to_vec());
-                extract_jwt_claim_needles(p, &mut candidates);
-            }
-            if API_KEY_PREFIXES.iter().any(|pfx| cand.starts_with(pfx)) && cand.len() >= 12 {
-                push_unique_candidate(&mut candidates, cand[..12].to_vec());
-            }
-        }
-        extract_embedded_api_key_needles(secret, &mut candidates);
-
-        // 3. Add 16-byte slices for long candidates (>= 24 bytes).
-        let mut expanded_snapshot = candidates.clone();
-        for cand in &expanded_snapshot {
-            if cand.len() >= 24 {
-                for off in [0, cand.len() / 4, cand.len() / 2, cand.len() - 16] {
-                    if off + 16 <= cand.len() {
-                        push_unique_candidate(&mut candidates, cand[off..off + 16].to_vec());
-                    }
-                }
-            }
-        }
-        for v in &mut expanded_snapshot {
-            v.zeroize();
-        }
-
-        // Always keep the full raw secret as a whole-string needle even for structured cookies,
-        // without slicing across cookie attribute metadata.
-        if is_structured_cookie {
-            push_unique_candidate(&mut candidates, secret.to_vec());
-        }
-
-        // 4. Precompute encoded needles once per secret.
-        let mut raw_needles: Vec<Vec<u8>> = Vec::new();
-        let mut hex_lower_needles: Vec<Vec<u8>> = Vec::new();
-        let mut hex_upper_needles: Vec<Vec<u8>> = Vec::new();
-        let mut b64_std_needles: Vec<Vec<u8>> = Vec::new();
-        let mut b64_url_needles: Vec<Vec<u8>> = Vec::new();
-        let mut url_needles: Vec<Vec<u8>> = Vec::new();
-        let mut json_needles: Vec<Vec<u8>> = Vec::new();
-
-        for c in &candidates {
-            if c.len() < 6 {
-                continue;
-            }
-            push_unique_vec(&mut raw_needles, c.clone());
-            let hl = hex::encode(c);
-            let hu = hl.to_ascii_uppercase();
-            push_unique_vec(&mut hex_lower_needles, hl.into_bytes());
-            push_unique_vec(&mut hex_upper_needles, hu.into_bytes());
-
-            // Alignment-invariant base64 cores for all 3 possible byte offsets (0, 1, 2 mod 3).
-            for shift in 0..3usize {
-                let core = base64_invariant_core(c, shift);
-                if core.len() >= 7 {
-                    let url_core: Vec<u8> = core
-                        .iter()
-                        .map(|&b| match b {
-                            b'+' => b'-',
-                            b'/' => b'_',
-                            other => other,
-                        })
-                        .collect();
-                    push_unique_vec(&mut b64_std_needles, core);
-                    push_unique_vec(&mut b64_url_needles, url_core);
-                }
-            }
-
-            // URL-encoded variants (uppercase `%XX` and lowercase `%xx`), only when distinct from raw.
-            let url_upper = url_encode_bytes(c, true);
-            if url_upper.as_slice() != c.as_slice() {
-                push_unique_vec(&mut url_needles, url_upper);
-                let url_lower = url_encode_bytes(c, false);
-                push_unique_vec(&mut url_needles, url_lower);
-            }
-
-            // JSON-escaped variants (standard, HTML-safe `<>&`, and slash-escaped `\/`).
-            for (esc_html, esc_slash) in
-                [(false, false), (true, false), (false, true), (true, true)]
-            {
-                let je = json_escape_bytes(c, esc_html, esc_slash);
-                if je.as_slice() != c.as_slice() {
-                    push_unique_vec(&mut json_needles, je);
-                }
-            }
-        }
-
-        let any_match = |buf: &[u8], needles: &[Vec<u8>]| -> bool {
-            needles.iter().any(|n| find_sub(buf, n, 0).is_some())
-        };
-
-        for ph in &prepared_haystacks {
-            let label = ph.label;
-            let hay = ph.raw;
-            let hit_raw = any_match(hay, &raw_needles);
-            if hit_raw {
-                leaks.push(format!("{label}: leaked secret #{secret_idx} (raw)"));
-            }
-            if any_match(hay, &hex_lower_needles) {
-                leaks.push(format!("{label}: leaked secret #{secret_idx} (hex)"));
-            } else if any_match(hay, &hex_upper_needles) {
-                leaks.push(format!("{label}: leaked secret #{secret_idx} (hex-upper)"));
-            }
-            if any_match(hay, &b64_std_needles) {
-                leaks.push(format!("{label}: leaked secret #{secret_idx} (base64)"));
-            } else if any_match(hay, &b64_url_needles) {
-                leaks.push(format!("{label}: leaked secret #{secret_idx} (base64-url)"));
-            }
-            if any_match(hay, &url_needles) {
-                leaks.push(format!("{label}: leaked secret #{secret_idx} (url-encoded)"));
-            }
-            if any_match(hay, &json_needles) {
-                leaks.push(format!("{label}: leaked secret #{secret_idx} (json-escaped)"));
-            }
-
-            let mut hit_decoded = false;
-            if !hit_raw
-                && let Some(pd) = ph.percent_decoded.as_deref()
-                && (any_match(pd, &raw_needles)
-                    || any_match(pd, &hex_lower_needles)
-                    || any_match(pd, &hex_upper_needles)
-                    || any_match(pd, &b64_std_needles)
-                    || any_match(pd, &b64_url_needles))
-            {
-                leaks.push(format!("{label}: leaked secret #{secret_idx} (percent-decoded)"));
-                hit_decoded = true;
-            }
-            if !hit_raw
-                && let Some(ju) = ph.json_unescaped.as_deref()
-                && (any_match(ju, &raw_needles)
-                    || any_match(ju, &hex_lower_needles)
-                    || any_match(ju, &hex_upper_needles)
-                    || any_match(ju, &b64_std_needles)
-                    || any_match(ju, &b64_url_needles))
-            {
-                leaks.push(format!("{label}: leaked secret #{secret_idx} (json-unescaped)"));
-                hit_decoded = true;
-            }
-            if !hit_raw
-                && !hit_decoded
-                && let Some(jp) = ph.json_then_percent.as_deref()
-                && any_match(jp, &raw_needles)
-            {
-                leaks.push(format!(
-                    "{label}: leaked secret #{secret_idx} (json-percent-decoded)"
-                ));
-            }
-        }
-
-        // Zeroize derived needle buffers before moving to next secret.
-        for v in &mut base_candidates {
-            v.zeroize();
-        }
-        for v in &mut candidates {
-            v.zeroize();
-        }
-        for v in &mut raw_needles {
-            v.zeroize();
-        }
-        for v in &mut hex_lower_needles {
-            v.zeroize();
-        }
-        for v in &mut hex_upper_needles {
-            v.zeroize();
-        }
-        for v in &mut b64_std_needles {
-            v.zeroize();
-        }
-        for v in &mut b64_url_needles {
-            v.zeroize();
-        }
-        for v in &mut url_needles {
-            v.zeroize();
-        }
-        for v in &mut json_needles {
-            v.zeroize();
-        }
-    }
-
-    leaks
+    scan_for_typed_secret_leaks(haystacks, &typed)
 }
 
 /// Computes the exact base64 substring of `[0; shift] || secret` whose 6-bit groups depend
@@ -3450,129 +5799,655 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
-fn sse_events(body: &[u8]) -> Vec<Value> {
-    let text = String::from_utf8_lossy(body);
-    let mut out = Vec::new();
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("data:") {
-            let trimmed = rest.trim();
-            if trimmed.is_empty() || trimmed == "[DONE]" {
-                continue;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                out.push(v);
-            }
-        }
+fn append_preview_bounded(preview: &mut String, preview_chars: &mut usize, s: &str) {
+    if *preview_chars >= PREVIEW_MAX_CHARS {
+        return;
     }
-    out
+    let remaining = PREVIEW_MAX_CHARS - *preview_chars;
+    for ch in s.chars().take(remaining) {
+        preview.push(ch);
+        *preview_chars += 1;
+    }
 }
 
-fn response_model_text(content_type: &str, body: &[u8]) -> (Option<String>, String) {
-    let mut model: Option<String> = None;
-    let mut text = String::new();
-    let ct_lower = content_type.to_ascii_lowercase();
-    let looks_sse = body.starts_with(b"event:") || body.starts_with(b"data:");
+/// Splits an SSE text stream on CRLF (`\r\n`), LF (`\n`), and standalone CR (`\r`) per WHATWG SSE.
+fn split_sse_lines(text: &str) -> impl Iterator<Item = &str> {
+    struct SseLines<'a> {
+        rest: &'a str,
+        done: bool,
+    }
 
-    if ct_lower.contains("event-stream") || looks_sse {
-        let mut err_msg: Option<String> = None;
-        for ev in sse_events(body) {
-            let t = ev.get("type").and_then(Value::as_str).unwrap_or("");
-            if model.is_none() {
-                for m in [
-                    ev.pointer("/message/model"),
-                    ev.pointer("/response/model"),
-                    ev.get("model"),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    if let Some(s) = m.as_str() {
-                        model = Some(s.to_string());
-                        break;
+    impl<'a> Iterator for SseLines<'a> {
+        type Item = &'a str;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.done || self.rest.is_empty() {
+                self.done = true;
+                return None;
+            }
+            let bytes = self.rest.as_bytes();
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == b'\r' {
+                    let line = &self.rest[..i];
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        self.rest = &self.rest[i + 2..];
+                    } else {
+                        self.rest = &self.rest[i + 1..];
                     }
+                    return Some(line);
+                } else if b == b'\n' {
+                    let line = &self.rest[..i];
+                    self.rest = &self.rest[i + 1..];
+                    return Some(line);
                 }
             }
-            match t {
-                "content_block_delta" => {
-                    if let Some(s) = ev.pointer("/delta/text").and_then(Value::as_str) {
-                        text.push_str(s);
-                    }
-                }
-                "response.output_text.delta" => {
-                    if let Some(s) = ev.get("delta").and_then(Value::as_str) {
-                        text.push_str(s);
-                    }
-                }
-                "error" => {
-                    if err_msg.is_none()
-                        && let Some(e) = ev.pointer("/error/message").and_then(Value::as_str)
-                    {
-                        err_msg = Some(format!("[error] {e}"));
-                    }
-                }
-                _ => {
-                    if let Some(s) = ev
-                        .pointer("/choices/0/delta/content")
-                        .and_then(Value::as_str)
-                    {
-                        text.push_str(s);
-                    } else if let Some(s) = ev
-                        .pointer("/candidates/0/content/parts/0/text")
-                        .and_then(Value::as_str)
-                    {
-                        text.push_str(s);
-                    }
-                }
+            let line = self.rest;
+            self.rest = "";
+            self.done = true;
+            Some(line)
+        }
+    }
+
+    SseLines {
+        rest: text,
+        done: false,
+    }
+}
+
+fn is_json_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
+}
+
+fn trim_json_whitespace(s: &str) -> &str {
+    s.trim_matches(is_json_whitespace)
+}
+
+/// Strict NDJSON line splitter (`[R10-HTTP-M5]`): splits strictly on `\n` and strips a single
+/// optional preceding `\r` ONLY when paired with `\n` (`\r\n`), NEVER treating a bare `\r` as
+/// a record boundary.
+fn split_ndjson_lines(s: &str) -> impl Iterator<Item = &str> {
+    s.split_inclusive('\n').map(|segment| {
+        if let Some(without_lf) = segment.strip_suffix('\n') {
+            without_lf.strip_suffix('\r').unwrap_or(without_lf)
+        } else {
+            segment
+        }
+    })
+}
+
+/// Extracts bounded preview text (or error fallback) from one SSE / NDJSON JSON object event while
+/// strictly honoring literal WHATWG SSE `event:` names (no silent trimming/lowercasing override
+/// when the literal SSE event name and JSON `"type"` disagree, matching `policy.rs` `[R10-HTTP-H1]`).
+fn apply_sse_summary_event(
+    ev: &Value,
+    sse_event_name: Option<&str>,
+    text: &mut String,
+    text_chars: &mut usize,
+    err_msg: &mut Option<String>,
+) {
+    let explicit_sse_event = sse_event_name.filter(|&name| !name.is_empty() && name != "message");
+    let json_type_field = ev.get("type").filter(|v| !v.is_null());
+    let resolved_ev: Option<&str> = match (explicit_sse_event, json_type_field) {
+        (Some(sse_ev), Some(json_ty_val)) => {
+            let matches_literal = json_ty_val
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|s| s == sse_ev);
+            if !matches_literal {
+                return;
+            }
+            Some(sse_ev)
+        }
+        (Some(sse_ev), None) => Some(sse_ev),
+        (None, Some(json_ty_val)) => {
+            let Some(s) = json_ty_val
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return;
+            };
+            Some(s)
+        }
+        (None, None) => None,
+    };
+
+    match resolved_ev {
+        Some("content_block_delta") => {
+            if let Some(s) = ev.pointer("/delta/text").and_then(Value::as_str) {
+                append_preview_bounded(text, text_chars, s);
             }
         }
-        if text.is_empty()
-            && let Some(err) = err_msg
-        {
-            text = err;
-        }
-    } else if let Ok(v) = serde_json::from_slice::<Value>(body) {
-        model = v
-            .get("model")
-            .or_else(|| v.pointer("/response/model"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-
-        if let Some(e) = v.pointer("/error/message").and_then(Value::as_str) {
-            text = format!("[error] {e}");
-        } else if let Some(content) = v.get("content").and_then(Value::as_array) {
-            for blk in content {
-                if blk.get("type").and_then(Value::as_str) == Some("text")
-                    && let Some(s) = blk.get("text").and_then(Value::as_str)
-                {
-                    text.push_str(s);
-                }
+        Some("response.output_text.delta") => {
+            if let Some(s) = ev.get("delta").and_then(Value::as_str) {
+                append_preview_bounded(text, text_chars, s);
             }
-        } else if let Some(s) = v.get("output_text").and_then(Value::as_str) {
-            text.push_str(s);
-        } else if let Some(output) = v.get("output").and_then(Value::as_array) {
-            for item in output {
-                if let Some(parts) = item.get("content").and_then(Value::as_array) {
-                    for part in parts {
-                        if let Some(s) = part.get("text").and_then(Value::as_str) {
-                            text.push_str(s);
+        }
+        Some("response.completed" | "response.done") => {
+            if text.is_empty() {
+                if let Some(s) = ev.pointer("/response/output_text").and_then(Value::as_str) {
+                    append_preview_bounded(text, text_chars, s);
+                } else if let Some(output) = ev.pointer("/response/output").and_then(Value::as_array)
+                {
+                    for item in output {
+                        if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                            for part in parts {
+                                if let Some(s) = part.get("text").and_then(Value::as_str) {
+                                    append_preview_bounded(text, text_chars, s);
+                                }
+                            }
                         }
                     }
                 }
             }
-        } else if let Some(s) = v
-            .pointer("/choices/0/message/content")
-            .and_then(Value::as_str)
-        {
-            text.push_str(s);
-        } else if let Some(s) = v
-            .pointer("/candidates/0/content/parts/0/text")
-            .and_then(Value::as_str)
-        {
-            text.push_str(s);
+        }
+        Some("message") => {
+            if let Some(content) = ev.get("content").and_then(Value::as_array) {
+                for blk in content {
+                    if blk.get("type").and_then(Value::as_str) == Some("text")
+                        && let Some(s) = blk.get("text").and_then(Value::as_str)
+                    {
+                        append_preview_bounded(text, text_chars, s);
+                    }
+                }
+            }
+        }
+        Some("error") => {
+            if err_msg.is_none()
+                && let Some(e) = ev.pointer("/error/message").and_then(Value::as_str)
+            {
+                *err_msg = Some(truncate_chars(&format!("[error] {e}"), PREVIEW_MAX_CHARS));
+            }
+        }
+        None => {
+            if let Some(s) = ev
+                .pointer("/choices/0/delta/content")
+                .and_then(Value::as_str)
+            {
+                append_preview_bounded(text, text_chars, s);
+            } else if let Some(s) = ev
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+            {
+                append_preview_bounded(text, text_chars, s);
+            } else if let Some(s) = ev
+                .pointer("/candidates/0/content/parts/0/text")
+                .and_then(Value::as_str)
+            {
+                append_preview_bounded(text, text_chars, s);
+            } else if let Some(s) = ev
+                .pointer("/response/candidates/0/content/parts/0/text")
+                .and_then(Value::as_str)
+            {
+                append_preview_bounded(text, text_chars, s);
+            } else if let Some(s) = ev.get("output_text").and_then(Value::as_str) {
+                append_preview_bounded(text, text_chars, s);
+            } else if let Some(output) = ev.get("output").and_then(Value::as_array) {
+                for item in output {
+                    if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                        for part in parts {
+                            if let Some(s) = part.get("text").and_then(Value::as_str) {
+                                append_preview_bounded(text, text_chars, s);
+                            }
+                        }
+                    }
+                }
+            } else if err_msg.is_none()
+                && let Some(e) = ev.pointer("/error/message").and_then(Value::as_str)
+            {
+                *err_msg = Some(truncate_chars(&format!("[error] {e}"), PREVIEW_MAX_CHARS));
+            }
+        }
+        Some(_) => {}
+    }
+}
+
+/// Extracts bounded preview text (or error fallback) from a parsed JSON object or JSON array.
+fn extract_json_value_preview(
+    v: &Value,
+    text: &mut String,
+    text_chars: &mut usize,
+    err_msg: &mut Option<String>,
+    visited_events: &mut usize,
+) {
+    if *text_chars >= PREVIEW_MAX_CHARS || *visited_events >= MAX_SUMMARY_EVENTS {
+        return;
+    }
+    match v {
+        Value::Array(items) => {
+            for item in items {
+                if *text_chars >= PREVIEW_MAX_CHARS || *visited_events >= MAX_SUMMARY_EVENTS {
+                    break;
+                }
+                extract_json_value_preview(item, text, text_chars, err_msg, visited_events);
+            }
+        }
+        Value::Object(_) => {
+            *visited_events += 1;
+            if let Some(e) = v.pointer("/error/message").and_then(Value::as_str) {
+                if err_msg.is_none() {
+                    *err_msg = Some(truncate_chars(&format!("[error] {e}"), PREVIEW_MAX_CHARS));
+                }
+            } else if matches!(
+                v.get("type").and_then(Value::as_str),
+                Some("content_block_delta" | "response.output_text.delta" | "response.completed" | "response.done")
+            ) {
+                apply_sse_summary_event(v, None, text, text_chars, err_msg);
+            } else if let Some(content) = v.get("content").and_then(Value::as_array) {
+                for blk in content {
+                    if blk.get("type").and_then(Value::as_str) == Some("text")
+                        && let Some(s) = blk.get("text").and_then(Value::as_str)
+                    {
+                        append_preview_bounded(text, text_chars, s);
+                    }
+                }
+            } else if let Some(s) = v.get("output_text").and_then(Value::as_str) {
+                append_preview_bounded(text, text_chars, s);
+            } else if let Some(output) = v.get("output").and_then(Value::as_array) {
+                for item in output {
+                    if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                        for part in parts {
+                            if let Some(s) = part.get("text").and_then(Value::as_str) {
+                                append_preview_bounded(text, text_chars, s);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(s) = v
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+            {
+                append_preview_bounded(text, text_chars, s);
+            } else if let Some(s) = v
+                .pointer("/choices/0/delta/content")
+                .and_then(Value::as_str)
+            {
+                append_preview_bounded(text, text_chars, s);
+            } else if let Some(s) = v
+                .pointer("/candidates/0/content/parts/0/text")
+                .and_then(Value::as_str)
+            {
+                append_preview_bounded(text, text_chars, s);
+            } else if let Some(s) = v
+                .pointer("/response/candidates/0/content/parts/0/text")
+                .and_then(Value::as_str)
+            {
+                append_preview_bounded(text, text_chars, s);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ResponseSummary {
+    model: Option<String>,
+    model_conflict: bool,
+    text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SummaryFraming {
+    Sse,
+    Ndjson,
+    JsonSeq,
+    Json,
+    Auto,
+}
+
+/// Selects the response summary parser from the declared `Content-Type` media type (`[R9-HTTP-M7]`
+/// / `[R10-HTTP-M6]`), giving RFC 7464 `application/json-seq` its own record-separator framing.
+fn summary_framing_from_content_type(content_type: &str) -> SummaryFraming {
+    let media = content_type.split(';').next().unwrap_or(content_type).trim();
+    if media.eq_ignore_ascii_case("text/event-stream") {
+        SummaryFraming::Sse
+    } else if media.eq_ignore_ascii_case("application/json-seq") {
+        SummaryFraming::JsonSeq
+    } else if media.eq_ignore_ascii_case("application/x-ndjson")
+        || media.eq_ignore_ascii_case("application/ndjson")
+        || media.eq_ignore_ascii_case("application/jsonl")
+    {
+        SummaryFraming::Ndjson
+    } else if media.eq_ignore_ascii_case("application/json")
+        || media.to_ascii_lowercase().ends_with("+json")
+    {
+        SummaryFraming::Json
+    } else {
+        SummaryFraming::Auto
+    }
+}
+
+/// Extracts bounded SSE preview text and reports whether event-cap or data-line-cap truncation
+/// occurred (`truncation_conflict`), while model attribution & model-conflict detection come
+/// authoritatively from `crate::policy::extract_response_model_and_effort_with_options`.
+fn parse_sse_preview(body_no_bom: &[u8]) -> (String, bool) {
+    let mut text = String::new();
+    let mut text_chars = 0usize;
+    let mut err_msg: Option<String> = None;
+    let raw_text = String::from_utf8_lossy(body_no_bom);
+    let mut sse_event_name: Option<&str> = None;
+    let mut data_lines: Vec<&str> = Vec::new();
+    let mut data_lines_truncated = false;
+    let mut truncation_conflict = false;
+    let mut event_count = 0usize;
+
+    let flush_event = |event_name: Option<&str>,
+                       data_lines: &mut Vec<&str>,
+                       data_lines_truncated: &mut bool,
+                       truncation_conflict: &mut bool,
+                       event_count: &mut usize,
+                       text: &mut String,
+                       text_chars: &mut usize,
+                       err_msg: &mut Option<String>|
+     -> bool {
+        let was_truncated = *data_lines_truncated;
+        *data_lines_truncated = false;
+        if data_lines.is_empty() && !was_truncated {
+            return false;
+        }
+        if was_truncated {
+            // [R9-HTTP-M5] Excess `data:` lines were dropped inside a dispatched SSE event;
+            // invalidate model attribution so hidden conflicts inside dropped data cannot slip by.
+            *truncation_conflict = true;
+            data_lines.clear();
+            if *event_count >= MAX_SUMMARY_EVENTS {
+                return true;
+            }
+            *event_count += 1;
+            return false;
+        }
+        let is_ordinary_sse_message_event = matches!(event_name, None | Some("") | Some("message"));
+        if *event_count >= MAX_SUMMARY_EVENTS {
+            // Check without allocating whether a real dispatched event (non-empty and not `[DONE]`)
+            // fell past `MAX_SUMMARY_EVENTS` and therefore remained unexamined.
+            let has_unexamined_payload = if data_lines.len() == 1 {
+                let p = trim_json_whitespace(data_lines[0]);
+                !p.is_empty() && !(is_ordinary_sse_message_event && p == "[DONE]")
+            } else {
+                let mut non_ws_lines = 0usize;
+                let mut is_done_only = false;
+                for &l in data_lines.iter() {
+                    let t = trim_json_whitespace(l);
+                    if !t.is_empty() {
+                        non_ws_lines += 1;
+                        is_done_only =
+                            is_ordinary_sse_message_event && non_ws_lines == 1 && t == "[DONE]";
+                    }
+                }
+                non_ws_lines > 0 && !is_done_only
+            };
+            data_lines.clear();
+            if has_unexamined_payload {
+                // [R9-HTTP-M5] At least one dispatched SSE event fell past MAX_SUMMARY_EVENTS;
+                // invalidate model attribution and stop scanning while keeping bounded preview.
+                *truncation_conflict = true;
+                return true;
+            }
+            return false;
+        }
+        let joined = if data_lines.len() == 1 {
+            None
+        } else {
+            Some(data_lines.join("\n"))
+        };
+        let payload = match joined.as_deref() {
+            Some(s) => trim_json_whitespace(s),
+            None => trim_json_whitespace(data_lines[0]),
+        };
+        if !payload.is_empty() && !(is_ordinary_sse_message_event && payload == "[DONE]") {
+            *event_count += 1;
+            // [R9-HTTP-M4] Parse each dispatched SSE payload ONCE as JSON (no per-line fallback)
+            // and require a JSON object matching `policy.rs`.
+            if let Ok(ev) = crate::policy::parse_json_str_no_duplicate_keys(payload)
+                && ev.is_object()
+            {
+                apply_sse_summary_event(&ev, event_name, text, text_chars, err_msg);
+            }
+        }
+        data_lines.clear();
+        false
+    };
+
+    for line in split_sse_lines(&raw_text) {
+        if line.is_empty() {
+            let dispatched_event = sse_event_name.take();
+            if flush_event(
+                dispatched_event,
+                &mut data_lines,
+                &mut data_lines_truncated,
+                &mut truncation_conflict,
+                &mut event_count,
+                &mut text,
+                &mut text_chars,
+                &mut err_msg,
+            ) {
+                break;
+            }
+        } else if let Some(rest) = line.strip_prefix("event:") {
+            sse_event_name = Some(rest.strip_prefix(' ').unwrap_or(rest));
+        } else if line == "event" {
+            sse_event_name = None;
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            if data_lines.len() < MAX_SUMMARY_EVENTS {
+                data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+            } else {
+                data_lines_truncated = true;
+            }
+        } else if line == "data" {
+            if data_lines.len() < MAX_SUMMARY_EVENTS {
+                data_lines.push("");
+            } else {
+                data_lines_truncated = true;
+            }
+        }
+    }
+    // [R8-Pol-H1] Per WHATWG SSE dispatch rules, NEVER flush a pending `data:` buffer at EOF
+    // when no terminating blank line arrived.
+
+    if text.is_empty()
+        && let Some(err) = err_msg
+    {
+        text = err;
+    }
+    (text, truncation_conflict)
+}
+
+fn parse_json_preview(body_no_bom: &[u8]) -> Option<String> {
+    let v = crate::policy::parse_json_value_no_duplicate_keys(body_no_bom).ok()?;
+    let mut text = String::new();
+    let mut text_chars = 0usize;
+    let mut err_msg: Option<String> = None;
+    let mut visited_events = 0usize;
+    extract_json_value_preview(
+        &v,
+        &mut text,
+        &mut text_chars,
+        &mut err_msg,
+        &mut visited_events,
+    );
+    if text.is_empty()
+        && let Some(err) = err_msg
+    {
+        text = err;
+    }
+    Some(text)
+}
+
+/// Strictly inspects an NDJSON body using LF / CRLF line framing (`[R10-HTTP-M5]`), rejecting bare
+/// CR (`\r`) and trimming ONLY RFC 8259 ASCII JSON whitespace. Returns
+/// `(preview_text, truncation_conflict, all_valid)`.
+fn parse_ndjson_preview(body_no_bom: &[u8]) -> (String, bool, bool) {
+    let Ok(raw_text) = std::str::from_utf8(body_no_bom) else {
+        return (String::new(), false, false);
+    };
+    let mut err_msg: Option<String> = None;
+    let mut ndjson_text = String::new();
+    let mut ndjson_chars = 0usize;
+    let mut event_count = 0usize;
+    let mut truncation_conflict = false;
+    let mut all_valid = true;
+
+    for raw_line in split_ndjson_lines(raw_text) {
+        if raw_line.contains('\r') {
+            all_valid = false;
+            break;
+        }
+        let trimmed = trim_json_whitespace(raw_line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if event_count >= MAX_SUMMARY_EVENTS {
+            // [R9-HTTP-M5] At least one non-empty NDJSON record fell past MAX_SUMMARY_EVENTS
+            // and remained unexamined; invalidate model attribution while keeping bounded preview.
+            truncation_conflict = true;
+            break;
+        }
+        event_count += 1;
+        match crate::policy::parse_json_str_no_duplicate_keys(trimmed) {
+            Ok(ev) if ev.is_object() => {
+                apply_sse_summary_event(
+                    &ev,
+                    None,
+                    &mut ndjson_text,
+                    &mut ndjson_chars,
+                    &mut err_msg,
+                );
+            }
+            _ => {
+                all_valid = false;
+                break;
+            }
         }
     }
 
-    (model, text)
+    if all_valid && event_count > 0 {
+        let text = if ndjson_text.is_empty() {
+            err_msg.unwrap_or_default()
+        } else {
+            ndjson_text
+        };
+        (text, truncation_conflict, true)
+    } else {
+        (String::new(), truncation_conflict, false)
+    }
+}
+
+/// Extracts bounded preview text and truncation status from an RFC 7464 §2
+/// `application/json-seq` response body (`RS = 0x1E`, `LF = 0x0A`) under [`MAX_SUMMARY_EVENTS`].
+/// Authoritative model attribution, conflict detection, and recursive nested-array inspection are
+/// delegated directly to [`crate::policy::extract_response_model_and_effort_with_options`] with
+/// [`crate::policy::ResponseBodyFraming::JsonSeq`] (`[R10-HTTP-M6 / R11-HTTP-M2 / R11-HTTP-M3]`).
+fn parse_json_seq_preview(body_no_bom: &[u8]) -> (String, bool) {
+    let Ok(raw_text) = std::str::from_utf8(body_no_bom) else {
+        return (String::new(), false);
+    };
+    let Some(first_rs) = raw_text.find('\x1e') else {
+        return (String::new(), false);
+    };
+    let mut text = String::new();
+    let mut text_chars = 0usize;
+    let mut err_msg: Option<String> = None;
+    let mut event_count = 0usize;
+    let mut truncation_conflict = false;
+
+    for segment in raw_text[first_rs + 1..].split('\x1e') {
+        // RFC 7464 §2 / §2.2: every complete JSON-seq record ends with ASCII LF (`\n`).
+        // Truncated records lacking a terminating LF are ignored.
+        let Some(without_lf) = segment.strip_suffix('\n') else {
+            continue;
+        };
+        let trimmed = trim_json_whitespace(without_lf);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if event_count >= MAX_SUMMARY_EVENTS {
+            truncation_conflict = true;
+            break;
+        }
+        event_count += 1;
+        if let Ok(ev) = crate::policy::parse_json_str_no_duplicate_keys(trimmed) {
+            let mut visited = 0usize;
+            extract_json_value_preview(&ev, &mut text, &mut text_chars, &mut err_msg, &mut visited);
+        }
+    }
+
+    if text.is_empty()
+        && let Some(err) = err_msg
+    {
+        text = err;
+    }
+    (text, truncation_conflict)
+}
+
+fn summarize_response_body(content_type: &str, body: &[u8]) -> ResponseSummary {
+    let body_no_bom = body.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(body);
+    let framing = summary_framing_from_content_type(content_type);
+
+    let (text, truncation_conflict, all_valid) = match framing {
+        SummaryFraming::Sse => {
+            let (text, trunc) = parse_sse_preview(body_no_bom);
+            (text, trunc, true)
+        }
+        SummaryFraming::Ndjson => parse_ndjson_preview(body_no_bom),
+        SummaryFraming::JsonSeq => {
+            let (text, trunc) = parse_json_seq_preview(body_no_bom);
+            (text, trunc, true)
+        }
+        SummaryFraming::Json => (parse_json_preview(body_no_bom).unwrap_or_default(), false, true),
+        SummaryFraming::Auto => {
+            let stream_cow = match std::str::from_utf8(body_no_bom) {
+                Ok(s) => std::borrow::Cow::Borrowed(s),
+                Err(_) => String::from_utf8_lossy(body_no_bom),
+            };
+            // [R10-HTTP-M4] Share the policy parser's SSE preamble detection (comments `:`, blank
+            // lines, `id:`, `retry:`, `event:`, `data:`) so valid SSE streams with preambles still
+            // populate previews and run the event-cap truncation check.
+            if crate::policy::looks_like_sse_stream_text(stream_cow.as_ref()) {
+                let (text, trunc) = parse_sse_preview(body_no_bom);
+                (text, trunc, true)
+            } else if let Some(text) = parse_json_preview(body_no_bom) {
+                (text, false, true)
+            } else if body_no_bom.starts_with(&[0x1e]) {
+                let (text, trunc) = parse_json_seq_preview(body_no_bom);
+                (text, trunc, true)
+            } else if body_no_bom.contains(&b'\n') {
+                parse_ndjson_preview(body_no_bom)
+            } else {
+                (String::new(), false, true)
+            }
+        }
+    };
+
+    // [R10-HTTP-H1 / M3 / R11-HTTP-M2 / M3] Derive `response_model` and `response_model_conflict`
+    // strictly from the authoritative policy parser (including shared `ResponseBodyFraming::JsonSeq`
+    // with recursive nested-array inspection) combined with the bounded summary truncation flag.
+    let policy_framing = match framing {
+        SummaryFraming::Sse => crate::policy::ResponseBodyFraming::Sse,
+        SummaryFraming::Ndjson => crate::policy::ResponseBodyFraming::Ndjson,
+        SummaryFraming::JsonSeq => crate::policy::ResponseBodyFraming::JsonSeq,
+        SummaryFraming::Json => crate::policy::ResponseBodyFraming::Json,
+        SummaryFraming::Auto => crate::policy::ResponseBodyFraming::Auto,
+    };
+    let policy_info =
+        crate::policy::extract_response_model_and_effort_with_options(body, policy_framing, false);
+    let model_conflict = truncation_conflict || policy_info.model_conflict.is_some();
+    let model = if model_conflict || !all_valid {
+        None
+    } else {
+        policy_info.raw_model
+    };
+    ResponseSummary {
+        model,
+        model_conflict,
+        text,
+    }
+}
+
+#[cfg(test)]
+fn response_model_text(content_type: &str, body: &[u8]) -> (Option<String>, String) {
+    let summary = summarize_response_body(content_type, body);
+    (summary.model, summary.text)
 }
 
 // ============================================================================
@@ -3819,13 +6694,24 @@ impl<'a> BitReader<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HuffmanTableKind {
+    /// RFC 1951 code-length alphabet (19 symbols). MUST be complete (`left == 0`, non-empty).
+    CodeLength,
+    /// RFC 1951 literal/length alphabet. MUST be complete except permitted single-symbol 1-bit table.
+    LitLen,
+    /// RFC 1951 distance alphabet. MUST be complete except permitted single-symbol 1-bit table
+    /// or all-zero unused distance table (matching zlib `inftrees.c`).
+    Distance,
+}
+
 struct HuffmanTable {
     counts: [u16; 16],
     symbols: Vec<u16>,
 }
 
 impl HuffmanTable {
-    fn from_lengths(lengths: &[u8]) -> Result<Self> {
+    fn from_lengths(lengths: &[u8], kind: HuffmanTableKind) -> Result<Self> {
         let mut counts = [0u16; 16];
         for &len in lengths {
             if len > 15 {
@@ -3835,11 +6721,30 @@ impl HuffmanTable {
                 counts[len as usize] += 1;
             }
         }
+        let max_len = (1..=15).rev().find(|&l| counts[l] > 0).unwrap_or(0);
         let mut left: i32 = 1;
-        for &c in &counts[1..=15] {
-            left = (left << 1) - (c as i32);
+        for len in 1..=max_len {
+            left = (left << 1) - (counts[len] as i32);
             if left < 0 {
                 bail!("oversubscribed DEFLATE Huffman tree");
+            }
+        }
+        // Validate code-space completeness by DEFLATE alphabet type (matching zlib `inftrees.c`).
+        match kind {
+            HuffmanTableKind::CodeLength => {
+                if max_len == 0 || left != 0 {
+                    bail!("incomplete DEFLATE code-length Huffman tree");
+                }
+            }
+            HuffmanTableKind::LitLen => {
+                if max_len == 0 || (left != 0 && !(max_len == 1 && counts[1] == 1)) {
+                    bail!("incomplete DEFLATE literal/length Huffman tree");
+                }
+            }
+            HuffmanTableKind::Distance => {
+                if max_len > 0 && left != 0 && !(max_len == 1 && counts[1] == 1) {
+                    bail!("incomplete DEFLATE distance Huffman tree");
+                }
             }
         }
         let mut offsets = [0usize; 16];
@@ -3860,6 +6765,9 @@ impl HuffmanTable {
     }
 
     fn decode(&self, br: &mut BitReader<'_>) -> Result<u16> {
+        if self.symbols.is_empty() {
+            bail!("DEFLATE attempt to decode from empty Huffman table");
+        }
         let mut code: i32 = 0;
         let mut first: i32 = 0;
         let mut index: usize = 0;
@@ -3887,8 +6795,10 @@ fn fixed_huffman_tables() -> &'static (HuffmanTable, HuffmanTable) {
         ll[280..288].fill(8);
         let dl = [5u8; 32];
         (
-            HuffmanTable::from_lengths(&ll).expect("valid RFC 1951 fixed litlen table"),
-            HuffmanTable::from_lengths(&dl).expect("valid RFC 1951 fixed dist table"),
+            HuffmanTable::from_lengths(&ll, HuffmanTableKind::LitLen)
+                .expect("valid RFC 1951 fixed litlen table"),
+            HuffmanTable::from_lengths(&dl, HuffmanTableKind::Distance)
+                .expect("valid RFC 1951 fixed dist table"),
         )
     })
 }
@@ -3962,7 +6872,8 @@ fn inflate_raw(input: &[u8], out: &mut Vec<u8>, member_start: usize) -> Result<u
                     for &slot in &CL_ORDER[..hclen] {
                         cl_lengths[slot] = br.read_bits(3)? as u8;
                     }
-                    let cl_table = HuffmanTable::from_lengths(&cl_lengths)?;
+                    let cl_table =
+                        HuffmanTable::from_lengths(&cl_lengths, HuffmanTableKind::CodeLength)?;
                     let total_codes = hlit + hdist;
                     let mut lengths = Vec::with_capacity(total_codes);
                     while lengths.len() < total_codes {
@@ -4000,8 +6911,8 @@ fn inflate_raw(input: &[u8], out: &mut Vec<u8>, member_start: usize) -> Result<u
                         bail!("DEFLATE dynamic block missing end-of-block symbol 256");
                     }
                     dynamic_tables = (
-                        HuffmanTable::from_lengths(&lengths[..hlit])?,
-                        HuffmanTable::from_lengths(&lengths[hlit..])?,
+                        HuffmanTable::from_lengths(&lengths[..hlit], HuffmanTableKind::LitLen)?,
+                        HuffmanTable::from_lengths(&lengths[hlit..], HuffmanTableKind::Distance)?,
                     );
                     (&dynamic_tables.0, &dynamic_tables.1)
                 };
@@ -6028,5 +8939,2553 @@ mod tests {
         }
         let hay = br#"{"msg":"%73%6b\u002dclean"}"#;
         assert!(scan_for_secret_leaks(&[("h", hay)], &[sec]).is_empty());
+    }
+
+    #[test]
+    fn test_r3_extract_secret_response_header_values_underscore_normalization() {
+        let extracted = extract_secret_response_header_values(&[
+            ("content_type".into(), "application/json".into()),
+            ("cf_ray".into(), "8f1234-SFO".into()),
+            ("x_custom_benign".into(), "public_val".into()),
+            ("set_cookie".into(), "session=SecretUnderscoreCookie123; HttpOnly".into()),
+            ("Anthropic_Organization_Id".into(), "org_under_1".into()),
+            ("anthropic_workspace_id".into(), "ws_under_2".into()),
+            ("OpenAI_Organization".into(), "org_oai_3".into()),
+            ("openai_project".into(), "proj_oai_4".into()),
+            ("x_codex_turn_state".into(), "turn_under_5".into()),
+            ("X_Codex-Turn_State".into(), "turn_under_5".into()), // mixed sep duplicate
+            ("Authorization".into(), "Bearer resp_under_6".into()),
+            ("Sec_WebSocket_Protocol".into(), "realtime, openai-insecure-api-key.sk-ws-under-7".into()),
+            ("openai_project".into(), "   ".into()), // empty after OWS trim
+        ]);
+        assert_eq!(extracted.len(), 8);
+        assert!(extracted.contains(&b"session=SecretUnderscoreCookie123; HttpOnly".to_vec()));
+        assert!(extracted.contains(&b"org_under_1".to_vec()));
+        assert!(extracted.contains(&b"ws_under_2".to_vec()));
+        assert!(extracted.contains(&b"org_oai_3".to_vec()));
+        assert!(extracted.contains(&b"proj_oai_4".to_vec()));
+        assert!(extracted.contains(&b"turn_under_5".to_vec()));
+        assert!(extracted.contains(&b"Bearer resp_under_6".to_vec()));
+        assert!(extracted.contains(&b"realtime, openai-insecure-api-key.sk-ws-under-7".to_vec()));
+    }
+
+    #[test]
+    fn test_r4_extract_secret_response_header_values_auth_alignment() {
+        let headers: Vec<(String, String)> = vec![
+            ("Proxy-Authorization".into(), "Basic cHJveHk6c2VjcmV0".into()),
+            ("proxy_authorization".into(), "Basic cHJveHk6c2VjcmV0".into()), // duplicate via underscore
+            ("X-API-Key".into(), "sk-ant-resp-key-123".into()),
+            ("x_api_key".into(), "  sk-ant-resp-key-456\t".into()),
+            ("X-Goog-Api-Key".into(), "AIzaSyRespSecret789".into()),
+            ("x_goog_api_key".into(), "   ".into()), // empty after OWS trim
+            ("ChatGPT-Account-Id".into(), "acct_secret_abc".into()),
+            ("chatgpt_account_id".into(), "acct_secret_def".into()),
+            ("Cookie".into(), "session=cookie_secret_xyz".into()),
+            ("Content-Type".into(), "application/json".into()),
+            ("X-Custom-Header".into(), "public-value".into()),
+        ];
+
+        for (name, _) in &headers[..9] {
+            assert!(
+                is_secret_response_header(name),
+                "header {name:?} must be classified as secret by is_secret_response_header"
+            );
+        }
+
+        let extracted = extract_secret_response_header_values(&headers);
+        assert_eq!(extracted.len(), 7);
+        assert!(extracted.contains(&b"Basic cHJveHk6c2VjcmV0".to_vec()));
+        assert!(extracted.contains(&b"sk-ant-resp-key-123".to_vec()));
+        assert!(extracted.contains(&b"sk-ant-resp-key-456".to_vec()));
+        assert!(extracted.contains(&b"AIzaSyRespSecret789".to_vec()));
+        assert!(extracted.contains(&b"acct_secret_abc".to_vec()));
+        assert!(extracted.contains(&b"acct_secret_def".to_vec()));
+        assert!(extracted.contains(&b"session=cookie_secret_xyz".to_vec()));
+    }
+
+    #[test]
+    fn test_a5_h1_secret_candidate_linear_and_fail_closed_budgets() {
+        // 1. Adversarial 16 KiB repeated `sk-` token must NOT trigger quadratic copying or OOM.
+        let repeated_sk = b"sk-".repeat(5400); // 16,200 bytes
+        let cands = extract_secret_candidates(&repeated_sk);
+        assert!(
+            !cands.budget_exceeded,
+            "single repeated sk- token should extract cleanly in O(N) without blowing budget"
+        );
+        assert!(cands.items.len() <= 16, "unexpected candidate blowup: {}", cands.items.len());
+        assert!(cands.total_bytes <= MAX_SECRET_CANDIDATE_TOTAL_BYTES);
+        assert!(
+            scan_for_secret_leaks(&[("clean", b"nothing sensitive here")], &[&repeated_sk]).is_empty()
+        );
+        assert!(
+            !scan_for_secret_leaks(&[("leak", b"prefix sk-sk-sk-sk- leaked")], &[&repeated_sk])
+                .is_empty()
+        );
+
+        // 2. Exceeding MAX_SECRET_CANDIDATES (256) fails closed with a budget-overflow hit.
+        let mut many_cookies = String::new();
+        for i in 0..(MAX_SECRET_CANDIDATES + 20) {
+            if i > 0 {
+                many_cookies.push_str("; ");
+            }
+            many_cookies.push_str(&format!("k{i}=SecretVal_{i:06}"));
+        }
+        let overflow_cands = extract_secret_candidates(many_cookies.as_bytes());
+        assert!(overflow_cands.budget_exceeded);
+        assert!(overflow_cands.items.len() <= MAX_SECRET_CANDIDATES);
+        let hits = scan_for_secret_leaks(&[("clean", b"innocent")], &[many_cookies.as_bytes()]);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].contains("budget exceeded"), "unexpected hit: {hits:?}");
+        assert!(!hits[0].contains("SecretVal_"));
+
+        // 3. Exceeding MAX_SECRET_CANDIDATE_TOTAL_BYTES (64 KiB) fails closed.
+        let huge_secret = vec![b'A'; MAX_SECRET_CANDIDATE_TOTAL_BYTES + 32];
+        let huge_hits = scan_for_secret_leaks(&[("clean", b"innocent")], &[&huge_secret]);
+        assert_eq!(huge_hits.len(), 1);
+        assert!(huge_hits[0].contains("budget exceeded"));
+
+        // 4. Raw candidates <= 64 KiB whose encoded needles exceed MAX_ENCODED_CANDIDATE_BYTES
+        //    (256 KiB) fail closed cleanly without unbounded allocation.
+        let big_enc_secret = vec![b'B'; 40 * 1024]; // 40 KiB raw -> >256 KiB after hex + b64
+        let enc_cands = extract_secret_candidates(&big_enc_secret);
+        assert!(!enc_cands.budget_exceeded);
+        let enc_hits = scan_for_secret_leaks(&[("clean", b"innocent")], &[&big_enc_secret]);
+        assert_eq!(enc_hits.len(), 1);
+        assert!(enc_hits[0].contains("encoded needle budget exceeded"));
+    }
+
+    #[test]
+    fn test_a5_m2_unified_credential_response_header_predicate() {
+        let cred_headers = [
+            "Authorization",
+            "Proxy-Authorization",
+            "X-API-Key",
+            "API-Key",
+            "api_key",
+            "ApiKey",
+            "X-Goog-Api-Key",
+            "X-Goog-User-Project",
+            "x_goog_user_project",
+            "Cookie",
+            "Set-Cookie",
+            "OpenAI-Organization",
+            "OpenAI-Project",
+            "Anthropic-Organization-Id",
+            "Anthropic-Workspace-Id",
+            "ChatGPT-Account-Id",
+            "X-Codex-Turn-State",
+            "Sec-WebSocket-Protocol",
+        ];
+        let pairs: Vec<(String, String)> = cred_headers
+            .iter()
+            .enumerate()
+            .map(|(i, &h)| (h.to_string(), format!("cred_val_{i:04}")))
+            .collect();
+        for (name, _) in &pairs {
+            assert!(
+                is_secret_response_header(name),
+                "A5-M2: is_secret_response_header must classify {name:?} as secret"
+            );
+        }
+        let extracted = extract_secret_response_header_values(&pairs);
+        assert_eq!(extracted.len(), cred_headers.len());
+        for (_, val) in &pairs {
+            assert!(extracted.contains(&val.as_bytes().to_vec()));
+        }
+
+        // Non-credential secret headers remain redacted by is_secret_response_header
+        // without being extracted as credential scan needles.
+        for non_cred in ["cf-ray", "x-request-id", "anthropic-ratelimit-tokens-limit"] {
+            assert!(is_secret_response_header(non_cred));
+            assert!(
+                extract_secret_response_header_values(&[(non_cred.into(), "val_123456".into())])
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn test_a5_m3_oauth_code_and_code_verifier_query_rejection() {
+        for benign in [
+            "/v1/messages?encode=true&codec=json&opcode=1",
+            "/v1/messages?country_code=US",
+        ] {
+            assert!(
+                check_no_sensitive_query_params(benign).is_ok(),
+                "benign query {benign:?} should remain allowed"
+            );
+        }
+
+        let sensitive_cases = [
+            ("/oauth/callback?code=SUPER_SECRET_OAUTH_CODE_999", "SUPER_SECRET_OAUTH_CODE_999"),
+            ("/oauth/callback?CODE=SUPER_SECRET_OAUTH_CODE_999", "SUPER_SECRET_OAUTH_CODE_999"),
+            ("/oauth/callback?%63%6f%64%65=SUPER_SECRET_OAUTH_CODE_999", "SUPER_SECRET_OAUTH_CODE_999"),
+            ("/oauth/token?code_verifier=SUPER_SECRET_PKCE_VERIFIER_888", "SUPER_SECRET_PKCE_VERIFIER_888"),
+            ("/oauth/token?Code_Verifier=SUPER_SECRET_PKCE_VERIFIER_888", "SUPER_SECRET_PKCE_VERIFIER_888"),
+            ("/oauth/token?%63ode_%76erifier=SUPER_SECRET_PKCE_VERIFIER_888", "SUPER_SECRET_PKCE_VERIFIER_888"),
+            ("/oauth/token?code-verifier=SUPER_SECRET_PKCE_VERIFIER_888", "SUPER_SECRET_PKCE_VERIFIER_888"),
+            ("/v1/messages?sk-proj-baresecret999888", "sk-proj-baresecret999888"),
+        ];
+        for (target, secret_val) in sensitive_cases {
+            let err = check_no_sensitive_query_params(target)
+                .expect_err(&format!("A5-M3: must reject {target:?}"));
+            let msg = format!("{err:#}");
+            assert!(
+                !msg.contains(secret_val),
+                "A5-M3: error message MUST NOT echo secret parameter value: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a5_m7_l2_streaming_multiline_sse_summary_and_caps() {
+        // 1. Multi-line SSE JSON with CRLF, LF, and standalone CR delimiters.
+        let multiline_cr_sse = concat!(
+            "event: message_start\r",
+            "data: {\r",
+            "data: \"type\": \"message_start\",\r",
+            "data: \"message\": {\"model\": \"claude-opus-5-5\"}\r",
+            "data: }\r",
+            "\r",
+            "event: content_block_delta\r\n",
+            "data: {\r\n",
+            "data: \"type\": \"content_block_delta\",\r\n",
+            "data: \"delta\": {\"text\": \"Hello \"}\r\n",
+            "data: }\r\n",
+            "\r\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"world!\"}}\n",
+            "\n",
+        );
+        let (model, text) = response_model_text("text/event-stream", multiline_cr_sse.as_bytes());
+        assert_eq!(model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(text, "Hello world!");
+
+        // 2. Preview is incrementally bounded to PREVIEW_MAX_CHARS.
+        let mut long_sse = String::from(
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\n",
+        );
+        for _ in 0..100 {
+            long_sse.push_str("data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"0123456789\"}}\n\n");
+        }
+        let (m2, preview2) = response_model_text("text/event-stream", long_sse.as_bytes());
+        assert_eq!(m2.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(preview2.chars().count(), PREVIEW_MAX_CHARS);
+
+        // 3. Aggregate event budget (MAX_SUMMARY_EVENTS) stops parsing beyond cap.
+        let mut noisy_sse = String::with_capacity((MAX_SUMMARY_EVENTS + 10) * 16);
+        for _ in 0..MAX_SUMMARY_EVENTS {
+            noisy_sse.push_str("data: {}\n\n");
+        }
+        noisy_sse.push_str("data: {\"type\":\"message_start\",\"message\":{\"model\":\"late-model\"}}\n\n");
+        let (late_model, _) = response_model_text("text/event-stream", noisy_sse.as_bytes());
+        assert_eq!(
+            late_model, None,
+            "events past MAX_SUMMARY_EVENTS must not be processed"
+        );
+
+        // 4. Node-limited JSON parser rejects flat-array JSON bombs cleanly.
+        let mut flat_bomb = String::from("[");
+        for i in 0..250_010 {
+            if i > 0 {
+                flat_bomb.push(',');
+            }
+            flat_bomb.push('1');
+        }
+        flat_bomb.push(']');
+        let (bomb_m, bomb_t) = response_model_text("application/json", flat_bomb.as_bytes());
+        assert_eq!(bomb_m, None);
+        assert!(bomb_t.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_a5_m12_chunked_wire_bytes_and_chunk_count_limits() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct RepeatingChunkReader {
+            chunk: Vec<u8>,
+            pos: usize,
+            remaining: usize,
+        }
+
+        impl AsyncRead for RepeatingChunkReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.remaining == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+                let avail = &self.chunk[self.pos..];
+                let to_copy = avail.len().min(buf.remaining());
+                buf.put_slice(&avail[..to_copy]);
+                self.pos += to_copy;
+                if self.pos == self.chunk.len() {
+                    self.pos = 0;
+                    self.remaining -= 1;
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // 1. Exceeding MAX_HTTP_CHUNKS with tiny 1-byte chunks fails cleanly.
+        let mut too_many_chunks = RepeatingChunkReader {
+            chunk: b"1\r\na\r\n".to_vec(),
+            pos: 0,
+            remaining: MAX_HTTP_CHUNKS + 2,
+        };
+        let err = read_chunked_body_exact(&mut too_many_chunks)
+            .await
+            .expect_err("exceeding MAX_HTTP_CHUNKS must fail");
+        assert!(
+            format!("{err:#}").contains("maximum chunk count"),
+            "unexpected chunk-count error: {err:#}"
+        );
+
+        // 2. Exceeding MAX_CHUNKED_WIRE_BYTES via huge chunk extensions with tiny decoded body fails.
+        let mut ext_chunk = b"1;ext=".to_vec();
+        ext_chunk.extend(std::iter::repeat_n(b'A', 8000));
+        ext_chunk.extend_from_slice(b"\r\nx\r\n");
+        let needed_chunks = (MAX_CHUNKED_WIRE_BYTES / ext_chunk.len()) + 5;
+        let mut too_much_wire = RepeatingChunkReader {
+            chunk: ext_chunk,
+            pos: 0,
+            remaining: needed_chunks,
+        };
+        let err_wire = read_chunked_body_exact(&mut too_much_wire)
+            .await
+            .expect_err("exceeding MAX_CHUNKED_WIRE_BYTES must fail");
+        assert!(
+            format!("{err_wire:#}").contains("chunked request wire bytes"),
+            "unexpected wire-bytes error: {err_wire:#}"
+        );
+    }
+
+    #[test]
+    fn test_a5_l1_deflate_huffman_completeness_by_alphabet_type() {
+        // 1. CodeLength table MUST be strictly complete (non-empty, left == 0).
+        assert!(HuffmanTable::from_lengths(&[0; 19], HuffmanTableKind::CodeLength).is_err());
+        assert!(HuffmanTable::from_lengths(&[1, 0, 0], HuffmanTableKind::CodeLength).is_err());
+        assert!(HuffmanTable::from_lengths(&[2, 2, 2], HuffmanTableKind::CodeLength).is_err());
+        assert!(HuffmanTable::from_lengths(&[1, 1, 1], HuffmanTableKind::CodeLength).is_err());
+        assert!(HuffmanTable::from_lengths(&[1, 1, 0], HuffmanTableKind::CodeLength).is_ok());
+
+        // 2. LitLen table MUST be complete EXCEPT single-symbol 1-bit table.
+        assert!(HuffmanTable::from_lengths(&[0; 257], HuffmanTableKind::LitLen).is_err());
+        assert!(HuffmanTable::from_lengths(&[2, 0, 0], HuffmanTableKind::LitLen).is_err());
+        assert!(HuffmanTable::from_lengths(&[2, 2, 2], HuffmanTableKind::LitLen).is_err());
+        assert!(HuffmanTable::from_lengths(&[1, 0, 0], HuffmanTableKind::LitLen).is_ok());
+        assert!(HuffmanTable::from_lengths(&[1, 1, 0], HuffmanTableKind::LitLen).is_ok());
+
+        // 3. Distance table allows all-zero (unused) AND single-symbol 1-bit, rejects other incomplete.
+        let empty_dist = HuffmanTable::from_lengths(&[0; 32], HuffmanTableKind::Distance)
+            .expect("all-zero unused distance table is permitted");
+        let mut br = BitReader::new(&[0u8; 4]);
+        assert!(
+            empty_dist.decode(&mut br).is_err(),
+            "decoding from empty distance table must fail"
+        );
+        assert!(HuffmanTable::from_lengths(&[1, 0, 0], HuffmanTableKind::Distance).is_ok());
+        assert!(HuffmanTable::from_lengths(&[2, 0, 0], HuffmanTableKind::Distance).is_err());
+        assert!(HuffmanTable::from_lengths(&[2, 2, 2], HuffmanTableKind::Distance).is_err());
+        assert!(HuffmanTable::from_lengths(&[1, 1, 0], HuffmanTableKind::Distance).is_ok());
+
+        // 4. End-to-end dynamic DEFLATE block with single-symbol 1-bit LitLen (only EOB=256)
+        //    and all-zero unused Distance table (HDIST=1, dist_len=0) MUST inflate cleanly to empty!
+        struct BitWriter {
+            bytes: Vec<u8>,
+            cur: u64,
+            bits: u32,
+        }
+        impl BitWriter {
+            fn new() -> Self {
+                Self { bytes: Vec::new(), cur: 0, bits: 0 }
+            }
+            fn push(&mut self, val: u32, n: u32) {
+                self.cur |= (val as u64) << self.bits;
+                self.bits += n;
+                while self.bits >= 8 {
+                    self.bytes.push((self.cur & 0xff) as u8);
+                    self.cur >>= 8;
+                    self.bits -= 8;
+                }
+            }
+            fn finish(mut self) -> Vec<u8> {
+                if self.bits > 0 {
+                    self.bytes.push((self.cur & 0xff) as u8);
+                }
+                self.bytes
+            }
+        }
+        // CL_ORDER: [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+        // Assign complete 2-symbol code-length tree: sym 18 (len 1 -> code 0) and sym 1 (len 1 -> code 1),
+        // wait: sym 1 is at CL_ORDER[17], so use HCLEN=19 and put len=1 on slots 18 (idx 2) and 1 (idx 17)
+        // or len=2 on 18, 0, 1, 17! Even simpler: sym 18 (idx 2) = len 1 -> bit 0, sym 1 (idx 17) = len 1 -> bit 1.
+        // Note canonical order: sym 1 < sym 18, so sym 1 gets code 0 (1 bit), sym 18 gets code 1 (1 bit)!
+        // For HLIT=257, HDIST=1 (total 258):
+        // - 138 zeros: sym 18 (code 1), extra 7 bits = 127 (127+11=138)
+        // - 118 zeros: sym 18 (code 1), extra 7 bits = 107 (107+11=118) -> total 256 zeros (syms 0..255)
+        // - sym 256 = len 1: sym 1 (code 0)
+        // - dist sym 0 = len 0: need sym 0 in cl_table! So use complete 3-symbol CL tree:
+        //   sym 0 (len 1 -> code 0), sym 1 (len 2 -> code 10), sym 18 (len 2 -> code 11)!
+        //   Huffman bits are written MSB-first in DEFLATE! So code `10` is bit 1 then bit 0; `11` is bit 1 then bit 1.
+        let mut bw = BitWriter::new();
+        bw.push(1, 1); // BFINAL = 1
+        bw.push(2, 2); // BTYPE = 2 (dynamic)
+        bw.push(0, 5); // HLIT = 257
+        bw.push(0, 5); // HDIST = 1
+        bw.push(15, 4); // HCLEN = 19
+        // CL_ORDER[0..19]: 16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15
+        let mut cl_by_order = [0u32; 19];
+        cl_by_order[2] = 2; // sym 18 -> len 2 (code 11)
+        cl_by_order[3] = 1; // sym 0  -> len 1 (code 0)
+        cl_by_order[17] = 2; // sym 1  -> len 2 (code 10)
+        for &v in &cl_by_order {
+            bw.push(v, 3);
+        }
+        // Emit 138 zeros: sym 18 (MSB-first `11` -> push 1, push 1), extra 127 (7 bits)
+        bw.push(1, 1);
+        bw.push(1, 1);
+        bw.push(127, 7);
+        // Emit 118 zeros: sym 18 (`11`), extra 107 (7 bits) -> total 256 zeros
+        bw.push(1, 1);
+        bw.push(1, 1);
+        bw.push(107, 7);
+        // Emit sym 256 len=1: sym 1 (MSB-first `10` -> push 1, push 0)
+        bw.push(1, 1);
+        bw.push(0, 1);
+        // Emit dist 0 len=0: sym 0 (`0`)
+        bw.push(0, 1);
+        // Now emit EOB sym 256 (single-symbol 1-bit table -> code 0)
+        bw.push(0, 1);
+        let raw_deflate = bw.finish();
+        let mut out = Vec::new();
+        inflate_raw(&raw_deflate, &mut out, 0)
+            .expect("valid single-symbol EOB LitLen + all-zero Distance dynamic block must succeed");
+        assert!(out.is_empty());
+
+        // 5. Same header but incomplete CodeLength table (drop sym 18 -> only sym 0 len 1 and sym 1 len 2) MUST FAIL!
+        let mut bw_bad = BitWriter::new();
+        bw_bad.push(1, 1);
+        bw_bad.push(2, 2);
+        bw_bad.push(0, 5);
+        bw_bad.push(0, 5);
+        bw_bad.push(15, 4);
+        cl_by_order[2] = 0; // makes CL tree incomplete!
+        for &v in &cl_by_order {
+            bw_bad.push(v, 3);
+        }
+        let bad_deflate = bw_bad.finish();
+        let mut bad_out = Vec::new();
+        assert!(
+            inflate_raw(&bad_deflate, &mut bad_out, 0).is_err(),
+            "incomplete dynamic CodeLength Huffman tree MUST be rejected"
+        );
+    }
+
+    #[test]
+    fn test_a5_m11_linear_record0_validation_dense_secret_spans() {
+        let mut raw = String::from("POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\n");
+        let mut secret_hdrs = 0usize;
+        while raw.len() < 15_500 {
+            raw.push_str(&format!("X-Api-Key: sec{secret_hdrs:04}\r\n"));
+            secret_hdrs += 1;
+        }
+        raw.push_str("Content-Length: 2\r\n\r\n");
+
+        let split = parse_and_split_http_request(raw.as_bytes(), b"{}".to_vec(), "api.anthropic.com")
+            .expect("dense secret-header Record 0 should split & validate in O(N)");
+        assert_eq!(split.record0_layout.secret_spans.len(), secret_hdrs);
+        let validated =
+            verifier_validate_record0_layout(&split.record0_layout, "api.anthropic.com", 2)
+                .expect("Verifier O(N) Record 0 validation should succeed");
+        assert_eq!(validated.secret_header_names.len(), secret_hdrs);
+
+        // Injecting a NUL outside secret spans must still fail immediately.
+        let mut bad_nul = split.record0_layout.clone();
+        bad_nul.masked_inner_plaintext[0] = 0;
+        assert!(verifier_validate_record0_layout(&bad_nul, "api.anthropic.com", 2).is_err());
+
+        // Overlapping a header name or `:` must still fail immediately.
+        let mut bad_overlap = split.record0_layout.clone();
+        bad_overlap.secret_spans[0].start -= 2;
+        bad_overlap.masked_inner_plaintext
+            [bad_overlap.secret_spans[0].start..bad_overlap.secret_spans[0].end]
+            .fill(0);
+        assert!(verifier_validate_record0_layout(&bad_overlap, "api.anthropic.com", 2).is_err());
+    }
+
+    #[test]
+    fn test_r6_h2_sanitized_target_and_request_line_errors() {
+        let secret_q = "SUPER_SECRET_QUERY_TOKEN_999";
+        for bad_target in [
+            format!("/v1//messages?token={secret_q}"),
+            format!("/v1/../messages?token={secret_q}"),
+            format!("/v1/%2e%2e/messages?token={secret_q}"),
+            format!("/v1\\messages?token={secret_q}"),
+            format!("/v1/messages;p=1?token={secret_q}"),
+            format!("/v1/messages?token={secret_q}#frag"),
+            format!("https://evil.example/v1/messages?token={secret_q}"),
+        ] {
+            let err = validate_request_target(&bad_target).expect_err("must reject bad target");
+            let msg = format!("{err:#}");
+            assert!(
+                !msg.contains(secret_q),
+                "R6-H-H2: validate_request_target error leaked raw query: {msg}"
+            );
+            let raw = format!("POST {bad_target} HTTP/1.1\r\nHost: api.openai.com\r\n\r\n");
+            let head_err = parse_strict_http_request_head(raw.as_bytes())
+                .err()
+                .expect("must reject bad head");
+            let head_msg = format!("{head_err:#}");
+            assert!(
+                !head_msg.contains(secret_q),
+                "R6-H-H2: parse_strict_http_request_head error leaked raw query: {head_msg}"
+            );
+        }
+
+        // Extra-space malformed request line must also never echo raw query bytes.
+        let extra_sp = format!(
+            "POST /v1/messages?secret={secret_q} EXTRA HTTP/1.1\r\nHost: api.openai.com\r\n\r\n"
+        );
+        let err = parse_strict_http_request_head(extra_sp.as_bytes())
+            .err()
+            .expect("must reject extra space request line");
+        assert!(!format!("{err:#}").contains(secret_q));
+    }
+
+    #[test]
+    fn test_r6_m1_credential_alignment_and_stainless_allowlist() {
+        // 1. Credential-family response headers like X-Auth-Token MUST be both redacted AND extracted.
+        for (hdr, val) in [
+            ("X-Auth-Token", "auth_tok_secret_111"),
+            ("X-Session-Token", "sess_tok_secret_222"),
+            ("X-Access-Token", "acc_tok_secret_333"),
+            ("X-Custom-Secret", "custom_sec_444"),
+            ("X-CSRF-Token", "csrf_sec_555"),
+        ] {
+            assert!(is_secret_response_header(hdr), "{hdr} must be secret");
+            let extracted = extract_secret_response_header_values(&[(hdr.into(), val.into())]);
+            assert_eq!(
+                extracted,
+                vec![val.as_bytes().to_vec()],
+                "R6-H-M1: {hdr} must be extracted by extract_secret_response_header_values"
+            );
+        }
+
+        // Rate-limit / telemetry headers remain redacted without being extracted as credentials.
+        for non_cred in [
+            "anthropic-ratelimit-tokens-limit",
+            "x-rate-limit-tokens-remaining",
+            "cf-ray",
+            "x-request-id",
+        ] {
+            assert!(is_secret_response_header(non_cred));
+            assert!(
+                extract_secret_response_header_values(&[(non_cred.into(), "1234567".into())])
+                    .is_empty(),
+                "R6-H-M1: telemetry header {non_cred} must not be extracted as credential"
+            );
+        }
+
+        // 2. Explicit Stainless allowlist: telemetry headers excluded, credential headers included.
+        for telemetry in [
+            "x-stainless-lang",
+            "x-stainless-package-version",
+            "x-stainless-os",
+            "x-stainless-arch",
+            "x-stainless-runtime",
+            "x-stainless-runtime-version",
+            "x-stainless-retry-count",
+            "x-stainless-timeout",
+            "x-stainless-helper-method",
+            "x-stainless-async",
+            "x-stainless-read-timeout",
+            "x-stainless-raw-response",
+        ] {
+            assert!(is_secret_request_header(telemetry));
+            assert!(is_body_mirrored_or_low_entropy_masked_header(telemetry));
+        }
+
+        for cred_stainless in ["x-stainless-auth", "x-stainless-token", "x-stainless-secret"] {
+            assert!(is_secret_request_header(cred_stainless));
+            assert!(
+                !is_body_mirrored_or_low_entropy_masked_header(cred_stainless),
+                "R6-H-M1: {cred_stainless} MUST NOT be exempted from credential_secret_slices()"
+            );
+        }
+
+        let req = concat!(
+            "POST /v1/messages HTTP/1.1\r\n",
+            "Host: api.anthropic.com\r\n",
+            "x-stainless-os: MacOS\r\n",
+            "x-stainless-auth: StainlessSecretAuth999\r\n",
+            "x-stainless-token: StainlessSecretTok888\r\n",
+            "Content-Length: 2\r\n",
+            "\r\n",
+        );
+        let split =
+            parse_and_split_http_request(req.as_bytes(), b"{}".to_vec(), "api.anthropic.com")
+                .expect("split succeeds");
+        let cred_slices = split.credential_secret_slices();
+        assert!(cred_slices.contains(&b"StainlessSecretAuth999".as_slice()));
+        assert!(cred_slices.contains(&b"StainlessSecretTok888".as_slice()));
+        assert!(!cred_slices.contains(&b"MacOS".as_slice()));
+    }
+
+    #[test]
+    fn test_r6_m2_m3_m4_l9_embedded_multi_key_aggregate_ac_jwt_and_basic_min_len() {
+        // 1. [R6-H-M2] Multiple distinct API keys in a single token: later keys MUST be caught!
+        let multi_key_token =
+            b"first=sk-proj-AlphaKey1111111111&second=sk-ant-BetaKey2222222222&third=AIzaGammaKey33333333";
+        for leaked in [
+            b"leaked sk-proj-AlphaKey1111111111".as_slice(),
+            b"leaked sk-ant-BetaKey2222222222".as_slice(),
+            b"leaked AIzaGammaKey33333333".as_slice(),
+            b"masked AIzaGammaKey****".as_slice(),
+        ] {
+            let hits = scan_for_secret_leaks(&[("receipt", leaked)], &[multi_key_token]);
+            assert!(
+                !hits.is_empty(),
+                "R6-H-M2: must catch later embedded key leak: {:?}",
+                String::from_utf8_lossy(leaked)
+            );
+        }
+
+        // > MAX_SECRET_CANDIDATES distinct embedded keys in one token MUST fail closed.
+        let mut many_keys = String::new();
+        for i in 0..(MAX_SECRET_CANDIDATES + 10) {
+            if i > 0 {
+                many_keys.push('&');
+            }
+            many_keys.push_str(&format!("k{i}=sk-key{i:06}zzzz"));
+        }
+        let overflow_hits =
+            scan_for_secret_leaks(&[("clean", b"benign")], &[many_keys.as_bytes()]);
+        assert_eq!(overflow_hits.len(), 1);
+        assert!(overflow_hits[0].contains("budget exceeded"));
+
+        // 2. [R6-H-M3] Aggregate budget across MANY small secrets fails closed (not reset per secret).
+        let owned_secrets: Vec<Vec<u8>> = (0..40)
+            .map(|i| {
+                // Each secret has 10 distinct cookie values -> 400 total > MAX_SECRET_CANDIDATES (256).
+                (0..10)
+                    .map(|j| format!("c{j}=Sec_{i:02}_{j:02}_ABCDEF"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+                    .into_bytes()
+            })
+            .collect();
+        let secret_refs: Vec<&[u8]> = owned_secrets.iter().map(Vec::as_slice).collect();
+        let agg_hits = scan_for_secret_leaks(&[("clean", b"clean text")], &secret_refs);
+        assert_eq!(agg_hits.len(), 1);
+        assert!(agg_hits[0].contains("budget exceeded"));
+
+        // Multi-secret single-pass Aho-Corasick detects distinct secrets across raw/hex/b64/url/json.
+        let s0 = b"SecretAlpha_123456";
+        let s1 = b"SecretBeta/987654";
+        let combined_hay = format!(
+            "ok {} and {} and {}",
+            hex::encode(s0),
+            String::from_utf8(url_encode_bytes(s1, true)).unwrap(),
+            "clean"
+        );
+        let multi_hits =
+            scan_for_secret_leaks(&[("doc", combined_hay.as_bytes())], &[s0.as_slice(), s1.as_slice()]);
+        assert!(multi_hits.iter().any(|h| h.contains("secret #0 (hex)")));
+        assert!(multi_hits.iter().any(|h| h.contains("secret #1 (url-encoded)")));
+
+        // 3. [R6-H-M4] Linear O(N) contains_embedded_jwt edge cases + adversarial prefix repetition.
+        assert!(contains_embedded_jwt("eyJhbGci.eyJzdWI.sig"));
+        assert!(contains_embedded_jwt("prefix_eyJhbGci.eyJzdWI.sig"));
+        assert!(contains_embedded_jwt("a.b.eyJ1.p.s"));
+        assert!(!contains_embedded_jwt("eyJ.p.s")); // h.len() == 3 < 4
+        assert!(!contains_embedded_jwt("eyJ1..s"));
+        assert!(!contains_embedded_jwt("eyJ1.p."));
+        let adversarial = "eyJ".repeat(4096);
+        assert!(!contains_embedded_jwt(&adversarial));
+        let adversarial_tail = format!("{adversarial}.p.s");
+        assert!(contains_embedded_jwt(&adversarial_tail));
+
+        // 4. [R6-H-L9] 6-byte and 7-byte Basic auth passwords are extracted and caught.
+        let b64_6 = base64_encode_standard(b"u:Pw1234");
+        let b64_7 = base64_encode_standard(b"u:Pass123");
+        let hdr_6 = [b"Basic ".as_slice(), b64_6.as_slice()].concat();
+        let hdr_7 = [b"Basic ".as_slice(), b64_7.as_slice()].concat();
+        assert!(!scan_for_secret_leaks(&[("r", b"leaked Pw1234")], &[&hdr_6]).is_empty());
+        assert!(!scan_for_secret_leaks(&[("r", b"leaked Pass123")], &[&hdr_7]).is_empty());
+        assert!(!scan_for_secret_leaks(&[("r", b"leaked Pw1234")], &[&b64_6]).is_empty());
+    }
+
+    #[test]
+    fn test_r6_m5_m7_l2_l3_l4_l7_l10_l11_response_tracker_chunk_ext_ipv6_and_debug() {
+        // 1. [R6-H-M5] Chunked validated_wire_len holds back unvalidated size lines, data CRLF, and trailers.
+        let mut t_chunk = HttpResponseStreamTracker::new();
+        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        t_chunk.feed(head).unwrap();
+        assert_eq!(t_chunk.validated_wire_len(), head.len());
+
+        // Partial chunk size line -> NOT released!
+        t_chunk.feed(b"5;ext").unwrap();
+        assert_eq!(t_chunk.validated_wire_len(), head.len());
+        // Finish size line + 5 bytes data + lone '\r' of data CRLF -> size line + data released, lone '\r' held!
+        t_chunk.feed(b"=1\r\nhello\r").unwrap();
+        assert_eq!(t_chunk.validated_wire_len(), head.len() + b"5;ext=1\r\nhello".len());
+        // Finish data CRLF + terminal '0\r\n' + partial trailer -> held before partial trailer!
+        t_chunk.feed(b"\n0\r\nX-Tr").unwrap();
+        assert_eq!(
+            t_chunk.validated_wire_len(),
+            head.len() + b"5;ext=1\r\nhello\r\n0\r\n".len()
+        );
+        // Complete trailer + terminating CRLF -> all bytes validated & complete!
+        t_chunk.feed(b": ok\r\n\r\n").unwrap();
+        assert!(t_chunk.is_complete());
+        assert_eq!(t_chunk.validated_wire_len(), t_chunk.raw_bytes().len());
+
+        // 2. [R6-H-M7] Reject Transfer-Encoding on HTTP/1.0 (even with Connection: keep-alive).
+        let mut t10 = HttpResponseStreamTracker::new();
+        assert!(
+            t10.feed(b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+                .is_err()
+        );
+        assert!(!t10.is_keep_alive());
+        assert!(!t10.is_complete());
+
+        // 3. [R6-H-L2] Reject Content-Length / Transfer-Encoding on 204; allow huge CL on HEAD & 304.
+        for bad_204 in [
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".as_slice(),
+            b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
+        ] {
+            let mut t204 = HttpResponseStreamTracker::new();
+            assert!(t204.feed(bad_204).is_err());
+        }
+        let mut t_head_big = HttpResponseStreamTracker::for_method("HEAD");
+        t_head_big
+            .feed(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", MAX_BODY_BYTES + 9999).as_bytes())
+            .unwrap();
+        assert!(t_head_big.is_complete());
+        let mut t_304_big = HttpResponseStreamTracker::new();
+        t_304_big
+            .feed(format!("HTTP/1.1 304 Not Modified\r\nContent-Length: {}\r\n\r\n", MAX_BODY_BYTES + 9999).as_bytes())
+            .unwrap();
+        assert!(t_304_big.is_complete());
+
+        // 4. [R6-H-L3] Split CRLF at exact 8,192-byte chunk size line and exact MAX_TRAILER_BYTES.
+        let mut t_l3_size = HttpResponseStreamTracker::new();
+        t_l3_size
+            .feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .unwrap();
+        let mut exact_size_line = b"1;a=".to_vec();
+        exact_size_line.resize(8192, b'x');
+        exact_size_line.push(b'\r'); // lone trailing '\r' split from '\n'
+        t_l3_size.feed(&exact_size_line).unwrap();
+        t_l3_size.feed(b"\na\r\n0\r\n\r\n").unwrap();
+        assert!(t_l3_size.is_complete());
+        assert_eq!(t_l3_size.parsed_summary().unwrap().body, b"a");
+
+        let mut t_l3_tr = HttpResponseStreamTracker::new();
+        t_l3_tr
+            .feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n")
+            .unwrap();
+        // Build 4 trailer lines summing to exact MAX_TRAILER_BYTES (16,384 = 4 * 4096).
+        let mut tr_line = b"X-T: ".to_vec();
+        tr_line.resize(4094, b'v');
+        tr_line.extend_from_slice(b"\r\n");
+        for _ in 0..4 {
+            t_l3_tr.feed(&tr_line).unwrap();
+        }
+        // Feed lone '\r' of the terminating blank line, then '\n'.
+        t_l3_tr.feed(b"\r").unwrap();
+        t_l3_tr.feed(b"\n").unwrap();
+        assert!(t_l3_tr.is_complete());
+
+        // 5. [R6-H-L4] Strict RFC 9112 §7.1.1 chunk extension syntax validation.
+        for ok_line in [
+            b"5;flag".as_slice(),
+            b"5;ext=1".as_slice(),
+            b"5 ; a = \"hello \\\"world\\\"\" ; b = tok".as_slice(),
+        ] {
+            assert_eq!(parse_chunk_size_line(ok_line).unwrap(), 5);
+        }
+        for bad_line in [
+            b"5;".as_slice(),
+            b"5;=val".as_slice(),
+            b"5;ext=".as_slice(),
+            b"5;ext=\"unterminated".as_slice(),
+            b"5;ext=\"unterminated\\".as_slice(),
+            b"5;ext=\"ok\"junk".as_slice(),
+            b"5;ext=a b".as_slice(),
+        ] {
+            assert!(
+                parse_chunk_size_line(bad_line).is_err(),
+                "R6-H-L4: must reject malformed chunk extension {:?}",
+                String::from_utf8_lossy(bad_line)
+            );
+        }
+
+        // 6. [R6-H-L7] Redacted Debug on ParsedHttpResponse & HttpResponseStreamTracker.
+        let mut t_dbg = HttpResponseStreamTracker::new();
+        t_dbg
+            .feed(
+                b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=COOKIE_SECRET_777\r\nContent-Length: 20\r\n\r\nPRIVATE_BODY_TEXT_99",
+            )
+            .unwrap();
+        let tracker_dbg = format!("{t_dbg:?}");
+        assert!(!tracker_dbg.contains("COOKIE_SECRET_777"));
+        assert!(!tracker_dbg.contains("PRIVATE_BODY_TEXT_99"));
+        let parsed_dbg = format!("{:?}", t_dbg.parsed_summary().unwrap());
+        assert!(!parsed_dbg.contains("COOKIE_SECRET_777"));
+        assert!(!parsed_dbg.contains("PRIVATE_BODY_TEXT_99"));
+
+        // 7. [R6-H-L10] Bracketed IPv6 host validation via Ipv6Addr.
+        assert_eq!(parse_host_port("[::1]").unwrap(), ("[::1]", None));
+        assert_eq!(
+            parse_host_port("[2001:db8::1]:443").unwrap(),
+            ("[2001:db8::1]", Some("443"))
+        );
+        for bad_v6 in [
+            "[::::]",
+            "[1:2:3:4:5:6:7:8:9]",
+            "[1.2.3.4]",
+            "[::1::2]",
+            "[]",
+        ] {
+            assert!(parse_host_port(bad_v6).is_err(), "must reject invalid IPv6 {bad_v6}");
+        }
+
+        // 8. [R6-H-L11] Separate wire vs body budgets allow Content-Length == max_body_bytes.
+        let mut t_exact = HttpResponseStreamTracker::with_limits("POST", 16, 256);
+        t_exact
+            .feed(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n0123456789abcdef")
+            .unwrap();
+        assert!(t_exact.is_complete());
+        assert_eq!(t_exact.parsed_summary().unwrap().body, b"0123456789abcdef");
+
+        let mut t_over = HttpResponseStreamTracker::with_limits("POST", 16, 256);
+        assert!(
+            t_over
+                .feed(b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n0123456789abcdefg")
+                .is_err()
+        );
+        let mut t_eof_over = HttpResponseStreamTracker::with_limits("POST", 16, 256);
+        assert!(
+            t_eof_over
+                .feed(b"HTTP/1.1 200 OK\r\n\r\n0123456789abcdefg")
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_r6_m12_l5_expect_100_continue_417_and_per_read_idle_timeout() {
+        // 1. [R6-H-M12] Client sends Expect: 100-continue and waits for 100 Continue BEFORE sending body!
+        let (mut cli, mut srv) = tokio::io::duplex(4096);
+        let client_task = tokio::spawn(async move {
+            cli.write_all(
+                b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nExpect: 100-continue\r\nContent-Length: 11\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            cli.flush().await.unwrap();
+
+            let mut interim = vec![0u8; 64];
+            let n = tokio::time::timeout(Duration::from_secs(2), cli.read(&mut interim))
+                .await
+                .expect("must receive 100 Continue promptly")
+                .unwrap();
+            assert_eq!(&interim[..n], b"HTTP/1.1 100 Continue\r\n\r\n");
+
+            cli.write_all(b"hello world").await.unwrap();
+            cli.flush().await.unwrap();
+        });
+
+        let (head, body) = read_http_request_with_expect(
+            &mut srv,
+            Some(Duration::from_secs(2)),
+            Some(Duration::from_secs(2)),
+        )
+        .await
+        .expect("100-continue upload succeeds")
+        .expect("request present");
+        client_task.await.unwrap();
+        assert!(head.ends_with(b"\r\n\r\n"));
+        assert_eq!(body, b"hello world");
+
+        // 2. [R6-H-M12] Unsupported Expect value immediately returns ExpectationFailed BEFORE reading body.
+        let (mut cli_bad, mut srv_bad) = tokio::io::duplex(4096);
+        cli_bad
+            .write_all(
+                b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nExpect: custom-ext\r\nContent-Length: 100\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        cli_bad.flush().await.unwrap();
+        let err = read_http_request_with_expect(
+            &mut srv_bad,
+            Some(Duration::from_secs(2)),
+            Some(Duration::from_secs(2)),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, HttpRequestReadError::ExpectationFailed));
+
+        // 3. [R6-H-L5] Active slow upload exceeding total single timeout succeeds when each chunk
+        //    arrives within the per-read idle timeout, whereas a stalled upload times out.
+        let (mut cli_slow, mut srv_slow) = tokio::io::duplex(4096);
+        let slow_writer = tokio::spawn(async move {
+            cli_slow
+                .write_all(b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: 6\r\n\r\n")
+                .await
+                .unwrap();
+            cli_slow.flush().await.unwrap();
+            // 6 chunks spaced 35ms apart = 210ms total > 120ms per-read idle timeout!
+            for b in b"abcdef" {
+                tokio::time::sleep(Duration::from_millis(35)).await;
+                cli_slow.write_all(&[*b]).await.unwrap();
+                cli_slow.flush().await.unwrap();
+            }
+        });
+        let (_h, slow_body) = read_http_request_with_expect(
+            &mut srv_slow,
+            Some(Duration::from_millis(120)),
+            Some(Duration::from_secs(1)),
+        )
+        .await
+        .expect("active upload with per-read progress must NOT time out")
+        .expect("request present");
+        slow_writer.await.unwrap();
+        assert_eq!(slow_body, b"abcdef");
+
+        let (mut cli_stall, mut srv_stall) = tokio::io::duplex(4096);
+        cli_stall
+            .write_all(b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: 10\r\n\r\nab")
+            .await
+            .unwrap();
+        cli_stall.flush().await.unwrap();
+        let stall_err = read_http_request_with_expect(
+            &mut srv_stall,
+            Some(Duration::from_millis(60)),
+            Some(Duration::from_secs(1)),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(stall_err, HttpRequestReadError::IdleTimeout));
+        drop(cli_stall);
+    }
+
+    #[test]
+    fn test_r7_h1_sliding_three_segment_jwt_window() {
+        // 3-segment JWT at start or middle of a 4+ segment dotted run MUST be caught!
+        for jwt_run in [
+            "eyJhbGciOiJIUzI1NiJ9.payload123.sig456.extra",
+            "eyJhbGciOiJIUzI1NiJ9.payload123.sig456.extra.more.tail",
+            "prefix.eyJhbGciOiJIUzI1NiJ9.payload123.sig456.suffix",
+            "eyJhbGciOiJIUzI1NiJ9.payload123.sig456.",
+            "foo=eyJhbGci.p.s.bar",
+            "a.b.eyJhbG.p.s",
+        ] {
+            assert!(
+                contains_embedded_jwt(jwt_run),
+                "R7-H-H1: sliding 3-segment window must detect embedded JWT in {jwt_run:?}"
+            );
+        }
+
+        // Request target carrying an embedded JWT followed by `.extra` MUST be rejected before Record 0.
+        let req = b"GET /v1/models?ref=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig999.v2 HTTP/1.1\r\nHost: api.openai.com\r\n\r\n";
+        assert!(
+            parse_and_split_http_request(req, Vec::new(), "api.openai.com").is_err(),
+            "R7-H-H1: query string containing 4-segment dotted run with embedded JWT must be rejected"
+        );
+
+        // Benign multi-dot values without a complete `eyJ...` 3-segment window stay allowed.
+        for benign in [
+            "a.b.c.d.e",
+            "v1.2.3.4",
+            "eyJ.payload.sig.extra",        // header len == 3 (< 4)
+            "prefix_eyJ.payload.sig.extra", // `eyJ` leaves < 4 bytes before first dot
+            "eyJhbG..sig.extra",            // empty payload
+            "eyJhbG.payload..extra",        // empty signature
+            "eyJhbG.payload",               // only 2 segments
+        ] {
+            assert!(
+                !contains_embedded_jwt(benign),
+                "benign dotted string {benign:?} must not trigger embedded JWT false positive"
+            );
+        }
+    }
+
+    #[test]
+    fn test_r7_h2_typed_credential_context_utf8_basic_cookie_vs_set_cookie() {
+        // 1. RFC 7617 UTF-8 Basic auth password + empty-username Basic auth survive Record 0 split.
+        let utf8_cred = "alice:pässwörd99";
+        let utf8_b64 = String::from_utf8(base64_encode_standard(utf8_cred.as_bytes())).unwrap();
+        let raw_req = format!(
+            "POST /v1/messages HTTP/1.1\r\n\
+             Host: api.anthropic.com\r\n\
+             Authorization: Basic {utf8_b64}\r\n\
+             Cookie: theme=dark; Path=RequestCookiePathSecret123; Domain=RequestDomainSecret456; HttpOnly=FlagSecret789\r\n\
+             Content-Length: 2\r\n\
+             \r\n"
+        );
+        let split = parse_and_split_http_request(
+            raw_req.as_bytes(),
+            b"{}".to_vec(),
+            "api.anthropic.com",
+        )
+        .expect("split succeeds");
+
+        let typed = split.credential_typed_secret_slices();
+        assert_eq!(typed.len(), 2);
+        assert_eq!(typed[0].header_name, "authorization");
+        assert!(
+            typed[0].value.starts_with(b"Basic "),
+            "typed Basic auth slice must preserve Basic scheme prefix"
+        );
+        assert_eq!(typed[1].header_name, "cookie");
+        // Redacted Debug on TypedSecretSlice must never leak credential bytes.
+        let dbg_str = format!("{:?}", typed[0]);
+        assert!(!dbg_str.contains(&utf8_b64));
+        assert!(dbg_str.contains("REDACTED"));
+
+        // Plaintext UTF-8 password leak MUST be caught!
+        let utf8_leak_hay = "leaked password pässwörd99 in body".as_bytes();
+        assert!(
+            !scan_for_typed_secret_leaks(&[("body", utf8_leak_hay)], &typed).is_empty(),
+            "R7-H-H2: typed scanner must catch UTF-8 Basic auth plaintext password"
+        );
+        // Untyped fallback scanner must ALSO catch UTF-8 Basic auth plaintext password!
+        let untyped = split.credential_secret_slices();
+        assert!(
+            !scan_for_secret_leaks(&[("body", utf8_leak_hay)], &untyped).is_empty(),
+            "R7-H-H2: untyped fallback scanner must catch UTF-8 Basic auth plaintext password"
+        );
+
+        // Request Cookie named `Path`, `Domain`, `HttpOnly` MUST NOT be skipped as Set-Cookie attrs!
+        for leaked_val in [
+            b"RequestCookiePathSecret123".as_slice(),
+            b"RequestDomainSecret456".as_slice(),
+            b"FlagSecret789".as_slice(),
+        ] {
+            assert!(
+                !scan_for_typed_secret_leaks(&[("receipt", leaked_val)], &typed).is_empty(),
+                "R7-H-H2: request Cookie value named like Set-Cookie attribute must be caught"
+            );
+        }
+
+        // 2. Known Basic auth with non-UTF-8 Latin-1 password + empty username (`:lat\xe4pw99`).
+        let latin1_cred = b":lat\xe4pw99";
+        let latin1_b64 = String::from_utf8(base64_encode_standard(latin1_cred)).unwrap();
+        let latin1_val = format!("Basic {latin1_b64}");
+        let latin1_typed = [TypedSecretSlice {
+            header_name: "authorization",
+            value: latin1_val.as_bytes(),
+        }];
+        assert!(
+            !scan_for_typed_secret_leaks(&[("raw", b"x lat\xe4pw99 y")], &latin1_typed).is_empty(),
+            "R7-H-H2: known Basic auth must decode RFC 7617 credential without ASCII-only heuristic"
+        );
+
+        // 3. Response Set-Cookie named `Path` extracts ONLY first pair and skips ALL attributes after `;`.
+        let resp_hdrs = vec![
+            (
+                "Set-Cookie".to_string(),
+                "Path=SetCookiePathSecret999; Path=/v1/messages; Domain=.anthropic.com; HttpOnly; CustomAttr=PublicMetadata123".to_string(),
+            ),
+            ("Authorization".to_string(), "Bearer RespTokenSecret777".to_string()),
+        ];
+        let extracted = response_credential_values(&resp_hdrs);
+        let typed_resp: Vec<TypedSecretSlice<'_>> = extracted
+            .iter()
+            .map(|(k, v)| TypedSecretSlice {
+                header_name: k.as_str(),
+                value: v.as_slice(),
+            })
+            .collect();
+        let clean_receipt =
+            br#"{"path":"/v1/messages","domain":".anthropic.com","ext":"PublicMetadata123","flag":"HttpOnly"}"#;
+        assert!(
+            scan_for_typed_secret_leaks(&[("receipt", clean_receipt)], &typed_resp).is_empty(),
+            "R7-H-H2: Set-Cookie attributes after first ';' must never false-positive"
+        );
+        assert!(
+            !scan_for_typed_secret_leaks(
+                &[("receipt", b"oops SetCookiePathSecret999 leaked")],
+                &typed_resp,
+            )
+            .is_empty(),
+            "R7-H-H2: Set-Cookie cookie-pair named Path (first component) must be caught"
+        );
+    }
+
+    #[test]
+    fn test_r7_m4_response_tracker_collects_1xx_and_trailer_credentials() {
+        let raw_resp = concat!(
+            "HTTP/1.1 103 Early Hints\r\n",
+            "Link: </style.css>; rel=preload\r\n",
+            "Set-Cookie: interim_sid=InterimSecretToken111; Path=/; HttpOnly\r\n",
+            "X-Auth-Token: InterimAuthToken222\r\n",
+            "\r\n",
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/plain\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "OpenAI-Organization: org_final_333\r\n",
+            "\r\n",
+            "5\r\nhello\r\n",
+            "0\r\n",
+            "X-Api-Key: TrailerApiKeySecret444\r\n",
+            "Set-Cookie: tr_sid=TrailerCookieSecret555; Path=/; Secure\r\n",
+            "X-Checksum: benign-sha256\r\n",
+            "\r\n",
+        );
+
+        let mut tracker = HttpResponseStreamTracker::new();
+        tracker.feed(raw_resp.as_bytes()).unwrap();
+        assert!(tracker.is_complete());
+        assert!(tracker.is_chunked());
+        assert!(tracker.body_start().is_some());
+        assert!(tracker.chunked_trailers_start().is_some());
+
+        let parsed = tracker.parsed_summary().unwrap();
+        let all_vals = parsed.all_secret_response_header_values();
+        assert!(all_vals.contains(&b"org_final_333".to_vec()));
+        assert!(all_vals.contains(&b"interim_sid=InterimSecretToken111; Path=/; HttpOnly".to_vec()));
+        assert!(all_vals.contains(&b"InterimAuthToken222".to_vec()));
+        assert!(all_vals.contains(&b"TrailerApiKeySecret444".to_vec()));
+        assert!(all_vals.contains(&b"tr_sid=TrailerCookieSecret555; Path=/; Secure".to_vec()));
+        assert!(!all_vals.contains(&b"benign-sha256".to_vec()));
+
+        // Leak scan using all_secret_response_headers catches 1xx & trailer secrets leaked in body!
+        let typed_all = parsed.all_secret_response_headers();
+        let typed_refs: Vec<TypedSecretSlice<'_>> = typed_all
+            .iter()
+            .map(|(k, v)| TypedSecretSlice {
+                header_name: k.as_str(),
+                value: v.as_slice(),
+            })
+            .collect();
+        assert!(
+            !scan_for_typed_secret_leaks(&[("body", b"echo InterimSecretToken111")], &typed_refs)
+                .is_empty()
+        );
+        assert!(
+            !scan_for_typed_secret_leaks(&[("body", b"echo TrailerApiKeySecret444")], &typed_refs)
+                .is_empty()
+        );
+        assert!(
+            !scan_for_typed_secret_leaks(&[("body", b"echo TrailerCookieSecret555")], &typed_refs)
+                .is_empty()
+        );
+
+        // Redacted Debug on ParsedHttpResponse and HttpResponseStreamTracker must never print secrets.
+        let dbg_parsed = format!("{parsed:?}");
+        let dbg_tracker = format!("{tracker:?}");
+        for s in ["InterimSecretToken111", "TrailerApiKeySecret444", "TrailerCookieSecret555"] {
+            assert!(!dbg_parsed.contains(s));
+            assert!(!dbg_tracker.contains(s));
+        }
+
+        // [R8-HTTP-H1] Bounded accumulator accepts exactly MAX_ACCUMULATED_RESPONSE_SECRETS (64)
+        // distinct entries and FAILS CLOSED on overflow instead of silently dropping credentials.
+        let mut exact_64 = String::new();
+        for batch in 0..4 {
+            exact_64.push_str("HTTP/1.1 103 Early Hints\r\n");
+            for j in 0..16 {
+                let idx = batch * 16 + j;
+                exact_64.push_str(&format!("X-Api-Key: secret_cap_{idx:04}\r\n"));
+            }
+            exact_64.push_str("\r\n");
+        }
+        exact_64.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        let mut cap_tracker = HttpResponseStreamTracker::new();
+        cap_tracker.feed(exact_64.as_bytes()).unwrap();
+        let cap_parsed = cap_tracker.parsed_summary().unwrap();
+        assert_eq!(cap_parsed.extra_secret_headers.len(), MAX_ACCUMULATED_RESPONSE_SECRETS);
+
+        let mut over_64 = String::new();
+        for batch in 0..4 {
+            over_64.push_str("HTTP/1.1 103 Early Hints\r\n");
+            for j in 0..17 {
+                let idx = batch * 17 + j;
+                over_64.push_str(&format!("X-Api-Key: secret_over_{idx:04}\r\n"));
+            }
+            over_64.push_str("\r\n");
+        }
+        over_64.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        let mut over_tracker = HttpResponseStreamTracker::new();
+        let err = over_tracker
+            .feed(over_64.as_bytes())
+            .expect_err("R8-HTTP-H1: exceeding 64 distinct 1xx credentials must fail closed");
+        assert!(format!("{err:#}").contains("exceed maximum entry count"));
+        assert!(over_tracker.parsed_summary().is_err());
+    }
+
+    #[test]
+    fn test_r7_m8_and_l2_one_haystack_in_place_decode_and_redacted_auth_prefix_error() {
+        // 1. [R7-H-M8] In-place percent decoding matches lenient percent decoding and catches
+        //    combined JSON-escaped + percent-encoded leaks across multiple haystacks.
+        let mut buf = b"hello%20world%2F%ZZ%2".to_vec();
+        assert!(percent_decode_in_place(&mut buf));
+        assert_eq!(buf, b"hello world/%ZZ%2");
+        let mut unchanged = b"plain%ZZtext".to_vec();
+        assert!(!percent_decode_in_place(&mut unchanged));
+        assert_eq!(unchanged, b"plain%ZZtext");
+
+        let secret = b"Secret#Slash/Val99";
+        // JSON `\u002523` -> `%23` -> `#`, `\u00252F` -> `%2F` -> `/`.
+        let hay_jp = br#"{"nested":"Secret\u002523Slash\u00252FVal99"}"#;
+        let hits = scan_for_secret_leaks(&[("clean", b"benign"), ("h2", hay_jp)], &[secret]);
+        assert!(
+            hits.iter().any(|h| h.contains("h2:") && h.contains("json-percent-decoded")),
+            "expected json-percent-decoded hit, got {hits:?}"
+        );
+        // Zero eligible secrets (< 6 bytes) returns empty immediately without decoding haystacks.
+        assert!(scan_for_secret_leaks(&[("h1", hay_jp)], &[b"short"]).is_empty());
+
+        // 2. [R7-H-L2] verifier_validate_record0_layout MUST NOT echo rejected Authorization prefix bytes.
+        let leaked_prefix = "Token SECRET_PREFIX_LEAK_999 ";
+        let mut masked = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: {leaked_prefix}"
+        )
+        .into_bytes();
+        let span_start = masked.len();
+        masked.extend_from_slice(&[0u8; 8]);
+        let span_end = masked.len();
+        masked.extend_from_slice(b"\r\n\r\n");
+        let header_len = masked.len();
+        masked.push(CONTENT_APPLICATION_DATA);
+        let layout = Record0Layout {
+            header_len,
+            secret_spans: vec![SecretSpan {
+                header_name: "authorization".into(),
+                start: span_start,
+                end: span_end,
+            }],
+            masked_inner_plaintext: masked,
+        };
+        let err = verifier_validate_record0_layout(&layout, "api.anthropic.com", 0)
+            .expect_err("disallowed Authorization prefix must fail validation");
+        let err_msg = format!("{err:#}");
+        assert!(
+            !err_msg.contains("SECRET_PREFIX_LEAK_999") && !err_msg.contains("Token "),
+            "R7-H-L2: validation error must NEVER echo rejected Authorization prefix bytes: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("disallowed public prefix"),
+            "unexpected error diagnostic: {err_msg}"
+        );
+    }
+
+    #[test]
+    fn test_r8_http_h1_response_secret_cap_fails_closed_1xx_and_trailers() {
+        // 1. 65th distinct credential split across 1xx (32) + chunked trailers (33) MUST fail closed.
+        let mut split_over = String::from("HTTP/1.1 103 Early Hints\r\n");
+        for i in 0..32 {
+            split_over.push_str(&format!("X-Api-Key: interim_secret_{i:04}\r\n"));
+        }
+        split_over.push_str(
+            "\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n",
+        );
+        for i in 0..33 {
+            split_over.push_str(&format!("X-Auth-Token: trailer_secret_{i:04}\r\n"));
+        }
+        split_over.push_str("\r\n");
+        let mut tr_over = HttpResponseStreamTracker::new();
+        let err = tr_over
+            .feed(split_over.as_bytes())
+            .expect_err("R8-HTTP-H1: exceeding 64 credentials in chunked trailers must fail closed");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("exceed maximum entry count"), "unexpected error: {msg}");
+        assert!(!msg.contains("trailer_secret_"));
+        assert!(tr_over.parsed_summary().is_err());
+
+        // 2. Exceeding 64 KiB byte cap across 1xx headers fails closed.
+        let big_val_14k = "A".repeat(14 * 1024);
+        let mut over_bytes_1xx = String::new();
+        for i in 0..5 {
+            over_bytes_1xx.push_str(&format!(
+                "HTTP/1.1 103 Early Hints\r\nX-Api-Key: k{i}_{big_val_14k}\r\n\r\n"
+            ));
+        }
+        over_bytes_1xx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        let mut byte_1xx_tracker = HttpResponseStreamTracker::new();
+        let err = byte_1xx_tracker
+            .feed(over_bytes_1xx.as_bytes())
+            .expect_err("R8-HTTP-H1: exceeding 64 KiB across 1xx headers must fail closed");
+        assert!(format!("{err:#}").contains("exceed limit"));
+        assert!(!format!("{err:#}").contains(&big_val_14k));
+
+        // 3. Exceeding 64 KiB byte cap across 1xx (60 KiB) + chunked trailer (6 KiB) fails closed.
+        let val_15k = "B".repeat(15 * 1024);
+        let val_6k = "C".repeat(6 * 1024);
+        let mut over_bytes_trailer = String::new();
+        for i in 0..4 {
+            over_bytes_trailer.push_str(&format!(
+                "HTTP/1.1 103 Early Hints\r\nX-Api-Key: h{i}_{val_15k}\r\n\r\n"
+            ));
+        }
+        over_bytes_trailer.push_str(&format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Auth-Token: {val_6k}\r\n\r\n"
+        ));
+        let mut byte_tr_tracker = HttpResponseStreamTracker::new();
+        let err = byte_tr_tracker
+            .feed(over_bytes_trailer.as_bytes())
+            .expect_err("R8-HTTP-H1: exceeding 64 KiB across 1xx + trailers must fail closed");
+        assert!(format!("{err:#}").contains("exceed limit"));
+        assert!(byte_tr_tracker.parsed_summary().is_err());
+
+        // 4. Duplicate credentials do NOT consume additional cap slots (64 distinct + duplicates OK).
+        let mut with_dups = String::from("HTTP/1.1 103 Early Hints\r\n");
+        for i in 0..64 {
+            with_dups.push_str(&format!("X-Api-Key: uniq_{i:04}\r\n"));
+        }
+        with_dups.push_str(
+            "\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n",
+        );
+        for i in 0..10 {
+            with_dups.push_str(&format!("X-Api-Key: uniq_{i:04}\r\n"));
+        }
+        with_dups.push_str("\r\n");
+        let mut dup_tracker = HttpResponseStreamTracker::new();
+        dup_tracker.feed(with_dups.as_bytes()).unwrap();
+        assert_eq!(
+            dup_tracker.parsed_summary().unwrap().extra_secret_headers.len(),
+            MAX_ACCUMULATED_RESPONSE_SECRETS
+        );
+    }
+
+    #[test]
+    fn test_r8_http_h2_contains_embedded_jwt_structural_jose_header() {
+        let b64url = |raw: &[u8]| -> String {
+            String::from_utf8(base64_encode_standard(raw))
+                .unwrap()
+                .replace('+', "-")
+                .replace('/', "_")
+                .trim_end_matches('=')
+                .to_string()
+        };
+
+        // 1. Valid RFC 7515/7516 JOSE headers WITHOUT the literal `eyJ` prefix MUST be caught.
+        let non_eyj_headers: &[&[u8]] = &[
+            br#"{ "alg": "HS256" }"#,
+            br#" {"alg":"RS256","typ":"JWT"}"#,
+            b"{\n\"kid\":\"key-1\",\n\"alg\":\"ES256\"\n}",
+            b"{\t\"enc\":\"A256GCM\",\"alg\":\"dir\"}",
+            b"\r{\"alg\":\"PS256\"}",
+            b"\xef\xbb\xbf{\"alg\":\"EdDSA\"}",
+            br#"{ "typ": "JWT" }"#,
+            br#"{ "jwk": {"kty":"EC"} }"#,
+            br#"{ "jku": "https://issuer.example/jwks.json" }"#,
+            br#"{ "x5u": "https://issuer.example/cert.pem" }"#,
+            br#"{ "x5c": ["MII..."] }"#,
+            br#"{ "cty": "JWT" }"#,
+            br#"{ "crit": ["exp"] }"#,
+        ];
+        for hdr in non_eyj_headers {
+            let enc = b64url(hdr);
+            assert!(
+                !enc.starts_with("eyJ"),
+                "test vector should exercise non-eyJ JOSE path: {enc}"
+            );
+            let jwt = format!("{enc}.payload123.sig456");
+            assert!(
+                contains_embedded_jwt(&jwt),
+                "R8-HTTP-H2: must detect non-eyJ RFC 7515 JWT: {jwt}"
+            );
+
+            // Also verify padded Base64URL and prefix-joined / multi-dot embeddings.
+            let padded_std = String::from_utf8(base64_encode_standard(hdr))
+                .unwrap()
+                .replace('+', "-")
+                .replace('/', "_");
+            assert!(contains_embedded_jwt(&format!(
+                "a.b.{padded_std}.payload123.sig456.tail"
+            )));
+            assert!(contains_embedded_jwt(&format!("tok_{enc}.payload123.sig456")));
+            assert!(contains_embedded_jwt(&format!("id-{enc}.payload123.sig456")));
+
+            // Request splitter MUST reject the non-eyJ JWT under an otherwise benign query key!
+            let raw_req = format!(
+                "GET /v1/models?ref={jwt} HTTP/1.1\r\nHost: api.openai.com\r\n\r\n"
+            );
+            assert!(
+                parse_and_split_http_request(raw_req.as_bytes(), Vec::new(), "api.openai.com")
+                    .is_err(),
+                "R8-HTTP-H2: parse_and_split_http_request must reject non-eyJ JWT in query"
+            );
+        }
+
+        // 2. Ordinary non-JWT dotted tokens and non-JOSE JSON MUST NOT trigger false positives.
+        let non_jose_json = b64url(br#"{ "hello": "world", "version": 2 }"#);
+        let benign_cases = [
+            "v1.2.3".to_string(),
+            "api.openai.com".to_string(),
+            "claude-opus-5-5.2026.1".to_string(),
+            "foo.bar.baz".to_string(),
+            "2026-04-01.release.rc1".to_string(),
+            format!("{non_jose_json}.payload.sig"),
+            format!("{}.payload.sig", "_".repeat(4096)),
+        ];
+        for benign in &benign_cases {
+            assert!(
+                !contains_embedded_jwt(benign),
+                "R8-HTTP-H2: unexpected false positive on benign token {benign:?}"
+            );
+        }
+
+        // 3. [R10-HTTP-M7] Oversized (> 2 KiB decoded) Base64URL header with plausible JSON-object
+        //    prefix fails closed (treated as embedded JWT rather than classified safe).
+        let huge_hdr = format!(r#"{{ "alg": "HS256", "pad": "{}" }}"#, "x".repeat(3000));
+        let huge_enc = b64url(huge_hdr.as_bytes());
+        assert!(contains_embedded_jwt(&format!("{huge_enc}.payload.sig")));
+    }
+
+    #[test]
+    fn test_r8_http_h3_and_pol_h1_authoritative_sse_model_conflict_and_no_eof_flush() {
+        // 1. [R8-HTTP-H3 / R10-HTTP-H1] Unrelated custom SSE events NEVER credit response_model on
+        //    their own, and conflicting models in custom events now propagate policy model_conflict.
+        let custom_only = concat!(
+            "event: custom_telemetry\n",
+            "data: {\"type\":\"custom_telemetry\",\"model\":\"spoofed-model\"}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"ok\"}}\n\n",
+        );
+        let sum_custom_only = summarize_response_body("text/event-stream", custom_only.as_bytes());
+        assert_eq!(sum_custom_only.model, None);
+        assert!(!sum_custom_only.model_conflict);
+        assert_eq!(sum_custom_only.text, "ok");
+
+        let custom_then_anth = concat!(
+            "event: custom_telemetry\n",
+            "data: {\"type\":\"custom_telemetry\",\"model\":\"spoofed-model\"}\n\n",
+            "event: custom_probe\n",
+            "data: {\"choices\":[],\"model\":\"spoofed-choices\"}\n\n",
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"ok\"}}\n\n",
+        );
+        let sum_conflict =
+            summarize_response_body("text/event-stream", custom_then_anth.as_bytes());
+        assert_eq!(sum_conflict.model, None);
+        assert!(sum_conflict.model_conflict);
+        assert_eq!(sum_conflict.text, "ok");
+
+        let benign_custom_then_anth = concat!(
+            "event: custom_telemetry\n",
+            "data: {\"type\":\"custom_telemetry\",\"latency_ms\":12}\n\n",
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"ok\"}}\n\n",
+        );
+        let (m, txt) = response_model_text("text/event-stream", benign_custom_then_anth.as_bytes());
+        assert_eq!(m.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(txt, "ok");
+
+        // 2. [R8-HTTP-H3] Authoritative providers (OpenAI Responses, Chat Completions, Gemini/AGY).
+        let oai_resp = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\n\n",
+        );
+        assert_eq!(
+            response_model_text("text/event-stream", oai_resp.as_bytes()),
+            (Some("gpt-6.2-astra".to_string()), "hi".to_string())
+        );
+
+        let chat_comp = concat!(
+            "data: {\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-sol\",\"choices\":[{\"delta\":{\"content\":\"hey\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        assert_eq!(
+            response_model_text("text/event-stream", chat_comp.as_bytes()),
+            (Some("gpt-6.2-sol".to_string()), "hey".to_string())
+        );
+
+        let gemini_agy = "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"gem\"}]}}],\"modelVersion\":\"gemini-4-neon\"}}\n\n";
+        assert_eq!(
+            response_model_text("text/event-stream", gemini_agy.as_bytes()),
+            (Some("gemini-4-neon".to_string()), "gem".to_string())
+        );
+
+        // 3. [R8-HTTP-H3] Conflicting authoritative models MUST invalidate response_model even
+        //    after > PREVIEW_MAX_CHARS of preview text have already arrived!
+        let mut conflicting_sse = String::from(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\n\n",
+        );
+        for _ in 0..40 {
+            conflicting_sse.push_str(
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"0123456789\"}\n\n",
+            );
+        }
+        conflicting_sse.push_str(
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5-mini\"}}\n\n",
+        );
+        let (conflict_model, conflict_preview) =
+            response_model_text("text/event-stream", conflicting_sse.as_bytes());
+        assert_eq!(
+            conflict_model, None,
+            "R8-HTTP-H3: conflicting authoritative models must invalidate response_model"
+        );
+        assert_eq!(conflict_preview.chars().count(), PREVIEW_MAX_CHARS);
+
+        // 4. [R8-Pol-H1] Undispatched SSE `data:` at EOF without terminating blank line MUST NOT
+        //    be flushed or supply `response_model`.
+        let eof_no_blank_lf =
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n";
+        assert_eq!(
+            response_model_text("text/event-stream", eof_no_blank_lf.as_bytes()),
+            (None, String::new())
+        );
+        let eof_no_newline =
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}";
+        assert_eq!(
+            response_model_text("", eof_no_newline.as_bytes()),
+            (None, String::new())
+        );
+
+        // Dispatched event followed by undispatched trailing EOF data with a conflicting model
+        // propagates policy conflict (`[R10-HTTP-H1]`), whereas same-canonical undispatched EOF
+        // preserves the dispatched spelling cleanly.
+        let dispatched_plus_eof_conflict = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"discarded-conflict\"}}\n",
+        );
+        let sum_eof_conflict =
+            summarize_response_body("text/event-stream", dispatched_plus_eof_conflict.as_bytes());
+        assert_eq!(sum_eof_conflict.model, None);
+        assert!(sum_eof_conflict.model_conflict);
+
+        let dispatched_plus_eof_same = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5-20261101\"}}\n",
+        );
+        let sum_eof_same =
+            summarize_response_body("text/event-stream", dispatched_plus_eof_same.as_bytes());
+        assert_eq!(sum_eof_same.model.as_deref(), Some("claude-opus-5-5"));
+        assert!(!sum_eof_same.model_conflict);
+
+        // 5. Valid non-SSE JSON and NDJSON bodies still work cleanly.
+        let ndjson = concat!(
+            "{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\n",
+            "{\"type\":\"response.output_text.delta\",\"delta\":\"ndjson ok\"}\n",
+            "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\n",
+        );
+        assert_eq!(
+            response_model_text("application/x-ndjson", ndjson.as_bytes()),
+            (Some("gpt-6.2-astra".to_string()), "ndjson ok".to_string())
+        );
+
+        let ndjson_conflict = concat!(
+            "{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\n",
+            "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5-mini\"}}\n",
+        );
+        assert_eq!(
+            response_model_text("application/x-ndjson", ndjson_conflict.as_bytes()).0,
+            None
+        );
+
+        let ndjson_truncated = concat!(
+            "{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\n",
+            "{\"type\":\"response.completed\"",
+        );
+        assert_eq!(
+            response_model_text("application/x-ndjson", ndjson_truncated.as_bytes()),
+            (None, String::new())
+        );
+    }
+
+    #[test]
+    fn test_r8_http_m1_m2_m3_l2_l3_raw_bytes_ws_protocol_zeroize_and_auth_schemes() {
+        // 1. [R8-HTTP-M1 & M2] Preserve exact non-UTF-8 wire bytes (obs-text 0x80..=0xFF) in
+        //    credential headers across 1xx, final headers, and chunked trailers, AND preserve
+        //    header types so Set-Cookie attributes never become standalone secret candidates.
+        let mut raw_resp: Vec<u8> = Vec::new();
+        raw_resp.extend_from_slice(b"HTTP/1.1 103 Early Hints\r\nX-Auth-Token: inter\xff\xfeSecret1\r\n\r\n");
+        raw_resp.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Api-Key: final\x80\xffSecret2\r\nSet-Cookie: sid=cookie\xfeSecret3; Path=/; ExtAttr=PublicExtension123\r\n\r\n",
+        );
+        raw_resp.extend_from_slice(b"2\r\nok\r\n0\r\nX-Session-Token: trail\x90\xffSecret4\r\n\r\n");
+
+        let mut tracker = HttpResponseStreamTracker::new();
+        tracker.feed(&raw_resp).unwrap();
+        let parsed = tracker.parsed_summary().unwrap();
+
+        let all_typed = parsed.all_secret_response_headers();
+        assert!(all_typed.contains(&("x-auth-token".to_string(), b"inter\xff\xfeSecret1".to_vec())));
+        assert!(all_typed.contains(&("x-api-key".to_string(), b"final\x80\xffSecret2".to_vec())));
+        assert!(all_typed.contains(&(
+            "set-cookie".to_string(),
+            b"sid=cookie\xfeSecret3; Path=/; ExtAttr=PublicExtension123".to_vec(),
+        )));
+        assert!(all_typed.contains(&(
+            "x-session-token".to_string(),
+            b"trail\x90\xffSecret4".to_vec(),
+        )));
+        // None of the captured values should have U+FFFD replacement bytes.
+        for (_, v) in &all_typed {
+            assert!(!v.windows(3).any(|w| w == "\u{fffd}".as_bytes()));
+        }
+
+        let typed_slices: Vec<TypedSecretSlice<'_>> = all_typed
+            .iter()
+            .map(|(k, v)| TypedSecretSlice {
+                header_name: k.as_str(),
+                value: v.as_slice(),
+            })
+            .collect();
+        // Raw wire bytes echoed in haystack are caught; Set-Cookie extension attribute is NOT!
+        assert!(!scan_for_typed_secret_leaks(&[("h", b"leak final\x80\xffSecret2")], &typed_slices).is_empty());
+        assert!(!scan_for_typed_secret_leaks(&[("h", b"leak inter\xff\xfeSecret1")], &typed_slices).is_empty());
+        assert!(!scan_for_typed_secret_leaks(&[("h", b"leak cookie\xfeSecret3")], &typed_slices).is_empty());
+        assert!(!scan_for_typed_secret_leaks(&[("h", b"leak trail\x90\xffSecret4")], &typed_slices).is_empty());
+        assert!(
+            scan_for_typed_secret_leaks(&[("h", b"PublicExtension123")], &typed_slices).is_empty(),
+            "R8-HTTP-M1: Set-Cookie extension attribute must not become a standalone secret candidate"
+        );
+
+        // 2. [R8-HTTP-M3] Individual comma-separated Sec-WebSocket-Protocol tokens are extracted.
+        let ws_proto_secret = [TypedSecretSlice {
+            header_name: "sec-websocket-protocol",
+            value: b"realtime, opaque-offer-secret-111, second-token-222",
+        }];
+        assert!(
+            !scan_for_typed_secret_leaks(&[("h", b"echo opaque-offer-secret-111")], &ws_proto_secret)
+                .is_empty(),
+            "R8-HTTP-M3: individual Sec-WebSocket-Protocol token #2 must be detected"
+        );
+        assert!(
+            !scan_for_typed_secret_leaks(&[("h", b"echo second-token-222")], &ws_proto_secret)
+                .is_empty(),
+            "R8-HTTP-M3: individual Sec-WebSocket-Protocol token #3 must be detected"
+        );
+
+        // 3. [R8-HTTP-L2] Zeroizing scratch helpers return None on unchanged marker inputs.
+        assert!(percent_decode_lenient(b"plain%ZZtext").is_none());
+        assert_eq!(
+            percent_decode_lenient(b"a%20b").as_deref().map(Vec::as_slice),
+            Some(b"a b".as_slice())
+        );
+        assert!(json_unescape_haystack(b"plain\\qtext").is_none());
+        assert_eq!(
+            json_unescape_haystack(b"a\\/b").as_deref().map(Vec::as_slice),
+            Some(b"a/b".as_slice())
+        );
+
+        // 4. [R8-HTTP-L3] Public HTTP auth scheme keywords in WWW-Authenticate / Proxy-Authenticate
+        //    must NEVER trigger false alarms (e.g. against masked `Authorization: Bearer ...`).
+        for hdr in ["www-authenticate", "proxy-authenticate"] {
+            for scheme in [
+                "Bearer",
+                "Basic",
+                "Digest",
+                "HOBA",
+                "Mutual",
+                "Negotiate",
+                "OAuth",
+                "SCRAM-SHA-256",
+                "vapid",
+                "bearer, digest",
+            ] {
+                let s = [TypedSecretSlice {
+                    header_name: hdr,
+                    value: scheme.as_bytes(),
+                }];
+                let hay = format!("Authorization: {scheme} \0\0\0\0\0\0\0\0");
+                assert!(
+                    scan_for_typed_secret_leaks(&[("record0", hay.as_bytes())], &s).is_empty(),
+                    "R8-HTTP-L3: scheme-only {hdr}: {scheme} must not trigger leak alarm"
+                );
+            }
+        }
+        // Challenge carrying an actual opaque credential still triggers leak detection.
+        let real_challenge = [TypedSecretSlice {
+            header_name: "www-authenticate",
+            value: b"Negotiate RealOpaqueChallengeSecret999",
+        }];
+        assert!(
+            !scan_for_typed_secret_leaks(
+                &[("h", b"echo RealOpaqueChallengeSecret999")],
+                &real_challenge
+            )
+            .is_empty()
+        );
+        assert!(
+            scan_for_typed_secret_leaks(&[("h", b"Authorization: Negotiate ")], &real_challenge)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_r8_proxy_m9_framing_only_response_tracker() {
+        let head = concat!(
+            "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        let chunk_payload = "Z".repeat(4096);
+        let mut wire = head.as_bytes().to_vec();
+        for _ in 0..8 {
+            wire.extend_from_slice(format!("{:x}\r\n{}\r\n", chunk_payload.len(), chunk_payload).as_bytes());
+        }
+        wire.extend_from_slice(b"0\r\nX-Trailer: done\r\n\r\n");
+
+        let mut tracker = HttpResponseStreamTracker::new_framing_only("POST");
+        assert!(tracker.is_framing_only());
+        let mut forwarded = Vec::with_capacity(wire.len());
+        let mut forwarded_len = 0usize;
+        let mut peak_retained = 0usize;
+
+        for piece in wire.chunks(513) {
+            tracker.feed(piece).unwrap();
+            let valid = tracker.validated_wire_len();
+            if valid > forwarded_len {
+                let slice = tracker
+                    .wire_slice(forwarded_len, valid)
+                    .expect("unreleased validated slice available");
+                forwarded.extend_from_slice(slice);
+                forwarded_len = valid;
+                tracker.release_forwarded_wire(forwarded_len);
+            }
+            peak_retained = peak_retained.max(tracker.raw_bytes().len());
+        }
+
+        assert!(tracker.is_complete());
+        assert!(tracker.is_keep_alive());
+        assert_eq!(forwarded, wire);
+        assert_eq!(tracker.raw_bytes().len(), 0);
+        assert_eq!(tracker.drained_wire_len(), wire.len());
+        assert_eq!(tracker.total_wire_bytes(), wire.len());
+        assert!(
+            peak_retained < 1024,
+            "framing-only tracker must release forwarded wire bytes incrementally (peak={peak_retained})"
+        );
+        assert!(tracker.parsed_summary().is_err());
+
+        // Body limit is STILL enforced in framing-only mode after draining earlier chunks!
+        let mut limited = HttpResponseStreamTracker::with_limits("POST", 10, 1024);
+        limited.framing_only = true;
+        limited
+            .feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n123456\r\n")
+            .unwrap();
+        let v = limited.validated_wire_len();
+        limited.release_forwarded_wire(v);
+        assert_eq!(limited.raw_bytes().len(), 0);
+        assert!(
+            limited.feed(b"5\r\n78901\r\n0\r\n\r\n").is_err(),
+            "framing-only tracker must still enforce max_body_bytes across drained chunks"
+        );
+    }
+
+    #[test]
+    fn test_r9_http_h1_m1_m4_m5_m6_m7_m8_hardening() {
+        let b64url = |raw: &[u8]| -> String {
+            String::from_utf8(base64_encode_standard(raw))
+                .unwrap()
+                .replace('+', "-")
+                .replace('/', "_")
+                .trim_end_matches('=')
+                .to_string()
+        };
+
+        // 1. [R9-HTTP-H1] 5-part compact JWE detection including direct-encryption JWE with
+        //    empty encrypted-key segment (`hdr..iv.ciphertext.tag`, RFC 7516 §§5.1, 7.1).
+        let jwe_dir_hdr = b64url(br#"{"alg":"dir","enc":"A256GCM"}"#);
+        let jwe_dir_non_eyj = b64url(b"{ \"alg\": \"dir\", \"enc\": \"A256GCM\" }");
+        assert!(!jwe_dir_non_eyj.starts_with("eyJ"));
+        let jwe_dir_bom = b64url(b"\xef\xbb\xbf{\"enc\":\"A256GCM\",\"alg\":\"dir\"}");
+        assert!(!jwe_dir_bom.starts_with("eyJ"));
+
+        for hdr in [&jwe_dir_hdr, &jwe_dir_non_eyj, &jwe_dir_bom] {
+            let direct_jwe = format!("{hdr}..ivSegment123456.cipherText7890.authTag123456");
+            assert!(
+                contains_embedded_jwt(&direct_jwe),
+                "R9-HTTP-H1: must detect 5-part direct-encryption compact JWE: {direct_jwe}"
+            );
+            // Direct JWE with empty ciphertext (zero-length plaintext AEAD) and embedded in a
+            // longer dotted run must also be detected.
+            assert!(contains_embedded_jwt(&format!(
+                "{hdr}..ivSegment123456..authTag123456"
+            )));
+            assert!(contains_embedded_jwt(&format!(
+                "prefix.a.{hdr}..ivSegment123456.cipherText7890.authTag123456.suffix"
+            )));
+            assert!(contains_embedded_jwt(&format!(
+                "tok_{hdr}..ivSegment123456.cipherText7890.authTag123456"
+            )));
+            // Wrapped-key JWE (non-empty enc_key) and empty-IV JWE must also be detected.
+            assert!(contains_embedded_jwt(&format!(
+                "{hdr}.wrappedKey999.ivSegment123.cipherText.authTag"
+            )));
+            assert!(contains_embedded_jwt(&format!(
+                "{hdr}.wrappedKey999..cipherText.authTag"
+            )));
+            // Request splitter MUST reject direct-encryption JWE under a benign query key.
+            let raw_req = format!(
+                "GET /v1/models?ref={direct_jwe} HTTP/1.1\r\nHost: api.openai.com\r\n\r\n"
+            );
+            assert!(
+                parse_and_split_http_request(raw_req.as_bytes(), Vec::new(), "api.openai.com")
+                    .is_err(),
+                "R9-HTTP-H1: parse_and_split_http_request must reject direct JWE in query param"
+            );
+        }
+        // Negative cases: short header, missing tag, 3-part empty middle, and non-JOSE JSON.
+        let non_jose = b64url(br#"{ "hello": "world" }"#);
+        assert!(!contains_embedded_jwt("eyJ..iv.ct.tag"));
+        assert!(!contains_embedded_jwt(&format!("{jwe_dir_hdr}..iv.ct.")));
+        assert!(!contains_embedded_jwt(&format!("{jwe_dir_hdr}....")));
+        assert!(!contains_embedded_jwt("eyJ1..s"));
+        assert!(!contains_embedded_jwt(&format!("{non_jose}..iv.ct.tag")));
+
+        // 2. [R9-HTTP-M1] RFC 9449 `DPoP` request header MUST be masked in Record 0.
+        assert!(is_secret_request_header("DPoP"));
+        assert!(is_secret_request_header("dpop"));
+        let dpop_proof = "eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVTMjU2In0.eyJqdGkiOiJ1bmlxdWUtMTIzIn0.sigDPoP999";
+        let dpop_req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nDPoP: {dpop_proof}\r\nContent-Length: 2\r\n\r\n"
+        );
+        let split_dpop =
+            parse_and_split_http_request(dpop_req.as_bytes(), b"{}".to_vec(), "api.openai.com")
+                .expect("valid HTTP request with DPoP");
+        assert!(split_dpop.secret_header_names.contains(&"dpop".to_string()));
+        assert!(
+            !split_dpop
+                .record0_layout
+                .masked_inner_plaintext
+                .windows(10)
+                .any(|w| w == b"sigDPoP999"),
+            "R9-HTTP-M1: DPoP proof JWT bytes must never appear in masked Record 0"
+        );
+        // Unmasked DPoP header MUST fail Verifier Record 0 validation.
+        let mut unmasked_dpop = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nDPoP: {dpop_proof}\r\nContent-Length: 2\r\n\r\n"
+        )
+        .into_bytes();
+        let hdr_len = unmasked_dpop.len();
+        unmasked_dpop.push(CONTENT_APPLICATION_DATA);
+        let bad_dpop_layout = Record0Layout {
+            header_len: hdr_len,
+            secret_spans: Vec::new(),
+            masked_inner_plaintext: unmasked_dpop,
+        };
+        assert!(
+            verifier_validate_record0_layout(&bad_dpop_layout, "api.openai.com", 2).is_err(),
+            "R9-HTTP-M1: unmasked DPoP header must be rejected by verifier_validate_record0_layout"
+        );
+
+        // 3. [R9-HTTP-M4] Dispatched SSE payload with invalid joined JSON MUST NOT fall back to
+        //    per-line JSON parsing.
+        let stacked_sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"spoofed-stacked\"}}\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"bad\"}}\n\n",
+        );
+        let stacked_sum = summarize_response_body("text/event-stream", stacked_sse.as_bytes());
+        assert_eq!(stacked_sum.model, None);
+        assert!(!stacked_sum.model_conflict);
+        assert!(stacked_sum.text.is_empty());
+
+        let partial_invalid_sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"spoofed-fragment\"}}\n",
+            "data: NOT_VALID_JSON\n\n",
+        );
+        let frag_sum = summarize_response_body("text/event-stream", partial_invalid_sse.as_bytes());
+        assert_eq!(frag_sum.model, None);
+        assert!(!frag_sum.model_conflict);
+
+        // 4. [R9-HTTP-M5 & M6 / R10-HTTP-H1] Authoritative model absence, single model, explicit
+        //    conflict, and cap exhaustion (while keeping exact-cap clean and preview bounded).
+        let sum_absent = summarize_response_body("text/event-stream", b"data: {}\n\n");
+        assert_eq!(sum_absent.model, None);
+        assert!(!sum_absent.model_conflict);
+        let sum_single = summarize_response_body(
+            "text/event-stream",
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\n",
+        );
+        assert_eq!(sum_single.model.as_deref(), Some("claude-opus-5-5"));
+        assert!(!sum_single.model_conflict);
+        let sum_conflict = summarize_response_body(
+            "text/event-stream",
+            concat!(
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"model\":\"claude-opus-5-5\"}}\n\n",
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5-mini\"}}\n\n",
+            )
+            .as_bytes(),
+        );
+        assert_eq!(sum_conflict.model, None);
+        assert!(sum_conflict.model_conflict);
+
+        // Exact MAX_SUMMARY_EVENTS followed by [DONE] leaves zero unexamined events -> NO conflict.
+        let mut exact_cap_sse = String::with_capacity(MAX_SUMMARY_EVENTS * 16 + 128);
+        exact_cap_sse.push_str(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\n",
+        );
+        exact_cap_sse.push_str(
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hello-preview\"}}\n\n",
+        );
+        for _ in 2..MAX_SUMMARY_EVENTS {
+            exact_cap_sse.push_str("data: {}\n\n");
+        }
+        exact_cap_sse.push_str("data: [DONE]\n\n");
+        let exact_sum = summarize_response_body("text/event-stream", exact_cap_sse.as_bytes());
+        assert_eq!(exact_sum.model.as_deref(), Some("claude-opus-5-5"));
+        assert!(!exact_sum.model_conflict);
+        assert_eq!(exact_sum.text, "hello-preview");
+
+        // One extra event past MAX_SUMMARY_EVENTS -> model=None, response_model_conflict=true,
+        // bounded preview retained!
+        let mut over_cap_sse = exact_cap_sse;
+        over_cap_sse.push_str(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"hidden-conflict\"}}\n\n",
+        );
+        let over_sum = summarize_response_body("text/event-stream", over_cap_sse.as_bytes());
+        assert_eq!(over_sum.model, None);
+        assert!(
+            over_sum.model_conflict,
+            "R9-HTTP-M5: SSE stream exceeding MAX_SUMMARY_EVENTS must set response_model_conflict"
+        );
+        assert_eq!(over_sum.text, "hello-preview");
+
+        // Dropped excess `data:` lines within one dispatched SSE event -> model_conflict=true!
+        let mut excess_data_sse = String::with_capacity(MAX_SUMMARY_EVENTS * 8 + 256);
+        excess_data_sse.push_str(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\n",
+        );
+        for _ in 0..=MAX_SUMMARY_EVENTS {
+            excess_data_sse.push_str("data: x\n");
+        }
+        excess_data_sse.push('\n');
+        let excess_data_sum =
+            summarize_response_body("text/event-stream", excess_data_sse.as_bytes());
+        assert_eq!(excess_data_sum.model, None);
+        assert!(
+            excess_data_sum.model_conflict,
+            "R9-HTTP-M5: dropped excess SSE data: lines must set response_model_conflict"
+        );
+
+        // NDJSON exceeding MAX_SUMMARY_EVENTS -> model=None, response_model_conflict=true!
+        let mut over_cap_ndjson = String::with_capacity(MAX_SUMMARY_EVENTS * 8 + 256);
+        over_cap_ndjson
+            .push_str("{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\n");
+        over_cap_ndjson.push_str("{\"type\":\"response.output_text.delta\",\"delta\":\"nd-ok\"}\n");
+        for _ in 2..MAX_SUMMARY_EVENTS {
+            over_cap_ndjson.push_str("{}\n");
+        }
+        over_cap_ndjson.push_str(
+            "{\"type\":\"response.completed\",\"response\":{\"model\":\"hidden-nd-conflict\"}}\n",
+        );
+        let over_nd_sum =
+            summarize_response_body("application/x-ndjson", over_cap_ndjson.as_bytes());
+        assert_eq!(over_nd_sum.model, None);
+        assert!(
+            over_nd_sum.model_conflict,
+            "R9-HTTP-M5: NDJSON exceeding MAX_SUMMARY_EVENTS must set response_model_conflict"
+        );
+        assert_eq!(over_nd_sum.text, "nd-ok");
+
+        // Verify `ParsedHttpResponse::response_model_conflict` end-to-end through tracker.
+        let conflict_sse_body = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5-mini\"}}\n\n",
+        );
+        let raw_conflict_http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+            conflict_sse_body.len(),
+            conflict_sse_body
+        );
+        let mut tr_conflict = HttpResponseStreamTracker::new();
+        tr_conflict.feed(raw_conflict_http.as_bytes()).unwrap();
+        let parsed_conflict = tr_conflict.parsed_summary().unwrap();
+        assert_eq!(parsed_conflict.response_model, None);
+        assert!(parsed_conflict.response_model_conflict);
+
+        let absent_body = b"data: {}\n\n";
+        let raw_absent_http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+            absent_body.len()
+        );
+        let mut tr_absent = HttpResponseStreamTracker::new();
+        tr_absent.feed(raw_absent_http.as_bytes()).unwrap();
+        tr_absent.feed(absent_body).unwrap();
+        let parsed_absent = tr_absent.parsed_summary().unwrap();
+        assert_eq!(parsed_absent.response_model, None);
+        assert!(!parsed_absent.response_model_conflict);
+
+        // 5. [R9-HTTP-M7] Content-Type selects parser directly (single-record NDJSON uses
+        //    authoritative event rules, never the whole-document JSON shortcut).
+        let single_telemetry_ndjson = br#"{"type":"telemetry","model":"spoofed-single-ndjson"}"#;
+        for ct in [
+            "application/x-ndjson",
+            "application/x-ndjson; charset=utf-8",
+            "application/jsonl",
+            "application/ndjson",
+        ] {
+            let sum = summarize_response_body(ct, single_telemetry_ndjson);
+            assert_eq!(
+                sum.model, None,
+                "R9-HTTP-M7: single-record {ct} telemetry must NOT supply model via JSON shortcut"
+            );
+            assert!(!sum.model_conflict);
+
+            let single_auth_ndjson =
+                br#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","output_text":"ok"}}"#;
+            let auth_sum = summarize_response_body(ct, single_auth_ndjson);
+            assert_eq!(
+                auth_sum.model.as_deref(),
+                Some("gpt-6.2-astra"),
+                "R9-HTTP-M7: single-record authoritative {ct} event must still supply model"
+            );
+        }
+        // Declared `application/json` must NOT parse SSE streams.
+        let sse_as_json = summarize_response_body(
+            "application/json",
+            b"data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\n",
+        );
+        assert_eq!(sse_as_json.model, None);
+        assert!(!sse_as_json.model_conflict);
+
+        // 6. [R9-HTTP-M8] Inline interim credential cap + O(1) hash-based deduplication.
+        let mut interim_over = String::from("HTTP/1.1 103 Early Hints\r\n");
+        for idx in 0..=MAX_ACCUMULATED_RESPONSE_SECRETS {
+            interim_over.push_str(&format!("X-Auth-Token: interim-secret-{idx}\r\n"));
+        }
+        interim_over.push_str("\r\n");
+        let mut tr_over = HttpResponseStreamTracker::new();
+        assert!(
+            tr_over.feed(interim_over.as_bytes()).is_err(),
+            "R9-HTTP-M8: 65th distinct interim credential header must fail closed inline"
+        );
+
+        // Exactly 64 distinct + 200 duplicate interim credentials + final 200 with 1000 distinct
+        // credentials must succeed cleanly in O(1) per header with exact deduplication.
+        let mut many_creds = String::from("HTTP/1.1 103 Early Hints\r\n");
+        for idx in 0..MAX_ACCUMULATED_RESPONSE_SECRETS {
+            many_creds.push_str(&format!("X-Auth-Token: interim-{idx}\r\n"));
+        }
+        for _ in 0..200 {
+            many_creds.push_str("X-Auth-Token: interim-0\r\n");
+        }
+        many_creds.push_str("\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n");
+        for idx in 0..1000 {
+            many_creds.push_str(&format!("X-Api-Key: fk-{idx}\r\n"));
+        }
+        many_creds.push_str("X-Api-Key: fk-0\r\n\r\n{}");
+        let mut tr_many = HttpResponseStreamTracker::new();
+        tr_many.feed(many_creds.as_bytes()).unwrap();
+        let parsed_many = tr_many.parsed_summary().unwrap();
+        assert_eq!(
+            parsed_many.extra_secret_headers.len(),
+            MAX_ACCUMULATED_RESPONSE_SECRETS
+        );
+        assert_eq!(parsed_many.raw_final_secret_headers.len(), 1000);
+        assert_eq!(
+            parsed_many.all_secret_response_headers().len(),
+            1000 + MAX_ACCUMULATED_RESPONSE_SECRETS
+        );
+    }
+
+    #[tokio::test]
+    async fn test_r10_http_h1_h2_m3_m4_m5_m6_m7_m10_l2_l3_hardening() {
+        let b64url = |raw: &[u8]| -> String {
+            String::from_utf8(base64_encode_standard(raw))
+                .unwrap()
+                .replace('+', "-")
+                .replace('/', "_")
+                .trim_end_matches('=')
+                .to_string()
+        };
+
+        // 1. [R10-HTTP-H1] Non-authoritative JSON envelopes MUST NOT supply `response_model`,
+        //    and contradictory literal SSE `event:` vs JSON `"type"` MUST NOT credit model/preview.
+        let decoy_json = br#"{"type":"telemetry","model":"gpt-6.2-astra","response":{"model":"gpt-6.2-astra"}}"#;
+        let decoy_sum = summarize_response_body("application/json", decoy_json);
+        assert_eq!(
+            decoy_sum.model, None,
+            "R10-HTTP-H1: non-authoritative JSON telemetry must not supply response_model"
+        );
+        assert!(!decoy_sum.model_conflict);
+
+        let generic_root_model = br#"{"foo":"bar","model":"gpt-6.2-astra"}"#;
+        let generic_sum = summarize_response_body("application/json", generic_root_model);
+        assert_eq!(generic_sum.model, None);
+        assert!(!generic_sum.model_conflict);
+
+        let contradictory_sse = concat!(
+            "event: ping\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\n",
+            "event: ping\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"spoofed\"}}\n\n",
+            "event: MESSAGE_START\n",
+            "data: {\"message\":{\"model\":\"claude-opus-5-5\"}}\n\n",
+        );
+        let contra_sum = summarize_response_body("text/event-stream", contradictory_sse.as_bytes());
+        assert_eq!(contra_sum.model, None);
+        assert!(
+            contra_sum.text.is_empty(),
+            "R10-HTTP-H1: contradictory SSE event name vs JSON type must not supply preview"
+        );
+
+        // 2. [R10-HTTP-M3] JSON arrays with conflicting models MUST set `response_model_conflict`
+        //    and clear `response_model` (while consistent Gemini arrays keep model + preview).
+        let array_conflict = br#"[
+            {"type":"response.created","response":{"model":"gpt-6.2-astra"}},
+            {"type":"response.completed","response":{"model":"gpt-5-mini","output_text":"done"}}
+        ]"#;
+        let arr_conf_sum = summarize_response_body("application/json", array_conflict);
+        assert_eq!(arr_conf_sum.model, None);
+        assert!(
+            arr_conf_sum.model_conflict,
+            "R10-HTTP-M3: JSON array with conflicting models must set response_model_conflict"
+        );
+
+        let gemini_array_ok = br#"[
+            {"candidates":[{"content":{"parts":[{"text":"Hello "}]}}],"modelVersion":"gemini-4-neon"},
+            {"candidates":[{"content":{"parts":[{"text":"world"}]}}],"modelVersion":"gemini-4-neon"}
+        ]"#;
+        let gem_arr_sum = summarize_response_body("application/json", gemini_array_ok);
+        assert_eq!(gem_arr_sum.model.as_deref(), Some("gemini-4-neon"));
+        assert!(!gem_arr_sum.model_conflict);
+        assert_eq!(gem_arr_sum.text, "Hello world");
+
+        // 3. [R10-HTTP-H2] All high-confidence API key/token families rejected in decoded query
+        //    keys AND values (split literals with concat! for push protection).
+        let secret_tokens = [
+            format!("{}{}", concat!("sk-", "svcacct-"), "TestSecretValue123456"),
+            format!("{}{}", concat!("sk-", "admin-"), "TestSecretValue123456"),
+            format!("{}{}", concat!("sk-", "org-"), "TestSecretValue123456"),
+            format!("{}{}", concat!("sk-", "proj-"), "TestSecretValue123456"),
+            format!("{}{}", concat!("sk-ant-", "admin01-"), "TestSecretValue123456"),
+            format!("{}{}", concat!("sk-ant-", "api03-"), "TestSecretValue123456"),
+            format!("{}{}", concat!("sk-ant-", "oat01-"), "TestSecretValue123456"),
+            format!("{}{}", concat!("sk-ant-", "ort01-"), "TestSecretValue123456"),
+            format!("{}{}", concat!("ya", "29."), "a0AfH6SMExampleToken12345"),
+            format!("{}{}", concat!("AI", "za"), "SyTestKeyValue1234567890ABCDEFGH"),
+            format!("{}{}", concat!("gh", "p_"), "1234567890abcdefghij1234"),
+            format!("{}{}", concat!("gh", "o_"), "1234567890abcdefghij1234"),
+            format!("{}{}", concat!("gh", "u_"), "1234567890abcdefghij1234"),
+            format!("{}{}", concat!("gh", "s_"), "1234567890abcdefghij1234"),
+            format!("{}{}", concat!("gh", "r_"), "1234567890abcdefghij1234"),
+            format!("{}{}", concat!("github_", "pat_"), "11ABCDEF1234567890abcdef"),
+            format!("{}{}", concat!("xox", "b-"), "123456789012-123456789012"),
+            format!("{}{}", concat!("xox", "p-"), "123456789012-123456789012"),
+            format!("{}{}", concat!("xox", "a-"), "123456789012-123456789012"),
+            format!("{}{}", concat!("xox", "r-"), "123456789012-123456789012"),
+            format!("{}{}", concat!("xox", "s-"), "123456789012-123456789012"),
+            format!("{}{}", concat!("AK", "IA"), "IOSFODNN7EXAMPLE"),
+            format!("{}{}", concat!("AS", "IA"), "IOSFODNN7EXAMPLE"),
+            format!("{}{}", concat!("sk_", "live_"), "1234567890abcdefghij"),
+            format!("{}{}", concat!("rk_", "live_"), "1234567890abcdefghij"),
+        ];
+        for tok in &secret_tokens {
+            let as_val = format!("/v1/messages?beta={tok}");
+            let as_key = format!("/v1/messages?{tok}=1");
+            assert!(
+                check_no_sensitive_query_params(&as_val).is_err(),
+                "R10-HTTP-H2: query value carrying secret family must be rejected"
+            );
+            assert!(
+                check_no_sensitive_query_params(&as_key).is_err(),
+                "R10-HTTP-H2: query key carrying secret family must be rejected"
+            );
+        }
+        // Benign region query mentioning ASIA remains allowed.
+        assert!(check_no_sensitive_query_params("/v1/messages?region=ASIA&tz=ASIA/Tokyo").is_ok());
+
+        // 4. [R10-HTTP-M4] Auto framing recognizes SSE streams with comment / blank-line / id /
+        //    retry preambles, preserving previews AND running the MAX_SUMMARY_EVENTS conflict cap.
+        for preamble in [
+            ": keepalive comment\n\n",
+            "\n\n",
+            "id: 42\n",
+            "retry: 3000\n",
+        ] {
+            let body = format!(
+                "{preamble}event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"model\":\"claude-opus-5-5\"}}}}\n\nevent: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"delta\":{{\"text\":\"preamble-ok\"}}}}\n\n"
+            );
+            let sum = summarize_response_body("", body.as_bytes());
+            assert_eq!(sum.model.as_deref(), Some("claude-opus-5-5"));
+            assert!(!sum.model_conflict);
+            assert_eq!(sum.text, "preamble-ok");
+        }
+        let mut preamble_over_cap = String::from(": keepalive\n\n");
+        preamble_over_cap.push_str(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n\n",
+        );
+        for _ in 1..=MAX_SUMMARY_EVENTS {
+            preamble_over_cap.push_str("data: {}\n\n");
+        }
+        let over_preamble_sum = summarize_response_body("", preamble_over_cap.as_bytes());
+        assert_eq!(over_preamble_sum.model, None);
+        assert!(
+            over_preamble_sum.model_conflict,
+            "R10-HTTP-M4: Auto SSE stream with comment preamble must still enforce event-cap conflict"
+        );
+
+        // 5. [R10-HTTP-M5] Strict NDJSON splitting rejects bare `\r` and non-JSON Unicode whitespace,
+        //    while accepting valid LF and CRLF record delimiters.
+        let bare_cr_ndjson = concat!(
+            "{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\r",
+            "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\n",
+        );
+        let bare_cr_sum =
+            summarize_response_body("application/x-ndjson", bare_cr_ndjson.as_bytes());
+        assert_eq!(bare_cr_sum.model, None);
+        assert!(bare_cr_sum.text.is_empty());
+
+        let nbsp_ndjson =
+            "\u{00A0}{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"output_text\":\"ok\"}}\n";
+        let nbsp_sum = summarize_response_body("application/x-ndjson", nbsp_ndjson.as_bytes());
+        assert_eq!(nbsp_sum.model, None);
+        assert!(nbsp_sum.text.is_empty());
+
+        let crlf_ndjson = concat!(
+            "{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\r\n",
+            "{\"type\":\"response.output_text.delta\",\"delta\":\"crlf-ok\"}\r\n",
+            "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\r\n",
+        );
+        let crlf_sum = summarize_response_body("application/x-ndjson", crlf_ndjson.as_bytes());
+        assert_eq!(crlf_sum.model.as_deref(), Some("gpt-6.2-astra"));
+        assert!(!crlf_sum.model_conflict);
+        assert_eq!(crlf_sum.text, "crlf-ok");
+
+        // 6. [R10-HTTP-M6] Dedicated RFC 7464 `application/json-seq` (`\x1e ... \n`) framing.
+        assert_eq!(
+            summary_framing_from_content_type("application/json-seq; charset=utf-8"),
+            SummaryFraming::JsonSeq
+        );
+        let json_seq_ok = concat!(
+            "\x1e{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\n",
+            "\x1e{\"type\":\"response.output_text.delta\",\"delta\":\"seq-ok\"}\n",
+            "\x1e{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\n",
+        );
+        let seq_sum = summarize_response_body("application/json-seq", json_seq_ok.as_bytes());
+        assert_eq!(seq_sum.model.as_deref(), Some("gpt-6.2-astra"));
+        assert!(!seq_sum.model_conflict);
+        assert_eq!(seq_sum.text, "seq-ok");
+
+        let json_seq_conflict = concat!(
+            "\x1e{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\n",
+            "\x1e{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5-mini\"}}\n",
+        );
+        let seq_conf_sum =
+            summarize_response_body("application/json-seq", json_seq_conflict.as_bytes());
+        assert_eq!(seq_conf_sum.model, None);
+        assert!(seq_conf_sum.model_conflict);
+
+        // Truncated record (missing trailing LF) is ignored per RFC 7464 §2.2; non-RS plain JSON
+        // under `application/json-seq` is not parsed.
+        let json_seq_trunc = "\x1e{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"output_text\":\"ok\"}}";
+        assert_eq!(
+            summarize_response_body("application/json-seq", json_seq_trunc.as_bytes()).model,
+            None
+        );
+        let plain_as_seq =
+            b"{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"output_text\":\"ok\"}}";
+        assert_eq!(
+            summarize_response_body("application/json-seq", plain_as_seq).model,
+            None
+        );
+
+        let mut over_cap_seq = String::with_capacity(MAX_SUMMARY_EVENTS * 8 + 256);
+        over_cap_seq.push_str(
+            "\x1e{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\n",
+        );
+        for _ in 1..=MAX_SUMMARY_EVENTS {
+            over_cap_seq.push_str("\x1e{}\n");
+        }
+        let over_seq_sum =
+            summarize_response_body("application/json-seq", over_cap_seq.as_bytes());
+        assert_eq!(over_seq_sum.model, None);
+        assert!(over_seq_sum.model_conflict);
+
+        // 7. [R10-HTTP-M7] Fail-closed JOSE budget overflow (direct & prefixed) AND RFC 7519 §6
+        //    unsecured JWT (`hdr.payload.` with empty 3rd segment).
+        let huge_hdr = format!(r#"{{ "alg": "HS256", "pad": "{}" }}"#, "x".repeat(3000));
+        let huge_enc = b64url(huge_hdr.as_bytes());
+        assert!(contains_embedded_jwt(&format!("{huge_enc}.payload.sig")));
+        assert!(contains_embedded_jwt(&format!("tok_{huge_enc}.payload.sig")));
+
+        let unsec_hdr_std = b64url(br#"{"alg":"none","typ":"JWT"}"#);
+        let unsec_hdr_ws = b64url(br#"{ "alg": "none" }"#);
+        let unsec_payload = b64url(br#"{"sub":"user_123"}"#);
+        assert!(contains_embedded_jwt(&format!(
+            "{unsec_hdr_std}.{unsec_payload}."
+        )));
+        assert!(contains_embedded_jwt(&format!(
+            "{unsec_hdr_ws}.{unsec_payload}."
+        )));
+        assert!(contains_embedded_jwt(&format!(
+            "tok_{unsec_hdr_ws}.{unsec_payload}."
+        )));
+        assert!(contains_embedded_jwt(&format!(
+            "{huge_enc}.{unsec_payload}."
+        )));
+        let unsec_req = format!(
+            "GET /v1/models?ref={unsec_hdr_std}.{unsec_payload}. HTTP/1.1\r\nHost: api.openai.com\r\n\r\n"
+        );
+        assert!(
+            parse_and_split_http_request(unsec_req.as_bytes(), Vec::new(), "api.openai.com")
+                .is_err(),
+            "R10-HTTP-M7: unsecured RFC 7519 §6 JWT in query param must be rejected"
+        );
+        // Non-JOSE JSON object with trailing dot stays benign.
+        let non_jose = b64url(br#"{"hello":"world"}"#);
+        assert!(!contains_embedded_jwt(&format!("{non_jose}.{unsec_payload}.")));
+
+        // 8. [R10-HTTP-M10] Multi-tiny-chunk upload reuses single scratch buffer cleanly.
+        let mut tiny_chunks = Vec::new();
+        for i in 0..512usize {
+            let b = (b'a' + (i % 26) as u8) as char;
+            tiny_chunks.extend_from_slice(format!("1\r\n{b}\r\n").as_bytes());
+        }
+        tiny_chunks.extend_from_slice(b"0\r\n\r\n");
+        let mut cursor = std::io::Cursor::new(tiny_chunks);
+        let dechunked = read_chunked_body_exact(&mut cursor)
+            .await
+            .expect("512 tiny chunks must dechunk cleanly with reused scratch buffer");
+        assert_eq!(dechunked.len(), 512);
+        assert_eq!(dechunked[0], b'a');
+        assert_eq!(dechunked[511], b'a' + (511 % 26) as u8);
+
+        // 9. [R10-HTTP-L2] O(1) HashSet deduplication in `extract_secret_response_header_values`
+        //    preserves exact first-seen order across many headers.
+        let mut hdrs = Vec::with_capacity(2005);
+        for i in 0..1000 {
+            hdrs.push(("X-Api-Key".to_string(), format!("val-{i}")));
+        }
+        for i in 0..1000 {
+            hdrs.push(("X-Auth-Token".to_string(), format!("val-{i}")));
+        }
+        let deduped = extract_secret_response_header_values(&hdrs);
+        assert_eq!(deduped.len(), 1000);
+        assert_eq!(deduped[0], b"val-0");
+        assert_eq!(deduped[999], b"val-999");
+
+        // 10. [R10-HTTP-L3] `parse_and_split_http_request` pre-reserves `secret_bytes` capacity
+        //     to at least `raw_head.len()` so credential accumulation never reallocates.
+        let mut multi_sec_head = String::from("POST /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length: 2\r\n");
+        for i in 0..20 {
+            multi_sec_head.push_str(&format!("X-Custom-Secret-{i}: secret-val-{i:04}-payload\r\n"));
+        }
+        multi_sec_head.push_str("\r\n");
+        let split = parse_and_split_http_request(
+            multi_sec_head.as_bytes(),
+            b"{}".to_vec(),
+            "api.openai.com",
+        )
+        .expect("multi-secret HTTP request splits cleanly");
+        assert!(
+            split.secret_bytes.capacity() >= multi_sec_head.len(),
+            "R10-HTTP-L3: secret_bytes must be pre-reserved to >= raw_head.len() to avoid reallocation"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_r11_http_m2_m3_m4_m5_l9_json_seq_jose_recursion_unsecured_jwt_and_head_reserve() {
+        let b64url = |raw: &[u8]| -> String {
+            const TBL: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::new();
+            let mut i = 0usize;
+            while i + 3 <= raw.len() {
+                let n = ((raw[i] as u32) << 16) | ((raw[i + 1] as u32) << 8) | (raw[i + 2] as u32);
+                out.push(TBL[((n >> 18) & 63) as usize] as char);
+                out.push(TBL[((n >> 12) & 63) as usize] as char);
+                out.push(TBL[((n >> 6) & 63) as usize] as char);
+                out.push(TBL[(n & 63) as usize] as char);
+                i += 3;
+            }
+            match raw.len() - i {
+                1 => {
+                    let n = (raw[i] as u32) << 16;
+                    out.push(TBL[((n >> 18) & 63) as usize] as char);
+                    out.push(TBL[((n >> 12) & 63) as usize] as char);
+                }
+                2 => {
+                    let n = ((raw[i] as u32) << 16) | ((raw[i + 1] as u32) << 8);
+                    out.push(TBL[((n >> 18) & 63) as usize] as char);
+                    out.push(TBL[((n >> 12) & 63) as usize] as char);
+                    out.push(TBL[((n >> 6) & 63) as usize] as char);
+                }
+                _ => {}
+            }
+            out
+        };
+
+        // 1. [R11-HTTP-M2 + M3] Unified RFC 7464 `JsonSeq` policy framing & recursive nested-array
+        //    inspection (summary matches `policy::ResponseBodyFraming::JsonSeq` 100%).
+        let nested_ok = concat!(
+            "\x1e[[{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"output_text\":\"nested-seq-ok\"}}]]\n",
+        );
+        let nested_ok_sum = summarize_response_body("application/json-seq", nested_ok.as_bytes());
+        let nested_ok_pol = crate::policy::extract_response_model_and_effort_with_options(
+            nested_ok.as_bytes(),
+            crate::policy::ResponseBodyFraming::JsonSeq,
+            false,
+        );
+        assert_eq!(nested_ok_sum.model, nested_ok_pol.raw_model);
+        assert_eq!(nested_ok_sum.model.as_deref(), Some("gpt-6.2-astra"));
+        assert!(!nested_ok_sum.model_conflict);
+        assert_eq!(nested_ok_sum.text, "nested-seq-ok");
+
+        // Nested array hiding a conflicting model alongside preview text MUST latch conflict.
+        let nested_conflict = concat!(
+            "\x1e[{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\"}},[{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5-mini\",\"output_text\":\"nested-swap\"}}]]\n",
+        );
+        let nested_conf_sum =
+            summarize_response_body("application/json-seq", nested_conflict.as_bytes());
+        assert_eq!(nested_conf_sum.text, "nested-swap");
+        assert_eq!(nested_conf_sum.model, None);
+        assert!(
+            nested_conf_sum.model_conflict,
+            "R11-HTTP-M3: nested array conflict in application/json-seq must latch model_conflict"
+        );
+
+        // Auto framing with leading 0x1e also aligns preview & policy JsonSeq extraction.
+        let auto_seq_sum = summarize_response_body("application/octet-stream", nested_ok.as_bytes());
+        assert_eq!(auto_seq_sum.model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(auto_seq_sum.text, "nested-seq-ok");
+        assert!(!auto_seq_sum.model_conflict);
+
+        // 2. [R11-HTTP-M4] Fail closed when a decoded JSON object exhausts `serde_json` recursion
+        //    depth within `MAX_JWT_HEADER_DECODED_BYTES`.
+        let open_brackets = "[".repeat(140);
+        let close_brackets = "]".repeat(140);
+        let deep_jose_first = format!("{{\"alg\":\"none\",\"x\":{open_brackets}{close_brackets}}}");
+        let deep_jose_last = format!("{{\"x\":{open_brackets}{close_brackets},\"alg\":\"none\"}}");
+        let deep_obj_only = format!("{{\"x\":{open_brackets}{close_brackets}}}");
+        assert!(deep_jose_first.len() < MAX_JWT_HEADER_DECODED_BYTES);
+        assert!(deep_jose_last.len() < MAX_JWT_HEADER_DECODED_BYTES);
+        let deep_jose_first_b64 = b64url(deep_jose_first.as_bytes());
+        let deep_jose_last_b64 = b64url(deep_jose_last.as_bytes());
+        let deep_obj_only_b64 = b64url(deep_obj_only.as_bytes());
+
+        assert!(
+            is_jose_protected_header_b64url(deep_jose_first_b64.as_bytes()),
+            "R11-HTTP-M4: deeply nested JOSE object must fail closed as sensitive"
+        );
+        assert!(
+            is_jose_protected_header_b64url(deep_jose_last_b64.as_bytes()),
+            "R11-HTTP-M4: deeply nested object with trailing alg must fail closed as sensitive"
+        );
+        assert!(
+            is_jose_protected_header_b64url(deep_obj_only_b64.as_bytes()),
+            "R11-HTTP-M4: recursion-limit-exhausting JSON object must fail closed"
+        );
+
+        let payload_b64 = b64url(br#"{"sub":"user_deep_99","email":"deep@example.com"}"#);
+        let deep_unsec_jwt = format!("{deep_jose_first_b64}.{payload_b64}.");
+        assert!(contains_embedded_jwt(&deep_unsec_jwt));
+        let deep_req = format!(
+            "GET /v1/models?state={deep_unsec_jwt} HTTP/1.1\r\nHost: api.openai.com\r\n\r\n"
+        );
+        assert!(
+            parse_and_split_http_request(deep_req.as_bytes(), Vec::new(), "api.openai.com")
+                .is_err(),
+            "R11-HTTP-M4: unsecured JWT with deeply nested JOSE header in query must be rejected"
+        );
+
+        // Deeply nested JSON ARRAY (not an object) and normal invalid JSON still return `false`.
+        let deep_arr_ws = format!("  {open_brackets}{close_brackets}");
+        assert!(!is_jose_protected_header_b64url(
+            b64url(deep_arr_ws.as_bytes()).as_bytes()
+        ));
+        assert!(!is_jose_protected_header_b64url(
+            b64url(b"{not valid json at all").as_bytes()
+        ));
+        assert!(!is_jose_protected_header_b64url(
+            b64url(br#"{"alg":}"#).as_bytes()
+        ));
+        assert!(!is_jose_protected_header_b64url(
+            b64url(br#"{"foo":"bar"}"#).as_bytes()
+        ));
+
+        // 3. [R11-HTTP-M5] Header leak scanning recognizes unsecured RFC 7519 §6 JWTs (`alg:none`,
+        //    empty 3rd segment) and extracts payload identity claims (`email`, `sub`,
+        //    `preferred_username`, `name`, nested `chatgpt_user_id`).
+        let unsec_hdr = b64url(br#"{"alg":"none","typ":"JWT"}"#);
+        let unsec_payload = b64url(
+            br#"{"sub":"auth0|unsec-subj-42","email":"unsec.alice@example.com","preferred_username":"alice_pref_user","name":"Alice Unsecured","https://api.openai.com/auth":{"chatgpt_user_id":"user-UnsecId888"}}"#,
+        );
+        let unsec_jwt = format!("{unsec_hdr}.{unsec_payload}.");
+        assert!(
+            parse_three_segment_jwt(unsec_jwt.as_bytes()).is_some(),
+            "R11-HTTP-M5: parse_three_segment_jwt must recognize unsecured JWT"
+        );
+        // Non-JOSE trailing-dot token must NOT match.
+        assert!(parse_three_segment_jwt(b"not_a_jose_hdr.some_payload.").is_none());
+        let non_jose_hdr = b64url(br#"{"hello":"world"}"#);
+        assert!(
+            parse_three_segment_jwt(format!("{non_jose_hdr}.{unsec_payload}.").as_bytes())
+                .is_none()
+        );
+
+        let auth_val = format!("Bearer {unsec_jwt}");
+        let typed_secrets = vec![TypedSecretSlice {
+            header_name: "Authorization",
+            value: auth_val.as_bytes(),
+        }];
+        for leaked_claim in [
+            "unsec.alice@example.com",
+            "auth0|unsec-subj-42",
+            "alice_pref_user",
+            "Alice Unsecured",
+            "user-UnsecId888",
+        ] {
+            let public_body = format!("echoed claim: {leaked_claim}");
+            assert!(
+                !scan_for_typed_secret_leaks(&[("body", public_body.as_bytes())], &typed_secrets)
+                    .is_empty(),
+                "R11-HTTP-M5: unsecured JWT claim {leaked_claim:?} must be caught by leak scan"
+            );
+        }
+
+        // Cookie header carrying an unsecured JWT with recursion-exhausted header ALSO extracts claims.
+        let cookie_val = format!("session={deep_unsec_jwt}; theme=dark");
+        let cookie_secrets = vec![TypedSecretSlice {
+            header_name: "Cookie",
+            value: cookie_val.as_bytes(),
+        }];
+        assert!(
+            !scan_for_typed_secret_leaks(&[("body", b"leaked deep@example.com")], &cookie_secrets)
+                .is_empty(),
+            "R11-HTTP-M4+M5: cookie unsecured JWT with deeply nested header must still scan payload claims"
+        );
+
+        // 4. [R11-HTTP-L9] `read_http_head_with_timeout` pre-reserves `MAX_HEADER_BYTES` upfront
+        //    so credential-bearing headers > 2 KiB never reallocate.
+        let small_head = b"GET /v1/models HTTP/1.1\r\nHost: api.openai.com\r\n\r\n";
+        let mut cur_small = std::io::Cursor::new(small_head.as_slice());
+        let read_small = read_http_head_with_timeout(&mut cur_small, None)
+            .await
+            .expect("small head read ok")
+            .expect("Some head");
+        assert!(
+            read_small.capacity() >= MAX_HEADER_BYTES,
+            "R11-HTTP-L9: raw_head must pre-reserve MAX_HEADER_BYTES ({MAX_HEADER_BYTES}), got {}",
+            read_small.capacity()
+        );
+
+        let big_secret_hdr = format!(
+            "GET /v1/models HTTP/1.1\r\nHost: api.openai.com\r\nAuthorization: Bearer {}\r\n\r\n",
+            "A".repeat(4096)
+        );
+        let mut cur_big = std::io::Cursor::new(big_secret_hdr.as_bytes());
+        let read_big = read_http_head_with_timeout(&mut cur_big, None)
+            .await
+            .expect("large head read ok")
+            .expect("Some head");
+        assert_eq!(read_big.as_slice(), big_secret_hdr.as_bytes());
+        assert_eq!(
+            read_big.capacity(),
+            MAX_HEADER_BYTES,
+            "R11-HTTP-L9: >2 KiB header must fit in initial MAX_HEADER_BYTES allocation without reallocating"
+        );
     }
 }

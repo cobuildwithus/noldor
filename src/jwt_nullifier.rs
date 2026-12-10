@@ -14,13 +14,15 @@
 //!      cryptographically pinning `jwt[(dot1_rel + 1)..dot2_rel]` as segment #2 (`payload_b64`)
 //!      and blocking header-value smuggling (`, Bearer ...`, whitespace, semicolons, extra `.`).
 //!      Exact AND-gate count: **`25 * span_len - 35`**.
-//!    - [`jwt_b64url_claim_extract_circuit`]: strictly decodes the 4-char-aligned Base64URL slice
-//!      (RFC 4648 §5, rejecting `+`, `/`, `=`, and all non-Base64URL bytes; **30 AND gates/char**,
-//!      0 AND gates for 4×6 -> 3×8 bit packing), enforces structural anti-Sybil JSON checks
-//!      (`{` or `,` immediately preceding `"chatgpt_user_id":"` or `"sub":"`, printable non-quote
-//!      non-backslash UID bytes `0x21..=0x7E`, closing `"`, trailing `,` or `}`), and outputs
+//!    - [`jwt_b64url_claim_extract_circuit`]: strictly decodes the ENTIRE bounded JWT payload
+//!      (`payload_b64`, up to [`MAX_JWT_PAYLOAD_B64_LEN`] chars, including canonical 2- and 3-char
+//!      unpadded RFC 4648 §5 final tails with RFC 4648 §3.5 unused-zero-bit verification), runs a
+//!      single-pass deterministic JSON structural FSM over every decoded byte to enforce exact
+//!      canonical claim-path pinning (`root["https://api.openai.com/auth"]["chatgpt_user_id"]` for
+//!      [`JwtClaimKey::ChatgptUserId`] or `root["sub"]` for [`JwtClaimKey::Sub`]) and uniqueness
+//!      (rejecting duplicate auth objects, duplicate claim keys, key escapes, and out-of-path
+//!      decoys), enforces printable non-quote non-backslash UID bytes `0x21..=0x7E`, and outputs
 //!      `valid_byte` (`0xFF` iff valid) plus private `uid[0..val_len]`.
-//!      Exact AND-gate count: **`31 * slice_b64_len + 8 * key_len + 23 * val_len + 37`**.
 //!    - [`queue_qs2_jwt_nullifier`]: feeds private `uid` (NEVER decoded!) into `MpcSha256`
 //!      (**22,573 AND gates** per 64-byte compression: 1 compression for `val_len <= 21`,
 //!      2 compressions for `22 <= val_len <= 64`) to decode ONLY
@@ -42,9 +44,13 @@ use std::{
     array::from_fn,
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+
+#[cfg(unix)]
+use std::{collections::VecDeque, ffi::CString};
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -62,6 +68,7 @@ use mpz_memory_core::{
     binary::{Binary, U8},
 };
 use mpz_vm_core::{Call, CallableExt, Vm};
+use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256, Sha384};
 use zeroize::Zeroizing;
@@ -77,12 +84,18 @@ type Byte = [Wire; 8];
 const MAX_JWT_SPAN_LEN: usize = 4608;
 /// Maximum permitted `dot2_rel` byte offset inside the `Authorization` secret span.
 const MAX_JWT_DOT2_REL: usize = 4096;
-/// Minimum Base64URL slice length (multiple of 4).
-const MIN_SLICE_B64_LEN: usize = 16;
-/// Maximum Base64URL slice length (multiple of 4).
+/// Maximum permitted Base64URL length of JWT segment #2 (`payload_b64`) decoded inside QS-2.
+const MAX_JWT_PAYLOAD_B64_LEN: usize = MAX_JWT_DOT2_REL;
+/// Minimum Base64URL slice / payload length (11 decoded bytes `{"sub":"a"}` -> 15 Base64URL chars).
+const MIN_SLICE_B64_LEN: usize = 15;
+/// Maximum Base64URL slice length (full quads or canonical 2/3-char final tail at `dot2_rel`).
 const MAX_SLICE_B64_LEN: usize = 128;
 /// Maximum extracted user ID length in bytes.
 const MAX_UID_VAL_LEN: usize = 64;
+/// Maximum JSON object / array nesting depth supported by the in-ZK structural FSM (5-bit counter).
+const MAX_JWT_JSON_DEPTH: u8 = 31;
+/// Exact quoted JSON key length for a canonical 96-char hex SHA-384 nullifier (`"<96 hex>"`).
+const SHA384_HEX_JSON_LEN: usize = 98;
 
 /// Maximum permitted serialized on-disk size for a [`TaskNullifierRegistry`] JSON file (32 MiB).
 const MAX_NULLIFIER_DB_FILE_BYTES: usize = 32 * 1024 * 1024;
@@ -98,6 +111,7 @@ const MAX_NULLIFIER_TASKS_PER_ACCOUNT: usize = 2_048;
 const EPOCH_KEY_DOMAIN: &[u8] = b"noldor/nullifier-epoch-key/v1\0";
 const SALT_DOMAIN: &[u8] = b"noldor/nullifier-salt/v1";
 const RAM_NULLIFIER_DOMAIN: &[u8] = b"noldor/nullifier/v1\0";
+const RAM_ACCOUNT_QUOTA_DOMAIN: &[u8] = b"noldor/account-quota/v1\0";
 const QS2_NULLIFIER_DOMAIN: &[u8] = b"noldor/nullifier-qs2/v1\0";
 
 #[cfg(test)]
@@ -174,6 +188,36 @@ fn decode_b64url_char(c: u8) -> Option<u8> {
         b'_' => Some(63),
         _ => None,
     }
+}
+
+/// Decoded byte length of an unpadded RFC 4648 §5 Base64URL string of length `b64_len`.
+/// Returns `None` for invalid remainder `b64_len % 4 == 1`.
+#[inline]
+fn b64url_decoded_len(b64_len: usize) -> Option<usize> {
+    let rem = b64_len % 4;
+    if rem == 1 {
+        return None;
+    }
+    let extra = match rem {
+        0 => 0,
+        2 => 1,
+        3 => 2,
+        _ => unreachable!(),
+    };
+    (b64_len / 4).checked_mul(3)?.checked_add(extra)
+}
+
+/// Minimum unpadded RFC 4648 §5 Base64URL length needed to encode `dec_len` bytes.
+#[inline]
+fn b64url_min_encoded_len(dec_len: usize) -> usize {
+    let full = dec_len / 3;
+    let extra = match dec_len % 3 {
+        0 => 0,
+        1 => 2,
+        2 => 3,
+        _ => unreachable!(),
+    };
+    full * 4 + extra
 }
 
 /// Strictly decodes an unpadded RFC 4648 §5 Base64URL byte slice (as used in RFC 7515 JWTs).
@@ -487,6 +531,23 @@ pub fn validate_jwt_nullifier_spec(layout: &Record0Layout, spec: &JwtNullifierSp
         );
     }
 
+    let payload_b64_start = spec
+        .dot1_rel
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("JwtNullifierSpec: dot1_rel overflow"))?;
+    let payload_b64_len = spec
+        .dot2_rel
+        .checked_sub(payload_b64_start)
+        .ok_or_else(|| anyhow!("JwtNullifierSpec: dot2_rel <= dot1_rel"))?;
+    if payload_b64_len < MIN_SLICE_B64_LEN
+        || payload_b64_len > MAX_JWT_PAYLOAD_B64_LEN
+        || payload_b64_len % 4 == 1
+    {
+        bail!(
+            "JwtNullifierSpec: payload_b64_len ({payload_b64_len}) must be a valid unpadded Base64URL length in {MIN_SLICE_B64_LEN}..={MAX_JWT_PAYLOAD_B64_LEN}"
+        );
+    }
+
     if spec.claim_b64_rel % 4 != 0 {
         bail!(
             "JwtNullifierSpec: claim_b64_rel ({}) must be a multiple of 4",
@@ -494,11 +555,11 @@ pub fn validate_jwt_nullifier_spec(layout: &Record0Layout, spec: &JwtNullifierSp
         );
     }
     if spec.slice_b64_len < MIN_SLICE_B64_LEN
-        || spec.slice_b64_len % 4 != 0
+        || spec.slice_b64_len % 4 == 1
         || spec.slice_b64_len > MAX_SLICE_B64_LEN
     {
         bail!(
-            "JwtNullifierSpec: slice_b64_len ({}) must be a multiple of 4 in {MIN_SLICE_B64_LEN}..={MAX_SLICE_B64_LEN}",
+            "JwtNullifierSpec: slice_b64_len ({}) must be a valid Base64URL length (% 4 != 1) in {MIN_SLICE_B64_LEN}..={MAX_SLICE_B64_LEN}",
             spec.slice_b64_len
         );
     }
@@ -515,10 +576,8 @@ pub fn validate_jwt_nullifier_spec(layout: &Record0Layout, spec: &JwtNullifierSp
         );
     }
 
-    let b64_slice_end = spec
-        .dot1_rel
-        .checked_add(1)
-        .and_then(|v| v.checked_add(spec.claim_b64_rel))
+    let b64_slice_end = payload_b64_start
+        .checked_add(spec.claim_b64_rel)
         .and_then(|v| v.checked_add(spec.slice_b64_len))
         .ok_or_else(|| anyhow!("JwtNullifierSpec: Base64URL slice offset overflow"))?;
     if b64_slice_end > spec.dot2_rel {
@@ -527,8 +586,16 @@ pub fn validate_jwt_nullifier_spec(layout: &Record0Layout, spec: &JwtNullifierSp
             spec.dot2_rel
         );
     }
+    if spec.slice_b64_len % 4 != 0 && b64_slice_end != spec.dot2_rel {
+        bail!(
+            "JwtNullifierSpec: partial 2/3-char Base64URL tail (slice_b64_len={}) is only valid at the payload boundary (slice_end={b64_slice_end} != dot2_rel={})",
+            spec.slice_b64_len,
+            spec.dot2_rel
+        );
+    }
 
-    let decoded_cap = (spec.slice_b64_len / 4) * 3;
+    let decoded_cap = b64url_decoded_len(spec.slice_b64_len)
+        .ok_or_else(|| anyhow!("JwtNullifierSpec: invalid Base64URL slice_b64_len"))?;
     let needed = (spec.prefix_skip as usize) + 1 + spec.claim_key.key_bytes().len() + spec.val_len + 2;
     if decoded_cap < needed {
         bail!(
@@ -536,7 +603,187 @@ pub fn validate_jwt_nullifier_spec(layout: &Record0Layout, spec: &JwtNullifierSp
         );
     }
 
+    let payload_dec_len = b64url_decoded_len(payload_b64_len)
+        .ok_or_else(|| anyhow!("JwtNullifierSpec: invalid Base64URL payload_b64_len"))?;
+    let claim_dec_delim_pos = (spec.claim_b64_rel / 4)
+        .checked_mul(3)
+        .and_then(|v| v.checked_add(spec.prefix_skip as usize))
+        .ok_or_else(|| anyhow!("JwtNullifierSpec: decoded claim offset overflow"))?;
+    let claim_dec_end = claim_dec_delim_pos
+        .checked_add(1 + spec.claim_key.key_bytes().len() + spec.val_len + 2)
+        .ok_or_else(|| anyhow!("JwtNullifierSpec: decoded claim end overflow"))?;
+    if claim_dec_end > payload_dec_len {
+        bail!(
+            "JwtNullifierSpec: decoded claim end ({claim_dec_end}) exceeds decoded payload length ({payload_dec_len})"
+        );
+    }
+
     Ok(())
+}
+
+/// Canonical JSON structural scan result matching the exact single-pass FSM proven inside
+/// [`jwt_b64url_claim_extract_circuit`].
+struct ScannedJwtPaths {
+    openai_auth_key_count: usize,
+    had_d2_auth_key_escape: bool,
+    chatgpt_user_id_key_starts: Vec<usize>,
+    sub_key_starts: Vec<usize>,
+}
+
+const OPENAI_AUTH_KEY_INNER: &[u8] = br#"https://api.openai.com/auth""#;
+const CHATGPT_USER_ID_KEY_INNER: &[u8] = br#"chatgpt_user_id""#;
+const SUB_KEY_INNER: &[u8] = br#"sub""#;
+
+/// Single-pass deterministic JSON structural FSM over decoded JWT payload bytes, mirroring
+/// [`jwt_b64url_claim_extract_circuit`] bit-for-bit:
+/// - Verifies root `{...}` framing (never closing early, balanced braces/brackets <= 31, closed strings).
+/// - Rejects trailing commas (`,}` / `,]`) and consecutive commas (`,,`) outside strings at all depths.
+/// - Rejects backslash escapes inside depth-1 keys (and records them for depth-2 auth keys).
+/// - Tracks exact canonical paths `root["https://api.openai.com/auth"]["chatgpt_user_id"]` and
+///   `root["sub"]` so decoys and duplicates can never be selected.
+///
+/// # Valid-JSON Prerequisite (`[R7-N-L1]`)
+///
+/// This FSM verifies structural framing, canonical claim-path uniqueness, and trailing/empty-element
+/// comma hygiene, but intentionally does **not** implement a full RFC 8259 member/value grammar
+/// parser over non-target fields. Full RFC 8259 JWT payload well-formedness is a prerequisite
+/// enforced by upstream provider authentication (the provider verifies its own cryptographic JWT
+/// signature before accepting the request, and Noldor gates nullifier emission on authenticated
+/// upstream success).
+fn scan_jwt_payload_json_paths(decoded: &[u8]) -> Option<ScannedJwtPaths> {
+    if decoded.len() < 11 || decoded[0] != b'{' || decoded[decoded.len() - 1] != b'}' {
+        return None;
+    }
+
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut brace_depth: u8 = 0;
+    let mut bracket_depth: u8 = 0;
+    let mut expect_key_d1 = false;
+    let mut expect_key_d2 = false;
+    let mut after_comma = false;
+    let mut auth_wait_colon = false;
+    let mut auth_wait_lbrace = false;
+    let mut in_openai_auth_obj = false;
+    let mut auth_key_closes_at = vec![false; decoded.len()];
+
+    let mut openai_auth_key_count = 0usize;
+    let mut had_d2_auth_key_escape = false;
+    let mut chatgpt_user_id_key_starts = Vec::new();
+    let mut sub_key_starts = Vec::new();
+
+    for (i, &b) in decoded.iter().enumerate() {
+        let outside = !in_string;
+        let is_ws = matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+        let d1_at_0 = brace_depth == 1 && bracket_depth == 0;
+        let d1_outside = outside && d1_at_0;
+        let d2_in_auth = brace_depth == 2 && bracket_depth == 0 && in_openai_auth_obj;
+        let d2_outside = outside && d2_in_auth;
+        let closing_quote = in_string && !escaped && b == b'"';
+
+        // [R7-N-L1] Reject trailing commas (`,}` / `,]`) and consecutive commas (`,,`) outside strings.
+        if outside && after_comma && matches!(b, b'}' | b']' | b',') {
+            return None;
+        }
+        let next_after_comma = (outside && b == b',') || (outside && after_comma && is_ws);
+
+        if in_string && expect_key_d1 && b == b'\\' {
+            return None;
+        }
+        if in_string && expect_key_d2 && b == b'\\' {
+            had_d2_auth_key_escape = true;
+        }
+
+        if d1_outside && expect_key_d1 && b == b'"' {
+            if decoded[i + 1..].starts_with(OPENAI_AUTH_KEY_INNER) {
+                openai_auth_key_count += 1;
+                auth_key_closes_at[i + OPENAI_AUTH_KEY_INNER.len()] = true;
+            }
+            if decoded[i + 1..].starts_with(SUB_KEY_INNER) {
+                sub_key_starts.push(i);
+            }
+        }
+        if d2_outside && expect_key_d2 && b == b'"'
+            && decoded[i + 1..].starts_with(CHATGPT_USER_ID_KEY_INNER)
+        {
+            chatgpt_user_id_key_starts.push(i);
+        }
+
+        let next_in_string = in_string ^ (b == b'"' && !escaped);
+        let next_escaped = in_string && !escaped && b == b'\\';
+
+        let next_brace_depth = if outside && b == b'{' {
+            if brace_depth >= MAX_JWT_JSON_DEPTH {
+                return None;
+            }
+            brace_depth + 1
+        } else if outside && b == b'}' {
+            if brace_depth == 0 {
+                return None;
+            }
+            brace_depth - 1
+        } else {
+            brace_depth
+        };
+
+        let next_bracket_depth = if outside && b == b'[' {
+            if bracket_depth >= MAX_JWT_JSON_DEPTH {
+                return None;
+            }
+            bracket_depth + 1
+        } else if outside && b == b']' {
+            if bracket_depth == 0 {
+                return None;
+            }
+            bracket_depth - 1
+        } else {
+            bracket_depth
+        };
+
+        if i + 1 < decoded.len() {
+            if next_brace_depth == 0 {
+                return None;
+            }
+        } else if next_brace_depth != 0 || next_bracket_depth != 0 || next_in_string || next_escaped
+        {
+            return None;
+        }
+
+        let root_open = outside && brace_depth == 0 && bracket_depth == 0 && b == b'{';
+        let d1_set = root_open || (d1_outside && b == b',');
+        let d1_clear = closing_quote && d1_at_0;
+        let next_expect_key_d1 = d1_set || (expect_key_d1 && !d1_clear);
+
+        let auth_closes_now = auth_key_closes_at[i];
+        let next_auth_wait_colon = auth_closes_now || (auth_wait_colon && is_ws);
+        let auth_got_colon = auth_wait_colon && b == b':';
+        let next_auth_wait_lbrace = auth_got_colon || (auth_wait_lbrace && is_ws);
+        let auth_enter = auth_wait_lbrace && b == b'{';
+        let auth_exit = d2_outside && b == b'}';
+        let next_in_openai_auth_obj = auth_enter || (in_openai_auth_obj && !auth_exit);
+
+        let d2_set = auth_enter || (d2_outside && b == b',');
+        let d2_clear = (closing_quote && d2_in_auth) || auth_exit;
+        let next_expect_key_d2 = d2_set || (expect_key_d2 && !d2_clear);
+
+        in_string = next_in_string;
+        escaped = next_escaped;
+        brace_depth = next_brace_depth;
+        bracket_depth = next_bracket_depth;
+        expect_key_d1 = next_expect_key_d1;
+        expect_key_d2 = next_expect_key_d2;
+        after_comma = next_after_comma;
+        auth_wait_colon = next_auth_wait_colon;
+        auth_wait_lbrace = next_auth_wait_lbrace;
+        in_openai_auth_obj = next_in_openai_auth_obj;
+    }
+
+    Some(ScannedJwtPaths {
+        openai_auth_key_count,
+        had_d2_auth_key_escape,
+        chatgpt_user_id_key_starts,
+        sub_key_starts,
+    })
 }
 
 fn locate_jwt_nullifier_spec_for_keys(
@@ -608,83 +855,103 @@ fn locate_jwt_nullifier_spec_for_keys(
     }
 
     let payload_b64 = &jwt[dot1_rel + 1..dot2_rel];
+    if payload_b64.len() < MIN_SLICE_B64_LEN || payload_b64.len() > MAX_JWT_PAYLOAD_B64_LEN {
+        return Ok(None);
+    }
     let Some(decoded_raw) = decode_b64url_no_pad(payload_b64) else {
         return Ok(None);
     };
     let decoded = Zeroizing::new(decoded_raw);
+    let Some(scanned) = scan_jwt_payload_json_paths(decoded.as_slice()) else {
+        return Ok(None);
+    };
 
     for &claim_key in allowed_keys {
+        // [R6-N-M2] Enforce strict canonical JSON path & uniqueness (no duplicates/decoys).
+        let raw_pos = match claim_key {
+            JwtClaimKey::ChatgptUserId => {
+                if scanned.had_d2_auth_key_escape
+                    || scanned.openai_auth_key_count != 1
+                    || scanned.chatgpt_user_id_key_starts.len() != 1
+                {
+                    continue;
+                }
+                scanned.chatgpt_user_id_key_starts[0]
+            }
+            JwtClaimKey::Sub => {
+                if scanned.sub_key_starts.len() != 1 {
+                    continue;
+                }
+                scanned.sub_key_starts[0]
+            }
+        };
+
         let key = claim_key.key_bytes();
-        let mut search_from = 0usize;
-        while search_from + key.len() < decoded.len() {
-            let Some(rel) = decoded[search_from..]
-                .windows(key.len())
-                .position(|w| w == key)
-            else {
-                break;
-            };
-            let raw_pos = search_from + rel;
-            search_from = raw_pos + 1;
-
-            // Strict JSON object-key boundary: byte before opening '"' must be '{' or ','.
-            if raw_pos < 1 {
-                continue;
-            }
-            let prev = decoded[raw_pos - 1];
-            if prev != b'{' && prev != b',' {
-                continue;
-            }
-
-            let val_start = raw_pos + key.len();
-            let Some(val_len) = decoded[val_start..].iter().position(|&b| b == b'"') else {
-                continue;
-            };
-            if !(1..=MAX_UID_VAL_LEN).contains(&val_len) {
-                continue;
-            }
-            if !decoded[val_start..val_start + val_len]
-                .iter()
-                .all(|&b| is_valid_uid_byte_native(b))
-            {
-                continue;
-            }
-
-            let after_quote = val_start + val_len + 1;
-            if after_quote >= decoded.len() {
-                continue;
-            }
-            let next = decoded[after_quote];
-            if next != b',' && next != b'}' {
-                continue;
-            }
-
-            let delim_pos = raw_pos - 1;
-            let dec_start = (delim_pos / 3) * 3;
-            let prefix_skip = (delim_pos - dec_start) as u8;
-            let claim_b64_rel = (dec_start / 3) * 4;
-            let needed_dec = (prefix_skip as usize) + 1 + key.len() + val_len + 2;
-            let slice_b64_len = needed_dec.div_ceil(3) * 4;
-
-            if slice_b64_len < MIN_SLICE_B64_LEN || slice_b64_len > MAX_SLICE_B64_LEN {
-                continue;
-            }
-            if dot1_rel + 1 + claim_b64_rel + slice_b64_len > dot2_rel {
-                continue;
-            }
-
-            let spec = JwtNullifierSpec {
-                auth_span_index,
-                dot1_rel,
-                dot2_rel,
-                claim_b64_rel,
-                slice_b64_len,
-                prefix_skip,
-                val_len,
-                claim_key,
-            };
-            validate_jwt_nullifier_spec(layout, &spec)?;
-            return Ok(Some(spec));
+        if raw_pos < 1 || !decoded[raw_pos..].starts_with(key) {
+            continue;
         }
+        let prev = decoded[raw_pos - 1];
+        if prev != b'{' && prev != b',' {
+            continue;
+        }
+
+        let val_start = raw_pos + key.len();
+        let Some(val_len) = decoded[val_start..].iter().position(|&b| b == b'"') else {
+            continue;
+        };
+        if !(1..=MAX_UID_VAL_LEN).contains(&val_len) {
+            continue;
+        }
+        if !decoded[val_start..val_start + val_len]
+            .iter()
+            .all(|&b| is_valid_uid_byte_native(b))
+        {
+            continue;
+        }
+
+        let after_quote = val_start + val_len + 1;
+        if after_quote >= decoded.len() {
+            continue;
+        }
+        let next = decoded[after_quote];
+        if next != b',' && next != b'}' {
+            continue;
+        }
+
+        // [R6-N-L1] Support both full Base64URL quads and canonical 2- or 3-char unpadded final tails
+        // when the closing delimiter sits inside the payload's final partial quantum.
+        let delim_pos = raw_pos - 1;
+        let dec_start = (delim_pos / 3) * 3;
+        let prefix_skip = (delim_pos - dec_start) as u8;
+        let claim_b64_rel = (dec_start / 3) * 4;
+        let needed_dec = (prefix_skip as usize) + 1 + key.len() + val_len + 2;
+        let remaining_b64 = payload_b64.len().saturating_sub(claim_b64_rel);
+        let min_slice_b64 = b64url_min_encoded_len(needed_dec);
+        let full_quad_slice_b64 = needed_dec.div_ceil(3) * 4;
+        let slice_b64_len = if full_quad_slice_b64 <= remaining_b64 {
+            full_quad_slice_b64
+        } else if remaining_b64 >= min_slice_b64 && remaining_b64 % 4 != 1 {
+            remaining_b64
+        } else {
+            continue;
+        };
+
+        if slice_b64_len < MIN_SLICE_B64_LEN || slice_b64_len > MAX_SLICE_B64_LEN {
+            continue;
+        }
+
+        let spec = JwtNullifierSpec {
+            auth_span_index,
+            dot1_rel,
+            dot2_rel,
+            claim_b64_rel,
+            slice_b64_len,
+            prefix_skip,
+            val_len,
+            claim_key,
+        };
+        validate_jwt_nullifier_spec(layout, &spec)?;
+        return Ok(Some(spec));
     }
 
     Ok(None)
@@ -1059,59 +1326,258 @@ fn is_valid_uid_byte_circuit(builder: &mut CircuitBuilder, u: &Byte) -> Wire {
     and_tree(builder, vec![lt_80, ge_20, ne_20_22, ne_5c, ne_7f])
 }
 
-/// Builds the Base64URL-decode + anti-Sybil JSON claim-extraction boolean circuit.
+/// Materializes a possibly constant-folded wire (`id < 2`) into a non-constant gate feed (`id >= 2`)
+/// using `anchor` (an input wire guaranteed to have `id >= 2`) at **0 AND gates** so `CircuitBuilder::build`
+/// never encounters a constant output wire.
+#[inline]
+fn materialize_nonconst_wire(builder: &mut CircuitBuilder, wire: Wire, anchor: Wire) -> Wire {
+    if wire.id() == 0 {
+        builder.add_xor_gate(anchor, anchor)
+    } else if wire.id() == 1 {
+        let z = builder.add_xor_gate(anchor, anchor);
+        builder.add_inv_gate(z)
+    } else {
+        wire
+    }
+}
+
+/// Decodes 2 bits `(b0=LSB, b1=MSB)` into all 4 one-hot minterms using **1 AND gate total**.
+#[inline]
+fn decode_2bits(builder: &mut CircuitBuilder, b0: Wire, b1: Wire) -> [Wire; 4] {
+    let nb0 = builder.add_inv_gate(b0);
+    let nb1 = builder.add_inv_gate(b1);
+    let m00 = builder.add_and_gate(nb0, nb1); // b1=0, b0=0
+    let m01 = builder.add_xor_gate(nb1, m00); // b1=0, b0=1
+    let m10 = builder.add_xor_gate(nb0, m00); // b1=1, b0=0
+    let m11 = builder.add_xor_gate(b1, m10); // b1=1, b0=1
+    [m00, m01, m10, m11]
+}
+
+/// Shared nibble-decoded ASCII byte matcher reducing each constant byte equality test after
+/// one-time nibble setup to **1 single AND gate** (and caching repeated lookups per byte).
+struct ByteNibbleMatcher {
+    lo_lo2: [Wire; 4],
+    lo_hi2: [Wire; 4],
+    lo4: [Option<Wire>; 16],
+    hi_lo2: [Wire; 4],
+    hi_hi2: [Wire; 4],
+    hi4: [Option<Wire>; 16],
+    ascii_eq: [Option<Wire>; 128],
+    json_ws: Option<Wire>,
+}
+
+impl ByteNibbleMatcher {
+    fn new(builder: &mut CircuitBuilder, byte: &Byte) -> Self {
+        Self {
+            lo_lo2: decode_2bits(builder, byte[0], byte[1]),
+            lo_hi2: decode_2bits(builder, byte[2], byte[3]),
+            lo4: [None; 16],
+            hi_lo2: decode_2bits(builder, byte[4], byte[5]),
+            hi_hi2: decode_2bits(builder, byte[6], byte[7]),
+            hi4: [None; 16],
+            ascii_eq: [None; 128],
+            json_ws: None,
+        }
+    }
+
+    #[inline]
+    fn get_lo4(&mut self, builder: &mut CircuitBuilder, nib: usize) -> Wire {
+        if let Some(w) = self.lo4[nib] {
+            return w;
+        }
+        let w = builder.add_and_gate(self.lo_hi2[nib >> 2], self.lo_lo2[nib & 3]);
+        self.lo4[nib] = Some(w);
+        w
+    }
+
+    #[inline]
+    fn get_hi4(&mut self, builder: &mut CircuitBuilder, nib: usize) -> Wire {
+        if let Some(w) = self.hi4[nib] {
+            return w;
+        }
+        let w = builder.add_and_gate(self.hi_hi2[nib >> 2], self.hi_lo2[nib & 3]);
+        self.hi4[nib] = Some(w);
+        w
+    }
+
+    #[inline]
+    fn eq_ascii(&mut self, builder: &mut CircuitBuilder, ch: u8) -> Wire {
+        debug_assert!(ch < 128, "ByteNibbleMatcher::eq_ascii expects 7-bit ASCII");
+        let idx = ch as usize;
+        if let Some(w) = self.ascii_eq[idx] {
+            return w;
+        }
+        let hi = self.get_hi4(builder, idx >> 4);
+        let lo = self.get_lo4(builder, idx & 0x0f);
+        let w = builder.add_and_gate(hi, lo);
+        self.ascii_eq[idx] = Some(w);
+        w
+    }
+
+    /// RFC 8259 JSON whitespace predicate (`' '`, `'\t'`, `'\n'`, `'\r'`).
+    #[inline]
+    fn is_json_ws(&mut self, builder: &mut CircuitBuilder) -> Wire {
+        if let Some(w) = self.json_ws {
+            return w;
+        }
+        let lo9 = self.get_lo4(builder, 0x9);
+        let loa = self.get_lo4(builder, 0xa);
+        let lod = self.get_lo4(builder, 0xd);
+        let lo_9a = builder.add_xor_gate(lo9, loa);
+        let lo_ctrl_ws = builder.add_xor_gate(lo_9a, lod);
+        let hi0 = self.get_hi4(builder, 0x0);
+        let is_ctrl_ws = builder.add_and_gate(hi0, lo_ctrl_ws);
+        let is_space = self.eq_ascii(builder, b' ');
+        let w = builder.add_xor_gate(is_ctrl_ws, is_space);
+        self.json_ws = Some(w);
+        w
+    }
+}
+
+fn eq_ascii_slice(
+    builder: &mut CircuitBuilder,
+    matchers: &mut [ByteNibbleMatcher],
+    bytes: &[u8],
+) -> Wire {
+    debug_assert_eq!(matchers.len(), bytes.len());
+    let wires: Vec<Wire> = matchers
+        .iter_mut()
+        .zip(bytes.iter())
+        .map(|(m, &b)| m.eq_ascii(builder, b))
+        .collect();
+    and_tree(builder, wires)
+}
+
+/// 5-bit checked up/down nesting depth counter (`0..=31`).
 ///
-/// - **Input:** `b64_slice: Vector<U8>` of length `slice_b64_len` (multiple of 4, `16..=128`).
+/// Precondition: `inc` and `dec` are mutually exclusive.
+/// Returns `(next_d, overflow_or_underflow_err)` in **5 AND gates total**.
+fn step_depth_5bit(
+    builder: &mut CircuitBuilder,
+    d: [Wire; 5],
+    inc: Wire,
+    dec: Wire,
+) -> ([Wire; 5], Wire) {
+    let step = builder.add_xor_gate(inc, dec);
+    let mut next = [d[0]; 5];
+    let mut carry = step;
+    for i in 0..5 {
+        next[i] = builder.add_xor_gate(d[i], carry);
+        let eff = builder.add_xor_gate(d[i], dec);
+        carry = builder.add_and_gate(carry, eff);
+    }
+    (next, carry)
+}
+
+/// Simultaneously computes `(d == 0, d == 1, d == 2)` for a 5-bit depth counter in **7 AND gates**.
+fn depth_5bit_eq_0_1_2(builder: &mut CircuitBuilder, d: [Wire; 5]) -> (Wire, Wire, Wire) {
+    let nd0 = builder.add_inv_gate(d[0]);
+    let nd1 = builder.add_inv_gate(d[1]);
+    let nd2 = builder.add_inv_gate(d[2]);
+    let nd3 = builder.add_inv_gate(d[3]);
+    let nd4 = builder.add_inv_gate(d[4]);
+    let n23 = builder.add_and_gate(nd2, nd3);
+    let hi_zero = builder.add_and_gate(n23, nd4);
+    let hi_n1 = builder.add_and_gate(hi_zero, nd1);
+    let eq0 = builder.add_and_gate(hi_n1, nd0);
+    let eq1 = builder.add_and_gate(hi_n1, d[0]);
+    let hi_y1 = builder.add_and_gate(hi_zero, d[1]);
+    let eq2 = builder.add_and_gate(hi_y1, nd0);
+    (eq0, eq1, eq2)
+}
+
+/// Computes `d == 0` for a 5-bit depth counter in **4 AND gates**.
+fn depth_5bit_eq_0(builder: &mut CircuitBuilder, d: [Wire; 5]) -> Wire {
+    let inv = vec![
+        builder.add_inv_gate(d[0]),
+        builder.add_inv_gate(d[1]),
+        builder.add_inv_gate(d[2]),
+        builder.add_inv_gate(d[3]),
+        builder.add_inv_gate(d[4]),
+    ];
+    and_tree(builder, inv)
+}
+
+/// Builds the full-payload Base64URL-decode + canonical JSON path-pinning + anti-Sybil claim
+/// extraction boolean circuit.
+///
+/// - **Input:** `payload_b64: Vector<U8>` of length `payload_b64_len` (`15..=4096`, `% 4 != 1`).
 /// - **Steps:**
-///   - A. Strictly decodes every Base64URL character via RFC 4648 §5 (`30` ANDs/char).
-///   - B. Packs each 4-char group into 3 LSB0 decoded bytes (`0` ANDs).
-///   - C. Verifies:
-///     - `dec[prefix_skip]` is `b'{'` or `b','`
-///     - `dec[prefix_skip + 1 .. prefix_skip + 1 + key_len] == claim_key.key_bytes()`
-///     - Every byte of `uid = dec[val_start .. val_start + val_len]` satisfies
+///   - A. Strictly decodes EVERY Base64URL character via RFC 4648 §5 (`30` ANDs/char), including
+///     canonical 2- and 3-char unpadded final tails with RFC 4648 §3.5 unused-zero-bit checks.
+///   - B. Packs full 4-char quads and any 2/3-char final tail into `dec[0..dec_len]` (`0` ANDs).
+///   - C. Runs a single-pass deterministic JSON structural FSM over ALL `dec[0..dec_len]` bytes:
+///     - Verifies `dec[0] == b'{'` and `dec[dec_len - 1] == b'}'`, root never closes early,
+///       balanced braces & brackets (`<= 31`), closed strings, no trailing/consecutive commas
+///       (`,}` / `,]` / `,,`) outside strings, and no `\` in tracked keys.
+///     - For [`JwtClaimKey::ChatgptUserId`]: pins extraction strictly to
+///       `root["https://api.openai.com/auth"]["chatgpt_user_id"]` and rejects duplicate
+///       `"https://api.openai.com/auth"` objects or duplicate `"chatgpt_user_id"` members.
+///     - For [`JwtClaimKey::Sub`]: pins extraction strictly to top-level `root["sub"]` and
+///       rejects duplicate `"sub"` members.
+///   - D. Verifies at `claim_dec_delim_pos`:
+///     - `dec[claim_dec_delim_pos]` is `b'{'` or `b','`
+///     - canonical path-pinned key matched at `claim_dec_delim_pos + 1`, followed immediately by `:"`
+///     - every byte of `uid = dec[val_start .. val_start + val_len]` satisfies
 ///       `0x21 <= b <= 0x7E`, `b != b'"'`, `b != b'\\'`
 ///     - `dec[val_start + val_len] == b'"'`
 ///     - `dec[val_start + val_len + 1]` is `b','` or `b'}'`
 /// - **Output:** `U8` (`valid_byte`: `0xFF` iff all checks pass, else `0x00`) followed by
 ///   `val_len` `U8` bytes (`uid[0..val_len]`), all routed through `add_id_gate`.
-/// - **Exact AND-gate count:** `31 * slice_b64_len + 8 * key_len + 23 * val_len + 37`.
+///
+/// # Valid-JSON Prerequisite (`[R7-N-L1]`)
+///
+/// `valid_byte == 0xFF` establishes RFC 4648 §5/§3.5 canonical Base64URL decoding, root `{...}`
+/// framing, balanced braces/brackets (`<= 31`), closed strings, no trailing/consecutive commas,
+/// exact canonical claim-path uniqueness, and strict UID byte hygiene. It does **not** verify
+/// full RFC 8259 member/value grammar for arbitrary non-target JSON values; RFC 8259 well-formedness
+/// of the JWT payload is a prerequisite enforced by upstream provider authentication (the provider
+/// validates its signed JWT before returning a 2xx response, and nullifiers are only emitted after
+/// authenticated upstream success).
 pub fn jwt_b64url_claim_extract_circuit(
-    slice_b64_len: usize,
-    prefix_skip: u8,
+    payload_b64_len: usize,
+    claim_dec_delim_pos: usize,
     claim_key: JwtClaimKey,
     val_len: usize,
 ) -> Arc<Circuit> {
     assert!(
-        slice_b64_len >= MIN_SLICE_B64_LEN
-            && slice_b64_len % 4 == 0
-            && slice_b64_len <= MAX_SLICE_B64_LEN,
-        "slice_b64_len ({slice_b64_len}) must be a multiple of 4 in {MIN_SLICE_B64_LEN}..={MAX_SLICE_B64_LEN}"
+        payload_b64_len >= MIN_SLICE_B64_LEN
+            && payload_b64_len <= MAX_JWT_PAYLOAD_B64_LEN
+            && payload_b64_len % 4 != 1,
+        "payload_b64_len ({payload_b64_len}) must be a valid unpadded Base64URL length in {MIN_SLICE_B64_LEN}..={MAX_JWT_PAYLOAD_B64_LEN}"
     );
-    assert!(prefix_skip <= 2, "prefix_skip ({prefix_skip}) must be <= 2");
     assert!(
         (1..=MAX_UID_VAL_LEN).contains(&val_len),
         "val_len ({val_len}) must be in 1..={MAX_UID_VAL_LEN}"
     );
 
     let key = claim_key.key_bytes();
-    let p = prefix_skip as usize;
-    let val_start = p + 1 + key.len();
-    let dec_len = (slice_b64_len / 4) * 3;
+    let p = claim_dec_delim_pos;
+    let spec_key_start = p + 1;
+    let val_start = spec_key_start + key.len();
+    let dec_len = b64url_decoded_len(payload_b64_len)
+        .expect("payload_b64_len % 4 != 1 guarantees valid decoded length");
     assert!(
         dec_len >= val_start + val_len + 2,
-        "decoded capacity ({dec_len}) < required claim bytes ({})",
+        "decoded payload length ({dec_len}) < required claim end ({})",
         val_start + val_len + 2
     );
 
     let mut builder = CircuitBuilder::new();
-    let mut checks = Vec::with_capacity(slice_b64_len + key.len() + val_len + 3);
+    let mut checks = Vec::with_capacity(payload_b64_len + dec_len * 5 + val_len + 16);
     let mut dec: Vec<Byte> = Vec::with_capacity(dec_len);
+    let mut anchor_wire: Option<Wire> = None;
 
-    // Step A & B: Decode Base64URL quads and pack into LSB0 decoded bytes.
-    for _ in 0..(slice_b64_len / 4) {
+    // Step A & B: Decode all Base64URL quads + optional canonical 2/3-char unpadded tail.
+    let full_quads = payload_b64_len / 4;
+    let rem = payload_b64_len % 4;
+    for _ in 0..full_quads {
         let mut s = [[builder.get_const_zero(); 6]; 4];
         for slot in &mut s {
             let ch = read_input_byte(&mut builder);
+            if anchor_wire.is_none() {
+                anchor_wire = Some(ch[0]);
+            }
             let (valid, val6) = decode_b64url_char_circuit(&mut builder, &ch);
             checks.push(valid);
             *slot = val6;
@@ -1122,34 +1588,288 @@ pub fn jwt_b64url_claim_extract_circuit(
         dec.push(d2);
     }
 
-    // Step C.1: Preceding JSON delimiter dec[p] is '{' or ',' (disjoint -> XOR, 14 ANDs).
-    let eq_lbrace = eq_const_byte(&mut builder, &dec[p], b'{');
-    let eq_comma_pre = eq_const_byte(&mut builder, &dec[p], b',');
-    checks.push(builder.add_xor_gate(eq_lbrace, eq_comma_pre));
+    match rem {
+        0 => {}
+        2 => {
+            let c0 = read_input_byte(&mut builder);
+            let c1 = read_input_byte(&mut builder);
+            let (v0, s0) = decode_b64url_char_circuit(&mut builder, &c0);
+            let (v1, s1) = decode_b64url_char_circuit(&mut builder, &c1);
+            checks.push(v0);
+            checks.push(v1);
+            // RFC 4648 §3.5: unused 4 trailing bits s1[0..4] MUST be strictly zero.
+            let tail_inv = vec![
+                builder.add_inv_gate(s1[0]),
+                builder.add_inv_gate(s1[1]),
+                builder.add_inv_gate(s1[2]),
+                builder.add_inv_gate(s1[3]),
+            ];
+            let tail_zero = and_tree(&mut builder, tail_inv);
+            checks.push(tail_zero);
+            let d0: Byte = [s1[4], s1[5], s0[0], s0[1], s0[2], s0[3], s0[4], s0[5]];
+            dec.push(d0);
+        }
+        3 => {
+            let c0 = read_input_byte(&mut builder);
+            let c1 = read_input_byte(&mut builder);
+            let c2 = read_input_byte(&mut builder);
+            let (v0, s0) = decode_b64url_char_circuit(&mut builder, &c0);
+            let (v1, s1) = decode_b64url_char_circuit(&mut builder, &c1);
+            let (v2, s2) = decode_b64url_char_circuit(&mut builder, &c2);
+            checks.push(v0);
+            checks.push(v1);
+            checks.push(v2);
+            // RFC 4648 §3.5: unused 2 trailing bits s2[0..2] MUST be strictly zero.
+            let n0 = builder.add_inv_gate(s2[0]);
+            let n1 = builder.add_inv_gate(s2[1]);
+            checks.push(builder.add_and_gate(n0, n1));
+            let d0: Byte = [s1[4], s1[5], s0[0], s0[1], s0[2], s0[3], s0[4], s0[5]];
+            let d1: Byte = [s2[2], s2[3], s2[4], s2[5], s1[0], s1[1], s1[2], s1[3]];
+            dec.push(d0);
+            dec.push(d1);
+        }
+        _ => unreachable!(),
+    }
+    debug_assert_eq!(dec.len(), dec_len);
+    let anchor = anchor_wire.expect("payload_b64_len >= 15 always reads at least one input byte");
 
-    // Step C.2: Exact claim key bytes dec[p + 1 .. p + 1 + key.len()].
-    for (j, &kb) in key.iter().enumerate() {
-        checks.push(eq_const_byte(&mut builder, &dec[p + 1 + j], kb));
+    // Step C: Build per-byte shared nibble matchers & run single-pass JSON structural FSM.
+    let mut matchers: Vec<ByteNibbleMatcher> = dec
+        .iter()
+        .map(|b| ByteNibbleMatcher::new(&mut builder, b))
+        .collect();
+
+    // Enforce root JSON object framing: dec[0] == '{' and dec[dec_len - 1] == '}'.
+    checks.push(matchers[0].eq_ascii(&mut builder, b'{'));
+    checks.push(matchers[dec_len - 1].eq_ascii(&mut builder, b'}'));
+
+    let const_zero = builder.get_const_zero();
+    let mut in_string = const_zero;
+    let mut escaped = const_zero;
+    let mut brace_depth = [const_zero; 5];
+    let mut bracket_depth = [const_zero; 5];
+    let mut expect_key_d1 = const_zero;
+    let mut expect_key_d2 = const_zero;
+    let mut after_comma = const_zero;
+    let mut auth_wait_colon = const_zero;
+    let mut auth_wait_lbrace = const_zero;
+    let mut in_openai_auth_obj = const_zero;
+    let mut openai_auth_key_seen = const_zero;
+    let mut claim_key_seen = const_zero;
+    let mut auth_key_closes_at: Vec<Option<Wire>> = vec![None; dec_len];
+    let mut claim_target_matched_at_spec: Option<Wire> = None;
+
+    for i in 0..dec_len {
+        let is_quote = matchers[i].eq_ascii(&mut builder, b'"');
+        let is_backslash = matchers[i].eq_ascii(&mut builder, b'\\');
+        let is_lbrace = matchers[i].eq_ascii(&mut builder, b'{');
+        let is_rbrace = matchers[i].eq_ascii(&mut builder, b'}');
+        let is_lbrack = matchers[i].eq_ascii(&mut builder, b'[');
+        let is_rbrack = matchers[i].eq_ascii(&mut builder, b']');
+        let is_comma = matchers[i].eq_ascii(&mut builder, b',');
+        let is_ws = matchers[i].is_json_ws(&mut builder);
+
+        let outside = builder.add_inv_gate(in_string);
+        let not_escaped = builder.add_inv_gate(escaped);
+        let (brace_eq_0, brace_eq_1, brace_eq_2) = depth_5bit_eq_0_1_2(&mut builder, brace_depth);
+        let brk_eq_0 = depth_5bit_eq_0(&mut builder, bracket_depth);
+        let d1_at_0 = builder.add_and_gate(brace_eq_1, brk_eq_0);
+        let d1_outside = builder.add_and_gate(outside, d1_at_0);
+        let in_str_not_esc = builder.add_and_gate(in_string, not_escaped);
+        let closing_quote = builder.add_and_gate(in_str_not_esc, is_quote);
+
+        // [R7-N-L1] Reject trailing commas (`,}` / `,]`) and consecutive commas (`,,`) outside
+        // strings at all depths (disjoint byte predicates -> XOR = OR at 0 ANDs).
+        let out_comma = builder.add_and_gate(outside, is_comma);
+        let close_or_comma_1 = builder.add_xor_gate(is_rbrace, is_rbrack);
+        let close_or_comma = builder.add_xor_gate(close_or_comma_1, is_comma);
+        let after_comma_out = builder.add_and_gate(after_comma, outside);
+        let bad_trailing_comma = builder.add_and_gate(after_comma_out, close_or_comma);
+        checks.push(builder.add_inv_gate(bad_trailing_comma));
+        let keep_after_comma = builder.add_and_gate(after_comma_out, is_ws);
+        // `out_comma` (`b == ','`) and `keep_after_comma` (`is_ws`) are disjoint -> XOR = OR.
+        let next_after_comma = builder.add_xor_gate(out_comma, keep_after_comma);
+
+        // Reject backslash escapes inside depth-1 object keys (blocks `\uXXXX` / `\/` aliasing).
+        let in_d1_key = builder.add_and_gate(in_string, expect_key_d1);
+        let bad_d1_esc = builder.add_and_gate(in_d1_key, is_backslash);
+        checks.push(builder.add_inv_gate(bad_d1_esc));
+
+        let d1_expect = builder.add_and_gate(d1_outside, expect_key_d1);
+        let d1_key_open = builder.add_and_gate(d1_expect, is_quote);
+
+        match claim_key {
+            JwtClaimKey::Sub => {
+                if i + 1 + SUB_KEY_INNER.len() <= dec_len {
+                    let sub_bytes_ok = eq_ascii_slice(
+                        &mut builder,
+                        &mut matchers[i + 1..i + 1 + SUB_KEY_INNER.len()],
+                        SUB_KEY_INNER,
+                    );
+                    let hit = builder.add_and_gate(d1_key_open, sub_bytes_ok);
+                    let dup = builder.add_and_gate(claim_key_seen, hit);
+                    checks.push(builder.add_inv_gate(dup));
+                    claim_key_seen = or_gate(&mut builder, claim_key_seen, hit);
+                    if i == spec_key_start {
+                        claim_target_matched_at_spec = Some(hit);
+                    }
+                }
+            }
+            JwtClaimKey::ChatgptUserId => {
+                if i + 1 + OPENAI_AUTH_KEY_INNER.len() <= dec_len {
+                    let auth_bytes_ok = eq_ascii_slice(
+                        &mut builder,
+                        &mut matchers[i + 1..i + 1 + OPENAI_AUTH_KEY_INNER.len()],
+                        OPENAI_AUTH_KEY_INNER,
+                    );
+                    let auth_hit = builder.add_and_gate(d1_key_open, auth_bytes_ok);
+                    let dup_auth = builder.add_and_gate(openai_auth_key_seen, auth_hit);
+                    checks.push(builder.add_inv_gate(dup_auth));
+                    openai_auth_key_seen = or_gate(&mut builder, openai_auth_key_seen, auth_hit);
+                    auth_key_closes_at[i + OPENAI_AUTH_KEY_INNER.len()] = Some(auth_hit);
+                }
+
+                let d2_at_0 = builder.add_and_gate(brace_eq_2, brk_eq_0);
+                let d2_in_auth = builder.add_and_gate(d2_at_0, in_openai_auth_obj);
+                let d2_outside = builder.add_and_gate(outside, d2_in_auth);
+
+                // Reject backslash escapes inside direct keys of `"https://api.openai.com/auth"`.
+                let in_d2_key = builder.add_and_gate(in_string, expect_key_d2);
+                let bad_d2_esc = builder.add_and_gate(in_d2_key, is_backslash);
+                checks.push(builder.add_inv_gate(bad_d2_esc));
+
+                let d2_expect = builder.add_and_gate(d2_outside, expect_key_d2);
+                let d2_key_open = builder.add_and_gate(d2_expect, is_quote);
+                if i + 1 + CHATGPT_USER_ID_KEY_INNER.len() <= dec_len {
+                    let uid_key_bytes_ok = eq_ascii_slice(
+                        &mut builder,
+                        &mut matchers[i + 1..i + 1 + CHATGPT_USER_ID_KEY_INNER.len()],
+                        CHATGPT_USER_ID_KEY_INNER,
+                    );
+                    let hit = builder.add_and_gate(d2_key_open, uid_key_bytes_ok);
+                    let dup = builder.add_and_gate(claim_key_seen, hit);
+                    checks.push(builder.add_inv_gate(dup));
+                    claim_key_seen = or_gate(&mut builder, claim_key_seen, hit);
+                    if i == spec_key_start {
+                        claim_target_matched_at_spec = Some(hit);
+                    }
+                }
+
+                // Update `"https://api.openai.com/auth": { ... }` tracking state.
+                let is_colon = matchers[i].eq_ascii(&mut builder, b':');
+                let auth_closes_now = auth_key_closes_at[i].unwrap_or(const_zero);
+                let auth_colon_keep = builder.add_and_gate(auth_wait_colon, is_ws);
+                let next_auth_wait_colon = builder.add_xor_gate(auth_closes_now, auth_colon_keep);
+
+                let auth_got_colon = builder.add_and_gate(auth_wait_colon, is_colon);
+                let auth_lbrace_keep = builder.add_and_gate(auth_wait_lbrace, is_ws);
+                let next_auth_wait_lbrace = builder.add_xor_gate(auth_got_colon, auth_lbrace_keep);
+
+                let auth_enter = builder.add_and_gate(auth_wait_lbrace, is_lbrace);
+                let auth_exit = builder.add_and_gate(d2_outside, is_rbrace);
+                let not_auth_exit = builder.add_inv_gate(auth_exit);
+                let auth_stay = builder.add_and_gate(in_openai_auth_obj, not_auth_exit);
+                let next_in_openai_auth_obj = builder.add_xor_gate(auth_enter, auth_stay);
+
+                let d2_comma = builder.add_and_gate(d2_outside, is_comma);
+                let d2_set = builder.add_xor_gate(auth_enter, d2_comma);
+                let d2_key_close = builder.add_and_gate(closing_quote, d2_in_auth);
+                // `d2_key_close` (`in_string == 1`) and `auth_exit` (`outside == 1`) are disjoint.
+                let d2_clear = builder.add_xor_gate(d2_key_close, auth_exit);
+                let not_d2_clear = builder.add_inv_gate(d2_clear);
+                let d2_keep = builder.add_and_gate(expect_key_d2, not_d2_clear);
+                let next_expect_key_d2 = or_gate(&mut builder, d2_set, d2_keep);
+
+                auth_wait_colon = next_auth_wait_colon;
+                auth_wait_lbrace = next_auth_wait_lbrace;
+                in_openai_auth_obj = next_in_openai_auth_obj;
+                expect_key_d2 = next_expect_key_d2;
+            }
+        }
+
+        // Core string/escape and brace/bracket nesting transitions.
+        let unescaped_quote = builder.add_and_gate(is_quote, not_escaped);
+        let next_in_string = builder.add_xor_gate(in_string, unescaped_quote);
+        let next_escaped = builder.add_and_gate(in_str_not_esc, is_backslash);
+
+        let inc_brace = builder.add_and_gate(outside, is_lbrace);
+        let dec_brace = builder.add_and_gate(outside, is_rbrace);
+        let (next_brace_depth, brace_err) =
+            step_depth_5bit(&mut builder, brace_depth, inc_brace, dec_brace);
+        checks.push(builder.add_inv_gate(brace_err));
+
+        let inc_brk = builder.add_and_gate(outside, is_lbrack);
+        let dec_brk = builder.add_and_gate(outside, is_rbrack);
+        let (next_bracket_depth, brk_err) =
+            step_depth_5bit(&mut builder, bracket_depth, inc_brk, dec_brk);
+        checks.push(builder.add_inv_gate(brk_err));
+
+        // Root object must remain open for all bytes < dec_len - 1 and close cleanly at dec_len - 1.
+        let next_brace_eq_0 = depth_5bit_eq_0(&mut builder, next_brace_depth);
+        if i + 1 < dec_len {
+            checks.push(builder.add_inv_gate(next_brace_eq_0));
+        } else {
+            let next_brk_eq_0 = depth_5bit_eq_0(&mut builder, next_bracket_depth);
+            checks.push(next_brace_eq_0);
+            checks.push(next_brk_eq_0);
+            checks.push(builder.add_inv_gate(next_in_string));
+            checks.push(builder.add_inv_gate(next_escaped));
+        }
+
+        let out_b0 = builder.add_and_gate(outside, brace_eq_0);
+        let brk0_lb = builder.add_and_gate(brk_eq_0, is_lbrace);
+        let root_open = builder.add_and_gate(out_b0, brk0_lb);
+        let d1_comma = builder.add_and_gate(d1_outside, is_comma);
+        let d1_set = builder.add_xor_gate(root_open, d1_comma);
+        let d1_clear = builder.add_and_gate(closing_quote, d1_at_0);
+        let not_d1_clear = builder.add_inv_gate(d1_clear);
+        let d1_keep = builder.add_and_gate(expect_key_d1, not_d1_clear);
+        let next_expect_key_d1 = or_gate(&mut builder, d1_set, d1_keep);
+
+        in_string = next_in_string;
+        escaped = next_escaped;
+        brace_depth = next_brace_depth;
+        bracket_depth = next_bracket_depth;
+        expect_key_d1 = next_expect_key_d1;
+        after_comma = next_after_comma;
     }
 
-    // Step C.3: Every UID byte is strict printable non-quote non-backslash ASCII.
+    // Step D.1: Preceding JSON delimiter dec[p] is '{' or ',' (disjoint -> XOR).
+    let eq_lbrace = matchers[p].eq_ascii(&mut builder, b'{');
+    let eq_comma_pre = matchers[p].eq_ascii(&mut builder, b',');
+    checks.push(builder.add_xor_gate(eq_lbrace, eq_comma_pre));
+
+    // Step D.2: Claim key MUST have matched at exact canonical JSON path at `spec_key_start`
+    // (uniqueness across the entire payload is already enforced above by `dup` / `dup_auth`).
+    let target_hit = claim_target_matched_at_spec.unwrap_or(const_zero);
+    checks.push(target_hit);
+
+    // Step D.3: Exact `:"` immediately after the closing quote of the claim key.
+    checks.push(matchers[val_start - 2].eq_ascii(&mut builder, b':'));
+    checks.push(matchers[val_start - 1].eq_ascii(&mut builder, b'"'));
+
+    // Step D.4: Every UID byte is strict printable non-quote non-backslash ASCII.
     for k in 0..val_len {
         checks.push(is_valid_uid_byte_circuit(&mut builder, &dec[val_start + k]));
     }
 
-    // Step C.4: Closing quote '"' at dec[val_start + val_len].
-    checks.push(eq_const_byte(&mut builder, &dec[val_start + val_len], b'"'));
+    // Step D.5: Closing quote '"' at dec[val_start + val_len].
+    checks.push(matchers[val_start + val_len].eq_ascii(&mut builder, b'"'));
 
-    // Step C.5: Trailing JSON delimiter dec[val_start + val_len + 1] is ',' or '}' (14 ANDs).
-    let eq_comma_post = eq_const_byte(&mut builder, &dec[val_start + val_len + 1], b',');
-    let eq_rbrace = eq_const_byte(&mut builder, &dec[val_start + val_len + 1], b'}');
+    // Step D.6: Trailing JSON delimiter dec[val_start + val_len + 1] is ',' or '}'.
+    let eq_comma_post = matchers[val_start + val_len + 1].eq_ascii(&mut builder, b',');
+    let eq_rbrace = matchers[val_start + val_len + 1].eq_ascii(&mut builder, b'}');
     checks.push(builder.add_xor_gate(eq_comma_post, eq_rbrace));
 
     // Emit valid_byte (U8) followed by uid[0..val_len] (val_len U8 bytes).
-    let all_ok = and_tree(&mut builder, checks);
+    let all_ok_raw = and_tree(&mut builder, checks);
+    let all_ok = materialize_nonconst_wire(&mut builder, all_ok_raw, anchor);
     emit_valid_byte(&mut builder, all_ok);
     for k in 0..val_len {
-        emit_output_byte(&mut builder, &dec[val_start + k]);
+        let uid_byte: Byte = from_fn(|bit| {
+            materialize_nonconst_wire(&mut builder, dec[val_start + k][bit], anchor)
+        });
+        emit_output_byte(&mut builder, &uid_byte);
     }
 
     Arc::new(
@@ -1242,11 +1962,13 @@ pub fn queue_qs2_jwt_nullifier(
         .get(auth_off..auth_off + span_len)
         .ok_or_else(|| anyhow!("queue_qs2_jwt_nullifier: jwt_full slice out of bounds"))?;
 
-    let b64_start = auth_off + spec.dot1_rel + 1 + spec.claim_b64_rel;
-    let b64_end = b64_start + spec.slice_b64_len;
-    let b64_slice: Vector<U8> = secret_ref
-        .get(b64_start..b64_end)
-        .ok_or_else(|| anyhow!("queue_qs2_jwt_nullifier: b64_slice out of bounds"))?;
+    let payload_b64_start = auth_off + spec.dot1_rel + 1;
+    let payload_b64_end = auth_off + spec.dot2_rel;
+    let payload_b64_len = payload_b64_end - payload_b64_start;
+    let payload_b64: Vector<U8> = secret_ref
+        .get(payload_b64_start..payload_b64_end)
+        .ok_or_else(|| anyhow!("queue_qs2_jwt_nullifier: payload_b64 slice out of bounds"))?;
+    let claim_dec_delim_pos = (spec.claim_b64_rel / 4) * 3 + (spec.prefix_skip as usize);
 
     // 1. Full-span JWT structural proof on jwt[0..span_len]:
     //    strictly `<b64url>.<b64url>.<b64url>` with `.` ONLY at `dot1_rel` and `dot2_rel`.
@@ -1254,14 +1976,16 @@ pub fn queue_qs2_jwt_nullifier(
     let dot_ok_ref: U8 = vm.call(Call::builder(dot_circ).arg(jwt_full).build()?)?;
     let dot_ok = vm.decode(dot_ok_ref)?;
 
-    // 2. Base64URL decode + JSON anti-Sybil structural checks + private UID extraction.
+    // 2. Full-payload Base64URL decode (incl. 2/3-char unpadded tail) + canonical JSON path-pinning
+    //    & duplicate-key rejection FSM + private UID extraction.
     let extract_circ = jwt_b64url_claim_extract_circuit(
-        spec.slice_b64_len,
-        spec.prefix_skip,
+        payload_b64_len,
+        claim_dec_delim_pos,
         spec.claim_key,
         spec.val_len,
     );
-    let extract_out: Vector<U8> = vm.call(Call::builder(extract_circ).arg(b64_slice).build()?)?;
+    let extract_out: Vector<U8> =
+        vm.call(Call::builder(extract_circ).arg(payload_b64).build()?)?;
     let (claim_ok_slice, uid_slice) = extract_out.to_raw().split_at(8);
     let claim_ok_ref = <U8 as FromRaw<Binary>>::from_raw(claim_ok_slice);
     let uid_ref = <Vector<U8> as FromRaw<Binary>>::from_raw(uid_slice);
@@ -1338,6 +2062,26 @@ pub fn compute_ram_nullifier_sha384(
     hex::encode(mac.finalize().into_bytes())
 }
 
+/// Computes the 96-char lowercase hex Verifier-internal per-account quota key for server-enforced
+/// org/project IDs (`anthropic-organization-id`, `openai-organization`, `cloudaicompanionProject`):
+/// `HMAC-SHA384(k_epoch, "noldor/account-quota/v1\0" || host.to_ascii_lowercase() || "\0" || account_id)`.
+///
+/// Strictly internal to Verifier quota accounting in [`TaskNullifierRegistry`] — NEVER emitted in
+/// receipts, preserving 100% cross-task receipt unlinkability.
+pub fn compute_ram_account_quota_key_sha384(
+    k_epoch: &[u8; 32],
+    host: &str,
+    account_id: &str,
+) -> String {
+    let host_lower = host.to_ascii_lowercase();
+    let mut mac = HmacSha384::new_from_slice(k_epoch).expect("HMAC-SHA384 accepts any key");
+    mac.update(RAM_ACCOUNT_QUOTA_DOMAIN);
+    mac.update(host_lower.as_bytes());
+    mac.update(&[0u8]);
+    mac.update(account_id.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
 /// Finalizes the 96-char lowercase hex Verifier account nullifier from the QS-2 `qs2_hash`:
 /// `HMAC-SHA384(k_epoch, "noldor/nullifier-qs2/v1\0" || host.to_ascii_lowercase() || "\0" || task_id || "\0" || qs2_hash)`.
 pub fn finalize_qs2_nullifier_sha384(
@@ -1374,89 +2118,953 @@ pub fn compute_native_qs2_nullifier_hash(nullifier_salt: &[u8; 32], uid: &[u8]) 
 
 /// Cloud-agnostic persistence interface for per-task anti-Sybil account nullifiers.
 ///
-/// Implementations store ONLY `(task_id, account_nullifier_sha384)` hashes—never prompts,
+/// Implementations store ONLY `(task_id, account_nullifier_sha384)` hashes (plus optional
+/// Verifier-internal cross-task quota counters keyed by `account_quota_key`)—never prompts,
 /// credentials, or user PII—allowing drop-in local JSON, SQLite, Postgres, or Redis backends.
 pub trait NullifierStore: Send + Sync {
     /// Atomically checks whether `(task_id, account_nullifier_sha384)` has already been attested
     /// and records it if unseen. Returns `Ok(true)` if newly inserted, `Ok(false)` if duplicate.
-    fn check_and_record(&self, task_id: &str, account_nullifier_sha384: &str) -> Result<bool>;
+    ///
+    /// When `account_quota_key` is `Some(key)`, enforces the per-account task cap keyed by `key`
+    /// (a Verifier-internal HMAC key never emitted in receipts). When `None`, skips per-account
+    /// quota map accounting to avoid wasting RAM on task-scoped unlinkable nullifiers (e.g. QS-2).
+    fn check_and_record(
+        &self,
+        task_id: &str,
+        account_nullifier_sha384: &str,
+        account_quota_key: Option<&str>,
+    ) -> Result<bool>;
 
     /// Checks whether `(task_id, account_nullifier_sha384)` is already present without inserting.
     fn contains(&self, task_id: &str, account_nullifier_sha384: &str) -> Result<bool>;
 
-    /// Read-only pre-flight check verifying whether inserting `(task_id, account_nullifier_sha384)`
-    /// fits within global and per-account capacity limits without mutating state.
+    /// Read-only membership-independent capacity check verifying whether inserting a new entry
+    /// for `(task_id, account_nullifier_sha384)` fits within capacity limits without mutating state
+    /// or probing whether `(task_id, account_nullifier_sha384)` is already present.
     fn check_capacity_for_new_entry(
         &self,
         _task_id: &str,
         _account_nullifier_sha384: &str,
+        _account_quota_key: Option<&str>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Strictly membership- and account-independent pre-authentication capacity check verifying
+    /// only global task-count, total-entry, and serialized byte-size headroom for `task_id`
+    /// without inspecting candidate nullifiers or per-account quota keys.
+    fn check_capacity_pre_auth(&self, _task_id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// Validates that any persisted/declared `(signing_key_fingerprint_sha384, epoch)` identity
+    /// binding on this store matches the verifier's active signing key fingerprint and epoch.
+    fn verify_binding(
+        &self,
+        _signing_key_fingerprint_sha384: &str,
+        _epoch: &str,
     ) -> Result<()> {
         Ok(())
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct RegistryState {
     entries: BTreeMap<String, BTreeSet<String>>,
     total_entries: usize,
-    account_task_counts: BTreeMap<String, usize>,
+    account_quota_counts: BTreeMap<String, usize>,
+    serialized_bytes: usize,
+}
+
+impl Default for RegistryState {
+    fn default() -> Self {
+        let entries = BTreeMap::new();
+        let account_quota_counts = BTreeMap::new();
+        let serialized_bytes =
+            compute_serialized_registry_bytes(&entries, &account_quota_counts, None, None);
+        Self {
+            entries,
+            total_entries: 0,
+            account_quota_counts,
+            serialized_bytes,
+        }
+    }
+}
+
+/// Persisted on-disk schema for [`TaskNullifierRegistry`] supporting optional Verifier-internal
+/// per-account quota counts and optional Verifier key/epoch identity binding while remaining
+/// backward-compatible with legacy flat JSON maps and earlier V2 files.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(not(unix), allow(dead_code))]
+struct TaskNullifierDbFile {
+    entries: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    account_quota_counts: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signing_key_fingerprint_sha384: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    epoch: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TaskNullifierDbFileRef<'a> {
+    entries: &'a BTreeMap<String, BTreeSet<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    account_quota_counts: &'a BTreeMap<String, usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signing_key_fingerprint_sha384: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    epoch: Option<&'a str>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+#[cfg_attr(not(unix), allow(dead_code))]
+enum TaskNullifierDbOnDisk {
+    V2(TaskNullifierDbFile),
+    Legacy(BTreeMap<String, BTreeSet<String>>),
+}
+
+/// Outcome of an atomic registry persistence attempt, distinguishing pre-rename failures (where
+/// in-memory state can safely roll back) from post-rename directory-fsync failures (where the new
+/// entry is already visible on disk and MUST NOT be rolled back in memory).
+#[cfg_attr(not(unix), allow(dead_code))]
+enum PersistOutcome {
+    Persisted,
+    PreRenameFailure(anyhow::Error),
+    IndeterminatePostRename(anyhow::Error),
+}
+
+/// [R11-NS-H1/H2/M4] Fails closed with [`std::io::ErrorKind::Unsupported`] on non-Unix platforms
+/// where owner-only ACLs, hard-link checks, non-delete-sharing locks, and durable atomic directory
+/// replacement are not implemented (in-memory [`TaskNullifierRegistry::new_in_memory`] remains
+/// portable across all platforms).
+#[cfg_attr(unix, allow(dead_code))]
+fn unsupported_non_unix_registry_err(path: &Path, op: &str) -> anyhow::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "refusing to {op} persistent TaskNullifierRegistry at {} on non-Unix platform \
+             without Unix owner-only ACLs, hard-link checks, non-delete-sharing locks, and durable atomic commit",
+            path.display()
+        ),
+    )
+    .into()
+}
+
+fn serialize_registry_payload(
+    entries: &BTreeMap<String, BTreeSet<String>>,
+    account_quota_counts: &BTreeMap<String, usize>,
+    signing_key_fingerprint_sha384: Option<&str>,
+    epoch: Option<&str>,
+) -> Result<Vec<u8>> {
+    let payload = TaskNullifierDbFileRef {
+        entries,
+        account_quota_counts,
+        signing_key_fingerprint_sha384,
+        epoch,
+    };
+    let mut bytes = serde_json::to_vec(&payload).context("serialize TaskNullifierRegistry JSON")?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn compute_serialized_registry_bytes(
+    entries: &BTreeMap<String, BTreeSet<String>>,
+    account_quota_counts: &BTreeMap<String, usize>,
+    signing_key_fingerprint_sha384: Option<&str>,
+    epoch: Option<&str>,
+) -> usize {
+    serialize_registry_payload(
+        entries,
+        account_quota_counts,
+        signing_key_fingerprint_sha384,
+        epoch,
+    )
+    .map(|b| b.len())
+    .unwrap_or(usize::MAX)
+}
+
+#[inline]
+fn json_encoded_str_len(s: &str) -> usize {
+    serde_json::to_string(s)
+        .expect("string JSON serialization")
+        .len()
+}
+
+#[inline]
+fn decimal_usize_len(mut n: usize) -> usize {
+    if n == 0 {
+        return 1;
+    }
+    let mut digits = 0usize;
+    while n > 0 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+/// Computes the exact compact JSON serialized byte delta of inserting an unseen
+/// `(task_id, nullifier_sha384, account_quota_key)` into `state`.
+fn exact_candidate_serialized_byte_delta(
+    state: &RegistryState,
+    task_id: &str,
+    nullifier_sha384: &str,
+    account_quota_key: Option<&str>,
+) -> usize {
+    let mut delta = 0usize;
+    let nul_json_len = json_encoded_str_len(nullifier_sha384);
+    if let Some(existing) = state.entries.get(task_id) {
+        if existing.is_empty() {
+            // Defensive: an empty task array has no preceding element, so no comma is emitted.
+            delta = delta.saturating_add(nul_json_len);
+        } else {
+            // Existing non-empty task_id array: adds `,` + `"nullifier"`
+            delta = delta.saturating_add(1).saturating_add(nul_json_len);
+        }
+    } else {
+        // New task_id key: optional `,` (if map non-empty) + `"task_id":[` + `"nullifier"` + `]`
+        if !state.entries.is_empty() {
+            delta = delta.saturating_add(1);
+        }
+        delta = delta
+            .saturating_add(json_encoded_str_len(task_id))
+            .saturating_add(nul_json_len)
+            .saturating_add(3);
+    }
+
+    if let Some(qkey) = account_quota_key {
+        let qkey_json_len = json_encoded_str_len(qkey);
+        if state.account_quota_counts.is_empty() {
+            // Previously omitted by skip_serializing_if; adds `,"account_quota_counts":{` (25 B) + `"qkey":1` + `}`
+            delta = delta.saturating_add(28).saturating_add(qkey_json_len);
+        } else if let Some(&old_cnt) = state.account_quota_counts.get(qkey) {
+            let new_cnt = old_cnt.saturating_add(1);
+            delta = delta.saturating_add(
+                decimal_usize_len(new_cnt).saturating_sub(decimal_usize_len(old_cnt)),
+            );
+        } else {
+            // New quota key in non-empty map: `,` + `"qkey":1`
+            delta = delta.saturating_add(3).saturating_add(qkey_json_len);
+        }
+    }
+
+    delta
 }
 
 /// Computes the sidecar lock file path (`<db>.lock`) paired with a persistent registry file.
-#[cfg(unix)]
+#[cfg_attr(not(unix), allow(dead_code))]
 fn sidecar_lock_path(db_path: &Path) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
     os.push(".lock");
     PathBuf::from(os)
 }
 
-/// Acquires an exclusive non-blocking `flock(LOCK_EX | LOCK_NB)` on `<db>.lock`
-/// (`O_CREAT | O_RDWR | O_NOFOLLOW`, `0o600`), failing closed if another process holds the lock.
 #[cfg(unix)]
-fn acquire_registry_flock(db_path: &Path) -> Result<fs::File> {
-    use std::os::fd::AsRawFd as _;
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+fn os_str_to_cstring(s: &std::ffi::OsStr, label: &str) -> Result<CString> {
+    use std::os::unix::ffi::OsStrExt as _;
+    CString::new(s.as_bytes()).map_err(|_| anyhow!("TaskNullifierRegistry: {label} contains NUL byte"))
+}
 
-    let lock_path = sidecar_lock_path(db_path);
-    match fs::symlink_metadata(&lock_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!(
-                    "TaskNullifierRegistry: refusing to open lock symlink at {}",
-                    lock_path.display()
-                );
-            }
-            if !meta.file_type().is_file() {
-                bail!(
-                    "TaskNullifierRegistry: lock path is not a regular file: {}",
-                    lock_path.display()
-                );
-            }
+#[cfg(all(test, unix))]
+static REGISTRY_DIR_CREATE_PARENT_FSYNCS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(test, unix))]
+#[derive(Default)]
+struct TestDirFsyncHook {
+    fail_on_path: Option<PathBuf>,
+    synced_paths: Vec<PathBuf>,
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static TEST_DIR_FSYNC_HOOK: std::cell::RefCell<TestDirFsyncHook> =
+        std::cell::RefCell::new(TestDirFsyncHook::default());
+}
+
+#[cfg(unix)]
+const MAX_ANCESTOR_SYMLINKS: usize = 40;
+
+#[cfg(unix)]
+fn verify_dir_fd_metadata(
+    dir_file: &fs::File,
+    display_path: &Path,
+    euid: libc::uid_t,
+    is_final: bool,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let meta = dir_file.metadata().with_context(|| {
+        format!(
+            "fstat {} {} for TaskNullifierRegistry",
+            if is_final {
+                "parent directory"
+            } else {
+                "ancestor directory"
+            },
+            display_path.display()
+        )
+    })?;
+    if !meta.file_type().is_dir() {
+        bail!(
+            "TaskNullifierRegistry: {} path {} is not a directory",
+            if is_final { "parent" } else { "ancestor" },
+            display_path.display()
+        );
+    }
+    if meta.uid() != euid && meta.uid() != 0 {
+        bail!(
+            "TaskNullifierRegistry: {} directory {} is owned by uid {} (expected euid {euid} or root)",
+            if is_final { "parent" } else { "ancestor" },
+            display_path.display(),
+            meta.uid()
+        );
+    }
+    let mode = meta.mode() & 0o7777;
+    if is_final {
+        // [R6-N-H2] Immediate parent directory of the DB MUST strictly satisfy `mode & 0o022 == 0`
+        // (even sticky `/tmp` is rejected directly so no other user can pre-create `<db>.lock`).
+        if (mode & 0o022) != 0 {
+            bail!(
+                "TaskNullifierRegistry: parent directory {} has group/world-writable mode {:04o} \
+                 (must satisfy mode & 0o022 == 0 to protect the exclusive flock sidecar; use a private 0o700 directory)",
+                display_path.display(),
+                mode
+            );
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
+    } else if (mode & 0o022) != 0 && (mode & 0o1000) == 0 {
+        // [R7-N-M3] Any strict ancestor above `parent` that is group/world-writable WITHOUT the
+        // sticky bit (`0o1000`) allows another user to rename/replace `parent` and split the lock.
+        bail!(
+            "TaskNullifierRegistry: ancestor directory {} has group/world-writable non-sticky mode {:04o} \
+             (must satisfy mode & 0o022 == 0 or have sticky bit 0o1000 set to prevent parent directory replacement)",
+            display_path.display(),
+            mode
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn fsync_dir_fd(dir_fd: std::os::fd::RawFd, display_path: &Path, purpose: &str) -> Result<()> {
+    #[cfg(test)]
+    {
+        let should_fail = TEST_DIR_FSYNC_HOOK.with(|hook| {
+            let mut h = hook.borrow_mut();
+            h.synced_paths.push(display_path.to_path_buf());
+            h.fail_on_path
+                .as_deref()
+                .is_some_and(|p| p == display_path)
+        });
+        if should_fail {
+            bail!(
+                "injected fsync failure for {purpose} {} in TaskNullifierRegistry",
+                display_path.display()
+            );
+        }
+    }
+    // SAFETY: `dir_fd` is a valid open directory file descriptor.
+    let rc = unsafe { libc::fsync(dir_fd) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(err).with_context(|| {
+            format!(
+                "fsync {purpose} {} for TaskNullifierRegistry",
+                display_path.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn readlinkat_os_string(
+    dir_fd: std::os::fd::RawFd,
+    name: &CString,
+    display_path: &Path,
+) -> Result<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let mut cap: usize = 256;
+    loop {
+        let mut buf = vec![0u8; cap];
+        // SAFETY: `dir_fd` is a valid open directory fd, `name` is NUL-terminated, and `buf` has
+        // `cap` writable bytes.
+        let n = unsafe {
+            libc::readlinkat(
+                dir_fd,
+                name.as_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
             return Err(err).with_context(|| {
                 format!(
-                    "stat TaskNullifierRegistry lock file at {}",
-                    lock_path.display()
+                    "readlinkat ancestor symlink {} for TaskNullifierRegistry",
+                    display_path.display()
                 )
             });
         }
+        let n = n as usize;
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(std::ffi::OsString::from_vec(buf));
+        }
+        if cap >= 65_536 {
+            bail!(
+                "TaskNullifierRegistry: ancestor symlink target at {} exceeds 64 KiB",
+                display_path.display()
+            );
+        }
+        cap *= 2;
+    }
+}
+
+#[cfg(unix)]
+enum UnixWalkComp {
+    Parent,
+    Normal(std::ffi::OsString),
+}
+
+#[cfg(unix)]
+fn push_path_comps_back(path: &Path, queue: &mut VecDeque<UnixWalkComp>) {
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => queue.push_back(UnixWalkComp::Parent),
+            std::path::Component::Normal(seg) => {
+                queue.push_back(UnixWalkComp::Normal(seg.to_os_string()));
+            }
+            std::path::Component::Prefix(_) => {}
+        }
+    }
+}
+
+#[cfg(unix)]
+fn push_path_comps_front(path: &Path, queue: &mut VecDeque<UnixWalkComp>) {
+    let mut comps = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => comps.push(UnixWalkComp::Parent),
+            std::path::Component::Normal(seg) => {
+                comps.push(UnixWalkComp::Normal(seg.to_os_string()));
+            }
+            std::path::Component::Prefix(_) => {}
+        }
+    }
+    for comp in comps.into_iter().rev() {
+        queue.push_front(comp);
+    }
+}
+
+#[cfg(unix)]
+fn open_root_verified_dir_fd(euid: libc::uid_t, is_final: bool) -> Result<fs::File> {
+    use std::os::fd::FromRawFd as _;
+
+    let c_root = CString::new("/").expect("static '/' has no NUL");
+    // SAFETY: `c_root` is a valid NUL-terminated path (`"/"`).
+    let fd = unsafe {
+        libc::open(
+            c_root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(err).context("open root directory '/' for TaskNullifierRegistry");
+    }
+    // SAFETY: `fd` was just returned by `libc::open` and is exclusively owned here.
+    let root_file = unsafe { fs::File::from_raw_fd(fd) };
+    verify_dir_fd_metadata(&root_file, Path::new("/"), euid, is_final)?;
+    Ok(root_file)
+}
+
+/// [R7-N-M3 + R7-N-M4] Walks from `/` down to `parent` component-by-component via
+/// `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`:
+/// - Verifies EVERY strict ancestor above `parent` is owned by `euid` or `root` AND is either
+///   non-group/world-writable (`mode & 0o022 == 0`) or sticky (`mode & 0o1000 != 0`), preventing
+///   another local user from renaming/replacing `parent` and splitting the sidecar `flock`.
+/// - Follows intermediate symlinks (such as macOS `/var -> private/var` and `/tmp -> private/tmp`)
+///   ONLY when owned by `euid` or `root` inside an already-verified trusted directory, and verifies
+///   every ancestor of the resolved target; ALWAYS rejects a symlink as the final `parent` dir.
+/// - When `create_missing` is `true`, creates each missing directory component step-by-step with
+///   `mkdirat(..., 0o700)` and immediately `fsync`s the containing parent directory (plus the new
+///   directory itself after `fchmod(0o700)`) so every newly created directory entry is durable on
+///   disk before returning.
+/// - Verifies the final `parent` directory strictly satisfies `uid == euid || uid == 0` AND
+///   `(mode & 0o022) == 0`.
+#[cfg(unix)]
+fn open_or_create_verified_dir_fd(parent: &Path, create_missing: bool) -> Result<fs::File> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    // SAFETY: `geteuid()` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+
+    let abs_parent = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("determine current working directory for TaskNullifierRegistry")?
+            .join(parent)
+    };
+
+    let mut queue = VecDeque::new();
+    push_path_comps_back(&abs_parent, &mut queue);
+
+    let mut cur_file = open_root_verified_dir_fd(euid, queue.is_empty())?;
+    let mut cur_path = PathBuf::from("/");
+    let mut symlinks_followed: usize = 0;
+
+    while let Some(comp) = queue.pop_front() {
+        let is_final = queue.is_empty();
+        match comp {
+            UnixWalkComp::Parent => {
+                let c_dotdot = CString::new("..").expect("static '..' has no NUL");
+                let next_path = cur_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                // SAFETY: `cur_file` is an open directory fd and `c_dotdot` is NUL-terminated.
+                let fd = unsafe {
+                    libc::openat(
+                        cur_file.as_raw_fd(),
+                        c_dotdot.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    )
+                };
+                if fd < 0 {
+                    let err = std::io::Error::last_os_error();
+                    return Err(err).with_context(|| {
+                        format!(
+                            "openat '..' from {} for TaskNullifierRegistry",
+                            cur_path.display()
+                        )
+                    });
+                }
+                // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
+                let next_file = unsafe { fs::File::from_raw_fd(fd) };
+                verify_dir_fd_metadata(&next_file, &next_path, euid, is_final)?;
+                cur_file = next_file;
+                cur_path = next_path;
+            }
+            UnixWalkComp::Normal(seg) => {
+                let c_name = os_str_to_cstring(&seg, "directory path component")?;
+                let next_path = cur_path.join(&seg);
+                // SAFETY: `cur_file` is a verified open directory fd and `c_name` is NUL-terminated.
+                let fd = unsafe {
+                    libc::openat(
+                        cur_file.as_raw_fd(),
+                        c_name.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if fd >= 0 {
+                    // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
+                    let next_file = unsafe { fs::File::from_raw_fd(fd) };
+                    verify_dir_fd_metadata(&next_file, &next_path, euid, is_final)?;
+                    // [R8-NS-M6] Sync the containing parent directory EVEN on the existing-directory
+                    // branch so a retry after an interrupted or failed parent `fsync` cannot skip
+                    // the durability barrier for components left visible by an earlier attempt.
+                    fsync_dir_fd(
+                        cur_file.as_raw_fd(),
+                        &cur_path,
+                        "containing parent directory for existing component",
+                    )?;
+                    cur_file = next_file;
+                    cur_path = next_path;
+                    continue;
+                }
+
+                let open_err = std::io::Error::last_os_error();
+                let errno = open_err.raw_os_error();
+
+                if errno == Some(libc::ENOENT) {
+                    if !create_missing {
+                        return Err(open_err).with_context(|| {
+                            format!(
+                                "open verified parent directory {} with O_DIRECTORY|O_NOFOLLOW for TaskNullifierRegistry",
+                                next_path.display()
+                            )
+                        });
+                    }
+                    // Step-by-step durable `0o700` directory creation (`[R7-N-M4]`):
+                    // SAFETY: `cur_file` is a verified open directory fd and `c_name` is NUL-terminated.
+                    let mk_rc = unsafe { libc::mkdirat(cur_file.as_raw_fd(), c_name.as_ptr(), 0o700) };
+                    let created_by_us = if mk_rc == 0 {
+                        true
+                    } else {
+                        let mk_err = std::io::Error::last_os_error();
+                        if mk_err.raw_os_error() == Some(libc::EEXIST) {
+                            false
+                        } else {
+                            return Err(mk_err).with_context(|| {
+                                format!(
+                                    "create private 0o700 directory {} for TaskNullifierRegistry",
+                                    next_path.display()
+                                )
+                            });
+                        }
+                    };
+
+                    // [R7-N-M4 + R8-NS-M6] Durability barrier: persist the directory entry in its
+                    // containing parent directory IMMEDIATELY before descending further — even on
+                    // `EEXIST` races where an earlier attempt left the directory visible before
+                    // completing its parent `fsync`.
+                    fsync_dir_fd(
+                        cur_file.as_raw_fd(),
+                        &cur_path,
+                        "containing parent directory after mkdirat",
+                    )?;
+                    #[cfg(test)]
+                    if created_by_us {
+                        REGISTRY_DIR_CREATE_PARENT_FSYNCS.fetch_add(1, Ordering::Relaxed);
+                    }
+
+                    // SAFETY: `cur_file` is a verified open directory fd and `c_name` is NUL-terminated.
+                    let new_fd = unsafe {
+                        libc::openat(
+                            cur_file.as_raw_fd(),
+                            c_name.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if new_fd < 0 {
+                        let err = std::io::Error::last_os_error();
+                        return Err(err).with_context(|| {
+                            format!(
+                                "open newly created parent directory {} with O_DIRECTORY|O_NOFOLLOW for TaskNullifierRegistry",
+                                next_path.display()
+                            )
+                        });
+                    }
+                    // SAFETY: `new_fd` was just returned by `openat` and is exclusively owned here.
+                    let next_file = unsafe { fs::File::from_raw_fd(new_fd) };
+                    if created_by_us {
+                        let meta = next_file.metadata().with_context(|| {
+                            format!(
+                                "fstat newly created directory {} for TaskNullifierRegistry",
+                                next_path.display()
+                            )
+                        })?;
+                        if !meta.file_type().is_dir() || meta.uid() != euid {
+                            bail!(
+                                "TaskNullifierRegistry: newly created directory {} has unexpected type/owner (uid {}, expected euid {euid})",
+                                next_path.display(),
+                                meta.uid()
+                            );
+                        }
+                        // Enforce strict `0o700` on the open fd (clears any inherited setgid bit).
+                        next_file
+                            .set_permissions(fs::Permissions::from_mode(0o700))
+                            .with_context(|| {
+                                format!(
+                                    "fchmod 0700 newly created directory {} for TaskNullifierRegistry",
+                                    next_path.display()
+                                )
+                            })?;
+                        fsync_dir_fd(
+                            next_file.as_raw_fd(),
+                            &next_path,
+                            "newly created directory",
+                        )?;
+                    }
+                    verify_dir_fd_metadata(&next_file, &next_path, euid, is_final)?;
+                    cur_file = next_file;
+                    cur_path = next_path;
+                    continue;
+                }
+
+                // Check whether `openat(..., O_DIRECTORY | O_NOFOLLOW)` failed because this
+                // component is a symlink.
+                if let Some(st) = fstatat_nofollow(cur_file.as_raw_fd(), &c_name)
+                    .with_context(|| {
+                        format!(
+                            "fstatat directory component {} for TaskNullifierRegistry",
+                            next_path.display()
+                        )
+                    })?
+                    && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+                {
+                    if is_final {
+                        bail!(
+                            "TaskNullifierRegistry: refusing to open symlinked parent directory {}",
+                            next_path.display()
+                        );
+                    }
+                    if st.st_uid != euid && st.st_uid != 0 {
+                        bail!(
+                            "TaskNullifierRegistry: ancestor symlink {} is owned by uid {} (expected euid {euid} or root)",
+                            next_path.display(),
+                            st.st_uid
+                        );
+                    }
+                    symlinks_followed += 1;
+                    if symlinks_followed > MAX_ANCESTOR_SYMLINKS {
+                        bail!(
+                            "TaskNullifierRegistry: too many ancestor symlinks while resolving {}",
+                            parent.display()
+                        );
+                    }
+                    let link_target =
+                        readlinkat_os_string(cur_file.as_raw_fd(), &c_name, &next_path)?;
+                    let target_bytes = link_target.as_bytes();
+                    if target_bytes.is_empty() {
+                        bail!(
+                            "TaskNullifierRegistry: ancestor symlink {} has empty target",
+                            next_path.display()
+                        );
+                    }
+                    let target_path = Path::new(&link_target);
+                    push_path_comps_front(target_path, &mut queue);
+                    if target_bytes[0] == b'/' {
+                        cur_file = open_root_verified_dir_fd(euid, queue.is_empty())?;
+                        cur_path = PathBuf::from("/");
+                    }
+                    continue;
+                }
+
+                return Err(open_err).with_context(|| {
+                    format!(
+                        "open verified {} directory {} with O_DIRECTORY|O_NOFOLLOW for TaskNullifierRegistry",
+                        if is_final { "parent" } else { "ancestor" },
+                        next_path.display()
+                    )
+                });
+            }
+        }
     }
 
-    let lock_file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&lock_path)
-        .with_context(|| {
+    // Belt-and-suspenders final parent verification and durability barrier (handles `"/"`,
+    // pre-existing final parent directories, and paths ending in `".."`).
+    verify_dir_fd_metadata(&cur_file, &cur_path, euid, true)?;
+    fsync_dir_fd(
+        cur_file.as_raw_fd(),
+        &cur_path,
+        "final parent directory during initialization",
+    )?;
+    Ok(cur_file)
+}
+
+#[cfg(unix)]
+fn fstatat_nofollow(
+    dir_fd: std::os::fd::RawFd,
+    name: &CString,
+) -> std::io::Result<Option<libc::stat>> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is an open directory fd, `name` is NUL-terminated, `st` is valid writable memory.
+    let rc = unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc == 0 {
+        Ok(Some(st))
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            Ok(None)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn validate_existing_file_stat(st: &libc::stat, label: &str, display_path: &Path) -> Result<()> {
+    let ftype = st.st_mode & libc::S_IFMT;
+    if ftype == libc::S_IFLNK {
+        bail!(
+            "TaskNullifierRegistry: refusing to open {label} symlink at {}",
+            display_path.display()
+        );
+    }
+    if ftype != libc::S_IFREG {
+        bail!(
+            "TaskNullifierRegistry: {label} path is not a regular file: {}",
+            display_path.display()
+        );
+    }
+    // SAFETY: `geteuid()` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    if st.st_uid != euid {
+        bail!(
+            "TaskNullifierRegistry: {label} at {} is owned by uid {} (expected euid {euid})",
+            display_path.display(),
+            st.st_uid
+        );
+    }
+    let mode = st.st_mode & 0o777;
+    if (mode & 0o022) != 0 {
+        bail!(
+            "TaskNullifierRegistry: {label} at {} has group/world-writable mode {:04o} (must satisfy mode & 0o022 == 0)",
+            display_path.display(),
+            mode
+        );
+    }
+    // [R9-NS-M1] Require a single hard link (`st_nlink == 1`) so two hard-linked paths to the
+    // same registry or lock inode can never acquire separate filename-derived locks and split
+    // the database on atomic rename.
+    if st.st_nlink != 1 {
+        bail!(
+            "TaskNullifierRegistry: {label} at {} has hard-link count {} (expected 1; refusing hard-linked inode)",
+            display_path.display(),
+            st.st_nlink
+        );
+    }
+    Ok(())
+}
+
+/// [R10-NS-M1] Retained exclusive Unix sidecar `flock` guard along with its verified `(dev, ino)`
+/// identity and directory-relative lock file name so pre-commit verification can detect if the
+/// live `<db>.lock` pathname was unlinked, hard-linked, or replaced while the registry is open.
+#[cfg(unix)]
+#[derive(Debug)]
+struct HeldRegistryFlock {
+    file: fs::File,
+    lock_name: CString,
+    dev: u64,
+    ino: u64,
+}
+
+/// [R10-NS-M1] Verifies that the held lock file descriptor is still a single-link (`nlink == 1`),
+/// euid-owned, non-group/world-writable regular file AND matches the live `fstatat(dir_fd,
+/// lock_name, AT_SYMLINK_NOFOLLOW)` entry's `(dev, ino)` (and optional expected `(dev, ino)`).
+#[cfg(unix)]
+fn verify_held_registry_flock_at_dirfd(
+    dir_fd: std::os::fd::RawFd,
+    lock_file: &fs::File,
+    lock_name: &CString,
+    expected_dev_ino: Option<(u64, u64)>,
+    db_path: &Path,
+) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let lock_path = sidecar_lock_path(db_path);
+    let fd_meta = lock_file.metadata().with_context(|| {
+        format!(
+            "fstat held TaskNullifierRegistry lock file at {}",
+            lock_path.display()
+        )
+    })?;
+    if !fd_meta.file_type().is_file() {
+        bail!(
+            "TaskNullifierRegistry: held lock file is not a regular file: {}",
+            lock_path.display()
+        );
+    }
+    if fd_meta.nlink() != 1 {
+        bail!(
+            "TaskNullifierRegistry: held lock file at {} has hard-link count {} (expected 1; lock inode was unlinked or hard-linked)",
+            lock_path.display(),
+            fd_meta.nlink()
+        );
+    }
+    // SAFETY: `geteuid()` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    if fd_meta.uid() != euid {
+        bail!(
+            "TaskNullifierRegistry: held lock file at {} is owned by uid {} (expected euid {euid})",
+            lock_path.display(),
+            fd_meta.uid()
+        );
+    }
+    let fd_mode = fd_meta.mode() & 0o777;
+    if (fd_mode & 0o022) != 0 {
+        bail!(
+            "TaskNullifierRegistry: held lock file at {} has group/world-writable mode {:04o}",
+            lock_path.display(),
+            fd_mode
+        );
+    }
+
+    let fd_dev = fd_meta.dev();
+    let fd_ino = fd_meta.ino();
+    if let Some((exp_dev, exp_ino)) = expected_dev_ino
+        && (fd_dev != exp_dev || fd_ino != exp_ino)
+    {
+        bail!(
+            "TaskNullifierRegistry: held lock file at {} changed inode identity (expected ({exp_dev}, {exp_ino}), got ({fd_dev}, {fd_ino}))",
+            lock_path.display()
+        );
+    }
+
+    let Some(path_st) = fstatat_nofollow(dir_fd, lock_name).with_context(|| {
+        format!(
+            "fstatat TaskNullifierRegistry lock file at {}",
+            lock_path.display()
+        )
+    })?
+    else {
+        bail!(
+            "TaskNullifierRegistry: lock file {} was unlinked while lock was held",
+            lock_path.display()
+        );
+    };
+    validate_existing_file_stat(&path_st, "lock file", &lock_path)?;
+
+    let path_dev = path_st.st_dev as u64;
+    let path_ino = path_st.st_ino as u64;
+    if path_dev != fd_dev || path_ino != fd_ino {
+        bail!(
+            "TaskNullifierRegistry: lock file {} was replaced while lock was held \
+             (held inode ({fd_dev}, {fd_ino}) != live sidecar inode ({path_dev}, {path_ino}))",
+            lock_path.display()
+        );
+    }
+
+    Ok((fd_dev, fd_ino))
+}
+
+/// Acquires an exclusive non-blocking `flock(LOCK_EX | LOCK_NB)` on `<db>.lock` anchored to
+/// `dir_fd` (`openat` with `O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC`, `0o600`), failing closed
+/// if another process holds the lock, if the lock file is a symlink / foreign-owned / writable /
+/// hard-linked, or if the lock pathname changed inode before `flock` completed.
+#[cfg(unix)]
+fn acquire_registry_flock_at_dirfd(
+    dir_fd: std::os::fd::RawFd,
+    lock_name: &CString,
+    db_path: &Path,
+) -> Result<HeldRegistryFlock> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let lock_path = sidecar_lock_path(db_path);
+
+    if let Some(st) = fstatat_nofollow(dir_fd, lock_name).with_context(|| {
+        format!(
+            "fstatat TaskNullifierRegistry lock file at {}",
+            lock_path.display()
+        )
+    })? {
+        validate_existing_file_stat(&st, "lock file", &lock_path)?;
+    }
+
+    // SAFETY: `dir_fd` is a verified open directory fd, `lock_name` is NUL-terminated,
+    // and variadic `mode` is promoted to `libc::c_uint`.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            lock_name.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(err).with_context(|| {
             format!(
-                "open TaskNullifierRegistry lock file at {}",
+                "openat TaskNullifierRegistry lock file at {}",
                 lock_path.display()
             )
-        })?;
+        });
+    }
+    // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
+    let lock_file = unsafe { fs::File::from_raw_fd(fd) };
+
     let meta = lock_file.metadata().with_context(|| {
         format!(
             "fstat TaskNullifierRegistry lock file at {}",
@@ -1469,6 +3077,30 @@ fn acquire_registry_flock(db_path: &Path) -> Result<fs::File> {
             lock_path.display()
         );
     }
+    if meta.nlink() != 1 {
+        bail!(
+            "TaskNullifierRegistry: lock file at {} has hard-link count {} (expected 1; refusing hard-linked inode)",
+            lock_path.display(),
+            meta.nlink()
+        );
+    }
+    // SAFETY: `geteuid()` has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        bail!(
+            "TaskNullifierRegistry: lock file at {} is owned by uid {} (expected euid {euid})",
+            lock_path.display(),
+            meta.uid()
+        );
+    }
+    let mode = meta.mode() & 0o777;
+    if (mode & 0o022) != 0 {
+        bail!(
+            "TaskNullifierRegistry: lock file at {} has group/world-writable mode {:04o}",
+            lock_path.display(),
+            mode
+        );
+    }
     lock_file
         .set_permissions(fs::Permissions::from_mode(0o600))
         .with_context(|| {
@@ -1478,10 +3110,16 @@ fn acquire_registry_flock(db_path: &Path) -> Result<fs::File> {
             )
         })?;
 
-    // SAFETY: `lock_file.as_raw_fd()` is a valid open file descriptor held in `TaskNullifierRegistry`.
-    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
+    loop {
+        // SAFETY: `lock_file.as_raw_fd()` is a valid open file descriptor held in `TaskNullifierRegistry`.
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            break;
+        }
         let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
         if err.raw_os_error() == Some(libc::EWOULDBLOCK)
             || err.kind() == std::io::ErrorKind::WouldBlock
         {
@@ -1499,7 +3137,260 @@ fn acquire_registry_flock(db_path: &Path) -> Result<fs::File> {
         });
     }
 
-    Ok(lock_file)
+    // [R10-NS-M1] Recheck `fstat(lock_fd)` (`nlink == 1`) AND compare `(dev, ino)` against the
+    // live `fstatat(dir_fd, lock_name, AT_SYMLINK_NOFOLLOW)` entry AFTER acquiring `flock`.
+    let (dev, ino) =
+        verify_held_registry_flock_at_dirfd(dir_fd, &lock_file, lock_name, None, db_path)?;
+
+    Ok(HeldRegistryFlock {
+        file: lock_file,
+        lock_name: lock_name.clone(),
+        dev,
+        ino,
+    })
+}
+
+/// [R11-NS-H1] Short-lived exclusive `flock(LOCK_EX)` held on a fresh open-file-description of the
+/// verified parent directory inode (`openat(dir_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)`).
+///
+/// Serializes BOTH:
+/// 1. `open_or_create_bound_internal` (acquiring `<db>.lock` + verifying sidecar identity + reading
+///    the DB snapshot), AND
+/// 2. `write_registry_atomic_at_dirfd`'s final `(recheck target + recheck live sidecar nlink==1 &
+///    (dev, ino) + renameat + fsync(dir_fd))`
+/// so no opener can slip between a writer's sidecar-identity check and `renameat` if the sidecar
+/// pathname is replaced externally.
+#[cfg(unix)]
+struct ParentDirFlockGuard {
+    file: fs::File,
+}
+
+#[cfg(unix)]
+impl ParentDirFlockGuard {
+    fn acquire(dir_fd: std::os::fd::RawFd, display_path: &Path) -> Result<Self> {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+        // SAFETY: `dir_fd` is a verified open directory fd and `c"."` is NUL-terminated.
+        let lock_fd = unsafe {
+            libc::openat(
+                dir_fd,
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if lock_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(err).with_context(|| {
+                format!(
+                    "openat parent directory lock fd for TaskNullifierRegistry at {}",
+                    display_path.display()
+                )
+            });
+        }
+        // SAFETY: `lock_fd` was just returned by `openat` and is exclusively owned here.
+        let file = unsafe { fs::File::from_raw_fd(lock_fd) };
+        loop {
+            // SAFETY: `file.as_raw_fd()` is a valid open directory fd owned by `file`.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "acquire exclusive parent-directory flock for TaskNullifierRegistry at {}",
+                    display_path.display()
+                )
+            });
+        }
+        Ok(Self { file })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ParentDirFlockGuard {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd as _;
+        loop {
+            // SAFETY: `self.file.as_raw_fd()` is a valid open directory fd owned by `self`.
+            let rc = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+            if rc == 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+    }
+}
+
+/// [R10-NS-H1] Portable exclusive non-blocking sidecar lock (`std::fs::File::try_lock`) on
+/// `<db>.lock` (unit-tested helper; persistent non-Unix registries fail closed with `Unsupported`).
+#[cfg(test)]
+fn acquire_registry_std_try_lock(db_path: &Path) -> Result<fs::File> {
+    let lock_path = sidecar_lock_path(db_path);
+    match fs::symlink_metadata(&lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "TaskNullifierRegistry: refusing to open lock file symlink at {}",
+                    lock_path.display()
+                );
+            }
+            if !meta.file_type().is_file() {
+                bail!(
+                    "TaskNullifierRegistry: lock file path is not a regular file: {}",
+                    lock_path.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "stat TaskNullifierRegistry lock file at {}",
+                    lock_path.display()
+                )
+            });
+        }
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let lock_file = opts.open(&lock_path).with_context(|| {
+        format!(
+            "open TaskNullifierRegistry lock file at {}",
+            lock_path.display()
+        )
+    })?;
+    let meta = lock_file.metadata().with_context(|| {
+        format!(
+            "stat TaskNullifierRegistry lock file at {}",
+            lock_path.display()
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "TaskNullifierRegistry: lock file is not a regular file: {}",
+            lock_path.display()
+        );
+    }
+
+    match lock_file.try_lock() {
+        Ok(()) => Ok(lock_file),
+        Err(fs::TryLockError::WouldBlock) => {
+            bail!(
+                "TaskNullifierRegistry: lock file {} is already held exclusively by another process (refusing concurrent writers to {})",
+                lock_path.display(),
+                db_path.display()
+            );
+        }
+        Err(fs::TryLockError::Error(err)) => Err(err).with_context(|| {
+            format!(
+                "acquire exclusive lock on TaskNullifierRegistry lock file {}",
+                lock_path.display()
+            )
+        }),
+    }
+}
+
+#[cfg(unix)]
+fn read_bounded_registry_file_at_dirfd(
+    dir_fd: std::os::fd::RawFd,
+    target_name: &CString,
+    display_path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>> {
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    // SAFETY: `dir_fd` is a verified open directory fd and `target_name` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            target_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            bail!(
+                "TaskNullifierRegistry: refusing to open symlink at {}",
+                display_path.display()
+            );
+        }
+        return Err(err).with_context(|| {
+            format!("openat TaskNullifierRegistry at {}", display_path.display())
+        });
+    }
+    // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
+    let file = unsafe { fs::File::from_raw_fd(fd) };
+    let meta = file.metadata().with_context(|| {
+        format!("fstat TaskNullifierRegistry at {}", display_path.display())
+    })?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "TaskNullifierRegistry: path is not a regular file: {}",
+            display_path.display()
+        );
+    }
+    // [R9-NS-M1] Verify the opened registry inode has a single hard link (`st_nlink == 1`).
+    if meta.nlink() != 1 {
+        bail!(
+            "TaskNullifierRegistry: existing DB at {} has hard-link count {} (expected 1; refusing hard-linked inode)",
+            display_path.display(),
+            meta.nlink()
+        );
+    }
+    // SAFETY: `geteuid()` has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        bail!(
+            "TaskNullifierRegistry: existing DB at {} is owned by uid {} (expected euid {euid})",
+            display_path.display(),
+            meta.uid()
+        );
+    }
+    let mode = meta.mode() & 0o777;
+    if (mode & 0o022) != 0 {
+        bail!(
+            "TaskNullifierRegistry: existing DB at {} has group/world-writable mode {:04o} (must satisfy mode & 0o022 == 0)",
+            display_path.display(),
+            mode
+        );
+    }
+    if meta.len() > max_bytes as u64 {
+        bail!(
+            "TaskNullifierRegistry at {} exceeds maximum allowed size ({} > {max_bytes} bytes)",
+            display_path.display(),
+            meta.len()
+        );
+    }
+
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    let mut bytes = Vec::new();
+    limited
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read TaskNullifierRegistry at {}", display_path.display()))?;
+    if bytes.len() > max_bytes {
+        bail!(
+            "TaskNullifierRegistry at {} exceeds maximum allowed size ({max_bytes} bytes)",
+            display_path.display()
+        );
+    }
+    Ok(Some(bytes))
 }
 
 /// Verifier-side persistent uniqueness registry enforcing that no `(task_id, account_nullifier_sha384)`
@@ -1508,10 +3399,20 @@ fn acquire_registry_flock(db_path: &Path) -> Result<fs::File> {
 pub struct TaskNullifierRegistry {
     state: Mutex<RegistryState>,
     path: Option<PathBuf>,
+    signing_key_fingerprint_sha384: Option<String>,
+    epoch: Option<String>,
     max_tasks: usize,
     max_total_entries: usize,
     max_tasks_per_account: usize,
-    _lock_file: Option<fs::File>,
+    max_db_file_bytes: usize,
+    #[cfg(unix)]
+    dir_fd: Option<fs::File>,
+    #[cfg(unix)]
+    target_file_name: Option<CString>,
+    #[cfg(unix)]
+    held_lock: Option<HeldRegistryFlock>,
+    #[cfg(test)]
+    fail_post_rename_sync: bool,
 }
 
 impl Default for TaskNullifierRegistry {
@@ -1526,10 +3427,20 @@ impl TaskNullifierRegistry {
         Self {
             state: Mutex::new(RegistryState::default()),
             path: None,
+            signing_key_fingerprint_sha384: None,
+            epoch: None,
             max_tasks: MAX_NULLIFIER_TASKS,
             max_total_entries: MAX_NULLIFIER_TOTAL_ENTRIES,
             max_tasks_per_account: MAX_NULLIFIER_TASKS_PER_ACCOUNT,
-            _lock_file: None,
+            max_db_file_bytes: MAX_NULLIFIER_DB_FILE_BYTES,
+            #[cfg(unix)]
+            dir_fd: None,
+            #[cfg(unix)]
+            target_file_name: None,
+            #[cfg(unix)]
+            held_lock: None,
+            #[cfg(test)]
+            fail_post_rename_sync: false,
         }
     }
 
@@ -1546,21 +3457,173 @@ impl TaskNullifierRegistry {
         self
     }
 
-    /// Opens an existing JSON registry file at `path`, or atomically creates an empty `0o600`
-    /// registry file if `path` does not yet exist.
+    #[cfg(test)]
+    fn with_max_file_bytes(mut self, max_db_file_bytes: usize) -> Self {
+        self.max_db_file_bytes = max_db_file_bytes;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_fail_post_rename_sync(mut self, fail: bool) -> Self {
+        self.fail_post_rename_sync = fail;
+        self
+    }
+
+    /// Returns the persisted/configured verifier signing key fingerprint bound to this registry, if any.
+    pub fn signing_key_fingerprint_sha384(&self) -> Option<&str> {
+        self.signing_key_fingerprint_sha384.as_deref()
+    }
+
+    /// Returns the persisted/configured nullifier epoch bound to this registry, if any.
+    pub fn epoch(&self) -> Option<&str> {
+        self.epoch.as_deref()
+    }
+
+    /// [R6-N-M11] Validates that this registry's persisted/configured identity binding matches
+    /// the verifier's active `(signing_key_fingerprint_sha384, epoch)` before serving connections.
     ///
-    /// On Unix, acquires an exclusive non-blocking `flock` on `<path>.lock` and holds it for the
-    /// lifetime of the [`TaskNullifierRegistry`] so concurrent verifier processes cannot overwrite
-    /// each other's updates. Rejects symlinks (including dangling symlinks), non-regular files,
-    /// files exceeding [`MAX_NULLIFIER_DB_FILE_BYTES`], and registries exceeding anti-DoS
-    /// global/per-account caps.
+    /// - Rejects empty/whitespace `signing_key_fingerprint_sha384` or `epoch`.
+    /// - If this registry has a bound `signing_key_fingerprint_sha384` or `epoch`, fails closed
+    ///   unless BOTH match the verifier's active serving values.
+    /// - If this is a persistent (disk-backed) registry missing either binding field, fails closed
+    ///   so an unbound persistent database cannot be silently attached to an arbitrary verifier key
+    ///   or epoch (open with [`Self::open_or_create_bound`] or [`Self::migrate_legacy_binding`]).
+    /// - Unbound ephemeral in-memory registries created via [`Self::new_in_memory`] pass cleanly.
+    pub fn verify_binding(
+        &self,
+        signing_key_fingerprint_sha384: &str,
+        epoch: &str,
+    ) -> Result<()> {
+        if signing_key_fingerprint_sha384.trim().is_empty() {
+            bail!("TaskNullifierRegistry::verify_binding: signing_key_fingerprint_sha384 must not be empty");
+        }
+        if epoch.trim().is_empty() {
+            bail!("TaskNullifierRegistry::verify_binding: epoch must not be empty");
+        }
+        if let Some(bound_fp) = self.signing_key_fingerprint_sha384.as_deref()
+            && bound_fp != signing_key_fingerprint_sha384
+        {
+            bail!(
+                "TaskNullifierRegistry binding mismatch: registry is bound to signing_key_fingerprint_sha384={bound_fp:?}, \
+                 but verifier is serving with {signing_key_fingerprint_sha384:?}"
+            );
+        }
+        if let Some(bound_epoch) = self.epoch.as_deref()
+            && bound_epoch != epoch
+        {
+            bail!(
+                "TaskNullifierRegistry binding mismatch: registry is bound to epoch={bound_epoch:?}, \
+                 but verifier is configured with epoch={epoch:?}"
+            );
+        }
+        if let Some(path) = self.path.as_deref()
+            && (self.signing_key_fingerprint_sha384.is_none() || self.epoch.is_none())
+        {
+            bail!(
+                "TaskNullifierRegistry at {} is a persistent registry missing required key/epoch binding \
+                 (signing_key_fingerprint_sha384={:?}, epoch={:?}); open via open_or_create_bound() or migrate_legacy_binding()",
+                path.display(),
+                self.signing_key_fingerprint_sha384,
+                self.epoch
+            );
+        }
+        Ok(())
+    }
+
+    /// Opens an existing JSON registry file at `path`, or atomically creates an empty `0o600`
+    /// registry file if `path` does not yet exist (backward-compatible unbound wrapper around
+    /// [`Self::open_or_create_bound`]).
     pub fn open_or_create(path: &Path) -> Result<Self> {
-        if path.file_name().is_none() {
+        Self::open_or_create_bound(path, None, None)
+    }
+
+    /// Opens an existing JSON registry file at `path`, or atomically creates an empty `0o600`
+    /// registry file bound to optional `(signing_key_fingerprint_sha384, epoch)` metadata.
+    ///
+    /// - If an existing DB stores a `signing_key_fingerprint_sha384` or `epoch` and the caller
+    ///   supplies a different value, FAILS CLOSED (preventing silent cross-key / cross-epoch DB reuse).
+    /// - [R6-N-H3] Automatically adopts a new binding ONLY on empty legacy/unbound registries
+    ///   (`total_entries == 0`). Populated legacy unbound registries are REJECTED and require an
+    ///   explicit operator-verified call to [`Self::migrate_legacy_binding`].
+    /// - On Unix, opens the verified parent directory FD (`O_DIRECTORY | O_NOFOLLOW`, owned by euid
+    ///   or root, `mode & 0o022 == 0`) ONCE, retains it inside [`TaskNullifierRegistry`], acquires
+    ///   an exclusive non-blocking `flock` on `<path>.lock` relative to `dir_fd`, verifies `fstat`
+    ///   (`uid == euid` and `mode & 0o022 == 0`) on existing DB files before parsing, and performs
+    ///   all subsequent temp-file writes, atomic renames, and `fsync(dir_fd)` calls relative to
+    ///   that locked dirfd.
+    pub fn open_or_create_bound(
+        path: &Path,
+        signing_key_fingerprint_sha384: Option<&str>,
+        epoch: Option<&str>,
+    ) -> Result<Self> {
+        Self::open_or_create_bound_internal(
+            path,
+            signing_key_fingerprint_sha384,
+            epoch,
+            false,
+            false,
+        )
+    }
+
+    /// [R6-N-H3] Explicitly migrates an existing populated legacy/unbound registry file at `path`
+    /// to be durably bound to `(signing_key_fingerprint_sha384, epoch)`.
+    ///
+    /// Operators MUST only call this after independently verifying that the historical entries in
+    /// `path` were generated under `signing_key_fingerprint_sha384` and `epoch`. Fails closed if
+    /// `path` does not exist, if either binding field is empty, or if `path` already stores a
+    /// conflicting `signing_key_fingerprint_sha384` or `epoch`.
+    pub fn migrate_legacy_binding(
+        path: &Path,
+        signing_key_fingerprint_sha384: &str,
+        epoch: &str,
+    ) -> Result<Self> {
+        if signing_key_fingerprint_sha384.trim().is_empty() {
+            bail!("TaskNullifierRegistry::migrate_legacy_binding: signing_key_fingerprint_sha384 must not be empty");
+        }
+        if epoch.trim().is_empty() {
+            bail!("TaskNullifierRegistry::migrate_legacy_binding: epoch must not be empty");
+        }
+        Self::open_or_create_bound_internal(
+            path,
+            Some(signing_key_fingerprint_sha384),
+            Some(epoch),
+            true,
+            true,
+        )
+    }
+
+    fn open_or_create_bound_internal(
+        path: &Path,
+        signing_key_fingerprint_sha384: Option<&str>,
+        epoch: Option<&str>,
+        allow_populated_legacy_migration: bool,
+        require_existing: bool,
+    ) -> Result<Self> {
+        #[cfg(not(unix))]
+        {
+            let _ = (
+                signing_key_fingerprint_sha384,
+                epoch,
+                allow_populated_legacy_migration,
+                require_existing,
+            );
+            Err(unsupported_non_unix_registry_err(path, "open or create"))
+        }
+
+        #[cfg(unix)]
+        {
+        if signing_key_fingerprint_sha384.is_some_and(|s| s.trim().is_empty()) {
+            bail!("TaskNullifierRegistry: signing_key_fingerprint_sha384 must not be empty");
+        }
+        if epoch.is_some_and(|s| s.trim().is_empty()) {
+            bail!("TaskNullifierRegistry: epoch must not be empty");
+        }
+        let Some(file_name) = path.file_name() else {
             bail!(
                 "TaskNullifierRegistry: refusing to open path without a regular file name: {}",
                 path.display()
             );
-        }
+        };
 
         // Pre-validate target path BEFORE creating parent directories or opening `<path>.lock`.
         match fs::symlink_metadata(path) {
@@ -1577,8 +3640,25 @@ impl TaskNullifierRegistry {
                         path.display()
                     );
                 }
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    if meta.nlink() != 1 {
+                        bail!(
+                            "TaskNullifierRegistry: registry file at {} has hard-link count {} (expected 1; refusing hard-linked inode)",
+                            path.display(),
+                            meta.nlink()
+                        );
+                    }
+                }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if require_existing {
+                    bail!(
+                        "TaskNullifierRegistry::migrate_legacy_binding: registry file does not exist at {}",
+                        path.display()
+                    );
+                }
+            }
             Err(err) => {
                 return Err(err).with_context(|| {
                     format!("stat TaskNullifierRegistry at {}", path.display())
@@ -1586,45 +3666,104 @@ impl TaskNullifierRegistry {
             }
         }
 
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).with_context(|| {
-                format!(
-                    "create parent directory {} for TaskNullifierRegistry",
-                    parent.display()
-                )
-            })?;
-        }
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
 
-        #[cfg(unix)]
-        let lock_file = Some(acquire_registry_flock(path)?);
-        #[cfg(not(unix))]
-        let lock_file: Option<fs::File> = None;
+        let (dir_fd_file, target_file_name, held_lock, raw_opt) = {
+            use std::os::fd::AsRawFd as _;
+            // [R7-N-M3 + R7-N-M4] Verify every existing ancestor from `/` down to `parent`,
+            // create any missing parent directories step-by-step (`0o700`) with immediate
+            // containing-parent `fsync`, and return the locked-in `O_DIRECTORY | O_NOFOLLOW` fd.
+            let dir_file = open_or_create_verified_dir_fd(parent, !require_existing)?;
+            let dir_raw_fd = dir_file.as_raw_fd();
+            let target_cstr = os_str_to_cstring(file_name, "registry file name")?;
 
-        let (entries, total_entries, account_task_counts) = match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
+            let mut lock_os = file_name.to_os_string();
+            lock_os.push(".lock");
+            let lock_cstr = os_str_to_cstring(&lock_os, "registry lock file name")?;
+
+            // [R11-NS-H1] Hold short-lived exclusive parent-directory flock across target check,
+            // sidecar lock acquisition + identity verification, and DB snapshot read so no
+            // concurrent writer can slip between its sidecar check and `renameat`.
+            let _parent_dir_lock = ParentDirFlockGuard::acquire(dir_raw_fd, parent)?;
+
+            // Re-validate any pre-existing target file relative to dir_fd BEFORE creating lock file.
+            if let Some(st) = fstatat_nofollow(dir_raw_fd, &target_cstr)
+                .with_context(|| format!("fstatat TaskNullifierRegistry at {}", path.display()))?
+            {
+                validate_existing_file_stat(&st, "registry file", path)?;
+            }
+
+            let held_lock = Some(acquire_registry_flock_at_dirfd(dir_raw_fd, &lock_cstr, path)?);
+
+            let raw_opt = read_bounded_registry_file_at_dirfd(
+                dir_raw_fd,
+                &target_cstr,
+                path,
+                MAX_NULLIFIER_DB_FILE_BYTES,
+            )?;
+            drop(_parent_dir_lock);
+            (Some(dir_file), Some(target_cstr), held_lock, raw_opt)
+        };
+
+        let (
+            entries,
+            total_entries,
+            account_quota_counts,
+            effective_fp,
+            effective_epoch,
+            needs_persist,
+        ) = match raw_opt {
+            Some(raw) => {
+                let (mut parsed, mut account_quota_counts, stored_fp, stored_epoch) =
+                    match serde_json::from_slice::<TaskNullifierDbOnDisk>(&raw).with_context(
+                        || format!("parse TaskNullifierRegistry JSON at {}", path.display()),
+                    )? {
+                        TaskNullifierDbOnDisk::V2(db) => (
+                            db.entries,
+                            db.account_quota_counts,
+                            db.signing_key_fingerprint_sha384,
+                            db.epoch,
+                        ),
+                        TaskNullifierDbOnDisk::Legacy(entries) => {
+                            (entries, BTreeMap::new(), None, None)
+                        }
+                    };
+
+                if stored_fp.as_deref().is_some_and(|s| s.trim().is_empty()) {
                     bail!(
-                        "TaskNullifierRegistry: refusing to open symlink at {}",
+                        "TaskNullifierRegistry at {} contains empty signing_key_fingerprint_sha384",
                         path.display()
                     );
                 }
-                if !meta.file_type().is_file() {
+                if stored_epoch.as_deref().is_some_and(|s| s.trim().is_empty()) {
                     bail!(
-                        "TaskNullifierRegistry: path is not a regular file: {}",
+                        "TaskNullifierRegistry at {} contains empty epoch",
                         path.display()
                     );
                 }
-                let raw = crate::summary::read_bounded_regular_file_nofollow(
-                    path,
-                    MAX_NULLIFIER_DB_FILE_BYTES,
-                )
-                .with_context(|| format!("read TaskNullifierRegistry at {}", path.display()))?;
-                let parsed: BTreeMap<String, BTreeSet<String>> = serde_json::from_slice(&raw)
-                    .with_context(|| {
-                        format!("parse TaskNullifierRegistry JSON at {}", path.display())
-                    })?;
+
+                // [A3-H1] Fail closed on signing_key_fingerprint_sha384 or epoch mismatch!
+                if let (Some(stored), Some(expected)) =
+                    (stored_fp.as_deref(), signing_key_fingerprint_sha384)
+                    && stored != expected
+                {
+                    bail!(
+                        "TaskNullifierRegistry at {} is bound to signing_key_fingerprint_sha384={stored:?}, refusing to open with mismatched fingerprint {expected:?}",
+                        path.display()
+                    );
+                }
+                if let (Some(stored), Some(expected)) = (stored_epoch.as_deref(), epoch)
+                    && stored != expected
+                {
+                    bail!(
+                        "TaskNullifierRegistry at {} is bound to epoch={stored:?}, refusing to open with mismatched epoch {expected:?}",
+                        path.display()
+                    );
+                }
+
                 if parsed.len() > MAX_NULLIFIER_TASKS {
                     bail!(
                         "TaskNullifierRegistry at {} exceeds maximum task count ({} > {MAX_NULLIFIER_TASKS})",
@@ -1632,6 +3771,11 @@ impl TaskNullifierRegistry {
                         parsed.len()
                     );
                 }
+                // [R6-N-L2] Normalize/prune empty task arrays BEFORE computing total_entries and
+                // cached `serialized_bytes` so exact byte-delta accounting and pre-rename rollback
+                // remain strictly invariant.
+                parsed.retain(|_, set| !set.is_empty());
+
                 let total_entries = parsed
                     .values()
                     .try_fold(0usize, |acc, s| acc.checked_add(s.len()))
@@ -1642,76 +3786,203 @@ impl TaskNullifierRegistry {
                         path.display()
                     );
                 }
-                let mut account_task_counts: BTreeMap<String, usize> = BTreeMap::new();
-                for seen in parsed.values() {
-                    for nul in seen {
-                        let cnt = account_task_counts.entry(nul.clone()).or_insert(0);
-                        *cnt = cnt.checked_add(1).ok_or_else(|| {
-                            anyhow!("TaskNullifierRegistry per-account count overflow")
-                        })?;
-                        if *cnt > MAX_NULLIFIER_TASKS_PER_ACCOUNT {
-                            bail!(
-                                "TaskNullifierRegistry at {} exceeds maximum per-account task cap ({} > {MAX_NULLIFIER_TASKS_PER_ACCOUNT})",
-                                path.display(),
-                                *cnt
-                            );
-                        }
+                if account_quota_counts.len() > MAX_NULLIFIER_TOTAL_ENTRIES {
+                    bail!(
+                        "TaskNullifierRegistry at {} exceeds maximum account quota key count ({} > {MAX_NULLIFIER_TOTAL_ENTRIES})",
+                        path.display(),
+                        account_quota_counts.len()
+                    );
+                }
+                for (qkey, &cnt) in &account_quota_counts {
+                    if qkey.is_empty() {
+                        bail!(
+                            "TaskNullifierRegistry at {} contains empty account quota key",
+                            path.display()
+                        );
+                    }
+                    if cnt > MAX_NULLIFIER_TASKS_PER_ACCOUNT {
+                        bail!(
+                            "TaskNullifierRegistry at {} exceeds maximum per-account task cap ({cnt} > {MAX_NULLIFIER_TASKS_PER_ACCOUNT})",
+                            path.display()
+                        );
                     }
                 }
-                (parsed, total_entries, account_task_counts)
+                account_quota_counts.retain(|_, cnt| *cnt > 0);
+
+                let effective_fp = stored_fp
+                    .clone()
+                    .or_else(|| signing_key_fingerprint_sha384.map(str::to_owned));
+                let effective_epoch = stored_epoch
+                    .clone()
+                    .or_else(|| epoch.map(str::to_owned));
+                let adopted_new_binding =
+                    effective_fp != stored_fp || effective_epoch != stored_epoch;
+
+                // [R6-N-H3] Auto-bind ONLY empty legacy/unbound registries (`total_entries == 0`).
+                // Populated legacy unbound registries require explicit operator migration after
+                // confirming the historical verifier signing key & epoch!
+                if adopted_new_binding
+                    && !allow_populated_legacy_migration
+                    && (total_entries > 0 || !account_quota_counts.is_empty())
+                {
+                    bail!(
+                        "TaskNullifierRegistry at {} is a populated legacy/unbound registry ({total_entries} entries) \
+                         missing persisted key/epoch binding (stored_fp={stored_fp:?}, stored_epoch={stored_epoch:?}); \
+                         refusing to auto-bind in open_or_create_bound(). Verify the historical signing key & epoch \
+                         and explicitly migrate via TaskNullifierRegistry::migrate_legacy_binding().",
+                        path.display()
+                    );
+                }
+
+                (
+                    parsed,
+                    total_entries,
+                    account_quota_counts,
+                    effective_fp,
+                    effective_epoch,
+                    adopted_new_binding,
+                )
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let empty = BTreeMap::new();
-                write_registry_atomic(path, &empty)?;
-                (empty, 0, BTreeMap::new())
-            }
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!("stat TaskNullifierRegistry at {}", path.display())
-                });
+            None => {
+                if require_existing {
+                    bail!(
+                        "TaskNullifierRegistry::migrate_legacy_binding: registry file does not exist at {}",
+                        path.display()
+                    );
+                }
+                (
+                    BTreeMap::new(),
+                    0,
+                    BTreeMap::new(),
+                    signing_key_fingerprint_sha384.map(str::to_owned),
+                    epoch.map(str::to_owned),
+                    true,
+                )
             }
         };
 
-        Ok(Self {
+        let serialized_bytes = compute_serialized_registry_bytes(
+            &entries,
+            &account_quota_counts,
+            effective_fp.as_deref(),
+            effective_epoch.as_deref(),
+        );
+        if serialized_bytes > MAX_NULLIFIER_DB_FILE_BYTES {
+            bail!(
+                "TaskNullifierRegistry at {} serialized size ({serialized_bytes} bytes) exceeds MAX_NULLIFIER_DB_FILE_BYTES ({MAX_NULLIFIER_DB_FILE_BYTES})",
+                path.display()
+            );
+        }
+
+        let reg = Self {
             state: Mutex::new(RegistryState {
                 entries,
                 total_entries,
-                account_task_counts,
+                account_quota_counts,
+                serialized_bytes,
             }),
             path: Some(path.to_path_buf()),
+            signing_key_fingerprint_sha384: effective_fp,
+            epoch: effective_epoch,
             max_tasks: MAX_NULLIFIER_TASKS,
             max_total_entries: MAX_NULLIFIER_TOTAL_ENTRIES,
             max_tasks_per_account: MAX_NULLIFIER_TASKS_PER_ACCOUNT,
-            _lock_file: lock_file,
-        })
+            max_db_file_bytes: MAX_NULLIFIER_DB_FILE_BYTES,
+            dir_fd: dir_fd_file,
+            target_file_name,
+            held_lock,
+            #[cfg(test)]
+            fail_post_rename_sync: false,
+        };
+
+        if needs_persist {
+            let guard = reg
+                .state
+                .lock()
+                .map_err(|_| anyhow!("TaskNullifierRegistry mutex poisoned"))?;
+            match reg.persist_locked(&guard) {
+                PersistOutcome::Persisted => {}
+                PersistOutcome::PreRenameFailure(err)
+                | PersistOutcome::IndeterminatePostRename(err) => return Err(err),
+            }
+        }
+
+        Ok(reg)
+        }
     }
 
-    /// Read-only pre-flight check verifying whether inserting `(task_id, account_nullifier_sha384)`
-    /// would fit within global task, total entry, and per-account task limits without mutating state.
-    pub fn check_capacity_for_new_entry(
-        &self,
-        task_id: &str,
-        account_nullifier_sha384: &str,
-    ) -> Result<()> {
+    fn persist_locked(&self, state: &RegistryState) -> PersistOutcome {
+        let Some(path) = self.path.as_deref() else {
+            return PersistOutcome::Persisted;
+        };
+        #[cfg(not(unix))]
+        {
+            let _ = state;
+            PersistOutcome::PreRenameFailure(unsupported_non_unix_registry_err(path, "persist"))
+        }
+        #[cfg(unix)]
+        {
+        let bytes = match serialize_registry_payload(
+            &state.entries,
+            &state.account_quota_counts,
+            self.signing_key_fingerprint_sha384.as_deref(),
+            self.epoch.as_deref(),
+        ) {
+            Ok(b) => b,
+            Err(e) => return PersistOutcome::PreRenameFailure(e),
+        };
+        if bytes.len() > self.max_db_file_bytes {
+            return PersistOutcome::PreRenameFailure(anyhow!(
+                "TaskNullifierRegistry serialized size ({} bytes) exceeds max_db_file_bytes ({})",
+                bytes.len(),
+                self.max_db_file_bytes
+            ));
+        }
+
+        #[cfg(test)]
+        let force_post_rename_fail = self.fail_post_rename_sync;
+        #[cfg(not(test))]
+        let force_post_rename_fail = false;
+
+        {
+            use std::os::fd::AsRawFd as _;
+            let (Some(dir_file), Some(target_cstr), Some(held_lock)) = (
+                self.dir_fd.as_ref(),
+                self.target_file_name.as_ref(),
+                self.held_lock.as_ref(),
+            ) else {
+                return PersistOutcome::PreRenameFailure(anyhow!(
+                    "TaskNullifierRegistry missing retained dir_fd or lock for {}",
+                    path.display()
+                ));
+            };
+            write_registry_atomic_at_dirfd(
+                dir_file.as_raw_fd(),
+                target_cstr,
+                held_lock,
+                path,
+                &bytes,
+                force_post_rename_fail,
+            )
+        }
+        }
+    }
+
+    /// [R6-N-M3] Strictly membership- and account-independent pre-authentication capacity check.
+    ///
+    /// Checks ONLY global task-count, total-entry, and serialized byte-size headroom for `task_id`
+    /// WITHOUT inspecting whether any candidate `(task_id, nullifier)` or `account_quota_key` is
+    /// already present — ensuring seen and unseen credentials are 100% indistinguishable before
+    /// upstream authentication (HTTP 2xx / WS 101).
+    pub fn check_capacity_pre_auth(&self, task_id: &str) -> Result<()> {
         if task_id.is_empty() {
             bail!("TaskNullifierRegistry: task_id must not be empty");
-        }
-        if account_nullifier_sha384.is_empty() {
-            bail!("TaskNullifierRegistry: nullifier_sha384 must not be empty");
         }
 
         let guard = self
             .state
             .lock()
             .map_err(|_| anyhow!("TaskNullifierRegistry mutex poisoned"))?;
-
-        if guard
-            .entries
-            .get(task_id)
-            .is_some_and(|seen| seen.contains(account_nullifier_sha384))
-        {
-            return Ok(());
-        }
 
         let is_new_task = !guard.entries.contains_key(task_id);
         if is_new_task && guard.entries.len() >= self.max_tasks {
@@ -1726,15 +3997,89 @@ impl TaskNullifierRegistry {
                 self.max_total_entries
             );
         }
-        let acct_count = guard
-            .account_task_counts
-            .get(account_nullifier_sha384)
-            .copied()
-            .unwrap_or(0);
-        if acct_count >= self.max_tasks_per_account {
+
+        let entry_delta = if let Some(existing) = guard.entries.get(task_id) {
+            if existing.is_empty() {
+                SHA384_HEX_JSON_LEN
+            } else {
+                1usize.saturating_add(SHA384_HEX_JSON_LEN)
+            }
+        } else {
+            let sep = usize::from(!guard.entries.is_empty());
+            sep.saturating_add(json_encoded_str_len(task_id))
+                .saturating_add(SHA384_HEX_JSON_LEN)
+                .saturating_add(3)
+        };
+        let projected_bytes = guard.serialized_bytes.saturating_add(entry_delta);
+        if projected_bytes > self.max_db_file_bytes {
             bail!(
-                "TaskNullifierRegistry: per-account task capacity reached ({})",
-                self.max_tasks_per_account
+                "TaskNullifierRegistry: projected serialized size ({projected_bytes} bytes) exceeds maximum ({} bytes)",
+                self.max_db_file_bytes
+            );
+        }
+
+        Ok(())
+    }
+
+    /// [R6-N-M3] Read-only membership-independent capacity check verifying whether inserting a
+    /// new entry `(task_id, account_nullifier_sha384, account_quota_key)` fits within global task,
+    /// total entry, per-account task, and exact serialized file-size limits without mutating state
+    /// or short-circuiting on existing `(task_id, account_nullifier_sha384)` membership.
+    pub fn check_capacity_for_new_entry(
+        &self,
+        task_id: &str,
+        account_nullifier_sha384: &str,
+        account_quota_key: Option<&str>,
+    ) -> Result<()> {
+        if task_id.is_empty() {
+            bail!("TaskNullifierRegistry: task_id must not be empty");
+        }
+        if account_nullifier_sha384.is_empty() {
+            bail!("TaskNullifierRegistry: nullifier_sha384 must not be empty");
+        }
+        if account_quota_key.is_some_and(str::is_empty) {
+            bail!("TaskNullifierRegistry: account_quota_key must not be empty");
+        }
+
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("TaskNullifierRegistry mutex poisoned"))?;
+
+        let is_new_task = !guard.entries.contains_key(task_id);
+        if is_new_task && guard.entries.len() >= self.max_tasks {
+            bail!(
+                "TaskNullifierRegistry: maximum task capacity reached ({})",
+                self.max_tasks
+            );
+        }
+        if guard.total_entries >= self.max_total_entries {
+            bail!(
+                "TaskNullifierRegistry: maximum total entry capacity reached ({})",
+                self.max_total_entries
+            );
+        }
+        if let Some(qkey) = account_quota_key {
+            let acct_count = guard.account_quota_counts.get(qkey).copied().unwrap_or(0);
+            if acct_count >= self.max_tasks_per_account {
+                bail!(
+                    "TaskNullifierRegistry: per-account task capacity reached ({})",
+                    self.max_tasks_per_account
+                );
+            }
+        }
+        // [A3-L15] Enforce exact serialized compact JSON byte limit pre-send.
+        let delta = exact_candidate_serialized_byte_delta(
+            &guard,
+            task_id,
+            account_nullifier_sha384,
+            account_quota_key,
+        );
+        let projected_bytes = guard.serialized_bytes.saturating_add(delta);
+        if projected_bytes > self.max_db_file_bytes {
+            bail!(
+                "TaskNullifierRegistry: projected serialized size ({projected_bytes} bytes) exceeds maximum ({} bytes)",
+                self.max_db_file_bytes
             );
         }
 
@@ -1747,12 +4092,23 @@ impl TaskNullifierRegistry {
     /// - Returns `Ok(true)` if fresh and durably recorded.
     /// - Returns `Ok(false)` if **SYBIL DUPLICATE** (already recorded for `task_id`).
     /// - Returns `Err` if inputs are empty, anti-DoS caps are reached, or atomic persistence fails.
-    pub fn check_and_record(&self, task_id: &str, nullifier_sha384: &str) -> Result<bool> {
+    ///   On pre-rename persistence failure, rolls back in-memory state cleanly; on post-rename
+    ///   directory-sync failure (`PersistOutcome::IndeterminatePostRename`), retains the already-renamed
+    ///   entry in memory and fails closed so retries cannot double-spend the slot.
+    pub fn check_and_record(
+        &self,
+        task_id: &str,
+        nullifier_sha384: &str,
+        account_quota_key: Option<&str>,
+    ) -> Result<bool> {
         if task_id.is_empty() {
             bail!("TaskNullifierRegistry: task_id must not be empty");
         }
         if nullifier_sha384.is_empty() {
             bail!("TaskNullifierRegistry: nullifier_sha384 must not be empty");
+        }
+        if account_quota_key.is_some_and(str::is_empty) {
+            bail!("TaskNullifierRegistry: account_quota_key must not be empty");
         }
 
         let mut guard = self
@@ -1781,15 +4137,26 @@ impl TaskNullifierRegistry {
                 self.max_total_entries
             );
         }
-        let acct_count = guard
-            .account_task_counts
-            .get(nullifier_sha384)
-            .copied()
-            .unwrap_or(0);
-        if acct_count >= self.max_tasks_per_account {
+        if let Some(qkey) = account_quota_key {
+            let acct_count = guard.account_quota_counts.get(qkey).copied().unwrap_or(0);
+            if acct_count >= self.max_tasks_per_account {
+                bail!(
+                    "TaskNullifierRegistry: per-account task capacity reached ({})",
+                    self.max_tasks_per_account
+                );
+            }
+        }
+        let delta = exact_candidate_serialized_byte_delta(
+            &guard,
+            task_id,
+            nullifier_sha384,
+            account_quota_key,
+        );
+        let projected_bytes = guard.serialized_bytes.saturating_add(delta);
+        if projected_bytes > self.max_db_file_bytes {
             bail!(
-                "TaskNullifierRegistry: per-account task capacity reached ({})",
-                self.max_tasks_per_account
+                "TaskNullifierRegistry: projected serialized size ({projected_bytes} bytes) exceeds maximum ({} bytes)",
+                self.max_db_file_bytes
             );
         }
 
@@ -1799,37 +4166,60 @@ impl TaskNullifierRegistry {
             .or_default()
             .insert(nullifier_sha384.to_string());
         guard.total_entries += 1;
-        *guard
-            .account_task_counts
-            .entry(nullifier_sha384.to_string())
-            .or_insert(0) += 1;
-
-        if let Some(path) = &self.path
-            && let Err(err) = write_registry_atomic(path, &guard.entries)
-        {
-            // Roll back in-memory insertion if atomic persistence fails.
-            let (removed, became_empty) = if let Some(seen) = guard.entries.get_mut(task_id) {
-                let removed = seen.remove(nullifier_sha384);
-                (removed, seen.is_empty())
-            } else {
-                (false, false)
-            };
-            if removed {
-                guard.total_entries = guard.total_entries.saturating_sub(1);
-                if let Some(cnt) = guard.account_task_counts.get_mut(nullifier_sha384) {
-                    *cnt = cnt.saturating_sub(1);
-                    if *cnt == 0 {
-                        guard.account_task_counts.remove(nullifier_sha384);
-                    }
-                }
-            }
-            if became_empty {
-                guard.entries.remove(task_id);
-            }
-            return Err(err);
+        if let Some(qkey) = account_quota_key {
+            *guard
+                .account_quota_counts
+                .entry(qkey.to_string())
+                .or_insert(0) += 1;
         }
 
-        Ok(true)
+        debug_assert_eq!(
+            projected_bytes,
+            compute_serialized_registry_bytes(
+                &guard.entries,
+                &guard.account_quota_counts,
+                self.signing_key_fingerprint_sha384.as_deref(),
+                self.epoch.as_deref(),
+            ),
+            "exact_candidate_serialized_byte_delta diverged from actual serialized size"
+        );
+
+        match self.persist_locked(&guard) {
+            PersistOutcome::Persisted => {
+                guard.serialized_bytes = projected_bytes;
+                Ok(true)
+            }
+            PersistOutcome::PreRenameFailure(err) => {
+                // Safe to roll back in-memory insertion: rename never succeeded on disk.
+                let (removed, became_empty) = if let Some(seen) = guard.entries.get_mut(task_id) {
+                    let removed = seen.remove(nullifier_sha384);
+                    (removed, seen.is_empty())
+                } else {
+                    (false, false)
+                };
+                if removed {
+                    guard.total_entries = guard.total_entries.saturating_sub(1);
+                    if let Some(qkey) = account_quota_key
+                        && let Some(cnt) = guard.account_quota_counts.get_mut(qkey)
+                    {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            guard.account_quota_counts.remove(qkey);
+                        }
+                    }
+                }
+                if became_empty {
+                    guard.entries.remove(task_id);
+                }
+                Err(err)
+            }
+            PersistOutcome::IndeterminatePostRename(err) => {
+                // [A3-M9] Rename already committed on disk: NEVER roll back in-memory state!
+                // Keep the entry recorded in RAM and fail closed on the indeterminate dir sync.
+                guard.serialized_bytes = projected_bytes;
+                Err(err)
+            }
+        }
     }
 
     /// Returns `true` iff `(task_id, nullifier_sha384)` is currently recorded in the registry.
@@ -1847,8 +4237,18 @@ impl TaskNullifierRegistry {
 }
 
 impl NullifierStore for TaskNullifierRegistry {
-    fn check_and_record(&self, task_id: &str, account_nullifier_sha384: &str) -> Result<bool> {
-        TaskNullifierRegistry::check_and_record(self, task_id, account_nullifier_sha384)
+    fn check_and_record(
+        &self,
+        task_id: &str,
+        account_nullifier_sha384: &str,
+        account_quota_key: Option<&str>,
+    ) -> Result<bool> {
+        TaskNullifierRegistry::check_and_record(
+            self,
+            task_id,
+            account_nullifier_sha384,
+            account_quota_key,
+        )
     }
 
     fn contains(&self, task_id: &str, account_nullifier_sha384: &str) -> Result<bool> {
@@ -1866,29 +4266,219 @@ impl NullifierStore for TaskNullifierRegistry {
         &self,
         task_id: &str,
         account_nullifier_sha384: &str,
+        account_quota_key: Option<&str>,
     ) -> Result<()> {
-        TaskNullifierRegistry::check_capacity_for_new_entry(self, task_id, account_nullifier_sha384)
+        TaskNullifierRegistry::check_capacity_for_new_entry(
+            self,
+            task_id,
+            account_nullifier_sha384,
+            account_quota_key,
+        )
+    }
+
+    fn check_capacity_pre_auth(&self, task_id: &str) -> Result<()> {
+        TaskNullifierRegistry::check_capacity_pre_auth(self, task_id)
+    }
+
+    fn verify_binding(
+        &self,
+        signing_key_fingerprint_sha384: &str,
+        epoch: &str,
+    ) -> Result<()> {
+        TaskNullifierRegistry::verify_binding(self, signing_key_fingerprint_sha384, epoch)
     }
 }
 
-/// Atomically writes `entries` as compact JSON via [`crate::summary::write_private_file_atomic`]
-/// (`O_NOFOLLOW`, CSPRNG temp filename, fd-`fchmod(0o600)`, `sync_all`, parent-dir `fsync`, and
-/// symlink/non-regular-file refusal).
-fn write_registry_atomic(path: &Path, entries: &BTreeMap<String, BTreeSet<String>>) -> Result<()> {
-    let mut bytes = serde_json::to_vec(entries).context("serialize TaskNullifierRegistry JSON")?;
-    bytes.push(b'\n');
-    if bytes.len() > MAX_NULLIFIER_DB_FILE_BYTES {
-        bail!(
-            "TaskNullifierRegistry serialized size ({} bytes) exceeds MAX_NULLIFIER_DB_FILE_BYTES ({MAX_NULLIFIER_DB_FILE_BYTES})",
-            bytes.len()
-        );
+/// Atomically writes `bytes` into `target_name` relative to the locked parent `dir_fd`,
+/// re-verifying the held sidecar lock inode identity before staging and immediately before
+/// `renameat`, and distinguishing pre-rename errors from post-rename `fsync(dir_fd)` indeterminate
+/// failures.
+#[cfg(unix)]
+fn write_registry_atomic_at_dirfd(
+    dir_fd: std::os::fd::RawFd,
+    target_name: &CString,
+    held_lock: &HeldRegistryFlock,
+    display_path: &Path,
+    bytes: &[u8],
+    force_post_rename_fail: bool,
+) -> PersistOutcome {
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // [R10-NS-M1] Fail fast before staging if the held lock pathname was unlinked, hard-linked,
+    // or replaced while open.
+    if let Err(err) = verify_held_registry_flock_at_dirfd(
+        dir_fd,
+        &held_lock.file,
+        &held_lock.lock_name,
+        Some((held_lock.dev, held_lock.ino)),
+        display_path,
+    ) {
+        return PersistOutcome::PreRenameFailure(err);
     }
-    crate::summary::write_private_file_atomic(path, &bytes).with_context(|| {
-        format!(
-            "atomically persist TaskNullifierRegistry at {}",
-            path.display()
+
+    // Pre-check target via fstatat(AT_SYMLINK_NOFOLLOW) inside the locked dirfd.
+    match fstatat_nofollow(dir_fd, target_name) {
+        Ok(Some(st)) => {
+            if let Err(err) = validate_existing_file_stat(&st, "registry file", display_path) {
+                return PersistOutcome::PreRenameFailure(err);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            return PersistOutcome::PreRenameFailure(
+                anyhow!(err)
+                    .context(format!("fstatat TaskNullifierRegistry at {}", display_path.display())),
+            );
+        }
+    }
+
+    let mut rand_suffix = [0u8; 16];
+    if SystemRandom::new().fill(&mut rand_suffix).is_err() {
+        return PersistOutcome::PreRenameFailure(anyhow!(
+            "OS CSPRNG failed for TaskNullifierRegistry temp file suffix"
+        ));
+    }
+    let base_name = target_name.to_string_lossy();
+    let tmp_str = format!(
+        ".{base_name}.tmp-{}-{}",
+        std::process::id(),
+        hex::encode(rand_suffix)
+    );
+    let tmp_cstr = match CString::new(tmp_str) {
+        Ok(c) => c,
+        Err(_) => {
+            return PersistOutcome::PreRenameFailure(anyhow!(
+                "invalid temporary file name for TaskNullifierRegistry"
+            ));
+        }
+    };
+
+    // SAFETY: `dir_fd` is an open directory fd, `tmp_cstr` is NUL-terminated, variadic mode is `c_uint`.
+    let tmp_fd = unsafe {
+        libc::openat(
+            dir_fd,
+            tmp_cstr.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
         )
-    })
+    };
+    if tmp_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return PersistOutcome::PreRenameFailure(anyhow!(err).context(format!(
+            "openat temporary TaskNullifierRegistry file for {}",
+            display_path.display()
+        )));
+    }
+    // SAFETY: `tmp_fd` was just returned by `openat` and is exclusively owned here.
+    let mut tmp_file = unsafe { fs::File::from_raw_fd(tmp_fd) };
+
+    let unlink_tmp = || {
+        // SAFETY: `dir_fd` is valid and `tmp_cstr` is NUL-terminated.
+        unsafe {
+            libc::unlinkat(dir_fd, tmp_cstr.as_ptr(), 0);
+        }
+    };
+
+    if let Err(err) = tmp_file.write_all(bytes) {
+        drop(tmp_file);
+        unlink_tmp();
+        return PersistOutcome::PreRenameFailure(anyhow!(err).context(format!(
+            "write temporary TaskNullifierRegistry file for {}",
+            display_path.display()
+        )));
+    }
+    if let Err(err) = tmp_file.set_permissions(fs::Permissions::from_mode(0o600)) {
+        drop(tmp_file);
+        unlink_tmp();
+        return PersistOutcome::PreRenameFailure(anyhow!(err).context(format!(
+            "fchmod 0600 temporary TaskNullifierRegistry file for {}",
+            display_path.display()
+        )));
+    }
+    if let Err(err) = tmp_file.sync_all() {
+        drop(tmp_file);
+        unlink_tmp();
+        return PersistOutcome::PreRenameFailure(anyhow!(err).context(format!(
+            "fsync temporary TaskNullifierRegistry file for {}",
+            display_path.display()
+        )));
+    }
+    drop(tmp_file);
+
+    // [R11-NS-H1] Serialize the final target validation, live sidecar lock identity check
+    // (`nlink == 1` & `(dev, ino)`), `renameat`, and `fsync(dir_fd)` under a short-lived exclusive
+    // parent-directory flock so another process opening the registry cannot interleave between
+    // sidecar-identity verification and `renameat`.
+    let _parent_dir_lock = match ParentDirFlockGuard::acquire(dir_fd, display_path) {
+        Ok(guard) => guard,
+        Err(err) => {
+            unlink_tmp();
+            return PersistOutcome::PreRenameFailure(err);
+        }
+    };
+
+    // Re-validate target AND held lock inode identity immediately before atomic renameat inside
+    // the same dirfd under the parent-directory flock.
+    match fstatat_nofollow(dir_fd, target_name) {
+        Ok(Some(st)) => {
+            if let Err(err) = validate_existing_file_stat(&st, "registry file", display_path) {
+                unlink_tmp();
+                return PersistOutcome::PreRenameFailure(err);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            unlink_tmp();
+            return PersistOutcome::PreRenameFailure(
+                anyhow!(err)
+                    .context(format!("fstatat TaskNullifierRegistry at {}", display_path.display())),
+            );
+        }
+    }
+    if let Err(err) = verify_held_registry_flock_at_dirfd(
+        dir_fd,
+        &held_lock.file,
+        &held_lock.lock_name,
+        Some((held_lock.dev, held_lock.ino)),
+        display_path,
+    ) {
+        unlink_tmp();
+        return PersistOutcome::PreRenameFailure(err);
+    }
+
+    // SAFETY: `dir_fd` is an open directory fd; both `tmp_cstr` and `target_name` are NUL-terminated.
+    let rename_rc =
+        unsafe { libc::renameat(dir_fd, tmp_cstr.as_ptr(), dir_fd, target_name.as_ptr()) };
+    if rename_rc != 0 {
+        let err = std::io::Error::last_os_error();
+        unlink_tmp();
+        return PersistOutcome::PreRenameFailure(anyhow!(err).context(format!(
+            "renameat TaskNullifierRegistry into {}",
+            display_path.display()
+        )));
+    }
+
+    // Post-rename directory fsync: from this point on the entry IS visible on disk, so ANY sync
+    // failure MUST return `PersistOutcome::IndeterminatePostRename` (never rolling back RAM!).
+    if force_post_rename_fail {
+        return PersistOutcome::IndeterminatePostRename(anyhow!(
+            "post-rename directory fsync failed (injected) for TaskNullifierRegistry at {}",
+            display_path.display()
+        ));
+    }
+    // SAFETY: `dir_fd` is a valid open directory file descriptor.
+    let fsync_rc = unsafe { libc::fsync(dir_fd) };
+    if fsync_rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return PersistOutcome::IndeterminatePostRename(anyhow!(err).context(format!(
+            "post-rename fsync(dir_fd) failed for TaskNullifierRegistry at {}",
+            display_path.display()
+        )));
+    }
+
+    drop(_parent_dir_lock);
+    PersistOutcome::Persisted
 }
 
 // ============================================================================
@@ -1907,6 +4497,23 @@ mod tests {
 
     const B64URL_ALPHABET: &[u8; 64] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+    fn create_private_test_dir(dir: &Path) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(dir)?;
+        }
+        Ok(())
+    }
 
     fn encode_b64url_no_pad(data: &[u8]) -> String {
         let mut out = String::with_capacity((data.len() * 4).div_ceil(3));
@@ -2076,7 +4683,7 @@ mod tests {
         let total_secret = layout.total_secret_bytes();
         tokio::join!(
             async {
-                let mut prover = ZkProver::new(Default::default(), ferret_p.qs2_receiver.clone());
+                let mut prover = ZkProver::new(Default::default(), ferret_p.qs2_receiver().clone());
                 let secret_ref: Vector<U8> = prover.alloc_vec(total_secret)?;
                 prover.mark_private(secret_ref)?;
                 prover.assign(secret_ref, secret_bytes.to_vec())?;
@@ -2089,8 +4696,8 @@ mod tests {
             async {
                 let mut verifier = ZkVerifier::new(
                     Default::default(),
-                    ferret_v.delta_v,
-                    ferret_v.qs2_sender.clone(),
+                    ferret_v.delta_v(),
+                    ferret_v.qs2_sender().clone(),
                 );
                 let secret_ref: Vector<U8> = verifier.alloc_vec(total_secret)?;
                 verifier.mark_blind(secret_ref)?;
@@ -2300,18 +4907,21 @@ mod tests {
             "refreshed JWT2 should exercise a different Base64URL 3-byte alignment"
         );
 
-        // Verify exact AND-gate counts on the real JWT circuits.
+        // Verify exact AND-gate count on dot-check and bounded AND-gate count on full-payload FSM.
         let dot_circ = jwt_segment2_dot_check_circuit(jwt1.len(), spec1.dot1_rel, spec1.dot2_rel);
         assert_eq!(dot_circ.and_count(), 25 * jwt1.len() - 35);
+        let payload1_b64_len = spec1.dot2_rel - (spec1.dot1_rel + 1);
+        let claim1_dec_delim_pos = (spec1.claim_b64_rel / 4) * 3 + (spec1.prefix_skip as usize);
         let ext_circ = jwt_b64url_claim_extract_circuit(
-            spec1.slice_b64_len,
-            spec1.prefix_skip,
+            payload1_b64_len,
+            claim1_dec_delim_pos,
             spec1.claim_key,
             spec1.val_len,
         );
-        assert_eq!(
-            ext_circ.and_count(),
-            31 * spec1.slice_b64_len + 8 * spec1.claim_key.key_bytes().len() + 23 * spec1.val_len + 37
+        assert!(
+            ext_circ.and_count() > 40_000 && ext_circ.and_count() < 260_000,
+            "full-payload QS-2 JSON FSM circuit AND-gate count ({}) out of expected fast range",
+            ext_circ.and_count()
         );
 
         let k_epoch = derive_nullifier_epoch_key(b"verifier-master-seed-test-32bytes", "2026-W50");
@@ -2327,8 +4937,8 @@ mod tests {
         let mut ferret_p = DualFerretClient::new();
         let mut ferret_v = DualFerretServer::new();
         tokio::try_join!(
-            ferret_p.prewarm_sequential(&mut ctx_p, 0, 450_000),
-            ferret_v.prewarm_sequential(&mut ctx_v, 0, 450_000),
+            ferret_p.prewarm_sequential(&mut ctx_p, 0, 1_200_000),
+            ferret_v.prewarm_sequential(&mut ctx_v, 0, 1_200_000),
         )?;
 
         // Run 1: JWT1 on task-alpha
@@ -2443,8 +5053,8 @@ mod tests {
         let mut ferret_p = DualFerretClient::new();
         let mut ferret_v = DualFerretServer::new();
         tokio::try_join!(
-            ferret_p.prewarm_sequential(&mut ctx_p, 0, 550_000),
-            ferret_v.prewarm_sequential(&mut ctx_v, 0, 550_000),
+            ferret_p.prewarm_sequential(&mut ctx_p, 0, 900_000),
+            ferret_v.prewarm_sequential(&mut ctx_v, 0, 900_000),
         )?;
 
         let header_b64 = encode_b64url_no_pad(br#"{"alg":"RS256","typ":"JWT"}"#);
@@ -2596,16 +5206,16 @@ mod tests {
 
             let (layout4, secret4) = make_chatgpt_record0(&jwt_attack4, b"acct-4");
             // Verify direct circuit rejection AND real mpz-zk rejection on '+'.
+            let claim4_dec_delim_pos =
+                (honest_spec2.claim_b64_rel / 4) * 3 + (honest_spec2.prefix_skip as usize);
             let circ4 = jwt_b64url_claim_extract_circuit(
-                honest_spec2.slice_b64_len,
-                honest_spec2.prefix_skip,
+                corrupted_pay_b64.len(),
+                claim4_dec_delim_pos,
                 honest_spec2.claim_key,
                 honest_spec2.val_len,
             );
-            let slice_slice = &corrupted_pay_b64
-                [honest_spec2.claim_b64_rel..honest_spec2.claim_b64_rel + honest_spec2.slice_b64_len];
             let out_bits = circ4
-                .evaluate(bytes_to_lsb0_bits(slice_slice))
+                .evaluate(bytes_to_lsb0_bits(&corrupted_pay_b64))
                 .expect("evaluate invalid b64url");
             let out_bytes = lsb0_bits_to_bytes(&out_bits);
             assert_eq!(
@@ -2714,17 +5324,22 @@ mod tests {
         let n_acct1_task2 =
             compute_ram_nullifier_sha384(&k_epoch, "api.anthropic.com", "task-2", "org-alice");
 
+        let q_acct1 =
+            compute_ram_account_quota_key_sha384(&k_epoch, "api.anthropic.com", "org-alice");
+        let q_acct2 =
+            compute_ram_account_quota_key_sha384(&k_epoch, "api.anthropic.com", "org-bob");
+
         // 1. In-memory registry checks.
         let mem = TaskNullifierRegistry::new_in_memory();
         assert!(!mem.contains("task-1", &n_acct1_task1));
-        assert!(mem.check_and_record("task-1", &n_acct1_task1)?);
+        assert!(mem.check_and_record("task-1", &n_acct1_task1, Some(&q_acct1))?);
         assert!(mem.contains("task-1", &n_acct1_task1));
         assert!(
-            !mem.check_and_record("task-1", &n_acct1_task1)?,
+            !mem.check_and_record("task-1", &n_acct1_task1, Some(&q_acct1))?,
             "Sybil duplicate on same task MUST return Ok(false)"
         );
-        assert!(mem.check_and_record("task-1", &n_acct2_task1)?);
-        assert!(mem.check_and_record("task-2", &n_acct1_task2)?);
+        assert!(mem.check_and_record("task-1", &n_acct2_task1, Some(&q_acct2))?);
+        assert!(mem.check_and_record("task-2", &n_acct1_task2, Some(&q_acct1))?);
 
         // 2. Persistent atomic 0o600 registry checks across reopen.
         let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2742,13 +5357,13 @@ mod tests {
                 assert_eq!(mode, 0o600, "newly created registry MUST have 0o600 permissions");
             }
 
-            assert!(reg.check_and_record("task-1", &n_acct1_task1)?);
+            assert!(reg.check_and_record("task-1", &n_acct1_task1, Some(&q_acct1))?);
             assert!(
-                !reg.check_and_record("task-1", &n_acct1_task1)?,
+                !reg.check_and_record("task-1", &n_acct1_task1, Some(&q_acct1))?,
                 "Sybil duplicate MUST be blocked before restart"
             );
-            assert!(reg.check_and_record("task-1", &n_acct2_task1)?);
-            assert!(reg.check_and_record("task-2", &n_acct1_task2)?);
+            assert!(reg.check_and_record("task-1", &n_acct2_task1, Some(&q_acct2))?);
+            assert!(reg.check_and_record("task-2", &n_acct1_task2, Some(&q_acct1))?);
 
             #[cfg(unix)]
             {
@@ -2764,11 +5379,11 @@ mod tests {
             assert!(reopened.contains("task-1", &n_acct2_task1));
             assert!(reopened.contains("task-2", &n_acct1_task2));
             assert!(
-                !reopened.check_and_record("task-1", &n_acct1_task1)?,
+                !reopened.check_and_record("task-1", &n_acct1_task1, Some(&q_acct1))?,
                 "Sybil duplicate MUST remain blocked after reopen"
             );
             assert!(
-                !reopened.check_and_record("task-2", &n_acct1_task2)?,
+                !reopened.check_and_record("task-2", &n_acct1_task2, Some(&q_acct1))?,
                 "task-2 duplicate MUST remain blocked after reopen"
             );
         }
@@ -3282,24 +5897,28 @@ mod tests {
         let n2 = compute_ram_nullifier_sha384(&k_epoch, "api.openai.com", "task-trait-1", "org-2");
 
         // 1. In-memory backend behind `Arc<dyn NullifierStore>`.
+        let q1 = compute_ram_account_quota_key_sha384(&k_epoch, "api.openai.com", "org-1");
+        let q2 = compute_ram_account_quota_key_sha384(&k_epoch, "api.openai.com", "org-2");
         let store: Arc<dyn NullifierStore> = Arc::new(TaskNullifierRegistry::new_in_memory());
         assert!(!store.contains("task-trait-1", &n1)?);
-        assert!(store.check_and_record("task-trait-1", &n1)?);
+        assert!(store.check_and_record("task-trait-1", &n1, Some(&q1))?);
         assert!(store.contains("task-trait-1", &n1)?);
         assert!(
-            !store.check_and_record("task-trait-1", &n1)?,
+            !store.check_and_record("task-trait-1", &n1, Some(&q1))?,
             "duplicate nullifier via Arc<dyn NullifierStore> MUST return Ok(false)"
         );
-        assert!(store.check_and_record("task-trait-1", &n2)?);
+        assert!(store.check_and_record("task-trait-1", &n2, Some(&q2))?);
         assert!(store.contains("task-trait-1", &n2)?);
-        assert!(store.check_and_record("", &n1).is_err());
-        assert!(store.check_and_record("task-trait-1", "").is_err());
+        assert!(store.check_and_record("", &n1, Some(&q1)).is_err());
+        assert!(store.check_and_record("task-trait-1", "", Some(&q1)).is_err());
+        assert!(store.check_and_record("task-trait-1", &n1, Some("")).is_err());
 
         // Verify `Send + Sync` trait-object sharing across OS threads.
         let store_clone = Arc::clone(&store);
         let n1_clone = n1.clone();
+        let q1_clone = q1.clone();
         let seen_in_thread = std::thread::spawn(move || -> Result<bool> {
-            let dup = store_clone.check_and_record("task-trait-1", &n1_clone)?;
+            let dup = store_clone.check_and_record("task-trait-1", &n1_clone, Some(&q1_clone))?;
             assert!(!dup);
             store_clone.contains("task-trait-1", &n1_clone)
         })
@@ -3318,15 +5937,15 @@ mod tests {
             let disk_store: Arc<dyn NullifierStore> =
                 Arc::new(TaskNullifierRegistry::open_or_create(&reg_path)?);
             assert!(!disk_store.contains("task-trait-2", &n1)?);
-            assert!(disk_store.check_and_record("task-trait-2", &n1)?);
+            assert!(disk_store.check_and_record("task-trait-2", &n1, Some(&q1))?);
             assert!(disk_store.contains("task-trait-2", &n1)?);
-            assert!(!disk_store.check_and_record("task-trait-2", &n1)?);
+            assert!(!disk_store.check_and_record("task-trait-2", &n1, Some(&q1))?);
         }
         {
             let reopened_store: Arc<dyn NullifierStore> =
                 Arc::new(TaskNullifierRegistry::open_or_create(&reg_path)?);
             assert!(reopened_store.contains("task-trait-2", &n1)?);
-            assert!(!reopened_store.check_and_record("task-trait-2", &n1)?);
+            assert!(!reopened_store.check_and_record("task-trait-2", &n1, Some(&q1))?);
         }
         let _ = fs::remove_dir_all(&dir);
 
@@ -3340,7 +5959,7 @@ mod tests {
             "noldor-nullifier-m17-test-{}-{seq}",
             std::process::id()
         ));
-        fs::create_dir_all(&dir)?;
+        create_private_test_dir(&dir)?;
 
         // 1. Directory (non-regular file) MUST be rejected by open_or_create.
         let sub_dir = dir.join("subdir");
@@ -3388,26 +6007,26 @@ mod tests {
 
         // 4. Anti-DoS caps: MAX_NULLIFIER_TASKS & MAX_NULLIFIER_TOTAL_ENTRIES enforced before insert.
         let capped = TaskNullifierRegistry::new_in_memory().with_limits(2, 3);
-        assert!(capped.check_and_record("task-1", "null-a")?);
-        assert!(capped.check_and_record("task-2", "null-a")?);
+        assert!(capped.check_and_record("task-1", "null-a", None)?);
+        assert!(capped.check_and_record("task-2", "null-a", None)?);
         // Distinct 3rd task MUST be rejected cleanly without mutating state.
         assert!(
-            capped.check_and_record("task-3", "null-a").is_err(),
+            capped.check_and_record("task-3", "null-a", None).is_err(),
             "new task beyond max_tasks MUST fail"
         );
         assert!(!capped.contains("task-3", "null-a"));
         // Existing duplicate still returns Ok(false) even when task cap is reached.
-        assert!(!capped.check_and_record("task-1", "null-a")?);
+        assert!(!capped.check_and_record("task-1", "null-a", None)?);
         // Existing task can still accept a new nullifier until max_total_entries is reached.
-        assert!(capped.check_and_record("task-1", "null-b")?);
+        assert!(capped.check_and_record("task-1", "null-b", None)?);
         // 4th total entry MUST be rejected cleanly without mutating state.
         assert!(
-            capped.check_and_record("task-2", "null-b").is_err(),
+            capped.check_and_record("task-2", "null-b", None).is_err(),
             "new entry beyond max_total_entries MUST fail"
         );
         assert!(!capped.contains("task-2", "null-b"));
         // Existing duplicate still returns Ok(false) even when total entry cap is reached.
-        assert!(!capped.check_and_record("task-1", "null-b")?);
+        assert!(!capped.check_and_record("task-1", "null-b", None)?);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -3415,64 +6034,129 @@ mod tests {
 
     #[test]
     fn test_r2_m5_flock_exclusion_per_account_cap_compact_json_and_capacity_precheck() -> Result<()> {
-        // 1. Per-account task cap + read-only `check_capacity_for_new_entry` pre-flight check.
+        // 1. [R3-M1] Per-account task cap + read-only `check_capacity_for_new_entry` using REAL
+        //    task-scoped `compute_ram_nullifier_sha384` (distinct 384-bit hash per task!) paired
+        //    with `compute_ram_account_quota_key_sha384` (internal cross-task quota key).
+        let k_epoch = derive_nullifier_epoch_key(b"r3-m1-per-account-quota-seed", "2026-W50");
+        let host = "api.anthropic.com";
+        let q_sybil = compute_ram_account_quota_key_sha384(&k_epoch, host, "org-sybil");
+        let q_sybil_upper =
+            compute_ram_account_quota_key_sha384(&k_epoch, "API.Anthropic.COM", "org-sybil");
+        assert_eq!(
+            q_sybil, q_sybil_upper,
+            "account quota key MUST be ASCII host-case-insensitive"
+        );
+        assert_eq!(q_sybil.len(), 96);
+        let q_honest = compute_ram_account_quota_key_sha384(&k_epoch, host, "org-honest");
+        assert_ne!(q_sybil, q_honest);
+        assert_ne!(
+            q_sybil,
+            compute_ram_account_quota_key_sha384(&k_epoch, "api.openai.com", "org-sybil"),
+            "account quota key MUST be domain-separated by host"
+        );
+
+        let n_sybil_t1 = compute_ram_nullifier_sha384(&k_epoch, host, "task-1", "org-sybil");
+        let n_sybil_t2 = compute_ram_nullifier_sha384(&k_epoch, host, "task-2", "org-sybil");
+        let n_sybil_t3 = compute_ram_nullifier_sha384(&k_epoch, host, "task-3", "org-sybil");
+        let n_sybil_t4 = compute_ram_nullifier_sha384(&k_epoch, host, "task-4", "org-sybil");
+        let n_honest_t3 = compute_ram_nullifier_sha384(&k_epoch, host, "task-3", "org-honest");
+        let n_honest_t4 = compute_ram_nullifier_sha384(&k_epoch, host, "task-4", "org-honest");
+        // All task-scoped nullifiers for the SAME account are cryptographically distinct!
+        assert_ne!(n_sybil_t1, n_sybil_t2);
+        assert_ne!(n_sybil_t2, n_sybil_t3);
+        assert_ne!(n_sybil_t1, q_sybil);
+
         let reg = TaskNullifierRegistry::new_in_memory()
             .with_limits(10, 20)
             .with_per_account_limit(2);
-        reg.check_capacity_for_new_entry("task-1", "acct-sybil")?;
-        assert!(reg.check_and_record("task-1", "acct-sybil")?);
-        reg.check_capacity_for_new_entry("task-2", "acct-sybil")?;
-        assert!(reg.check_and_record("task-2", "acct-sybil")?);
+        reg.check_capacity_for_new_entry("task-1", &n_sybil_t1, Some(&q_sybil))?;
+        assert!(reg.check_and_record("task-1", &n_sybil_t1, Some(&q_sybil))?);
+        reg.check_capacity_for_new_entry("task-2", &n_sybil_t2, Some(&q_sybil))?;
+        assert!(reg.check_and_record("task-2", &n_sybil_t2, Some(&q_sybil))?);
 
-        // 3rd distinct task for the same account MUST fail BOTH capacity precheck AND check_and_record!
+        // 3rd distinct task for the same account MUST fail BOTH capacity precheck AND check_and_record
+        // even though `n_sybil_t3` is a brand-new 384-bit nullifier hash!
         let cap_err = reg
-            .check_capacity_for_new_entry("task-3", "acct-sybil")
-            .expect_err("per-account cap MUST fail check_capacity_for_new_entry");
+            .check_capacity_for_new_entry("task-3", &n_sybil_t3, Some(&q_sybil))
+            .expect_err("per-account cap MUST fail check_capacity_for_new_entry on distinct task nullifier");
         assert!(format!("{cap_err:#}").contains("per-account task capacity"));
         assert!(
-            reg.check_and_record("task-3", "acct-sybil").is_err(),
+            reg.check_and_record("task-3", &n_sybil_t3, Some(&q_sybil))
+                .is_err(),
             "per-account cap MUST block 3rd task for same account"
         );
-        assert!(!reg.contains("task-3", "acct-sybil"));
+        assert!(!reg.contains("task-3", &n_sybil_t3));
 
-        // Existing duplicate still passes capacity precheck and returns Ok(false) on check_and_record.
-        reg.check_capacity_for_new_entry("task-1", "acct-sybil")?;
-        assert!(!reg.check_and_record("task-1", "acct-sybil")?);
+        // [R6-N-M3] Capacity precheck is strictly membership-independent (does NOT short-circuit
+        // to Ok(()) on seen pairs when account/global caps are reached), while atomic post-auth
+        // `check_and_record` still returns Ok(false) for existing duplicates.
+        assert!(
+            reg.check_capacity_for_new_entry("task-1", &n_sybil_t1, Some(&q_sybil))
+                .is_err(),
+            "seen pair at per-account cap MUST NOT short-circuit check_capacity_for_new_entry"
+        );
+        reg.check_capacity_pre_auth("task-1")?;
+        assert!(!reg.check_and_record("task-1", &n_sybil_t1, Some(&q_sybil))?);
 
         // A DIFFERENT honest account is NOT blocked by the Sybil account hitting its per-account cap!
-        reg.check_capacity_for_new_entry("task-3", "acct-honest")?;
-        assert!(reg.check_and_record("task-3", "acct-honest")?);
-        assert!(reg.contains("task-3", "acct-honest"));
+        reg.check_capacity_for_new_entry("task-3", &n_honest_t3, Some(&q_honest))?;
+        assert!(reg.check_and_record("task-3", &n_honest_t3, Some(&q_honest))?);
+        assert!(reg.contains("task-3", &n_honest_t3));
+
+        // Passing `None` (e.g. unlinkable QS-2 nullifiers) MUST NOT populate `account_quota_counts`.
+        let qs2_unlinked_1 = finalize_qs2_nullifier_sha384(&k_epoch, "chatgpt.com", "task-q1", &[0x11; 32]);
+        let qs2_unlinked_2 = finalize_qs2_nullifier_sha384(&k_epoch, "chatgpt.com", "task-q2", &[0x22; 32]);
+        let qs2_unlinked_3 = finalize_qs2_nullifier_sha384(&k_epoch, "chatgpt.com", "task-q3", &[0x33; 32]);
+        assert!(reg.check_and_record("task-q1", &qs2_unlinked_1, None)?);
+        assert!(reg.check_and_record("task-q2", &qs2_unlinked_2, None)?);
+        assert!(reg.check_and_record("task-q3", &qs2_unlinked_3, None)?);
+        {
+            let guard = reg.state.lock().unwrap();
+            assert_eq!(
+                guard.account_quota_counts.len(),
+                2,
+                "only keyed RAM quota entries (org-sybil, org-honest) should inhabit account_quota_counts"
+            );
+            assert_eq!(guard.account_quota_counts.get(&q_sybil), Some(&2));
+            assert_eq!(guard.account_quota_counts.get(&q_honest), Some(&1));
+        }
 
         // Trait-object `Arc<dyn NullifierStore>::check_capacity_for_new_entry` enforces identical caps!
         let trait_store: Arc<dyn NullifierStore> = Arc::new(reg);
         assert!(
             trait_store
-                .check_capacity_for_new_entry("task-4", "acct-sybil")
+                .check_capacity_for_new_entry("task-4", &n_sybil_t4, Some(&q_sybil))
                 .is_err()
         );
         assert!(
             trait_store
-                .check_capacity_for_new_entry("task-4", "acct-honest")
+                .check_capacity_for_new_entry("task-4", &n_honest_t4, Some(&q_honest))
                 .is_ok()
         );
 
-        // 2. Compact JSON persistence + backward compatibility with legacy pretty-printed JSON.
+        // 2. Compact JSON persistence + backward compatibility with legacy pretty-printed JSON
+        //    (including a legacy file with a task literally named `"entries"`) + cross-restart
+        //    persistence of `account_quota_counts`.
         let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "noldor-nullifier-r2-m5-test-{}-{seq}",
             std::process::id()
         ));
-        fs::create_dir_all(&dir)?;
+        create_private_test_dir(&dir)?;
         let reg_path = dir.join("nullifiers.json");
 
-        // Pre-seed a legacy pretty-printed JSON file on disk and confirm open_or_create reads it.
-        let legacy_pretty = "{\n  \"legacy-task\": [\n    \"acct-legacy\"\n  ]\n}\n";
+        // Pre-seed a legacy pretty-printed JSON file on disk (with both a normal task AND a task
+        // literally named `"entries"`) and confirm open_or_create reads it unambiguously.
+        let legacy_pretty = "{\n  \"entries\": [\n    \"acct-named-entries\"\n  ],\n  \"legacy-task\": [\n    \"acct-legacy\"\n  ]\n}\n";
         fs::write(&reg_path, legacy_pretty.as_bytes())?;
+        #[cfg(unix)]
+        fs::set_permissions(&reg_path, fs::Permissions::from_mode(0o600))?;
         {
             let opened = TaskNullifierRegistry::open_or_create(&reg_path)?;
             assert!(opened.contains("legacy-task", "acct-legacy"));
-            assert!(opened.check_and_record("new-task", "acct-new")?);
+            assert!(opened.contains("entries", "acct-named-entries"));
+            assert!(opened.check_and_record("task-1", &n_sybil_t1, Some(&q_sybil))?);
+            assert!(opened.check_and_record("task-2", &n_sybil_t2, Some(&q_sybil))?);
 
             // Persisted file MUST now be compact JSON (single line + trailing newline).
             let on_disk = fs::read_to_string(&reg_path)?;
@@ -3480,6 +6164,10 @@ mod tests {
                 on_disk.lines().count(),
                 1,
                 "TaskNullifierRegistry MUST persist compact single-line JSON, got: {on_disk:?}"
+            );
+            assert!(
+                on_disk.contains("account_quota_counts"),
+                "persisted V2 JSON MUST record account_quota_counts"
             );
 
             // 3. Unix `flock` exclusion: second open_or_create AND cross-process flock MUST fail!
@@ -3545,13 +6233,1604 @@ mod tests {
             }
         }
 
-        // Once all holders exit, open_or_create succeeds cleanly and sees persisted data.
-        let reopened = TaskNullifierRegistry::open_or_create(&reg_path)?;
+        // Once all holders exit, open_or_create succeeds cleanly, sees persisted entries AND
+        // persisted `account_quota_counts` so per-account cap survives restarts!
+        let reopened = TaskNullifierRegistry::open_or_create(&reg_path)?.with_per_account_limit(2);
         assert!(reopened.contains("legacy-task", "acct-legacy"));
-        assert!(reopened.contains("new-task", "acct-new"));
+        assert!(reopened.contains("entries", "acct-named-entries"));
+        assert!(reopened.contains("task-1", &n_sybil_t1));
+        assert!(reopened.contains("task-2", &n_sybil_t2));
+        assert!(
+            reopened
+                .check_capacity_for_new_entry("task-3", &n_sybil_t3, Some(&q_sybil))
+                .is_err(),
+            "persisted account_quota_counts MUST continue enforcing per-account cap after reopen"
+        );
+        assert!(
+            reopened
+                .check_and_record("task-3", &n_sybil_t3, Some(&q_sybil))
+                .is_err()
+        );
         drop(reopened);
 
+        // 4. Verify full rollback (entries + total_entries + account_quota_counts) on persist failure.
+        {
+            let rollback_dir = dir.join("rollback-sub");
+            create_private_test_dir(&rollback_dir)?;
+            let rollback_path = rollback_dir.join("nullifiers.json");
+            let reg_rb = TaskNullifierRegistry::open_or_create(&rollback_path)?;
+            // Replace target file with a directory to force atomic persist failure!
+            fs::remove_file(&rollback_path)?;
+            fs::create_dir(&rollback_path)?;
+            assert!(
+                reg_rb
+                    .check_and_record("task-rb", &n_sybil_t1, Some(&q_sybil))
+                    .is_err(),
+                "persist failure onto directory path MUST fail"
+            );
+            assert!(!reg_rb.contains("task-rb", &n_sybil_t1));
+            let guard = reg_rb.state.lock().unwrap();
+            assert_eq!(guard.total_entries, 0, "total_entries MUST roll back on persist failure");
+            assert!(guard.entries.is_empty(), "entries MUST roll back on persist failure");
+            assert!(
+                guard.account_quota_counts.is_empty(),
+                "account_quota_counts MUST roll back on persist failure"
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_r5_bound_db_dirfd_hardening_post_rename_indeterminate_and_exact_byte_cap() -> Result<()>
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "noldor-r5-nullifier-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        create_private_test_dir(&dir)?;
+
+        // 1. [A3-H1] `open_or_create_bound` binds signing_key_fingerprint_sha384 + epoch and
+        //    fails closed on mismatch while preserving backward compatibility via `open_or_create`.
+        let fp1 = "a".repeat(96);
+        let fp2 = "b".repeat(96);
+        let epoch1 = "epoch-2026-q1";
+        let epoch2 = "epoch-2026-q2";
+        let bound_path = dir.join("bound-nullifiers.json");
+        {
+            let reg = TaskNullifierRegistry::open_or_create_bound(
+                &bound_path,
+                Some(&fp1),
+                Some(epoch1),
+            )?;
+            assert!(reg.check_and_record("task-b1", "nul-b1", Some("acct-b1"))?);
+            let on_disk = fs::read_to_string(&bound_path)?;
+            assert!(on_disk.contains(&fp1));
+            assert!(on_disk.contains(epoch1));
+        }
+
+        // Reopen with matching fingerprint + epoch succeeds & preserves entries.
+        {
+            let reg = TaskNullifierRegistry::open_or_create_bound(
+                &bound_path,
+                Some(&fp1),
+                Some(epoch1),
+            )?;
+            assert!(reg.contains("task-b1", "nul-b1"));
+        }
+
+        // Reopen with mismatched fingerprint FAILS CLOSED.
+        let err_fp = TaskNullifierRegistry::open_or_create_bound(
+            &bound_path,
+            Some(&fp2),
+            Some(epoch1),
+        )
+        .expect_err("mismatched signing_key_fingerprint_sha384 MUST fail closed");
+        assert!(
+            format!("{err_fp:#}").contains("signing_key_fingerprint_sha384"),
+            "unexpected err_fp: {err_fp:#}"
+        );
+
+        // Reopen with mismatched epoch FAILS CLOSED.
+        let err_epoch = TaskNullifierRegistry::open_or_create_bound(
+            &bound_path,
+            Some(&fp1),
+            Some(epoch2),
+        )
+        .expect_err("mismatched epoch MUST fail closed");
+        assert!(
+            format!("{err_epoch:#}").contains("epoch"),
+            "unexpected err_epoch: {err_epoch:#}"
+        );
+
+        // Backward-compatible `open_or_create` preserves stored bindings on disk across writes!
+        {
+            let reg = TaskNullifierRegistry::open_or_create(&bound_path)?;
+            assert!(reg.contains("task-b1", "nul-b1"));
+            assert!(reg.check_and_record("task-b2", "nul-b2", Some("acct-b2"))?);
+        }
+        assert!(
+            TaskNullifierRegistry::open_or_create_bound(&bound_path, Some(&fp2), Some(epoch1))
+                .is_err(),
+            "open_or_create MUST preserve stored fingerprint binding across writes"
+        );
+
+        // [R6-N-H3] Populated legacy unbound DB MUST be rejected by `open_or_create_bound`
+        // and require explicit operator migration via `migrate_legacy_binding`.
+        let legacy_path = dir.join("legacy-adopt.json");
+        fs::write(&legacy_path, r#"{"t-leg":["n-leg"]}"#)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&legacy_path, fs::Permissions::from_mode(0o600))?;
+        }
+        let populated_err = TaskNullifierRegistry::open_or_create_bound(
+            &legacy_path,
+            Some(&fp1),
+            Some(epoch1),
+        )
+        .expect_err("populated legacy unbound DB MUST fail closed in open_or_create_bound");
+        assert!(format!("{populated_err:#}").contains("migrate_legacy_binding"));
+        {
+            let reg = TaskNullifierRegistry::migrate_legacy_binding(&legacy_path, &fp1, epoch1)?;
+            assert!(reg.contains("t-leg", "n-leg"));
+            reg.verify_binding(&fp1, epoch1)?;
+        }
+        assert!(
+            TaskNullifierRegistry::open_or_create_bound(&legacy_path, Some(&fp2), Some(epoch1))
+                .is_err(),
+            "migrated binding on legacy DB MUST be persisted and enforced on reopen"
+        );
+
+        // Empty legacy unbound DB (`{}`) IS automatically bound by `open_or_create_bound`.
+        let empty_legacy_path = dir.join("legacy-empty.json");
+        fs::write(&empty_legacy_path, r#"{}"#)?;
+        #[cfg(unix)]
+        fs::set_permissions(&empty_legacy_path, fs::Permissions::from_mode(0o600))?;
+        {
+            let reg = TaskNullifierRegistry::open_or_create_bound(
+                &empty_legacy_path,
+                Some(&fp1),
+                Some(epoch1),
+            )?;
+            reg.verify_binding(&fp1, epoch1)?;
+        }
+        assert!(
+            TaskNullifierRegistry::open_or_create_bound(&empty_legacy_path, Some(&fp2), Some(epoch1))
+                .is_err(),
+            "auto-bound empty legacy DB MUST persist and enforce binding on reopen"
+        );
+
+        // 2. [A3-M8/M13] Unix fstat mode check (`mode & 0o022 == 0`) & `O_DIRECTORY | O_NOFOLLOW`
+        //    on parent directory.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            let bad_mode_path = dir.join("group-writable.json");
+            fs::write(&bad_mode_path, r#"{"entries":{}}"#)?;
+            fs::set_permissions(&bad_mode_path, fs::Permissions::from_mode(0o660))?;
+            let mode_err = TaskNullifierRegistry::open_or_create(&bad_mode_path)
+                .expect_err("group-writable 0o660 DB file MUST fail closed");
+            assert!(format!("{mode_err:#}").contains("group/world-writable"));
+
+            fs::set_permissions(&bad_mode_path, fs::Permissions::from_mode(0o606))?;
+            assert!(
+                TaskNullifierRegistry::open_or_create(&bad_mode_path).is_err(),
+                "world-writable 0o606 DB file MUST fail closed"
+            );
+
+            // Symlinked parent directory MUST be rejected by `O_DIRECTORY | O_NOFOLLOW`!
+            let real_sub = dir.join("real-sub");
+            create_private_test_dir(&real_sub)?;
+            let sym_sub = dir.join("sym-sub");
+            symlink(&real_sub, &sym_sub)?;
+            let sym_parent_db = sym_sub.join("nullifiers.json");
+            let sym_err = TaskNullifierRegistry::open_or_create(&sym_parent_db)
+                .expect_err("symlinked parent directory MUST be rejected by O_DIRECTORY|O_NOFOLLOW");
+            assert!(
+                format!("{sym_err:#}").contains("symlink")
+                    || format!("{sym_err:#}").contains("parent directory"),
+                "unexpected symlink parent error: {sym_err:#}"
+            );
+        }
+
+        // 3. [A3-M9] Post-rename dir-sync failure (`PersistOutcome::IndeterminatePostRename`)
+        //    MUST fail closed WITHOUT rolling back the already-renamed entry in memory!
+        {
+            let indet_path = dir.join("indeterminate.json");
+            let reg = TaskNullifierRegistry::open_or_create(&indet_path)?
+                .with_fail_post_rename_sync(true);
+            let err = reg
+                .check_and_record("task-indet", "nul-indet-1", Some("acct-indet"))
+                .expect_err("post-rename dir-sync failure MUST return Err (fail closed)");
+            assert!(format!("{err:#}").contains("indeterminate"));
+            assert!(
+                reg.contains("task-indet", "nul-indet-1"),
+                "already-renamed entry MUST NOT be rolled back in RAM on post-rename sync failure"
+            );
+            // Retry of same (task, nullifier) MUST return Ok(false) (SYBIL_DUPLICATE), never double-accept!
+            assert!(
+                !reg.check_and_record("task-indet", "nul-indet-1", Some("acct-indet"))?,
+                "subsequent retry after indeterminate post-rename sync MUST detect duplicate"
+            );
+            let on_disk = fs::read_to_string(&indet_path)?;
+            assert!(
+                on_disk.contains("nul-indet-1"),
+                "renamed file on disk already contains the committed nullifier"
+            );
+        }
+
+        // 4. [A3-L15] `check_capacity_for_new_entry` enforces exact compact JSON serialized byte
+        //    delta against `max_db_file_bytes` pre-send!
+        {
+            let cap_path = dir.join("exact-cap.json");
+            let reg_probe = TaskNullifierRegistry::open_or_create_bound(
+                &cap_path,
+                Some(&fp1),
+                Some(epoch1),
+            )?;
+            assert!(reg_probe.check_and_record("t-cap-1", "n-cap-1", Some("q-cap-1"))?);
+            let base_bytes = fs::read(&cap_path)?.len();
+
+            // Measure exact serialized size with one additional entry (new task + new quota key).
+            let exact_after = {
+                let mut probe_entries: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                probe_entries.insert("t-cap-1".into(), ["n-cap-1".into()].into_iter().collect());
+                probe_entries.insert("t-cap-2".into(), ["n-cap-2".into()].into_iter().collect());
+                let mut probe_quotas: BTreeMap<String, usize> = BTreeMap::new();
+                probe_quotas.insert("q-cap-1".into(), 1);
+                probe_quotas.insert("q-cap-2".into(), 1);
+                compute_serialized_registry_bytes(
+                    &probe_entries,
+                    &probe_quotas,
+                    Some(&fp1),
+                    Some(epoch1),
+                )
+            };
+            assert!(exact_after > base_bytes);
+            drop(reg_probe);
+
+            // Set cap to `exact_after - 1`: pre-send check AND check_and_record MUST reject!
+            let reg_tight = TaskNullifierRegistry::open_or_create_bound(
+                &cap_path,
+                Some(&fp1),
+                Some(epoch1),
+            )?
+            .with_max_file_bytes(exact_after - 1);
+            let pre_err = reg_tight
+                .check_capacity_for_new_entry("t-cap-2", "n-cap-2", Some("q-cap-2"))
+                .expect_err("exact_after - 1 MUST fail pre-send capacity check");
+            assert!(format!("{pre_err:#}").contains("serialized size"));
+            assert!(
+                reg_tight
+                    .check_and_record("t-cap-2", "n-cap-2", Some("q-cap-2"))
+                    .is_err()
+            );
+            assert!(!reg_tight.contains("t-cap-2", "n-cap-2"));
+            drop(reg_tight);
+
+            // Set cap to `exact_after`: pre-send check AND check_and_record MUST succeed with exact length!
+            let reg_exact = TaskNullifierRegistry::open_or_create_bound(
+                &cap_path,
+                Some(&fp1),
+                Some(epoch1),
+            )?
+            .with_max_file_bytes(exact_after);
+            reg_exact.check_capacity_for_new_entry("t-cap-2", "n-cap-2", Some("q-cap-2"))?;
+            assert!(reg_exact.check_and_record("t-cap-2", "n-cap-2", Some("q-cap-2"))?);
+            assert_eq!(fs::read(&cap_path)?.len(), exact_after);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_r6_qs2_full_payload_json_path_pinning_duplicates_and_unpadded_tails()
+    -> Result<()> {
+        let header_b64 = encode_b64url_no_pad(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let sig_b64 = encode_b64url_no_pad(&[0xCDu8; 64]);
+        let k_epoch = derive_nullifier_epoch_key(b"r6-m2-l1-test-seed", "2026-W51");
+        let salt = derive_nullifier_salt(&k_epoch, "chatgpt.com", "task-r6-m2-l1");
+
+        // Helper to craft a raw `JwtNullifierSpec` pointing at an arbitrary byte offset `delim_pos`
+        // inside `payload_bytes`, bypassing the honest locator so we can prove in-ZK rejection.
+        let craft_manual_spec = |layout: &Record0Layout,
+                                 jwt: &str,
+                                 payload_bytes: &[u8],
+                                 delim_pos: usize,
+                                 claim_key: JwtClaimKey,
+                                 val_len: usize|
+         -> Result<JwtNullifierSpec> {
+            let dot1_rel = jwt.find('.').expect("dot1");
+            let dot2_rel = jwt.rfind('.').expect("dot2");
+            let payload_b64_len = dot2_rel - (dot1_rel + 1);
+            let dec_start = (delim_pos / 3) * 3;
+            let prefix_skip = (delim_pos - dec_start) as u8;
+            let claim_b64_rel = (dec_start / 3) * 4;
+            let needed_dec = (prefix_skip as usize) + 1 + claim_key.key_bytes().len() + val_len + 2;
+            assert!(delim_pos + 1 + claim_key.key_bytes().len() + val_len + 2 <= payload_bytes.len());
+            let remaining_b64 = payload_b64_len - claim_b64_rel;
+            let full_quad = needed_dec.div_ceil(3) * 4;
+            let slice_b64_len = if full_quad <= remaining_b64 {
+                full_quad
+            } else {
+                remaining_b64
+            };
+            let spec = JwtNullifierSpec {
+                auth_span_index: 1,
+                dot1_rel,
+                dot2_rel,
+                claim_b64_rel,
+                slice_b64_len,
+                prefix_skip,
+                val_len,
+                claim_key,
+            };
+            validate_jwt_nullifier_spec(layout, &spec)?;
+            Ok(spec)
+        };
+
+        let (mut ctx_p, mut ctx_v) = test_st_context(1 << 20);
+        let mut ferret_p = DualFerretClient::new();
+        let mut ferret_v = DualFerretServer::new();
+        tokio::try_join!(
+            ferret_p.prewarm_sequential(&mut ctx_p, 0, 900_000),
+            ferret_v.prewarm_sequential(&mut ctx_v, 0, 900_000),
+        )?;
+
+        // --------------------------------------------------------------------
+        // 1. [R6-N-L1] Canonical 2-char AND 3-char unpadded final Base64URL tails!
+        //    Both `Sub` and `ChatgptUserId` whose closing `}` sits in the partial tail MUST pass,
+        //    while flipping an unused trailing bit (RFC 4648 §3.5) MUST fail in-ZK!
+        // --------------------------------------------------------------------
+        let tail_cases: &[(&[u8], JwtClaimKey, &str, usize)] = &[
+            // 16 bytes -> 22 b64 chars (rem 2)
+            (br#"{"sub":"user-1"}"#, JwtClaimKey::Sub, "user-1", 2),
+            // 17 bytes -> 23 b64 chars (rem 3)
+            (br#"{"sub":"user-12"}"#, JwtClaimKey::Sub, "user-12", 3),
+            // 64 bytes -> 86 b64 chars (rem 2)
+            (
+                br#"{"https://api.openai.com/auth":{"chatgpt_user_id":"user-tail1"}}"#,
+                JwtClaimKey::ChatgptUserId,
+                "user-tail1",
+                2,
+            ),
+            // 65 bytes -> 87 b64 chars (rem 3)
+            (
+                br#"{"https://api.openai.com/auth":{"chatgpt_user_id":"user-tail12"}}"#,
+                JwtClaimKey::ChatgptUserId,
+                "user-tail12",
+                3,
+            ),
+        ];
+
+        for &(payload, expected_key, expected_uid, expected_rem) in tail_cases {
+            let pay_b64 = encode_b64url_no_pad(payload);
+            assert_eq!(
+                pay_b64.len() % 4,
+                expected_rem,
+                "test vector must exercise rem={expected_rem} unpadded Base64URL tail"
+            );
+            let jwt = format!("{header_b64}.{pay_b64}.{sig_b64}");
+            let (layout, secret) = make_chatgpt_record0(jwt.as_bytes(), b"acct-tail");
+            let spec = locate_jwt_nullifier_spec_with_key(&layout, &secret, expected_key)?;
+            assert_eq!(spec.claim_key, expected_key);
+            assert_eq!(spec.val_len, expected_uid.len());
+
+            // Verify direct circuit + real mpz-zk acceptance!
+            let (p_ok, v_ok) = run_real_mpz_zk_nullifier(
+                &ferret_p,
+                &ferret_v,
+                &mut ctx_p,
+                &mut ctx_v,
+                &layout,
+                &secret,
+                &spec,
+                salt,
+            )
+            .await;
+            let expected_hash = compute_native_qs2_nullifier_hash(&salt, expected_uid.as_bytes());
+            assert_eq!(p_ok?, expected_hash);
+            assert_eq!(v_ok?, expected_hash);
+
+            // Corrupt an unused trailing bit in the final Base64URL char (non-canonical RFC 4648 §3.5):
+            // low bit 0 of the final 6-bit symbol is ALWAYS an unused trailing bit for rem 2 and rem 3!
+            let mut noncanon_b64 = pay_b64.as_bytes().to_vec();
+            let last_val = decode_b64url_char(*noncanon_b64.last().unwrap()).unwrap();
+            let flipped_val = last_val ^ 0x01;
+            *noncanon_b64.last_mut().unwrap() = B64URL_ALPHABET[flipped_val as usize];
+            assert!(
+                decode_b64url_no_pad(&noncanon_b64).is_none(),
+                "native decoder must reject non-zero unused tail bit"
+            );
+            let delim_pos = (spec.claim_b64_rel / 4) * 3 + (spec.prefix_skip as usize);
+            let circ = jwt_b64url_claim_extract_circuit(
+                noncanon_b64.len(),
+                delim_pos,
+                spec.claim_key,
+                spec.val_len,
+            );
+            let out_bytes = lsb0_bits_to_bytes(&circ.evaluate(bytes_to_lsb0_bits(&noncanon_b64))?);
+            assert_eq!(
+                out_bytes[0], 0x00,
+                "circuit MUST reject non-zero RFC 4648 §3.5 trailing bits for rem={expected_rem}"
+            );
+        }
+
+        // --------------------------------------------------------------------
+        // 2. [R6-N-M2] Out-of-path decoys MUST be ignored by locator AND rejected in-ZK!
+        // --------------------------------------------------------------------
+        // (a) Decoy `chatgpt_user_id` inside `"https://api.openai.com/profile"` + real inside `/auth`:
+        let profile_decoy_pay = br#"{"https://api.openai.com/profile":{"chatgpt_user_id":"user-decoy-prof"},"https://api.openai.com/auth":{"chatgpt_user_id":"user-real-auth"}}"#;
+        let profile_decoy_b64 = encode_b64url_no_pad(profile_decoy_pay);
+        let profile_decoy_jwt = format!("{header_b64}.{profile_decoy_b64}.{sig_b64}");
+        let (prof_layout, prof_secret) = make_chatgpt_record0(profile_decoy_jwt.as_bytes(), b"a");
+        let honest_prof = locate_jwt_nullifier_spec_with_key(
+            &prof_layout,
+            &prof_secret,
+            JwtClaimKey::ChatgptUserId,
+        )?;
+        assert_eq!(honest_prof.val_len, "user-real-auth".len());
+        let (p_real, v_real) = run_real_mpz_zk_nullifier(
+            &ferret_p,
+            &ferret_v,
+            &mut ctx_p,
+            &mut ctx_v,
+            &prof_layout,
+            &prof_secret,
+            &honest_prof,
+            salt,
+        )
+        .await;
+        assert_eq!(
+            p_real?,
+            compute_native_qs2_nullifier_hash(&salt, b"user-real-auth")
+        );
+        assert_eq!(
+            v_real?,
+            compute_native_qs2_nullifier_hash(&salt, b"user-real-auth")
+        );
+
+        // Adversarial prover crafts spec pointing at decoy inside `/profile`: MUST fail in-ZK!
+        let decoy_marker = br#"{"chatgpt_user_id":"user-decoy-prof""#;
+        let decoy_delim = profile_decoy_pay
+            .windows(decoy_marker.len())
+            .position(|w| w == decoy_marker)
+            .unwrap();
+        let evil_prof_spec = craft_manual_spec(
+            &prof_layout,
+            &profile_decoy_jwt,
+            profile_decoy_pay,
+            decoy_delim,
+            JwtClaimKey::ChatgptUserId,
+            "user-decoy-prof".len(),
+        )?;
+        let (p_decoy, v_decoy) = run_real_mpz_zk_nullifier(
+            &ferret_p,
+            &ferret_v,
+            &mut ctx_p,
+            &mut ctx_v,
+            &prof_layout,
+            &prof_secret,
+            &evil_prof_spec,
+            salt,
+        )
+        .await;
+        assert!(p_decoy.is_err(), "decoy inside /profile MUST fail on prover");
+        assert!(v_decoy.is_err(), "decoy inside /profile MUST fail on verifier");
+
+        // (b) Top-level decoy `chatgpt_user_id` (depth 1, outside `/auth`): MUST fail in-ZK!
+        let toplevel_decoy_pay = br#"{"chatgpt_user_id":"user-top-decoy","https://api.openai.com/auth":{"chatgpt_user_id":"user-real-auth"}}"#;
+        let toplevel_decoy_b64 = encode_b64url_no_pad(toplevel_decoy_pay);
+        let toplevel_decoy_jwt = format!("{header_b64}.{toplevel_decoy_b64}.{sig_b64}");
+        let (top_layout, top_secret) = make_chatgpt_record0(toplevel_decoy_jwt.as_bytes(), b"a");
+        let evil_top_spec = craft_manual_spec(
+            &top_layout,
+            &toplevel_decoy_jwt,
+            toplevel_decoy_pay,
+            0,
+            JwtClaimKey::ChatgptUserId,
+            "user-top-decoy".len(),
+        )?;
+        let top_circ = jwt_b64url_claim_extract_circuit(
+            toplevel_decoy_b64.len(),
+            0,
+            JwtClaimKey::ChatgptUserId,
+            "user-top-decoy".len(),
+        );
+        assert_eq!(
+            lsb0_bits_to_bytes(&top_circ.evaluate(bytes_to_lsb0_bits(toplevel_decoy_b64.as_bytes()))?)[0],
+            0x00,
+            "top-level chatgpt_user_id outside /auth MUST fail in-ZK"
+        );
+        let honest_top = locate_jwt_nullifier_spec_with_key(
+            &top_layout,
+            &top_secret,
+            JwtClaimKey::ChatgptUserId,
+        )?;
+        assert_eq!(honest_top.val_len, "user-real-auth".len());
+        let _ = evil_top_spec;
+
+        // (c) Nested decoy `"sub"` inside sub-object MUST fail in-ZK when targeted by `JwtClaimKey::Sub`!
+        let nested_sub_pay = br#"{"nested":{"sub":"user-nested-decoy"},"sub":"user-real-sub"}"#;
+        let nested_sub_b64 = encode_b64url_no_pad(nested_sub_pay);
+        let nested_sub_delim = nested_sub_pay
+            .windows(br#"{"sub":"user-nested-decoy""#.len())
+            .position(|w| w == br#"{"sub":"user-nested-decoy""#)
+            .unwrap();
+        let nested_sub_circ = jwt_b64url_claim_extract_circuit(
+            nested_sub_b64.len(),
+            nested_sub_delim,
+            JwtClaimKey::Sub,
+            "user-nested-decoy".len(),
+        );
+        assert_eq!(
+            lsb0_bits_to_bytes(&nested_sub_circ.evaluate(bytes_to_lsb0_bits(nested_sub_b64.as_bytes()))?)[0],
+            0x00,
+            "nested sub inside sub-object MUST fail in-ZK"
+        );
+
+        // --------------------------------------------------------------------
+        // 3. [R6-N-M2] Duplicate keys, duplicate auth objects, whitespace-padded duplicates,
+        //    unicode-escaped keys, and concatenated root objects MUST ALL fail in-ZK!
+        // --------------------------------------------------------------------
+        let dup_cases: &[(&[u8], JwtClaimKey, &str, &str)] = &[
+            // Duplicate `chatgpt_user_id` inside `/auth`
+            (
+                br#"{"https://api.openai.com/auth":{"chatgpt_user_id":"user-one","chatgpt_user_id":"user-two"}}"#,
+                JwtClaimKey::ChatgptUserId,
+                "user-one",
+                "duplicate chatgpt_user_id inside /auth",
+            ),
+            // Duplicate `"https://api.openai.com/auth"` objects
+            (
+                br#"{"https://api.openai.com/auth":{"chatgpt_user_id":"user-one"},"https://api.openai.com/auth":{"chatgpt_user_id":"user-two"}}"#,
+                JwtClaimKey::ChatgptUserId,
+                "user-one",
+                "duplicate https://api.openai.com/auth objects",
+            ),
+            // Whitespace-padded duplicate `"https://api.openai.com/auth" : { ... }`
+            (
+                br#"{"https://api.openai.com/auth":{"chatgpt_user_id":"user-one"}, "https://api.openai.com/auth" : {"x":1}}"#,
+                JwtClaimKey::ChatgptUserId,
+                "user-one",
+                "whitespace-padded duplicate /auth key",
+            ),
+            // Duplicate top-level `"sub"`
+            (
+                br#"{"sub":"user-one","sub":"user-two"}"#,
+                JwtClaimKey::Sub,
+                "user-one",
+                "duplicate top-level sub",
+            ),
+            // Whitespace-padded duplicate top-level `"sub" : "user-two"`
+            (
+                br#"{"sub":"user-one", "sub" : "user-two"}"#,
+                JwtClaimKey::Sub,
+                "user-one",
+                "whitespace-padded duplicate sub",
+            ),
+            // Unicode-escaped key at depth 1 (`\u0073ub`)
+            (
+                br#"{"sub":"user-one","\u0073ub":"user-two"}"#,
+                JwtClaimKey::Sub,
+                "user-one",
+                "unicode-escaped depth-1 key",
+            ),
+            // Unicode-escaped key inside `/auth`
+            (
+                br#"{"https://api.openai.com/auth":{"chatgpt_user_id":"user-one","chatgpt_\u0075ser_id":"user-two"}}"#,
+                JwtClaimKey::ChatgptUserId,
+                "user-one",
+                "unicode-escaped depth-2 auth key",
+            ),
+            // Concatenated root JSON objects `{"sub":"user-one"}{"sub":"user-two"}`
+            (
+                br#"{"sub":"user-one"}{"sub":"user-two"}"#,
+                JwtClaimKey::Sub,
+                "user-one",
+                "concatenated root JSON objects",
+            ),
+        ];
+
+        for &(pay, key, val, desc) in dup_cases {
+            let pay_b64 = encode_b64url_no_pad(pay);
+            let jwt = format!("{header_b64}.{pay_b64}.{sig_b64}");
+            let (layout, secret) = make_chatgpt_record0(jwt.as_bytes(), b"acct-dup");
+            assert!(
+                locate_jwt_nullifier_spec_with_key(&layout, &secret, key).is_err(),
+                "locator MUST reject {desc}"
+            );
+            let needle = format!("{}{val}\"", String::from_utf8_lossy(key.key_bytes()));
+            let key_pos = pay
+                .windows(needle.len())
+                .position(|w| w == needle.as_bytes())
+                .expect("first occurrence present");
+            let delim_pos = key_pos - 1;
+            let circ = jwt_b64url_claim_extract_circuit(pay_b64.len(), delim_pos, key, val.len());
+            let out = lsb0_bits_to_bytes(&circ.evaluate(bytes_to_lsb0_bits(pay_b64.as_bytes()))?);
+            assert_eq!(out[0], 0x00, "in-ZK circuit MUST reject {desc}");
+        }
+
+        // Also run a real mpz-zk rejection on duplicate `chatgpt_user_id` inside `/auth`!
+        let dup_uid_pay = br#"{"https://api.openai.com/auth":{"chatgpt_user_id":"user-one","chatgpt_user_id":"user-two"}}"#;
+        let dup_uid_b64 = encode_b64url_no_pad(dup_uid_pay);
+        let dup_uid_jwt = format!("{header_b64}.{dup_uid_b64}.{sig_b64}");
+        let (dup_layout, dup_secret) = make_chatgpt_record0(dup_uid_jwt.as_bytes(), b"acct-dup");
+        let dup_delim = dup_uid_pay
+            .windows(br#"{"chatgpt_user_id":"user-one""#.len())
+            .position(|w| w == br#"{"chatgpt_user_id":"user-one""#)
+            .unwrap();
+        let dup_spec = craft_manual_spec(
+            &dup_layout,
+            &dup_uid_jwt,
+            dup_uid_pay,
+            dup_delim,
+            JwtClaimKey::ChatgptUserId,
+            "user-one".len(),
+        )?;
+        let (p_dup, v_dup) = run_real_mpz_zk_nullifier(
+            &ferret_p,
+            &ferret_v,
+            &mut ctx_p,
+            &mut ctx_v,
+            &dup_layout,
+            &dup_secret,
+            &dup_spec,
+            salt,
+        )
+        .await;
+        assert!(p_dup.is_err(), "duplicate chatgpt_user_id MUST fail on prover in mpz-zk");
+        assert!(v_dup.is_err(), "duplicate chatgpt_user_id MUST fail on verifier in mpz-zk");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_r6_registry_dir_permissions_legacy_migration_preauth_capacity_binding_and_empty_tasks()
+    -> Result<()> {
+        let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "noldor-r6-nullifier-test-{}-{seq}",
+            std::process::id()
+        ));
+        create_private_test_dir(&root)?;
+
+        // 1. [R6-N-H2] On Unix, group-writable (`0o770`), world-writable (`0o777`), AND sticky
+        //    world-writable (`0o1777`, like `/tmp`) parent directories MUST be rejected BEFORE
+        //    creating `<db>.lock`!
+        #[cfg(unix)]
+        {
+            for (label, mode) in [
+                ("group-writable-770", 0o770u32),
+                ("world-writable-777", 0o777u32),
+                ("sticky-world-writable-1777", 0o1777u32),
+            ] {
+                let bad_dir = root.join(label);
+                fs::create_dir_all(&bad_dir)?;
+                fs::set_permissions(&bad_dir, fs::Permissions::from_mode(mode))?;
+                let bad_db = bad_dir.join("nullifiers.json");
+                let err = TaskNullifierRegistry::open_or_create(&bad_db)
+                    .expect_err(&format!("{label} parent directory MUST be rejected"));
+                assert!(
+                    format!("{err:#}").contains("group/world-writable"),
+                    "unexpected error for {label}: {err:#}"
+                );
+                assert!(
+                    !sidecar_lock_path(&bad_db).exists(),
+                    "sidecar lock file MUST NOT be created in rejected parent dir {label}"
+                );
+                // Restore 0o700 so remove_dir_all cleans up reliably.
+                let _ = fs::set_permissions(&bad_dir, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        // 2. [R6-N-H3 + R6-N-M11] Explicit legacy migration + `verify_binding` on both concrete
+        //    `TaskNullifierRegistry` and `Arc<dyn NullifierStore>`.
+        let fp1 = "1".repeat(96);
+        let fp2 = "2".repeat(96);
+        let ep1 = "epoch-r6-1";
+        let ep2 = "epoch-r6-2";
+
+        // Unbound in-memory registry passes `verify_binding`.
+        let mem = TaskNullifierRegistry::new_in_memory();
+        mem.verify_binding(&fp1, ep1)?;
+        assert!(mem.verify_binding("", ep1).is_err());
+        assert!(mem.verify_binding(&fp1, "  ").is_err());
+
+        // `migrate_legacy_binding` rejects non-existent file.
+        assert!(
+            TaskNullifierRegistry::migrate_legacy_binding(&root.join("missing.json"), &fp1, ep1)
+                .is_err()
+        );
+
+        // Populated legacy DB rejected by `open_or_create_bound`, migrated by `migrate_legacy_binding`.
+        let pop_legacy = root.join("pop-legacy.json");
+        fs::write(&pop_legacy, r#"{"task-hist":["nul-hist"]}"#)?;
+        #[cfg(unix)]
+        fs::set_permissions(&pop_legacy, fs::Permissions::from_mode(0o600))?;
+
+        // Opening unbound via `open_or_create` works for backward compat, but `verify_binding`
+        // rejects an unbound persistent DB so it cannot be attached silently to a Verifier!
+        {
+            let unbound = TaskNullifierRegistry::open_or_create(&pop_legacy)?;
+            assert!(
+                unbound.verify_binding(&fp1, ep1).is_err(),
+                "unbound persistent registry MUST fail verify_binding"
+            );
+        }
+        assert!(
+            TaskNullifierRegistry::open_or_create_bound(&pop_legacy, Some(&fp1), Some(ep1))
+                .is_err()
+        );
+        {
+            let migrated = TaskNullifierRegistry::migrate_legacy_binding(&pop_legacy, &fp1, ep1)?;
+            assert!(migrated.contains("task-hist", "nul-hist"));
+            assert_eq!(migrated.signing_key_fingerprint_sha384(), Some(fp1.as_str()));
+            assert_eq!(migrated.epoch(), Some(ep1));
+            migrated.verify_binding(&fp1, ep1)?;
+            assert!(migrated.verify_binding(&fp2, ep1).is_err());
+            assert!(migrated.verify_binding(&fp1, ep2).is_err());
+            let trait_store: Arc<dyn NullifierStore> = Arc::new(migrated);
+            trait_store.verify_binding(&fp1, ep1)?;
+            assert!(trait_store.verify_binding(&fp2, ep1).is_err());
+            assert!(trait_store.verify_binding(&fp1, ep2).is_err());
+        }
+        // Conflicting migration MUST fail closed!
+        assert!(TaskNullifierRegistry::migrate_legacy_binding(&pop_legacy, &fp2, ep1).is_err());
+        assert!(TaskNullifierRegistry::migrate_legacy_binding(&pop_legacy, &fp1, ep2).is_err());
+
+        // 3. [R6-N-M3] Membership-independent `check_capacity_pre_auth` & `check_capacity_for_new_entry`.
+        let cap_reg = TaskNullifierRegistry::new_in_memory().with_limits(2, 2);
+        let n_seen = "a".repeat(96);
+        let n_unseen = "b".repeat(96);
+        assert!(cap_reg.check_and_record("t1", &n_seen, None)?);
+        assert!(cap_reg.check_and_record("t2", &n_seen, None)?);
+        // Now at `max_total_entries = 2` and `max_tasks = 2`:
+        // Seen AND unseen nullifiers MUST receive the EXACT same capacity error!
+        let err_seen = cap_reg
+            .check_capacity_for_new_entry("t1", &n_seen, None)
+            .expect_err("seen pair at max_total_entries MUST fail capacity check");
+        let err_unseen = cap_reg
+            .check_capacity_for_new_entry("t1", &n_unseen, None)
+            .expect_err("unseen pair at max_total_entries MUST fail capacity check");
+        assert_eq!(err_seen.to_string(), err_unseen.to_string());
+        assert!(
+            cap_reg.check_capacity_pre_auth("t1").is_err(),
+            "check_capacity_pre_auth MUST fail at max_total_entries"
+        );
+        assert!(
+            cap_reg.check_capacity_pre_auth("t3").is_err(),
+            "check_capacity_pre_auth MUST fail at max_tasks"
+        );
+        // Post-auth `check_and_record` still detects seen duplicate cleanly as `Ok(false)`.
+        assert!(!cap_reg.check_and_record("t1", &n_seen, None)?);
+
+        // 4. [R6-N-L2] Empty task arrays on disk MUST be normalized before computing cached
+        //    `serialized_bytes` so inserting into that task neither panics in debug builds nor
+        //    overcounts bytes, and pre-rename rollback restores cleanly.
+        let empty_arr_path = root.join("empty-task-arr.json");
+        fs::write(&empty_arr_path, r#"{"entries":{"t-empty":[],"t-real":["n1"]}}"#)?;
+        #[cfg(unix)]
+        fs::set_permissions(&empty_arr_path, fs::Permissions::from_mode(0o600))?;
+        {
+            let reg = TaskNullifierRegistry::open_or_create(&empty_arr_path)?;
+            {
+                let guard = reg.state.lock().unwrap();
+                assert!(
+                    !guard.entries.contains_key("t-empty"),
+                    "empty task array must be pruned on load"
+                );
+                assert_eq!(
+                    guard.serialized_bytes,
+                    compute_serialized_registry_bytes(
+                        &guard.entries,
+                        &guard.account_quota_counts,
+                        reg.signing_key_fingerprint_sha384(),
+                        reg.epoch(),
+                    )
+                );
+            }
+            // First insertion into `"t-empty"` triggers debug_assert_eq! for exact byte delta!
+            assert!(reg.check_and_record("t-empty", "n-first", None)?);
+            let on_disk = fs::read(&empty_arr_path)?;
+            let guard = reg.state.lock().unwrap();
+            assert_eq!(on_disk.len(), guard.serialized_bytes);
+        }
+
+        // Legacy file with ONLY an empty task array (`{"t-only-empty":[]}`) is treated as empty
+        // and can be auto-bound cleanly by `open_or_create_bound`!
+        let only_empty_path = root.join("only-empty-task.json");
+        fs::write(&only_empty_path, r#"{"t-only-empty":[]}"#)?;
+        #[cfg(unix)]
+        fs::set_permissions(&only_empty_path, fs::Permissions::from_mode(0o600))?;
+        {
+            let reg = TaskNullifierRegistry::open_or_create_bound(
+                &only_empty_path,
+                Some(&fp1),
+                Some(ep1),
+            )?;
+            assert!(reg.check_and_record("t-only-empty", "n-1", None)?);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn test_r7_ancestor_dir_verification_durable_creation_and_trailing_comma_rejection()
+    -> Result<()> {
+        // --------------------------------------------------------------------
+        // 1. [R7-N-M3 + R7-N-M4] Unix ancestor verification & durable step-by-step creation.
+        // --------------------------------------------------------------------
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "noldor-r7-nullifier-test-{}-{seq}",
+                std::process::id()
+            ));
+            create_private_test_dir(&root)?;
+
+            // (a) Non-sticky group-writable (0o770) and world-writable (0o777) ancestors MUST be
+            //     rejected even when the immediate parent directory is strict 0o700!
+            for (label, ancestor_mode) in [
+                ("ancestor-770", 0o770u32),
+                ("ancestor-777", 0o777u32),
+            ] {
+                let bad_ancestor = root.join(label);
+                fs::create_dir_all(&bad_ancestor)?;
+                let private_child = bad_ancestor.join("private-700");
+                create_private_test_dir(&private_child)?;
+                fs::set_permissions(&bad_ancestor, fs::Permissions::from_mode(ancestor_mode))?;
+
+                let db_path = private_child.join("nullifiers.json");
+                let err = TaskNullifierRegistry::open_or_create(&db_path).expect_err(&format!(
+                    "non-sticky writable ancestor {label} MUST be rejected even with 0o700 child"
+                ));
+                assert!(
+                    format!("{err:#}").contains("non-sticky"),
+                    "unexpected ancestor error for {label}: {err:#}"
+                );
+                assert!(
+                    !sidecar_lock_path(&db_path).exists(),
+                    "sidecar lock MUST NOT be created under rejected ancestor {label}"
+                );
+
+                // Missing child under an untrusted ancestor MUST be rejected BEFORE creating child!
+                let missing_child = bad_ancestor.join("should-not-exist");
+                let missing_db = missing_child.join("nullifiers.json");
+                assert!(
+                    TaskNullifierRegistry::open_or_create(&missing_db).is_err(),
+                    "missing child under untrusted ancestor {label} MUST fail closed"
+                );
+                assert!(
+                    !missing_child.exists(),
+                    "missing child directory MUST NOT be created beneath untrusted ancestor {label}"
+                );
+
+                // Intermediate symlink traversing into untrusted ancestor MUST also be rejected!
+                let sym_link = root.join(format!("sym-to-{label}"));
+                symlink(&bad_ancestor, &sym_link)?;
+                let sym_db = sym_link.join("private-700").join("nullifiers.json");
+                assert!(
+                    TaskNullifierRegistry::open_or_create(&sym_db).is_err(),
+                    "intermediate symlink to untrusted ancestor {label} MUST be rejected"
+                );
+
+                // Restore 0o700 for reliable cleanup.
+                let _ = fs::set_permissions(&bad_ancestor, fs::Permissions::from_mode(0o700));
+            }
+
+            // (b) Sticky ancestor (0o1777, like `/tmp`) with a private 0o700 child MUST succeed,
+            //     while placing the DB directly in the 0o1777 dir MUST still fail closed!
+            let sticky_ancestor = root.join("ancestor-sticky-1777");
+            fs::create_dir_all(&sticky_ancestor)?;
+            fs::set_permissions(&sticky_ancestor, fs::Permissions::from_mode(0o1777))?;
+            let direct_sticky_db = sticky_ancestor.join("direct.json");
+            assert!(
+                TaskNullifierRegistry::open_or_create(&direct_sticky_db).is_err(),
+                "DB directly inside sticky 0o1777 parent MUST still be rejected"
+            );
+            let nested_under_sticky_db = sticky_ancestor.join("priv-child").join("nullifiers.json");
+            {
+                let reg = TaskNullifierRegistry::open_or_create(&nested_under_sticky_db)?;
+                assert!(reg.check_and_record("task-sticky", "nul-sticky", None)?);
+            }
+            assert_eq!(
+                fs::metadata(sticky_ancestor.join("priv-child"))?
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700,
+                "newly created child under sticky ancestor must be 0o700"
+            );
+            let _ = fs::set_permissions(&sticky_ancestor, fs::Permissions::from_mode(0o700));
+
+            // (c) [R7-N-M4] Step-by-step durable creation of 3 nested missing directories enforces
+            //     0o700 on every level and fsyncs the containing parent directory at every level.
+            let before_fsyncs = REGISTRY_DIR_CREATE_PARENT_FSYNCS.load(Ordering::Relaxed);
+            let lvl1 = root.join("durable-a");
+            let lvl2 = lvl1.join("durable-b");
+            let lvl3 = lvl2.join("durable-c");
+            let deep_db = lvl3.join("nullifiers.json");
+            {
+                let reg = TaskNullifierRegistry::open_or_create(&deep_db)?;
+                assert!(reg.check_and_record("task-deep", "nul-deep", None)?);
+            }
+            let after_fsyncs = REGISTRY_DIR_CREATE_PARENT_FSYNCS.load(Ordering::Relaxed);
+            assert!(
+                after_fsyncs.saturating_sub(before_fsyncs) >= 3,
+                "expected >= 3 containing-parent fsync calls for 3 created directory levels (got {})",
+                after_fsyncs.saturating_sub(before_fsyncs)
+            );
+            for dir in [&lvl1, &lvl2, &lvl3] {
+                assert_eq!(
+                    fs::metadata(dir)?.permissions().mode() & 0o777,
+                    0o700,
+                    "created directory {} must have strict 0o700 mode",
+                    dir.display()
+                );
+            }
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // --------------------------------------------------------------------
+        // 2. [R7-N-L1] Trailing commas (`,}` / `,]`) & consecutive commas (`,,`) MUST be rejected
+        //    identically in BOTH `scan_jwt_payload_json_paths` AND `jwt_b64url_claim_extract_circuit`,
+        //    while commas inside JSON strings and empty `{}`/`[]` remain valid!
+        // --------------------------------------------------------------------
+        let bad_comma_cases: &[(&[u8], JwtClaimKey, &str, &str)] = &[
+            (
+                br#"{"sub":"user-1",}"#,
+                JwtClaimKey::Sub,
+                "user-1",
+                "trailing object comma at depth 1",
+            ),
+            (
+                br#"{"sub":"user-1" , }"#,
+                JwtClaimKey::Sub,
+                "user-1",
+                "trailing object comma with whitespace at depth 1",
+            ),
+            (
+                br#"{"https://api.openai.com/auth":{"chatgpt_user_id":"user-1",}}"#,
+                JwtClaimKey::ChatgptUserId,
+                "user-1",
+                "trailing object comma inside /auth",
+            ),
+            (
+                br#"{"arr":[1,],"sub":"user-1"}"#,
+                JwtClaimKey::Sub,
+                "user-1",
+                "trailing array comma",
+            ),
+            (
+                br#"{"a":1,,"sub":"user-1"}"#,
+                JwtClaimKey::Sub,
+                "user-1",
+                "consecutive commas",
+            ),
+        ];
+        for &(pay, key, val, desc) in bad_comma_cases {
+            assert!(
+                scan_jwt_payload_json_paths(pay).is_none(),
+                "native scanner MUST reject {desc}"
+            );
+            let pay_b64 = encode_b64url_no_pad(pay);
+            let needle = format!("{}{val}\"", String::from_utf8_lossy(key.key_bytes()));
+            let key_pos = pay
+                .windows(needle.len())
+                .position(|w| w == needle.as_bytes())
+                .expect("claim needle present");
+            let circ =
+                jwt_b64url_claim_extract_circuit(pay_b64.len(), key_pos - 1, key, val.len());
+            let out = lsb0_bits_to_bytes(&circ.evaluate(bytes_to_lsb0_bits(pay_b64.as_bytes()))?);
+            assert_eq!(out[0], 0x00, "in-ZK circuit MUST reject {desc}");
+        }
+
+        // Valid JSON containing `,}`, `,]`, `,,` inside string literals plus empty `{}`/`[]` MUST pass!
+        let valid_pay = br#"{"msg":",},],,","empty_obj":{},"empty_arr":[],"sub":"user-ok"}"#;
+        assert!(
+            scan_jwt_payload_json_paths(valid_pay).is_some(),
+            "native scanner must accept valid JSON with comma-like strings and empty containers"
+        );
+        let valid_b64 = encode_b64url_no_pad(valid_pay);
+        let sub_pos = valid_pay
+            .windows(br#""sub":"user-ok""#.len())
+            .position(|w| w == br#""sub":"user-ok""#)
+            .unwrap();
+        let valid_circ = jwt_b64url_claim_extract_circuit(
+            valid_b64.len(),
+            sub_pos - 1,
+            JwtClaimKey::Sub,
+            "user-ok".len(),
+        );
+        let valid_out =
+            lsb0_bits_to_bytes(&valid_circ.evaluate(bytes_to_lsb0_bits(valid_b64.as_bytes()))?);
+        assert_eq!(
+            valid_out[0], 0xff,
+            "in-ZK circuit must accept valid JSON with comma-like strings and empty containers"
+        );
+        assert_eq!(&valid_out[1..], b"user-ok");
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r8_m6_retry_after_failed_parent_fsync_still_syncs_existing_dir_parent() -> Result<()> {
+        struct HookResetGuard;
+        impl Drop for HookResetGuard {
+            fn drop(&mut self) {
+                TEST_DIR_FSYNC_HOOK.with(|hook| {
+                    let mut h = hook.borrow_mut();
+                    h.fail_on_path = None;
+                    h.synced_paths.clear();
+                });
+            }
+        }
+        let _reset_guard = HookResetGuard;
+
+        let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "noldor-r8-m6-nullifier-test-{}-{seq}",
+            std::process::id()
+        ));
+        create_private_test_dir(&root)?;
+        let canon_root = fs::canonicalize(&root)?;
+
+        let lvl1 = root.join("retry-a");
+        let lvl2 = lvl1.join("retry-b");
+        let db_path = lvl2.join("nullifiers.json");
+
+        // 1. Attempt 1: inject parent fsync failure on `canon_root` right after `mkdirat("retry-a")`.
+        //    `retry-a` is left visible on disk, while the durability barrier failed!
+        TEST_DIR_FSYNC_HOOK.with(|hook| {
+            let mut h = hook.borrow_mut();
+            h.fail_on_path = Some(canon_root.clone());
+            h.synced_paths.clear();
+        });
+        let err1 = TaskNullifierRegistry::open_or_create(&db_path)
+            .expect_err("attempt 1 must fail when containing-parent fsync fails");
+        assert!(
+            format!("{err1:#}").contains("injected fsync failure"),
+            "unexpected attempt-1 error: {err1:#}"
+        );
+        assert!(
+            lvl1.is_dir(),
+            "mkdirat must have left lvl1 visible on disk before parent fsync failed"
+        );
+        assert!(
+            !lvl2.exists(),
+            "lvl2 must not be created after lvl1 parent fsync failed"
+        );
+
+        // 2. Attempt 2: retry while the fault on `canon_root` is STILL active.
+        //    `lvl1` now takes the existing-directory branch — MUST STILL fail closed on `canon_root`!
+        TEST_DIR_FSYNC_HOOK.with(|hook| {
+            hook.borrow_mut().synced_paths.clear();
+        });
+        let err2 = TaskNullifierRegistry::open_or_create(&db_path)
+            .expect_err("retry MUST NOT skip failed durability barrier on existing-directory branch");
+        assert!(
+            format!("{err2:#}").contains("injected fsync failure"),
+            "unexpected attempt-2 error: {err2:#}"
+        );
+        assert!(
+            !lvl2.exists(),
+            "lvl2 must still not be created while lvl1 containing-parent fsync fails"
+        );
+
+        // 3. Attempt 3: clear the injected failure and retry.
+        //    Existing-directory branch MUST sync `canon_root`, then durably create & sync `lvl2`.
+        TEST_DIR_FSYNC_HOOK.with(|hook| {
+            let mut h = hook.borrow_mut();
+            h.fail_on_path = None;
+            h.synced_paths.clear();
+        });
+        {
+            let reg = TaskNullifierRegistry::open_or_create(&db_path)?;
+            assert!(reg.check_and_record("task-r8-m6", "nul-r8-m6", None)?);
+        }
+        let canon_lvl1 = fs::canonicalize(&lvl1)?;
+        let canon_lvl2 = fs::canonicalize(&lvl2)?;
+        TEST_DIR_FSYNC_HOOK.with(|hook| {
+            let synced = &hook.borrow().synced_paths;
+            assert!(
+                synced.iter().any(|p| p == &canon_root),
+                "retry MUST fsync containing parent {} on existing-directory branch (synced={synced:?})",
+                canon_root.display()
+            );
+            assert!(
+                synced.iter().any(|p| p == &canon_lvl1),
+                "retry MUST fsync lvl1 {} (synced={synced:?})",
+                canon_lvl1.display()
+            );
+            assert!(
+                synced.iter().any(|p| p == &canon_lvl2),
+                "retry MUST fsync final parent lvl2 {} (synced={synced:?})",
+                canon_lvl2.display()
+            );
+        });
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r9_m1_hard_linked_registry_and_lock_inodes_rejected_on_open_and_replace() -> Result<()>
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "noldor-r9-m1-hardlink-test-{}-{seq}",
+            std::process::id()
+        ));
+        create_private_test_dir(&root)?;
+
+        let db_a = root.join("registry-a.json");
+        let db_b = root.join("registry-b.json");
+        let nul_1 = "1".repeat(96);
+        let nul_2 = "2".repeat(96);
+
+        // 1. Create a valid single-link registry and record one entry.
+        {
+            let reg = TaskNullifierRegistry::open_or_create(&db_a)?;
+            assert!(reg.check_and_record("task-1", &nul_1, None)?);
+        }
+        assert_eq!(fs::metadata(&db_a)?.nlink(), 1);
+
+        // 2. Hard-link `db_a` to `db_b`: opening EITHER path MUST fail closed before acquiring a
+        //    second filename-derived lock, and MUST NOT create `registry-b.json.lock`!
+        fs::hard_link(&db_a, &db_b)?;
+        assert_eq!(fs::metadata(&db_a)?.nlink(), 2);
+
+        let err_a = TaskNullifierRegistry::open_or_create(&db_a)
+            .expect_err("hard-linked registry-a MUST be rejected on open");
+        assert!(
+            format!("{err_a:#}").contains("hard-link count"),
+            "unexpected error for hard-linked db_a: {err_a:#}"
+        );
+        let err_b = TaskNullifierRegistry::open_or_create(&db_b)
+            .expect_err("hard-linked registry-b MUST be rejected on open");
+        assert!(
+            format!("{err_b:#}").contains("hard-link count"),
+            "unexpected error for hard-linked db_b: {err_b:#}"
+        );
+        assert!(
+            !sidecar_lock_path(&db_b).exists(),
+            "hard-linked alias db_b MUST NOT create a separate lockfile"
+        );
+
+        // 3. Remove the extra hard link -> `db_a` opens cleanly again.
+        fs::remove_file(&db_b)?;
+        assert_eq!(fs::metadata(&db_a)?.nlink(), 1);
+        {
+            let reg = TaskNullifierRegistry::open_or_create(&db_a)?;
+            assert!(reg.contains("task-1", &nul_1));
+
+            // 4. Add a hard link AFTER opening, right before atomic replacement in
+            //    `write_registry_atomic_at_dirfd`: persistence MUST fail pre-rename, roll back
+            //    in-memory state, and leave the two links unsplit on the same inode!
+            let ino_before = fs::metadata(&db_a)?.ino();
+            fs::hard_link(&db_a, &db_b)?;
+            let err_write = reg
+                .check_and_record("task-2", &nul_2, None)
+                .expect_err("hard-linked registry MUST fail pre-rename replacement");
+            assert!(
+                format!("{err_write:#}").contains("hard-link count"),
+                "unexpected pre-rename hard-link error: {err_write:#}"
+            );
+            assert!(
+                !reg.contains("task-2", &nul_2),
+                "pre-rename hard-link rejection must roll back in-memory insertion cleanly"
+            );
+            assert_eq!(
+                fs::metadata(&db_a)?.ino(),
+                ino_before,
+                "registry-a inode must remain untouched on pre-rename failure"
+            );
+            assert_eq!(
+                fs::metadata(&db_b)?.ino(),
+                ino_before,
+                "registry-b must remain unsplit on pre-rename failure"
+            );
+
+            // Once the extra link is removed, writes succeed cleanly again.
+            fs::remove_file(&db_b)?;
+            assert!(reg.check_and_record("task-2", &nul_2, None)?);
+        }
+
+        // 5. Hard-linked lockfile MUST also be rejected on open!
+        let db_c = root.join("registry-c.json");
+        let lock_c = sidecar_lock_path(&db_c);
+        let lock_alias = root.join("lock-alias.tmp");
+        fs::write(&lock_c, b"")?;
+        fs::set_permissions(&lock_c, fs::Permissions::from_mode(0o600))?;
+        fs::hard_link(&lock_c, &lock_alias)?;
+        let err_lock = TaskNullifierRegistry::open_or_create(&db_c)
+            .expect_err("hard-linked lockfile MUST be rejected on open");
+        assert!(
+            format!("{err_lock:#}").contains("hard-link count"),
+            "unexpected hard-linked lock error: {err_lock:#}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn test_r10_h1_std_sidecar_try_lock_contention_release_and_non_regular_rejection() -> Result<()>
+    {
+        let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "noldor-r10-h1-stdlock-test-{}-{seq}",
+            std::process::id()
+        ));
+        create_private_test_dir(&root)?;
+
+        // 1. Exclusive non-blocking sidecar lock (`std::fs::File::try_lock`) rejects concurrent
+        //    acquisition with an explicit contention error until the first handle drops.
+        let db_path = root.join("nullifiers.json");
+        {
+            let _held = acquire_registry_std_try_lock(&db_path)?;
+            assert!(
+                sidecar_lock_path(&db_path).is_file(),
+                "sidecar <db>.lock file must exist while held"
+            );
+            let err_contended = acquire_registry_std_try_lock(&db_path)
+                .expect_err("second concurrent std try_lock MUST fail with contention error");
+            assert!(
+                format!("{err_contended:#}").contains("already held exclusively"),
+                "unexpected contention error: {err_contended:#}"
+            );
+        }
+
+        // After drop, re-acquiring succeeds cleanly.
+        {
+            let _reacquired = acquire_registry_std_try_lock(&db_path)?;
+        }
+
+        // 2. Non-regular lock path (directory) and symlink lock path MUST fail closed.
+        let dir_lock_db = root.join("dir-lock.json");
+        fs::create_dir(sidecar_lock_path(&dir_lock_db))?;
+        let err_dir = acquire_registry_std_try_lock(&dir_lock_db)
+            .expect_err("directory at <db>.lock MUST be rejected");
+        assert!(
+            format!("{err_dir:#}").contains("not a regular file"),
+            "unexpected directory lock error: {err_dir:#}"
+        );
+
+        #[cfg(unix)]
+        {
+            let sym_lock_db = root.join("sym-lock.json");
+            let target = root.join("target-lock.txt");
+            fs::write(&target, b"")?;
+            std::os::unix::fs::symlink(&target, sidecar_lock_path(&sym_lock_db))?;
+            let err_sym = acquire_registry_std_try_lock(&sym_lock_db)
+                .expect_err("symlink at <db>.lock MUST be rejected");
+            assert!(
+                format!("{err_sym:#}").contains("symlink"),
+                "unexpected symlink lock error: {err_sym:#}"
+            );
+        }
+
+        // 3. [R11-NS-H1/H2/M4] On non-Unix, persistent `TaskNullifierRegistry::open_or_create`
+        //    fails closed with `io::ErrorKind::Unsupported`, while `new_in_memory` remains usable.
+        #[cfg(not(unix))]
+        {
+            let persistent_db = root.join("persistent-non-unix.json");
+            let err = TaskNullifierRegistry::open_or_create(&persistent_db)
+                .expect_err("persistent non-Unix TaskNullifierRegistry MUST fail closed with Unsupported");
+            let io_err = err
+                .downcast_ref::<std::io::Error>()
+                .expect("non-Unix rejection MUST carry io::Error");
+            assert_eq!(io_err.kind(), std::io::ErrorKind::Unsupported);
+            let mem = TaskNullifierRegistry::new_in_memory();
+            let nul = "a".repeat(96);
+            assert!(mem.check_and_record("task-1", &nul, None)?);
+            assert!(!mem.check_and_record("task-1", &nul, None)?);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r10_m1_unix_lock_inode_identity_verified_on_acquire_and_before_commit() -> Result<()> {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "noldor-r10-m1-lock-id-test-{}-{seq}",
+            std::process::id()
+        ));
+        create_private_test_dir(&root)?;
+
+        let nul_1 = "1".repeat(96);
+        let nul_2 = "2".repeat(96);
+
+        // 1. Unlinking `<db>.lock` while open MUST fail pre-rename commit and roll back RAM.
+        let db1 = root.join("reg-unlink.json");
+        let lock1 = sidecar_lock_path(&db1);
+        let reg1 = TaskNullifierRegistry::open_or_create(&db1)?;
+        assert!(reg1.check_and_record("task-1", &nul_1, None)?);
+        let db1_before = fs::read(&db1)?;
+        fs::remove_file(&lock1)?;
+
+        let err_unlinked = reg1
+            .check_and_record("task-2", &nul_2, None)
+            .expect_err("commit after unlinking sidecar lock MUST fail closed pre-rename");
+        assert!(
+            format!("{err_unlinked:#}").contains("hard-link count 0")
+                || format!("{err_unlinked:#}").contains("unlinked"),
+            "unexpected unlinked-lock error: {err_unlinked:#}"
+        );
+        assert!(
+            !reg1.contains("task-2", &nul_2),
+            "pre-rename lock failure MUST roll back in-memory insertion"
+        );
+        assert_eq!(
+            fs::read(&db1)?,
+            db1_before,
+            "on-disk DB MUST remain untouched when held lock was unlinked"
+        );
+
+        // A second verifier opening `db1` after unlink creates a new lock inode; `reg1` (still
+        // holding the detached inode) MUST STILL fail closed while `reg2` commits cleanly!
+        let reg2 = TaskNullifierRegistry::open_or_create(&db1)?;
+        assert!(reg2.contains("task-1", &nul_1));
+        let err_detached = reg1
+            .check_and_record("task-2", &nul_2, None)
+            .expect_err("detached first verifier MUST fail closed after second verifier locks replacement");
+        assert!(
+            format!("{err_detached:#}").contains("hard-link count 0")
+                || format!("{err_detached:#}").contains("replaced"),
+            "unexpected detached-lock error: {err_detached:#}"
+        );
+        assert!(reg2.check_and_record("task-2", &nul_2, None)?);
+        drop(reg2);
+        drop(reg1);
+
+        // 2. `nlink == 1`-preserving lock replacement (`hard_link` + `rename` over `<db>.lock`):
+        //    BOTH the held fd AND the live `<db>.lock` have `nlink == 1`, so ONLY `(dev, ino)`
+        //    comparison against `fstatat(dir_fd, lock_name, AT_SYMLINK_NOFOLLOW)` detects the swap!
+        let db2 = root.join("reg-replace.json");
+        let lock2 = sidecar_lock_path(&db2);
+        let reg3 = TaskNullifierRegistry::open_or_create(&db2)?;
+        assert!(reg3.check_and_record("task-a", &nul_1, None)?);
+        let db2_before = fs::read(&db2)?;
+        let old_lock_ino = fs::metadata(&lock2)?.ino();
+
+        let detached_link = root.join("detached-lock-link.tmp");
+        fs::hard_link(&lock2, &detached_link)?;
+        let replacement_lock = root.join("replacement-lock.tmp");
+        fs::write(&replacement_lock, b"")?;
+        fs::set_permissions(&replacement_lock, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&replacement_lock, &lock2)?;
+        assert_eq!(fs::metadata(&detached_link)?.nlink(), 1);
+        assert_eq!(fs::metadata(&lock2)?.nlink(), 1);
+        assert_ne!(fs::metadata(&lock2)?.ino(), old_lock_ino);
+
+        let err_replaced = reg3
+            .check_and_record("task-b", &nul_2, None)
+            .expect_err("nlink-preserving lock pathname replacement MUST fail closed on (dev, ino) check");
+        assert!(
+            format!("{err_replaced:#}").contains("replaced while lock was held"),
+            "unexpected replaced-lock error: {err_replaced:#}"
+        );
+        assert!(!reg3.contains("task-b", &nul_2));
+        assert_eq!(fs::read(&db2)?, db2_before);
+        drop(reg3);
+
+        // 3. Hard-linking `<db>.lock` while open (`nlink == 2`) MUST fail pre-rename commit and
+        //    recover cleanly once the extra link is removed.
+        let db3 = root.join("reg-hardlink.json");
+        let lock3 = sidecar_lock_path(&db3);
+        let reg4 = TaskNullifierRegistry::open_or_create(&db3)?;
+        let extra_link = root.join("extra-lock-link.tmp");
+        fs::hard_link(&lock3, &extra_link)?;
+        let err_nlink = reg4
+            .check_and_record("task-c", &nul_1, None)
+            .expect_err("hard-linked held lockfile MUST fail pre-rename commit");
+        assert!(
+            format!("{err_nlink:#}").contains("hard-link count 2"),
+            "unexpected hard-link error: {err_nlink:#}"
+        );
+        assert!(!reg4.contains("task-c", &nul_1));
+        fs::remove_file(&extra_link)?;
+        assert!(reg4.check_and_record("task-c", &nul_1, None)?);
+        drop(reg4);
+
+        // 4. Direct verification of `acquire_registry_flock_at_dirfd` + `verify_held_registry_flock_at_dirfd`
+        //    recording `(dev, ino)` and rejecting a subsequent pathname inode swap.
+        let db4 = root.join("reg-direct-verify.json");
+        let lock4 = sidecar_lock_path(&db4);
+        let dir_fd_file = open_or_create_verified_dir_fd(&root, false)?;
+        let lock4_name = CString::new("reg-direct-verify.json.lock").unwrap();
+        let held = acquire_registry_flock_at_dirfd(dir_fd_file.as_raw_fd(), &lock4_name, &db4)?;
+        let verified = verify_held_registry_flock_at_dirfd(
+            dir_fd_file.as_raw_fd(),
+            &held.file,
+            &held.lock_name,
+            Some((held.dev, held.ino)),
+            &db4,
+        )?;
+        assert_eq!(verified, (held.dev, held.ino));
+
+        let detached4 = root.join("detached4.tmp");
+        let repl4 = root.join("repl4.tmp");
+        fs::hard_link(&lock4, &detached4)?;
+        fs::write(&repl4, b"")?;
+        fs::set_permissions(&repl4, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&repl4, &lock4)?;
+        let err_verify = verify_held_registry_flock_at_dirfd(
+            dir_fd_file.as_raw_fd(),
+            &held.file,
+            &held.lock_name,
+            Some((held.dev, held.ino)),
+            &db4,
+        )
+        .expect_err("post-acquire lock identity check MUST reject replaced lock pathname");
+        assert!(format!("{err_verify:#}").contains("replaced while lock was held"));
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn test_r11_h1_h2_m4_non_unix_unsupported_err_and_unix_parent_dir_serialization() -> Result<()> {
+        // 1. Non-Unix error helper carries downcastable `io::ErrorKind::Unsupported`, and in-memory
+        //    registries remain portable across all platforms.
+        let non_unix_err =
+            unsupported_non_unix_registry_err(Path::new("nullifiers.json"), "open or create");
+        let io_err = non_unix_err
+            .downcast_ref::<std::io::Error>()
+            .expect("unsupported_non_unix_registry_err must wrap io::Error");
+        assert_eq!(io_err.kind(), std::io::ErrorKind::Unsupported);
+        let mem = TaskNullifierRegistry::new_in_memory();
+        let mem_nul = "e".repeat(96);
+        assert!(mem.check_and_record("task-mem", &mem_nul, None)?);
+        assert!(!mem.check_and_record("task-mem", &mem_nul, None)?);
+
+        // 2. [R11-NS-H1] On Unix, BOTH `open_or_create` AND `write_registry_atomic_at_dirfd`'s
+        //    final `(check + renameat + fsync)` serialize under an exclusive parent-directory
+        //    `flock`, preventing split ownership if `<db>.lock` is replaced before `renameat`.
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd as _;
+            use std::sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering as AtomicOrdering},
+            };
+
+            let seq = REGISTRY_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "noldor-r11-h1-parent-dir-lock-{}-{seq}",
+                std::process::id()
+            ));
+            create_private_test_dir(&root)?;
+
+            let db_path = root.join("serialized.json");
+            let lock_path = sidecar_lock_path(&db_path);
+            let dir_fd_file = open_or_create_verified_dir_fd(&root, false)?;
+
+            // (a) Holding exclusive parent-directory flock blocks `open_or_create` until released.
+            let parent_guard = ParentDirFlockGuard::acquire(dir_fd_file.as_raw_fd(), &root)?;
+            let open_done = Arc::new(AtomicBool::new(false));
+            let open_done_bg = Arc::clone(&open_done);
+            let db_open_bg = db_path.clone();
+            let opener = std::thread::spawn(move || {
+                let reg = TaskNullifierRegistry::open_or_create(&db_open_bg)
+                    .expect("open_or_create must succeed once parent dir flock drops");
+                open_done_bg.store(true, AtomicOrdering::SeqCst);
+                reg
+            });
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            assert!(
+                !open_done.load(AtomicOrdering::SeqCst),
+                "open_or_create MUST block while parent-directory flock is held"
+            );
+            drop(parent_guard);
+            let reg = Arc::new(opener.join().expect("opener thread panicked"));
+            assert!(open_done.load(AtomicOrdering::SeqCst));
+
+            let nul_1 = "1".repeat(96);
+            let nul_2 = "2".repeat(96);
+            let nul_3 = "3".repeat(96);
+            assert!(reg.check_and_record("task-1", &nul_1, None)?);
+
+            // (b) Holding exclusive parent-directory flock blocks commit's final check-and-rename;
+            //     once released without sidecar tampering, commit completes cleanly.
+            let parent_guard2 = ParentDirFlockGuard::acquire(dir_fd_file.as_raw_fd(), &root)?;
+            let commit_done = Arc::new(AtomicBool::new(false));
+            let commit_done_bg = Arc::clone(&commit_done);
+            let reg_bg = Arc::clone(&reg);
+            let nul_2_bg = nul_2.clone();
+            let committer = std::thread::spawn(move || {
+                let inserted = reg_bg
+                    .check_and_record("task-2", &nul_2_bg, None)
+                    .expect("commit must succeed once parent dir flock drops");
+                assert!(inserted);
+                commit_done_bg.store(true, AtomicOrdering::SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            assert!(
+                !commit_done.load(AtomicOrdering::SeqCst),
+                "commit final check-and-rename MUST block while parent-directory flock is held"
+            );
+            drop(parent_guard2);
+            committer.join().expect("committer thread panicked");
+            assert!(commit_done.load(AtomicOrdering::SeqCst));
+            assert!(reg.contains("task-2", &nul_2));
+
+            // (c) While parent-directory flock blocks commit BEFORE check-and-rename, replace
+            //     `<db>.lock` with a fresh `nlink == 1` inode and release parent-directory flock:
+            //     the blocked commit MUST observe the replaced sidecar under the parent-directory
+            //     flock, abort pre-rename, roll back RAM, and leave `<db>` untouched!
+            let db_before = fs::read(&db_path)?;
+            let parent_guard3 = ParentDirFlockGuard::acquire(dir_fd_file.as_raw_fd(), &root)?;
+            let commit3_done = Arc::new(AtomicBool::new(false));
+            let commit3_done_bg = Arc::clone(&commit3_done);
+            let reg_bg3 = Arc::clone(&reg);
+            let nul_3_bg = nul_3.clone();
+            let committer3 = std::thread::spawn(move || {
+                let res = reg_bg3.check_and_record("task-3", &nul_3_bg, None);
+                commit3_done_bg.store(true, AtomicOrdering::SeqCst);
+                res
+            });
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            assert!(
+                !commit3_done.load(AtomicOrdering::SeqCst),
+                "commit MUST remain serialized behind parent-directory flock"
+            );
+
+            // Replace `<db>.lock` with a fresh `nlink == 1` inode while holding parent-dir flock.
+            let detached = root.join("detached-h1.tmp");
+            let repl = root.join("repl-h1.tmp");
+            fs::hard_link(&lock_path, &detached)?;
+            fs::write(&repl, b"")?;
+            fs::set_permissions(&repl, fs::Permissions::from_mode(0o600))?;
+            fs::rename(&repl, &lock_path)?;
+            drop(parent_guard3);
+
+            let err = committer3
+                .join()
+                .expect("committer3 thread panicked")
+                .expect_err("commit MUST fail closed when sidecar was replaced before check-and-rename");
+            assert!(
+                format!("{err:#}").contains("replaced while lock was held"),
+                "unexpected error after sidecar swap under parent-dir serialization: {err:#}"
+            );
+            assert!(
+                !reg.contains("task-3", &nul_3),
+                "pre-rename sidecar-swap rejection MUST roll back in-memory state"
+            );
+            assert_eq!(
+                fs::read(&db_path)?,
+                db_before,
+                "on-disk DB MUST remain unchanged when sidecar swap is caught under parent-dir lock"
+            );
+
+            drop(reg);
+            let _ = fs::remove_dir_all(&root);
+        }
+
         Ok(())
     }
 }

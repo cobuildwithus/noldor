@@ -7,7 +7,7 @@
 //! `x-codex-installation-id`) never leak into attested transcripts or reach the Verifier.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt, fs,
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
@@ -16,12 +16,16 @@ use std::{
 };
 
 #[cfg(unix)]
-use std::os::unix::fs::{
-    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+use std::ffi::{CStr, CString};
+#[cfg(unix)]
+use std::os::unix::{
+    fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+    io::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd, RawFd},
 };
 
 use anyhow::{Context, Result, bail};
 use ring::rand::{SecureRandom as _, SystemRandom};
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::{Zeroize as _, Zeroizing};
@@ -42,6 +46,13 @@ const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
 
 /// Maximum number of concatenated gzip members allowed in one request body.
 const MAX_GZIP_MEMBERS: usize = 1024;
+
+/// Maximum number of concatenated zstd frames (standard + skippable) inspected in one stream.
+const MAX_ZSTD_FRAMES: usize = 1024;
+
+/// Maximum total byte size of extracted compressed wrapper metadata (gzip `FEXTRA`/`FNAME`/
+/// `FCOMMENT` or zstd RFC 8878 skippable frames); streams exceeding this cap fail closed.
+const MAX_COMPRESSED_WRAPPER_METADATA_BYTES: usize = 256 * 1024;
 
 /// Maximum total DEFLATE blocks allowed per gzip member.
 const MAX_DEFLATE_BLOCKS: usize = 1_000_000;
@@ -82,6 +93,14 @@ const MINIMAL_CLAUDE_JSON: &str = "{\"hasCompletedOnboarding\":true}\n";
 pub struct CleanWorkspace {
     root: PathBuf,
     workdir: PathBuf,
+    #[cfg(unix)]
+    root_dir_fd: Option<OwnedFd>,
+    #[cfg(unix)]
+    root_dev_ino: Option<(u64, u64)>,
+    #[cfg(target_os = "linux")]
+    root_mnt_id: Option<u64>,
+    #[cfg(target_os = "linux")]
+    linux_open_strategy: LinuxOpenStrategy,
     codex_home: Option<PathBuf>,
     claude_home: Option<PathBuf>,
     cert_dir: Option<PathBuf>,
@@ -92,10 +111,18 @@ impl CleanWorkspace {
     /// Creates an empty isolated workspace without preparing Codex, Claude, or Antigravity
     /// subdirectories.
     pub fn prepare_empty() -> Result<Self> {
-        let (root, workdir) = create_isolated_root()?;
+        let isolated = create_isolated_root()?;
         Ok(Self {
-            root,
-            workdir,
+            root: isolated.root,
+            workdir: isolated.workdir,
+            #[cfg(unix)]
+            root_dir_fd: isolated.root_dir_fd,
+            #[cfg(unix)]
+            root_dev_ino: isolated.root_dev_ino,
+            #[cfg(target_os = "linux")]
+            root_mnt_id: isolated.root_mnt_id,
+            #[cfg(target_os = "linux")]
+            linux_open_strategy: isolated.linux_open_strategy,
             codex_home: None,
             claude_home: None,
             cert_dir: None,
@@ -165,25 +192,44 @@ impl CleanWorkspace {
     /// Prepares an isolated workspace for Claude Code (`claude`).
     ///
     /// - Always creates a clean empty `workdir/` (`0o700`).
-    /// - **File-based OAuth mode** (Linux or any `source_claude_config_dir` containing
-    ///   `.credentials.json`): creates an isolated `claude_home/` (`0o700`) inside the
-    ///   ephemeral sandbox containing **only** `.credentials.json` (`0o600`) and a minimal
-    ///   `.claude.json` (`{"hasCompletedOnboarding":true}`, `0o600`) — zero `emailAddress`,
-    ///   zero `userID`, zero `accountUuid`, zero `projects`, zero `CLAUDE.md`.
-    /// - **macOS Keychain mode** (no `.credentials.json` in `source_claude_config_dir`):
-    ///   records `source_claude_config_dir` (when explicitly provided or set via
-    ///   `CLAUDE_CONFIG_DIR`) so the launcher can reuse Keychain credentials while running
-    ///   in the empty `workdir/` with `--setting-sources ""`, `--disable-slash-commands`,
-    ///   `--no-session-persistence`, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`
-    ///   (and relying on the relay's [`PiiGuard`] to scrub `# userEmail`, `device_id`,
-    ///   `account_uuid`, and block any `CLAUDE.md` leakage).
+    /// - **File-based OAuth mode** (any `source_claude_config_dir` containing `.credentials.json`):
+    ///   creates an isolated `claude_home/` (`0o700`) inside the ephemeral sandbox containing
+    ///   **only** `.credentials.json` (`0o600`) and a minimal `.claude.json`
+    ///   (`{"hasCompletedOnboarding":true}`, `0o600`) — zero `emailAddress`, zero `userID`,
+    ///   zero `accountUuid`, zero `projects`, zero `CLAUDE.md`.
+    /// - **API-key or non-macOS mode** (no `.credentials.json`, and either `ANTHROPIC_API_KEY` is
+    ///   set or running on non-macOS): always creates an isolated `claude_home/` (`0o700`) with a
+    ///   minimal `.claude.json` so real `HOME` and host `~/.claude` are NEVER exposed.
+    /// - **macOS Keychain fallback mode** (`#[cfg(target_os = "macos")]` only, when neither
+    ///   `.credentials.json` nor `ANTHROPIC_API_KEY` is present): records `source_claude_config_dir`
+    ///   (or `CLAUDE_CONFIG_DIR`) so Claude Code resolves its macOS Keychain entry while still
+    ///   running in the empty `workdir/` with `--setting-sources ""`, `--disable-slash-commands`,
+    ///   `--no-session-persistence`, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
     pub fn prepare_claude(source_claude_config_dir: Option<&Path>) -> Result<Self> {
+        Self::prepare_claude_inner(source_claude_config_dir, env_var_non_empty("ANTHROPIC_API_KEY"))
+    }
+
+    fn prepare_claude_inner(
+        source_claude_config_dir: Option<&Path>,
+        has_anthropic_api_key: bool,
+    ) -> Result<Self> {
         let mut ws = Self::prepare_empty()?;
 
-        let explicit_dir = source_claude_config_dir.map(Path::to_path_buf);
-        let env_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
+        // [R11-SC-L11] Resolve relative profile paths against the caller's cwd before storing
+        // them in `ws.claude_home` so macOS Keychain fallback passes an absolute `CLAUDE_CONFIG_DIR`
+        // even though the child `claude` process runs inside `ws.workdir()`.
+        let explicit_dir = match source_claude_config_dir {
+            Some(dir) => Some(resolve_claude_profile_path(dir)?),
+            None => None,
+        };
+        let env_dir = if explicit_dir.is_none() {
+            match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+                Some(v) => Some(resolve_claude_profile_path(&PathBuf::from(v))?),
+                None => None,
+            }
+        } else {
+            None
+        };
         let default_dir = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
             .map(|h| PathBuf::from(h).join(".claude"));
@@ -193,6 +239,8 @@ impl CleanWorkspace {
             .or_else(|| env_dir.clone())
             .or(default_dir);
 
+        let mut staged_oauth = false;
+        let mut created_claude_home = false;
         if let Some(src_creds) = candidate_dir
             .as_ref()
             .map(|d| d.join(".credentials.json"))
@@ -202,24 +250,54 @@ impl CleanWorkspace {
             create_private_dir(&claude_home).with_context(|| {
                 format!("create isolated claude_home at {}", claude_home.display())
             })?;
-            copy_minimized_claude_credentials(&src_creds, &claude_home.join(".credentials.json"))
-                .with_context(|| {
-                    format!(
-                        "copy minimized Claude .credentials.json from {} into isolated sandbox",
-                        src_creds.display()
-                    )
-                })?;
-            write_private_file(
-                &claude_home.join(".claude.json"),
-                MINIMAL_CLAUDE_JSON.as_bytes(),
+            created_claude_home = true;
+            staged_oauth = copy_minimized_claude_credentials(
+                &src_creds,
+                &claude_home.join(".credentials.json"),
             )
-            .context("write minimal isolated .claude.json")?;
-            ws.claude_home = Some(claude_home);
-        } else {
-            // macOS Keychain mode: preserve explicit `source_claude_config_dir` (or active
-            // `CLAUDE_CONFIG_DIR`) so Claude Code resolves the matching Keychain service entry.
-            // If neither was set, keep `None` so macOS default Keychain lookup stays intact.
-            ws.claude_home = explicit_dir.or(env_dir);
+            .with_context(|| {
+                format!(
+                    "copy minimized Claude .credentials.json from {} into isolated sandbox",
+                    src_creds.display()
+                )
+            })?;
+            if staged_oauth {
+                write_private_file(
+                    &claude_home.join(".claude.json"),
+                    MINIMAL_CLAUDE_JSON.as_bytes(),
+                )
+                .context("write minimal isolated .claude.json")?;
+                ws.claude_home = Some(claude_home);
+            }
+        }
+
+        if !staged_oauth {
+            if cfg!(target_os = "macos") && !has_anthropic_api_key {
+                // macOS Keychain fallback mode (strictly macOS when ANTHROPIC_API_KEY is unset
+                // and no usable `.credentials.json` OAuth token was staged): clean up any empty
+                // isolated `claude_home` and preserve explicit `source_claude_config_dir` (or
+                // active `CLAUDE_CONFIG_DIR`) so Claude Code resolves the matching Keychain
+                // service entry (`[R10-SC-M5]`).
+                if created_claude_home {
+                    let _ = fs::remove_dir(ws.root.join("claude_home"));
+                }
+                ws.claude_home = explicit_dir.or(env_dir);
+            } else {
+                // Non-macOS (no Keychain fallback) OR explicit `ANTHROPIC_API_KEY` mode:
+                // isolate `claude_home` inside `ws.root` so real `HOME` / host `~/.claude` are never exposed.
+                let claude_home = ws.root.join("claude_home");
+                if !created_claude_home {
+                    create_private_dir(&claude_home).with_context(|| {
+                        format!("create isolated claude_home at {}", claude_home.display())
+                    })?;
+                }
+                write_private_file(
+                    &claude_home.join(".claude.json"),
+                    MINIMAL_CLAUDE_JSON.as_bytes(),
+                )
+                .context("write minimal isolated .claude.json")?;
+                ws.claude_home = Some(claude_home);
+            }
         }
 
         Ok(ws)
@@ -321,6 +399,7 @@ impl CleanWorkspace {
     }
 }
 
+#[cfg(not(unix))]
 fn is_real_non_symlink_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| {
         let ft = meta.file_type();
@@ -333,35 +412,80 @@ impl Drop for CleanWorkspace {
         if self.keep_on_drop {
             return;
         }
-        // Unlink the macOS `Library/Keychains` symlink FIRST (verifying `fake_home` and
-        // `fake_home/Library` are real non-symlink directories so a compromised child cannot
-        // redirect `remove_file` outside `self.root`) before wiping regular files and
-        // recursively deleting `self.root`.
-        let fake_home = self.root.join("fake_home");
-        let fake_library = fake_home.join("Library");
-        if is_real_non_symlink_dir(&fake_home) && is_real_non_symlink_dir(&fake_library) {
-            let keychains_link = fake_library.join("Keychains");
-            if fs::symlink_metadata(&keychains_link)
-                .is_ok_and(|meta| meta.file_type().is_symlink())
-            {
-                let _ = fs::remove_file(&keychains_link);
+        #[cfg(unix)]
+        {
+            if let Some(root_fd) = self.root_dir_fd.as_ref() {
+                let expected_root_dev = self.root_dev_ino.map(|(dev, _)| dev).or_else(|| {
+                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    let rc = unsafe { libc::fstat(root_fd.as_raw_fd(), &mut st) };
+                    (rc == 0).then_some(st.st_dev as u64)
+                });
+                if let Some(root_dev) = expected_root_dev {
+                    let anchor = UnixMountAnchor {
+                        root_dev,
+                        #[cfg(target_os = "linux")]
+                        root_mnt_id: self
+                            .root_mnt_id
+                            .or_else(|| linux_fd_mnt_id(root_fd.as_raw_fd()).ok().flatten()),
+                        #[cfg(target_os = "linux")]
+                        open_strategy: self.linux_open_strategy,
+                    };
+                    // Descriptor-relative cleanup anchored at the original `root_dir_fd` with strict
+                    // mount-boundary enforcement:
+                    // 1. Unlink `fake_home/Library/Keychains` symlink first strictly via `openat`/`unlinkat`.
+                    unlink_keychains_symlink_at(root_fd.as_raw_fd(), anchor);
+                    // 2. Iteratively wipe bounded non-sparse staged credential files and unlink ALL
+                    //    entries strictly under `root_dir_fd` on the same mount at arbitrary depth.
+                    if let Err(err) =
+                        best_effort_wipe_and_unlink_tree_at(root_fd.as_raw_fd(), anchor)
+                    {
+                        tracing::warn!(
+                            root = %self.root.display(),
+                            error = %err,
+                            "CleanWorkspace cleanup encountered incomplete entries"
+                        );
+                    }
+                } else {
+                    tracing::warn!(
+                        root = %self.root.display(),
+                        "CleanWorkspace cleanup skipped: failed to determine root_dir_fd st_dev"
+                    );
+                }
+                // 3. Remove `self.root` ONLY IF `lstat(&self.root)` STILL matches the original
+                //    `(root_dev, root_ino)` while `root_dir_fd` remains open (preventing inode reuse).
+                if let Some((expected_dev, expected_ino)) = self.root_dev_ino
+                    && let Ok(lmeta) = fs::symlink_metadata(&self.root)
+                    && !lmeta.file_type().is_symlink()
+                    && lmeta.file_type().is_dir()
+                    && lmeta.dev() == expected_dev
+                    && lmeta.ino() == expected_ino
+                {
+                    if let Err(err) = fs::remove_dir(&self.root) {
+                        tracing::warn!(
+                            root = %self.root.display(),
+                            error = %err,
+                            "CleanWorkspace failed to remove empty workspace root directory"
+                        );
+                    }
+                }
+                return;
             }
         }
-        // Best-effort zero-overwrite of ALL regular files inside isolated credential and
-        // runtime state dirs strictly inside `self.root` before recursively deleting `self.root`.
-        for subdir in [
-            "codex_home",
-            "claude_home",
-            "fake_home",
-            "xdg_config",
-            "xdg_data",
-            "xdg_state",
-            "xdg_cache",
-            "tmp",
-        ] {
-            best_effort_wipe_dir_files(&self.root.join(subdir), 0);
+        #[cfg(not(unix))]
+        {
+            let fake_home = self.root.join("fake_home");
+            let fake_library = fake_home.join("Library");
+            if is_real_non_symlink_dir(&fake_home) && is_real_non_symlink_dir(&fake_library) {
+                let keychains_link = fake_library.join("Keychains");
+                if fs::symlink_metadata(&keychains_link)
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    let _ = fs::remove_file(&keychains_link);
+                }
+            }
+            best_effort_wipe_dir_files_iterative(&self.root);
+            let _ = fs::remove_dir_all(&self.root);
         }
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -405,33 +529,65 @@ fn is_path_inside_home(candidate: &Path, home: &Path) -> bool {
     false
 }
 
+fn select_isolated_temp_bases_from(candidates: &[PathBuf], home: Option<&Path>) -> Vec<PathBuf> {
+    let mut bases = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        if !cand.is_dir() {
+            continue;
+        }
+        let inside_home = home.is_some_and(|home_dir| is_path_inside_home(cand, home_dir));
+        if inside_home {
+            continue;
+        }
+        if !bases.iter().any(|b| b == cand) {
+            bases.push(cand.clone());
+        }
+    }
+    bases
+}
+
 fn select_isolated_temp_bases() -> Vec<PathBuf> {
     let default_tmp = std::env::temp_dir();
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
 
-    let mut bases = Vec::with_capacity(2);
+    let mut candidates = Vec::with_capacity(2);
     // On Unix, prefer neutral `/tmp` first (eliminating macOS `/private/var/folders/<user-hash>/T/`
-    // per-user temp hashes) unless `/tmp` somehow resolves inside `$HOME`.
+    // per-user temp hashes), then check `std::env::temp_dir()` — enforcing the canonical `$HOME`
+    // containment check on EVERY candidate.
     #[cfg(unix)]
     {
-        let sys_tmp = PathBuf::from("/tmp");
-        let inside_home = home
-            .as_ref()
-            .is_some_and(|home_dir| is_path_inside_home(&sys_tmp, home_dir));
-        if sys_tmp.is_dir() && !inside_home {
-            bases.push(sys_tmp);
-        }
+        candidates.push(PathBuf::from("/tmp"));
     }
-    if !bases.iter().any(|b| b == &default_tmp) {
-        bases.push(default_tmp);
-    }
-    bases
+    candidates.push(default_tmp);
+    select_isolated_temp_bases_from(&candidates, home.as_deref())
 }
 
-fn create_isolated_root() -> Result<(PathBuf, PathBuf)> {
+struct IsolatedRoot {
+    root: PathBuf,
+    workdir: PathBuf,
+    #[cfg(unix)]
+    root_dir_fd: Option<OwnedFd>,
+    #[cfg(unix)]
+    root_dev_ino: Option<(u64, u64)>,
+    #[cfg(target_os = "linux")]
+    root_mnt_id: Option<u64>,
+    #[cfg(target_os = "linux")]
+    linux_open_strategy: LinuxOpenStrategy,
+}
+
+fn create_isolated_root() -> Result<IsolatedRoot> {
     let bases = select_isolated_temp_bases();
+    create_isolated_root_from_bases(&bases)
+}
+
+fn create_isolated_root_from_bases(bases: &[PathBuf]) -> Result<IsolatedRoot> {
+    if bases.is_empty() {
+        bail!(
+            "no isolated temporary base directory outside $HOME is available for CleanWorkspace (refusing to create sandbox inside personal home directory)"
+        );
+    }
     let mut last_err: Option<anyhow::Error> = None;
 
     for base_tmp in bases {
@@ -440,14 +596,149 @@ fn create_isolated_root() -> Result<(PathBuf, PathBuf)> {
             let root = base_tmp.join(format!("w-{suffix}"));
             match create_private_dir_raw(&root) {
                 Ok(()) => {
+                    #[cfg(unix)]
+                    let root_dir_fd_tuple = {
+                        let dir_file = match fs::OpenOptions::new()
+                            .read(true)
+                            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                            .open(&root)
+                        {
+                            Ok(f) => f,
+                            Err(err) => {
+                                let _ = fs::remove_dir(&root);
+                                return Err(err).with_context(|| {
+                                    format!(
+                                        "open isolated sandbox root dir fd at {}",
+                                        root.display()
+                                    )
+                                });
+                            }
+                        };
+                        let meta = match dir_file.metadata() {
+                            Ok(m) if m.file_type().is_dir() => m,
+                            Ok(_) => {
+                                drop(dir_file);
+                                let _ = fs::remove_dir(&root);
+                                bail!(
+                                    "isolated sandbox root {} is not a directory",
+                                    root.display()
+                                );
+                            }
+                            Err(err) => {
+                                drop(dir_file);
+                                let _ = fs::remove_dir(&root);
+                                return Err(err).with_context(|| {
+                                    format!("fstat isolated sandbox root at {}", root.display())
+                                });
+                            }
+                        };
+                        let dev_ino = (meta.dev(), meta.ino());
+                        #[cfg(target_os = "linux")]
+                        let mnt_id = linux_fd_mnt_id(dir_file.as_raw_fd()).ok().flatten();
+                        #[cfg(target_os = "linux")]
+                        {
+                            (Some(OwnedFd::from(dir_file)), Some(dev_ino), mnt_id)
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            (Some(OwnedFd::from(dir_file)), Some(dev_ino))
+                        }
+                    };
+                    #[cfg(target_os = "linux")]
+                    let (root_dir_fd, root_dev_ino, root_mnt_id) = root_dir_fd_tuple;
+                    #[cfg(all(unix, not(target_os = "linux")))]
+                    let (root_dir_fd, root_dev_ino) = root_dir_fd_tuple;
+
                     let workdir = root.join("workdir");
                     if let Err(err) = create_private_dir(&workdir) {
-                        let _ = fs::remove_dir_all(&root);
+                        #[cfg(unix)]
+                        {
+                            if let (Some(fd), Some((expected_dev, expected_ino))) =
+                                (root_dir_fd.as_ref(), root_dev_ino)
+                            {
+                                let anchor = UnixMountAnchor {
+                                    root_dev: expected_dev,
+                                    #[cfg(target_os = "linux")]
+                                    root_mnt_id,
+                                    #[cfg(target_os = "linux")]
+                                    open_strategy: LinuxOpenStrategy::Openat2,
+                                };
+                                let _ = best_effort_wipe_and_unlink_tree_at(
+                                    fd.as_raw_fd(),
+                                    anchor,
+                                );
+                                if let Ok(lmeta) = fs::symlink_metadata(&root)
+                                    && !lmeta.file_type().is_symlink()
+                                    && lmeta.file_type().is_dir()
+                                    && lmeta.dev() == expected_dev
+                                    && lmeta.ino() == expected_ino
+                                {
+                                    let _ = fs::remove_dir(&root);
+                                }
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let _ = fs::remove_dir_all(&root);
+                        }
                         return Err(err).with_context(|| {
                             format!("create clean workdir at {}", workdir.display())
                         });
                     }
-                    return Ok((root, workdir));
+                    // [R8-SC-M8 / R9-SC-L1] On Linux, probe the mount-safe cleanup mechanism
+                    // (`openat2`, or mount-ID-verified `openat`/`statx(STATX_MNT_ID)` when a
+                    // kernel/seccomp filter returns `ENOSYS` or `EPERM` for `openat2`) on the
+                    // empty workspace BEFORE returning so callers (`prepare_codex`,
+                    // `prepare_claude`, `prepare_agy`) NEVER stage credentials into a directory
+                    // that `Drop` would refuse to descend into and remove.
+                    #[cfg(target_os = "linux")]
+                    let linux_open_strategy = if let (Some(fd), Some((expected_dev, expected_ino))) =
+                        (root_dir_fd.as_ref(), root_dev_ino)
+                    {
+                        match probe_linux_cleanup_viability(
+                            fd.as_raw_fd(),
+                            expected_dev,
+                            root_mnt_id,
+                        ) {
+                            Ok(strategy) => strategy,
+                            Err(err) => {
+                                let _ = unsafe {
+                                    libc::unlinkat(
+                                        fd.as_raw_fd(),
+                                        c"workdir".as_ptr(),
+                                        libc::AT_REMOVEDIR,
+                                    )
+                                };
+                                if let Ok(lmeta) = fs::symlink_metadata(&root)
+                                    && !lmeta.file_type().is_symlink()
+                                    && lmeta.file_type().is_dir()
+                                    && lmeta.dev() == expected_dev
+                                    && lmeta.ino() == expected_ino
+                                {
+                                    let _ = fs::remove_dir(&root);
+                                }
+                                last_err = Some(anyhow::Error::new(err).context(format!(
+                                    "Linux mount-safe workspace cleanup probe failed on {} (refusing to stage credentials without working openat2 or statx STATX_MNT_ID)",
+                                    root.display()
+                                )));
+                                break;
+                            }
+                        }
+                    } else {
+                        LinuxOpenStrategy::Openat2
+                    };
+                    return Ok(IsolatedRoot {
+                        root,
+                        workdir,
+                        #[cfg(unix)]
+                        root_dir_fd,
+                        #[cfg(unix)]
+                        root_dev_ino,
+                        #[cfg(target_os = "linux")]
+                        root_mnt_id,
+                        #[cfg(target_os = "linux")]
+                        linux_open_strategy,
+                    });
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) => {
@@ -476,7 +767,20 @@ fn create_private_dir_raw(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         fs::DirBuilder::new().mode(0o700).create(path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        // Apply permissions strictly via an `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` descriptor
+        // (never re-resolving `path` through `chmod(2)`).
+        let dir_file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let meta = dir_file.metadata()?;
+        if !meta.file_type().is_dir() {
+            return Err(std::io::Error::other(format!(
+                "created path {} is not a directory",
+                path.display()
+            )));
+        }
+        dir_file.set_permissions(fs::Permissions::from_mode(0o700))?;
     }
     #[cfg(not(unix))]
     {
@@ -496,7 +800,8 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
     let mut file = opts
         .open(path)
@@ -507,8 +812,9 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("flush private file {}", path.display()))?;
     #[cfg(unix)]
     {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("chmod 0600 {}", path.display()))?;
+        // Descriptor-bound `fchmod(2)` on the already-open `File` (never re-resolving `path`).
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("fchmod 0600 {}", path.display()))?;
     }
     Ok(())
 }
@@ -733,11 +1039,86 @@ fn stage_minimal_agy_auth(
     Ok(())
 }
 
-/// Copies Claude Code `.credentials.json` while retaining ONLY the `claudeAiOauth` key
+/// Lexically normalizes `.` and `..` components without touching the filesystem.
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+fn resolve_claude_profile_path_from(path: &Path, base_cwd: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    let joined = base_cwd.join(path);
+    if let Ok(canon) = fs::canonicalize(&joined) {
+        return canon;
+    }
+    let normalized = normalize_lexical_path(&joined);
+    fs::canonicalize(&normalized).unwrap_or(normalized)
+}
+
+fn resolve_claude_profile_path(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let cwd = std::env::current_dir().with_context(|| {
+        format!(
+            "resolve current working directory for relative Claude profile path {}",
+            path.display()
+        )
+    })?;
+    Ok(resolve_claude_profile_path_from(path, &cwd))
+}
+
+/// Supported OAuth credential token field names inside Claude Code's `claudeAiOauth` object
+/// (`[R10-SC-M5]`).
+const CLAUDE_OAUTH_TOKEN_FIELDS: &[&str] = &[
+    "accessToken",
+    "access_token",
+    "refreshToken",
+    "refresh_token",
+    "oauthToken",
+    "oauth_token",
+    "token",
+];
+
+/// Returns `true` ONLY when a `claudeAiOauth` JSON object contains at least one non-blank
+/// supported OAuth token string field (`accessToken`, `access_token`, `refreshToken`,
+/// `refresh_token`, `oauthToken`, `oauth_token`, or `token`), distinguishing real OAuth
+/// credentials from scopes-only/metadata-only objects, empty objects (`{}`), `null`, or blank
+/// placeholders (`[R9-SC-M8 / R10-SC-M5]`).
+fn claude_oauth_value_has_usable_auth(val: &Value) -> bool {
+    let Some(map) = val.as_object() else {
+        return false;
+    };
+    CLAUDE_OAUTH_TOKEN_FIELDS.iter().any(|field| {
+        map.get(*field)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    })
+}
+
+/// Copies Claude Code `.credentials.json` while retaining ONLY a usable `claudeAiOauth` entry
 /// (stripping `mcpOAuth` third-party MCP server tokens and any extraneous keys).
+///
+/// Returns `Ok(true)` if usable `claudeAiOauth` credentials were staged to `dst`, or `Ok(false)`
+/// WITHOUT creating an empty `.credentials.json` when the source file carries no usable
+/// `claudeAiOauth` authentication (so `ANTHROPIC_API_KEY` remains usable, `[R9-SC-M8]`).
 /// Fails closed if the source file is not a bounded regular JSON object; recursively zeroizes
 /// all parsed/minimized JSON strings and keys on drop.
-fn copy_minimized_claude_credentials(src: &Path, dst: &Path) -> Result<()> {
+fn copy_minimized_claude_credentials(src: &Path, dst: &Path) -> Result<bool> {
     let raw = read_bounded_regular_file_nofollow_zeroizing(src, MAX_CREDENTIAL_FILE_BYTES)
         .with_context(|| format!("read Claude credentials at {}", src.display()))?;
     let mut parsed = ZeroizingJsonValue(
@@ -750,44 +1131,923 @@ fn copy_minimized_claude_credentials(src: &Path, dst: &Path) -> Result<()> {
             src.display()
         );
     };
-    let mut minimized_map = serde_json::Map::new();
-    if let Some(oauth) = obj.remove("claudeAiOauth") {
-        minimized_map.insert("claudeAiOauth".to_string(), oauth);
+    let Some(oauth) = obj.remove("claudeAiOauth") else {
+        return Ok(false);
+    };
+    if !claude_oauth_value_has_usable_auth(&oauth) {
+        let _zeroize_on_drop = ZeroizingJsonValue(oauth);
+        return Ok(false);
     }
+    let mut minimized_map = serde_json::Map::new();
+    minimized_map.insert("claudeAiOauth".to_string(), oauth);
     let minimized = ZeroizingJsonValue(Value::Object(minimized_map));
     let encoded = Zeroizing::new(
         serde_json::to_vec(&minimized.0)
             .context("serialize minimized Claude credentials JSON")?,
     );
-    write_private_file(dst, &encoded)
+    write_private_file(dst, &encoded)?;
+    Ok(true)
 }
 
-fn best_effort_wipe_dir_files(dir: &Path, depth: usize) {
-    if depth > 8 {
-        return;
+#[cfg(unix)]
+const MAX_CACHED_CLEANUP_DIR_FDS: usize = 64;
+
+/// Maximum directory entries read per `readdir` batch during workspace teardown so wide
+/// directories (e.g. 1M entries) are cleaned in strictly bounded `O(1)` memory per level.
+#[cfg(unix)]
+const CLEANUP_DIR_BATCH_SIZE: usize = 256;
+
+/// Maximum unremovable entry names retained per directory frame to prevent infinite re-scans
+/// without allowing adversarial unremovable directories to grow memory unboundedly.
+#[cfg(unix)]
+const MAX_TRACKED_UNREMOVABLE_PER_DIR: usize = 1024;
+
+#[cfg(unix)]
+fn dup_fd_cloexec(fd: RawFd) -> std::io::Result<OwnedFd> {
+    let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(dup_fd) })
     }
-    let Ok(meta) = fs::symlink_metadata(dir) else {
-        return;
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return;
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxOpenStrategy {
+    Openat2,
+    OpenatWithStatxFallback,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+struct UnixMountAnchor {
+    root_dev: u64,
+    #[cfg(target_os = "linux")]
+    root_mnt_id: Option<u64>,
+    #[cfg(target_os = "linux")]
+    open_strategy: LinuxOpenStrategy,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct LinuxOpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+#[cfg(target_os = "linux")]
+const LINUX_RESOLVE_NO_XDEV: u64 = 0x01;
+#[cfg(target_os = "linux")]
+const LINUX_RESOLVE_NO_SYMLINKS: u64 = 0x04;
+#[cfg(target_os = "linux")]
+const LINUX_RESOLVE_BENEATH: u64 = 0x08;
+
+/// Returns `true` when `openat2` failed with an errno indicating the kernel or container seccomp
+/// filter blocks the `openat2` syscall itself (`ENOSYS` or `EPERM`, `[R9-SC-L1]`), eligible for
+/// probing the mount-ID-checked `openat(O_NOFOLLOW)` + `statx(STATX_MNT_ID)` fallback.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn is_linux_openat2_probe_fallback_errno(raw_os_error: Option<i32>) -> bool {
+    matches!(raw_os_error, Some(libc::ENOSYS) | Some(libc::EPERM))
+}
+
+/// Fail-closed mount-boundary predicate for Linux `statx` fallback paths (when `openat2` is
+/// unavailable): treats a descriptor as crossing a mount boundary if `STATX_ATTR_MOUNT_ROOT`
+/// is set, if either mount ID is unavailable, or if `entry_mnt_id != root_mnt_id`.
+#[cfg(any(target_os = "linux", test))]
+fn linux_statx_indicates_mount_boundary(
+    root_mnt_id: Option<u64>,
+    entry_mnt_id: Option<u64>,
+    is_mount_root_attr: bool,
+) -> bool {
+    if is_mount_root_attr {
+        return true;
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+    match (root_mnt_id, entry_mnt_id) {
+        (Some(expected), Some(actual)) => actual != expected,
+        _ => true,
+    }
+}
+
+/// Pure probe selection logic (`[R8-SC-M8 / R9-SC-L1]`): selects `Openat2` when `openat2`
+/// succeeds, or probes the `openat` + `statx(STATX_MNT_ID)` fallback ONLY when `openat2` returns
+/// `ENOSYS` or `EPERM` (e.g. container seccomp filter) AND `statx` confirms the known empty
+/// `workdir` shares `root_mnt_id` and is not a mount root.
+#[cfg(all(unix, test))]
+fn select_linux_cleanup_strategy(
+    openat2_errno: Option<i32>,
+    root_mnt_id: Option<u64>,
+    child_mnt_id: Option<u64>,
+    child_is_mount_root: bool,
+) -> std::result::Result<LinuxOpenStrategy, i32> {
+    match openat2_errno {
+        None => Ok(LinuxOpenStrategy::Openat2),
+        Some(errno) if is_linux_openat2_probe_fallback_errno(Some(errno)) => {
+            if !linux_statx_indicates_mount_boundary(root_mnt_id, child_mnt_id, child_is_mount_root)
+            {
+                Ok(LinuxOpenStrategy::OpenatWithStatxFallback)
+            } else {
+                Err(libc::EXDEV)
+            }
+        }
+        Some(errno) => Err(errno),
+    }
+}
+
+/// Pure viability predicate for the Linux mount-safe cleanup probe (`[R8-SC-M8]`):
+/// cleanup can safely descend and wipe staged credentials iff EITHER `openat2(RESOLVE_NO_XDEV)`
+/// is supported OR `statx(STATX_MNT_ID)` confirms the child shares `root_mnt_id` and is not a
+/// mount root.
+#[cfg(test)]
+fn linux_cleanup_probe_viable(
+    openat2_available: bool,
+    root_mnt_id: Option<u64>,
+    child_mnt_id: Option<u64>,
+    child_is_mount_root: bool,
+) -> bool {
+    openat2_available
+        || !linux_statx_indicates_mount_boundary(root_mnt_id, child_mnt_id, child_is_mount_root)
+}
+
+/// Probes mount-safe directory opening against the freshly created empty `workdir/` child on
+/// Linux BEFORE any credential files are staged (`[R8-SC-M8 / R9-SC-L1]`):
+/// - Prefers `openat2(RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH)`.
+/// - When `openat2` returns `ENOSYS` or `EPERM` (e.g. seccomp container filter), probes the
+///   mount-ID-checked `openat(O_NOFOLLOW)` + `statx(STATX_MNT_ID)` path on `workdir/` and
+///   selects `OpenatWithStatxFallback` ONLY after mount verification succeeds!
+/// - Fails closed if neither mechanism can verify the mount boundary.
+#[cfg(target_os = "linux")]
+fn probe_linux_cleanup_viability(
+    root_fd: RawFd,
+    root_dev: u64,
+    root_mnt_id: Option<u64>,
+) -> std::io::Result<LinuxOpenStrategy> {
+    let flags =
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let (owned, strategy) = match linux_openat2_no_xdev(root_fd, c"workdir", flags) {
+        Ok(Some(fd)) => (fd, LinuxOpenStrategy::Openat2),
+        Ok(None) => {
+            let fd = linux_openat_with_statx_mount_check(root_fd, c"workdir", flags, root_mnt_id)?;
+            (fd, LinuxOpenStrategy::OpenatWithStatxFallback)
+        }
+        Err(err) if is_linux_openat2_probe_fallback_errno(err.raw_os_error()) => {
+            let fd = linux_openat_with_statx_mount_check(root_fd, c"workdir", flags, root_mnt_id)?;
+            (fd, LinuxOpenStrategy::OpenatWithStatxFallback)
+        }
+        Err(err) => return Err(err),
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(entry_meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if entry_meta.file_type().is_file() {
-            best_effort_wipe_file(&path);
-        } else if !entry_meta.file_type().is_symlink() && entry_meta.file_type().is_dir() {
-            best_effort_wipe_dir_files(&path, depth + 1);
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(owned.as_raw_fd(), &mut st) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    if (st.st_dev as u64) != root_dev {
+        return Err(std::io::Error::from_raw_os_error(libc::EXDEV));
+    }
+    drop(owned);
+    Ok(strategy)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_fd_mnt_id(fd: RawFd) -> std::io::Result<Option<u64>> {
+    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::statx(
+            fd,
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+            libc::STATX_MNT_ID,
+            &mut stx,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ENOSYS) | Some(libc::EPERM)) {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    if (stx.stx_mask & libc::STATX_MNT_ID) != 0 {
+        Ok(Some(stx.stx_mnt_id))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_is_mount_root_fd(fd: RawFd, root_mnt_id: Option<u64>) -> std::io::Result<bool> {
+    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::statx(
+            fd,
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+            libc::STATX_MNT_ID,
+            &mut stx,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ENOSYS) | Some(libc::EPERM)) {
+            // Fail closed: without `openat2` or `statx` mount-ID verification, treat the
+            // entry as a mount boundary rather than descending into or zeroing a bind mount.
+            return Ok(true);
+        }
+        return Err(err);
+    }
+    let attr_mask = libc::STATX_ATTR_MOUNT_ROOT as u64;
+    let is_mount_root =
+        (stx.stx_attributes_mask & attr_mask) != 0 && (stx.stx_attributes & attr_mask) != 0;
+    let entry_mnt_id = ((stx.stx_mask & libc::STATX_MNT_ID) != 0).then_some(stx.stx_mnt_id);
+    Ok(linux_statx_indicates_mount_boundary(
+        root_mnt_id,
+        entry_mnt_id,
+        is_mount_root,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_openat_with_statx_mount_check(
+    parent_fd: RawFd,
+    name: &CStr,
+    flags: libc::c_int,
+    root_mnt_id: Option<u64>,
+) -> std::io::Result<OwnedFd> {
+    let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    if linux_is_mount_root_fd(owned.as_raw_fd(), root_mnt_id)? {
+        return Err(std::io::Error::from_raw_os_error(libc::EXDEV));
+    }
+    Ok(owned)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_openat2_no_xdev(
+    parent_fd: RawFd,
+    name: &CStr,
+    flags: libc::c_int,
+) -> std::io::Result<Option<OwnedFd>> {
+    let how = LinuxOpenHow {
+        flags: flags as u32 as u64,
+        mode: 0,
+        resolve: LINUX_RESOLVE_NO_XDEV | LINUX_RESOLVE_NO_SYMLINKS | LINUX_RESOLVE_BENEATH,
+    };
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            parent_fd,
+            name.as_ptr(),
+            &how as *const LinuxOpenHow,
+            std::mem::size_of::<LinuxOpenHow>(),
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOSYS) {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    Ok(Some(unsafe { OwnedFd::from_raw_fd(fd as RawFd) }))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_open_mount_safe_at(
+    parent_fd: RawFd,
+    name: &CStr,
+    flags: libc::c_int,
+    anchor: UnixMountAnchor,
+) -> std::io::Result<OwnedFd> {
+    match anchor.open_strategy {
+        LinuxOpenStrategy::Openat2 => match linux_openat2_no_xdev(parent_fd, name, flags)? {
+            Some(fd) => Ok(fd),
+            None => linux_openat_with_statx_mount_check(parent_fd, name, flags, anchor.root_mnt_id),
+        },
+        LinuxOpenStrategy::OpenatWithStatxFallback => {
+            linux_openat_with_statx_mount_check(parent_fd, name, flags, anchor.root_mnt_id)
         }
     }
 }
 
+#[cfg(unix)]
+fn open_dir_at_nofollow(
+    parent_fd: RawFd,
+    name: &CStr,
+    anchor: UnixMountAnchor,
+) -> std::io::Result<OwnedFd> {
+    let flags =
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    #[cfg(target_os = "linux")]
+    let owned = linux_open_mount_safe_at(parent_fd, name, flags, anchor)?;
+    #[cfg(not(target_os = "linux"))]
+    let owned = {
+        let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    };
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(owned.as_raw_fd(), &mut st) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    if (st.st_dev as u64) != anchor.root_dev {
+        return Err(std::io::Error::from_raw_os_error(libc::EXDEV));
+    }
+    Ok(owned)
+}
+
+#[cfg(unix)]
+fn repair_unreadable_owned_dir_at(
+    parent_fd: RawFd,
+    name: &CStr,
+    anchor: UnixMountAnchor,
+) -> std::io::Result<bool> {
+    let euid = unsafe { libc::geteuid() };
+    #[cfg(target_os = "linux")]
+    {
+        let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let path_fd = linux_open_mount_safe_at(parent_fd, name, flags, anchor)?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::fstat(path_fd.as_raw_fd(), &mut st) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        if (st.st_dev as u64) != anchor.root_dev {
+            return Err(std::io::Error::from_raw_os_error(libc::EXDEV));
+        }
+        if st.st_uid != euid {
+            return Ok(false);
+        }
+        let proc_fd = CString::new(format!("/proc/self/fd/{}", path_fd.as_raw_fd()))
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        let rc = unsafe { libc::chmod(proc_fd.as_ptr(), 0o700) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(true)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                parent_fd,
+                name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        if (st.st_dev as u64) != anchor.root_dev {
+            return Err(std::io::Error::from_raw_os_error(libc::EXDEV));
+        }
+        if st.st_uid != euid {
+            return Ok(false);
+        }
+        let rc = unsafe {
+            libc::fchmodat(
+                parent_fd,
+                name.as_ptr(),
+                0o700,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(unix)]
+fn reopen_rel_dir_from_root(
+    root_fd: RawFd,
+    rel_path: &[CString],
+    anchor: UnixMountAnchor,
+) -> std::io::Result<OwnedFd> {
+    let mut current: Option<OwnedFd> = None;
+    for comp in rel_path {
+        let base_fd = current.as_ref().map_or(root_fd, |f| f.as_raw_fd());
+        let next = match open_dir_at_nofollow(base_fd, comp, anchor) {
+            Ok(fd) => fd,
+            Err(err) if err.raw_os_error() == Some(libc::EACCES) => {
+                if repair_unreadable_owned_dir_at(base_fd, comp, anchor)? {
+                    open_dir_at_nofollow(base_fd, comp, anchor)?
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        current = Some(next);
+    }
+    if let Some(fd) = current {
+        Ok(fd)
+    } else {
+        dup_fd_cloexec(root_fd)
+    }
+}
+
+#[cfg(unix)]
+fn unlink_keychains_symlink_at(root_fd: RawFd, anchor: UnixMountAnchor) {
+    let Ok(fake_home_c) = CString::new("fake_home") else {
+        return;
+    };
+    let Ok(library_c) = CString::new("Library") else {
+        return;
+    };
+    let Ok(keychains_c) = CString::new("Keychains") else {
+        return;
+    };
+    let Ok(fake_home_fd) = open_dir_at_nofollow(root_fd, &fake_home_c, anchor) else {
+        return;
+    };
+    let Ok(lib_fd) = open_dir_at_nofollow(fake_home_fd.as_raw_fd(), &library_c, anchor) else {
+        return;
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            lib_fd.as_raw_fd(),
+            keychains_c.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        let _ = unsafe { libc::unlinkat(lib_fd.as_raw_fd(), keychains_c.as_ptr(), 0) };
+    }
+}
+
+#[cfg(unix)]
+fn list_dir_entries_batch_at(
+    dir_fd: RawFd,
+    skip_names: &HashSet<CString>,
+    max_entries: usize,
+) -> std::io::Result<(Vec<CString>, bool)> {
+    let dup_fd = dup_fd_cloexec(dir_fd)?;
+    let raw_dup = dup_fd.into_raw_fd();
+    let dirp = unsafe { libc::fdopendir(raw_dup) };
+    if dirp.is_null() {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            libc::close(raw_dup);
+        }
+        return Err(err);
+    }
+    unsafe {
+        libc::rewinddir(dirp);
+    }
+    let cap = max_entries.max(1);
+    let mut names = Vec::with_capacity(cap.min(CLEANUP_DIR_BATCH_SIZE));
+    let mut has_more = false;
+    loop {
+        let entry = unsafe { libc::readdir(dirp) };
+        if entry.is_null() {
+            break;
+        }
+        let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let bytes = c_name.to_bytes();
+        if bytes == b"." || bytes == b".." || skip_names.contains(c_name) {
+            continue;
+        }
+        if names.len() >= cap {
+            has_more = true;
+            break;
+        }
+        names.push(c_name.to_owned());
+    }
+    unsafe {
+        libc::closedir(dirp);
+    }
+    Ok((names, has_more))
+}
+
+#[cfg(unix)]
+fn is_staged_credential_subtree(rel_path: &[CString]) -> bool {
+    let Some(first) = rel_path.first() else {
+        return false;
+    };
+    matches!(
+        first.as_bytes(),
+        b"codex_home" | b"claude_home" | b"fake_home" | b"xdg_config" | b"certs"
+    )
+}
+
+#[cfg(unix)]
+fn is_sparse_regular_file_stat(size: u64, blocks_512: u64) -> bool {
+    // Files `<= 4096` bytes may be stored inline in the inode with `st_blocks == 0` on some
+    // filesystems; zeroing them allocates at most one 4 KiB block. For larger files, skip
+    // zero-fill whenever allocated 512-byte sectors are fewer than logical size so sparse holes
+    // can never be materialized during teardown.
+    size > 4096 && blocks_512.saturating_mul(512) < size
+}
+
+#[cfg(unix)]
+fn best_effort_wipe_regular_file_at(
+    dir_fd: RawFd,
+    name: &CStr,
+    expected: &libc::stat,
+    anchor: UnixMountAnchor,
+) {
+    // Never zero-fill hardlinks (`nlink > 1`), oversized files (`> MAX_CREDENTIAL_FILE_BYTES`),
+    // sparse files, or cross-mount / Linux same-device bind-mounted files so an isolated sandbox
+    // can never overwrite host files or exhaust host disk.
+    if (expected.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || (expected.st_nlink as u64) != 1
+        || expected.st_size <= 0
+        || (expected.st_dev as u64) != anchor.root_dev
+    {
+        return;
+    }
+    let expected_len = expected.st_size as u64;
+    if expected_len > MAX_CREDENTIAL_FILE_BYTES as u64
+        || is_sparse_regular_file_stat(expected_len, expected.st_blocks.max(0) as u64)
+    {
+        return;
+    }
+    let flags = libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    #[cfg(target_os = "linux")]
+    let owned = match linux_open_mount_safe_at(dir_fd, name, flags, anchor) {
+        Ok(fd) => fd,
+        Err(_) => return,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let owned = {
+        let raw_fd = unsafe { libc::openat(dir_fd, name.as_ptr(), flags) };
+        if raw_fd < 0 {
+            return;
+        }
+        unsafe { OwnedFd::from_raw_fd(raw_fd) }
+    };
+    let mut file = fs::File::from(owned);
+    let verified_len = match file.metadata() {
+        Ok(fmeta) => {
+            let flen = fmeta.len();
+            if fmeta.file_type().is_file()
+                && fmeta.dev() == expected.st_dev as u64
+                && fmeta.dev() == anchor.root_dev
+                && fmeta.ino() == expected.st_ino as u64
+                && fmeta.nlink() == 1
+                && flen > 0
+                && flen <= MAX_CREDENTIAL_FILE_BYTES as u64
+                && !is_sparse_regular_file_stat(flen, fmeta.blocks())
+            {
+                Some(flen)
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    };
+    let Some(len) = verified_len else {
+        return;
+    };
+    let zeros = vec![0u8; (len.min(64 * 1024)) as usize];
+    let mut remaining = len;
+    while remaining > 0 {
+        let n = (remaining.min(zeros.len() as u64)) as usize;
+        if file.write_all(&zeros[..n]).is_err() {
+            break;
+        }
+        remaining -= n as u64;
+    }
+    let _ = file.sync_all();
+}
+
+/// Iteratively wipes bounded non-sparse staged credential files (`nlink == 1`) and unlinks all
+/// files, symlinks, special nodes, and subdirectories strictly rooted at `root_dir_fd` on
+/// `anchor.root_dev` via descriptor-relative `*at` syscalls (`openat2`/`openat`, `fstatat`, `unlinkat`).
+///
+/// Enforces mount boundaries on every descent/reopen AND regular-file wipe (never descending into
+/// or zeroing a different `st_dev` or Linux bind mount), safely repairs unreadable owned `000`
+/// directories before enumeration, uses `O_CLOEXEC` / `F_DUPFD_CLOEXEC` everywhere, maintains
+/// strict `O(depth)` path memory via one shared component stack, and returns an error if any
+/// entries could not be cleaned up.
+#[cfg(unix)]
+fn best_effort_wipe_and_unlink_tree_at(root_fd: RawFd, anchor: UnixMountAnchor) -> Result<()> {
+    // Verify `root_fd` itself matches `anchor.root_dev` before touching anything.
+    {
+        let mut root_st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::fstat(root_fd, &mut root_st) };
+        if rc != 0 {
+            bail!(
+                "fstat workspace root_fd failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        if (root_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || (root_st.st_dev as u64) != anchor.root_dev
+        {
+            bail!("workspace root_fd failed directory/mount-device verification");
+        }
+    }
+
+    struct Frame {
+        fd: Option<OwnedFd>,
+        pending_subdirs: Vec<CString>,
+        unremovable: HashSet<CString>,
+        chmod_done: bool,
+        dir_exhausted: bool,
+    }
+
+    impl Frame {
+        fn record_unremovable(&mut self, name: CString) {
+            if self.unremovable.len() < MAX_TRACKED_UNREMOVABLE_PER_DIR {
+                self.unremovable.insert(name);
+            } else {
+                // Bound memory even in adversarial directories with huge numbers of unremovable entries.
+                self.dir_exhausted = true;
+            }
+        }
+    }
+
+    let euid = unsafe { libc::geteuid() };
+    let mut cleanup_failures = 0usize;
+    // One shared relative-component stack (`stack.len() == rel_components.len() + 1` at loop head)
+    // combined with bounded-batch `readdir` passes (`<= CLEANUP_DIR_BATCH_SIZE` entries per pass)
+    // so directory traversal memory is strictly O(depth) independent of directory width.
+    let mut rel_components: Vec<CString> = Vec::new();
+    let mut stack: Vec<Frame> = vec![Frame {
+        fd: None,
+        pending_subdirs: Vec::new(),
+        unremovable: HashSet::new(),
+        chmod_done: false,
+        dir_exhausted: false,
+    }];
+
+    while !stack.is_empty() {
+        let stack_len = stack.len();
+        let frame = stack.last_mut().expect("non-empty cleanup stack");
+        let is_root = rel_components.is_empty();
+        if frame.pending_subdirs.is_empty() && !frame.dir_exhausted {
+            let reopened: Option<OwnedFd>;
+            let cur_fd = if is_root {
+                root_fd
+            } else if let Some(ref f) = frame.fd {
+                f.as_raw_fd()
+            } else {
+                match reopen_rel_dir_from_root(root_fd, &rel_components, anchor) {
+                    Ok(f) => {
+                        reopened = Some(f);
+                        reopened.as_ref().expect("reopened fd").as_raw_fd()
+                    }
+                    Err(err) => {
+                        if err.raw_os_error() != Some(libc::ENOENT) {
+                            cleanup_failures += 1;
+                        }
+                        frame.dir_exhausted = true;
+                        continue;
+                    }
+                }
+            };
+            // Ensure owned same-mount directory is readable/writable by owner so child unlinks
+            // succeed even if a child process chmod'd a subdirectory read-only inside the sandbox.
+            if !frame.chmod_done {
+                frame.chmod_done = true;
+                let mut cur_st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstat(cur_fd, &mut cur_st) } == 0
+                    && (cur_st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                    && (cur_st.st_dev as u64) == anchor.root_dev
+                    && cur_st.st_uid == euid
+                {
+                    let _ = unsafe { libc::fchmod(cur_fd, 0o700) };
+                }
+            }
+
+            let wipe_here = is_staged_credential_subtree(&rel_components);
+            let (entries, has_more) =
+                match list_dir_entries_batch_at(cur_fd, &frame.unremovable, CLEANUP_DIR_BATCH_SIZE)
+                {
+                    Ok(batch) => batch,
+                    Err(_) => {
+                        cleanup_failures += 1;
+                        frame.dir_exhausted = true;
+                        continue;
+                    }
+                };
+            if entries.is_empty() {
+                frame.dir_exhausted = true;
+            } else {
+                for name in entries {
+                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    let rc = unsafe {
+                        libc::fstatat(cur_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+                    };
+                    if rc != 0 {
+                        if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT) {
+                            cleanup_failures += 1;
+                            frame.record_unremovable(name);
+                        }
+                        continue;
+                    }
+                    match st.st_mode & libc::S_IFMT {
+                        libc::S_IFDIR => {
+                            if (st.st_dev as u64) != anchor.root_dev {
+                                // Never descend into or mutate a mounted filesystem!
+                                cleanup_failures += 1;
+                                frame.record_unremovable(name);
+                                continue;
+                            }
+                            frame.pending_subdirs.push(name);
+                        }
+                        libc::S_IFREG => {
+                            if wipe_here && (st.st_dev as u64) == anchor.root_dev {
+                                best_effort_wipe_regular_file_at(cur_fd, &name, &st, anchor);
+                            }
+                            if unsafe { libc::unlinkat(cur_fd, name.as_ptr(), 0) } != 0
+                                && std::io::Error::last_os_error().raw_os_error()
+                                    != Some(libc::ENOENT)
+                            {
+                                cleanup_failures += 1;
+                                frame.record_unremovable(name);
+                            }
+                        }
+                        _ => {
+                            // Symlink, FIFO, socket, or device: never open/follow; unlink directly.
+                            if unsafe { libc::unlinkat(cur_fd, name.as_ptr(), 0) } != 0
+                                && std::io::Error::last_os_error().raw_os_error()
+                                    != Some(libc::ENOENT)
+                            {
+                                cleanup_failures += 1;
+                                frame.record_unremovable(name);
+                            }
+                        }
+                    }
+                }
+                if !has_more {
+                    frame.dir_exhausted = true;
+                }
+            }
+        }
+
+        if let Some(next_subdir) = frame.pending_subdirs.pop() {
+            let reopened: Option<OwnedFd>;
+            let cur_fd = if is_root {
+                root_fd
+            } else if let Some(ref f) = frame.fd {
+                f.as_raw_fd()
+            } else {
+                match reopen_rel_dir_from_root(root_fd, &rel_components, anchor) {
+                    Ok(f) => {
+                        reopened = Some(f);
+                        reopened.as_ref().expect("reopened fd").as_raw_fd()
+                    }
+                    Err(err) => {
+                        if err.raw_os_error() != Some(libc::ENOENT) {
+                            cleanup_failures += 1;
+                        }
+                        frame.pending_subdirs.clear();
+                        frame.dir_exhausted = true;
+                        continue;
+                    }
+                }
+            };
+            let open_res = match open_dir_at_nofollow(cur_fd, &next_subdir, anchor) {
+                Ok(fd) => Ok(fd),
+                Err(err) if err.raw_os_error() == Some(libc::EACCES) => {
+                    match repair_unreadable_owned_dir_at(cur_fd, &next_subdir, anchor) {
+                        Ok(true) => open_dir_at_nofollow(cur_fd, &next_subdir, anchor),
+                        Ok(false) => Err(err),
+                        Err(repair_err) => Err(repair_err),
+                    }
+                }
+                Err(err) => Err(err),
+            };
+            let child_fd = match open_res {
+                Ok(fd) => fd,
+                Err(err) => {
+                    match err.raw_os_error() {
+                        Some(libc::ENOENT) => {}
+                        Some(libc::EXDEV) => {
+                            // Mount boundary (including Linux same-device bind mount): never touch.
+                            cleanup_failures += 1;
+                            frame.record_unremovable(next_subdir);
+                        }
+                        _ => {
+                            if unsafe {
+                                libc::unlinkat(cur_fd, next_subdir.as_ptr(), libc::AT_REMOVEDIR)
+                            } != 0
+                                && std::io::Error::last_os_error().raw_os_error()
+                                    != Some(libc::ENOENT)
+                            {
+                                cleanup_failures += 1;
+                                frame.record_unremovable(next_subdir);
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
+            // Cap simultaneously open cached directory FDs so arbitrarily deep trees never hit EMFILE.
+            if stack_len >= MAX_CACHED_CLEANUP_DIR_FDS {
+                frame.fd = None;
+            }
+            rel_components.push(next_subdir);
+            stack.push(Frame {
+                fd: Some(child_fd),
+                pending_subdirs: Vec::new(),
+                unremovable: HashSet::new(),
+                chmod_done: false,
+                dir_exhausted: false,
+            });
+        } else if !frame.dir_exhausted {
+            // More directory entries remain in the current directory; loop to fetch the next batch.
+            continue;
+        } else {
+            let finished = stack.pop().expect("non-empty cleanup stack");
+            // Drop the child directory FD before unlinking the directory from its parent.
+            drop(finished.fd);
+            if let Some(child_name) = rel_components.pop() {
+                if let Some(parent) = stack.last_mut() {
+                    let reopened: Option<OwnedFd>;
+                    let parent_fd = if rel_components.is_empty() {
+                        root_fd
+                    } else if let Some(ref f) = parent.fd {
+                        f.as_raw_fd()
+                    } else {
+                        match reopen_rel_dir_from_root(root_fd, &rel_components, anchor) {
+                            Ok(f) => {
+                                reopened = Some(f);
+                                reopened.as_ref().expect("reopened fd").as_raw_fd()
+                            }
+                            Err(err) => {
+                                if err.raw_os_error() != Some(libc::ENOENT) {
+                                    cleanup_failures += 1;
+                                }
+                                parent.record_unremovable(child_name);
+                                continue;
+                            }
+                        }
+                    };
+                    if unsafe {
+                        libc::unlinkat(parent_fd, child_name.as_ptr(), libc::AT_REMOVEDIR)
+                    } != 0
+                        && std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT)
+                    {
+                        cleanup_failures += 1;
+                        parent.record_unremovable(child_name);
+                    }
+                }
+            }
+        }
+    }
+
+    if cleanup_failures > 0 {
+        bail!("incomplete sandbox cleanup ({cleanup_failures} failure(s))");
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn best_effort_wipe_dir_files_iterative(root_dir: &Path) {
+    let mut stack = vec![root_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(entry_meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if entry_meta.file_type().is_file() {
+                best_effort_wipe_file(&path);
+            } else if !entry_meta.file_type().is_symlink() && entry_meta.file_type().is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+}
+
+#[cfg(any(test, not(unix)))]
 fn best_effort_wipe_file(path: &Path) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
@@ -797,9 +2057,11 @@ fn best_effort_wipe_file(path: &Path) {
     }
     // Never zero-fill hardlinks (`nlink > 1`) so an isolated sandbox can never overwrite host files.
     #[cfg(unix)]
-    let safe_to_overwrite = meta.nlink() == 1;
+    let safe_to_overwrite = meta.nlink() == 1
+        && meta.len() <= MAX_CREDENTIAL_FILE_BYTES as u64
+        && !is_sparse_regular_file_stat(meta.len(), meta.blocks());
     #[cfg(not(unix))]
-    let safe_to_overwrite = true;
+    let safe_to_overwrite = meta.len() <= MAX_CREDENTIAL_FILE_BYTES as u64;
 
     let len = meta.len();
     if safe_to_overwrite && len > 0 {
@@ -807,7 +2069,7 @@ fn best_effort_wipe_file(path: &Path) {
         opts.write(true);
         #[cfg(unix)]
         {
-            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
         }
         if let Ok(mut file) = opts.open(path) {
             let verified = match file.metadata() {
@@ -845,6 +2107,195 @@ fn best_effort_wipe_file(path: &Path) {
 
 fn env_var_non_empty(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.is_empty())
+}
+
+/// Maximum JSON container nesting depth permitted during PII/secret auditing before failing
+/// closed with [`StrictJsonParseError::LimitExceeded`].
+const MAX_AUDIT_JSON_DEPTH: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StrictJsonLimitKind {
+    DuplicateKey,
+    LimitExceeded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StrictJsonParseError {
+    DuplicateKey(String),
+    LimitExceeded(String),
+    Syntax(String),
+}
+
+impl fmt::Display for StrictJsonParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateKey(msg) | Self::LimitExceeded(msg) | Self::Syntax(msg) => {
+                f.write_str(msg)
+            }
+        }
+    }
+}
+
+struct StrictAuditJsonSeed<'a> {
+    nodes: &'a mut usize,
+    depth: usize,
+    kind: &'a mut Option<StrictJsonLimitKind>,
+}
+
+struct StrictAuditJsonVisitor<'a> {
+    nodes: &'a mut usize,
+    depth: usize,
+    kind: &'a mut Option<StrictJsonLimitKind>,
+}
+
+impl<'de> DeserializeSeed<'de> for StrictAuditJsonSeed<'_> {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        *self.nodes = self.nodes.saturating_add(1);
+        if *self.nodes > crate::policy::MAX_JSON_NODES {
+            *self.kind = Some(StrictJsonLimitKind::LimitExceeded);
+            return Err(serde::de::Error::custom(format!(
+                "JSON document exceeds maximum node limit ({})",
+                crate::policy::MAX_JSON_NODES
+            )));
+        }
+        if self.depth > MAX_AUDIT_JSON_DEPTH {
+            *self.kind = Some(StrictJsonLimitKind::LimitExceeded);
+            return Err(serde::de::Error::custom(format!(
+                "JSON document exceeds maximum nesting depth ({MAX_AUDIT_JSON_DEPTH})"
+            )));
+        }
+        deserializer.deserialize_any(StrictAuditJsonVisitor {
+            nodes: self.nodes,
+            depth: self.depth,
+            kind: self.kind,
+        })
+    }
+}
+
+impl<'de> Visitor<'de> for StrictAuditJsonVisitor<'_> {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        serde_json::Number::from_f64(v)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("non-finite JSON floating-point value"))
+    }
+
+    fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut out = Vec::new();
+        while let Some(elem) = seq.next_element_seed(StrictAuditJsonSeed {
+            nodes: self.nodes,
+            depth: self.depth.saturating_add(1),
+            kind: self.kind,
+        })? {
+            out.push(elem);
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut out = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if out.contains_key(&key) {
+                *self.kind = Some(StrictJsonLimitKind::DuplicateKey);
+                return Err(serde::de::Error::custom("duplicate JSON key"));
+            }
+            let val = map.next_value_seed(StrictAuditJsonSeed {
+                nodes: self.nodes,
+                depth: self.depth.saturating_add(1),
+                kind: self.kind,
+            })?;
+            out.insert(key, val);
+        }
+        Ok(Value::Object(out))
+    }
+}
+
+/// Strictly parses a JSON byte slice while distinguishing duplicate keys (`DuplicateKey`),
+/// parser node/depth resource-limit exhaustion (`LimitExceeded`), and ordinary syntax errors
+/// (`Syntax`) so every JSON audit path fails closed on `LimitExceeded` (`[R8-SC-M3]`).
+fn parse_strict_json_value(bytes: &[u8]) -> std::result::Result<Value, StrictJsonParseError> {
+    let mut nodes = 0usize;
+    let mut kind: Option<StrictJsonLimitKind> = None;
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let seed = StrictAuditJsonSeed {
+        nodes: &mut nodes,
+        depth: 0,
+        kind: &mut kind,
+    };
+    match seed.deserialize(&mut de) {
+        Ok(val) => match de.end() {
+            Ok(()) => Ok(val),
+            Err(err) => Err(StrictJsonParseError::Syntax(format!(
+                "trailing tokens after JSON value: {err}"
+            ))),
+        },
+        Err(err) => {
+            let msg = err.to_string();
+            match kind {
+                Some(StrictJsonLimitKind::DuplicateKey) => {
+                    Err(StrictJsonParseError::DuplicateKey(msg))
+                }
+                Some(StrictJsonLimitKind::LimitExceeded) => {
+                    Err(StrictJsonParseError::LimitExceeded(msg))
+                }
+                None if msg.contains("recursion limit exceeded") => {
+                    Err(StrictJsonParseError::LimitExceeded(msg))
+                }
+                None => Err(StrictJsonParseError::Syntax(msg)),
+            }
+        }
+    }
+}
+
+fn parse_strict_json_str(s: &str) -> std::result::Result<Value, StrictJsonParseError> {
+    parse_strict_json_value(s.as_bytes())
 }
 
 // ============================================================================
@@ -907,6 +2358,7 @@ pub struct PiiAuditReport {
 pub struct PiiGuard {
     mode: PiiMode,
     forbidden_literals: Vec<String>,
+    forbidden_literals_folded: Vec<String>,
     ephemeral_device_id: String,
     ephemeral_account_uuid: String,
     ephemeral_session_id: String,
@@ -924,6 +2376,7 @@ impl PiiGuard {
         Self {
             mode,
             forbidden_literals: Vec::new(),
+            forbidden_literals_folded: Vec::new(),
             ephemeral_device_id: random_hex(32),
             ephemeral_account_uuid: random_uuid_v4(),
             ephemeral_session_id: random_uuid_v4(),
@@ -939,6 +2392,7 @@ impl PiiGuard {
     pub fn with_forbidden_literals(mut self, literals: Vec<String>) -> Self {
         for lit in literals {
             if !lit.trim().is_empty() && !self.forbidden_literals.iter().any(|x| x == &lit) {
+                self.forbidden_literals_folded.push(unicode_case_fold(&lit));
                 self.forbidden_literals.push(lit);
             }
         }
@@ -1007,28 +2461,87 @@ impl PiiGuard {
             return Ok((body.to_vec(), orig_encoding, PiiAuditReport::default()));
         }
 
-        let (decoded, is_single_zstd) = decode_request_body(body, content_encoding)?;
+        let (decoded, is_single_zstd, wrapper_metadata) =
+            decode_request_body(body, content_encoding)?;
+        let has_wrapper_metadata = !wrapper_metadata.is_empty();
+        let mut wrapper_warnings = Vec::new();
+        if has_wrapper_metadata {
+            for chunk in &wrapper_metadata {
+                for (idx, lit) in self.forbidden_literals.iter().enumerate() {
+                    if !lit.is_empty() && bytes_contain_ignore_ascii_case(chunk, lit.as_bytes()) {
+                        push_unique(&mut wrapper_warnings, format!("forbidden_literal[{idx}]"));
+                    }
+                }
+                let lossy = String::from_utf8_lossy(chunk);
+                self.audit_string_into(&lossy, &mut wrapper_warnings);
+                if contains_email_address_or_percent_decoded(&lossy) {
+                    push_unique(
+                        &mut wrapper_warnings,
+                        "email_in_metadata_or_system_reminder",
+                    );
+                }
+            }
+            if wrapper_metadata.len() > 1 {
+                let joined = wrapper_metadata.concat();
+                for (idx, lit) in self.forbidden_literals.iter().enumerate() {
+                    if !lit.is_empty() && bytes_contain_ignore_ascii_case(&joined, lit.as_bytes()) {
+                        push_unique(&mut wrapper_warnings, format!("forbidden_literal[{idx}]"));
+                    }
+                }
+                let joined_lossy = String::from_utf8_lossy(&joined);
+                self.audit_string_into(&joined_lossy, &mut wrapper_warnings);
+                if contains_email_address_or_percent_decoded(&joined_lossy) {
+                    push_unique(
+                        &mut wrapper_warnings,
+                        "email_in_metadata_or_system_reminder",
+                    );
+                }
+            }
+        }
 
-        let mut json_val = match serde_json::from_slice::<Value>(&decoded) {
+        let mut json_val = match parse_strict_json_value(&decoded) {
             Ok(v) => v,
-            Err(err) => {
+            Err(StrictJsonParseError::DuplicateKey(_)) => {
+                bail!(
+                    "PII guard ({} mode, fail-closed) refused JSON request body containing duplicate object keys",
+                    self.mode
+                );
+            }
+            Err(StrictJsonParseError::LimitExceeded(err)) => {
+                bail!(
+                    "PII guard ({} mode, fail-closed) refused JSON request body exceeding parser resource limits: {err}",
+                    self.mode
+                );
+            }
+            Err(StrictJsonParseError::Syntax(err)) => {
                 if looks_like_json(&decoded) {
                     bail!(
                         "PII guard ({} mode, fail-closed) refused malformed or excessively nested JSON request body: {err}",
                         self.mode
                     );
                 }
-                return self.audit_non_json_body(body, &decoded, orig_encoding);
+                return self.audit_non_json_body(
+                    body,
+                    &decoded,
+                    orig_encoding,
+                    is_single_zstd,
+                    has_wrapper_metadata,
+                    wrapper_warnings,
+                );
             }
         };
 
         let original_text = std::str::from_utf8(&decoded)
             .context("valid JSON request body must be UTF-8")?;
-        let mut pre_warnings = self.audit_plain_text_for_residual_pii(original_text);
+        let mut pre_warnings = wrapper_warnings;
+        self.audit_string_into(original_text, &mut pre_warnings);
         self.audit_json_value_for_residual_pii(&json_val, false, 0, &mut pre_warnings);
 
         let mut scrubbed_fields = Vec::new();
-        let json_modified = self.scrub_json_root(&mut json_val, &mut scrubbed_fields);
+        if has_wrapper_metadata {
+            push_unique(&mut scrubbed_fields, "compressed_wrapper_metadata");
+        }
+        let json_modified = self.scrub_json_root(&mut json_val, &mut scrubbed_fields)?;
 
         if self.mode == PiiMode::Block {
             if json_modified || !scrubbed_fields.is_empty() || !pre_warnings.is_empty() {
@@ -1087,6 +2600,9 @@ impl PiiGuard {
         original_wire_body: &[u8],
         decoded: &[u8],
         orig_encoding: Option<String>,
+        is_single_zstd: bool,
+        has_wrapper_metadata: bool,
+        wrapper_warnings: Vec<String>,
     ) -> Result<(Vec<u8>, Option<String>, PiiAuditReport)> {
         let Ok(text) = std::str::from_utf8(decoded) else {
             bail!(
@@ -1097,10 +2613,16 @@ impl PiiGuard {
         };
 
         let warnings = self.audit_for_residual_pii(text);
-        if self.mode == PiiMode::Block && !warnings.is_empty() {
+        if self.mode == PiiMode::Block
+            && (has_wrapper_metadata || !wrapper_warnings.is_empty() || !warnings.is_empty())
+        {
+            let mut all_warnings = wrapper_warnings;
+            for w in warnings {
+                push_unique(&mut all_warnings, w);
+            }
             bail!(
-                "PII guard (Block mode) refused non-JSON request: warnings={:?}",
-                warnings
+                "PII guard (Block mode) refused non-JSON request: wrapper_metadata={has_wrapper_metadata}, warnings={:?}",
+                all_warnings
             );
         }
         if self.mode == PiiMode::Scrub && has_hard_fail_residual(&warnings) {
@@ -1108,6 +2630,20 @@ impl PiiGuard {
                 "PII guard (Scrub mode, fail-closed) refused non-JSON request: residual PII={:?}",
                 warnings
             );
+        }
+
+        if has_wrapper_metadata {
+            let report = PiiAuditReport {
+                scrubbed_fields: vec!["compressed_wrapper_metadata".to_string()],
+                remaining_warnings: warnings,
+                blocked: false,
+            };
+            if is_single_zstd {
+                let recompressed = zstd::encode_all(decoded, 3)
+                    .context("re-compress scrubbed non-JSON request body with zstd")?;
+                return Ok((recompressed, Some("zstd".to_string()), report));
+            }
+            return Ok((decoded.to_vec(), None, report));
         }
 
         Ok((
@@ -1134,8 +2670,17 @@ impl PiiGuard {
     ///   `<system-reminder>` / `<user_info>` / `<user_rules>` / `<user_information>` blocks
     pub fn audit_for_residual_pii(&self, text: &str) -> Vec<String> {
         let mut warnings = self.audit_plain_text_for_residual_pii(text);
-        if let Ok(val) = serde_json::from_str::<Value>(text) {
-            self.audit_json_value_for_residual_pii(&val, false, 0, &mut warnings);
+        match parse_strict_json_str(text) {
+            Ok(val) => {
+                self.audit_json_value_for_residual_pii(&val, false, 0, &mut warnings);
+            }
+            Err(StrictJsonParseError::DuplicateKey(_)) => {
+                push_unique(&mut warnings, "duplicate_json_key");
+            }
+            Err(StrictJsonParseError::LimitExceeded(_)) => {
+                push_unique(&mut warnings, "json_limit_exceeded");
+            }
+            Err(StrictJsonParseError::Syntax(_)) => {}
         }
         warnings
     }
@@ -1146,16 +2691,21 @@ impl PiiGuard {
         warnings
     }
 
-    fn audit_string_into(&self, text: &str, warnings: &mut Vec<String>) {
-        // 1. Forbidden literals (full Unicode case-insensitive substring check).
-        if !self.forbidden_literals.is_empty() {
-            let lower_unicode = text.to_lowercase();
-            for (idx, lit) in self.forbidden_literals.iter().enumerate() {
-                if !lit.is_empty() && lower_unicode.contains(&lit.to_lowercase()) {
-                    push_unique(warnings, format!("forbidden_literal[{idx}]"));
-                }
+    fn audit_forbidden_literals_into(&self, text: &str, warnings: &mut Vec<String>) {
+        if self.forbidden_literals_folded.is_empty() {
+            return;
+        }
+        let folded = unicode_case_fold(text);
+        for (idx, folded_lit) in self.forbidden_literals_folded.iter().enumerate() {
+            if !folded_lit.is_empty() && folded.contains(folded_lit.as_str()) {
+                push_unique(warnings, format!("forbidden_literal[{idx}]"));
             }
         }
+    }
+
+    fn audit_string_into(&self, text: &str, warnings: &mut Vec<String>) {
+        // 1. Forbidden literals (full Unicode case-folded substring check, `[R11-SC-M9]`).
+        self.audit_forbidden_literals_into(text, warnings);
 
         // 2. `# userEmail` or `userEmail:` markers.
         if contains_user_email_marker(text) {
@@ -1210,14 +2760,7 @@ impl PiiGuard {
         }
         if text.contains('%') {
             let decoded = percent_decode_for_scan(text);
-            if !self.forbidden_literals.is_empty() {
-                let decoded_lower = decoded.to_lowercase();
-                for (idx, lit) in self.forbidden_literals.iter().enumerate() {
-                    if !lit.is_empty() && decoded_lower.contains(&lit.to_lowercase()) {
-                        push_unique(warnings, format!("forbidden_literal[{idx}]"));
-                    }
-                }
-            }
+            self.audit_forbidden_literals_into(&decoded, warnings);
             if contains_user_email_marker(&decoded) {
                 push_unique(warnings, "userEmail_marker");
             }
@@ -1268,17 +2811,35 @@ impl PiiGuard {
                 if in_metadata && contains_email_address_or_percent_decoded(s) {
                     push_unique(warnings, "email_in_metadata_or_system_reminder");
                 }
-                if string_json_depth < MAX_STRINGIFIED_JSON_DEPTH {
-                    let trimmed = s.trim_start();
-                    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-                        if let Ok(inner) = serde_json::from_str::<Value>(s) {
-                            self.audit_json_value_for_residual_pii(
-                                &inner,
-                                in_metadata,
-                                string_json_depth + 1,
-                                warnings,
-                            );
+                let trimmed = s.trim_start();
+                if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                    match parse_strict_json_str(s) {
+                        Ok(inner) => {
+                            if string_json_depth < MAX_STRINGIFIED_JSON_DEPTH {
+                                self.audit_json_value_for_residual_pii(
+                                    &inner,
+                                    in_metadata,
+                                    string_json_depth + 1,
+                                    warnings,
+                                );
+                            } else {
+                                // [R9-SC-M1] Fail closed when another stringified JSON container
+                                // remains at the recursion depth cap instead of scanning only as
+                                // escaped text.
+                                push_unique(warnings, "json_limit_exceeded");
+                            }
                         }
+                        Err(StrictJsonParseError::DuplicateKey(_)) => {
+                            if in_metadata {
+                                push_unique(warnings, "duplicate_json_key");
+                            } else if string_json_depth >= MAX_STRINGIFIED_JSON_DEPTH {
+                                push_unique(warnings, "json_limit_exceeded");
+                            }
+                        }
+                        Err(StrictJsonParseError::LimitExceeded(_)) => {
+                            push_unique(warnings, "json_limit_exceeded");
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -1311,7 +2872,7 @@ impl PiiGuard {
                     }
                     if kl == "x-codex-turn-metadata" {
                         if let Value::String(s) = v {
-                            match serde_json::from_str::<Value>(s) {
+                            match parse_strict_json_str(s) {
                                 Ok(inner) => {
                                     if string_json_depth < MAX_STRINGIFIED_JSON_DEPTH {
                                         self.audit_json_value_for_residual_pii(
@@ -1320,9 +2881,17 @@ impl PiiGuard {
                                             string_json_depth + 1,
                                             warnings,
                                         );
+                                    } else {
+                                        push_unique(warnings, "json_limit_exceeded");
                                     }
                                 }
-                                Err(_) => {
+                                Err(StrictJsonParseError::DuplicateKey(_)) => {
+                                    push_unique(warnings, "duplicate_json_key");
+                                }
+                                Err(StrictJsonParseError::LimitExceeded(_)) => {
+                                    push_unique(warnings, "json_limit_exceeded");
+                                }
+                                Err(StrictJsonParseError::Syntax(_)) => {
                                     push_unique(warnings, "unparseable_turn_metadata");
                                 }
                             }
@@ -1340,13 +2909,13 @@ impl PiiGuard {
         }
     }
 
-    /// Audits an HTTP request line (target + query string) and all non-secret HTTP request
+    /// Audits an HTTP request line (target + query string) and all non-exempt HTTP request
     /// headers for PII / forbidden literals / embedded secrets / residual leaks.
     ///
-    /// - Skips secret credential headers classified by [`crate::http::is_secret_request_header`].
-    /// - Checks request line, target, query string, and all non-secret headers (raw and
-    ///   percent-decoded) for emails, `$HOME`, macOS temp hashes, forbidden literals, and
-    ///   embedded secrets.
+    /// - Exempts ONLY strict outbound auth credential headers (`is_skipped_secret_header_for_pii_audit`).
+    /// - Checks request line, target, query string, and all non-exempt headers (raw, percent-decoded,
+    ///   and recursively parsed JSON values/keys) for emails, `$HOME`, macOS temp hashes, forbidden
+    ///   literals, and embedded secrets.
     /// - Validates `x-codex-turn-metadata`: fails closed on unparseable JSON in BOTH `Block`
     ///   and `Scrub` modes and recursively audits parsed JSON metadata values/keys.
     pub fn audit_request_head(
@@ -1386,18 +2955,35 @@ impl PiiGuard {
         }
 
         // 2. Audit all non-secret headers (names and values), plus always validate
-        //    `x-codex-turn-metadata` JSON even though it is also ZK-masked on the wire.
+        //    structured JSON metadata headers (`x-codex-turn-metadata`, etc.) strictly without
+        //    duplicate keys even though `x-codex-turn-metadata` is also ZK-masked on the wire.
         for (name, value) in headers {
             let lower = name.to_ascii_lowercase();
-            if lower == "x-codex-turn-metadata" {
-                match serde_json::from_str::<Value>(value) {
+            if is_structured_metadata_header(&lower) {
+                match parse_strict_json_str(value) {
                     Ok(meta_val) => {
                         self.audit_json_value_for_residual_pii(&meta_val, true, 0, &mut warnings);
                     }
-                    Err(err) => {
+                    Err(StrictJsonParseError::DuplicateKey(_)) => {
                         if self.mode == PiiMode::Block {
                             bail!(
-                                "PII guard (Block mode) refused unparseable x-codex-turn-metadata header: {err}"
+                                "PII guard (Block mode) refused duplicate JSON key in {lower} header"
+                            );
+                        }
+                        push_unique(&mut warnings, "duplicate_json_key");
+                    }
+                    Err(StrictJsonParseError::LimitExceeded(err)) => {
+                        if self.mode == PiiMode::Block {
+                            bail!(
+                                "PII guard (Block mode) refused {lower} header exceeding JSON resource limits: {err}"
+                            );
+                        }
+                        push_unique(&mut warnings, "json_limit_exceeded");
+                    }
+                    Err(StrictJsonParseError::Syntax(err)) => {
+                        if self.mode == PiiMode::Block {
+                            bail!(
+                                "PII guard (Block mode) refused unparseable {lower} header: {err}"
                             );
                         }
                         push_unique(&mut warnings, "unparseable_turn_metadata");
@@ -1407,6 +2993,36 @@ impl PiiGuard {
             }
             if is_skipped_secret_header_for_pii_audit(&lower) {
                 continue;
+            }
+            if value == METADATA_HEADER_SCRUB_ERROR_SENTINEL {
+                push_unique(&mut warnings, "duplicate_json_key");
+                continue;
+            }
+            let trimmed_val = value.trim();
+            if (trimmed_val.starts_with('{') && trimmed_val.ends_with('}'))
+                || (trimmed_val.starts_with('[') && trimmed_val.ends_with(']'))
+            {
+                match parse_strict_json_str(trimmed_val) {
+                    Ok(parsed_val) => {
+                        self.audit_json_value_for_residual_pii(&parsed_val, true, 0, &mut warnings);
+                    }
+                    Err(StrictJsonParseError::DuplicateKey(_)) => {
+                        push_unique(&mut warnings, "duplicate_json_key");
+                    }
+                    Err(StrictJsonParseError::LimitExceeded(_)) => {
+                        push_unique(&mut warnings, "json_limit_exceeded");
+                    }
+                    Err(StrictJsonParseError::Syntax(_)) => {}
+                }
+            } else if trimmed_val.starts_with('"')
+                && trimmed_val.ends_with('"')
+                && trimmed_val.contains('\\')
+                && let Ok(decoded_json_str) = serde_json::from_str::<String>(trimmed_val)
+            {
+                self.audit_string_into(&decoded_json_str, &mut warnings);
+                if contains_email_address_or_percent_decoded(&decoded_json_str) {
+                    push_unique(&mut warnings, "email_in_metadata_or_system_reminder");
+                }
             }
 
             self.audit_string_into(name, &mut warnings);
@@ -1503,134 +3119,475 @@ impl PiiGuard {
         response_body: &[u8],
         response_headers_redacted: &[(String, String)],
     ) -> Vec<String> {
-        if self.mode == PiiMode::Off {
+        self.audit_response_for_receipt_with_secrets(response_body, response_headers_redacted, &[])
+    }
+
+    /// Audits an HTTP/WS response body and redacted response headers before writing receipts,
+    /// ALSO scanning every keyed-channel reassembled stream text, parsed JSON tool-argument
+    /// string, raw response text, and compressed wrapper metadata against `extra_secret_values`
+    /// (untyped turn request & upstream response credentials) even when `PiiMode::Off`.
+    pub fn audit_response_for_receipt_with_secrets(
+        &self,
+        response_body: &[u8],
+        response_headers_redacted: &[(String, String)],
+        extra_secret_values: &[&str],
+    ) -> Vec<String> {
+        let typed_secrets: Vec<crate::http::TypedSecretSlice<'_>> = extra_secret_values
+            .iter()
+            .map(|s| crate::http::TypedSecretSlice {
+                header_name: "",
+                value: s.as_bytes(),
+            })
+            .collect();
+        self.audit_response_for_receipt_with_typed_secrets(
+            response_body,
+            response_headers_redacted,
+            &typed_secrets,
+        )
+    }
+
+    /// Audits an HTTP/WS response body and redacted response headers before writing receipts,
+    /// ALSO scanning every keyed-channel reassembled stream text (with separate SSE vs NDJSON
+    /// reconstruction buffers, `[R9-SC-H2]`), parsed JSON tool-argument string, raw response text,
+    /// and compressed wrapper metadata against typed `extra_secrets` (preserving request `Cookie`
+    /// vs response `Set-Cookie` vs `Authorization` header context, `[R9-SC-H3]`) even when
+    /// `PiiMode::Off`.
+    pub fn audit_response_for_receipt_with_typed_secrets(
+        &self,
+        response_body: &[u8],
+        response_headers_redacted: &[(String, String)],
+        extra_secrets: &[crate::http::TypedSecretSlice<'_>],
+    ) -> Vec<String> {
+        let run_pii = self.mode != PiiMode::Off;
+        let secret_slices: Vec<crate::http::TypedSecretSlice<'_>> = extra_secrets
+            .iter()
+            .copied()
+            .filter(|s| s.value.len() >= 6)
+            .collect();
+        if !run_pii && secret_slices.is_empty() {
             return Vec::new();
         }
 
         let mut warnings = Vec::new();
 
         for (name, value) in response_headers_redacted {
-            self.audit_response_text_into(name, &mut warnings);
-            self.audit_response_text_into(value, &mut warnings);
-            if value.contains('%') {
-                let decoded = percent_decode_lossy(value);
-                self.audit_response_text_into(&decoded, &mut warnings);
+            if run_pii {
+                self.audit_response_text_into(name, &mut warnings);
+                self.audit_response_text_into(value, &mut warnings);
+                if value.contains('%') {
+                    let decoded = percent_decode_lossy(value);
+                    self.audit_response_text_into(&decoded, &mut warnings);
+                }
+            }
+            if !secret_slices.is_empty() {
+                scan_haystacks_for_extra_secrets(
+                    &[
+                        ("response_header_name", name.as_bytes()),
+                        ("response_header_value", value.as_bytes()),
+                    ],
+                    &secret_slices,
+                    &mut warnings,
+                );
             }
         }
 
         if !response_body.is_empty() {
-            let decoded_cow: Option<std::borrow::Cow<'_, [u8]>> =
-                if response_body.starts_with(&ZSTD_MAGIC) {
-                    match crate::http::zstd_decode_bounded(
-                        response_body,
-                        MAX_DECOMPRESSED_BODY_BYTES,
-                    ) {
-                        Ok(decoded) => Some(std::borrow::Cow::Owned(decoded)),
+            let mut wrapper_meta: Vec<Vec<u8>> = Vec::new();
+            let mut meta_bytes = 0usize;
+            let mut decoded_cow: Option<std::borrow::Cow<'_, [u8]>> =
+                Some(std::borrow::Cow::Borrowed(response_body));
+            let mut layers = 0usize;
+
+            while let Some(current_cow) = decoded_cow.as_ref() {
+                let current = current_cow.as_ref();
+                if is_zstd_frame_magic(current) {
+                    if layers >= MAX_CONTENT_ENCODING_LAYERS {
+                        push_unique(&mut warnings, "response_body_decode_error");
+                        decoded_cow = None;
+                        break;
+                    }
+                    layers += 1;
+                    if extract_zstd_skippable_metadata(current, &mut wrapper_meta, &mut meta_bytes)
+                        .is_err()
+                    {
+                        push_unique(&mut warnings, "response_body_decode_error");
+                    }
+                    match crate::http::zstd_decode_bounded(current, MAX_DECOMPRESSED_BODY_BYTES) {
+                        Ok(decoded) => {
+                            decoded_cow = Some(std::borrow::Cow::Owned(decoded));
+                        }
                         Err(_) => {
                             push_unique(&mut warnings, "response_body_decode_error");
-                            None
+                            decoded_cow = None;
+                            break;
                         }
                     }
-                } else if response_body.starts_with(&GZIP_MAGIC) {
-                    match gunzip_bounded(response_body, MAX_DECOMPRESSED_BODY_BYTES) {
-                        Ok(decoded) => Some(std::borrow::Cow::Owned(decoded)),
+                } else if current.starts_with(&GZIP_MAGIC) {
+                    if layers >= MAX_CONTENT_ENCODING_LAYERS {
+                        push_unique(&mut warnings, "response_body_decode_error");
+                        decoded_cow = None;
+                        break;
+                    }
+                    layers += 1;
+                    match gunzip_bounded_with_metadata(
+                        current,
+                        MAX_DECOMPRESSED_BODY_BYTES,
+                        Some((&mut wrapper_meta, &mut meta_bytes)),
+                    ) {
+                        Ok(decoded) => {
+                            decoded_cow = Some(std::borrow::Cow::Owned(decoded));
+                        }
                         Err(_) => {
                             push_unique(&mut warnings, "response_body_decode_error");
-                            None
+                            decoded_cow = None;
+                            break;
                         }
                     }
                 } else {
-                    Some(std::borrow::Cow::Borrowed(response_body))
-                };
+                    break;
+                }
+            }
+
+            for chunk in &wrapper_meta {
+                if run_pii {
+                    for (idx, lit) in self.forbidden_literals.iter().enumerate() {
+                        if !lit.is_empty() && bytes_contain_ignore_ascii_case(chunk, lit.as_bytes())
+                        {
+                            push_unique(&mut warnings, format!("forbidden_literal[{idx}]"));
+                        }
+                    }
+                    let meta_text = String::from_utf8_lossy(chunk);
+                    self.audit_response_text_into(&meta_text, &mut warnings);
+                }
+                if !secret_slices.is_empty() {
+                    scan_haystacks_for_extra_secrets(
+                        &[("response_wrapper_meta", chunk.as_slice())],
+                        &secret_slices,
+                        &mut warnings,
+                    );
+                }
+            }
+            if wrapper_meta.len() > 1 {
+                let joined = wrapper_meta.concat();
+                if run_pii {
+                    for (idx, lit) in self.forbidden_literals.iter().enumerate() {
+                        if !lit.is_empty()
+                            && bytes_contain_ignore_ascii_case(&joined, lit.as_bytes())
+                        {
+                            push_unique(&mut warnings, format!("forbidden_literal[{idx}]"));
+                        }
+                    }
+                    let joined_text = String::from_utf8_lossy(&joined);
+                    self.audit_response_text_into(&joined_text, &mut warnings);
+                }
+                if !secret_slices.is_empty() {
+                    scan_haystacks_for_extra_secrets(
+                        &[("response_wrapper_meta_joined", joined.as_slice())],
+                        &secret_slices,
+                        &mut warnings,
+                    );
+                }
+            }
 
             if let Some(decoded_cow) = decoded_cow {
                 let bytes = decoded_cow.as_ref();
 
-                for (idx, lit) in self.forbidden_literals.iter().enumerate() {
-                    if !lit.is_empty() && bytes_contain_ignore_ascii_case(bytes, lit.as_bytes()) {
-                        push_unique(&mut warnings, format!("forbidden_literal[{idx}]"));
+                if run_pii {
+                    for (idx, lit) in self.forbidden_literals.iter().enumerate() {
+                        if !lit.is_empty() && bytes_contain_ignore_ascii_case(bytes, lit.as_bytes())
+                        {
+                            push_unique(&mut warnings, format!("forbidden_literal[{idx}]"));
+                        }
                     }
                 }
+                if !secret_slices.is_empty() {
+                    scan_haystacks_for_extra_secrets(
+                        &[("response_body", bytes)],
+                        &secret_slices,
+                        &mut warnings,
+                    );
+                }
 
-                let text = String::from_utf8_lossy(bytes);
-                self.audit_response_text_into(&text, &mut warnings);
-                let mut channels: BTreeMap<StreamDeltaChannel, String> = BTreeMap::new();
-                if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                    self.audit_response_json_value(&val, 0, &mut warnings);
-                    if matches!(&val, Value::Array(_) | Value::Object(_)) {
-                        append_streamed_response_deltas(&val, &mut channels);
-                    }
-                } else {
-                    // Multi-chunk SSE (`data: {...}`, including multi-line `data:` events and
-                    // `data: [...]` arrays) or NDJSON (`{...}` / `[...]`) streaming response:
-                    // audit every JSON event individually AND reassemble streamed deltas per
-                    // keyed channel so interleaved choices/blocks/tool-calls never corrupt
-                    // BPE-split tokens or JSON unescaping of `partial_json`/`arguments`.
-                    let mut sse_data_lines: Vec<&str> = Vec::new();
-                    let flush_sse_event = |data_lines: &mut Vec<&str>,
-                                           channels: &mut BTreeMap<StreamDeltaChannel, String>,
-                                           warnings: &mut Vec<String>| {
-                        if data_lines.is_empty() {
-                            return;
+                let text_lossy = String::from_utf8_lossy(bytes);
+                // Strip one optional leading UTF-8 BOM (`\u{FEFF}`) per WHATWG SSE / JSON parsers.
+                let text = text_lossy.strip_prefix('\u{FEFF}').unwrap_or(&text_lossy);
+                if run_pii {
+                    self.audit_response_text_into(text, &mut warnings);
+                }
+                let mut sse_channels: BTreeMap<StreamDeltaChannel, String> = BTreeMap::new();
+                let mut ndjson_channels: BTreeMap<StreamDeltaChannel, String> = BTreeMap::new();
+                match parse_strict_json_str(text) {
+                    Ok(val) => {
+                        if run_pii {
+                            self.audit_response_json_value(&val, 0, &mut warnings);
                         }
-                        let joined = data_lines.join("\n");
-                        let trimmed = joined.trim();
-                        if !trimmed.is_empty() && trimmed != "[DONE]" {
-                            if let Ok(event_val) = serde_json::from_str::<Value>(trimmed) {
-                                self.audit_response_json_value(&event_val, 0, warnings);
-                                append_streamed_response_deltas(&event_val, channels);
-                            } else if data_lines.len() > 1 {
-                                // Fallback for compact blank-line-free SSE streams where each
-                                // `data:` line holds its own standalone JSON event.
-                                for single in data_lines.iter() {
-                                    let s = single.trim();
-                                    if s.is_empty() || s == "[DONE]" {
-                                        continue;
-                                    }
-                                    if let Ok(event_val) = serde_json::from_str::<Value>(s) {
-                                        self.audit_response_json_value(&event_val, 0, warnings);
+                        scan_json_value_for_extra_secrets(
+                            &val,
+                            "response_json_string",
+                            &secret_slices,
+                            &mut warnings,
+                        );
+                        if matches!(&val, Value::Array(_) | Value::Object(_)) {
+                            append_streamed_response_deltas(&val, &mut sse_channels);
+                        }
+                    }
+                    Err(StrictJsonParseError::DuplicateKey(_)) => {
+                        push_unique(&mut warnings, "response_duplicate_json_key");
+                    }
+                    Err(StrictJsonParseError::LimitExceeded(_)) => {
+                        push_unique(&mut warnings, "response_json_limit_exceeded");
+                    }
+                    Err(StrictJsonParseError::Syntax(_)) => {
+                        // Multi-chunk SSE (`data: {...}`, including multi-line `data:` events and
+                        // `data: [...]` arrays) or NDJSON (`{...}` / `[...]`) streaming response:
+                        // audit every JSON event individually (for BOTH PII and decoded-value
+                        // credentials!) AND reassemble streamed deltas per keyed channel into
+                        // SEPARATE SSE vs NDJSON maps (`[R9-SC-H2]`) so neither stream format can
+                        // break up or conceal a forbidden literal spanning two genuine deltas of
+                        // the other format.
+                        const MAX_SSE_EVENT_DATA_LINES: usize = 4096;
+                        const MAX_SSE_EVENT_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+                        let mut sse_data_lines: Vec<&str> = Vec::new();
+                        let mut sse_data_bytes: usize = 0;
+                        let mut sse_event_over_budget = false;
+                        let flush_sse_event = |data_lines: &mut Vec<&str>,
+                                               data_bytes: &mut usize,
+                                               channels: &mut BTreeMap<StreamDeltaChannel, String>,
+                                               warnings: &mut Vec<String>| {
+                            if data_lines.is_empty() {
+                                return;
+                            }
+                            let joined_cow: std::borrow::Cow<'_, str> = if data_lines.len() == 1 {
+                                std::borrow::Cow::Borrowed(data_lines[0])
+                            } else {
+                                std::borrow::Cow::Owned(data_lines.join("\n"))
+                            };
+                            let trimmed = joined_cow.trim();
+                            if !trimmed.is_empty() && trimmed != "[DONE]" {
+                                match parse_strict_json_str(trimmed) {
+                                    Ok(event_val) => {
+                                        if run_pii {
+                                            self.audit_response_json_value(&event_val, 0, warnings);
+                                        }
+                                        scan_json_value_for_extra_secrets(
+                                            &event_val,
+                                            "response_sse_json_string",
+                                            &secret_slices,
+                                            warnings,
+                                        );
                                         append_streamed_response_deltas(&event_val, channels);
+                                    }
+                                    Err(StrictJsonParseError::DuplicateKey(_)) => {
+                                        push_unique(warnings, "response_duplicate_json_key");
+                                    }
+                                    Err(StrictJsonParseError::LimitExceeded(_)) => {
+                                        push_unique(warnings, "response_json_limit_exceeded");
+                                    }
+                                    Err(StrictJsonParseError::Syntax(_)) if data_lines.len() > 1 => {
+                                        // Fallback for compact blank-line-free SSE streams where each
+                                        // `data:` line holds its own standalone JSON event.
+                                        for single in data_lines.iter() {
+                                            let s = single.trim();
+                                            if s.is_empty() || s == "[DONE]" {
+                                                continue;
+                                            }
+                                            match parse_strict_json_str(s) {
+                                                Ok(event_val) => {
+                                                    if run_pii {
+                                                        self.audit_response_json_value(
+                                                            &event_val, 0, warnings,
+                                                        );
+                                                    }
+                                                    scan_json_value_for_extra_secrets(
+                                                        &event_val,
+                                                        "response_sse_json_string",
+                                                        &secret_slices,
+                                                        warnings,
+                                                    );
+                                                    append_streamed_response_deltas(
+                                                        &event_val, channels,
+                                                    );
+                                                }
+                                                Err(StrictJsonParseError::DuplicateKey(_)) => {
+                                                    push_unique(
+                                                        warnings,
+                                                        "response_duplicate_json_key",
+                                                    );
+                                                }
+                                                Err(StrictJsonParseError::LimitExceeded(_)) => {
+                                                    push_unique(
+                                                        warnings,
+                                                        "response_json_limit_exceeded",
+                                                    );
+                                                }
+                                                Err(StrictJsonParseError::Syntax(_)) => {}
+                                            }
+                                        }
+                                    }
+                                    Err(StrictJsonParseError::Syntax(_)) => {}
+                                }
+                            }
+                            data_lines.clear();
+                            *data_bytes = 0;
+                        };
+
+                        // Stream SSE lines lazily on CRLF (`\r\n`), LF (`\n`), AND lone CR (`\r`)
+                        // per WHATWG SSE with zero upfront line-table allocation (`[R8-SC-M4]`:
+                        // dispatch ONLY on strictly empty lines `line.is_empty()` and compare
+                        // SSE field names literally without trimming leading whitespace).
+                        for line in SseLines::new(text) {
+                            if line.is_empty() {
+                                if sse_event_over_budget {
+                                    sse_event_over_budget = false;
+                                    sse_data_lines.clear();
+                                    sse_data_bytes = 0;
+                                } else {
+                                    flush_sse_event(
+                                        &mut sse_data_lines,
+                                        &mut sse_data_bytes,
+                                        &mut sse_channels,
+                                        &mut warnings,
+                                    );
+                                }
+                                continue;
+                            }
+                            // WHATWG SSE comment line (leading `:`): ignore without ending event.
+                            if line.starts_with(':') {
+                                continue;
+                            }
+                            let (field, payload) = match line.split_once(':') {
+                                Some((f, rest)) => (f, rest.strip_prefix(' ').unwrap_or(rest)),
+                                None => (line, ""),
+                            };
+                            if field == "data" {
+                                if sse_event_over_budget {
+                                    continue;
+                                }
+                                let added_bytes = payload
+                                    .len()
+                                    .saturating_add(usize::from(!sse_data_lines.is_empty()));
+                                if sse_data_lines.len() >= MAX_SSE_EVENT_DATA_LINES
+                                    || sse_data_bytes.saturating_add(added_bytes)
+                                        > MAX_SSE_EVENT_BUFFER_BYTES
+                                {
+                                    // Fail closed on over-budget SSE events rather than splitting
+                                    // half-fragments and silently dropping unparseable JSON.
+                                    push_unique(&mut warnings, "response_sse_event_over_budget");
+                                    sse_data_lines.clear();
+                                    sse_data_bytes = 0;
+                                    sse_event_over_budget = true;
+                                    continue;
+                                }
+                                sse_data_bytes = sse_data_bytes.saturating_add(added_bytes);
+                                sse_data_lines.push(payload);
+                            } else {
+                                // [R9-SC-H2] Parse standalone `{...}` / `[...]` NDJSON lines into
+                                // their own separate `ndjson_channels` map WITHOUT mutating
+                                // `sse_data_lines` or `sse_channels`, so an injected standalone
+                                // JSON line can never split or conceal an SSE delta sequence (nor
+                                // can an unclosed `data:` line hide NDJSON lines).
+                                let candidate = line.trim();
+                                if candidate.starts_with('{') || candidate.starts_with('[') {
+                                    match parse_strict_json_str(candidate) {
+                                        Ok(event_val) => {
+                                            if run_pii {
+                                                self.audit_response_json_value(
+                                                    &event_val,
+                                                    0,
+                                                    &mut warnings,
+                                                );
+                                            }
+                                            scan_json_value_for_extra_secrets(
+                                                &event_val,
+                                                "response_ndjson_string",
+                                                &secret_slices,
+                                                &mut warnings,
+                                            );
+                                            append_streamed_response_deltas(
+                                                &event_val,
+                                                &mut ndjson_channels,
+                                            );
+                                        }
+                                        Err(StrictJsonParseError::DuplicateKey(_)) => {
+                                            push_unique(
+                                                &mut warnings,
+                                                "response_duplicate_json_key",
+                                            );
+                                        }
+                                        Err(StrictJsonParseError::LimitExceeded(_)) => {
+                                            push_unique(
+                                                &mut warnings,
+                                                "response_json_limit_exceeded",
+                                            );
+                                        }
+                                        Err(StrictJsonParseError::Syntax(_)) => {}
                                     }
                                 }
                             }
                         }
-                        data_lines.clear();
-                    };
-
-                    for raw_line in text.lines() {
-                        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-                        if line.trim().is_empty() {
-                            flush_sse_event(&mut sse_data_lines, &mut channels, &mut warnings);
-                            continue;
-                        }
-                        let trimmed_start = line.trim_start();
-                        if let Some(rest) = trimmed_start.strip_prefix("data:") {
-                            let payload = rest.strip_prefix(' ').unwrap_or(rest);
-                            sse_data_lines.push(payload);
-                        } else if trimmed_start.starts_with('{') || trimmed_start.starts_with('[') {
-                            flush_sse_event(&mut sse_data_lines, &mut channels, &mut warnings);
-                            let candidate = trimmed_start.trim_end();
-                            if let Ok(event_val) = serde_json::from_str::<Value>(candidate) {
-                                self.audit_response_json_value(&event_val, 0, &mut warnings);
-                                append_streamed_response_deltas(&event_val, &mut channels);
-                            }
+                        if !sse_event_over_budget {
+                            flush_sse_event(
+                                &mut sse_data_lines,
+                                &mut sse_data_bytes,
+                                &mut sse_channels,
+                                &mut warnings,
+                            );
                         }
                     }
-                    flush_sse_event(&mut sse_data_lines, &mut channels, &mut warnings);
                 }
 
-                for (channel, buf) in &channels {
-                    if buf.is_empty() {
-                        continue;
-                    }
-                    self.audit_response_text_into(buf, &mut warnings);
-                    let trimmed = buf.trim_start();
-                    if channel.is_json_channel()
-                        || trimmed.starts_with('{')
-                        || trimmed.starts_with('[')
-                    {
-                        if let Ok(inner) = serde_json::from_str::<Value>(buf) {
-                            self.audit_response_json_value(&inner, 0, &mut warnings);
+                for channels in [&sse_channels, &ndjson_channels] {
+                    for (channel, buf) in channels {
+                        if buf.is_empty() {
+                            continue;
+                        }
+                        if run_pii {
+                            self.audit_response_text_into(buf, &mut warnings);
+                        }
+                        if !secret_slices.is_empty() {
+                            scan_haystacks_for_extra_secrets(
+                                &[("response_stream_channel", buf.as_bytes())],
+                                &secret_slices,
+                                &mut warnings,
+                            );
+                        }
+                        let trimmed = buf.trim_start();
+                        if channel.is_json_channel()
+                            || trimmed.starts_with('{')
+                            || trimmed.starts_with('[')
+                        {
+                            match parse_strict_json_str(buf) {
+                                Ok(inner) => {
+                                    if run_pii {
+                                        self.audit_response_json_value(&inner, 0, &mut warnings);
+                                    }
+                                    if !secret_slices.is_empty() {
+                                        let mut tool_strings = Vec::new();
+                                        collect_json_strings_for_secret_scan(
+                                            &inner,
+                                            0,
+                                            &mut tool_strings,
+                                            &mut warnings,
+                                        );
+                                        let hay_refs: Vec<(&str, &[u8])> = tool_strings
+                                            .iter()
+                                            .map(|s| ("response_stream_json_field", s.as_bytes()))
+                                            .collect();
+                                        scan_haystacks_for_extra_secrets(
+                                            &hay_refs,
+                                            &secret_slices,
+                                            &mut warnings,
+                                        );
+                                    }
+                                }
+                                Err(StrictJsonParseError::DuplicateKey(_)) => {
+                                    push_unique(&mut warnings, "response_duplicate_json_key");
+                                }
+                                Err(StrictJsonParseError::LimitExceeded(_)) => {
+                                    push_unique(&mut warnings, "response_json_limit_exceeded");
+                                }
+                                Err(StrictJsonParseError::Syntax(_)) => {}
+                            }
                         }
                     }
                 }
@@ -1641,14 +3598,7 @@ impl PiiGuard {
     }
 
     fn audit_response_text_into(&self, text: &str, warnings: &mut Vec<String>) {
-        if !self.forbidden_literals.is_empty() {
-            let lower_unicode = text.to_lowercase();
-            for (idx, lit) in self.forbidden_literals.iter().enumerate() {
-                if !lit.is_empty() && lower_unicode.contains(&lit.to_lowercase()) {
-                    push_unique(warnings, format!("forbidden_literal[{idx}]"));
-                }
-            }
-        }
+        self.audit_forbidden_literals_into(text, warnings);
         if self
             .home_dir_prefixes
             .iter()
@@ -1666,14 +3616,7 @@ impl PiiGuard {
         }
         if text.contains('%') {
             let decoded = percent_decode_for_scan(text);
-            if !self.forbidden_literals.is_empty() {
-                let decoded_lower = decoded.to_lowercase();
-                for (idx, lit) in self.forbidden_literals.iter().enumerate() {
-                    if !lit.is_empty() && decoded_lower.contains(&lit.to_lowercase()) {
-                        push_unique(warnings, format!("forbidden_literal[{idx}]"));
-                    }
-                }
-            }
+            self.audit_forbidden_literals_into(&decoded, warnings);
             if self
                 .home_dir_prefixes
                 .iter()
@@ -1696,12 +3639,25 @@ impl PiiGuard {
         match val {
             Value::String(s) => {
                 self.audit_response_text_into(s, warnings);
-                if depth < MAX_STRINGIFIED_JSON_DEPTH {
-                    let trimmed = s.trim_start();
-                    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-                        if let Ok(inner) = serde_json::from_str::<Value>(s) {
-                            self.audit_response_json_value(&inner, depth + 1, warnings);
+                let trimmed = s.trim_start();
+                if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                    match parse_strict_json_str(s) {
+                        Ok(inner) => {
+                            if depth < MAX_STRINGIFIED_JSON_DEPTH {
+                                self.audit_response_json_value(&inner, depth + 1, warnings);
+                            } else {
+                                // [R9-SC-M1] Fail closed when another stringified JSON container
+                                // remains at the recursion depth cap.
+                                push_unique(warnings, "response_json_limit_exceeded");
+                            }
                         }
+                        Err(StrictJsonParseError::DuplicateKey(_)) => {
+                            push_unique(warnings, "response_duplicate_json_key");
+                        }
+                        Err(StrictJsonParseError::LimitExceeded(_)) => {
+                            push_unique(warnings, "response_json_limit_exceeded");
+                        }
+                        Err(StrictJsonParseError::Syntax(_)) => {}
                     }
                 }
             }
@@ -1725,17 +3681,28 @@ impl PiiGuard {
     /// headers (`User-Agent`, `x-stainless-*`, `anthropic-*`, `originator`, etc.) intact so
     /// TLS/HTTP fingerprints remain natural.
     ///
-    /// Returns the list of sanitized header names.
-    pub fn sanitize_request_headers(&self, headers: &mut Vec<(String, String)>) -> Vec<String> {
+    /// Returns `Err` (fail-closed) if any structured JSON metadata header contains malformed JSON,
+    /// duplicate JSON keys, a scrubbed key collision, or fails ASCII re-serialization (overwriting
+    /// the offending header with a fail-closed sentinel so unscrubbed tracking IDs can never leak
+    /// even if a caller ignores the error).
+    pub fn sanitize_request_headers_strict(
+        &self,
+        headers: &mut Vec<(String, String)>,
+    ) -> Result<Vec<String>> {
         if self.mode == PiiMode::Off {
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
         let mut sanitized = Vec::new();
+        let mut first_err: Option<anyhow::Error> = None;
+        let mut header_idx = 0usize;
         headers.retain_mut(|(name, value)| {
+            header_idx += 1;
+            let idx = header_idx;
             let lower = name.to_ascii_lowercase();
             match lower.as_str() {
-                "x-codex-turn-state"
+                "from"
+                | "x-codex-turn-state"
                 | "traceparent"
                 | "sentry-trace"
                 | "baggage"
@@ -1794,40 +3761,225 @@ impl PiiGuard {
                         push_unique(&mut sanitized, lower);
                     }
                 }
-                "x-codex-turn-metadata" => {
-                    if let Ok(mut meta_val) = serde_json::from_str::<Value>(value) {
-                        if self.scrub_turn_metadata_value(&mut meta_val, 0) {
-                            if let Ok(re_encoded) = json_to_ascii_header_string(&meta_val) {
-                                *value = re_encoded;
-                                push_unique(&mut sanitized, lower);
+                _ if is_structured_metadata_header(&lower) => {
+                    match parse_strict_json_str(value) {
+                        Ok(mut meta_val) => match self.scrub_turn_metadata_value(&mut meta_val, 0) {
+                            Ok(true) => match json_to_ascii_header_string(&meta_val) {
+                                Ok(re_encoded) => {
+                                    *value = re_encoded;
+                                    push_unique(&mut sanitized, lower);
+                                }
+                                Err(err) => {
+                                    *value = METADATA_HEADER_SCRUB_ERROR_SENTINEL.to_string();
+                                    push_unique(&mut sanitized, lower.clone());
+                                    if first_err.is_none() {
+                                        first_err = Some(err.context(format!(
+                                            "re-serialize scrubbed {lower} header"
+                                        )));
+                                    }
+                                }
+                            },
+                            Ok(false) => {}
+                            Err(err) => {
+                                *value = METADATA_HEADER_SCRUB_ERROR_SENTINEL.to_string();
+                                push_unique(&mut sanitized, lower.clone());
+                                if first_err.is_none() {
+                                    first_err = Some(
+                                        err.context(format!("scrub {lower} metadata header")),
+                                    );
+                                }
+                            }
+                        },
+                        Err(StrictJsonParseError::DuplicateKey(_)) => {
+                            *value = METADATA_HEADER_SCRUB_ERROR_SENTINEL.to_string();
+                            push_unique(&mut sanitized, lower.clone());
+                            if first_err.is_none() {
+                                first_err = Some(anyhow::anyhow!(
+                                    "PII guard ({} mode, fail-closed) refused duplicate JSON key in {lower} header",
+                                    self.mode
+                                ));
+                            }
+                        }
+                        Err(StrictJsonParseError::LimitExceeded(err)) => {
+                            *value = METADATA_HEADER_SCRUB_ERROR_SENTINEL.to_string();
+                            push_unique(&mut sanitized, lower.clone());
+                            if first_err.is_none() {
+                                first_err = Some(anyhow::anyhow!(
+                                    "PII guard ({} mode, fail-closed) refused {lower} header exceeding JSON resource limits: {err}",
+                                    self.mode
+                                ));
+                            }
+                        }
+                        Err(StrictJsonParseError::Syntax(err)) => {
+                            *value = METADATA_HEADER_SCRUB_ERROR_SENTINEL.to_string();
+                            push_unique(&mut sanitized, lower.clone());
+                            if first_err.is_none() {
+                                first_err = Some(anyhow::anyhow!(
+                                    "PII guard ({} mode, fail-closed) refused malformed JSON in {lower} header: {err}",
+                                    self.mode
+                                ));
                             }
                         }
                     }
                 }
-                _ => {}
+                _ => {
+                    if !is_skipped_secret_header_for_pii_audit(&lower) {
+                        let trimmed_val = value.trim();
+                        if (trimmed_val.starts_with('{') && trimmed_val.ends_with('}'))
+                            || (trimmed_val.starts_with('[') && trimmed_val.ends_with(']'))
+                        {
+                            // [R8-SC-M5] NEVER interpolate arbitrary header names into error
+                            // messages or scrubbed-field logs; emit a fixed tag + ordinal.
+                            let hdr_tag = format!("json_header#{idx}");
+                            match parse_strict_json_str(trimmed_val) {
+                                Ok(mut json_val) => {
+                                    match self.scrub_turn_metadata_value(&mut json_val, 0) {
+                                        Ok(changed) => {
+                                            let mut residual = Vec::new();
+                                            self.audit_json_value_for_residual_pii(
+                                                &json_val,
+                                                true,
+                                                0,
+                                                &mut residual,
+                                            );
+                                            let hard_reject =
+                                                (self.mode == PiiMode::Block && !residual.is_empty())
+                                                    || has_hard_fail_residual(&residual);
+                                            if hard_reject {
+                                                *value =
+                                                    METADATA_HEADER_SCRUB_ERROR_SENTINEL.to_string();
+                                                push_unique(&mut sanitized, hdr_tag);
+                                                if first_err.is_none() {
+                                                    first_err = Some(anyhow::anyhow!(
+                                                        "PII guard ({} mode, fail-closed) refused PII in JSON header #{idx}: {:?}",
+                                                        self.mode,
+                                                        residual
+                                                    ));
+                                                }
+                                            } else if changed {
+                                                match json_to_ascii_header_string(&json_val) {
+                                                    Ok(re_encoded) => {
+                                                        *value = re_encoded;
+                                                        push_unique(&mut sanitized, hdr_tag);
+                                                    }
+                                                    Err(err) => {
+                                                        *value = METADATA_HEADER_SCRUB_ERROR_SENTINEL
+                                                            .to_string();
+                                                        push_unique(&mut sanitized, hdr_tag);
+                                                        if first_err.is_none() {
+                                                            first_err = Some(err.context(format!(
+                                                                "re-serialize scrubbed JSON header #{idx}"
+                                                            )));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            *value =
+                                                METADATA_HEADER_SCRUB_ERROR_SENTINEL.to_string();
+                                            push_unique(&mut sanitized, hdr_tag);
+                                            if first_err.is_none() {
+                                                first_err = Some(err.context(format!(
+                                                    "scrub JSON header #{idx}"
+                                                )));
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(StrictJsonParseError::DuplicateKey(_)) => {
+                                    *value = METADATA_HEADER_SCRUB_ERROR_SENTINEL.to_string();
+                                    push_unique(&mut sanitized, hdr_tag);
+                                    if first_err.is_none() {
+                                        first_err = Some(anyhow::anyhow!(
+                                            "PII guard ({} mode, fail-closed) refused duplicate JSON key in header #{idx}",
+                                            self.mode
+                                        ));
+                                    }
+                                }
+                                Err(StrictJsonParseError::LimitExceeded(_)) => {
+                                    *value = METADATA_HEADER_SCRUB_ERROR_SENTINEL.to_string();
+                                    push_unique(&mut sanitized, hdr_tag);
+                                    if first_err.is_none() {
+                                        first_err = Some(anyhow::anyhow!(
+                                            "PII guard ({} mode, fail-closed) refused JSON resource limit exceeded in header #{idx}",
+                                            self.mode
+                                        ));
+                                    }
+                                }
+                                Err(StrictJsonParseError::Syntax(_)) => {}
+                            }
+                        }
+                    }
+                }
             }
             true
         });
-        sanitized
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(sanitized)
     }
 
-    fn scrub_turn_metadata_value(&self, val: &mut Value, string_json_depth: usize) -> bool {
+    /// Compatibility wrapper around [`Self::sanitize_request_headers_strict`] for callers that
+    /// subsequently invoke [`Self::audit_request_head`]. Any metadata-header scrub collision or
+    /// duplicate-key JSON error overwrites the header with a fail-closed sentinel so unscrubbed
+    /// tracking IDs are NEVER forwarded and `audit_request_head` rejects the request in both
+    /// `Block` and `Scrub` modes.
+    pub fn sanitize_request_headers(&self, headers: &mut Vec<(String, String)>) -> Vec<String> {
+        match self.sanitize_request_headers_strict(headers) {
+            Ok(sanitized) => sanitized,
+            Err(_) => {
+                // Ensure Block-mode callers also observe a non-empty sanitized list even if the
+                // offending header was the only modified header.
+                vec!["metadata_header_scrub_error".to_string()]
+            }
+        }
+    }
+
+    fn scrub_turn_metadata_value(
+        &self,
+        val: &mut Value,
+        string_json_depth: usize,
+    ) -> Result<bool> {
         match val {
             Value::String(s) => {
-                if string_json_depth < MAX_STRINGIFIED_JSON_DEPTH {
-                    let trimmed = s.trim();
-                    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
-                        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
-                    {
-                        if let Ok(mut inner) = serde_json::from_str::<Value>(s) {
-                            if self.scrub_turn_metadata_value(&mut inner, string_json_depth + 1) {
-                                if let Ok(re_encoded) = serde_json::to_string(&inner) {
-                                    *s = re_encoded;
-                                    return true;
-                                }
+                let trimmed = s.trim();
+                if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                    || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+                {
+                    match parse_strict_json_str(s) {
+                        Ok(mut inner) => {
+                            if string_json_depth >= MAX_STRINGIFIED_JSON_DEPTH {
+                                bail!(
+                                    "PII guard ({} mode, fail-closed) refused nested turn metadata JSON exceeding stringified nesting depth limit",
+                                    self.mode
+                                );
                             }
-                            return false;
+                            if self
+                                .scrub_turn_metadata_value(&mut inner, string_json_depth + 1)?
+                            {
+                                let re_encoded = serde_json::to_string(&inner)
+                                    .context("re-serialize scrubbed nested turn metadata JSON")?;
+                                *s = re_encoded;
+                                return Ok(true);
+                            }
+                            return Ok(false);
                         }
+                        Err(StrictJsonParseError::DuplicateKey(_)) => {
+                            bail!(
+                                "PII guard ({} mode, fail-closed) refused duplicate JSON key in nested turn metadata string",
+                                self.mode
+                            );
+                        }
+                        Err(StrictJsonParseError::LimitExceeded(_)) => {
+                            bail!(
+                                "PII guard ({} mode, fail-closed) refused nested turn metadata JSON exceeding parser resource limits",
+                                self.mode
+                            );
+                        }
+                        Err(StrictJsonParseError::Syntax(_)) => {}
                     }
                 }
                 let mut dummy = Vec::new();
@@ -1839,19 +3991,19 @@ impl PiiGuard {
                 }
                 if str_changed {
                     *s = next;
-                    true
+                    Ok(true)
                 } else {
-                    false
+                    Ok(false)
                 }
             }
             Value::Array(items) => {
                 let mut changed = false;
                 for item in items.iter_mut() {
-                    if self.scrub_turn_metadata_value(item, string_json_depth) {
+                    if self.scrub_turn_metadata_value(item, string_json_depth)? {
                         changed = true;
                     }
                 }
-                changed
+                Ok(changed)
             }
             Value::Object(map) => {
                 let mut changed = false;
@@ -1919,7 +4071,7 @@ impl PiiGuard {
                             _ => {}
                         }
                     }
-                    if self.scrub_turn_metadata_value(v, string_json_depth) {
+                    if self.scrub_turn_metadata_value(v, string_json_depth)? {
                         changed = true;
                     }
                 }
@@ -1928,18 +4080,18 @@ impl PiiGuard {
                         changed = true;
                     }
                 }
-                // Also scrub any PII inside object keys themselves.
+                // Also scrub any PII inside object keys themselves (failing closed on collision).
                 let mut dummy = Vec::new();
-                if self.scrub_map_keys(map, true, &mut dummy) {
+                if self.scrub_map_keys(map, true, &mut dummy)? {
                     changed = true;
                 }
-                changed
+                Ok(changed)
             }
-            _ => false,
+            _ => Ok(false),
         }
     }
 
-    fn scrub_json_root(&self, root: &mut Value, scrubbed: &mut Vec<String>) -> bool {
+    fn scrub_json_root(&self, root: &mut Value, scrubbed: &mut Vec<String>) -> Result<bool> {
         self.scrub_json_value(root, true, false, 0, scrubbed)
     }
 
@@ -1950,28 +4102,49 @@ impl PiiGuard {
         in_metadata: bool,
         string_json_depth: usize,
         scrubbed: &mut Vec<String>,
-    ) -> bool {
+    ) -> Result<bool> {
         match val {
             Value::String(s) => {
-                if in_metadata && string_json_depth < MAX_STRINGIFIED_JSON_DEPTH {
+                if in_metadata {
                     let trimmed = s.trim();
                     if (trimmed.starts_with('{') && trimmed.ends_with('}'))
                         || (trimmed.starts_with('[') && trimmed.ends_with(']'))
                     {
-                        if let Ok(mut inner) = serde_json::from_str::<Value>(s) {
-                            if self.scrub_json_value(
-                                &mut inner,
-                                false,
-                                true,
-                                string_json_depth + 1,
-                                scrubbed,
-                            ) {
-                                if let Ok(re_encoded) = serde_json::to_string(&inner) {
-                                    *s = re_encoded;
-                                    return true;
+                        match parse_strict_json_str(s) {
+                            Ok(mut inner) => {
+                                if string_json_depth >= MAX_STRINGIFIED_JSON_DEPTH {
+                                    bail!(
+                                        "PII guard ({} mode, fail-closed) refused nested metadata JSON exceeding stringified nesting depth limit",
+                                        self.mode
+                                    );
                                 }
+                                if self.scrub_json_value(
+                                    &mut inner,
+                                    false,
+                                    true,
+                                    string_json_depth + 1,
+                                    scrubbed,
+                                )? {
+                                    let re_encoded = serde_json::to_string(&inner)
+                                        .context("re-serialize scrubbed nested metadata JSON")?;
+                                    *s = re_encoded;
+                                    return Ok(true);
+                                }
+                                return Ok(false);
                             }
-                            return false;
+                            Err(StrictJsonParseError::DuplicateKey(_)) => {
+                                bail!(
+                                    "PII guard ({} mode, fail-closed) refused duplicate JSON key in nested metadata string",
+                                    self.mode
+                                );
+                            }
+                            Err(StrictJsonParseError::LimitExceeded(_)) => {
+                                bail!(
+                                    "PII guard ({} mode, fail-closed) refused nested metadata JSON exceeding parser resource limits",
+                                    self.mode
+                                );
+                            }
+                            Err(StrictJsonParseError::Syntax(_)) => {}
                         }
                     }
                 }
@@ -1987,17 +4160,22 @@ impl PiiGuard {
                 if changed {
                     *s = next;
                 }
-                changed
+                Ok(changed)
             }
             Value::Array(items) => {
                 let mut changed = false;
                 for item in items.iter_mut() {
-                    if self.scrub_json_value(item, false, in_metadata, string_json_depth, scrubbed)
-                    {
+                    if self.scrub_json_value(
+                        item,
+                        false,
+                        in_metadata,
+                        string_json_depth,
+                        scrubbed,
+                    )? {
                         changed = true;
                     }
                 }
-                changed
+                Ok(changed)
             }
             Value::Object(map) => self.scrub_json_object(
                 map,
@@ -2006,7 +4184,7 @@ impl PiiGuard {
                 string_json_depth,
                 scrubbed,
             ),
-            _ => false,
+            _ => Ok(false),
         }
     }
 
@@ -2017,7 +4195,7 @@ impl PiiGuard {
         in_metadata: bool,
         string_json_depth: usize,
         scrubbed: &mut Vec<String>,
-    ) -> bool {
+    ) -> Result<bool> {
         let mut changed = false;
         let mut keys_to_remove = Vec::new();
 
@@ -2026,13 +4204,13 @@ impl PiiGuard {
 
             // 1. Metadata containers (root or nested, e.g. `request.metadata` / `request.client_metadata`).
             if kl == "metadata" {
-                if self.scrub_anthropic_metadata(v, string_json_depth, scrubbed) {
+                if self.scrub_anthropic_metadata(v, string_json_depth, scrubbed)? {
                     changed = true;
                 }
                 continue;
             }
             if kl == "client_metadata" {
-                if self.scrub_client_metadata(v, string_json_depth, scrubbed) {
+                if self.scrub_client_metadata(v, string_json_depth, scrubbed)? {
                     changed = true;
                 }
                 continue;
@@ -2047,7 +4225,7 @@ impl PiiGuard {
                     } else {
                         "x-codex-turn-metadata"
                     },
-                ) {
+                )? {
                     changed = true;
                 }
                 continue;
@@ -2106,7 +4284,7 @@ impl PiiGuard {
                         } else {
                             "user_id"
                         },
-                    ) {
+                    )? {
                         changed = true;
                     }
                     continue;
@@ -2120,7 +4298,7 @@ impl PiiGuard {
                             push_unique(
                                 scrubbed,
                                 if in_metadata {
-                                    format!("metadata.{k}")
+                                    format!("metadata.{kl}")
                                 } else {
                                     kl
                                 },
@@ -2134,7 +4312,7 @@ impl PiiGuard {
                         push_unique(
                             scrubbed,
                             if in_metadata {
-                                format!("metadata.{k}")
+                                format!("metadata.{kl}")
                             } else {
                                 kl
                             },
@@ -2157,7 +4335,7 @@ impl PiiGuard {
                 child_in_metadata,
                 string_json_depth,
                 scrubbed,
-            );
+            )?;
             if child_changed {
                 changed = true;
                 // Anthropic rejects empty `{"type": "text", "text": ""}` blocks inside `system`
@@ -2186,24 +4364,26 @@ impl PiiGuard {
 
         for k in keys_to_remove {
             if map.remove(&k).is_some() {
-                push_unique(
-                    scrubbed,
-                    if in_metadata {
-                        format!("metadata.{k}")
-                    } else {
-                        k
-                    },
-                );
+                // Record fixed category tags only — never copy caller-controlled JSON key names
+                // (e.g. `user_alice@example.com_email`) into `scrubbed_fields`, `TurnMeta`, or errors.
+                let fixed_tag = if k.eq_ignore_ascii_case("labels") {
+                    "labels"
+                } else if in_metadata {
+                    "metadata.email"
+                } else {
+                    "email"
+                };
+                push_unique(scrubbed, fixed_tag);
                 changed = true;
             }
         }
 
-        // 6. Also scrub PII inside JSON object keys themselves.
-        if self.scrub_map_keys(map, in_metadata, scrubbed) {
+        // 6. Also scrub PII inside JSON object keys themselves (fail-closed on collision).
+        if self.scrub_map_keys(map, in_metadata, scrubbed)? {
             changed = true;
         }
 
-        changed
+        Ok(changed)
     }
 
     fn scrub_turn_metadata_entry(
@@ -2212,34 +4392,55 @@ impl PiiGuard {
         string_json_depth: usize,
         scrubbed: &mut Vec<String>,
         label: &str,
-    ) -> bool {
+    ) -> Result<bool> {
         match v {
             Value::String(s) => {
-                if string_json_depth < MAX_STRINGIFIED_JSON_DEPTH {
-                    if let Ok(mut inner) = serde_json::from_str::<Value>(s) {
-                        if self.scrub_turn_metadata_value(&mut inner, string_json_depth + 1) {
-                            if let Ok(re_encoded) = serde_json::to_string(&inner) {
-                                *s = re_encoded;
-                                push_unique(scrubbed, label);
-                                return true;
-                            }
+                match parse_strict_json_str(s) {
+                    Ok(mut inner) => {
+                        if string_json_depth >= MAX_STRINGIFIED_JSON_DEPTH {
+                            bail!(
+                                "PII guard ({} mode, fail-closed) refused {label} JSON exceeding stringified nesting depth limit",
+                                self.mode
+                            );
                         }
-                        return false;
+                        if self
+                            .scrub_turn_metadata_value(&mut inner, string_json_depth + 1)?
+                        {
+                            let re_encoded = serde_json::to_string(&inner)
+                                .context("re-serialize scrubbed turn metadata entry")?;
+                            *s = re_encoded;
+                            push_unique(scrubbed, label);
+                            return Ok(true);
+                        }
+                        return Ok(false);
                     }
+                    Err(StrictJsonParseError::DuplicateKey(_)) => {
+                        bail!(
+                            "PII guard ({} mode, fail-closed) refused duplicate JSON key in {label}",
+                            self.mode
+                        );
+                    }
+                    Err(StrictJsonParseError::LimitExceeded(_)) => {
+                        bail!(
+                            "PII guard ({} mode, fail-closed) refused {label} JSON exceeding parser resource limits",
+                            self.mode
+                        );
+                    }
+                    Err(StrictJsonParseError::Syntax(_)) => {}
                 }
                 // Unparseable JSON: leave untouched so post-scrub audit flags
                 // `unparseable_turn_metadata` and fails closed.
-                false
+                Ok(false)
             }
             Value::Object(_) | Value::Array(_) => {
-                if self.scrub_turn_metadata_value(v, string_json_depth) {
+                if self.scrub_turn_metadata_value(v, string_json_depth)? {
                     push_unique(scrubbed, label);
-                    true
+                    Ok(true)
                 } else {
-                    false
+                    Ok(false)
                 }
             }
-            _ => false,
+            _ => Ok(false),
         }
     }
 
@@ -2248,8 +4449,11 @@ impl PiiGuard {
         map: &mut serde_json::Map<String, Value>,
         in_metadata: bool,
         scrubbed: &mut Vec<String>,
-    ) -> bool {
-        let mut renames: Vec<(String, String)> = Vec::new();
+    ) -> Result<bool> {
+        let mut plan: Vec<(String, String, bool)> = Vec::with_capacity(map.len());
+        let mut seen_dest: HashSet<String> = HashSet::with_capacity(map.len());
+        let mut any_renamed = false;
+
         for k in map.keys() {
             let (mut new_k, mut k_changed) = self.scrub_prompt_string(k, scrubbed);
             if in_metadata {
@@ -2260,20 +4464,31 @@ impl PiiGuard {
                     k_changed = true;
                 }
             }
-            if k_changed && new_k != *k {
-                renames.push((k.clone(), new_k));
+            let renamed = k_changed && new_k != *k;
+            if renamed {
+                any_renamed = true;
             }
+            if !seen_dest.insert(new_k.clone()) {
+                bail!(
+                    "PII guard ({} mode, fail-closed) refused JSON object whose scrubbed keys collide (would silently overwrite a value)",
+                    self.mode
+                );
+            }
+            plan.push((k.clone(), new_k, renamed));
         }
-        if renames.is_empty() {
-            return false;
+        if !any_renamed {
+            return Ok(false);
         }
-        for (old_k, new_k) in renames {
-            if let Some(v) = map.remove(&old_k) {
+        let mut old_map = std::mem::take(map);
+        for (old_k, new_k, renamed) in plan {
+            if let Some(v) = old_map.remove(&old_k) {
                 map.insert(new_k, v);
-                push_unique(scrubbed, "json_key");
+                if renamed {
+                    push_unique(scrubbed, "json_key");
+                }
             }
         }
-        true
+        Ok(true)
     }
 
     fn tracking_key_replacement(&self, kl: &str, client_metadata_mode: bool) -> Option<String> {
@@ -2356,7 +4571,7 @@ impl PiiGuard {
         meta: &mut Value,
         string_json_depth: usize,
         scrubbed: &mut Vec<String>,
-    ) -> bool {
+    ) -> Result<bool> {
         let Some(meta_obj) = meta.as_object_mut() else {
             return self.scrub_json_value(meta, false, true, string_json_depth, scrubbed);
         };
@@ -2375,13 +4590,13 @@ impl PiiGuard {
                     string_json_depth,
                     scrubbed,
                     "metadata.x-codex-turn-metadata",
-                ) {
+                )? {
                     changed = true;
                 }
                 continue;
             }
             if matches!(kl.as_str(), "user_id" | "userid") {
-                if self.scrub_user_id_value(v, string_json_depth, scrubbed, "metadata.user_id") {
+                if self.scrub_user_id_value(v, string_json_depth, scrubbed, "metadata.user_id")? {
                     changed = true;
                 }
                 continue;
@@ -2391,36 +4606,36 @@ impl PiiGuard {
                     Value::String(s) if !s.is_empty() => {
                         if *s != rep {
                             *v = Value::String(rep);
-                            push_unique(scrubbed, format!("metadata.{k}"));
+                            push_unique(scrubbed, format!("metadata.{kl}"));
                             changed = true;
                         }
                         continue;
                     }
                     Value::Number(_) => {
                         *v = Value::String(rep);
-                        push_unique(scrubbed, format!("metadata.{k}"));
+                        push_unique(scrubbed, format!("metadata.{kl}"));
                         changed = true;
                         continue;
                     }
                     _ => {}
                 }
             }
-            if self.scrub_json_value(v, false, true, string_json_depth, scrubbed) {
+            if self.scrub_json_value(v, false, true, string_json_depth, scrubbed)? {
                 changed = true;
             }
         }
 
         for email_key in email_keys {
             if meta_obj.remove(&email_key).is_some() {
-                push_unique(scrubbed, format!("metadata.{email_key}"));
+                push_unique(scrubbed, "metadata.email");
                 changed = true;
             }
         }
 
-        if self.scrub_map_keys(meta_obj, true, scrubbed) {
+        if self.scrub_map_keys(meta_obj, true, scrubbed)? {
             changed = true;
         }
-        changed
+        Ok(changed)
     }
 
     fn scrub_user_id_value(
@@ -2429,27 +4644,46 @@ impl PiiGuard {
         string_json_depth: usize,
         scrubbed: &mut Vec<String>,
         label: &str,
-    ) -> bool {
+    ) -> Result<bool> {
         match user_id_val {
             Value::String(raw) => {
                 // Case A: Stringified JSON object (Claude Code's actual wire format:
                 // `"{\"device_id\":\"...\",\"account_uuid\":\"...\",\"session_id\":\"...\"}"`).
-                if string_json_depth < MAX_STRINGIFIED_JSON_DEPTH {
-                    if let Ok(mut parsed) = serde_json::from_str::<Value>(raw) {
+                match parse_strict_json_str(raw) {
+                    Ok(mut parsed) => {
                         if let Some(inner) = parsed.as_object_mut() {
+                            if string_json_depth >= MAX_STRINGIFIED_JSON_DEPTH {
+                                bail!(
+                                    "PII guard ({} mode, fail-closed) refused {label} JSON exceeding stringified nesting depth limit",
+                                    self.mode
+                                );
+                            }
                             let changed = self.scrub_user_id_object(
                                 inner,
                                 string_json_depth + 1,
                                 scrubbed,
-                            );
+                            )?;
                             if changed {
-                                if let Ok(re_encoded) = serde_json::to_string(&parsed) {
-                                    *raw = re_encoded;
-                                }
+                                let re_encoded = serde_json::to_string(&parsed)
+                                    .context("re-serialize scrubbed metadata.user_id JSON")?;
+                                *raw = re_encoded;
                             }
-                            return changed;
+                            return Ok(changed);
                         }
                     }
+                    Err(StrictJsonParseError::DuplicateKey(_)) => {
+                        bail!(
+                            "PII guard ({} mode, fail-closed) refused duplicate JSON key in {label}",
+                            self.mode
+                        );
+                    }
+                    Err(StrictJsonParseError::LimitExceeded(_)) => {
+                        bail!(
+                            "PII guard ({} mode, fail-closed) refused {label} JSON exceeding parser resource limits",
+                            self.mode
+                        );
+                    }
+                    Err(StrictJsonParseError::Syntax(_)) => {}
                 }
 
                 // Case B: Legacy Claude Code composite string
@@ -2467,26 +4701,26 @@ impl PiiGuard {
                     if *raw != replacement {
                         *raw = replacement;
                         push_unique(scrubbed, label);
-                        return true;
+                        return Ok(true);
                     }
-                    return false;
+                    return Ok(false);
                 }
 
                 // Case C: Plain non-empty string user_id.
                 if !raw.is_empty() && *raw != self.ephemeral_session_id {
                     *raw = self.ephemeral_session_id.clone();
                     push_unique(scrubbed, label);
-                    return true;
+                    return Ok(true);
                 }
-                false
+                Ok(false)
             }
             Value::Number(_) => {
                 *user_id_val = Value::String(self.ephemeral_session_id.clone());
                 push_unique(scrubbed, label);
-                true
+                Ok(true)
             }
             Value::Object(inner) => self.scrub_user_id_object(inner, string_json_depth, scrubbed),
-            _ => false,
+            _ => Ok(false),
         }
     }
 
@@ -2495,7 +4729,7 @@ impl PiiGuard {
         inner: &mut serde_json::Map<String, Value>,
         string_json_depth: usize,
         scrubbed: &mut Vec<String>,
-    ) -> bool {
+    ) -> Result<bool> {
         let mut changed = false;
         let mut email_keys = Vec::new();
 
@@ -2513,28 +4747,28 @@ impl PiiGuard {
                 let already_same = val.as_str() == Some(rep.as_str());
                 if !already_same && matches!(val, Value::String(_) | Value::Number(_)) {
                     *val = Value::String(rep);
-                    push_unique(scrubbed, format!("metadata.user_id.{k}"));
+                    push_unique(scrubbed, format!("metadata.user_id.{kl}"));
                     changed = true;
                 }
                 continue;
             }
-            if self.scrub_json_value(val, false, true, string_json_depth, scrubbed) {
+            if self.scrub_json_value(val, false, true, string_json_depth, scrubbed)? {
                 changed = true;
             }
         }
 
         for email_key in email_keys {
             if inner.remove(&email_key).is_some() {
-                push_unique(scrubbed, format!("metadata.user_id.{email_key}"));
+                push_unique(scrubbed, "metadata.user_id.email");
                 changed = true;
             }
         }
 
-        if self.scrub_map_keys(inner, true, scrubbed) {
+        if self.scrub_map_keys(inner, true, scrubbed)? {
             changed = true;
         }
 
-        changed
+        Ok(changed)
     }
 
     fn scrub_client_metadata(
@@ -2542,7 +4776,7 @@ impl PiiGuard {
         cm: &mut Value,
         string_json_depth: usize,
         scrubbed: &mut Vec<String>,
-    ) -> bool {
+    ) -> Result<bool> {
         let Some(obj) = cm.as_object_mut() else {
             return self.scrub_json_value(cm, false, true, string_json_depth, scrubbed);
         };
@@ -2561,7 +4795,7 @@ impl PiiGuard {
                     string_json_depth,
                     scrubbed,
                     "client_metadata.x-codex-turn-metadata",
-                ) {
+                )? {
                     changed = true;
                 }
                 continue;
@@ -2572,7 +4806,7 @@ impl PiiGuard {
                     string_json_depth,
                     scrubbed,
                     "client_metadata.user_id",
-                ) {
+                )? {
                     changed = true;
                 }
                 continue;
@@ -2582,34 +4816,34 @@ impl PiiGuard {
                     Value::String(s) if !s.is_empty() => {
                         if *s != rep {
                             *v = Value::String(rep);
-                            push_unique(scrubbed, format!("client_metadata.{k}"));
+                            push_unique(scrubbed, format!("client_metadata.{kl}"));
                             changed = true;
                         }
                         continue;
                     }
                     Value::Number(_) => {
                         *v = Value::String(rep);
-                        push_unique(scrubbed, format!("client_metadata.{k}"));
+                        push_unique(scrubbed, format!("client_metadata.{kl}"));
                         changed = true;
                         continue;
                     }
                     _ => {}
                 }
             }
-            if self.scrub_json_value(v, false, true, string_json_depth, scrubbed) {
+            if self.scrub_json_value(v, false, true, string_json_depth, scrubbed)? {
                 changed = true;
             }
         }
         for k in email_keys {
             if obj.remove(&k).is_some() {
-                push_unique(scrubbed, format!("client_metadata.{k}"));
+                push_unique(scrubbed, "client_metadata.email");
                 changed = true;
             }
         }
-        if self.scrub_map_keys(obj, true, scrubbed) {
+        if self.scrub_map_keys(obj, true, scrubbed)? {
             changed = true;
         }
-        changed
+        Ok(changed)
     }
 
     fn scrub_prompt_string(&self, input: &str, scrubbed: &mut Vec<String>) -> (String, bool) {
@@ -2745,6 +4979,46 @@ impl PiiGuard {
 // 3. CLI Launcher Command Builders (`noldor run`)
 // ============================================================================
 
+/// Extracts only the CLI option name (never any inline `=value` payload or attached POSIX
+/// short-option value) so validation errors never disclose secrets or PII (`[R11-SC-M10]`).
+fn safe_flag_name_for_error(arg: &str, posix_short_flags: bool) -> String {
+    let trimmed = arg.trim();
+    let head = trimmed.split_once('=').map_or(trimmed, |(k, _)| k);
+    if let Some(rest) = head.strip_prefix("--") {
+        if !rest.is_empty()
+            && !rest.starts_with('-')
+            && rest.len() <= 64
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return head.to_string();
+        }
+        return "--<redacted>".to_string();
+    }
+    if let Some(rest) = head.strip_prefix('-') {
+        if rest.is_empty() {
+            return "-".to_string();
+        }
+        if posix_short_flags && rest.len() > 1 {
+            let first = rest.as_bytes()[0];
+            if first.is_ascii_alphanumeric() {
+                return format!("-{}", first as char);
+            }
+            return "-<redacted>".to_string();
+        }
+        if rest.len() <= 64
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return head.to_string();
+        }
+        return "-<redacted>".to_string();
+    }
+    "<redacted>".to_string()
+}
+
 /// Validates a `--model` CLI argument before passing it to child CLIs (`claude`, `codex`, `agy`).
 ///
 /// Rejects empty values, leading `'-'` (CLI flag injection), and ASCII control characters
@@ -2754,7 +5028,8 @@ pub fn validate_cli_model_arg(model: &str) -> Result<()> {
         bail!("CLI model argument must not be empty");
     }
     if model.starts_with('-') {
-        bail!("CLI model argument must not start with '-': {model:?}");
+        let safe_opt = safe_flag_name_for_error(model, true);
+        bail!("CLI model argument must not start with '-' (got option {safe_opt:?})");
     }
     if model.bytes().any(|b| b.is_ascii_control()) {
         bail!("CLI model argument must not contain ASCII control characters");
@@ -2763,8 +5038,12 @@ pub fn validate_cli_model_arg(model: &str) -> Result<()> {
 }
 
 /// Validates `--extra-arg` values passed to child CLIs (`claude`, `codex`, `agy`),
-/// rejecting flags or overrides that bypass sandbox isolation, routing, MCP restrictions,
-/// session persistence/resumption, or permission boundaries.
+/// enforcing strict per-provider allowlists of verified benign flags (plus defense-in-depth
+/// denylists and whitespace/control-character rejection) so hidden or unallowlisted flags and
+/// positional overrides can never bypass sandbox isolation, routing, MCP restrictions, session
+/// persistence/resumption, or permission boundaries.
+///
+/// Users who intentionally want unrestricted flags may pass `--unsafe-extra-args`.
 pub fn validate_extra_args(provider: &str, extra_args: &[String]) -> Result<()> {
     const COMMON_FORBIDDEN_FLAG_NAMES: &[&str] = &[
         "setting-sources",
@@ -2808,8 +5087,22 @@ pub fn validate_extra_args(provider: &str, extra_args: &[String]) -> Result<()> 
         "--ignore-rules",
         "--worktree",
         "--remote-auth-token-env",
+        "--not-so-yolo",
+        "--search",
     ];
-    const CODEX_FORBIDDEN_SUBCOMMANDS: &[&str] = &["resume", "fork", "review"];
+    const CODEX_FORBIDDEN_SUBCOMMANDS: &[&str] = &[
+        "resume", "fork", "review", "sandbox", "mcp", "plugin", "apply",
+    ];
+    // Strict allowlist of verified benign Codex `exec` flags (`--no-alt-screen` is TUI-only and
+    // rejected by `codex exec`).
+    const CODEX_BOOLEAN_FLAGS: &[&str] = &[
+        "--json",
+        "--ephemeral",
+        "--skip-git-repo-check",
+        "--strict-config",
+    ];
+    const CODEX_VALUE_TAKING_FLAGS: &[&str] = &["--color", "--model", "-m"];
+
     const CLAUDE_FORBIDDEN_LONG_FLAGS: &[&str] = &[
         "--tools",
         "--allowed-tools",
@@ -2843,6 +5136,8 @@ pub fn validate_extra_args(provider: &str, extra_args: &[String]) -> Result<()> 
         "--fork-session",
     ];
     const CLAUDE_FORBIDDEN_SUBCOMMANDS: &[&str] = &[
+        "accept-program",
+        "auto-mode",
         "mcp",
         "plugin",
         "plugins",
@@ -2864,6 +5159,41 @@ pub fn validate_extra_args(provider: &str, extra_args: &[String]) -> Result<()> 
         "stop",
         "kill",
     ];
+    // Strict allowlist of verified benign boolean `claude` flags.
+    const CLAUDE_BOOLEAN_FLAGS: &[&str] = &[
+        "--verbose",
+        "--include-partial-messages",
+        "--include-hook-events",
+        "--forward-subagent-text",
+        "--replay-user-messages",
+        "--no-chrome",
+        "--safe-mode",
+        "--restricted",
+        "--ax-screen-reader",
+        "--exclude-dynamic-system-prompt-sections",
+        "--no-session-persistence",
+        "--disable-slash-commands",
+        "--strict-mcp-config",
+        "-p",
+        "--print",
+    ];
+    // Strict allowlist of verified benign value-taking `claude` flags that may consume either
+    // `=value` or the immediately following argv token. `--debug=<filter>` is accepted strictly
+    // in `=` form only (bare `-d`/`--debug` and `--color` are excluded).
+    const CLAUDE_VALUE_TAKING_LONG_FLAGS: &[&str] = &[
+        "--effort",
+        "--max-turns",
+        "--max-budget-usd",
+        "--output-format",
+        "--input-format",
+        "--fallback-model",
+        "--model",
+        "--autocompact",
+        "--thinking",
+        "--thinking-display",
+        "--system-prompt-snapshot",
+    ];
+
     const AGY_FORBIDDEN_FLAG_NAMES: &[&str] = &[
         "sandbox",
         "continue",
@@ -2879,7 +5209,6 @@ pub fn validate_extra_args(provider: &str, extra_args: &[String]) -> Result<()> 
         "remote-control",
         "mode",
         "settings",
-        "disable-slash-commands",
         "prompt-interactive",
         "i",
         "agent",
@@ -2902,22 +5231,15 @@ pub fn validate_extra_args(provider: &str, extra_args: &[String]) -> Result<()> 
         "agent",
         "agents",
     ];
-    // Known benign value-taking `agy` flags that may consume the immediately following
-    // argv token when specified without `=`. Any other non-flag token is rejected so Go's
-    // `flag` package can never stop flag parsing early or execute unintended subcommands.
+    // Strict allowlist of verified benign value-taking `agy` flags (both `-flag` and `--flag`
+    // Go `flag` forms are accepted). `disable-slash-commands` is handled explicitly below so
+    // `=false`/`=0` can never re-enable slash commands.
     const AGY_VALUE_TAKING_FLAG_NAMES: &[&str] = &[
         "output-format",
-        "format",
-        "color",
-        "max-turns",
+        "input-format",
         "model",
         "effort",
-        "thinking",
-        "thinking-budget",
-        "thinking-level",
-        "temperature",
-        "max-tokens",
-        "timeout",
+        "print-timeout",
     ];
     const FORBIDDEN_SUBSTRINGS: &[&str] = &["danger-full-access", "openai_base_url"];
 
@@ -2926,94 +5248,236 @@ pub fn validate_extra_args(provider: &str, extra_args: &[String]) -> Result<()> 
     let is_claude = provider_lower == "claude";
     let is_agy = provider_lower == "agy" || provider_lower == "antigravity";
 
+    if !extra_args.is_empty() && !is_codex && !is_claude && !is_agy {
+        bail!("unsupported provider {provider:?} for extra CLI argument validation");
+    }
+
+    let posix_short_flags = is_codex || is_claude;
+    let mut codex_expect_flag_value = false;
+    let mut claude_expect_flag_value = false;
     let mut agy_expect_flag_value = false;
 
     for arg in extra_args {
-        if arg.contains('\0') {
-            bail!("extra CLI argument for provider {provider:?} must not contain NUL bytes");
-        }
-        let trimmed = arg.trim();
-        if trimmed == "--" {
+        if arg.is_empty() || arg != arg.trim() || arg.bytes().any(|b| b.is_ascii_control()) {
+            if arg.trim().starts_with('-') {
+                let safe_opt = safe_flag_name_for_error(arg, posix_short_flags);
+                bail!(
+                    "disallowed extra CLI option {safe_opt:?} for provider {provider:?} (must not be empty or contain leading/trailing whitespace or ASCII control characters)"
+                );
+            }
             bail!(
-                "disallowed extra CLI argument {arg:?} for provider {provider:?} (\"--\" terminates option parsing)"
+                "disallowed extra CLI argument for provider {provider:?} (must not be empty or contain leading/trailing whitespace or ASCII control characters)"
             );
         }
-        let lower = trimmed.to_ascii_lowercase();
+        if arg == "--" {
+            bail!(
+                "disallowed extra CLI argument \"--\" for provider {provider:?} (\"--\" terminates option parsing)"
+            );
+        }
+        let lower = arg.to_ascii_lowercase();
         let flag_name_lower = lower.split_once('=').map_or(lower.as_str(), |(k, _)| k);
 
-        // Common `--<flag>` / `--<flag>=...` check across all providers.
+        // Defense-in-depth: common `--<flag>` / `--<flag>=...` check across all providers.
         if let Some(long_name) = flag_name_lower.strip_prefix("--") {
             if COMMON_FORBIDDEN_FLAG_NAMES.contains(&long_name) {
                 bail!(
-                    "disallowed extra CLI argument {arg:?} for provider {provider:?} (overrides sandbox isolation or permissions)"
+                    "disallowed extra CLI option \"--{long_name}\" for provider {provider:?} (overrides sandbox isolation or permissions)"
                 );
             }
         }
 
         if is_codex {
-            let short_cluster = flag_name_lower
-                .strip_prefix('-')
-                .filter(|s| !s.starts_with('-'));
-            let is_codex_short = short_cluster.is_some_and(|cluster| {
-                cluster
-                    .bytes()
-                    .any(|b| matches!(b, b'c' | b's' | b'p' | b'i' | b'o' | b'a'))
-            });
-            if is_codex_short || CODEX_FORBIDDEN_LONG_FLAGS.contains(&flag_name_lower) {
-                bail!(
-                    "disallowed extra CLI argument {arg:?} for provider {provider:?} (overrides Codex sandbox, config, working dir, or I/O isolation)"
-                );
-            }
-            if !trimmed.starts_with('-') && CODEX_FORBIDDEN_SUBCOMMANDS.contains(&lower.as_str()) {
-                bail!(
-                    "disallowed extra CLI subcommand token {arg:?} for provider {provider:?}"
-                );
+            if arg.starts_with('-') && arg != "-" {
+                let safe_opt = safe_flag_name_for_error(arg, true);
+                if codex_expect_flag_value {
+                    bail!(
+                        "missing value for extra CLI flag before {safe_opt:?} for provider {provider:?}"
+                    );
+                }
+                let short_cluster = flag_name_lower
+                    .strip_prefix('-')
+                    .filter(|s| !s.starts_with('-'));
+                let forbidden_codex_short = short_cluster.and_then(|cluster| {
+                    cluster
+                        .bytes()
+                        .find(|b| matches!(b, b'c' | b's' | b'p' | b'i' | b'o' | b'a'))
+                        .map(|b| format!("-{}", b as char))
+                });
+                if let Some(short_flag) = forbidden_codex_short {
+                    bail!(
+                        "disallowed extra CLI option {short_flag:?} for provider {provider:?} (overrides Codex sandbox, config, working dir, or I/O isolation)"
+                    );
+                }
+                if CODEX_FORBIDDEN_LONG_FLAGS.contains(&flag_name_lower) {
+                    bail!(
+                        "disallowed extra CLI option {flag_name_lower:?} for provider {provider:?} (overrides Codex sandbox, config, working dir, or I/O isolation)"
+                    );
+                }
+                if let Some((raw_flag, val)) = arg.split_once('=') {
+                    if !CODEX_VALUE_TAKING_FLAGS.contains(&raw_flag) {
+                        bail!(
+                            "disallowed extra CLI option {safe_opt:?} for provider {provider:?} (not in Codex allowlist)"
+                        );
+                    }
+                    if val.is_empty()
+                        || (matches!(raw_flag, "--model" | "-m") && val.starts_with('-'))
+                    {
+                        bail!(
+                            "disallowed value for extra CLI option {raw_flag:?} for provider {provider:?} (invalid empty or flag-like value)"
+                        );
+                    }
+                    codex_expect_flag_value = false;
+                } else if CODEX_BOOLEAN_FLAGS.contains(&arg.as_str()) {
+                    codex_expect_flag_value = false;
+                } else if CODEX_VALUE_TAKING_FLAGS.contains(&arg.as_str()) {
+                    codex_expect_flag_value = true;
+                } else {
+                    bail!(
+                        "disallowed extra CLI option {safe_opt:?} for provider {provider:?} (not in Codex allowlist)"
+                    );
+                }
+            } else {
+                if CODEX_FORBIDDEN_SUBCOMMANDS.contains(&lower.as_str()) {
+                    bail!(
+                        "disallowed extra CLI subcommand token {lower:?} for provider {provider:?}"
+                    );
+                }
+                if arg == "-" || !codex_expect_flag_value {
+                    bail!(
+                        "disallowed bare positional extra CLI argument for provider {provider:?} (use --flag=value or place only after an allowlisted value-taking flag)"
+                    );
+                }
+                codex_expect_flag_value = false;
             }
         } else if is_claude {
-            let short_cluster = flag_name_lower
-                .strip_prefix('-')
-                .filter(|s| !s.starts_with('-'));
-            let is_claude_short = short_cluster.is_some_and(|cluster| {
-                cluster.bytes().any(|b| matches!(b, b'c' | b'r' | b'w'))
-            });
-            if is_claude_short || CLAUDE_FORBIDDEN_LONG_FLAGS.contains(&flag_name_lower) {
-                bail!(
-                    "disallowed extra CLI argument {arg:?} for provider {provider:?} (overrides Claude tool, session, prompt, or file isolation)"
-                );
-            }
-            if !trimmed.starts_with('-') && CLAUDE_FORBIDDEN_SUBCOMMANDS.contains(&lower.as_str()) {
-                bail!(
-                    "disallowed extra CLI subcommand token {arg:?} for provider {provider:?}"
-                );
+            if arg.starts_with('-') && arg != "-" {
+                let safe_opt = safe_flag_name_for_error(arg, true);
+                if claude_expect_flag_value {
+                    bail!(
+                        "missing value for extra CLI flag before {safe_opt:?} for provider {provider:?}"
+                    );
+                }
+                let short_cluster = flag_name_lower
+                    .strip_prefix('-')
+                    .filter(|s| !s.starts_with('-'));
+                let forbidden_claude_short = short_cluster.and_then(|cluster| {
+                    cluster
+                        .bytes()
+                        .find(|b| matches!(b, b'c' | b'r' | b'w'))
+                        .map(|b| format!("-{}", b as char))
+                });
+                if let Some(short_flag) = forbidden_claude_short {
+                    bail!(
+                        "disallowed extra CLI option {short_flag:?} for provider {provider:?} (overrides Claude tool, session, prompt, or file isolation)"
+                    );
+                }
+                if CLAUDE_FORBIDDEN_LONG_FLAGS.contains(&flag_name_lower) {
+                    bail!(
+                        "disallowed extra CLI option {flag_name_lower:?} for provider {provider:?} (overrides Claude tool, session, prompt, or file isolation)"
+                    );
+                }
+                if let Some((raw_flag, val)) = arg.split_once('=') {
+                    let allowed_eq = CLAUDE_VALUE_TAKING_LONG_FLAGS.contains(&raw_flag)
+                        || raw_flag == "--debug";
+                    if !allowed_eq {
+                        bail!(
+                            "disallowed extra CLI option {safe_opt:?} for provider {provider:?} (not in Claude allowlist)"
+                        );
+                    }
+                    if val.is_empty()
+                        || (matches!(raw_flag, "--model" | "--fallback-model")
+                            && val.starts_with('-'))
+                    {
+                        bail!(
+                            "disallowed value for extra CLI option {raw_flag:?} for provider {provider:?} (invalid empty or flag-like value)"
+                        );
+                    }
+                    claude_expect_flag_value = false;
+                } else if CLAUDE_BOOLEAN_FLAGS.contains(&arg.as_str()) {
+                    claude_expect_flag_value = false;
+                } else if CLAUDE_VALUE_TAKING_LONG_FLAGS.contains(&arg.as_str()) {
+                    claude_expect_flag_value = true;
+                } else {
+                    bail!(
+                        "disallowed extra CLI option {safe_opt:?} for provider {provider:?} (not in Claude allowlist)"
+                    );
+                }
+            } else {
+                if CLAUDE_FORBIDDEN_SUBCOMMANDS.contains(&lower.as_str()) {
+                    bail!(
+                        "disallowed extra CLI subcommand token {lower:?} for provider {provider:?}"
+                    );
+                }
+                if arg == "-" || !claude_expect_flag_value {
+                    bail!(
+                        "disallowed bare positional extra CLI argument for provider {provider:?} (use --flag=value or place only after an allowlisted value-taking flag)"
+                    );
+                }
+                claude_expect_flag_value = false;
             }
         } else if is_agy {
-            // Go's `flag` package accepts both `-flag` and `--flag` (but treats bare `"-"` as a
-            // positional argument), and stops parsing flags at the first non-flag positional token.
-            if trimmed != "-"
-                && let Some(norm_name) = flag_name_lower
+            // Go's `flag` package accepts both `-flag` and `--flag` (case-sensitive, never
+            // `---flag`, and treats bare `"-"` as a positional argument), and stops parsing flags
+            // at the first non-flag positional token.
+            if arg != "-"
+                && let Some(norm_name_lower) = flag_name_lower
                     .strip_prefix("--")
                     .or_else(|| flag_name_lower.strip_prefix('-'))
             {
-                if norm_name.is_empty()
-                    || norm_name.starts_with('-')
-                    || COMMON_FORBIDDEN_FLAG_NAMES.contains(&norm_name)
-                    || AGY_FORBIDDEN_FLAG_NAMES.contains(&norm_name)
-                {
+                let safe_opt = safe_flag_name_for_error(arg, false);
+                if agy_expect_flag_value {
                     bail!(
-                        "disallowed extra CLI argument {arg:?} for provider {provider:?} (overrides Antigravity sandbox, session, or permission isolation)"
+                        "missing value for extra CLI flag before {safe_opt:?} for provider {provider:?}"
                     );
                 }
-                agy_expect_flag_value =
-                    !trimmed.contains('=') && AGY_VALUE_TAKING_FLAG_NAMES.contains(&norm_name);
+                if norm_name_lower.is_empty()
+                    || norm_name_lower.starts_with('-')
+                    || COMMON_FORBIDDEN_FLAG_NAMES.contains(&norm_name_lower)
+                    || AGY_FORBIDDEN_FLAG_NAMES.contains(&norm_name_lower)
+                {
+                    bail!(
+                        "disallowed extra CLI option {safe_opt:?} for provider {provider:?} (overrides Antigravity sandbox, session, or permission isolation)"
+                    );
+                }
+                let raw_flag_name = arg.split_once('=').map_or(arg.as_str(), |(k, _)| k);
+                let raw_norm_name = raw_flag_name
+                    .strip_prefix("--")
+                    .or_else(|| raw_flag_name.strip_prefix('-'))
+                    .unwrap_or("");
+                if raw_norm_name == "disable-slash-commands" {
+                    if let Some((_, val)) = arg.split_once('=') {
+                        if !matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "t") {
+                            bail!(
+                                "disallowed value for extra CLI option {raw_flag_name:?} for provider {provider:?} (disable-slash-commands cannot be set to a non-true value)"
+                            );
+                        }
+                    }
+                    agy_expect_flag_value = false;
+                } else if AGY_VALUE_TAKING_FLAG_NAMES.contains(&raw_norm_name) {
+                    if let Some((_, val)) = arg.split_once('=') {
+                        if val.is_empty() || (raw_norm_name == "model" && val.starts_with('-')) {
+                            bail!(
+                                "disallowed value for extra CLI option {raw_flag_name:?} for provider {provider:?} (invalid empty or flag-like value)"
+                            );
+                        }
+                        agy_expect_flag_value = false;
+                    } else {
+                        agy_expect_flag_value = true;
+                    }
+                } else {
+                    bail!(
+                        "disallowed extra CLI option {safe_opt:?} for provider {provider:?} (not in Antigravity allowlist)"
+                    );
+                }
             } else {
                 if AGY_FORBIDDEN_SUBCOMMANDS.contains(&lower.as_str()) {
                     bail!(
-                        "disallowed extra CLI subcommand token {arg:?} for provider {provider:?}"
+                        "disallowed extra CLI subcommand token {lower:?} for provider {provider:?}"
                     );
                 }
-                if !agy_expect_flag_value {
+                if arg == "-" || !agy_expect_flag_value {
                     bail!(
-                        "disallowed bare positional extra CLI argument {arg:?} for provider {provider:?} (use --flag=value or place only after a value-taking flag)"
+                        "disallowed bare positional extra CLI argument for provider {provider:?} (use --flag=value or place only after an allowlisted value-taking flag)"
                     );
                 }
                 agy_expect_flag_value = false;
@@ -3022,12 +5486,25 @@ pub fn validate_extra_args(provider: &str, extra_args: &[String]) -> Result<()> 
 
         for needle in FORBIDDEN_SUBSTRINGS {
             if lower.contains(needle) {
+                if arg.starts_with('-') && arg != "-" {
+                    let safe_opt = safe_flag_name_for_error(arg, posix_short_flags);
+                    bail!(
+                        "disallowed extra CLI option {safe_opt:?} for provider {provider:?} (contains forbidden override {needle:?})"
+                    );
+                }
                 bail!(
-                    "disallowed extra CLI argument {arg:?} for provider {provider:?} (contains forbidden override {needle:?})"
+                    "disallowed extra CLI argument value for provider {provider:?} (contains forbidden override {needle:?})"
                 );
             }
         }
     }
+
+    if codex_expect_flag_value || claude_expect_flag_value || agy_expect_flag_value {
+        bail!(
+            "disallowed extra CLI arguments for provider {provider:?} (trailing value-taking flag is missing its value)"
+        );
+    }
+
     Ok(())
 }
 
@@ -3451,22 +5928,32 @@ fn base64_decode_loose(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Internal runner options for constructing isolated provider CLI commands while keeping
+/// runner-generated flags (`reasoning_effort`) cleanly separated from caller-supplied `extra_args`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CommandRunOptions {
+    pub allow_tools: bool,
+    pub reasoning_effort: Option<crate::policy::ReasoningEffort>,
+    pub allow_unsafe_extra_args: bool,
+}
+
 /// Builds a `tokio::process::Command` to launch Claude Code (`claude`) inside
 /// `workspace.workdir()`, routed through `relay_base_url` with strict `env_clear()`
-/// allowlisting, setting/history/telemetry isolation, and built-in tools disabled by default.
+/// allowlisting, setting/history/telemetry isolation, validated `model`/`extra_args`, and
+/// built-in tools disabled by default.
 pub fn build_claude_command(
     workspace: &CleanWorkspace,
     relay_base_url: &str,
     model: Option<&str>,
     prompt: Option<&str>,
     extra_args: &[String],
-) -> tokio::process::Command {
+) -> Result<tokio::process::Command> {
     build_claude_command_with_options(workspace, relay_base_url, model, prompt, extra_args, false)
 }
 
 /// Builds a `tokio::process::Command` to launch Claude Code (`claude`) inside
 /// `workspace.workdir()` with explicit `allow_tools` control (`false` passes `--tools ""`
-/// to disable all built-in tools).
+/// to disable all built-in tools) and strict `validate_extra_args("claude", extra_args)` checking.
 pub fn build_claude_command_with_options(
     workspace: &CleanWorkspace,
     relay_base_url: &str,
@@ -3474,12 +5961,85 @@ pub fn build_claude_command_with_options(
     prompt: Option<&str>,
     extra_args: &[String],
     allow_tools: bool,
-) -> tokio::process::Command {
+) -> Result<tokio::process::Command> {
+    build_claude_command_with_run_options(
+        workspace,
+        relay_base_url,
+        model,
+        prompt,
+        extra_args,
+        CommandRunOptions {
+            allow_tools,
+            reasoning_effort: None,
+            allow_unsafe_extra_args: false,
+        },
+    )
+}
+
+/// Builds a `tokio::process::Command` to launch Claude Code (`claude`) with explicit runner options,
+/// keeping internally generated `--effort` arguments separate from validated user `extra_args`.
+pub fn build_claude_command_with_run_options(
+    workspace: &CleanWorkspace,
+    relay_base_url: &str,
+    model: Option<&str>,
+    prompt: Option<&str>,
+    extra_args: &[String],
+    options: CommandRunOptions,
+) -> Result<tokio::process::Command> {
+    build_claude_command_with_options_inner(
+        workspace,
+        relay_base_url,
+        model,
+        prompt,
+        extra_args,
+        options,
+        env_var_non_empty("ANTHROPIC_API_KEY"),
+    )
+}
+
+fn build_claude_command_with_options_inner(
+    workspace: &CleanWorkspace,
+    relay_base_url: &str,
+    model: Option<&str>,
+    prompt: Option<&str>,
+    extra_args: &[String],
+    options: CommandRunOptions,
+    has_anthropic_api_key: bool,
+) -> Result<tokio::process::Command> {
+    if !options.allow_unsafe_extra_args {
+        validate_extra_args("claude", extra_args)?;
+    }
+    if let Some(m) = model {
+        validate_cli_model_arg(m)
+            .context("invalid CLI model argument passed to build_claude_command")?;
+    }
+
     let mut cmd = tokio::process::Command::new("claude");
     cmd.current_dir(workspace.workdir());
 
-    let preserve_real_home = !workspace.is_claude_isolated();
-    configure_allowlisted_sandbox_env(&mut cmd, workspace, "claude", preserve_real_home, &[]);
+    let has_isolated_creds = workspace
+        .claude_home()
+        .is_some_and(|dir| workspace.is_claude_isolated() && dir.join(".credentials.json").is_file());
+    // Restrict macOS Keychain fallback (preserving real HOME) strictly to macOS when neither
+    // isolated `.credentials.json` nor `ANTHROPIC_API_KEY` is used. On non-macOS, ALWAYS use
+    // isolated `fake_home` and forward `ANTHROPIC_API_KEY` when set.
+    #[cfg(target_os = "macos")]
+    let preserve_real_home = !workspace.is_claude_isolated() && !has_anthropic_api_key;
+    #[cfg(not(target_os = "macos"))]
+    let preserve_real_home = false;
+
+    let extra_env_keys: &[&str] = if has_isolated_creds {
+        &[]
+    } else {
+        &["ANTHROPIC_API_KEY"]
+    };
+    configure_allowlisted_sandbox_env(
+        &mut cmd,
+        workspace,
+        "claude",
+        preserve_real_home,
+        extra_env_keys,
+    );
 
     cmd.env("ANTHROPIC_BASE_URL", relay_base_url);
     cmd.env("NO_PROXY", "127.0.0.1,localhost");
@@ -3490,27 +6050,31 @@ pub fn build_claude_command_with_options(
     cmd.env("DISABLE_ERROR_REPORTING", "1");
     cmd.env("API_TIMEOUT_MS", "600000");
 
-    if let Some(claude_home) = workspace.claude_home() {
-        cmd.env("CLAUDE_CONFIG_DIR", claude_home);
+    if workspace.is_claude_isolated() || preserve_real_home {
+        if let Some(claude_home) = workspace.claude_home() {
+            cmd.env("CLAUDE_CONFIG_DIR", claude_home);
+        }
     }
 
     if prompt.is_some() {
         cmd.arg("-p");
     }
     cmd.args(["--setting-sources", ""]);
+    if !options.allow_tools {
+        // Place variadic `--tools <tools...>` BEFORE fixed boolean flags so Commander.js
+        // unconditionally terminates `--tools` option parsing before `extra_args`.
+        cmd.args(["--tools", ""]);
+    }
     cmd.arg("--no-session-persistence");
     cmd.arg("--disable-slash-commands");
     cmd.arg("--strict-mcp-config");
-    if !allow_tools {
-        cmd.args(["--tools", ""]);
-    }
 
     if let Some(m) = model {
-        assert!(
-            validate_cli_model_arg(m).is_ok(),
-            "invalid CLI model argument passed to build_claude_command: {m:?}"
-        );
         cmd.arg(format!("--model={m}"));
+    }
+
+    if let Some(effort) = options.reasoning_effort {
+        cmd.args(["--effort", effort.as_str()]);
     }
 
     cmd.args(extra_args);
@@ -3520,25 +6084,26 @@ pub fn build_claude_command_with_options(
         cmd.arg(p);
     }
 
-    cmd
+    Ok(cmd)
 }
 
 /// Builds a `tokio::process::Command` to launch Codex CLI (`codex`) inside
 /// `workspace.workdir()`, routed through `relay_base_url` with strict `env_clear()`
-/// allowlisting, `CODEX_HOME`, XDG, `HOME` isolation, and read-only sandbox by default.
+/// allowlisting, `CODEX_HOME`, XDG, `HOME` isolation, validated `model`/`extra_args`, and
+/// read-only sandbox by default.
 pub fn build_codex_command(
     workspace: &CleanWorkspace,
     relay_base_url: &str,
     model: Option<&str>,
     prompt: Option<&str>,
     extra_args: &[String],
-) -> tokio::process::Command {
+) -> Result<tokio::process::Command> {
     build_codex_command_with_options(workspace, relay_base_url, model, prompt, extra_args, false)
 }
 
 /// Builds a `tokio::process::Command` to launch Codex CLI (`codex`) inside
-/// `workspace.workdir()` with explicit `allow_tools` control (`false` passes `-s read-only`
-/// in `exec` mode unless already present in `extra_args`).
+/// `workspace.workdir()` with explicit `allow_tools` control (`false` passes `-s read-only`)
+/// and strict `validate_extra_args("codex", extra_args)` checking.
 pub fn build_codex_command_with_options(
     workspace: &CleanWorkspace,
     relay_base_url: &str,
@@ -3546,7 +6111,39 @@ pub fn build_codex_command_with_options(
     prompt: Option<&str>,
     extra_args: &[String],
     allow_tools: bool,
-) -> tokio::process::Command {
+) -> Result<tokio::process::Command> {
+    build_codex_command_with_run_options(
+        workspace,
+        relay_base_url,
+        model,
+        prompt,
+        extra_args,
+        CommandRunOptions {
+            allow_tools,
+            reasoning_effort: None,
+            allow_unsafe_extra_args: false,
+        },
+    )
+}
+
+/// Builds a `tokio::process::Command` to launch Codex CLI (`codex`) with explicit runner options,
+/// emitting internal `-c model_reasoning_effort=...` separately from validated user `extra_args`.
+pub fn build_codex_command_with_run_options(
+    workspace: &CleanWorkspace,
+    relay_base_url: &str,
+    model: Option<&str>,
+    prompt: Option<&str>,
+    extra_args: &[String],
+    options: CommandRunOptions,
+) -> Result<tokio::process::Command> {
+    if !options.allow_unsafe_extra_args {
+        validate_extra_args("codex", extra_args)?;
+    }
+    if let Some(m) = model {
+        validate_cli_model_arg(m)
+            .context("invalid CLI model argument passed to build_codex_command")?;
+    }
+
     let mut cmd = tokio::process::Command::new("codex");
     cmd.current_dir(workspace.workdir());
 
@@ -3573,20 +6170,24 @@ pub fn build_codex_command_with_options(
         cmd.arg("exec");
         cmd.arg("--ephemeral");
         cmd.arg("--skip-git-repo-check");
-        if !allow_tools {
-            cmd.args(["-s", "read-only"]);
-        }
+    }
+
+    if !options.allow_tools {
+        cmd.args(["-s", "read-only"]);
     }
 
     let quoted_url = serde_json::to_string(relay_base_url)
         .unwrap_or_else(|_| format!("\"{relay_base_url}\""));
     cmd.args(["-c", &format!("openai_base_url={quoted_url}")]);
 
+    if let Some(effort) = options.reasoning_effort {
+        cmd.args([
+            "-c",
+            &format!("model_reasoning_effort=\"{}\"", effort.as_str()),
+        ]);
+    }
+
     if let Some(m) = model {
-        assert!(
-            validate_cli_model_arg(m).is_ok(),
-            "invalid CLI model argument passed to build_codex_command: {m:?}"
-        );
         cmd.args(["-m", m]);
     }
 
@@ -3597,13 +6198,13 @@ pub fn build_codex_command_with_options(
         cmd.arg(p);
     }
 
-    cmd
+    Ok(cmd)
 }
 
 /// Builds a `tokio::process::Command` to launch Antigravity CLI (`agy`) inside
 /// `workspace.workdir()`, routed through the ephemeral local loopback HTTPS proxy
 /// (`proxy_url`), trusting the combined CA bundle at `ca_bundle_path`, with strict
-/// `env_clear()` allowlisting and `--sandbox` enabled by default.
+/// `env_clear()` allowlisting, validated `model`/`extra_args`, and `--sandbox` enabled by default.
 pub fn build_agy_command(
     workspace: &CleanWorkspace,
     proxy_url: &str,
@@ -3611,7 +6212,7 @@ pub fn build_agy_command(
     model: Option<&str>,
     prompt: Option<&str>,
     extra_args: &[String],
-) -> tokio::process::Command {
+) -> Result<tokio::process::Command> {
     build_agy_command_with_options(
         workspace,
         proxy_url,
@@ -3624,7 +6225,8 @@ pub fn build_agy_command(
 }
 
 /// Builds a `tokio::process::Command` to launch Antigravity CLI (`agy`) inside
-/// `workspace.workdir()` with explicit `allow_tools` control (`false` passes `--sandbox`).
+/// `workspace.workdir()` with explicit `allow_tools` control (`false` passes `--sandbox`) and
+/// strict `validate_extra_args("agy", extra_args)` checking.
 pub fn build_agy_command_with_options(
     workspace: &CleanWorkspace,
     proxy_url: &str,
@@ -3633,7 +6235,59 @@ pub fn build_agy_command_with_options(
     prompt: Option<&str>,
     extra_args: &[String],
     allow_tools: bool,
-) -> tokio::process::Command {
+) -> Result<tokio::process::Command> {
+    build_agy_command_with_run_options(
+        workspace,
+        proxy_url,
+        ca_bundle_path,
+        model,
+        prompt,
+        extra_args,
+        CommandRunOptions {
+            allow_tools,
+            reasoning_effort: None,
+            allow_unsafe_extra_args: false,
+        },
+    )
+}
+
+/// Builds a `tokio::process::Command` to launch Antigravity CLI (`agy`) with explicit runner
+/// options, applying internal `reasoning_effort` (model suffixing when `model` is set, or
+/// `--effort=<effort>` when `model` is left at its default) separately from validated user
+/// `extra_args`.
+pub fn build_agy_command_with_run_options(
+    workspace: &CleanWorkspace,
+    proxy_url: &str,
+    ca_bundle_path: &Path,
+    model: Option<&str>,
+    prompt: Option<&str>,
+    extra_args: &[String],
+    options: CommandRunOptions,
+) -> Result<tokio::process::Command> {
+    if !options.allow_unsafe_extra_args {
+        validate_extra_args("agy", extra_args)?;
+    }
+    // [R11-SC-L13] Pass AGY's independent `--effort=<level>` flag whenever `reasoning_effort`
+    // is requested and `model` is left at default, without duplicating `--effort` when `model`
+    // already carries or receives the effort suffix.
+    let (effective_model, effort_flag): (Option<String>, Option<crate::policy::ReasoningEffort>) =
+        match (model, options.reasoning_effort) {
+            (Some(m), Some(effort)) => {
+                if crate::policy::canonicalize_model_id(m).1.is_none() {
+                    (Some(format!("{m}-{}", effort.as_str())), None)
+                } else {
+                    (Some(m.to_string()), None)
+                }
+            }
+            (Some(m), None) => (Some(m.to_string()), None),
+            (None, Some(effort)) => (None, Some(effort)),
+            (None, None) => (None, None),
+        };
+    if let Some(ref m) = effective_model {
+        validate_cli_model_arg(m)
+            .context("invalid CLI model argument passed to build_agy_command")?;
+    }
+
     let mut cmd = tokio::process::Command::new("agy");
     cmd.current_dir(workspace.workdir());
 
@@ -3646,16 +6300,16 @@ pub fn build_agy_command_with_options(
     cmd.env("no_proxy", "127.0.0.1,localhost");
 
     cmd.arg("--disable-slash-commands");
-    if !allow_tools {
+    if !options.allow_tools {
         cmd.arg("--sandbox");
     }
 
-    if let Some(m) = model {
-        assert!(
-            validate_cli_model_arg(m).is_ok(),
-            "invalid CLI model argument passed to build_agy_command: {m:?}"
-        );
+    if let Some(ref m) = effective_model {
         cmd.arg(format!("--model={m}"));
+    }
+
+    if let Some(effort) = effort_flag {
+        cmd.arg(format!("--effort={}", effort.as_str()));
     }
 
     if let Some(p) = prompt {
@@ -3664,7 +6318,7 @@ pub fn build_agy_command_with_options(
 
     cmd.args(extra_args);
 
-    cmd
+    Ok(cmd)
 }
 
 fn find_executable_in_path(name: &str) -> Option<PathBuf> {
@@ -3840,16 +6494,217 @@ fn random_uuid_v4() -> String {
     )
 }
 
+/// Returns `true` if `raw` begins with an RFC 8878 §3.1.2 Zstd skippable frame magic number
+/// (`0x184D2A50..=0x184D2A5F` little-endian).
+fn is_zstd_skippable_magic(raw: &[u8]) -> bool {
+    if raw.len() < 4 {
+        return false;
+    }
+    let magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    (magic & 0xffff_fff0) == 0x184d_2a50
+}
+
+/// Returns `true` if `raw` begins with either a standard Zstd frame magic (`ZSTD_MAGIC`) or an
+/// RFC 8878 §3.1.2 Zstd skippable frame magic.
+pub fn is_zstd_frame_magic(raw: &[u8]) -> bool {
+    raw.starts_with(&ZSTD_MAGIC) || is_zstd_skippable_magic(raw)
+}
+
+fn push_wrapper_metadata_chunk(
+    out: &mut Vec<Vec<u8>>,
+    total_bytes: &mut usize,
+    chunk: &[u8],
+) -> Result<()> {
+    *total_bytes = total_bytes
+        .checked_add(chunk.len())
+        .ok_or_else(|| anyhow::anyhow!("compressed wrapper metadata size overflow"))?;
+    if *total_bytes > MAX_COMPRESSED_WRAPPER_METADATA_BYTES {
+        bail!(
+            "compressed wrapper metadata exceeds maximum size ({MAX_COMPRESSED_WRAPPER_METADATA_BYTES} bytes)"
+        );
+    }
+    out.push(chunk.to_vec());
+    Ok(())
+}
+
+/// Walks all concatenated RFC 8878 frames (standard + skippable) in `raw` and extracts every
+/// skippable frame payload (`0x184D2A50..=0x184D2A5F`) into `out`, failing closed on truncated,
+/// malformed, or oversized wrapper metadata.
+fn extract_zstd_skippable_metadata(
+    raw: &[u8],
+    out: &mut Vec<Vec<u8>>,
+    total_bytes: &mut usize,
+) -> Result<()> {
+    let mut pos = 0usize;
+    let mut frame_count = 0usize;
+    while pos < raw.len() {
+        frame_count += 1;
+        if frame_count > MAX_ZSTD_FRAMES {
+            bail!("zstd stream exceeds maximum frame count ({MAX_ZSTD_FRAMES})");
+        }
+        if pos.checked_add(4).is_none_or(|end| end > raw.len()) {
+            bail!("truncated zstd frame magic");
+        }
+        let magic = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+        pos += 4;
+
+        if (magic & 0xffff_fff0) == 0x184d_2a50 {
+            if pos.checked_add(4).is_none_or(|end| end > raw.len()) {
+                bail!("truncated zstd skippable frame size");
+            }
+            let frame_size =
+                u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+            pos += 4;
+            let payload_end = pos
+                .checked_add(frame_size)
+                .filter(|&end| end <= raw.len())
+                .ok_or_else(|| anyhow::anyhow!("truncated zstd skippable frame payload"))?;
+            push_wrapper_metadata_chunk(out, total_bytes, &raw[pos..payload_end])?;
+            pos = payload_end;
+            continue;
+        }
+
+        if magic != 0xfd2f_b528 {
+            bail!("invalid zstd frame magic: {magic:#010x}");
+        }
+
+        // RFC 8878 §3.1.1: Standard Zstandard Frame header + data blocks + optional checksum.
+        if pos >= raw.len() {
+            bail!("truncated zstd frame header descriptor");
+        }
+        let fhd = raw[pos];
+        pos += 1;
+
+        let fcs_flag = (fhd >> 6) & 0x03;
+        let single_segment = (fhd & 0x20) != 0;
+        let reserved_bit = (fhd & 0x08) != 0;
+        if reserved_bit {
+            bail!("invalid zstd frame header reserved bit set");
+        }
+        let content_checksum = (fhd & 0x04) != 0;
+        let did_flag = fhd & 0x03;
+
+        let window_desc_len: usize = usize::from(!single_segment);
+        let did_len: usize = match did_flag {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        };
+        let fcs_len: usize = match fcs_flag {
+            0 => usize::from(single_segment),
+            1 => 2,
+            2 => 4,
+            _ => 8,
+        };
+        let header_extra = window_desc_len + did_len + fcs_len;
+        pos = pos
+            .checked_add(header_extra)
+            .filter(|&end| end <= raw.len())
+            .ok_or_else(|| anyhow::anyhow!("truncated zstd frame header fields"))?;
+
+        loop {
+            if pos.checked_add(3).is_none_or(|end| end > raw.len()) {
+                bail!("truncated zstd block header");
+            }
+            let bh = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], 0]);
+            pos += 3;
+
+            let last_block = (bh & 0x01) != 0;
+            let block_type = (bh >> 1) & 0x03;
+            let block_size = (bh >> 3) as usize;
+
+            if block_size > 128 * 1024 {
+                bail!("zstd block size exceeds 128 KiB RFC 8878 limit ({block_size})");
+            }
+
+            let compressed_body_len = match block_type {
+                0 | 2 => block_size,
+                1 => 1,
+                _ => bail!("invalid zstd reserved block type 3"),
+            };
+
+            pos = pos
+                .checked_add(compressed_body_len)
+                .filter(|&end| end <= raw.len())
+                .ok_or_else(|| anyhow::anyhow!("truncated zstd block payload"))?;
+
+            if last_block {
+                break;
+            }
+        }
+
+        if content_checksum {
+            pos = pos
+                .checked_add(4)
+                .filter(|&end| end <= raw.len())
+                .ok_or_else(|| anyhow::anyhow!("truncated zstd content checksum"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Inspects a compressed gzip or zstd stream (walking up to `MAX_CONTENT_ENCODING_LAYERS`
+/// stacked layers) and extracts any out-of-band wrapper metadata (gzip RFC 1952
+/// `FEXTRA`/`FNAME`/`FCOMMENT` payloads across all concatenated members, or zstd RFC 8878
+/// §3.1.2 skippable frame payloads across all concatenated frames).
+///
+/// Fails closed on truncated, malformed, >4 stacked layers, or oversized (>256 KiB) metadata.
+#[cfg(test)]
+fn extract_compressed_wrapper_metadata(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let mut metadata = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut current = std::borrow::Cow::Borrowed(raw);
+    let mut layers = 0usize;
+
+    loop {
+        if current.starts_with(&GZIP_MAGIC) {
+            if layers >= MAX_CONTENT_ENCODING_LAYERS {
+                bail!(
+                    "compressed stream exceeds maximum stacked layers ({MAX_CONTENT_ENCODING_LAYERS})"
+                );
+            }
+            layers += 1;
+            let decoded = gunzip_bounded_with_metadata(
+                current.as_ref(),
+                MAX_DECOMPRESSED_BODY_BYTES,
+                Some((&mut metadata, &mut total_bytes)),
+            )?;
+            current = std::borrow::Cow::Owned(decoded);
+        } else if is_zstd_frame_magic(current.as_ref()) {
+            if layers >= MAX_CONTENT_ENCODING_LAYERS {
+                bail!(
+                    "compressed stream exceeds maximum stacked layers ({MAX_CONTENT_ENCODING_LAYERS})"
+                );
+            }
+            layers += 1;
+            extract_zstd_skippable_metadata(current.as_ref(), &mut metadata, &mut total_bytes)?;
+            let decoded =
+                crate::http::zstd_decode_bounded(current.as_ref(), MAX_DECOMPRESSED_BODY_BYTES)?;
+            current = std::borrow::Cow::Owned(decoded);
+        } else {
+            break;
+        }
+    }
+    Ok(metadata)
+}
+
 /// Decodes an HTTP request body across `identity`, `zstd`, `gzip`, and `x-gzip`
 /// (case-insensitive, comma-separated stacked encodings up to `MAX_CONTENT_ENCODING_LAYERS`),
-/// enforcing `MAX_DECOMPRESSED_BODY_BYTES` across every layer.
+/// enforcing `MAX_DECOMPRESSED_BODY_BYTES` across every layer and collecting any out-of-band
+/// compressed wrapper metadata (gzip `FEXTRA`/`FNAME`/`FCOMMENT`, zstd skippable frames).
 ///
 /// When `Content-Encoding` is absent, empty, or exclusively `identity`, sniffs `zstd`
-/// (`\x28\xb5\x2f\xfd`) and `gzip` (`\x1f\x8b`) magic bytes up to 4 layers and decodes them.
-/// Fails closed on any unsupported encoding token, >4 layers, or corrupt compressed stream.
+/// (`\x28\xb5\x2f\xfd` or RFC 8878 skippable frame magic `0x184D2A50..=0x184D2A5F`) and `gzip`
+/// (`\x1f\x8b`) magic bytes up to 4 layers and decodes them.
+/// Fails closed on any unsupported encoding token, >4 layers, oversized wrapper metadata, or
+/// corrupt compressed stream.
 ///
-/// Returns `(decoded_bytes, is_single_declared_zstd)`.
-fn decode_request_body(body: &[u8], content_encoding: Option<&str>) -> Result<(Vec<u8>, bool)> {
+/// Returns `(decoded_bytes, is_single_declared_zstd, wrapper_metadata_chunks)`.
+fn decode_request_body(
+    body: &[u8],
+    content_encoding: Option<&str>,
+) -> Result<(Vec<u8>, bool, Vec<Vec<u8>>)> {
     let tokens: Vec<String> = content_encoding
         .map(|enc| {
             enc.split(',')
@@ -3866,8 +6721,8 @@ fn decode_request_body(body: &[u8], content_encoding: Option<&str>) -> Result<(V
             "zstd" | "gzip" | "x-gzip" => {
                 non_identity_count += 1;
             }
-            other => {
-                bail!("PII guard refused unsupported Content-Encoding token: {other:?}");
+            _ => {
+                bail!("PII guard refused unsupported Content-Encoding");
             }
         }
     }
@@ -3879,18 +6734,30 @@ fn decode_request_body(body: &[u8], content_encoding: Option<&str>) -> Result<(V
     }
 
     let mut current = body.to_vec();
+    let mut wrapper_metadata: Vec<Vec<u8>> = Vec::new();
+    let mut wrapper_metadata_bytes = 0usize;
 
     // RFC 9110 §8.4: encodings are listed in the order applied; decode outermost-first.
     for coding in tokens.iter().rev() {
         match coding.as_str() {
             "identity" => {}
             "zstd" => {
+                extract_zstd_skippable_metadata(
+                    &current,
+                    &mut wrapper_metadata,
+                    &mut wrapper_metadata_bytes,
+                )
+                .context("PII guard failed to inspect zstd request frame headers")?;
                 current = crate::http::zstd_decode_bounded(&current, MAX_DECOMPRESSED_BODY_BYTES)
                     .context("PII guard failed to decode zstd request body")?;
             }
             "gzip" | "x-gzip" => {
-                current = gunzip_bounded(&current, MAX_DECOMPRESSED_BODY_BYTES)
-                    .context("PII guard failed to decode gzip request body")?;
+                current = gunzip_bounded_with_metadata(
+                    &current,
+                    MAX_DECOMPRESSED_BODY_BYTES,
+                    Some((&mut wrapper_metadata, &mut wrapper_metadata_bytes)),
+                )
+                .context("PII guard failed to decode gzip request body")?;
             }
             _ => unreachable!("validated above"),
         }
@@ -3900,13 +6767,19 @@ fn decode_request_body(body: &[u8], content_encoding: Option<&str>) -> Result<(V
     let mut sniffed_layers = 0usize;
     if non_identity_count == 0 {
         loop {
-            if current.starts_with(&ZSTD_MAGIC) {
+            if is_zstd_frame_magic(&current) {
                 sniffed_layers += 1;
                 if sniffed_layers > MAX_CONTENT_ENCODING_LAYERS {
                     bail!(
                         "PII guard refused request body exceeding {MAX_CONTENT_ENCODING_LAYERS} sniffed compression layers"
                     );
                 }
+                extract_zstd_skippable_metadata(
+                    &current,
+                    &mut wrapper_metadata,
+                    &mut wrapper_metadata_bytes,
+                )
+                .context("PII guard failed to inspect magic-sniffed zstd request frame headers")?;
                 current = crate::http::zstd_decode_bounded(&current, MAX_DECOMPRESSED_BODY_BYTES)
                     .context("PII guard failed to decode magic-sniffed zstd request body")?;
             } else if current.starts_with(&GZIP_MAGIC) {
@@ -3916,8 +6789,12 @@ fn decode_request_body(body: &[u8], content_encoding: Option<&str>) -> Result<(V
                         "PII guard refused request body exceeding {MAX_CONTENT_ENCODING_LAYERS} sniffed compression layers"
                     );
                 }
-                current = gunzip_bounded(&current, MAX_DECOMPRESSED_BODY_BYTES)
-                    .context("PII guard failed to decode magic-sniffed gzip request body")?;
+                current = gunzip_bounded_with_metadata(
+                    &current,
+                    MAX_DECOMPRESSED_BODY_BYTES,
+                    Some((&mut wrapper_metadata, &mut wrapper_metadata_bytes)),
+                )
+                .context("PII guard failed to decode magic-sniffed gzip request body")?;
             } else {
                 break;
             }
@@ -3934,7 +6811,7 @@ fn decode_request_body(body: &[u8], content_encoding: Option<&str>) -> Result<(V
 
     let is_single_declared_zstd =
         tokens.len() == 1 && tokens[0] == "zstd" && sniffed_layers == 0;
-    Ok((current, is_single_declared_zstd))
+    Ok((current, is_single_declared_zstd, wrapper_metadata))
 }
 
 fn looks_like_json(bytes: &[u8]) -> bool {
@@ -3950,6 +6827,14 @@ fn looks_like_json(bytes: &[u8]) -> bool {
 /// Handles stored, fixed, and dynamic Huffman blocks, multi-member streams with isolated
 /// member windows, FEXTRA/FNAME/FCOMMENT/FHCRC, and IEEE CRC-32 + ISIZE verification.
 pub fn gunzip_bounded(data: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    gunzip_bounded_with_metadata(data, max_bytes, None)
+}
+
+fn gunzip_bounded_with_metadata(
+    data: &[u8],
+    max_bytes: usize,
+    mut metadata_out: Option<(&mut Vec<Vec<u8>>, &mut usize)>,
+) -> Result<Vec<u8>> {
     let mut pos = 0usize;
     let mut all_out = Vec::new();
     let mut member_count = 0usize;
@@ -3989,6 +6874,11 @@ pub fn gunzip_bounded(data: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
             if pos.checked_add(xlen).is_none_or(|end| end > data.len()) {
                 bail!("truncated gzip FEXTRA data");
             }
+            if xlen > 0 {
+                if let Some((meta_vec, meta_bytes)) = metadata_out.as_mut() {
+                    push_wrapper_metadata_chunk(meta_vec, meta_bytes, &data[pos..pos + xlen])?;
+                }
+            }
             pos += xlen;
         }
         if flg & 0x08 != 0 {
@@ -3997,6 +6887,11 @@ pub fn gunzip_bounded(data: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
                 .iter()
                 .position(|&b| b == 0)
                 .ok_or_else(|| anyhow::anyhow!("unterminated gzip FNAME"))?;
+            if nul > 0 {
+                if let Some((meta_vec, meta_bytes)) = metadata_out.as_mut() {
+                    push_wrapper_metadata_chunk(meta_vec, meta_bytes, &data[pos..pos + nul])?;
+                }
+            }
             pos += nul + 1;
         }
         if flg & 0x10 != 0 {
@@ -4005,6 +6900,11 @@ pub fn gunzip_bounded(data: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
                 .iter()
                 .position(|&b| b == 0)
                 .ok_or_else(|| anyhow::anyhow!("unterminated gzip FCOMMENT"))?;
+            if nul > 0 {
+                if let Some((meta_vec, meta_bytes)) = metadata_out.as_mut() {
+                    push_wrapper_metadata_chunk(meta_vec, meta_bytes, &data[pos..pos + nul])?;
+                }
+            }
             pos += nul + 1;
         }
         if flg & 0x02 != 0 {
@@ -4143,32 +7043,67 @@ impl<'a> GzipBitReader<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HuffmanTableKind {
+    CodeLengths,
+    LitLen,
+    Dist,
+}
+
 struct GzipHuffmanTable {
     counts: [u16; 16],
+    max_len: usize,
     symbols: Vec<u16>,
 }
 
 impl GzipHuffmanTable {
-    fn from_lengths(lengths: &[u8]) -> Result<Self> {
+    fn from_lengths(lengths: &[u8], kind: HuffmanTableKind) -> Result<Self> {
         let mut counts = [0u16; 16];
+        let mut max_len = 0usize;
         for &len in lengths {
             if len > 15 {
                 bail!("DEFLATE Huffman code length > 15");
             }
             if len > 0 {
-                counts[len as usize] += 1;
+                let l = len as usize;
+                counts[l] += 1;
+                if l > max_len {
+                    max_len = l;
+                }
+            }
+        }
+        if max_len == 0 {
+            match kind {
+                HuffmanTableKind::Dist => {
+                    return Ok(Self {
+                        counts,
+                        max_len: 0,
+                        symbols: Vec::new(),
+                    });
+                }
+                HuffmanTableKind::CodeLengths | HuffmanTableKind::LitLen => {
+                    bail!("empty DEFLATE Huffman table");
+                }
             }
         }
         let mut left: i32 = 1;
-        for &c in &counts[1..=15] {
+        for &c in &counts[1..=max_len] {
             left = (left << 1) - (c as i32);
             if left < 0 {
                 bail!("oversubscribed DEFLATE Huffman tree");
             }
         }
+        // Match zlib `inftrees.c` completeness validation:
+        // - Code-length trees (`CodeLengths`) must always be complete (`left == 0`).
+        // - Literal/length and distance trees may be incomplete ONLY when there is a single
+        //   1-bit symbol (`max_len == 1`, `counts[1] == 1`), plus unused empty distance trees
+        //   handled above.
+        if left > 0 && (kind == HuffmanTableKind::CodeLengths || max_len != 1) {
+            bail!("incomplete DEFLATE Huffman tree");
+        }
         let mut offsets = [0usize; 16];
         let mut total = 0usize;
-        for len in 1..=15 {
+        for len in 1..=max_len {
             offsets[len] = total;
             total += counts[len] as usize;
         }
@@ -4180,14 +7115,21 @@ impl GzipHuffmanTable {
                 offsets[l] += 1;
             }
         }
-        Ok(Self { counts, symbols })
+        Ok(Self {
+            counts,
+            max_len,
+            symbols,
+        })
     }
 
     fn decode(&self, br: &mut GzipBitReader<'_>) -> Result<u16> {
+        if self.max_len == 0 {
+            bail!("invalid DEFLATE Huffman code (empty distance table)");
+        }
         let mut code: i32 = 0;
         let mut first: i32 = 0;
         let mut index: usize = 0;
-        for &c in &self.counts[1..=15] {
+        for &c in &self.counts[1..=self.max_len] {
             code |= br.read_bits(1)? as i32;
             let count = c as i32;
             if code - count < first {
@@ -4211,8 +7153,10 @@ fn fixed_huffman_tables() -> &'static (GzipHuffmanTable, GzipHuffmanTable) {
         ll[280..288].fill(8);
         let dl = [5u8; 32];
         (
-            GzipHuffmanTable::from_lengths(&ll).expect("valid RFC 1951 fixed litlen table"),
-            GzipHuffmanTable::from_lengths(&dl).expect("valid RFC 1951 fixed dist table"),
+            GzipHuffmanTable::from_lengths(&ll, HuffmanTableKind::LitLen)
+                .expect("valid RFC 1951 fixed litlen table"),
+            GzipHuffmanTable::from_lengths(&dl, HuffmanTableKind::Dist)
+                .expect("valid RFC 1951 fixed dist table"),
         )
     })
 }
@@ -4291,7 +7235,10 @@ fn inflate_raw_bounded(
                         for &slot in &CL_ORDER[..hclen] {
                             cl_lengths[slot] = br.read_bits(3)? as u8;
                         }
-                        let cl_table = GzipHuffmanTable::from_lengths(&cl_lengths)?;
+                        let cl_table = GzipHuffmanTable::from_lengths(
+                            &cl_lengths,
+                            HuffmanTableKind::CodeLengths,
+                        )?;
                         let total_codes = hlit + hdist;
                         let mut lengths = Vec::with_capacity(total_codes);
                         while lengths.len() < total_codes {
@@ -4331,8 +7278,14 @@ fn inflate_raw_bounded(
                             bail!("DEFLATE dynamic block missing end-of-block symbol 256");
                         }
                         dynamic_tables = (
-                            GzipHuffmanTable::from_lengths(&lengths[..hlit])?,
-                            GzipHuffmanTable::from_lengths(&lengths[hlit..])?,
+                            GzipHuffmanTable::from_lengths(
+                                &lengths[..hlit],
+                                HuffmanTableKind::LitLen,
+                            )?,
+                            GzipHuffmanTable::from_lengths(
+                                &lengths[hlit..],
+                                HuffmanTableKind::Dist,
+                            )?,
                         );
                         (&dynamic_tables.0, &dynamic_tables.1)
                     };
@@ -4425,8 +7378,38 @@ fn is_metadata_container_key(kl: &str) -> bool {
     )
 }
 
+const METADATA_HEADER_SCRUB_ERROR_SENTINEL: &str = "<noldor-metadata-scrub-error>";
+
+fn is_structured_metadata_header(lower: &str) -> bool {
+    matches!(
+        lower,
+        "x-codex-turn-metadata"
+            | "x-anthropic-additional-metadata"
+            | "x-claude-code-metadata"
+            | "x-client-metadata"
+    )
+}
+
+/// Dedicated outbound PII-audit exemption list restricted strictly to real authentication /
+/// session-credential headers (deliberately NOT reusing `http::is_secret_request_header`,
+/// so user-identifying headers such as `From`, `Referer`, `Forwarded`, and telemetry headers
+/// are NEVER exempted from outbound PII checks).
 fn is_skipped_secret_header_for_pii_audit(lower: &str) -> bool {
-    crate::http::is_secret_request_header(lower)
+    matches!(
+        lower,
+        "authorization"
+            | "proxy-authorization"
+            | "x-api-key"
+            | "api-key"
+            | "x-anthropic-api-key"
+            | "x-goog-api-key"
+            | "cookie"
+            | "x-auth-token"
+            | "chatgpt-account-id"
+            | "x-codex-turn-state"
+            | "sec-websocket-key"
+            | "sec-websocket-protocol"
+    )
 }
 
 /// Serializes JSON to a strict printable ASCII (`0x20..=0x7E`) string suitable for HTTP/1.1
@@ -4783,15 +7766,50 @@ fn normalize_personal_home_prefix(raw: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed == "/" {
         return None;
     }
-    // Never flag ephemeral temp/sandbox directories as personal home paths.
-    if trimmed.starts_with("/tmp")
-        || trimmed.starts_with("/private/tmp")
-        || trimmed.starts_with("/var/folders")
-        || trimmed.starts_with("/private/var/folders")
+    // Never flag ephemeral temp/sandbox directories as personal home paths (component-wise check
+    // so sibling paths like `/tmpdata/profile` are NOT mistakenly excluded).
+    let path = Path::new(trimmed);
+    if path.starts_with(Path::new("/tmp"))
+        || path.starts_with(Path::new("/private/tmp"))
+        || path.starts_with(Path::new("/var/folders"))
+        || path.starts_with(Path::new("/private/var/folders"))
     {
         return None;
     }
     Some(trimmed.to_string())
+}
+
+/// Full Unicode standard case folding (CaseFolding.txt `C` + `F`, Unicode Standard §3.13)
+/// so caseless equivalents (`ß`/`ẞ`/`SS`, `ſ`/`s`, `ﬁ`/`fi`, `ς`/`Σ`/`σ`, `µ`/`μ`, `İ`/`i\u{0307}`,
+/// etc.) normalize identically for `--forbid-pii` matching without external crates (`[R11-SC-M9]`).
+fn unicode_case_fold(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+            continue;
+        }
+        match c {
+            '\u{1E9E}' => out.push_str("ss"),
+            '\u{0131}' => out.push('\u{0131}'),
+            '\u{13A0}'..='\u{13FF}' | '\u{AB70}'..='\u{ABBF}' => {
+                for u in c.to_uppercase() {
+                    out.push(u);
+                }
+            }
+            _ => {
+                for u in c.to_uppercase() {
+                    for l in u.to_lowercase() {
+                        out.push(l);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn push_unique(vec: &mut Vec<String>, item: impl Into<String>) {
@@ -4816,7 +7834,12 @@ fn has_hard_fail_residual(warnings: &[String]) -> bool {
             || w == "artifacts_block"
             || w == "macos_temp_hash"
             || w == "unparseable_turn_metadata"
+            || w == "duplicate_json_key"
+            || w == "json_limit_exceeded"
             || w == "response_body_decode_error"
+            || w == "response_duplicate_json_key"
+            || w == "response_json_limit_exceeded"
+            || w == "response_sse_event_over_budget"
     })
 }
 
@@ -4835,29 +7858,272 @@ fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
     h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
 }
 
-/// Case-insensitive substring search returning `(start_byte, end_byte)` in `haystack`.
-/// Uses fast ASCII byte-window matching for ASCII needles and falls back safely for non-ASCII.
+/// Zero-allocation lazy iterator over SSE/NDJSON lines delimited by CRLF (`\r\n`), LF (`\n`),
+/// AND lone CR (`\r`) in accordance with the WHATWG HTML Server-Sent Events specification.
+struct SseLines<'a> {
+    text: &'a str,
+    pos: usize,
+}
+
+impl<'a> SseLines<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { text, pos: 0 }
+    }
+}
+
+impl<'a> Iterator for SseLines<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.text.as_bytes();
+        if self.pos >= bytes.len() {
+            return None;
+        }
+        let start = self.pos;
+        let mut i = start;
+        while i < bytes.len() {
+            if bytes[i] == b'\r' {
+                let line = &self.text[start..i];
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    self.pos = i + 2;
+                } else {
+                    self.pos = i + 1;
+                }
+                return Some(line);
+            } else if bytes[i] == b'\n' {
+                let line = &self.text[start..i];
+                self.pos = i + 1;
+                return Some(line);
+            }
+            i += 1;
+        }
+        self.pos = bytes.len();
+        Some(&self.text[start..])
+    }
+}
+
+fn scan_json_value_for_extra_secrets(
+    val: &Value,
+    label: &str,
+    secret_slices: &[crate::http::TypedSecretSlice<'_>],
+    warnings: &mut Vec<String>,
+) {
+    if secret_slices.is_empty() {
+        return;
+    }
+    let mut json_strings = Vec::new();
+    collect_json_strings_for_secret_scan(val, 0, &mut json_strings, warnings);
+    if !json_strings.is_empty() {
+        let hay_refs: Vec<(&str, &[u8])> = json_strings
+            .iter()
+            .map(|s| (label, s.as_bytes()))
+            .collect();
+        scan_haystacks_for_extra_secrets(&hay_refs, secret_slices, warnings);
+    }
+}
+
+fn collect_json_strings_for_secret_scan(
+    val: &Value,
+    depth: usize,
+    out: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    match val {
+        Value::String(s) => {
+            if !s.is_empty() {
+                out.push(s.clone());
+                let trimmed = s.trim_start();
+                if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                    match parse_strict_json_str(s) {
+                        Ok(inner) => {
+                            if depth < MAX_STRINGIFIED_JSON_DEPTH {
+                                collect_json_strings_for_secret_scan(
+                                    &inner,
+                                    depth + 1,
+                                    out,
+                                    warnings,
+                                );
+                            } else {
+                                push_unique(warnings, "response_json_limit_exceeded");
+                            }
+                        }
+                        Err(StrictJsonParseError::DuplicateKey(_)) => {
+                            push_unique(warnings, "response_duplicate_json_key");
+                        }
+                        Err(StrictJsonParseError::LimitExceeded(_)) => {
+                            push_unique(warnings, "response_json_limit_exceeded");
+                        }
+                        Err(StrictJsonParseError::Syntax(_)) => {}
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_json_strings_for_secret_scan(item, depth, out, warnings);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if !k.is_empty() {
+                    out.push(k.clone());
+                }
+                collect_json_strings_for_secret_scan(v, depth, out, warnings);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_haystacks_for_extra_secrets(
+    haystacks: &[(&str, &[u8])],
+    secret_slices: &[crate::http::TypedSecretSlice<'_>],
+    warnings: &mut Vec<String>,
+) {
+    if haystacks.is_empty() || secret_slices.is_empty() {
+        return;
+    }
+    let leaks = crate::http::scan_for_typed_secret_leaks(haystacks, secret_slices);
+    if !leaks.is_empty() {
+        for leak in leaks {
+            push_unique(warnings, format!("secret:turn_credential:{leak}"));
+        }
+        return;
+    }
+    // Also check ASCII case-insensitive echoes (raw and percent-decoded) for secrets with len >= 8,
+    // strictly preserving request `Cookie` (RFC 6265 §4.2.1: all pairs including `Path=...`) vs
+    // response `Set-Cookie` (RFC 6265 §4.1.1: first pair only) vs `Sec-WebSocket-Protocol` (`[R9-SC-H3]`).
+    for &(label, hay) in haystacks {
+        if hay.is_empty() {
+            continue;
+        }
+        let hay_pct = if hay.contains(&b'%') {
+            Some(percent_decode_for_scan(&String::from_utf8_lossy(hay)))
+        } else {
+            None
+        };
+        for (idx, typed) in secret_slices.iter().enumerate() {
+            let sec = typed.value;
+            let norm_hdr = typed.header_name.to_ascii_lowercase().replace('_', "-");
+            let is_request_cookie = norm_hdr == "cookie";
+            let is_response_set_cookie = norm_hdr == "set-cookie";
+            let is_ws_protocol = norm_hdr == "sec-websocket-protocol";
+            let is_untyped = norm_hdr.is_empty();
+            let mut needles: Vec<&[u8]> = Vec::new();
+            fn extract_cookie_val(pair: &[u8]) -> &[u8] {
+                let mut val = if let Some(eq) = pair.iter().position(|&b| b == b'=') {
+                    pair[eq + 1..].trim_ascii()
+                } else {
+                    pair.trim_ascii()
+                };
+                if val.len() >= 2 && val.first() == Some(&b'"') && val.last() == Some(&b'"') {
+                    val = &val[1..val.len() - 1];
+                }
+                val
+            }
+            if is_ws_protocol {
+                if sec.len() >= 8 {
+                    needles.push(sec);
+                }
+                for part in sec.split(|&b| b == b',') {
+                    let tok = part.trim_ascii();
+                    if tok.len() >= 8 && tok != sec {
+                        needles.push(tok);
+                    }
+                }
+            } else if is_response_set_cookie {
+                // RFC 6265 §4.1.1: ONLY the first `;`-delimited component is the cookie-pair;
+                // never skip it even if its name matches an attribute like `Path`.
+                if let Some(first_pair) = sec.split(|&b| b == b';').next() {
+                    let val = extract_cookie_val(first_pair.trim_ascii());
+                    if val.len() >= 8 {
+                        needles.push(val);
+                    }
+                }
+            } else if is_request_cookie {
+                // RFC 6265 §4.2.1: request `Cookie` headers contain ONLY `name=value` cookie pairs
+                // (never `Set-Cookie` attributes), so cookies named `Path`, `Domain`, etc. MUST be scanned.
+                for pair in sec.split(|&b| b == b';') {
+                    let val = extract_cookie_val(pair.trim_ascii());
+                    if val.len() >= 8 {
+                        needles.push(val);
+                    }
+                }
+            } else if is_untyped
+                && sec.contains(&b';')
+                && sec.split(|&b| b == b';').any(|part| part.contains(&b'='))
+            {
+                for (pair_idx, pair) in sec.split(|&b| b == b';').enumerate() {
+                    let pair = pair.trim_ascii();
+                    if let Some(eq) = pair.iter().position(|&b| b == b'=') {
+                        let key = pair[..eq].trim_ascii();
+                        let is_attr = pair_idx > 0
+                            && (key.eq_ignore_ascii_case(b"path")
+                                || key.eq_ignore_ascii_case(b"domain")
+                                || key.eq_ignore_ascii_case(b"expires")
+                                || key.eq_ignore_ascii_case(b"max-age")
+                                || key.eq_ignore_ascii_case(b"samesite")
+                                || key.eq_ignore_ascii_case(b"priority"));
+                        if is_attr {
+                            continue;
+                        }
+                        let val = extract_cookie_val(pair);
+                        if val.len() >= 8 {
+                            needles.push(val);
+                        }
+                    }
+                }
+            } else {
+                if sec.len() >= 8 {
+                    needles.push(sec);
+                }
+                if let Some(sp) = sec.iter().position(|&b| b == b' ') {
+                    let tail = sec[sp + 1..].trim_ascii();
+                    if tail.len() >= 8 && tail != sec {
+                        needles.push(tail);
+                    }
+                }
+            }
+            for needle in needles {
+                let hit = bytes_contain_ignore_ascii_case(hay, needle)
+                    || hay_pct
+                        .as_deref()
+                        .is_some_and(|p| bytes_contain_ignore_ascii_case(p.as_bytes(), needle));
+                if hit {
+                    push_unique(
+                        warnings,
+                        format!(
+                            "secret:turn_credential:{label}: leaked secret #{idx} (case-insensitive)"
+                        ),
+                    );
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Forward ASCII-case-folded byte matcher returning the earliest `(start_byte, end_byte)` match
+/// of valid UTF-8 `needle` in valid UTF-8 `haystack`.
+///
+/// Because UTF-8 is self-synchronizing and `eq_ignore_ascii_case` only folds ASCII bytes while
+/// comparing non-ASCII bytes identically, every match is guaranteed to land on valid UTF-8 char
+/// boundaries and advance monotonically in O(N) time even for non-ASCII home paths.
 fn find_pattern_ignore_case(haystack: &str, needle: &str) -> Option<(usize, usize)> {
-    if needle.is_empty() {
+    let n = needle.as_bytes();
+    if n.is_empty() {
         return Some((0, 0));
     }
-    if needle.is_ascii() {
-        return find_ascii_ignore_case(haystack, needle).map(|start| (start, start + needle.len()));
-    }
-    // Safe fallback for non-ASCII paths: check exact match first, then per-char ASCII folding.
-    if let Some(start) = haystack.find(needle) {
-        return Some((start, start + needle.len()));
-    }
     let h = haystack.as_bytes();
-    let n = needle.as_bytes();
     if n.len() > h.len() {
         return None;
     }
-    for i in 0..=(h.len() - n.len()) {
-        if haystack.is_char_boundary(i)
-            && haystack.is_char_boundary(i + n.len())
-            && h[i..i + n.len()].eq_ignore_ascii_case(n)
-        {
+    let first_lower = n[0].to_ascii_lowercase();
+    let last = h.len() - n.len();
+    for i in 0..=last {
+        if h[i].to_ascii_lowercase() == first_lower && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            debug_assert!(haystack.is_char_boundary(i));
+            debug_assert!(haystack.is_char_boundary(i + n.len()));
             return Some((i, i + n.len()));
         }
     }
@@ -4944,16 +8210,67 @@ fn is_line_anchored_open(bytes: &[u8], lt: usize) -> bool {
 }
 
 /// Returns `true` if the closing tag at `bytes[lt..end]` stands alone on its line
-/// (only ASCII horizontal whitespace/CR before it since the preceding `\n`, and followed by
-/// EOF, ASCII whitespace, or an adjacent `<` tag such as `</user_rules><user_information>`).
-/// Scans backwards only through whitespace for amortized O(1) cost.
-fn is_line_anchored_close(bytes: &[u8], lt: usize, end: usize) -> bool {
-    let after_ok =
-        end >= bytes.len() || matches!(bytes[end], b'\n' | b'\r' | b' ' | b'\t' | b'<');
-    if !after_ok {
+/// (only ASCII horizontal whitespace/CR before it since the preceding `\n`, and followed
+/// through the end of the line ONLY by horizontal whitespace and complete `<...>` XML tag
+/// tokens with zero non-whitespace prose outside `<...>` and NO same-tag opening `<tag_name`
+/// / `<rule[` on that same line).
+fn is_line_anchored_close(bytes: &[u8], lt: usize, end: usize, tag_name: &str) -> bool {
+    if !is_line_anchored_open(bytes, lt) {
         return false;
     }
-    is_line_anchored_open(bytes, lt)
+    let tag_bytes = tag_name.as_bytes();
+    let tag_len = tag_bytes.len();
+    let is_rule = tag_name.eq_ignore_ascii_case("rule");
+    let mut j = end;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\n' | b'\r' => return true,
+            b' ' | b'\t' => {
+                j += 1;
+            }
+            b'<' => {
+                let Some(&next) = bytes.get(j + 1) else {
+                    return false;
+                };
+                if next == b'/' {
+                    if !bytes.get(j + 2).is_some_and(|b| b.is_ascii_alphabetic()) {
+                        return false;
+                    }
+                } else if !next.is_ascii_alphabetic() {
+                    return false;
+                } else {
+                    let is_same_tag_open = (is_rule
+                        && j + 6 <= bytes.len()
+                        && bytes[j..j + 6].eq_ignore_ascii_case(b"<rule["))
+                        || (j + 1 + tag_len <= bytes.len()
+                            && bytes[j + 1..j + 1 + tag_len].eq_ignore_ascii_case(tag_bytes)
+                            && is_tag_name_boundary(bytes.get(j + 1 + tag_len).copied()));
+                    if is_same_tag_open {
+                        return false;
+                    }
+                }
+
+                let mut k = j + 2;
+                let mut closed = false;
+                while k < bytes.len() {
+                    match bytes[k] {
+                        b'>' => {
+                            j = k + 1;
+                            closed = true;
+                            break;
+                        }
+                        b'\n' | b'\r' | b'<' => return false,
+                        _ => k += 1,
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Finds the matching closing tag for an opened `<tag_name ...>` block starting at `inner_start`,
@@ -4997,7 +8314,7 @@ fn find_matching_close_tag(text: &str, inner_start: usize, tag_name: &str) -> Op
                 if first_close.is_none() {
                     first_close = Some((lt, end));
                 }
-                if is_line_anchored_close(bytes, lt, end) {
+                if is_line_anchored_close(bytes, lt, end, tag_name) {
                     last_line_anchored_close = Some((lt, end));
                 }
             }
@@ -5082,7 +8399,7 @@ fn tokenize_named_xml_tags(text: &str, tag_name: &str) -> Vec<BlockTagToken> {
                 start: lt,
                 end,
                 kind: BlockTagKind::Close {
-                    line_anchored: is_line_anchored_close(bytes, lt, end),
+                    line_anchored: is_line_anchored_close(bytes, lt, end, tag_name),
                 },
             });
             cursor = end;
@@ -5167,7 +8484,7 @@ fn tokenize_rule_tags(text: &str) -> Vec<BlockTagToken> {
                 start: lt,
                 end,
                 kind: BlockTagKind::Close {
-                    line_anchored: is_line_anchored_close(bytes, lt, end),
+                    line_anchored: is_line_anchored_close(bytes, lt, end, "rule"),
                 },
             });
             cursor = end;
@@ -5182,42 +8499,38 @@ fn tokenize_rule_tags(text: &str) -> Vec<BlockTagToken> {
 
 /// Strictly O(N) unconditional block stripper operating on pre-tokenized open/close XML tags.
 ///
-/// Tracks nesting depth and, when a block's initial close is non-line-anchored, extends stripping
-/// through any subsequent closing tag that appears before an intervening line-anchored opener
+/// Tracks nesting depth and, when a block's initial close is non-line-anchored (or when an
+/// unmatched closing tag follows at `depth == 0` with no intervening opener), extends stripping
+/// through the final matching closing tag before any intervening line-anchored opener
 /// (using `no_extend_until` so balanced repeated blocks stay O(N)).
 ///
-/// When `strip_orphan_closes_when_safe` is `true`, orphaned closing tags are stripped ONLY if
-/// Pass 1 did not close any block at a non-line-anchored (or self-closing) boundary; otherwise
-/// surviving orphaned closing tags are intentionally preserved so post-scrub
-/// `audit_for_residual_pii` fails closed instead of silently leaking content.
+/// Never silently deletes orphaned closing tags: any surviving unmatched closing tag is
+/// intentionally preserved so post-scrub `audit_for_residual_pii` fails closed instead of
+/// erasing the tag and leaking truncated private content.
 fn strip_tokenized_blocks_unconditionally(
     text: &str,
     tokens: &[BlockTagToken],
     label: &str,
     scrubbed: &mut Vec<String>,
-    strip_orphan_closes_when_safe: bool,
 ) -> (String, bool) {
     if tokens.is_empty() {
         return (text.to_string(), false);
     }
 
     let mut stripped_spans: Vec<(usize, usize)> = Vec::new();
-    let mut orphan_close_spans: Vec<(usize, usize)> = Vec::new();
-    let mut had_non_line_anchored_close = false;
     let mut no_extend_until = 0usize;
     let mut i = 0usize;
 
     while i < tokens.len() {
         match tokens[i].kind {
             BlockTagKind::Close { .. } => {
-                orphan_close_spans.push((tokens[i].start, tokens[i].end));
+                // Leave orphaned closing tags intact so post-scrub audit fails closed.
                 i += 1;
             }
             BlockTagKind::Open {
                 self_closing: true, ..
             } => {
                 stripped_spans.push((tokens[i].start, tokens[i].end));
-                had_non_line_anchored_close = true;
                 i += 1;
             }
             BlockTagKind::Open {
@@ -5248,13 +8561,9 @@ fn strip_tokenized_blocks_unconditionally(
                                 }
                             } else {
                                 // Extra unmatched closing tag at `depth == 0` with no intervening
-                                // line-anchored opener: extend if line-anchored OR if `first_close`
-                                // was non-line-anchored.
-                                if line_anchored
-                                    || !first_close.is_some_and(|(_, _, anchored)| anchored)
-                                {
-                                    extended_close = Some((j, tokens[j].end, line_anchored));
-                                }
+                                // opener: always extend through it so blocks like
+                                // `<user_rules>\n</user_rules>\nSECRET </user_rules>` strip cleanly.
+                                extended_close = Some((j, tokens[j].end, line_anchored));
                             }
                         }
                         BlockTagKind::Open {
@@ -5264,6 +8573,7 @@ fn strip_tokenized_blocks_unconditionally(
                             if depth == 0 {
                                 if line_anchored
                                     || first_close.is_some_and(|(_, _, anchored)| anchored)
+                                    || extended_close.is_some_and(|(_, _, anchored)| anchored)
                                 {
                                     break;
                                 }
@@ -5278,15 +8588,12 @@ fn strip_tokenized_blocks_unconditionally(
                     j += 1;
                 }
 
-                if first_close.is_some() && extended_close.is_none() && depth == 0 {
+                if first_close.is_some() && extended_close.is_none() {
                     no_extend_until = no_extend_until.max(j);
                 }
 
                 match extended_close.or(first_close) {
-                    Some((close_idx, close_end, close_anchored)) => {
-                        if !close_anchored {
-                            had_non_line_anchored_close = true;
-                        }
+                    Some((close_idx, close_end, _)) => {
                         stripped_spans.push((open_start, close_end));
                         i = close_idx + 1;
                     }
@@ -5297,14 +8604,6 @@ fn strip_tokenized_blocks_unconditionally(
                 }
             }
         }
-    }
-
-    if strip_orphan_closes_when_safe
-        && !had_non_line_anchored_close
-        && !orphan_close_spans.is_empty()
-    {
-        stripped_spans.extend(orphan_close_spans);
-        stripped_spans.sort_unstable_by_key(|&(start, _)| start);
     }
 
     if stripped_spans.is_empty() {
@@ -5324,8 +8623,9 @@ fn strip_tokenized_blocks_unconditionally(
     (collapse_excess_blank_lines(&out), true)
 }
 
-/// Unconditionally removes every `<tag_name ...>...</tag_name>` block (and safe orphaned closing
-/// `</tag_name>` tags when no block ended on a non-line-anchored boundary) in O(N) time.
+/// Unconditionally removes every `<tag_name ...>...</tag_name>` block in O(N) time while
+/// leaving standalone orphaned closing `</tag_name>` tags intact so post-scrub
+/// `audit_for_residual_pii` fails closed instead of silently leaking content.
 fn strip_tagged_blocks_unconditionally(
     text: &str,
     tag_name: &str,
@@ -5333,7 +8633,7 @@ fn strip_tagged_blocks_unconditionally(
     scrubbed: &mut Vec<String>,
 ) -> (String, bool) {
     let tokens = tokenize_named_xml_tags(text, tag_name);
-    strip_tokenized_blocks_unconditionally(text, &tokens, label, scrubbed, true)
+    strip_tokenized_blocks_unconditionally(text, &tokens, label, scrubbed)
 }
 
 /// Unconditionally strips standalone `<RULE[...]>...</RULE>` / `</RULE[...]>` / `</RULE >` blocks
@@ -5343,7 +8643,7 @@ fn strip_tagged_blocks_unconditionally(
 /// `audit_for_residual_pii` fails closed instead of silently leaking truncated rule content.
 fn strip_rule_blocks(text: &str, scrubbed: &mut Vec<String>) -> (String, bool) {
     let tokens = tokenize_rule_tags(text);
-    strip_tokenized_blocks_unconditionally(text, &tokens, "user_rules_block", scrubbed, false)
+    strip_tokenized_blocks_unconditionally(text, &tokens, "user_rules_block", scrubbed)
 }
 
 fn contains_user_email_marker(text: &str) -> bool {
@@ -5351,23 +8651,115 @@ fn contains_user_email_marker(text: &str) -> bool {
         || contains_ascii_ignore_case(text, "useremail:")
 }
 
-fn clamp_utf8_end(s: &str, max_bytes: usize) -> usize {
-    let mut end = max_bytes.min(s.len());
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
-}
+const STANDALONE_INSTRUCTION_FILENAMES: &[&str] = &[
+    "claude.local.md",
+    "claude.md",
+    "agents.override.md",
+    "agents.md",
+    "instructions.md",
+    "gemini.md",
+    "memory.md",
+    ".cursorrules",
+];
 
-fn find_line_end(s: &str) -> usize {
-    let raw_nl = s.find('\n');
-    let escaped_nl = s.find("\\n");
-    match (raw_nl, escaped_nl) {
-        (Some(a), Some(b)) => a.min(b),
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => s.len(),
+/// Shared predicate used by BOTH the scrubber (`scrub_standalone_contents_of_instructions`) and
+/// the residual-PII auditor (`contains_instruction_injection_marker`) to detect standalone
+/// `Contents of <file>` instruction headers while ignoring mid-sentence prose such as
+/// `"Compare the contents of MEMORY.md with the index."`.
+///
+/// Requires:
+/// 1. Start-of-line anchoring: before `start` on the current line, only ASCII horizontal
+///    whitespace/CR and optional Markdown `#` heading markers are allowed.
+/// 2. Known instruction filename on the same line (within 256 bytes, bounded cleanly on the left
+///    by `"contents of "`, `/`, `\`, whitespace, or quote/backtick).
+/// 3. Header framing after the filename: end-of-line (with optional closing quote/backtick),
+///    trailing `:`, or an optional parenthetical label `( ... )` / `( ... ):` at end-of-line.
+///
+/// Returns `Some((line_start, line_end))` in byte offsets of `text` for the next line-anchored
+/// standalone `"Contents of <file>"` instruction header at or after byte offset `from`.
+/// Strictly O(N) forward line scan (zero backward scans).
+fn find_next_standalone_contents_of_instruction_header(
+    text: &str,
+    from: usize,
+) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut line_start = if from == 0 || bytes.get(from.wrapping_sub(1)) == Some(&b'\n') {
+        from
+    } else {
+        // `from` is mid-line; a line-anchored header cannot begin until the next line.
+        let nl_rel = text[from..].find('\n')?;
+        from + nl_rel + 1
+    };
+
+    while line_start < text.len() {
+        let nl_rel = text[line_start..].find('\n');
+        let line_end = nl_rel.map_or(text.len(), |r| line_start + r);
+        let next_line_start = nl_rel.map_or(text.len(), |r| line_start + r + 1);
+
+        let line = &text[line_start..line_end];
+        let lb = line.as_bytes();
+        let mut p = 0usize;
+        while p < lb.len() && matches!(lb[p], b' ' | b'\t' | b'\r') {
+            p += 1;
+        }
+        while p < lb.len() && lb[p] == b'#' {
+            p += 1;
+        }
+        while p < lb.len() && matches!(lb[p], b' ' | b'\t' | b'\r') {
+            p += 1;
+        }
+
+        let rest = &line[p..];
+        if rest
+            .as_bytes()
+            .get(.."contents of ".len())
+            .is_some_and(|hdr| hdr.eq_ignore_ascii_case(b"contents of "))
+        {
+            // [R8-SC-M6] Consume the validated `"contents of "` prefix FIRST so bare `"Contents of "`
+            // cannot panic when trailing whitespace is trimmed, then search across the FULL header
+            // line for a recognized instruction-file basename BEFORE checking any optional trailing
+            // parenthetical label `(...)` / `(...):` so arbitrarily long nested project paths can
+            // never bypass scrubbing or residual-PII auditing.
+            let after_raw = &rest["contents of ".len()..];
+            let after_prefix =
+                after_raw.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r'));
+            if !after_prefix.is_empty() {
+                for &fname in STANDALONE_INSTRUCTION_FILENAMES {
+                    let mut search = 0usize;
+                    while let Some(rel) = find_ascii_ignore_case(&after_prefix[search..], fname) {
+                        let name_start = search + rel;
+                        let name_end = name_start + fname.len();
+                        let left_ok = name_start == 0
+                            || matches!(
+                                after_prefix.as_bytes()[name_start - 1],
+                                b'/' | b'\\' | b' ' | b'\t' | b'`' | b'\'' | b'"' | b'['
+                            );
+                        let right_boundary = after_prefix.as_bytes().get(name_end).copied();
+                        let right_ok = matches!(
+                            right_boundary,
+                            None | Some(b':' | b' ' | b'\t' | b'`' | b'\'' | b'"' | b')' | b']' | b'(')
+                        );
+                        if left_ok && right_ok {
+                            let after_name = after_prefix[name_end..]
+                                .trim_start_matches(|c: char| matches!(c, '`' | '\'' | '"' | ']'))
+                                .trim_start();
+                            let header_framed = after_name.is_empty()
+                                || after_name == ":"
+                                || (after_name.starts_with('(')
+                                    && (after_name.ends_with("):") || after_name.ends_with(')')));
+                            if header_framed {
+                                return Some((line_start, line_end));
+                            }
+                        }
+                        search = name_end;
+                    }
+                }
+            }
+        }
+
+        line_start = next_line_start;
     }
+    None
 }
 
 fn contains_instruction_injection_marker(text: &str) -> bool {
@@ -5386,25 +8778,10 @@ fn contains_instruction_injection_marker(text: &str) -> bool {
         return true;
     }
 
-    // Check `"Contents of "` followed nearby on the same line (<= 256 bytes) by known instruction files.
-    let mut offset = 0usize;
-    while let Some(rel) = find_ascii_ignore_case(&text[offset..], "contents of ") {
-        let start = offset + rel;
-        let tail = &text[start..];
-        let line_len = find_line_end(tail);
-        let line = &tail[..clamp_utf8_end(&tail[..line_len], 256)];
-        if contains_ascii_ignore_case(line, "claude.md")
-            || contains_ascii_ignore_case(line, "claude.local.md")
-            || contains_ascii_ignore_case(line, "agents.md")
-            || contains_ascii_ignore_case(line, "agents.override.md")
-            || contains_ascii_ignore_case(line, "instructions.md")
-            || contains_ascii_ignore_case(line, "gemini.md")
-            || contains_ascii_ignore_case(line, "memory.md")
-            || contains_ascii_ignore_case(line, ".cursorrules")
-        {
-            return true;
-        }
-        offset = start + "contents of ".len();
+    // Check line-anchored standalone `"Contents of <file>"` instruction headers using the exact
+    // same O(N) forward line scanner as `scrub_standalone_contents_of_instructions`.
+    if find_next_standalone_contents_of_instruction_header(text, 0).is_some() {
+        return true;
     }
 
     // Codex `<INSTRUCTIONS>` wrapper carrying personal instructions.
@@ -5439,10 +8816,93 @@ fn block_contains_personal_instructions(inner: &str) -> bool {
             && contains_ascii_ignore_case(inner, "contents of"))
 }
 
+/// Scans forward from a non-line-anchored closing tag of an instruction-carrying block
+/// (`<system-reminder>` / `<instructions>` / `<user_instructions>`) to locate its true
+/// line-anchored closing tag.
+///
+/// Ignores inline (non-line-anchored) opening tags while searching at `depth == 0` so prose like
+/// `</system-reminder> <system-reminder>` inside `CLAUDE.md` / `AGENTS.md` cannot split and leak
+/// the remainder of the instruction block, while stopping at any line-anchored opener at
+/// `depth == 0` (or at any opener once a line-anchored closing tag has been found) so separate
+/// sibling blocks are preserved.
+///
+/// Returns `(extended_block_end, scanned_until)` for strictly O(N) scanning via a monotonic
+/// `no_extend_until` watermark.
+fn extend_instruction_block_close(
+    text: &str,
+    start_cursor: usize,
+    tag_name: &str,
+) -> (Option<usize>, usize) {
+    let bytes = text.as_bytes();
+    let tag_bytes = tag_name.as_bytes();
+    let tag_len = tag_bytes.len();
+    let mut cursor = start_cursor;
+    let mut depth = 0usize;
+    let mut extended_end: Option<usize> = None;
+
+    while cursor < bytes.len() {
+        let Some(rel_lt) = bytes[cursor..].iter().position(|&b| b == b'<') else {
+            return (extended_end, bytes.len());
+        };
+        let lt = cursor + rel_lt;
+
+        // Check closing tag `</tag_name` with valid tag-name boundary.
+        if lt + 2 + tag_len <= bytes.len()
+            && bytes[lt + 1] == b'/'
+            && bytes[lt + 2..lt + 2 + tag_len].eq_ignore_ascii_case(tag_bytes)
+            && is_tag_name_boundary(bytes.get(lt + 2 + tag_len).copied())
+        {
+            let after_name = lt + 2 + tag_len;
+            let end = bytes[after_name..]
+                .iter()
+                .position(|&b| b == b'>')
+                .map_or(bytes.len(), |r| after_name + r + 1);
+            if depth > 0 {
+                depth -= 1;
+            } else if is_line_anchored_close(bytes, lt, end, tag_name) {
+                extended_end = Some(end);
+            }
+            cursor = end;
+            continue;
+        }
+
+        // Check opening tag `<tag_name` with valid tag-name boundary.
+        if lt + 1 + tag_len <= bytes.len()
+            && bytes[lt + 1..lt + 1 + tag_len].eq_ignore_ascii_case(tag_bytes)
+            && is_tag_name_boundary(bytes.get(lt + 1 + tag_len).copied())
+        {
+            let after_name = lt + 1 + tag_len;
+            let (end, self_close) =
+                if let Some(rel_gt) = bytes[after_name..].iter().position(|&b| b == b'>') {
+                    let gt = after_name + rel_gt;
+                    (gt + 1, text[after_name..gt].trim_end().ends_with('/'))
+                } else {
+                    (bytes.len(), false)
+                };
+            if depth == 0 {
+                if is_line_anchored_open(bytes, lt) || extended_end.is_some() {
+                    return (extended_end, lt);
+                }
+                // Inline non-line-anchored opener while searching for the true line-anchored
+                // closing tag: ignore it so `</tag> <tag>` prose mentions cannot split the block.
+            } else if !self_close {
+                depth += 1;
+            }
+            cursor = end;
+            continue;
+        }
+
+        cursor = lt + 1;
+    }
+
+    (extended_end, bytes.len())
+}
+
 /// Walks every `<tag_name ...>...</tag_name>` block in `text` (attribute-aware and
 /// embedded-close-tag-aware):
 /// - Drops the entire block if it carries personal `CLAUDE.md` / `AGENTS.md` / `GEMINI.md` /
-///   `MEMORY.md` instruction leaks.
+///   `MEMORY.md` instruction leaks (extending past inline `</tag> <tag>` mentions to the true
+///   line-anchored closing tag).
 /// - Otherwise strips `# userEmail` / `userEmail:` lines and redacts email addresses inside it,
 ///   dropping the block wrapper completely if nothing remains inside.
 fn scrub_tagged_blocks(
@@ -5455,6 +8915,7 @@ fn scrub_tagged_blocks(
     let mut out = String::with_capacity(text.len());
     let mut pos = 0usize;
     let mut changed = false;
+    let mut no_instruction_extend_until = 0usize;
 
     while let Some(rel_open) = find_tag_start(&text[pos..], &open_prefix) {
         let open_start = pos + rel_open;
@@ -5468,13 +8929,34 @@ fn scrub_tagged_blocks(
                 (text.len(), false)
             };
 
+        let open_span = &text[open_start..inner_start];
+        let open_attrs = &text[after_name..inner_start];
+
         if is_self_closing {
+            if block_contains_personal_instructions(open_attrs) {
+                out.push_str(&text[pos..open_start]);
+                push_unique(scrubbed, "system-reminder:instruction-file");
+                changed = true;
+                pos = inner_start;
+                continue;
+            }
+            if redact_emails_inside {
+                let (redacted_open, open_email_changed) = redact_emails(open_span);
+                if open_email_changed {
+                    out.push_str(&text[pos..open_start]);
+                    out.push_str(&redacted_open);
+                    push_unique(scrubbed, "system-reminder:email");
+                    changed = true;
+                    pos = inner_start;
+                    continue;
+                }
+            }
             out.push_str(&text[pos..inner_start]);
             pos = inner_start;
             continue;
         }
 
-        let (inner_end, block_end) =
+        let (inner_end, mut block_end) =
             match find_matching_close_tag(text, inner_start, tag_name) {
                 Some((ie, be)) => (ie, be),
                 None => (text.len(), text.len()),
@@ -5482,13 +8964,37 @@ fn scrub_tagged_blocks(
 
         let inner = &text[inner_start..inner_end];
 
-        if block_contains_personal_instructions(inner) {
+        if block_contains_personal_instructions(open_attrs)
+            || block_contains_personal_instructions(inner)
+        {
+            if inner_end < block_end
+                && !is_line_anchored_close(text.as_bytes(), inner_end, block_end, tag_name)
+                && block_end >= no_instruction_extend_until
+            {
+                let (ext, scanned_until) =
+                    extend_instruction_block_close(text, block_end, tag_name);
+                if let Some(ext_end) = ext {
+                    block_end = ext_end;
+                } else {
+                    no_instruction_extend_until = no_instruction_extend_until.max(scanned_until);
+                }
+            }
             out.push_str(&text[pos..open_start]);
             push_unique(scrubbed, "system-reminder:instruction-file");
             changed = true;
             pos = block_end;
             continue;
         }
+
+        let (cleaned_open, open_changed) = if redact_emails_inside {
+            let (no_email_open, email_changed) = redact_emails(open_span);
+            if email_changed {
+                push_unique(scrubbed, "system-reminder:email");
+            }
+            (no_email_open, email_changed)
+        } else {
+            (String::new(), false)
+        };
 
         let (mut cleaned_inner, mut inner_changed) = remove_user_email_lines(inner);
         if inner_changed {
@@ -5503,11 +9009,15 @@ fn scrub_tagged_blocks(
             }
         }
 
-        if inner_changed {
+        if inner_changed || open_changed {
             changed = true;
             out.push_str(&text[pos..open_start]);
             if !cleaned_inner.trim().is_empty() {
-                out.push_str(&text[open_start..inner_start]);
+                if open_changed {
+                    out.push_str(&cleaned_open);
+                } else {
+                    out.push_str(open_span);
+                }
                 out.push_str(&cleaned_inner);
                 if inner_end < block_end {
                     out.push_str(&text[inner_end..block_end]);
@@ -5530,11 +9040,34 @@ fn scrub_tagged_blocks(
 
 /// Single-pass helper for `scrub_codex_agents_md_blocks`: scans `<` linearly from `search_from`
 /// to find the first `<instructions` or `</instructions` tag and returns the end offset of the
-/// Codex AGENTS.md block.
-fn find_codex_agents_block_end(text: &str, search_from: usize) -> usize {
+/// Codex AGENTS.md block (extending past inline `</INSTRUCTIONS> <INSTRUCTIONS>` prose mentions
+/// to the true line-anchored closing tag in O(N) amortized time).
+fn find_codex_agents_block_end(
+    text: &str,
+    search_from: usize,
+    no_extend_until: &mut usize,
+) -> usize {
     const TAG: &[u8] = b"instructions";
     let bytes = text.as_bytes();
     let mut cursor = search_from;
+    let resolve_close = |match_res: Option<(usize, usize)>, no_ext: &mut usize| -> usize {
+        match match_res {
+            Some((ie, close_end)) => {
+                if !is_line_anchored_close(bytes, ie, close_end, "instructions")
+                    && close_end >= *no_ext
+                {
+                    let (ext, scanned_until) =
+                        extend_instruction_block_close(text, close_end, "instructions");
+                    if let Some(ext_end) = ext {
+                        return ext_end;
+                    }
+                    *no_ext = (*no_ext).max(scanned_until);
+                }
+                close_end
+            }
+            None => text.len(),
+        }
+    };
     while cursor < bytes.len() {
         let Some(rel_lt) = bytes[cursor..].iter().position(|&b| b == b'<') else {
             break;
@@ -5545,8 +9078,10 @@ fn find_codex_agents_block_end(text: &str, search_from: usize) -> usize {
             && bytes[lt + 2..lt + 2 + TAG.len()].eq_ignore_ascii_case(TAG)
             && is_tag_name_boundary(bytes.get(lt + 2 + TAG.len()).copied())
         {
-            return find_matching_close_tag(text, lt, "instructions")
-                .map_or(text.len(), |(_, close_end)| close_end);
+            return resolve_close(
+                find_matching_close_tag(text, lt, "instructions"),
+                no_extend_until,
+            );
         }
         if lt + 1 + TAG.len() <= bytes.len()
             && bytes[lt + 1..lt + 1 + TAG.len()].eq_ignore_ascii_case(TAG)
@@ -5563,8 +9098,10 @@ fn find_codex_agents_block_end(text: &str, search_from: usize) -> usize {
             return if self_close {
                 inner_start
             } else {
-                find_matching_close_tag(text, inner_start, "instructions")
-                    .map_or(text.len(), |(_, close_end)| close_end)
+                resolve_close(
+                    find_matching_close_tag(text, inner_start, "instructions"),
+                    no_extend_until,
+                )
             };
         }
         cursor = lt + 1;
@@ -5583,11 +9120,12 @@ fn scrub_codex_agents_md_blocks(text: &str, scrubbed: &mut Vec<String>) -> (Stri
         let mut out = String::new();
         let mut pos = 0usize;
         let mut pass_changed = false;
+        let mut no_extend_until = 0usize;
 
         while let Some(rel_hdr) = find_ascii_ignore_case(&text[pos..], AGENTS_HDR) {
             let hdr_start = pos + rel_hdr;
             let search_from = hdr_start + AGENTS_HDR.len();
-            let end = find_codex_agents_block_end(text, search_from);
+            let end = find_codex_agents_block_end(text, search_from, &mut no_extend_until);
 
             if !pass_changed {
                 out.reserve(text.len());
@@ -5637,9 +9175,53 @@ const STANDALONE_INSTRUCTION_SENTINEL_TAGS: &[&str] = &[
     "</user_instructions>",
 ];
 
+fn is_structural_sentinel_boundary(
+    bytes: &[u8],
+    tag_start: usize,
+    tag_end: usize,
+    is_close_tag: bool,
+) -> bool {
+    let mut p = tag_start;
+    while p > 0 && matches!(bytes[p - 1], b' ' | b'\t' | b'\r') {
+        p -= 1;
+    }
+    let left_ok =
+        p == 0 || bytes[p - 1] == b'\n' || (p == tag_start && bytes[p - 1] == b'>');
+    if !left_ok {
+        return false;
+    }
+    if is_close_tag {
+        let mut q = tag_end;
+        while q < bytes.len() && matches!(bytes[q], b' ' | b'\t' | b'\r') {
+            q += 1;
+        }
+        q == bytes.len() || bytes[q] == b'\n' || (q == tag_end && bytes[q] == b'<')
+    } else {
+        true
+    }
+}
+
+fn find_next_structural_sentinel(text: &str, from: usize, tag: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let is_close_tag = tag.starts_with("</");
+    let mut cursor = from;
+    while cursor < text.len() {
+        let rel = find_ascii_ignore_case(&text[cursor..], tag)?;
+        let abs_pos = cursor + rel;
+        let abs_end = abs_pos + tag.len();
+        if is_structural_sentinel_boundary(bytes, abs_pos, abs_end, is_close_tag) {
+            return Some(abs_pos);
+        }
+        cursor = abs_end;
+    }
+    None
+}
+
 /// Finds the earliest explicit structural boundary tag at or after `from` after a standalone
-/// `Contents of .../CLAUDE.md` (or `AGENTS.md` / `instructions.md`) header, caching each
-/// sentinel's next hit across loop iterations so repeated headers remain strictly O(N).
+/// `Contents of .../CLAUDE.md` (or `AGENTS.md` / `instructions.md`) header, requiring a true
+/// structural boundary (start of line after optional horizontal whitespace, or immediately
+/// adjacent to a closing tag `>`) and caching each sentinel's next hit so repeated headers
+/// remain strictly O(N).
 fn find_standalone_instruction_block_end_cached(
     text: &str,
     from: usize,
@@ -5651,7 +9233,7 @@ fn find_standalone_instruction_block_end_cached(
             Some(None) => None,
             Some(Some(abs_pos)) if abs_pos >= from => Some(abs_pos),
             _ => {
-                let found = find_ascii_ignore_case(&text[from..], tag).map(|rel| from + rel);
+                let found = find_next_structural_sentinel(text, from, tag);
                 cache[idx] = Some(found);
                 found
             }
@@ -5678,33 +9260,9 @@ fn scrub_standalone_contents_of_instructions(
     let mut sentinel_cache: [Option<Option<usize>>; STANDALONE_INSTRUCTION_SENTINEL_TAGS.len()] =
         [None; STANDALONE_INSTRUCTION_SENTINEL_TAGS.len()];
 
-    while let Some(rel) = find_ascii_ignore_case(&text[pos..], "contents of ") {
-        let start = pos + rel;
-        let tail = &text[start..];
-        let line_len = tail.find('\n').unwrap_or(tail.len());
-        let line_end = start + line_len;
-        let header_line = &tail[..clamp_utf8_end(&tail[..line_len], 256)];
-        let is_instruction_header = contains_ascii_ignore_case(header_line, "claude.md")
-            || contains_ascii_ignore_case(header_line, "claude.local.md")
-            || contains_ascii_ignore_case(header_line, "agents.md")
-            || contains_ascii_ignore_case(header_line, "agents.override.md")
-            || contains_ascii_ignore_case(header_line, "instructions.md")
-            || contains_ascii_ignore_case(header_line, "gemini.md")
-            || contains_ascii_ignore_case(header_line, "memory.md")
-            || contains_ascii_ignore_case(header_line, ".cursorrules");
-
-        if !is_instruction_header {
-            let advance = start + "contents of ".len();
-            out.push_str(&text[pos..advance]);
-            pos = advance;
-            continue;
-        }
-
-        // Back up to start of the current line (e.g. `"# Contents of ..."`).
-        let line_start = text[pos..start]
-            .rfind('\n')
-            .map(|i| pos + i + 1)
-            .unwrap_or(pos);
+    while let Some((line_start, line_end)) =
+        find_next_standalone_contents_of_instruction_header(text, pos)
+    {
         out.push_str(&text[pos..line_start]);
 
         // Drop all paragraphs of the instruction file through end-of-block or the next
@@ -5791,7 +9349,8 @@ fn normalize_timezone_and_local_time(text: &str, scrubbed: &mut Vec<String>) -> 
         changed = true;
     }
 
-    // 2. `The current local time is: YYYY-MM-DDTHH:MM:SS±HH:MM` -> `...Z`
+    // 2. `The current local time is: YYYY-MM-DDTHH:MM:SS±HH:MM` -> convert parsed timestamp to
+    //    its exact UTC instant (or redact cleanly if unparseable, never corrupting the instant).
     const LOCAL_TIME_PREFIX: &str = "the current local time is:";
     let mut pos = 0usize;
     let mut out2 = String::with_capacity(current.len());
@@ -5801,9 +9360,13 @@ fn normalize_timezone_and_local_time(text: &str, scrubbed: &mut Vec<String>) -> 
         let line_end = current[start..].find('\n').map_or(current.len(), |r| start + r);
         let line = &current[start..line_end];
         let b = line.as_bytes();
+        let mut ts_start = LOCAL_TIME_PREFIX.len();
+        while ts_start < b.len() && matches!(b[ts_start], b' ' | b'\t') {
+            ts_start += 1;
+        }
         // Look for `±HH:MM` offset at end of ISO-8601 timestamp (optionally followed by `.`).
         let mut replaced_line: Option<String> = None;
-        for idx in 0..b.len().saturating_sub(5) {
+        for idx in ts_start..b.len().saturating_sub(5) {
             if matches!(b[idx], b'+' | b'-')
                 && b[idx + 1].is_ascii_digit()
                 && b[idx + 2].is_ascii_digit()
@@ -5811,10 +9374,49 @@ fn normalize_timezone_and_local_time(text: &str, scrubbed: &mut Vec<String>) -> 
                 && b[idx + 4].is_ascii_digit()
                 && b[idx + 5].is_ascii_digit()
             {
+                let offset_end = idx + 6;
+                // Identify the timestamp span ending at `offset_end`: try from `ts_start`,
+                // then from the start of the contiguous token (with optional preceding `YYYY-MM-DD `).
+                let parse_rfc3339_from = |cand_start: usize| -> Option<(usize, String)> {
+                    if cand_start >= idx {
+                        return None;
+                    }
+                    let cand = line.get(cand_start..offset_end)?;
+                    let dt = chrono::DateTime::parse_from_rfc3339(cand).ok()?;
+                    let utc = dt
+                        .with_timezone(&chrono::Utc)
+                        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+                    Some((cand_start, utc))
+                };
+                let mut parsed_span = parse_rfc3339_from(ts_start);
+
+                let mut tok_start = idx;
+                while tok_start > ts_start && !b[tok_start - 1].is_ascii_whitespace() {
+                    tok_start -= 1;
+                }
+                if parsed_span.is_none() {
+                    parsed_span = parse_rfc3339_from(tok_start);
+                }
+                if parsed_span.is_none() && tok_start > ts_start + 1 {
+                    let mut date_end = tok_start;
+                    while date_end > ts_start && b[date_end - 1].is_ascii_whitespace() {
+                        date_end -= 1;
+                    }
+                    let mut date_start = date_end;
+                    while date_start > ts_start && !b[date_start - 1].is_ascii_whitespace() {
+                        date_start -= 1;
+                    }
+                    parsed_span = parse_rfc3339_from(date_start);
+                }
+
+                let (rep_start, replacement) = match parsed_span {
+                    Some((s, utc)) => (s, utc),
+                    None => (tok_start, "[redacted-local-time]".to_string()),
+                };
                 let mut s = String::with_capacity(line.len());
-                s.push_str(&line[..idx]);
-                s.push('Z');
-                s.push_str(&line[idx + 6..]);
+                s.push_str(&line[..rep_start]);
+                s.push_str(&replacement);
+                s.push_str(&line[offset_end..]);
                 replaced_line = Some(s);
                 break;
             }
@@ -5891,19 +9493,19 @@ fn collapse_excess_blank_lines(text: &str) -> String {
     out.trim().to_string()
 }
 
-fn is_home_path_boundary_at(bytes: &[u8], after: usize) -> bool {
-    match bytes.get(after).copied() {
-        None => true,
-        Some(b'.') => {
-            // Treat sentence-ending `.` (e.g. `/Users/alice.`) as a boundary unless immediately
-            // followed by a username continuation character (`[A-Za-z0-9_-]`, e.g. `/Users/alice.smith`).
-            !matches!(
-                bytes.get(after + 1).copied(),
-                Some(c) if c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
-            )
-        }
-        Some(c) => !(c.is_ascii_alphanumeric() || c == b'_' || c == b'-'),
+fn is_home_path_boundary_at_str(text: &str, after: usize) -> bool {
+    let Some(next_ch) = text[after..].chars().next() else {
+        return true;
+    };
+    if next_ch == '.' {
+        // Treat sentence-ending `.` (e.g. `/Users/alice.`) as a boundary unless immediately
+        // followed by a username continuation character (e.g. `/Users/alice.smith` or `/Users/alice.é`).
+        return !text[after + 1..]
+            .chars()
+            .next()
+            .is_some_and(|c| c != '.' && is_path_username_char(c));
     }
+    !is_path_username_char(next_ch)
 }
 
 /// Returns `true` ONLY when `tail` starts with a system temp directory path
@@ -6003,30 +9605,27 @@ fn is_slug_home_pattern(pattern: &str) -> bool {
         && !pattern.contains('%')
 }
 
-fn is_home_path_boundary_for_pattern(bytes: &[u8], after: usize, is_slug: bool) -> bool {
-    if is_slug && bytes.get(after) == Some(&b'-') {
+fn is_home_path_boundary_for_pattern(text: &str, after: usize, is_slug: bool) -> bool {
+    if is_slug && text.as_bytes().get(after) == Some(&b'-') {
         return true;
     }
-    is_home_path_boundary_at(bytes, after)
+    is_home_path_boundary_at_str(text, after)
 }
 
 fn contains_personal_home_path(text: &str, home_prefix: &str) -> bool {
     if home_prefix.is_empty() {
         return false;
     }
-    let bytes = text.as_bytes();
     for (variant, _) in home_prefix_variants(home_prefix, SANITIZED_WORKSPACE_PREFIX) {
         let is_slug = is_slug_home_pattern(&variant);
         let mut offset = 0usize;
-        while let Some((rel_start, rel_end)) = find_pattern_ignore_case(&text[offset..], &variant) {
+        while let Some((_rel_start, rel_end)) = find_pattern_ignore_case(&text[offset..], &variant)
+        {
             let after = offset + rel_end;
-            if is_home_path_boundary_for_pattern(bytes, after, is_slug) {
+            if is_home_path_boundary_for_pattern(text, after, is_slug) {
                 return true;
             }
-            offset = (offset + rel_start + 1).max(after);
-            while offset < text.len() && !text.is_char_boundary(offset) {
-                offset += 1;
-            }
+            offset = after;
         }
     }
     false
@@ -6041,7 +9640,6 @@ fn replace_personal_home_path_single(
         return (text.to_string(), false);
     }
     let is_slug = is_slug_home_pattern(pattern);
-    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut pos = 0usize;
     let mut search = 0usize;
@@ -6050,7 +9648,7 @@ fn replace_personal_home_path_single(
     while let Some((rel_start, rel_end)) = find_pattern_ignore_case(&text[search..], pattern) {
         let start = search + rel_start;
         let after = search + rel_end;
-        if is_home_path_boundary_for_pattern(bytes, after, is_slug) {
+        if is_home_path_boundary_for_pattern(text, after, is_slug) {
             out.push_str(&text[pos..start]);
             out.push_str(replacement);
             pos = after;
@@ -6086,8 +9684,28 @@ fn replace_personal_home_path(text: &str, home_prefix: &str, replacement: &str) 
     (current, any_changed)
 }
 
-fn is_path_username_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+const MAX_GENERIC_HOME_USERNAME_BYTES: usize = 128;
+
+fn is_path_username_char(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+    } else {
+        !c.is_whitespace()
+            && !c.is_control()
+            && !matches!(
+                c,
+                '\u{00A0}'
+                    | '\u{2018}'..='\u{201F}'
+                    | '\u{2026}'
+                    | '\u{3000}'..='\u{303F}'
+                    | '\u{FF01}'..='\u{FF0F}'
+                    | '\u{FF1A}'..='\u{FF20}'
+                    | '\u{FF3B}'..='\u{FF40}'
+                    | '\u{FF5B}'..='\u{FF65}'
+                    | '«'
+                    | '»'
+            )
+    }
 }
 
 fn is_generic_home_exempt_user(user: &str) -> bool {
@@ -6136,17 +9754,24 @@ fn find_next_generic_home_span_for_prefix(
         let user_start = start + prefix.len();
         if leading_ok && user_start < bytes.len() {
             let mut user_end = user_start;
-            while user_end < bytes.len() && is_path_username_byte(bytes[user_end]) {
-                user_end += 1;
+            for (rel_idx, ch) in text[user_start..].char_indices() {
+                if !is_path_username_char(ch) {
+                    break;
+                }
+                let next_end = user_start + rel_idx + ch.len_utf8();
+                if next_end - user_start > MAX_GENERIC_HOME_USERNAME_BYTES {
+                    break;
+                }
+                user_end = next_end;
             }
-            // Trim trailing sentence period if not followed by username char.
+            // Trim trailing sentence period if not followed by a username char.
             while user_end > user_start && bytes[user_end - 1] == b'.' {
                 user_end -= 1;
             }
             let user = &text[user_start..user_end];
             if !user.is_empty()
                 && !is_generic_home_exempt_user(user)
-                && is_home_path_boundary_at(bytes, user_end)
+                && is_home_path_boundary_at_str(text, user_end)
             {
                 return Some((start, user_end));
             }
@@ -6287,32 +9912,59 @@ fn find_next_macos_slug_span_for_prefix(
 ) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut search = start_from;
+    // Cache `(run_end, run_last_tc0)` per contiguous `[A-Za-z0-9_-]+` run so repeated
+    // non-matching prefixes (e.g. `"-var-folders-".repeat(50_000)`) scan strictly in O(N).
+    let mut cached_run_end = 0usize;
+    let mut cached_run_last_tc0: Option<usize> = None;
+
     while let Some(rel) = find_ascii_ignore_case(&text[search..], prefix) {
         let start = search + rel;
         let after_pfx = start + prefix.len();
-        let mut end = after_pfx;
-        while end < bytes.len()
-            && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_'))
-        {
-            end += 1;
+        if after_pfx > cached_run_end {
+            let mut end = after_pfx;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_'))
+            {
+                end += 1;
+            }
+            let mut last_tc0: Option<usize> = None;
+            if end >= after_pfx + 3 {
+                let mut k = end - 3;
+                loop {
+                    if bytes[k] == b'-'
+                        && bytes[k + 2] == b'-'
+                        && matches!(bytes[k + 1], b't' | b'T' | b'c' | b'C' | b'0')
+                    {
+                        last_tc0 = Some(k);
+                        break;
+                    }
+                    if k == after_pfx {
+                        break;
+                    }
+                    k -= 1;
+                }
+            }
+            cached_run_end = end;
+            cached_run_last_tc0 = last_tc0;
         }
+
+        let end = cached_run_end;
         let slug = &text[after_pfx..end];
-        let mut slug_parts = slug.split('-');
-        let sp1 = slug_parts.next().unwrap_or("");
-        let sp2 = slug_parts.next().unwrap_or("");
-        let sp3 = slug_parts.next().unwrap_or("");
-        let structured_slug = sp1.len() == 2
-            && sp1.bytes().all(|b| b.is_ascii_alphanumeric())
-            && sp2.len() >= 8
-            && sp2.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            && sp3.len() == 1
-            && sp3.as_bytes()[0].is_ascii_alphanumeric();
-        if slug.len() >= 13
-            && (structured_slug
-                || contains_ascii_ignore_case(slug, "-t-")
-                || contains_ascii_ignore_case(slug, "-c-")
-                || contains_ascii_ignore_case(slug, "-0-"))
-        {
+        let structured_slug = {
+            let mut slug_parts = slug.split('-');
+            let sp1 = slug_parts.next().unwrap_or("");
+            sp1.len() == 2
+                && sp1.bytes().all(|b| b.is_ascii_alphanumeric())
+                && slug_parts.next().is_some_and(|sp2| {
+                    sp2.len() >= 8
+                        && sp2.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                })
+                && slug_parts.next().is_some_and(|sp3| {
+                    sp3.len() == 1 && sp3.as_bytes()[0].is_ascii_alphanumeric()
+                })
+        };
+        let has_tc0 = cached_run_last_tc0.is_some_and(|k| k >= after_pfx);
+        if slug.len() >= 13 && (structured_slug || has_tc0) {
             return Some((start, end));
         }
         search = after_pfx;
@@ -6417,19 +10069,51 @@ fn count_following_token_chars(bytes: &[u8], start: usize, pred: fn(u8) -> bool)
 fn has_prefixed_secret(text: &str, prefix: &str, min_tail_len: usize) -> bool {
     let bytes = text.as_bytes();
     let mut off = 0usize;
+    let mut cached_run_end = 0usize;
     while let Some(rel) = text[off..].find(prefix) {
         let start = off + rel;
         let tail_start = start + prefix.len();
         if is_token_left_boundary(bytes, start) {
-            let tail_len = count_following_token_chars(bytes, tail_start, is_secret_token_char);
-            if tail_len >= min_tail_len {
-                let tail = &text[tail_start..tail_start + tail_len];
-                if !tail.to_ascii_lowercase().contains("redacted")
-                    && !tail.chars().all(|c| c == 'x' || c == 'X' || c == '*')
-                {
-                    return true;
-                }
+            if tail_start > cached_run_end {
+                cached_run_end = tail_start
+                    + count_following_token_chars(bytes, tail_start, is_secret_token_char);
             }
+            let tail_len = cached_run_end - tail_start;
+            if tail_len < min_tail_len {
+                off = cached_run_end;
+                continue;
+            }
+            // Bound this candidate's segment at the next left-bounded `prefix` in the same
+            // contiguous token run so every byte is scanned at most O(1) times (strictly O(N))
+            // and a real key preceding `-<prefix>redacted` is never masked by a later placeholder.
+            let mut seg_end = cached_run_end;
+            let mut search = tail_start;
+            while let Some(next_rel) = text[search..cached_run_end].find(prefix) {
+                let next_pos = search + next_rel;
+                if is_token_left_boundary(bytes, next_pos) {
+                    seg_end = next_pos;
+                    break;
+                }
+                search = next_pos + prefix.len();
+            }
+            let seg = &text[tail_start..seg_end];
+            if seg.len() < min_tail_len {
+                off = seg_end;
+                continue;
+            }
+            // Only treat `"redacted"` as a placeholder marker when it appears near the start of
+            // the candidate tail (within the first 28 ASCII bytes) so appending `-redacted` or
+            // `-sk-ant-redacted` after a real secret never masks it.
+            let redacted_window = &seg[..seg.len().min(28)];
+            if let Some(r) = find_ascii_ignore_case(redacted_window, "redacted") {
+                off = tail_start + r + "redacted".len();
+                continue;
+            }
+            if seg.bytes().all(|b| matches!(b, b'x' | b'X' | b'*')) {
+                off = seg_end;
+                continue;
+            }
+            return true;
         }
         off = tail_start;
     }
@@ -6560,8 +10244,16 @@ pub fn detect_embedded_secrets(text: &str) -> Vec<&'static str> {
                     }
                 }
             }
+            // Advance past the entire b64url segment (and past `.` if present so an `"eyJ"`
+            // immediately after `.` is still tested as a fresh segment 1) for strict O(N) runtime.
+            off = if bytes.get(dot1) == Some(&b'.') {
+                dot1 + 1
+            } else {
+                dot1
+            };
+        } else {
+            off = start + 3;
         }
-        off = start + 3;
     }
 
     // 11. Inline `Bearer <token>` / `Basic <base64>` credentials in text
@@ -6678,18 +10370,374 @@ pub fn detect_embedded_secrets(text: &str) -> Vec<&'static str> {
     hits
 }
 
-fn is_email_local_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+/// RFC 5321 §4.1.2 / RFC 5322 §3.2.3 `atext` plus RFC 6531 §3.3 `UTF8-non-ascii`
+/// (accepting non-ASCII Unicode letters, digits, and combining marks while excluding Unicode
+/// control characters, whitespace, and BOM, `[R9-SC-M2]`).
+fn is_email_atext_char(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '/'
+                    | '=' | '?' | '^' | '_' | '`' | '{' | '|' | '}' | '~'
+            )
+    } else {
+        is_idna_non_ascii_label_char(c)
+    }
 }
 
-fn is_email_domain_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
+/// Validates the inner bytes of an RFC 5321 §4.1.2 `Quoted-string` (`DQUOTE *QcontentSMTP DQUOTE`,
+/// allowing zero-length quoted content `""@example.com` and RFC 6531 non-control UTF-8 within
+/// the RFC 5321 §4.5.3.1.1 64-octet total local-part wire limit including surrounding quotes,
+/// `[R8-SC-M7 / R9-SC-M2 / R10-SC-L1]`).
+fn is_valid_rfc5321_quoted_local_inner(inner: &str) -> bool {
+    let bytes = inner.as_bytes();
+    if bytes.len() + 2 > 64 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            // `quoted-pairSMTP = %d92 %d32-126` (plus non-control UTF-8 under RFC 6531).
+            if i + 1 >= bytes.len() {
+                return false;
+            }
+            let next = bytes[i + 1];
+            if next < 0x20 || next == 0x7f {
+                return false;
+            }
+            if next >= 0x80 {
+                let Some(ch) = inner[i + 1..].chars().next() else {
+                    return false;
+                };
+                if ch.is_control() {
+                    return false;
+                }
+                i += 1 + ch.len_utf8();
+            } else {
+                i += 2;
+            }
+        } else if b == b'"' {
+            return false;
+        } else if (0x20..=0x7e).contains(&b) {
+            // `qtextSMTP = %d32-33 / %d35-91 / %d93-126`
+            i += 1;
+        } else if b >= 0x80 {
+            let Some(ch) = inner[i..].chars().next() else {
+                return false;
+            };
+            if ch.is_control() {
+                return false;
+            }
+            i += ch.len_utf8();
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
-/// Finds all byte spans `[start, end)` matching an email address (`local@domain.tld`) in `text`.
+/// Complete sorted inclusive code-point ranges for Unicode General Categories `Mn`
+/// (Nonspacing_Mark) and `Mc` (Spacing_Mark) per Unicode 17.0 / RFC 5892 §2.1 (`LetterDigits`),
+/// used for IDNA2008 U-label scanning and TLD validation (`[R10-SC-M6]`).
+const UNICODE_COMBINING_MARK_RANGES: &[(u32, u32)] = &[
+    (0x0300, 0x036F), (0x0483, 0x0487), (0x0591, 0x05BD), (0x05BF, 0x05BF),
+    (0x05C1, 0x05C2), (0x05C4, 0x05C5), (0x05C7, 0x05C7), (0x0610, 0x061A),
+    (0x064B, 0x065F), (0x0670, 0x0670), (0x06D6, 0x06DC), (0x06DF, 0x06E4),
+    (0x06E7, 0x06E8), (0x06EA, 0x06ED), (0x0711, 0x0711), (0x0730, 0x074A),
+    (0x07A6, 0x07B0), (0x07EB, 0x07F3), (0x07FD, 0x07FD), (0x0816, 0x0819),
+    (0x081B, 0x0823), (0x0825, 0x0827), (0x0829, 0x082D), (0x0859, 0x085B),
+    (0x0897, 0x089F), (0x08CA, 0x08E1), (0x08E3, 0x0903), (0x093A, 0x093C),
+    (0x093E, 0x094F), (0x0951, 0x0957), (0x0962, 0x0963), (0x0981, 0x0983),
+    (0x09BC, 0x09BC), (0x09BE, 0x09C4), (0x09C7, 0x09C8), (0x09CB, 0x09CD),
+    (0x09D7, 0x09D7), (0x09E2, 0x09E3), (0x09FE, 0x09FE), (0x0A01, 0x0A03),
+    (0x0A3C, 0x0A3C), (0x0A3E, 0x0A42), (0x0A47, 0x0A48), (0x0A4B, 0x0A4D),
+    (0x0A51, 0x0A51), (0x0A70, 0x0A71), (0x0A75, 0x0A75), (0x0A81, 0x0A83),
+    (0x0ABC, 0x0ABC), (0x0ABE, 0x0AC5), (0x0AC7, 0x0AC9), (0x0ACB, 0x0ACD),
+    (0x0AE2, 0x0AE3), (0x0AFA, 0x0AFF), (0x0B01, 0x0B03), (0x0B3C, 0x0B3C),
+    (0x0B3E, 0x0B44), (0x0B47, 0x0B48), (0x0B4B, 0x0B4D), (0x0B55, 0x0B57),
+    (0x0B62, 0x0B63), (0x0B82, 0x0B82), (0x0BBE, 0x0BC2), (0x0BC6, 0x0BC8),
+    (0x0BCA, 0x0BCD), (0x0BD7, 0x0BD7), (0x0C00, 0x0C04), (0x0C3C, 0x0C3C),
+    (0x0C3E, 0x0C44), (0x0C46, 0x0C48), (0x0C4A, 0x0C4D), (0x0C55, 0x0C56),
+    (0x0C62, 0x0C63), (0x0C81, 0x0C83), (0x0CBC, 0x0CBC), (0x0CBE, 0x0CC4),
+    (0x0CC6, 0x0CC8), (0x0CCA, 0x0CCD), (0x0CD5, 0x0CD6), (0x0CE2, 0x0CE3),
+    (0x0CF3, 0x0CF3), (0x0D00, 0x0D03), (0x0D3B, 0x0D3C), (0x0D3E, 0x0D44),
+    (0x0D46, 0x0D48), (0x0D4A, 0x0D4D), (0x0D57, 0x0D57), (0x0D62, 0x0D63),
+    (0x0D81, 0x0D83), (0x0DCA, 0x0DCA), (0x0DCF, 0x0DD4), (0x0DD6, 0x0DD6),
+    (0x0DD8, 0x0DDF), (0x0DF2, 0x0DF3), (0x0E31, 0x0E31), (0x0E34, 0x0E3A),
+    (0x0E47, 0x0E4E), (0x0EB1, 0x0EB1), (0x0EB4, 0x0EBC), (0x0EC8, 0x0ECE),
+    (0x0F18, 0x0F19), (0x0F35, 0x0F35), (0x0F37, 0x0F37), (0x0F39, 0x0F39),
+    (0x0F3E, 0x0F3F), (0x0F71, 0x0F84), (0x0F86, 0x0F87), (0x0F8D, 0x0F97),
+    (0x0F99, 0x0FBC), (0x0FC6, 0x0FC6), (0x102B, 0x103E), (0x1056, 0x1059),
+    (0x105E, 0x1060), (0x1062, 0x1064), (0x1067, 0x106D), (0x1071, 0x1074),
+    (0x1082, 0x108D), (0x108F, 0x108F), (0x109A, 0x109D), (0x135D, 0x135F),
+    (0x1712, 0x1715), (0x1732, 0x1734), (0x1752, 0x1753), (0x1772, 0x1773),
+    (0x17B4, 0x17D3), (0x17DD, 0x17DD), (0x180B, 0x180D), (0x180F, 0x180F),
+    (0x1885, 0x1886), (0x18A9, 0x18A9), (0x1920, 0x192B), (0x1930, 0x193B),
+    (0x1A17, 0x1A1B), (0x1A55, 0x1A5E), (0x1A60, 0x1A7C), (0x1A7F, 0x1A7F),
+    (0x1AB0, 0x1ABD), (0x1ABF, 0x1ADD), (0x1AE0, 0x1AEB), (0x1B00, 0x1B04),
+    (0x1B34, 0x1B44), (0x1B6B, 0x1B73), (0x1B80, 0x1B82), (0x1BA1, 0x1BAD),
+    (0x1BE6, 0x1BF3), (0x1C24, 0x1C37), (0x1CD0, 0x1CD2), (0x1CD4, 0x1CE8),
+    (0x1CED, 0x1CED), (0x1CF4, 0x1CF4), (0x1CF7, 0x1CF9), (0x1DC0, 0x1DFF),
+    (0x20D0, 0x20DC), (0x20E1, 0x20E1), (0x20E5, 0x20F0), (0x2CEF, 0x2CF1),
+    (0x2D7F, 0x2D7F), (0x2DE0, 0x2DFF), (0x302A, 0x302F), (0x3099, 0x309A),
+    (0xA66F, 0xA66F), (0xA674, 0xA67D), (0xA69E, 0xA69F), (0xA6F0, 0xA6F1),
+    (0xA802, 0xA802), (0xA806, 0xA806), (0xA80B, 0xA80B), (0xA823, 0xA827),
+    (0xA82C, 0xA82C), (0xA880, 0xA881), (0xA8B4, 0xA8C5), (0xA8E0, 0xA8F1),
+    (0xA8FF, 0xA8FF), (0xA926, 0xA92D), (0xA947, 0xA953), (0xA980, 0xA983),
+    (0xA9B3, 0xA9C0), (0xA9E5, 0xA9E5), (0xAA29, 0xAA36), (0xAA43, 0xAA43),
+    (0xAA4C, 0xAA4D), (0xAA7B, 0xAA7D), (0xAAB0, 0xAAB0), (0xAAB2, 0xAAB4),
+    (0xAAB7, 0xAAB8), (0xAABE, 0xAABF), (0xAAC1, 0xAAC1), (0xAAEB, 0xAAEF),
+    (0xAAF5, 0xAAF6), (0xABE3, 0xABEA), (0xABEC, 0xABED), (0xFB1E, 0xFB1E),
+    (0xFE00, 0xFE0F), (0xFE20, 0xFE2F), (0x101FD, 0x101FD), (0x102E0, 0x102E0),
+    (0x10376, 0x1037A), (0x10A01, 0x10A03), (0x10A05, 0x10A06), (0x10A0C, 0x10A0F),
+    (0x10A38, 0x10A3A), (0x10A3F, 0x10A3F), (0x10AE5, 0x10AE6), (0x10D24, 0x10D27),
+    (0x10D69, 0x10D6D), (0x10EAB, 0x10EAC), (0x10EFA, 0x10EFF), (0x10F46, 0x10F50),
+    (0x10F82, 0x10F85), (0x11000, 0x11002), (0x11038, 0x11046), (0x11070, 0x11070),
+    (0x11073, 0x11074), (0x1107F, 0x11082), (0x110B0, 0x110BA), (0x110C2, 0x110C2),
+    (0x11100, 0x11102), (0x11127, 0x11134), (0x11145, 0x11146), (0x11173, 0x11173),
+    (0x11180, 0x11182), (0x111B3, 0x111C0), (0x111C9, 0x111CC), (0x111CE, 0x111CF),
+    (0x1122C, 0x11237), (0x1123E, 0x1123E), (0x11241, 0x11241), (0x112DF, 0x112EA),
+    (0x11300, 0x11303), (0x1133B, 0x1133C), (0x1133E, 0x11344), (0x11347, 0x11348),
+    (0x1134B, 0x1134D), (0x11357, 0x11357), (0x11362, 0x11363), (0x11366, 0x1136C),
+    (0x11370, 0x11374), (0x113B8, 0x113C0), (0x113C2, 0x113C2), (0x113C5, 0x113C5),
+    (0x113C7, 0x113CA), (0x113CC, 0x113D0), (0x113D2, 0x113D2), (0x113E1, 0x113E2),
+    (0x11435, 0x11446), (0x1145E, 0x1145E), (0x114B0, 0x114C3), (0x115AF, 0x115B5),
+    (0x115B8, 0x115C0), (0x115DC, 0x115DD), (0x11630, 0x11640), (0x116AB, 0x116B7),
+    (0x1171D, 0x1172B), (0x1182C, 0x1183A), (0x11930, 0x11935), (0x11937, 0x11938),
+    (0x1193B, 0x1193E), (0x11940, 0x11940), (0x11942, 0x11943), (0x119D1, 0x119D7),
+    (0x119DA, 0x119E0), (0x119E4, 0x119E4), (0x11A01, 0x11A0A), (0x11A33, 0x11A39),
+    (0x11A3B, 0x11A3E), (0x11A47, 0x11A47), (0x11A51, 0x11A5B), (0x11A8A, 0x11A99),
+    (0x11B60, 0x11B67), (0x11C2F, 0x11C36), (0x11C38, 0x11C3F), (0x11C92, 0x11CA7),
+    (0x11CA9, 0x11CB6), (0x11D31, 0x11D36), (0x11D3A, 0x11D3A), (0x11D3C, 0x11D3D),
+    (0x11D3F, 0x11D45), (0x11D47, 0x11D47), (0x11D8A, 0x11D8E), (0x11D90, 0x11D91),
+    (0x11D93, 0x11D97), (0x11EF3, 0x11EF6), (0x11F00, 0x11F01), (0x11F03, 0x11F03),
+    (0x11F34, 0x11F3A), (0x11F3E, 0x11F42), (0x11F5A, 0x11F5A), (0x13440, 0x13440),
+    (0x13447, 0x13455), (0x1611E, 0x1612F), (0x16AF0, 0x16AF4), (0x16B30, 0x16B36),
+    (0x16F4F, 0x16F4F), (0x16F51, 0x16F87), (0x16F8F, 0x16F92), (0x16FE4, 0x16FE4),
+    (0x16FF0, 0x16FF1), (0x1BC9D, 0x1BC9E), (0x1CF00, 0x1CF2D), (0x1CF30, 0x1CF46),
+    (0x1D165, 0x1D169), (0x1D16D, 0x1D172), (0x1D17B, 0x1D182), (0x1D185, 0x1D18B),
+    (0x1D1AA, 0x1D1AD), (0x1D242, 0x1D244), (0x1DA00, 0x1DA36), (0x1DA3B, 0x1DA6C),
+    (0x1DA75, 0x1DA75), (0x1DA84, 0x1DA84), (0x1DA9B, 0x1DA9F), (0x1DAA1, 0x1DAAF),
+    (0x1E000, 0x1E006), (0x1E008, 0x1E018), (0x1E01B, 0x1E021), (0x1E023, 0x1E024),
+    (0x1E026, 0x1E02A), (0x1E08F, 0x1E08F), (0x1E130, 0x1E136), (0x1E2AE, 0x1E2AE),
+    (0x1E2EC, 0x1E2EF), (0x1E4EC, 0x1E4EF), (0x1E5EE, 0x1E5EF), (0x1E6E3, 0x1E6E3),
+    (0x1E6E6, 0x1E6E6), (0x1E6EE, 0x1E6EF), (0x1E6F5, 0x1E6F5), (0x1E8D0, 0x1E8D6),
+    (0x1E944, 0x1E94A), (0xE0100, 0xE01EF),
+];
+
+fn is_unicode_combining_mark(c: char) -> bool {
+    let cp = c as u32;
+    if cp < 0x0300 {
+        return false;
+    }
+    UNICODE_COMBINING_MARK_RANGES
+        .binary_search_by(|&(start, end)| {
+            if cp < start {
+                std::cmp::Ordering::Greater
+            } else if cp > end {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// RFC 5892 §2.1 / §2.6 / §2.7 IDNA2008 non-ASCII domain label character:
+/// Unicode LetterDigits (`{Ll, Lu, Lo, Nd, Lm, Mn, Mc}` — including Indic viramas such as
+/// Devanagari `U+094D`), CONTEXTJ join controls (`U+200C` ZWNJ, `U+200D` ZWJ), and CONTEXTO
+/// characters (`U+00B7`, `U+0375`, `U+05F3`, `U+05F4`, `U+30FB`), excluding prose punctuation,
+/// whitespace, and control characters (`[R10-SC-M6]`).
+fn is_idna_non_ascii_label_char(c: char) -> bool {
+    !c.is_ascii()
+        && (c.is_alphanumeric()
+            || is_unicode_combining_mark(c)
+            || matches!(
+                c,
+                '\u{00B7}'
+                    | '\u{0375}'
+                    | '\u{05F3}'
+                    | '\u{05F4}'
+                    | '\u{200C}'
+                    | '\u{200D}'
+                    | '\u{30FB}'
+            ))
+}
+
+fn is_email_domain_label_char(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_alphanumeric() || c == '-'
+    } else {
+        is_idna_non_ascii_label_char(c)
+    }
+}
+
+fn is_email_domain_char(c: char) -> bool {
+    c == '.' || is_email_domain_label_char(c)
+}
+
+fn is_valid_email_tld(tld: &str) -> bool {
+    let bytes = tld.as_bytes();
+    if tld.is_ascii() {
+        let ascii_alpha_tld =
+            (2..=24).contains(&bytes.len()) && bytes.iter().all(|b| b.is_ascii_alphabetic());
+        // RFC 5890 / RFC 1035 IDNA A-label TLD: `xn--` followed by 1..=59 LDH chars (total <= 63),
+        // starting and ending with ASCII alphanumeric.
+        let idna_alabel_tld = (5..=63).contains(&bytes.len())
+            && bytes[..4].eq_ignore_ascii_case(b"xn--")
+            && bytes[4].is_ascii_alphanumeric()
+            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            && bytes[4..]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-');
+        ascii_alpha_tld || idna_alabel_tld
+    } else {
+        // RFC 6531 / RFC 5892 IDNA U-label TLD (e.g. `.рф`, `.中国`, `.भारत`, `.संस्थान`, `.இந்தியா`):
+        // 2..=63 codepoints, valid IDNA label characters (including combining marks like virama),
+        // cannot begin with a combining mark (RFC 5891 §4.2.3.2) or hyphen, cannot end with a
+        // hyphen, and must contain at least one alphabetic character (`[R10-SC-M6]`).
+        let char_len = tld.chars().count();
+        let Some(first) = tld.chars().next() else {
+            return false;
+        };
+        (2..=63).contains(&char_len)
+            && !is_unicode_combining_mark(first)
+            && !tld.starts_with('-')
+            && !tld.ends_with('-')
+            && tld.chars().any(char::is_alphabetic)
+            && tld.chars().all(is_email_domain_label_char)
+    }
+}
+
+fn is_valid_email_domain(domain: &str) -> bool {
+    if domain.is_empty() || domain.chars().count() > 253 {
+        return false;
+    }
+    let Some(last_dot) = domain.rfind('.') else {
+        return false;
+    };
+    let tld = &domain[last_dot + 1..];
+    let host = &domain[..last_dot];
+    if host.is_empty() || !is_valid_email_tld(tld) {
+        return false;
+    }
+    for label in host.split('.') {
+        let len = label.chars().count();
+        let Some(first) = label.chars().next() else {
+            return false;
+        };
+        if len == 0
+            || len > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || is_unicode_combining_mark(first)
+            || !label.chars().any(char::is_alphanumeric)
+            || !label.chars().all(is_email_domain_label_char)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Scans left from `@` (at byte index `at_idx`) for an RFC 5321 §4.1.2 quoted local-part
+/// (`"..."@`, including empty quoted `""@` and punctuation-only quoted mailboxes, `[R9-SC-M2]`),
+/// enforcing the RFC 5321 §4.5.3.1.1 64-octet total local-part wire limit (`at_idx - pos <= 64`,
+/// including surrounding quotes, `[R10-SC-L1]`), returning the byte offset of the opening `"`
+/// when a valid quoted mailbox local-part is found.
+fn scan_quoted_email_local_start(text: &str, at_idx: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if at_idx < 2 || bytes[at_idx - 1] != b'"' {
+        return None;
+    }
+    let close_quote = at_idx - 1;
+    let mut close_bs = 0usize;
+    let mut k = close_quote;
+    while k > 0 && bytes[k - 1] == b'\\' {
+        close_bs += 1;
+        k -= 1;
+    }
+    if close_bs % 2 != 0 {
+        return None;
+    }
+    let min_start = at_idx.saturating_sub(64);
+    let mut pos = close_quote;
+    while pos > min_start {
+        pos -= 1;
+        let b = bytes[pos];
+        if b < 0x20 || b == 0x7f {
+            return None;
+        }
+        if b == b'"' {
+            let mut open_bs = 0usize;
+            let mut j = pos;
+            while j > 0 && bytes[j - 1] == b'\\' {
+                open_bs += 1;
+                j -= 1;
+            }
+            if open_bs % 2 == 0 {
+                if at_idx - pos > 64 {
+                    return None;
+                }
+                if pos > 0
+                    && text[..pos]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '"')
+                {
+                    return None;
+                }
+                let inner = &text[pos + 1..close_quote];
+                if !is_valid_rfc5321_quoted_local_inner(inner) {
+                    return None;
+                }
+                return Some(pos);
+            }
+        }
+    }
+    None
+}
+
+/// RFC 5321 §4.1.3 / §4.5.3.1.2 bounded bracketed mailbox address literal scanner:
+/// accepts `[a.b.c.d]` (strict `Ipv4Addr`) and `[IPv6:<addr>]` (ASCII case-insensitive `ipv6:`
+/// prefix + strict `Ipv6Addr`) up to the 255-octet domain-literal wire limit (`[R11-SC-M8]`).
+fn is_valid_email_address_literal_inner(inner: &str) -> bool {
+    if inner.len() >= 5 && inner.as_bytes()[..5].eq_ignore_ascii_case(b"ipv6:") {
+        std::net::Ipv6Addr::from_str(&inner[5..]).is_ok()
+    } else {
+        std::net::Ipv4Addr::from_str(inner).is_ok()
+    }
+}
+
+fn scan_email_address_literal_end(text: &str, domain_start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(domain_start) != Some(&b'[') {
+        return None;
+    }
+    let max_end = domain_start.saturating_add(255).min(bytes.len());
+    let mut pos = domain_start + 1;
+    while pos < max_end {
+        let b = bytes[pos];
+        if b == b']' {
+            let inner = &text[domain_start + 1..pos];
+            return is_valid_email_address_literal_inner(inner).then_some(pos + 1);
+        }
+        if !b.is_ascii_graphic() || b == b'[' {
+            return None;
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// Finds all byte spans `[start, end)` matching an email address (`local@domain.tld`, including
+/// RFC 5321 §4.1.2 `Dot-string` / `Quoted-string` local parts, RFC 5321 §4.1.3 bracketed IPv4/IPv6
+/// address literals, and internationalized UTF-8 Unicode domain labels) in `text`.
 fn find_email_spans(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
-    let mut spans = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
 
     while i < bytes.len() {
@@ -6698,49 +10746,98 @@ fn find_email_spans(text: &str) -> Vec<(usize, usize)> {
             continue;
         }
 
-        // Scan left for local-part.
-        let mut start = i;
-        while start > 0 && is_email_local_byte(bytes[start - 1]) {
-            start -= 1;
-        }
-        // Trim leading dots/punctuation.
-        while start < i && bytes[start] == b'.' {
-            start += 1;
-        }
-        let local_len = i - start;
-        if local_len == 0 || local_len > 64 || bytes[i - 1] == b'.' {
-            i += 1;
-            continue;
-        }
-
-        // Scan right for domain.
-        let mut end = i + 1;
-        while end < bytes.len() && is_email_domain_byte(bytes[end]) {
-            end += 1;
-        }
-        // Trim trailing dots/hyphens (e.g. sentence-ending period `alice@example.com.`).
-        while end > i + 1 && matches!(bytes[end - 1], b'.' | b'-') {
-            end -= 1;
-        }
-
-        let domain = &bytes[i + 1..end];
-        if domain.len() < 4 || domain[0] == b'.' || domain[0] == b'-' {
-            i += 1;
-            continue;
-        }
-        if let Some(last_dot) = domain.iter().rposition(|&b| b == b'.') {
-            let tld = &domain[last_dot + 1..];
-            let host = &domain[..last_dot];
-            let valid_tld = (2..=24).contains(&tld.len())
-                && tld.iter().all(|b| b.is_ascii_alphabetic());
-            let valid_host = !host.is_empty()
-                && !host.windows(2).any(|w| w == b"..")
-                && host.iter().any(|b| b.is_ascii_alphanumeric());
-            if valid_tld && valid_host {
-                spans.push((start, end));
-                i = end;
+        // Scan left for either RFC 5321 §4.1.2 quoted local-part (`"..."@`) or unquoted
+        // `Dot-string` (`Atom *("." Atom)` where `Atom = 1*atext`).
+        let start = if let Some(quoted_start) = scan_quoted_email_local_start(text, i) {
+            quoted_start
+        } else {
+            let mut unquoted_start = i;
+            let mut prev_was_dot = false;
+            for (idx, ch) in text[..i].char_indices().rev() {
+                if ch == '.' {
+                    if prev_was_dot || unquoted_start == i {
+                        break;
+                    }
+                    prev_was_dot = true;
+                    unquoted_start = idx;
+                } else if is_email_atext_char(ch) {
+                    prev_was_dot = false;
+                    unquoted_start = idx;
+                } else {
+                    break;
+                }
+            }
+            // Trim leading dots.
+            while unquoted_start < i && bytes[unquoted_start] == b'.' {
+                unquoted_start += 1;
+            }
+            let mut local = &text[unquoted_start..i];
+            let mut local_octets = local.len();
+            // Enforce the RFC 5321 §4.5.3.1.1 / RFC 6531 §3.3 64-octet local-part limit.
+            // If an `atext` or prose delimiter pulled in a long URL/query/sentence prefix
+            // exceeding 64 octets, recover the rightmost valid Dot-string after a separator so
+            // long request targets or CJK prose carrying an email still match (`[R9-SC-M2]`).
+            if local_octets > 64 {
+                if let Some(rel_sep) = local.rfind(['/', '?', '=', '&', '：', '、', '。', '（', '「', '“']) {
+                    let sep_len = local[rel_sep..]
+                        .chars()
+                        .next()
+                        .map_or(1, char::len_utf8);
+                    let mut clamped_start = unquoted_start + rel_sep + sep_len;
+                    while clamped_start < i && bytes[clamped_start] == b'.' {
+                        clamped_start += 1;
+                    }
+                    let clamped = &text[clamped_start..i];
+                    let clamped_octets = clamped.len();
+                    if clamped_octets > 0 && clamped_octets <= 64 && !clamped.ends_with('.') {
+                        unquoted_start = clamped_start;
+                        local = clamped;
+                        local_octets = clamped_octets;
+                    }
+                }
+            }
+            if local_octets == 0 || local_octets > 64 || local.ends_with('.') {
+                i += 1;
                 continue;
             }
+            unquoted_start
+        };
+
+        // Scan right for either a bounded RFC 5321 §4.1.3 bracketed IPv4/IPv6 address literal
+        // (`[a.b.c.d]` / `[IPv6:<addr>]`, max 255 bytes) or a DNS/IDNA domain on UTF-8 boundaries.
+        let domain_end = if bytes.get(i + 1) == Some(&b'[') {
+            scan_email_address_literal_end(text, i + 1)
+        } else {
+            let mut end = i + 1;
+            for (rel_idx, ch) in text[i + 1..].char_indices() {
+                if is_email_domain_char(ch) {
+                    end = i + 1 + rel_idx + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            // Trim trailing dots only (e.g. sentence-ending period `alice@example.com.`),
+            // NEVER trailing hyphens (so malformed labels like `example.xn--` do not shrink to `.xn`).
+            while end > i + 1 && bytes[end - 1] == b'.' {
+                end -= 1;
+            }
+
+            let domain = &text[i + 1..end];
+            is_valid_email_domain(domain).then_some(end)
+        };
+
+        if let Some(end) = domain_end {
+            if let Some(last) = spans.last_mut() {
+                if start <= last.1 {
+                    last.1 = last.1.max(end);
+                } else {
+                    spans.push((start, end));
+                }
+            } else {
+                spans.push((start, end));
+            }
+            i = end;
+            continue;
         }
         i += 1;
     }
@@ -6765,6 +10862,10 @@ fn redact_emails(text: &str) -> (String, bool) {
     let mut out = String::with_capacity(text.len());
     let mut pos = 0usize;
     for (start, end) in spans {
+        if start < pos {
+            pos = pos.max(end);
+            continue;
+        }
         out.push_str(&text[pos..start]);
         out.push_str("[redacted-email]");
         pos = end;
@@ -6786,6 +10887,10 @@ fn contains_email_in_tagged_block(text: &str, tag_name: &str) -> bool {
             } else {
                 (text.len(), false)
             };
+        // Always inspect opening-tag attributes (including self-closing tags).
+        if contains_email_address(&text[open_start..inner_start]) {
+            return true;
+        }
         if is_self_closing {
             pos = inner_start;
             continue;
@@ -7000,7 +11105,9 @@ mod tests {
         assert!(!root_path.exists(), "sandbox root must be deleted on drop");
         let _ = fs::remove_dir_all(&mock_claude);
 
-        // Also test macOS Keychain fallback mode (no `.credentials.json` file).
+        // Also test fallback mode when `.credentials.json` is absent:
+        // macOS Keychain fallback only applies on macOS when `ANTHROPIC_API_KEY` is unset;
+        // otherwise `claude_home` is isolated inside the workspace.
         let mock_keychain_dir = make_mock_dir("mock-claude-keychain");
         fs::write(mock_keychain_dir.join("CLAUDE.md"), "personal").unwrap();
         let kc_root;
@@ -7008,8 +11115,12 @@ mod tests {
             let ws = CleanWorkspace::prepare_claude(Some(&mock_keychain_dir))
                 .expect("prepare_claude keychain mode");
             kc_root = ws.root().to_path_buf();
-            assert!(!ws.is_claude_isolated());
-            assert_eq!(ws.claude_home(), Some(mock_keychain_dir.as_path()));
+            if cfg!(target_os = "macos") && !env_var_non_empty("ANTHROPIC_API_KEY") {
+                assert!(!ws.is_claude_isolated());
+                assert_eq!(ws.claude_home(), Some(mock_keychain_dir.as_path()));
+            } else {
+                assert!(ws.is_claude_isolated());
+            }
             assert!(list_entries(ws.workdir()).is_empty());
         }
         assert!(!kc_root.exists());
@@ -7309,7 +11420,8 @@ mod tests {
             Some("claude-opus-4-6"),
             Some("What is 2+2?"),
             &[],
-        );
+        )
+        .expect("build_claude_command");
         let cstd = claude_cmd.as_std();
         assert_eq!(cstd.get_program(), "claude");
         assert_eq!(cstd.get_current_dir(), Some(claude_ws.workdir()));
@@ -7349,7 +11461,8 @@ mod tests {
             Some("gpt-6.2-astra"),
             Some("Hello"),
             &[],
-        );
+        )
+        .expect("build_codex_command");
         let xstd = codex_cmd.as_std();
         assert_eq!(xstd.get_program(), "codex");
         assert_eq!(xstd.get_current_dir(), Some(codex_ws.workdir()));
@@ -7445,7 +11558,7 @@ mod tests {
         let agy_ws = CleanWorkspace::prepare_agy().expect("prepare_agy");
         let proxy_url = "http://127.0.0.1:18999";
         let ca_bundle_path = agy_ws.cert_dir().expect("cert_dir").join("ca-bundle.pem");
-        let extra_args = vec!["--verbose".to_string(), "--max-turns=3".to_string()];
+        let extra_args = vec!["--effort=high".to_string(), "--output-format=json".to_string()];
 
         let agy_cmd = build_agy_command(
             &agy_ws,
@@ -7454,7 +11567,8 @@ mod tests {
             Some("gemini-3.1-pro"),
             Some("What is 2+2?"),
             &extra_args,
-        );
+        )
+        .expect("build_agy_command");
         let astd = agy_cmd.as_std();
         assert_eq!(astd.get_program(), "agy");
         assert_eq!(astd.get_current_dir(), Some(agy_ws.workdir()));
@@ -7470,8 +11584,8 @@ mod tests {
                 "--sandbox".to_string(),
                 "--model=gemini-3.1-pro".to_string(),
                 "-p=What is 2+2?".to_string(),
-                "--verbose".to_string(),
-                "--max-turns=3".to_string(),
+                "--effort=high".to_string(),
+                "--output-format=json".to_string(),
             ]
         );
 
@@ -7525,7 +11639,8 @@ mod tests {
 
         // Verify optional model / prompt / extra_args omission (default `allow_tools=false` includes `--sandbox`).
         let minimal_cmd =
-            build_agy_command(&agy_ws, proxy_url, &ca_bundle_path, None, None, &[]);
+            build_agy_command(&agy_ws, proxy_url, &ca_bundle_path, None, None, &[])
+                .expect("minimal agy cmd");
         let minimal_args: Vec<String> = minimal_cmd
             .as_std()
             .get_args()
@@ -7547,7 +11662,8 @@ mod tests {
             None,
             &[],
             true,
-        );
+        )
+        .expect("tools agy cmd");
         let tools_args: Vec<String> = tools_cmd
             .as_std()
             .get_args()
@@ -8129,7 +12245,11 @@ mod tests {
 
         // 2. Claude command inserts `--` before prompt, uses `--model=<m>`, strips proxy/TLS/git/XDG.
         let mock_claude = make_mock_dir("h2-h7-claude");
-        fs::write(mock_claude.join(".credentials.json"), "{}").unwrap();
+        fs::write(
+            mock_claude.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"test-oauth-access-token"}}"#,
+        )
+        .unwrap();
         let claude_ws = CleanWorkspace::prepare_claude(Some(&mock_claude)).unwrap();
         let claude_cmd = build_claude_command(
             &claude_ws,
@@ -8137,7 +12257,8 @@ mod tests {
             Some("claude-opus-4-6"),
             Some("--dangerously-skip-permissions"),
             &[],
-        );
+        )
+        .expect("build_claude_command");
         let cstd = claude_cmd.as_std();
         let cargs: Vec<String> = cstd
             .get_args()
@@ -8208,7 +12329,8 @@ mod tests {
             Some("gpt-6.2-astra"),
             Some("-c evil=true"),
             &[],
-        );
+        )
+        .expect("build_codex_command");
         let xstd = codex_cmd.as_std();
         let xargs: Vec<String> = xstd
             .get_args()
@@ -8247,7 +12369,8 @@ mod tests {
         // 4. Agy command env-clears git/Google/Gemini/CloudCode/TLS override vars and isolates XDG_*.
         let agy_ws = CleanWorkspace::prepare_agy().unwrap();
         let ca = agy_ws.cert_dir().unwrap().join("ca-bundle.pem");
-        let agy_cmd = build_agy_command(&agy_ws, "http://127.0.0.1:18999", &ca, None, None, &[]);
+        let agy_cmd = build_agy_command(&agy_ws, "http://127.0.0.1:18999", &ca, None, None, &[])
+            .expect("build_agy_command");
         let astd = agy_cmd.as_std();
         for absent in [
             "GIT_DIR",
@@ -8487,7 +12610,11 @@ mod tests {
         assert!(hints.contains(&"jwt.user@example.org".to_string()));
         assert!(hints.contains(&"acct-uuid-999999".to_string()));
 
-        fs::write(mock_dir.join(".credentials.json"), r#"{"claudeAiOauth":{}}"#).unwrap();
+        fs::write(
+            mock_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"test-oauth-access-token"}}"#,
+        )
+        .unwrap();
         let ws = CleanWorkspace::prepare_claude(Some(&mock_dir)).expect("prepare_claude");
         let sanitized_claude_json =
             fs::read_to_string(ws.claude_home().unwrap().join(".claude.json")).unwrap();
@@ -8691,24 +12818,73 @@ mod tests {
 
     #[test]
     fn test_m15_validate_extra_args_provider_hardening() {
-        // Allowed benign flags remain permitted across all 3 providers.
-        let allowed = [
-            "--output-format",
-            "--output-format=json",
-            "--verbose",
-            "--color",
-            "--color=never",
+        // Allowed verified benign flags remain permitted per provider.
+        let codex_allowed: Vec<String> = [
             "--json",
+            "--color",
+            "never",
+            "--color=always",
+            "--model",
+            "gpt-5.4",
+            "-m",
+            "gpt-5.4",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--strict-config",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        assert!(
+            validate_extra_args("codex", &codex_allowed).is_ok(),
+            "benign allowlisted flags must remain allowed for codex"
+        );
+        assert!(
+            validate_extra_args("codex", &["--no-alt-screen".to_string()]).is_err(),
+            "TUI-only --no-alt-screen must be rejected for codex exec"
+        );
+
+        let claude_allowed: Vec<String> = [
+            "--verbose",
+            "--output-format",
+            "json",
+            "--output-format=stream-json",
             "--max-turns",
+            "3",
             "--max-turns=3",
-        ];
-        for provider in ["codex", "claude", "agy"] {
-            let args: Vec<String> = allowed.iter().map(|s| (*s).to_string()).collect();
-            assert!(
-                validate_extra_args(provider, &args).is_ok(),
-                "benign flags must remain allowed for {provider}"
-            );
-        }
+            "--effort",
+            "high",
+            "--debug=api,hooks",
+            "--no-chrome",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        assert!(
+            validate_extra_args("claude", &claude_allowed).is_ok(),
+            "benign allowlisted flags must remain allowed for claude"
+        );
+
+        let agy_allowed: Vec<String> = [
+            "--output-format",
+            "json",
+            "--output-format=json",
+            "-input-format=text",
+            "--model",
+            "gemini-3",
+            "-effort",
+            "high",
+            "--print-timeout=60s",
+            "--disable-slash-commands",
+            "-disable-slash-commands=true",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        assert!(
+            validate_extra_args("agy", &agy_allowed).is_ok(),
+            "benign allowlisted flags must remain allowed for agy"
+        );
 
         // Codex forbidden flags (short, long, and `=...` forms).
         for bad in [
@@ -9126,7 +13302,6 @@ mod tests {
 
         // 5. Newly added Antigravity (`agy`) flags, subcommands, and bare positional rejection.
         for bad_flag in [
-            "disable-slash-commands",
             "prompt-interactive",
             "i",
             "agent",
@@ -9148,6 +13323,23 @@ mod tests {
                 );
             }
         }
+        // `disable-slash-commands` on `agy` forbids `=false`/`=0`/non-true overrides while
+        // still permitting bare `--disable-slash-commands` / `=true`.
+        for bad_dsc in [
+            "-disable-slash-commands=false",
+            "--disable-slash-commands=false",
+            "-disable-slash-commands=0",
+            "--disable-slash-commands=0",
+            "-disable-slash-commands=f",
+            "--disable-slash-commands=x",
+        ] {
+            assert!(
+                validate_extra_args("agy", &[bad_dsc.to_string()]).is_err(),
+                "agy MUST reject {bad_dsc:?}"
+            );
+        }
+        assert!(validate_extra_args("agy", &["--disable-slash-commands".into()]).is_ok());
+        assert!(validate_extra_args("agy", &["-disable-slash-commands".into()]).is_ok());
         for bad_sub in [
             "plugins",
             "mic-serve",
@@ -9176,9 +13368,11 @@ mod tests {
             )
             .is_err()
         );
-        // Legitimate value immediately following a known value-taking flag IS allowed.
+        // Legitimate value immediately following a verified allowlisted value-taking flag IS allowed;
+        // unallowlisted `--color` is rejected.
         assert!(validate_extra_args("agy", &["--output-format".into(), "json".into()]).is_ok());
-        assert!(validate_extra_args("agy", &["--color".into(), "never".into()]).is_ok());
+        assert!(validate_extra_args("agy", &["--effort".into(), "high".into()]).is_ok());
+        assert!(validate_extra_args("agy", &["--color".into(), "never".into()]).is_err());
     }
 
     #[test]
@@ -9562,8 +13756,8 @@ mod tests {
             "replace_macos_temp_hashes took {macos_ms}ms (expected < 250ms, O(N))"
         );
 
-        // 3. `scrub_standalone_contents_of_instructions` on 5,000 repeated headers + sentinels.
-        let inst_input = "Contents of CLAUDE.md\n<user_query>".repeat(5_000);
+        // 3. `scrub_standalone_contents_of_instructions` on 5,000 repeated line-anchored headers + sentinels.
+        let inst_input = "Contents of CLAUDE.md\n<user_query>\n".repeat(5_000);
         let mut scrubbed = Vec::new();
         let t2 = Instant::now();
         let (inst_out, inst_changed) =
@@ -9575,6 +13769,3530 @@ mod tests {
         assert!(
             inst_ms < 250,
             "scrub_standalone_contents_of_instructions took {inst_ms}ms (expected < 250ms, O(N))"
+        );
+    }
+
+    #[test]
+    fn test_r3_h3_redact_emails_coalesces_overlapping_spans_without_panic() {
+        // 1. Overlapping email chains MUST coalesce cleanly and never panic on slice indices.
+        for (input, expected) in [
+            ("a@bb.cc@dd.ee", "[redacted-email]"),
+            ("prefix a@bb.cc@dd.ee suffix", "prefix [redacted-email] suffix"),
+            ("a@b.cd@e.fg@h.ij", "[redacted-email]"),
+            ("a@bb.cc_x@yy.zz", "[redacted-email]"),
+            ("a@bb.cc+d@ee.ff", "[redacted-email]"),
+            // `!` is RFC 5321 `atext` (`[R8-SC-M7]`), so `a@bb.cc!d@ee.ff` overlaps and coalesces,
+            // while `,` is not `atext` and keeps the two addresses separate.
+            ("a@bb.cc!d@ee.ff", "[redacted-email]"),
+            ("a@bb.cc,d@ee.ff", "[redacted-email],[redacted-email]"),
+        ] {
+            let (redacted, changed) = redact_emails(input);
+            assert!(changed, "expected redaction for {input:?}");
+            assert_eq!(redacted, expected, "unexpected redaction for {input:?}");
+        }
+
+        // 2. Full PiiGuard Scrub roundtrip with overlapping email chain inside `<system-reminder>`
+        //    and metadata must not panic and must redact completely.
+        let guard = PiiGuard::new(PiiMode::Scrub);
+        let body = serde_json::to_vec(&json!({
+            "metadata": { "user_id": "a@bb.cc@dd.ee" },
+            "messages": [{
+                "role": "user",
+                "content": "<system-reminder>Contact a@bb.cc@dd.ee now</system-reminder>\nHello"
+            }]
+        }))
+        .unwrap();
+        let (out_bytes, _, report) = guard
+            .sanitize_request_body(&body, None)
+            .expect("overlapping email chain must scrub cleanly without panic");
+        assert!(report.remaining_warnings.is_empty(), "got: {:?}", report.remaining_warnings);
+        let out_str = String::from_utf8(out_bytes).unwrap();
+        assert!(!out_str.contains("a@bb.cc"), "leaked: {out_str}");
+        assert!(!out_str.contains("dd.ee"), "leaked: {out_str}");
+        assert!(out_str.contains("Hello"));
+    }
+
+    #[test]
+    fn test_r3_h4_claude_variadic_tools_order_and_extra_args_positional_hardening() {
+        // 1. `build_claude_command` / `build_claude_command_with_options(..., false)` emits
+        //    `--tools ""` BEFORE `--no-session-persistence`, `--disable-slash-commands`, and
+        //    `--strict-mcp-config` so Commander.js always closes variadic `--tools <tools...>`
+        //    before `extra_args` even when `model` is `None`.
+        let mock_claude = make_mock_dir("r3-h4-claude");
+        fs::write(mock_claude.join(".credentials.json"), "{}").unwrap();
+        let ws = CleanWorkspace::prepare_claude(Some(&mock_claude)).unwrap();
+        let cmd = build_claude_command(
+            &ws,
+            "http://127.0.0.1:8443",
+            None,
+            Some("hello"),
+            &["--verbose".to_string()],
+        )
+        .expect("build_claude_command");
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let tools_idx = args
+            .iter()
+            .position(|a| a == "--tools")
+            .expect("--tools must be emitted when allow_tools=false");
+        assert_eq!(args.get(tools_idx + 1).map(String::as_str), Some(""));
+        let nsp_idx = args
+            .iter()
+            .position(|a| a == "--no-session-persistence")
+            .expect("--no-session-persistence must be emitted");
+        let dsc_idx = args
+            .iter()
+            .position(|a| a == "--disable-slash-commands")
+            .expect("--disable-slash-commands must be emitted");
+        let smc_idx = args
+            .iter()
+            .position(|a| a == "--strict-mcp-config")
+            .expect("--strict-mcp-config must be emitted");
+        let verbose_idx = args
+            .iter()
+            .position(|a| a == "--verbose")
+            .expect("extra_arg --verbose must be emitted");
+        assert!(
+            tools_idx + 1 < nsp_idx && nsp_idx < dsc_idx && dsc_idx < smc_idx && smc_idx < verbose_idx,
+            "variadic --tools \"\" must precede fixed boolean flags and extra_args: {args:?}"
+        );
+        drop(ws);
+        let _ = fs::remove_dir_all(&mock_claude);
+
+        // 2. `validate_extra_args("claude", ...)` rejects `accept-program`, `auto-mode`, and any
+        //    bare positional token not immediately following an allowlisted value-taking flag.
+        for bad_args in [
+            vec!["accept-program"],
+            vec!["auto-mode"],
+            vec!["--effort", "accept-program"],
+            vec!["--effort", "auto-mode"],
+            vec!["default"],
+            vec!["Bash"],
+            vec!["Bash,Edit,Read"],
+            vec!["-"],
+            vec!["--verbose", "default"],
+            vec!["--verbose", "Bash"],
+            vec!["--effort=high", "default"],
+            vec!["--effort", "high", "Bash"],
+            vec!["-d", "api", "Bash"],
+            vec!["--debug", "hooks"],
+            vec!["-d", "api"],
+            vec!["--color", "never"],
+            vec!["--EFFORT", "Bash"],
+            vec!["-D", "Bash"],
+        ] {
+            let owned: Vec<String> = bad_args.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                validate_extra_args("claude", &owned).is_err(),
+                "claude MUST reject {owned:?}"
+            );
+        }
+
+        // 3. Legitimate value-taking Claude flags followed by a single value (and `--debug=<filter>`
+        //    strictly in `=` form) remain allowed.
+        for good_args in [
+            vec!["--effort", "high"],
+            vec!["--max-turns", "4"],
+            vec!["--max-budget-usd", "2.50"],
+            vec!["--output-format", "json"],
+            vec!["--input-format", "text"],
+            vec!["--fallback-model", "sonnet"],
+            vec!["--debug=hooks"],
+            vec!["--thinking", "enabled"],
+            vec!["--thinking-display", "summarized"],
+            vec!["--verbose", "--effort", "medium", "--output-format=stream-json"],
+        ] {
+            let owned: Vec<String> = good_args.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                validate_extra_args("claude", &owned).is_ok(),
+                "claude should allow benign flag sequence {owned:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_r3_h5_line_anchored_close_rejects_trailing_prose_and_non_tag_lt() {
+        // 1. Direct unit checks on `is_line_anchored_close`.
+        for (sample, expected) in [
+            ("</user_rules>", true),
+            ("  \t</user_rules>  \t\n", true),
+            ("</user_rules>\r\n", true),
+            ("</user_rules><user_information>", true),
+            ("</user_rules>   </outer>", true),
+            ("</user_rules> SECRET", false),
+            ("</user_rules>\tSECRET\n", false),
+            ("</user_rules> < 5\n", false),
+            ("</user_rules><", false),
+            ("</user_rules><123>", false),
+        ] {
+            let lt = sample.find("</user_rules>").unwrap();
+            let end = lt + "</user_rules>".len();
+            assert_eq!(
+                is_line_anchored_close(sample.as_bytes(), lt, end, "user_rules"),
+                expected,
+                "is_line_anchored_close mismatch for {sample:?}"
+            );
+        }
+
+        // 2. End-to-end Scrub mode must not split on `</user_rules> SECRET` or `</user_rules> < 5`.
+        let guard = PiiGuard::new(PiiMode::Scrub);
+        for payload in [
+            "<user_rules>\n</user_rules> SECRET_PROSE_AFTER_SPACE\n</user_rules>\nKeep benign.",
+            "<user_rules>\n</user_rules> < 5 SECRET_AFTER_LT\n</user_rules>\nKeep benign.",
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "messages": [{ "role": "user", "content": payload }]
+            }))
+            .unwrap();
+            let (out_bytes, _, report) = guard
+                .sanitize_request_body(&body, None)
+                .expect("prose-following closing tag must extend and scrub cleanly");
+            assert!(report.remaining_warnings.is_empty());
+            let out_str = String::from_utf8(out_bytes).unwrap();
+            assert!(!out_str.contains("SECRET_"), "leaked in {out_str:?}");
+            assert!(!out_str.contains("user_rules"), "tag leaked in {out_str:?}");
+            assert!(out_str.contains("Keep benign."), "got: {out_str:?}");
+        }
+    }
+
+    #[test]
+    fn test_r3_h6_orphan_close_tags_fail_closed_and_unmatched_close_extends() {
+        let guard_scrub = PiiGuard::new(PiiMode::Scrub);
+        let guard_block = PiiGuard::new(PiiMode::Block);
+
+        // 1. Standalone orphaned closing tags MUST NEVER be silently deleted; Scrub and Block
+        //    modes must BOTH fail closed so truncated private content cannot leak!
+        for orphan in [
+            "TRUNCATED_SECRET_RULE\n</user_rules>",
+            "TRUNCATED_USER_INFO\n</user_information>",
+            "TRUNCATED_SKILL_PATH\n</skills>",
+            "TRUNCATED_ARTIFACT_DIR\n</artifacts>",
+            "<user_rules>\nClean\n</user_rules>\n</user_rules>",
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "messages": [{ "role": "user", "content": orphan }]
+            }))
+            .unwrap();
+            if orphan.starts_with("<user_rules>") {
+                // `<user_rules>\nClean\n</user_rules>\n</user_rules>` has NO intervening opener,
+                // so the unmatched second `</user_rules>` extends cleanly through the final close.
+                let (out_bytes, _, rep) = guard_scrub
+                    .sanitize_request_body(&body, None)
+                    .expect("unmatched close after line-anchored close should extend cleanly");
+                assert!(rep.remaining_warnings.is_empty());
+                assert!(!String::from_utf8(out_bytes).unwrap().contains("user_rules"));
+            } else {
+                assert!(
+                    guard_scrub.sanitize_request_body(&body, None).is_err(),
+                    "orphan closing tag {orphan:?} MUST fail closed in Scrub mode"
+                );
+                assert!(
+                    guard_block.sanitize_request_body(&body, None).is_err(),
+                    "orphan closing tag {orphan:?} MUST fail closed in Block mode"
+                );
+            }
+        }
+
+        // 2. `<user_rules>\n</user_rules>\nSECRET </user_rules>` (line-anchored close followed by
+        //    non-line-anchored unmatched close with no intervening opener) MUST extend through the
+        //    final `</user_rules>` and scrub `SECRET` completely without leaving an orphan.
+        let sample = "<user_rules>\n</user_rules>\nSECRET_AFTER_EMBEDDED </user_rules>\nKeep me.";
+        let body = serde_json::to_vec(&json!({
+            "messages": [{ "role": "user", "content": sample }]
+        }))
+        .unwrap();
+        let (out_bytes, _, rep) = guard_scrub
+            .sanitize_request_body(&body, None)
+            .expect("unmatched non-anchored close after line-anchored close must extend cleanly");
+        assert!(rep.remaining_warnings.is_empty());
+        let out_str = String::from_utf8(out_bytes).unwrap();
+        assert!(!out_str.contains("SECRET_AFTER_EMBEDDED"), "leaked: {out_str}");
+        assert!(!out_str.contains("user_rules"), "orphan tag left: {out_str}");
+        assert!(out_str.contains("Keep me."), "got: {out_str}");
+    }
+
+    /// Helper: builds a valid RFC 1952 gzip member with optional `FEXTRA`, `FNAME`, and `FCOMMENT`.
+    fn gzip_compress_with_metadata(
+        data: &[u8],
+        fextra: Option<&[u8]>,
+        fname: Option<&[u8]>,
+        fcomment: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut flg = 0u8;
+        if fextra.is_some() {
+            flg |= 0x04;
+        }
+        if fname.is_some() {
+            flg |= 0x08;
+        }
+        if fcomment.is_some() {
+            flg |= 0x10;
+        }
+        let mut out = Vec::with_capacity(data.len() + 64);
+        out.extend_from_slice(&[0x1f, 0x8b, 0x08, flg, 0, 0, 0, 0, 0x00, 0xff]);
+        if let Some(ex) = fextra {
+            out.extend_from_slice(&(ex.len() as u16).to_le_bytes());
+            out.extend_from_slice(ex);
+        }
+        if let Some(name) = fname {
+            out.extend_from_slice(name);
+            out.push(0);
+        }
+        if let Some(comment) = fcomment {
+            out.extend_from_slice(comment);
+            out.push(0);
+        }
+        let chunks: Vec<&[u8]> = if data.is_empty() {
+            vec![&[]]
+        } else {
+            data.chunks(65535).collect()
+        };
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let bfinal: u8 = if idx + 1 == chunks.len() { 1 } else { 0 };
+            out.push(bfinal);
+            let len = chunk.len() as u16;
+            let nlen = !len;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+        let crc = crc32_ieee(data);
+        let isize_val = data.len() as u32;
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&isize_val.to_le_bytes());
+        out
+    }
+
+    /// Helper: builds an RFC 8878 §3.1.2 Zstd skippable frame with magic `0x184D2A50 | (nibble & 0x0f)`.
+    fn zstd_skippable_frame(nibble: u8, payload: &[u8]) -> Vec<u8> {
+        let magic: u32 = 0x184d_2a50 | u32::from(nibble & 0x0f);
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&magic.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn test_r3_h7_compressed_wrapper_metadata_gzip_and_zstd_skippable_frames() {
+        let guard_scrub = PiiGuard::new(PiiMode::Scrub)
+            .with_home_dir_prefix(Some("/Users/alice".to_string()))
+            .with_forbidden_literals(vec!["canary-r3h7".to_string()]);
+        let guard_block = PiiGuard::new(PiiMode::Block)
+            .with_home_dir_prefix(Some("/Users/alice".to_string()))
+            .with_forbidden_literals(vec!["canary-r3h7".to_string()]);
+
+        let clean_json = serde_json::to_vec(&json!({
+            "model": "claude-opus-4-6",
+            "messages": [{ "role": "user", "content": "Hello world" }]
+        }))
+        .unwrap();
+
+        // 1. Clean gzip and clean zstd (including RLE & checksummed frames) extract ZERO metadata.
+        let clean_gz = gzip_compress_stored(&clean_json);
+        assert!(extract_compressed_wrapper_metadata(&clean_gz).unwrap().is_empty());
+        let clean_zstd = zstd::encode_all(clean_json.as_slice(), 3).unwrap();
+        assert!(extract_compressed_wrapper_metadata(&clean_zstd).unwrap().is_empty());
+        let rle_zstd = zstd::encode_all(vec![b'A'; 4096].as_slice(), 3).unwrap();
+        assert!(extract_compressed_wrapper_metadata(&rle_zstd).unwrap().is_empty());
+        let checksum_zstd = {
+            let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+            enc.include_checksum(true).unwrap();
+            enc.write_all(&clean_json).unwrap();
+            enc.finish().unwrap()
+        };
+        assert!(extract_compressed_wrapper_metadata(&checksum_zstd).unwrap().is_empty());
+
+        // 2. Gzip with FEXTRA / FNAME / FCOMMENT (including in member 2 of multi-member gzip):
+        //    - Block mode MUST fail closed (even for benign metadata AND PII metadata).
+        //    - Scrub mode MUST NOT return raw `body.to_vec()`; strips metadata completely,
+        //      returns `encoding = None`, and records `"compressed_wrapper_metadata"`.
+        let gz_fname = gzip_compress_with_metadata(
+            &clean_json,
+            None,
+            Some(b"/Users/alice/secret-canary-r3h7.json"),
+            None,
+        );
+        let gz_fcomment = gzip_compress_with_metadata(
+            &clean_json,
+            None,
+            None,
+            Some(b"sk-ant-api03-ABCDEFGHIJKLMNOP"),
+        );
+        let gz_fextra = gzip_compress_with_metadata(&clean_json, Some(b"alice@example.com"), None, None);
+        let gz_benign_meta = gzip_compress_with_metadata(&clean_json, None, Some(b"request.json"), None);
+        let mut gz_multimember = gzip_compress_stored(&clean_json[..10]);
+        gz_multimember.extend_from_slice(&gzip_compress_with_metadata(
+            &clean_json[10..],
+            None,
+            Some(b"member2-canary-r3h7"),
+            None,
+        ));
+
+        for gz_case in [&gz_fname, &gz_fcomment, &gz_fextra, &gz_benign_meta, &gz_multimember] {
+            assert!(
+                !extract_compressed_wrapper_metadata(gz_case).unwrap().is_empty(),
+                "expected gzip wrapper metadata extraction"
+            );
+            assert!(
+                guard_block.sanitize_request_body(gz_case, Some("gzip")).is_err(),
+                "Block mode MUST refuse gzip with wrapper metadata"
+            );
+            let (out_bytes, out_enc, report) = guard_scrub
+                .sanitize_request_body(gz_case, Some("gzip"))
+                .expect("Scrub mode must strip gzip wrapper metadata cleanly");
+            assert_eq!(out_enc, None, "scrubbed gzip with metadata must return None encoding");
+            assert!(
+                report
+                    .scrubbed_fields
+                    .contains(&"compressed_wrapper_metadata".to_string()),
+                "scrubbed_fields must record compressed_wrapper_metadata: {:?}",
+                report.scrubbed_fields
+            );
+            assert_ne!(out_bytes.as_slice(), gz_case.as_slice());
+            let out_str = String::from_utf8(out_bytes).unwrap();
+            assert!(!out_str.contains("canary-r3h7"));
+            assert!(!out_str.contains("alice"));
+            assert!(!out_str.contains("sk-ant-"));
+            assert!(out_str.contains("Hello world"));
+        }
+
+        // 3. Zstd with RFC 8878 skippable frames (BEFORE, BETWEEN, AFTER standard zstd frames),
+        //    both declared `Content-Encoding: zstd` AND magic-sniffed (`None` / `identity`)!
+        let mut zstd_skip_before = zstd_skippable_frame(0x0, b"canary-r3h7 /Users/alice");
+        zstd_skip_before.extend_from_slice(&clean_zstd);
+
+        let mut zstd_skip_after = clean_zstd.clone();
+        zstd_skip_after.extend_from_slice(&zstd_skippable_frame(0x0f, b"sk-ant-api03-ZYXWVUTSRQPONMLK"));
+
+        let mut zstd_skip_between = zstd::encode_all(&clean_json[..12], 3).unwrap();
+        zstd_skip_between.extend_from_slice(&zstd_skippable_frame(0x07, b"alice@example.com"));
+        zstd_skip_between.extend_from_slice(&zstd::encode_all(&clean_json[12..], 3).unwrap());
+
+        for zcase in [&zstd_skip_before, &zstd_skip_after, &zstd_skip_between] {
+            assert!(!extract_compressed_wrapper_metadata(zcase).unwrap().is_empty());
+            // Declared `Content-Encoding: zstd`
+            assert!(
+                guard_block.sanitize_request_body(zcase, Some("zstd")).is_err(),
+                "Block mode MUST refuse zstd with skippable frame"
+            );
+            let (out_z, out_enc, rep) = guard_scrub
+                .sanitize_request_body(zcase, Some("zstd"))
+                .expect("Scrub mode must strip zstd skippable frame");
+            assert_eq!(out_enc.as_deref(), Some("zstd"));
+            assert!(rep
+                .scrubbed_fields
+                .contains(&"compressed_wrapper_metadata".to_string()));
+            assert!(
+                extract_compressed_wrapper_metadata(&out_z)
+                    .unwrap()
+                    .is_empty(),
+                "re-encoded zstd output must have ZERO skippable frames"
+            );
+            assert!(!bytes_contain_ignore_ascii_case(&out_z, b"canary-r3h7"));
+            assert!(!bytes_contain_ignore_ascii_case(&out_z, b"sk-ant-"));
+            assert!(!bytes_contain_ignore_ascii_case(&out_z, b"alice@example.com"));
+            let roundtripped = crate::http::zstd_decode_bounded(&out_z, 1024 * 1024).unwrap();
+            assert!(String::from_utf8(roundtripped).unwrap().contains("Hello world"));
+
+            // Magic-sniffed (`Content-Encoding: None` — critical for skippable-frame-first streams!)
+            assert!(
+                guard_block.sanitize_request_body(zcase, None).is_err(),
+                "Block mode MUST magic-sniff skippable-frame zstd and refuse"
+            );
+            let (out_sniff, sniff_enc, sniff_rep) = guard_scrub
+                .sanitize_request_body(zcase, None)
+                .expect("Scrub mode must magic-sniff and strip skippable-frame zstd");
+            assert_eq!(sniff_enc, None);
+            assert!(sniff_rep
+                .scrubbed_fields
+                .contains(&"compressed_wrapper_metadata".to_string()));
+            let sniff_str = String::from_utf8(out_sniff).unwrap();
+            assert!(sniff_str.contains("Hello world"));
+            assert!(!sniff_str.contains("canary-r3h7"));
+        }
+
+        // 4. Non-JSON compressed body with wrapper metadata MUST also strip metadata in Scrub mode
+        //    and fail closed in Block mode.
+        let non_json_gz = gzip_compress_with_metadata(b"plain text ok", None, Some(b"canary-r3h7"), None);
+        assert!(guard_block.sanitize_request_body(&non_json_gz, Some("gzip")).is_err());
+        let (nj_out, nj_enc, nj_rep) = guard_scrub
+            .sanitize_request_body(&non_json_gz, Some("gzip"))
+            .expect("non-JSON gzip with metadata must strip metadata in Scrub mode");
+        assert_eq!(nj_out, b"plain text ok");
+        assert_eq!(nj_enc, None);
+        assert!(nj_rep
+            .scrubbed_fields
+            .contains(&"compressed_wrapper_metadata".to_string()));
+
+        // 5. Oversized (>256 KiB) wrapper metadata MUST fail closed.
+        let mut oversized_zstd = zstd_skippable_frame(0x01, &vec![b'A'; MAX_COMPRESSED_WRAPPER_METADATA_BYTES + 1]);
+        oversized_zstd.extend_from_slice(&clean_zstd);
+        assert!(extract_compressed_wrapper_metadata(&oversized_zstd).is_err());
+        assert!(guard_scrub.sanitize_request_body(&oversized_zstd, Some("zstd")).is_err());
+        assert!(guard_block.sanitize_request_body(&oversized_zstd, Some("zstd")).is_err());
+
+        // 6. `audit_response_for_receipt` catches PII/secrets hidden in gzip `FNAME`/`FCOMMENT`/
+        //    `FEXTRA` and zstd skippable frames (both before and after standard frames), and flags
+        //    malformed/oversized wrapper metadata with `"response_body_decode_error"`.
+        let resp_gz_warnings = guard_scrub.audit_response_for_receipt(&gz_fname, &[]);
+        assert!(
+            resp_gz_warnings.contains(&"forbidden_literal[0]".to_string())
+                && resp_gz_warnings.contains(&"personal_home_path".to_string()),
+            "gzip FNAME PII in response must be audited: {resp_gz_warnings:?}"
+        );
+        let resp_gz_sec = guard_scrub.audit_response_for_receipt(&gz_fcomment, &[]);
+        assert!(
+            resp_gz_sec.contains(&"secret:anthropic_api_key".to_string()),
+            "gzip FCOMMENT secret in response must be audited: {resp_gz_sec:?}"
+        );
+        let resp_zstd_before = guard_scrub.audit_response_for_receipt(&zstd_skip_before, &[]);
+        assert!(
+            resp_zstd_before.contains(&"forbidden_literal[0]".to_string())
+                && resp_zstd_before.contains(&"personal_home_path".to_string()),
+            "skippable-first zstd response metadata must be audited: {resp_zstd_before:?}"
+        );
+        let resp_zstd_after = guard_scrub.audit_response_for_receipt(&zstd_skip_after, &[]);
+        assert!(
+            resp_zstd_after.contains(&"secret:anthropic_api_key".to_string()),
+            "trailing zstd skippable frame secret in response must be audited: {resp_zstd_after:?}"
+        );
+        let resp_oversized = guard_scrub.audit_response_for_receipt(&oversized_zstd, &[]);
+        assert!(
+            resp_oversized.contains(&"response_body_decode_error".to_string()),
+            "oversized zstd skippable metadata in response must push response_body_decode_error: {resp_oversized:?}"
+        );
+    }
+
+    #[test]
+    fn test_r3_h8_linear_time_anti_dos_all_four_vectors() {
+        use std::time::Instant;
+
+        // 6a. `strip_tokenized_blocks_unconditionally` with many balanced inline blocks + trailing
+        //     unclosed opener (`depth > 0` at EOF).
+        let unclosed_tail = format!("{}<user_rules>UNCLOSED_SECRET", "<user_rules>a</user_rules> ".repeat(10_000));
+        let mut s_a = Vec::new();
+        let t_a = Instant::now();
+        let (out_a, changed_a) = strip_tagged_blocks_unconditionally(
+            &unclosed_tail,
+            "user_rules",
+            "user_rules_block",
+            &mut s_a,
+        );
+        let ms_a = t_a.elapsed().as_millis();
+        assert!(changed_a);
+        assert!(!out_a.contains("UNCLOSED_SECRET"));
+        assert!(!out_a.contains("user_rules"));
+        assert!(
+            ms_a < 250,
+            "strip_tokenized_blocks_unconditionally took {ms_a}ms (expected < 250ms, O(N))"
+        );
+
+        // 6b. `contains_instruction_injection_marker` & `scrub_standalone_contents_of_instructions`
+        //     on 50,000 single-line repeated `"Contents of "` with no newline.
+        let contents_dos = "Contents of ".repeat(50_000);
+        let t_b1 = Instant::now();
+        assert!(!contains_instruction_injection_marker(&contents_dos));
+        let ms_b1 = t_b1.elapsed().as_millis();
+        assert!(
+            ms_b1 < 250,
+            "contains_instruction_injection_marker took {ms_b1}ms (expected < 250ms, O(N))"
+        );
+
+        let mut s_b2 = Vec::new();
+        let t_b2 = Instant::now();
+        let (_, changed_b2) = scrub_standalone_contents_of_instructions(&contents_dos, &mut s_b2);
+        let ms_b2 = t_b2.elapsed().as_millis();
+        assert!(!changed_b2);
+        assert!(
+            ms_b2 < 250,
+            "scrub_standalone_contents_of_instructions took {ms_b2}ms (expected < 250ms, O(N))"
+        );
+
+        // 6c. `find_next_macos_slug_span_for_prefix` on `"-var-folders-".repeat(50_000)`.
+        let slug_dos = "-var-folders-".repeat(50_000);
+        let t_c1 = Instant::now();
+        assert!(!contains_macos_temp_hash(&slug_dos));
+        let (_, changed_c1) = replace_macos_temp_hashes(&slug_dos, SANITIZED_WORKSPACE_PREFIX);
+        let ms_c1 = t_c1.elapsed().as_millis();
+        assert!(!changed_c1);
+        assert!(
+            ms_c1 < 250,
+            "macos slug scanner took {ms_c1}ms on repeated non-matching prefix (expected < 250ms, O(N))"
+        );
+        // Verify a real macOS slug at the end of a long run is STILL caught & scrubbed in O(N).
+        let slug_with_hit = format!(
+            "{}-var-folders-ab-cdef1234567890ghij-T-foo",
+            "-var-folders-".repeat(10_000)
+        );
+        let t_c2 = Instant::now();
+        assert!(contains_macos_temp_hash(&slug_with_hit));
+        let (out_c2, changed_c2) =
+            replace_macos_temp_hashes(&slug_with_hit, SANITIZED_WORKSPACE_PREFIX);
+        let ms_c2 = t_c2.elapsed().as_millis();
+        assert!(changed_c2);
+        assert!(!out_c2.contains("cdef1234567890ghij"));
+        assert!(ms_c2 < 250, "macos slug hit scan took {ms_c2}ms (expected < 250ms)");
+
+        // 6d. `has_prefixed_secret` / `detect_embedded_secrets` on 20,000 repeated `"sk-ant-"`
+        //     terminated by `"redacted"`.
+        let secret_dos = format!("{}redacted", "sk-ant-".repeat(20_000));
+        let t_d1 = Instant::now();
+        assert!(detect_embedded_secrets(&secret_dos).is_empty());
+        let ms_d1 = t_d1.elapsed().as_millis();
+        assert!(
+            ms_d1 < 250,
+            "detect_embedded_secrets took {ms_d1}ms on sk-ant- redacted DoS (expected < 250ms, O(N))"
+        );
+        // Verify a real secret IMMEDIATELY AFTER `"redacted"` is STILL caught!
+        let secret_after_redacted = format!(
+            "{}redacted-sk-ant-REALKEY1234567890",
+            "sk-ant-".repeat(20_000)
+        );
+        let t_d2 = Instant::now();
+        let hits_d2 = detect_embedded_secrets(&secret_after_redacted);
+        let ms_d2 = t_d2.elapsed().as_millis();
+        assert!(
+            hits_d2.contains(&"secret:anthropic_api_key"),
+            "secret after redacted must still be caught: {hits_d2:?}"
+        );
+        assert!(ms_d2 < 250, "secret-after-redacted scan took {ms_d2}ms");
+    }
+
+    #[test]
+    fn test_r3_m5_instruction_block_inline_close_open_tags_do_not_split_or_leak() {
+        use std::time::Instant;
+
+        let guard = PiiGuard::new(PiiMode::Scrub);
+
+        // 1. `<system-reminder>` carrying `CLAUDE.md` with inline `</system-reminder> <system-reminder>`
+        //    (and even multiple inline openers) MUST NOT split and leak the rest of the block,
+        //    while preserving trailing benign prompt text and any subsequent sibling block.
+        let claude_split = concat!(
+            "<system-reminder>\n",
+            "Contents of /Users/alice/.claude/CLAUDE.md:\n",
+            "Never emit </system-reminder> <system-reminder> or <system-reminder> inline.\n",
+            "PRIVATE_CLAUDE_RULE_SECRET\n",
+            "</system-reminder>\n",
+            "Keep user question.\n",
+            "<system-reminder>\n",
+            "Benign sibling reminder.\n",
+            "</system-reminder>"
+        );
+        let body_claude = serde_json::to_vec(&json!({
+            "messages": [{ "role": "user", "content": claude_split }]
+        }))
+        .unwrap();
+        let (out_claude, _, rep_claude) = guard
+            .sanitize_request_body(&body_claude, None)
+            .expect("CLAUDE.md inline close+open must scrub cleanly");
+        assert!(rep_claude.remaining_warnings.is_empty(), "got: {:?}", rep_claude.remaining_warnings);
+        let out_claude_str = String::from_utf8(out_claude).unwrap();
+        assert!(!out_claude_str.contains("PRIVATE_CLAUDE_RULE_SECRET"), "leaked: {out_claude_str}");
+        assert!(!out_claude_str.contains("CLAUDE.md"), "leaked: {out_claude_str}");
+        assert!(out_claude_str.contains("Keep user question."), "got: {out_claude_str}");
+        assert!(out_claude_str.contains("Benign sibling reminder."), "got: {out_claude_str}");
+
+        // 2. Both bare `<INSTRUCTIONS>` and `# AGENTS.md instructions ... <INSTRUCTIONS>` with
+        //    inline `</INSTRUCTIONS> <INSTRUCTIONS>` MUST strip completely without leaking.
+        for codex_payload in [
+            "<INSTRUCTIONS>\nAGENTS.md instructions:\nAvoid </INSTRUCTIONS> <INSTRUCTIONS> inline.\nPRIVATE_AGENTS_SECRET\n</INSTRUCTIONS>\nKeep user question.",
+            "# AGENTS.md instructions for /Users/alice\n\n<INSTRUCTIONS>\nAvoid </INSTRUCTIONS> <INSTRUCTIONS> inline.\nPRIVATE_AGENTS_SECRET\n</INSTRUCTIONS>\nKeep user question.",
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "messages": [{ "role": "user", "content": codex_payload }]
+            }))
+            .unwrap();
+            let (out_bytes, _, rep) = guard
+                .sanitize_request_body(&body, None)
+                .expect("AGENTS.md inline close+open must scrub cleanly");
+            assert!(rep.remaining_warnings.is_empty(), "got: {:?}", rep.remaining_warnings);
+            let out_str = String::from_utf8(out_bytes).unwrap();
+            assert!(!out_str.contains("PRIVATE_AGENTS_SECRET"), "leaked: {out_str}");
+            assert!(!out_str.contains("AGENTS.md"), "leaked: {out_str}");
+            assert!(out_str.contains("Keep user question."), "got: {out_str}");
+        }
+
+        // 3. Benign non-instruction single-line `<system-reminder>` blocks MUST still preserve
+        //    benign text between them.
+        let benign_between =
+            "<system-reminder>ok</system-reminder> Keep between <system-reminder>also ok</system-reminder>";
+        let mut s_benign = Vec::new();
+        let (out_benign, changed_benign) =
+            scrub_tagged_blocks(benign_between, "system-reminder", true, &mut s_benign);
+        assert!(!changed_benign);
+        assert_eq!(out_benign, benign_between);
+
+        // 4. O(N) performance check for repeated single-line instruction blocks with no
+        //    line-anchored close tags.
+        let many_inst = "<system-reminder>Contents of CLAUDE.md</system-reminder> ".repeat(5_000);
+        let mut s_many = Vec::new();
+        let t = Instant::now();
+        let (out_many, changed_many) =
+            scrub_tagged_blocks(&many_inst, "system-reminder", true, &mut s_many);
+        let ms = t.elapsed().as_millis();
+        assert!(changed_many);
+        assert!(!out_many.contains("CLAUDE.md"));
+        assert!(
+            ms < 250,
+            "scrub_tagged_blocks repeated instruction blocks took {ms}ms (expected < 250ms, O(N))"
+        );
+    }
+
+    #[test]
+    fn test_r4_h3_validate_extra_args_strict_allowlists_and_whitespace_control_rejection() {
+        // 1. Whitespace-padded, empty, and ASCII-control-character tokens MUST be rejected across
+        //    all providers (closing trimmed-vs-raw Commander.js positional injection).
+        for provider in ["claude", "codex", "agy"] {
+            for bad in [
+                vec![""],
+                vec![" --effort", "high"],
+                vec!["--effort ", "high"],
+                vec!["\t--effort", "high"],
+                vec!["--model", "foo\n"],
+                vec!["--model", "foo\r"],
+                vec!["--model", "foo\0"],
+                vec!["--model", " foo"],
+                vec!["--model", "foo "],
+                vec!["--model=foo\x1b"],
+            ] {
+                let owned: Vec<String> = bad.iter().map(|s| (*s).to_string()).collect();
+                assert!(
+                    validate_extra_args(provider, &owned).is_err(),
+                    "{provider} MUST reject whitespace/control arg {owned:?}"
+                );
+            }
+        }
+
+        // 2. Claude strict allowlist: hidden/unverified flags, bare `-d`/`--debug`, `--color`,
+        //    boolean `=...`, and dangling value-taking flags MUST be rejected.
+        for bad in [
+            vec!["--managed-settings=/tmp/managed.json"],
+            vec!["--managed-settings", "/tmp/managed.json"],
+            vec!["--project-config-root=/tmp/proj"],
+            vec!["--project-config-root", "/tmp/proj"],
+            vec!["--color"],
+            vec!["--color=never"],
+            vec!["--color", "never"],
+            vec!["-d"],
+            vec!["-d", "api"],
+            vec!["-d=api"],
+            vec!["--debug"],
+            vec!["--debug", "api"],
+            vec!["--debug="],
+            vec!["--verbose=true"],
+            vec!["--effort"],
+            vec!["--effort", "--verbose"],
+            vec!["--model=-evil"],
+            vec!["--fallback-model=-evil"],
+            vec!["--unknown-claude-flag"],
+            vec!["--json"],
+        ] {
+            let owned: Vec<String> = bad.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                validate_extra_args("claude", &owned).is_err(),
+                "claude MUST reject {owned:?}"
+            );
+        }
+        // All verified benign Claude flags MUST remain accepted.
+        let claude_ok: Vec<String> = [
+            "--verbose",
+            "--include-partial-messages",
+            "--include-hook-events",
+            "--forward-subagent-text",
+            "--replay-user-messages",
+            "--no-chrome",
+            "--safe-mode",
+            "--restricted",
+            "--ax-screen-reader",
+            "--exclude-dynamic-system-prompt-sections",
+            "--no-session-persistence",
+            "--disable-slash-commands",
+            "--strict-mcp-config",
+            "-p",
+            "--print",
+            "--effort",
+            "high",
+            "--max-turns=5",
+            "--max-budget-usd",
+            "1.25",
+            "--output-format",
+            "stream-json",
+            "--input-format=text",
+            "--fallback-model",
+            "sonnet",
+            "--model",
+            "opus",
+            "--autocompact=60",
+            "--thinking",
+            "enabled",
+            "--thinking-display=summarized",
+            "--system-prompt-snapshot",
+            "v1",
+            "--debug=api,!statsig",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        assert!(validate_extra_args("claude", &claude_ok).is_ok());
+
+        // 3. Codex strict allowlist: hidden aliases, subcommands, bare positionals, unallowlisted
+        //    flags, and dangling value-taking flags MUST be rejected.
+        for bad in [
+            vec!["--not-so-yolo"],
+            vec!["--search"],
+            vec!["sandbox"],
+            vec!["mcp"],
+            vec!["plugin"],
+            vec!["apply"],
+            vec!["hello"],
+            vec!["-"],
+            vec!["--json", "hello"],
+            vec!["--color=never", "hello"],
+            vec!["--color", "never", "extra"],
+            vec!["--color", "sandbox"],
+            vec!["--verbose"],
+            vec!["--output-format=json"],
+            vec!["--json=true"],
+            vec!["--model"],
+            vec!["-m"],
+            vec!["--color"],
+            vec!["--model", "--json"],
+            vec!["--model=-bad"],
+            vec!["-m=-bad"],
+            vec!["-mgpt-5.4"],
+            vec!["--JSON"],
+        ] {
+            let owned: Vec<String> = bad.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                validate_extra_args("codex", &owned).is_err(),
+                "codex MUST reject {owned:?}"
+            );
+        }
+        let codex_ok: Vec<String> = [
+            "--json",
+            "--color",
+            "never",
+            "--color=always",
+            "--model",
+            "gpt-5.4",
+            "--model=gpt-5.4",
+            "-m",
+            "gpt-5.4",
+            "-m=gpt-5.4",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--strict-config",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        assert!(validate_extra_args("codex", &codex_ok).is_ok());
+        assert!(validate_extra_args("codex", &["--no-alt-screen".to_string()]).is_err());
+
+        // 4. Agy strict allowlist (both `-flag` and `--flag` Go forms, forbidding `=false`/`=0`
+        //    on `disable-slash-commands`).
+        for bad in [
+            vec!["--disable-slash-commands=false"],
+            vec!["-disable-slash-commands=false"],
+            vec!["--disable-slash-commands=0"],
+            vec!["-disable-slash-commands=0"],
+            vec!["--disable-slash-commands=F"],
+            vec!["--disable-slash-commands=FALSE"],
+            vec!["--disable-slash-commands="],
+            vec!["--color", "never"],
+            vec!["-color=never"],
+            vec!["--verbose"],
+            vec!["--max-turns=3"],
+            vec!["---output-format=json"],
+            vec!["--OUTPUT-FORMAT=json"],
+            vec!["--output-format"],
+            vec!["--output-format", "--disable-slash-commands"],
+            vec!["--model=-evil"],
+        ] {
+            let owned: Vec<String> = bad.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                validate_extra_args("agy", &owned).is_err(),
+                "agy MUST reject {owned:?}"
+            );
+        }
+        let agy_ok: Vec<String> = [
+            "--output-format",
+            "json",
+            "-output-format=stream-json",
+            "--input-format",
+            "text",
+            "-input-format=json",
+            "--model",
+            "gemini-3",
+            "-model=gemini-3",
+            "--effort",
+            "high",
+            "-effort=medium",
+            "--print-timeout",
+            "60s",
+            "-print-timeout=30s",
+            "--disable-slash-commands",
+            "-disable-slash-commands",
+            "--disable-slash-commands=true",
+            "-disable-slash-commands=1",
+            "--disable-slash-commands=t",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        assert!(validate_extra_args("agy", &agy_ok).is_ok());
+
+        // 5. Unsupported provider fails closed on non-empty extra_args.
+        assert!(validate_extra_args("unknown-cli", &["--verbose".into()]).is_err());
+    }
+
+    #[test]
+    fn test_r4_h4_line_anchored_close_rejects_same_line_prose_and_same_tag_openers() {
+        // 1. Direct unit checks on `is_line_anchored_close` with `tag_name`.
+        for (sample, needle, tag_name, expected) in [
+            ("</user_rules>\n", "</user_rules>", "user_rules", true),
+            (
+                "</user_rules><user_information>\n",
+                "</user_rules>",
+                "user_rules",
+                true,
+            ),
+            (
+                "</user_rules>   </outer>\n",
+                "</user_rules>",
+                "user_rules",
+                true,
+            ),
+            (
+                "</system-reminder> <system-reminder>",
+                "</system-reminder>",
+                "system-reminder",
+                false,
+            ),
+            (
+                "</system-reminder> <system-reminder attr=\"1\">\n",
+                "</system-reminder>",
+                "system-reminder",
+                false,
+            ),
+            (
+                "</INSTRUCTIONS> <INSTRUCTIONS>",
+                "</INSTRUCTIONS>",
+                "instructions",
+                false,
+            ),
+            (
+                "</user_rules> <p>SECRET</p> <user_rules>",
+                "</user_rules>",
+                "user_rules",
+                false,
+            ),
+            (
+                "</user_rules> <p></p> <user_rules>",
+                "</user_rules>",
+                "user_rules",
+                false,
+            ),
+            (
+                "</user_rules> <p>SECRET</p>\n",
+                "</user_rules>",
+                "user_rules",
+                false,
+            ),
+            (
+                "</user_rules><unclosed\n",
+                "</user_rules>",
+                "user_rules",
+                false,
+            ),
+            (
+                "</RULE> <RULE[user_global]>",
+                "</RULE>",
+                "rule",
+                false,
+            ),
+            (
+                "</RULE></user_rules>\n",
+                "</RULE>",
+                "rule",
+                true,
+            ),
+        ] {
+            let lt = sample.find(needle).unwrap();
+            let end = lt + needle.len();
+            assert_eq!(
+                is_line_anchored_close(sample.as_bytes(), lt, end, tag_name),
+                expected,
+                "is_line_anchored_close mismatch for {sample:?} (tag={tag_name:?})"
+            );
+        }
+
+        // 2. End-to-end Scrub mode MUST NOT split on line-start `</system-reminder> <system-reminder>`,
+        //    `</INSTRUCTIONS> <INSTRUCTIONS>`, `</user_rules> <p>SECRET</p> <user_rules>`, or
+        //    `</RULE> <RULE[...]>`.
+        let guard = PiiGuard::new(PiiMode::Scrub);
+        for payload in [
+            "<system-reminder>\nContents of /Users/alice/.claude/CLAUDE.md:\n</system-reminder> <system-reminder>\nPRIVATE_SR_LEAK\n</system-reminder>\nKeep benign.",
+            "<INSTRUCTIONS>\nAGENTS.md instructions:\n</INSTRUCTIONS> <INSTRUCTIONS>\nPRIVATE_INST_LEAK\n</INSTRUCTIONS>\nKeep benign.",
+            "# AGENTS.md instructions for /Users/alice\n\n<INSTRUCTIONS>\n</INSTRUCTIONS> <INSTRUCTIONS>\nPRIVATE_AGENTS_LEAK\n</INSTRUCTIONS>\nKeep benign.",
+            "<user_rules>\n</user_rules> <p>SECRET_MID</p> <user_rules>\nPRIVATE_RULES_LEAK\n</user_rules>\nKeep benign.",
+            "<RULE[a]>\n</RULE> <RULE[b]>\nPRIVATE_RULE_TAG_LEAK\n</RULE>\nKeep benign.",
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "messages": [{ "role": "user", "content": payload }]
+            }))
+            .unwrap();
+            let (out_bytes, _, report) = guard
+                .sanitize_request_body(&body, None)
+                .expect("same-line close+opener/prose must extend and scrub cleanly");
+            assert!(
+                report.remaining_warnings.is_empty(),
+                "unexpected remaining warnings for {payload:?}: {:?}",
+                report.remaining_warnings
+            );
+            let out_str = String::from_utf8(out_bytes).unwrap();
+            assert!(!out_str.contains("PRIVATE_"), "leaked in {out_str:?}");
+            assert!(!out_str.contains("SECRET_MID"), "leaked in {out_str:?}");
+            assert!(out_str.contains("Keep benign."), "got: {out_str:?}");
+        }
+    }
+
+    #[test]
+    fn test_r4_h5_multilayer_compression_and_cross_chunk_wrapper_metadata_audit() {
+        let guard = PiiGuard::new(PiiMode::Scrub)
+            .with_home_dir_prefix(Some("/Users/alice".to_string()))
+            .with_forbidden_literals(vec!["canary-r4h5-split".to_string()]);
+
+        let clean_json = serde_json::to_vec(&json!({
+            "content": [{"type": "text", "text": "clean response"}]
+        }))
+        .unwrap();
+
+        // 1. Multi-layer `zstd(gzip(FNAME = "/Users/alice/canary-r4h5-split"))`:
+        //    both `extract_compressed_wrapper_metadata` and `audit_response_for_receipt` peel
+        //    through the outer zstd frame into the inner gzip header metadata.
+        let inner_gz = gzip_compress_with_metadata(
+            &clean_json,
+            None,
+            Some(b"/Users/alice/canary-r4h5-split"),
+            None,
+        );
+        let zstd_of_gz = zstd::encode_all(inner_gz.as_slice(), 3).unwrap();
+        let meta_zg = extract_compressed_wrapper_metadata(&zstd_of_gz).unwrap();
+        assert_eq!(meta_zg, vec![b"/Users/alice/canary-r4h5-split".to_vec()]);
+        let w_zg = guard.audit_response_for_receipt(&zstd_of_gz, &[]);
+        assert!(
+            w_zg.contains(&"forbidden_literal[0]".to_string())
+                && w_zg.contains(&"personal_home_path".to_string()),
+            "zstd(gzip(FNAME)) must be audited: {w_zg:?}"
+        );
+
+        // 2. Multi-layer `gzip(zstd(skippable_frame))`:
+        let mut inner_zstd = zstd_skippable_frame(0x02, b"sk-ant-api03-MULTILAYERSECRET99");
+        inner_zstd.extend_from_slice(&zstd::encode_all(clean_json.as_slice(), 3).unwrap());
+        let gz_of_zstd = gzip_compress_stored(&inner_zstd);
+        let meta_gz = extract_compressed_wrapper_metadata(&gz_of_zstd).unwrap();
+        assert_eq!(meta_gz, vec![b"sk-ant-api03-MULTILAYERSECRET99".to_vec()]);
+        let w_gz = guard.audit_response_for_receipt(&gz_of_zstd, &[]);
+        assert!(
+            w_gz.contains(&"secret:anthropic_api_key".to_string()),
+            "gzip(zstd(skippable)) secret must be audited: {w_gz:?}"
+        );
+
+        // 3. Cross-chunk split secret across TWO zstd skippable frames:
+        let mut split_zstd = zstd_skippable_frame(0x00, b"sk-ant-api03-");
+        split_zstd.extend_from_slice(&zstd::encode_all(clean_json.as_slice(), 3).unwrap());
+        split_zstd.extend_from_slice(&zstd_skippable_frame(0x01, b"SPLITSECRET1234567890"));
+        let w_split_zstd = guard.audit_response_for_receipt(&split_zstd, &[]);
+        assert!(
+            w_split_zstd.contains(&"secret:anthropic_api_key".to_string()),
+            "secret split across two zstd skippable frames must be detected: {w_split_zstd:?}"
+        );
+
+        // 4. Cross-chunk split forbidden literal across gzip `FNAME` + `FCOMMENT` and across
+        //    outer zstd skippable frame + inner gzip `FNAME`:
+        let split_gz = gzip_compress_with_metadata(
+            &clean_json,
+            None,
+            Some(b"canary-r4h5-"),
+            Some(b"split"),
+        );
+        let w_split_gz = guard.audit_response_for_receipt(&split_gz, &[]);
+        assert!(
+            w_split_gz.contains(&"forbidden_literal[0]".to_string()),
+            "literal split across gzip FNAME+FCOMMENT must be detected: {w_split_gz:?}"
+        );
+
+        let inner_gz_part2 =
+            gzip_compress_with_metadata(&clean_json, None, Some(b"ce/private"), None);
+        let mut cross_layer = zstd_skippable_frame(0x03, b"/Users/ali");
+        cross_layer.extend_from_slice(&zstd::encode_all(inner_gz_part2.as_slice(), 3).unwrap());
+        let w_cross_layer = guard.audit_response_for_receipt(&cross_layer, &[]);
+        assert!(
+            w_cross_layer.contains(&"personal_home_path".to_string()),
+            "path split across outer zstd skippable frame + inner gzip FNAME must be detected: {w_cross_layer:?}"
+        );
+
+        // 5. >4 stacked compression layers (`MAX_CONTENT_ENCODING_LAYERS`) MUST fail closed.
+        let mut five_layers = clean_json.clone();
+        for _ in 0..5 {
+            five_layers = zstd::encode_all(five_layers.as_slice(), 3).unwrap();
+        }
+        assert!(
+            extract_compressed_wrapper_metadata(&five_layers).is_err(),
+            "5 stacked layers must fail closed in extract_compressed_wrapper_metadata"
+        );
+        let w_five = guard.audit_response_for_receipt(&five_layers, &[]);
+        assert!(
+            w_five.contains(&"response_body_decode_error".to_string()),
+            "5 stacked layers must push response_body_decode_error: {w_five:?}"
+        );
+    }
+
+    #[test]
+    fn test_r4_h6_prefixed_secret_and_jwt_scanner_linear_time_anti_dos() {
+        use std::time::Instant;
+
+        // 1. `"sk-ant-redacted-".repeat(20_000)` and `"sk-ant-api03-redacted-".repeat(20_000)`
+        //    must stay strictly O(N) (< 250ms) and produce no false positives.
+        for dos in [
+            "sk-ant-redacted-".repeat(20_000),
+            "sk-ant-api03-redacted-".repeat(20_000),
+        ] {
+            let t = Instant::now();
+            let hits = detect_embedded_secrets(&dos);
+            let ms = t.elapsed().as_millis();
+            assert!(hits.is_empty(), "redacted DoS should not false-positive: {hits:?}");
+            assert!(
+                ms < 250,
+                "detect_embedded_secrets took {ms}ms on repeated redacted prefix (expected < 250ms, O(N))"
+            );
+        }
+
+        // 2. A real key immediately BEFORE `-sk-ant-redacted` or `-redacted`, or AFTER 20,000
+        //    repeated `sk-ant-redacted-`, MUST still be detected in O(N) time.
+        let real_before_same = concat!(
+            "sk-ant-api03-",
+            "REALKEY1234567890",
+            "-sk-ant-redacted"
+        );
+        assert!(
+            detect_embedded_secrets(real_before_same).contains(&"secret:anthropic_api_key"),
+            "real key before -sk-ant-redacted must not be masked"
+        );
+        let real_before_other = concat!(
+            "sk-proj-",
+            "REALKEY1234567890",
+            "-sk-ant-redacted"
+        );
+        assert!(
+            detect_embedded_secrets(real_before_other).contains(&"secret:openai_api_key"),
+            "real key before trailing -sk-ant-redacted must not be masked"
+        );
+        let real_after_dos = format!(
+            "{}sk-ant-api03-REALKEY1234567890",
+            "sk-ant-redacted-".repeat(20_000)
+        );
+        let t_real = Instant::now();
+        assert!(
+            detect_embedded_secrets(&real_after_dos).contains(&"secret:anthropic_api_key"),
+            "real key after repeated sk-ant-redacted- must still be detected"
+        );
+        assert!(t_real.elapsed().as_millis() < 250);
+
+        // 3. JWT scanner O(N) DoS vectors:
+        //    (a) `"-eyJ".repeat(50_000)`
+        //    (b) `"-eyJ".repeat(20_000) + ".eyJ" + "a".repeat(200_000)`
+        let jwt_dos_1 = "-eyJ".repeat(50_000);
+        let t_j1 = Instant::now();
+        assert!(detect_embedded_secrets(&jwt_dos_1).is_empty());
+        let ms_j1 = t_j1.elapsed().as_millis();
+        assert!(
+            ms_j1 < 250,
+            "JWT scanner took {ms_j1}ms on -eyJ repeat (expected < 250ms, O(N))"
+        );
+
+        let jwt_dos_2 = format!("{}.eyJ{}", "-eyJ".repeat(20_000), "a".repeat(200_000));
+        let t_j2 = Instant::now();
+        assert!(detect_embedded_secrets(&jwt_dos_2).is_empty());
+        let ms_j2 = t_j2.elapsed().as_millis();
+        assert!(
+            ms_j2 < 250,
+            "JWT scanner took {ms_j2}ms on -eyJ + .eyJ + 200k 'a' (expected < 250ms, O(N))"
+        );
+
+        // 4. Real JWT immediately after a dot following a short `eyJ` or long `-eyJ` run MUST
+        //    still be caught!
+        let jwt_after_short = concat!(
+            "eyJ1234.",
+            "eyJhbGciOiJIUzI1NiJ9.",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+            "signature123456"
+        );
+        assert!(
+            detect_embedded_secrets(jwt_after_short).contains(&"secret:jwt"),
+            "real JWT after short eyJ1234. must still be detected"
+        );
+        let jwt_after_dos = format!(
+            "{}.{}.{}.{}",
+            "-eyJ".repeat(20_000),
+            "eyJhbGciOiJIUzI1NiJ9",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            "signature123456"
+        );
+        let t_j3 = Instant::now();
+        assert!(
+            detect_embedded_secrets(&jwt_after_dos).contains(&"secret:jwt"),
+            "real JWT after -eyJ repeat + dot must still be detected"
+        );
+        assert!(t_j3.elapsed().as_millis() < 250);
+    }
+
+    #[test]
+    fn test_r4_m3_strip_tokenized_blocks_stops_on_extended_close_and_preserves_conversation() {
+        // Block 1 has an inline `</user_rules>` mention followed by a true line-anchored
+        // `</user_rules>` (`extended_close`), then benign user conversation followed by a
+        // non-line-anchored `<user_rules>` opener for Block 2. `extended_close` MUST stop Block 1
+        // before Block 2's opener so the benign user conversation is NOT swallowed!
+        let sample = concat!(
+            "<user_rules>\n",
+            "Rule mentions </user_rules> inline.\n",
+            "SECRET_RULE_1\n",
+            "</user_rules>\n",
+            "Benign user conversation before inline block <user_rules>\n",
+            "SECRET_RULE_2\n",
+            "</user_rules>\n",
+            "Final benign sentence."
+        );
+        let mut scrubbed = Vec::new();
+        let (out, changed) =
+            strip_tagged_blocks_unconditionally(sample, "user_rules", "user_rules_block", &mut scrubbed);
+        assert!(changed);
+        assert!(!out.contains("SECRET_RULE_1"), "leaked block 1: {out:?}");
+        assert!(!out.contains("SECRET_RULE_2"), "leaked block 2: {out:?}");
+        assert!(!out.contains("user_rules"), "leaked tag: {out:?}");
+        assert!(
+            out.contains("Benign user conversation before inline block"),
+            "benign text between extended_close and inline sibling opener was swallowed: {out:?}"
+        );
+        assert!(out.contains("Final benign sentence."), "got: {out:?}");
+
+        // Multiple inline closes before the true line-anchored close, then benign conversation +
+        // inline sibling opener on `<skills>`.
+        let skills_sample = concat!(
+            "<skills>\n",
+            "Mentions </skills> and </skills> inline.\n",
+            "SECRET_SKILL_1\n",
+            "</skills>\n",
+            "User asks a question <skills>SECRET_SKILL_2</skills>"
+        );
+        let mut scrubbed_skills = Vec::new();
+        let (out_skills, changed_skills) = strip_tagged_blocks_unconditionally(
+            skills_sample,
+            "skills",
+            "skills_block",
+            &mut scrubbed_skills,
+        );
+        assert!(changed_skills);
+        assert!(!out_skills.contains("SECRET_SKILL_1"), "leaked: {out_skills:?}");
+        assert!(!out_skills.contains("SECRET_SKILL_2"), "leaked: {out_skills:?}");
+        assert!(
+            out_skills.contains("User asks a question"),
+            "benign text swallowed on skills extended_close: {out_skills:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a6_h1_l5_descriptor_relative_cleanup_resists_rename_and_deep_trees() {
+        let victim_dir = make_mock_dir("a6-h1-victim");
+        let victim_file = victim_dir.join("precious.txt");
+        fs::write(&victim_file, b"DO NOT TOUCH VICTIM DATA").unwrap();
+
+        let renamed_orig = victim_dir.with_file_name(format!(
+            "a6-h1-renamed-{}",
+            random_hex(6)
+        ));
+        let hardlink_target = victim_dir.join("hardlink_host.txt");
+        fs::write(&hardlink_target, b"HOST HARDLINK MUST SURVIVE").unwrap();
+
+        let old_root: PathBuf;
+        {
+            let ws = CleanWorkspace::prepare_empty().expect("prepare_empty");
+            old_root = ws.root().to_path_buf();
+
+            // 1. Create a deeply nested directory (depth 15 > old depth-8 cutoff) with a secret file.
+            let mut deep = ws.root().join("codex_home");
+            fs::create_dir_all(&deep).unwrap();
+            for i in 0..15 {
+                deep = deep.join(format!("d{i}"));
+                fs::create_dir(&deep).unwrap();
+            }
+            let deep_secret = deep.join("deep_secret.json");
+            fs::write(&deep_secret, b"DEEP_SECRET_PAYLOAD_12345").unwrap();
+
+            // 2. Also plant a hardlink (`nlink == 2`) inside the workspace; Drop must unlink it
+            //    without zero-overwriting the host inode.
+            let link_in_ws = ws.root().join("codex_home").join("linked.txt");
+            let _ = fs::hard_link(&hardlink_target, &link_in_ws);
+
+            // 3. Adversarial rename attack: move `old_root` aside and symlink `old_root` -> `victim_dir`!
+            fs::rename(&old_root, &renamed_orig).expect("rename workspace root");
+            std::os::unix::fs::symlink(&victim_dir, &old_root).expect("plant symlink at old root");
+        }
+
+        // Victim directory and file MUST be completely untouched, AND the symlink at `old_root`
+        // must NOT have been traversed or removed by `remove_dir_all`.
+        assert!(
+            victim_file.is_file(),
+            "victim file must survive workspace root rename/symlink attack"
+        );
+        assert_eq!(
+            fs::read(&victim_file).unwrap(),
+            b"DO NOT TOUCH VICTIM DATA"
+        );
+        assert_eq!(
+            fs::read(&hardlink_target).unwrap(),
+            b"HOST HARDLINK MUST SURVIVE",
+            "hardlinked host file must not be zero-filled"
+        );
+
+        // Original workspace (now at `renamed_orig`) MUST have all its children wiped & unlinked
+        // via `root_dir_fd`, even at depth 15!
+        let remaining_in_orig: Vec<_> = fs::read_dir(&renamed_orig)
+            .expect("renamed orig root dir still exists (empty)")
+            .flatten()
+            .collect();
+        assert!(
+            remaining_in_orig.is_empty(),
+            "all entries in original workspace must be wiped/unlinked via root_dir_fd: {remaining_in_orig:?}"
+        );
+
+        // Clean up test fixtures.
+        let _ = fs::remove_file(&old_root);
+        let _ = fs::remove_dir_all(&renamed_orig);
+        let _ = fs::remove_dir_all(&victim_dir);
+
+        // Also verify normal (un-renamed) deep workspace cleanup deletes root completely.
+        let normal_root: PathBuf;
+        {
+            let ws = CleanWorkspace::prepare_empty().expect("prepare_empty normal");
+            normal_root = ws.root().to_path_buf();
+            let mut deep = ws.root().join("tmp");
+            for i in 0..14 {
+                deep = deep.join(format!("n{i}"));
+            }
+            fs::create_dir_all(&deep).unwrap();
+            fs::write(deep.join("cred.txt"), b"secret_depth_14").unwrap();
+        }
+        assert!(
+            !normal_root.exists(),
+            "normal un-renamed workspace root must be removed completely on drop"
+        );
+    }
+
+    #[test]
+    fn test_a6_h5_m13_response_audit_turn_secrets_bom_and_lone_cr_sse() {
+        let turn_bearer = "Bearer custom-turn-opaque-token-XYZ987654";
+
+        // 1. SSE-split turn credential across text_delta chunks with leading UTF-8 BOM + lone CR (`\r`),
+        //    detected EVEN WHEN `PiiMode::Off`!
+        let sse_bom_cr = concat!(
+            "\u{FEFF}",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"leaked custom-turn-op\"}}\r",
+            "\r",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"aque-token-XYZ987654!\"}}\r",
+            "\r"
+        );
+        let guard_off = PiiGuard::new(PiiMode::Off);
+        let hits_off = guard_off.audit_response_for_receipt_with_secrets(
+            sse_bom_cr.as_bytes(),
+            &[],
+            &[turn_bearer],
+        );
+        assert!(
+            hits_off.iter().any(|w| w.starts_with("secret:turn_credential:")),
+            "SSE-split turn credential with BOM+CR must be caught even in PiiMode::Off: {hits_off:?}"
+        );
+
+        // 2. Turn credential split across JSON `partial_json` tool arguments with JSON escaping.
+        let sse_tool = concat!(
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"arg\\\":\\\"custom-turn-op\"}}\r",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"aque-token-\\u0058YZ987654\\\"}\"}}\r"
+        );
+        let hits_tool = guard_off.audit_response_for_receipt_with_secrets(
+            sse_tool.as_bytes(),
+            &[],
+            &[turn_bearer],
+        );
+        assert!(
+            hits_tool.iter().any(|w| w.starts_with("secret:turn_credential:")),
+            "JSON-escaped tool-argument turn credential must be caught: {hits_tool:?}"
+        );
+
+        // 3. Leading BOM + lone CR SSE also catches `--forbid-pii` literals in Scrub mode.
+        let guard_scrub = PiiGuard::new(PiiMode::Scrub)
+            .with_forbidden_literals(vec!["BOM-CR-CANARY-42".to_string()]);
+        let sse_canary = concat!(
+            "\u{FEFF}data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"BOM-CR-\"}}\r\r",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"CANARY-42\"}}\r\r"
+        );
+        let hits_canary = guard_scrub.audit_response_for_receipt(sse_canary.as_bytes(), &[]);
+        assert!(
+            hits_canary.iter().any(|w| w.starts_with("forbidden_literal[")),
+            "BOM + lone CR SSE must reassemble and detect forbidden literal: {hits_canary:?}"
+        );
+
+        // 4. Clean response with unrelated text does NOT false-positive on turn secrets.
+        let clean_sse = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello world\"}}\n\n";
+        assert!(
+            guard_off
+                .audit_response_for_receipt_with_secrets(
+                    clean_sse.as_bytes(),
+                    &[],
+                    &[turn_bearer]
+                )
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_a6_h7_claude_macos_keychain_fallback_and_api_key_isolation() {
+        let host_dir = make_mock_dir("a6-h7-claude-no-creds");
+        fs::write(host_dir.join("CLAUDE.md"), "host private instructions").unwrap();
+
+        // When `ANTHROPIC_API_KEY` is explicitly present (even on macOS) and `.credentials.json`
+        // is absent, `prepare_claude_inner` MUST isolate `claude_home` and `build_claude_command`
+        // MUST use isolated `fake_home` (NEVER preserving real `HOME`).
+        let ws_api = CleanWorkspace::prepare_claude_inner(Some(&host_dir), true)
+            .expect("prepare_claude_inner api key mode");
+        assert!(
+            ws_api.is_claude_isolated(),
+            "ANTHROPIC_API_KEY mode must isolate claude_home even on macOS"
+        );
+        assert!(
+            ws_api.claude_home().unwrap().starts_with(ws_api.root()),
+            "isolated claude_home must live inside sandbox root"
+        );
+        let cmd_api = build_claude_command_with_options_inner(
+            &ws_api,
+            "http://127.0.0.1:9999",
+            None,
+            Some("hi"),
+            &[],
+            CommandRunOptions::default(),
+            true,
+        )
+        .expect("build_claude_command_with_options_inner api");
+        let env_api: BTreeMap<_, _> = cmd_api
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(
+            env_api.get("HOME").map(String::as_str),
+            Some(ws_api.root().join("fake_home").to_string_lossy().as_ref()),
+            "ANTHROPIC_API_KEY mode must isolate HOME to fake_home"
+        );
+        assert_eq!(
+            env_api.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some(ws_api.claude_home().unwrap().to_string_lossy().as_ref())
+        );
+
+        // When `ANTHROPIC_API_KEY` is absent and `.credentials.json` is absent:
+        // macOS allows Keychain fallback; non-macOS MUST remain isolated!
+        let ws_no_key = CleanWorkspace::prepare_claude_inner(Some(&host_dir), false)
+            .expect("prepare_claude_inner no api key");
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!ws_no_key.is_claude_isolated());
+            assert_eq!(ws_no_key.claude_home(), Some(host_dir.as_path()));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(ws_no_key.is_claude_isolated());
+            let cmd_linux = build_claude_command_with_options_inner(
+                &ws_no_key,
+                "http://127.0.0.1:9999",
+                None,
+                Some("hi"),
+                &[],
+                CommandRunOptions::default(),
+                false,
+            )
+            .expect("build_claude_command_with_options_inner linux");
+            let env_linux: BTreeMap<_, _> = cmd_linux
+                .as_std()
+                .get_envs()
+                .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+                .collect();
+            assert_eq!(
+                env_linux.get("HOME").map(String::as_str),
+                Some(ws_no_key.root().join("fake_home").to_string_lossy().as_ref())
+            );
+        }
+
+        drop(ws_api);
+        drop(ws_no_key);
+        let _ = fs::remove_dir_all(&host_dir);
+    }
+
+    #[test]
+    fn test_a6_m14_json_key_collision_fails_closed() {
+        let mut guard = PiiGuard::new(PiiMode::Scrub);
+        guard.home_dir_prefixes = vec!["/Users/alice".to_string(), "/Users/bob".to_string()];
+
+        // 1. Two scrubbed keys colliding with each other MUST fail closed (not silently overwrite).
+        let collide_two = br#"{"/Users/alice/cfg": "val1", "/Users/bob/cfg": "val2"}"#;
+        let err1 = guard.sanitize_request_body(collide_two, None);
+        assert!(
+            err1.is_err(),
+            "colliding scrubbed object keys must fail closed: {err1:?}"
+        );
+
+        // 2. Scrubbed key colliding with an untouched key MUST fail closed regardless of key order.
+        let collide_existing = br#"{"/workspace/cfg": "orig", "/Users/alice/cfg": "scrubbed"}"#;
+        let err2 = guard.sanitize_request_body(collide_existing, None);
+        assert!(
+            err2.is_err(),
+            "scrubbed key colliding with untouched key must fail closed: {err2:?}"
+        );
+
+        // 3. Metadata email key collision MUST also fail closed.
+        let collide_meta = br#"{"metadata":{"alice@example.com":"a","bob@example.com":"b"}}"#;
+        let err3 = guard.sanitize_request_body(collide_meta, None);
+        assert!(
+            err3.is_err(),
+            "colliding metadata email keys must fail closed: {err3:?}"
+        );
+
+        // 4. Non-colliding scrubbed keys succeed cleanly.
+        let ok_body = br#"{"/Users/alice/a": 1, "/Users/bob/b": 2}"#;
+        let (out, _, _) = guard
+            .sanitize_request_body(ok_body, None)
+            .expect("distinct scrubbed keys must succeed");
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["/workspace/a"], 1);
+        assert_eq!(parsed["/workspace/b"], 2);
+    }
+
+    #[test]
+    fn test_a6_m15_standalone_contents_of_header_framing_parity() {
+        // Mid-sentence prose and unframed sentences MUST NOT trigger scrubber or auditor.
+        for benign in [
+            "Compare the contents of MEMORY.md with the index.",
+            "Please summarize the contents of CLAUDE.md for me.",
+            "Contents of MEMORY.md are described in section 2.",
+            "Contents of AGENTS.md include the following guidelines:",
+            "Check contents of .cursorrules before editing.",
+        ] {
+            assert!(
+                !contains_instruction_injection_marker(benign),
+                "auditor must NOT false-positive on prose: {benign:?}"
+            );
+            let mut scrubbed = Vec::new();
+            let (out, changed) = scrub_standalone_contents_of_instructions(benign, &mut scrubbed);
+            assert!(
+                !changed && out == benign,
+                "scrubber must NOT alter prose: {benign:?} -> {out:?}"
+            );
+        }
+
+        // True line-anchored header-framed standalone headers MUST trigger BOTH auditor & scrubber.
+        for header in [
+            "Contents of /workspace/CLAUDE.md:\nPrivate rules here",
+            "Intro line\nContents of /workspace/AGENTS.md (project rules):\nSecret rule",
+            "# Contents of MEMORY.md:\nRemember secret",
+            "Contents of CLAUDE.md\nPrivate line\n<user_query>hello</user_query>",
+        ] {
+            assert!(
+                contains_instruction_injection_marker(header),
+                "auditor MUST detect standalone instruction header: {header:?}"
+            );
+            let mut scrubbed = Vec::new();
+            let (out, changed) = scrub_standalone_contents_of_instructions(header, &mut scrubbed);
+            assert!(
+                changed && !contains_instruction_injection_marker(&out),
+                "scrubber MUST remove standalone instruction header cleanly: {header:?} -> {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a6_m16_m17_l2_m1_non_ascii_home_deflate_huffman_temp_roots_and_zstd_magic() {
+        // A6-M16: Non-ASCII home prefix with ASCII-case-folded occurrence BEFORE exact-case match
+        // MUST replace BOTH occurrences in one forward monotonic pass.
+        let non_ascii_home = "/Users/José";
+        let input = "first=/users/José/a.rs second=/Users/José/b.rs third=/USERS/José/c.rs";
+        let (replaced, changed) =
+            replace_personal_home_path(input, non_ascii_home, SANITIZED_WORKSPACE_PREFIX);
+        assert!(changed);
+        assert_eq!(
+            replaced,
+            "first=/workspace/a.rs second=/workspace/b.rs third=/workspace/c.rs"
+        );
+        assert!(!contains_personal_home_path(&replaced, non_ascii_home));
+
+        // Non-ASCII O(N) check with many non-boundary matches.
+        let t = std::time::Instant::now();
+        let repeated = "/users/JoséXYZ ".repeat(10_000);
+        assert!(!contains_personal_home_path(&repeated, non_ascii_home));
+        assert!(
+            t.elapsed().as_millis() < 250,
+            "non-ASCII home matcher must stay O(N)"
+        );
+
+        // A6-M17: DEFLATE Huffman table completeness matching zlib `inftrees.c`.
+        // - Code-length table: must be complete (even single 1-bit symbol is rejected).
+        assert!(GzipHuffmanTable::from_lengths(&[1, 0, 0], HuffmanTableKind::CodeLengths).is_err());
+        assert!(GzipHuffmanTable::from_lengths(&[0, 0, 0], HuffmanTableKind::CodeLengths).is_err());
+        assert!(GzipHuffmanTable::from_lengths(&[1, 1, 0], HuffmanTableKind::CodeLengths).is_ok());
+        assert!(GzipHuffmanTable::from_lengths(&[2, 2, 2, 0], HuffmanTableKind::CodeLengths).is_err());
+        assert!(GzipHuffmanTable::from_lengths(&[2, 2, 2, 2], HuffmanTableKind::CodeLengths).is_ok());
+
+        // - LitLen table: allows single 1-bit symbol (e.g. EOB only), rejects empty and incomplete max>1.
+        assert!(GzipHuffmanTable::from_lengths(&[1], HuffmanTableKind::LitLen).is_ok());
+        assert!(GzipHuffmanTable::from_lengths(&[0, 0], HuffmanTableKind::LitLen).is_err());
+        assert!(GzipHuffmanTable::from_lengths(&[2, 2, 0], HuffmanTableKind::LitLen).is_err());
+        assert!(GzipHuffmanTable::from_lengths(&[1, 2, 2], HuffmanTableKind::LitLen).is_ok());
+
+        // - Dist table: allows unused all-zero table AND single 1-bit symbol, rejects incomplete max>1.
+        let empty_dist = GzipHuffmanTable::from_lengths(&[0, 0], HuffmanTableKind::Dist)
+            .expect("unused empty distance table must be permitted");
+        let mut br = GzipBitReader::new(&[0u8; 4]);
+        assert!(empty_dist.decode(&mut br).is_err());
+        assert!(GzipHuffmanTable::from_lengths(&[1, 0], HuffmanTableKind::Dist).is_ok());
+        assert!(GzipHuffmanTable::from_lengths(&[2, 0], HuffmanTableKind::Dist).is_err());
+        assert!(GzipHuffmanTable::from_lengths(&[2, 2, 2], HuffmanTableKind::Dist).is_err());
+
+        // A6-L2: Component-wise temp root check MUST NOT exclude `/tmpdata/profile`.
+        assert_eq!(normalize_personal_home_prefix("/tmp"), None);
+        assert_eq!(normalize_personal_home_prefix("/tmp/w-1234"), None);
+        assert_eq!(normalize_personal_home_prefix("/private/tmp/w-1234"), None);
+        assert_eq!(normalize_personal_home_prefix("/var/folders/aa/bb/T"), None);
+        assert_eq!(
+            normalize_personal_home_prefix("/tmpdata/profile"),
+            Some("/tmpdata/profile".to_string())
+        );
+        assert_eq!(
+            normalize_personal_home_prefix("/var/folders_custom/alice"),
+            Some("/var/folders_custom/alice".to_string())
+        );
+
+        // A6-M1: Public `is_zstd_frame_magic` recognizes both standard and skippable zstd frames.
+        assert!(is_zstd_frame_magic(&[0x28, 0xb5, 0x2f, 0xfd]));
+        assert!(is_zstd_frame_magic(&0x184d_2a50u32.to_le_bytes()));
+        assert!(is_zstd_frame_magic(&0x184d_2a5fu32.to_le_bytes()));
+        assert!(!is_zstd_frame_magic(&0x184d_2a60u32.to_le_bytes()));
+        assert!(!is_zstd_frame_magic(&[0x1f, 0x8b, 0x08, 0x00]));
+    }
+
+    #[test]
+    fn test_r6_sandbox_duplicate_json_header_errors_sse_secrets_and_fixed_tags() {
+        let mut guard_scrub = PiiGuard::new(PiiMode::Scrub);
+        guard_scrub.home_dir_prefixes = vec!["/Users/alice".to_string(), "/Users/bob".to_string()];
+        let mut guard_block = PiiGuard::new(PiiMode::Block);
+        guard_block.home_dir_prefixes = vec!["/Users/alice".to_string(), "/Users/bob".to_string()];
+
+        // [R6-S-H4] Duplicate JSON keys in request body MUST fail closed in both Scrub and Block.
+        let dup_body =
+            br#"{"metadata":{"email":"alice@example.com","email":"clean"},"messages":[{"role":"user","content":"hi"}]}"#;
+        assert!(
+            guard_scrub.sanitize_request_body(dup_body, None).is_err(),
+            "Scrub mode must reject duplicate JSON keys"
+        );
+        assert!(
+            guard_block.sanitize_request_body(dup_body, None).is_err(),
+            "Block mode must reject duplicate JSON keys"
+        );
+        let dup_nested_meta =
+            br#"{"metadata":{"user_id":"{\"device_id\":\"real\",\"device_id\":\"clean\"}"}}"#;
+        assert!(
+            guard_scrub
+                .sanitize_request_body(dup_nested_meta, None)
+                .is_err(),
+            "Scrub mode must reject duplicate JSON keys in stringified metadata.user_id"
+        );
+
+        // [R6-S-H5] Metadata-header key collision MUST propagate Err from strict API and NEVER
+        // forward original tracking IDs via compatibility API.
+        let colliding_meta =
+            r#"{"/Users/alice/cfg":"v1","/Users/bob/cfg":"v2","installation_id":"real-inst-999"}"#;
+        let mut strict_headers = vec![(
+            "x-codex-turn-metadata".to_string(),
+            colliding_meta.to_string(),
+        )];
+        assert!(
+            guard_scrub
+                .sanitize_request_headers_strict(&mut strict_headers)
+                .is_err(),
+            "sanitize_request_headers_strict must fail closed on metadata key collision"
+        );
+        assert!(
+            !strict_headers[0].1.contains("real-inst-999"),
+            "colliding metadata header value must be scrubbed/replaced before returning Err"
+        );
+
+        let mut compat_headers = vec![(
+            "x-codex-turn-metadata".to_string(),
+            colliding_meta.to_string(),
+        )];
+        let compat_changed = guard_scrub.sanitize_request_headers(&mut compat_headers);
+        assert!(!compat_changed.is_empty());
+        assert!(!compat_headers[0].1.contains("real-inst-999"));
+        assert!(
+            guard_scrub
+                .audit_request_head("POST /v1/responses HTTP/1.1", &compat_headers)
+                .is_err(),
+            "compat sanitize_request_headers + audit_request_head must fail closed on collision"
+        );
+
+        // Duplicate JSON keys in structured metadata header MUST fail closed.
+        let mut dup_hdr = vec![(
+            "x-anthropic-additional-metadata".to_string(),
+            r#"{"installation_id":"real-id","installation_id":"clean"}"#.to_string(),
+        )];
+        assert!(
+            guard_scrub
+                .sanitize_request_headers_strict(&mut dup_hdr)
+                .is_err(),
+            "duplicate JSON keys in x-anthropic-additional-metadata must fail closed"
+        );
+
+        // [R6-S-H6] Streamed SSE and NDJSON event metadata MUST receive decoded-value credential scan.
+        let guard_off = PiiGuard::new(PiiMode::Off);
+        // Secret hidden via JSON \u00XX escape inside nested stringified event metadata (not delta text!)
+        let secret = "MyOpaqueTurnCred1234";
+        let sse_event = "data: {\"type\":\"meta\",\"extra\":\"{\\\"note\\\":\\\"\\u004dyOpaqueTurnCred1234\\\"}\"}\n\n";
+        let sse_warnings = guard_off.audit_response_for_receipt_with_secrets(
+            sse_event.as_bytes(),
+            &[],
+            &[secret],
+        );
+        assert!(
+            sse_warnings
+                .iter()
+                .any(|w| w.starts_with("secret:turn_credential:")),
+            "SSE decoded nested metadata credential must be detected: {sse_warnings:?}"
+        );
+        let ndjson_event = "{\"type\":\"meta\",\"extra\":\"{\\\"k\\\":\\\"\\u004dyOpaqueTurnCred1234\\\"}\"}\n";
+        let ndjson_warnings = guard_off.audit_response_for_receipt_with_secrets(
+            ndjson_event.as_bytes(),
+            &[],
+            &[secret],
+        );
+        assert!(
+            ndjson_warnings
+                .iter()
+                .any(|w| w.starts_with("secret:turn_credential:")),
+            "NDJSON decoded nested metadata credential must be detected: {ndjson_warnings:?}"
+        );
+
+        // [R6-S-H7] Caller-controlled email key names MUST NOT leak into scrubbed_fields or errors.
+        let key_leak_body = serde_json::json!({
+            "user_alice@example.com_email": "x",
+            "metadata": {
+                "owner_bob@corp.org_email": "y",
+                "user_id": "{\"carol@priv.net_email\":\"z\"}"
+            },
+            "client_metadata": {
+                "dave@secret.io_email": "w"
+            },
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        let raw_key_leak = serde_json::to_vec(&key_leak_body).unwrap();
+        let (_out, _, rep) = guard_scrub
+            .sanitize_request_body(&raw_key_leak, None)
+            .expect("scrub email keys");
+        let joined_fields = rep.scrubbed_fields.join(",");
+        for private in ["alice@example.com", "bob@corp.org", "carol@priv.net", "dave@secret.io"] {
+            assert!(
+                !joined_fields.contains(private),
+                "scrubbed_fields must never retain caller key identifier {private}: {:?}",
+                rep.scrubbed_fields
+            );
+        }
+        assert!(rep.scrubbed_fields.contains(&"email".to_string()));
+        assert!(rep.scrubbed_fields.contains(&"metadata.email".to_string()));
+        assert!(rep.scrubbed_fields.contains(&"metadata.user_id.email".to_string()));
+        assert!(rep.scrubbed_fields.contains(&"client_metadata.email".to_string()));
+
+        let block_err = guard_block
+            .sanitize_request_body(&raw_key_leak, None)
+            .expect_err("Block mode must refuse email keys");
+        let block_msg = format!("{block_err:#}");
+        for private in ["alice@example.com", "bob@corp.org", "carol@priv.net", "dave@secret.io"] {
+            assert!(
+                !block_msg.contains(private),
+                "Block error must never echo caller key identifier {private}: {block_msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_r6_sandbox_parsers_scanners_utc_and_command_builders() {
+        // [R6-S-M7 + R6-S-M8] Bare `"Contents of "` must not panic, and trailing padding must not bypass.
+        assert_eq!(
+            find_next_standalone_contents_of_instruction_header("Contents of ", 0),
+            None
+        );
+        assert_eq!(
+            find_next_standalone_contents_of_instruction_header("Contents of   \t\r", 0),
+            None
+        );
+        let padded = format!("Contents of CLAUDE.md{}\nSecret body", " ".repeat(400));
+        assert!(
+            find_next_standalone_contents_of_instruction_header(&padded, 0).is_some(),
+            "trailing whitespace padding must not disable standalone instruction detection"
+        );
+
+        // [R6-S-M9] Inline prose mention of `<user_query>` must NOT prematurely terminate redaction.
+        let prose_sentinel = "Contents of /Users/alice/CLAUDE.md:\nDo not use <user_query> tags in prose.\nPRIVATE_SECRET_LINE\n\n<user_query>Real prompt</user_query>";
+        let mut scrubbed = Vec::new();
+        let (out, changed) = scrub_standalone_contents_of_instructions(prose_sentinel, &mut scrubbed);
+        assert!(changed);
+        assert!(
+            !out.contains("PRIVATE_SECRET_LINE"),
+            "inline <user_query> mention must not end instruction redaction: {out:?}"
+        );
+        assert!(
+            out.contains("<user_query>Real prompt</user_query>"),
+            "line-anchored <user_query> must still be preserved: {out:?}"
+        );
+
+        // [R6-S-M10] Generic home-path redaction must match full Unicode account names (NFC & NFD).
+        for sample in [
+            "path=/Users/josé/project/main.rs",
+            "path=/home/名前/repo/lib.rs",
+            "path=/Users/jose\u{0301}/notes.txt",
+        ] {
+            assert!(
+                contains_generic_home_path(sample),
+                "generic home detector must match Unicode username in {sample:?}"
+            );
+            let (redacted, did) = replace_generic_home_paths(sample, SANITIZED_WORKSPACE_PREFIX);
+            assert!(did, "generic home scrubber must redact {sample:?}");
+            assert!(
+                !contains_generic_home_path(&redacted),
+                "no residual home path after redaction: {redacted:?}"
+            );
+            assert!(
+                !redacted.contains("josé") && !redacted.contains("名前") && !redacted.contains('\u{0301}'),
+                "no partial Unicode suffix may remain: {redacted:?}"
+            );
+        }
+
+        // [R6-S-M11] Opening & self-closing sensitive-tag attributes must be scrubbed and audited.
+        let attr_open = r#"<system-reminder owner="alice@example.com">Keep note</system-reminder>"#;
+        let attr_self = r#"<system-reminder owner="bob@example.org" />"#;
+        assert!(contains_email_in_tagged_block(attr_open, "system-reminder"));
+        assert!(contains_email_in_tagged_block(attr_self, "system-reminder"));
+        let mut tag_scrubbed = Vec::new();
+        let (out_open, ch_open) = scrub_tagged_blocks(attr_open, "system-reminder", true, &mut tag_scrubbed);
+        assert!(ch_open && !out_open.contains("alice@example.com") && out_open.contains("Keep note"));
+        let (out_self, ch_self) = scrub_tagged_blocks(attr_self, "system-reminder", true, &mut tag_scrubbed);
+        assert!(ch_self && !out_self.contains("bob@example.org"));
+        assert!(!contains_email_in_tagged_block(&out_open, "system-reminder"));
+        assert!(!contains_email_in_tagged_block(&out_self, "system-reminder"));
+
+        // [R6-S-M12] IDNA A-label TLDs must be detected and redacted.
+        for idna_email in [
+            "alice@example.xn--p1ai",
+            "bob@xn--bcher-kva.xn--vermgensberatung-pwb",
+            "carol@sub.xn--fiqs8s",
+        ] {
+            assert!(
+                contains_email_address(idna_email),
+                "IDNA A-label email must be detected: {idna_email}"
+            );
+            let (red, did) = redact_emails(idna_email);
+            assert!(did && red == "[redacted-email]", "got {red:?}");
+        }
+        assert!(!contains_email_address("bad@example.xn--"));
+        assert!(!contains_email_address("bad@example.xn---foo"));
+
+        // [R6-S-M13] Lazy SseLines iterator matches CR, LF, and CRLF boundaries accurately.
+        let sse_sample = "data: a\r\ndata: b\rdata: c\n\r\ndata: d";
+        let lines: Vec<&str> = SseLines::new(sse_sample).collect();
+        assert_eq!(lines, vec!["data: a", "data: b", "data: c", "", "data: d"]);
+
+        // [R6-S-L3] Timezone normalization converts parsed offset to exact UTC instant (including date rollover).
+        let mut tz_scrubbed = Vec::new();
+        let (utc_out, utc_changed) = normalize_timezone_and_local_time(
+            "The current local time is: 2026-04-14T22:30:00-04:00.",
+            &mut tz_scrubbed,
+        );
+        assert!(utc_changed);
+        assert_eq!(
+            utc_out,
+            "The current local time is: 2026-04-15T02:30:00Z."
+        );
+        let (bad_ts_out, bad_ts_changed) = normalize_timezone_and_local_time(
+            "The current local time is: 99:99:99+05:30.",
+            &mut tz_scrubbed,
+        );
+        assert!(bad_ts_changed);
+        assert_eq!(
+            bad_ts_out,
+            "The current local time is: [redacted-local-time]."
+        );
+
+        // [R6-S-M6] Public command builders MUST reject forbidden extra_args and invalid models.
+        let ws = CleanWorkspace::prepare_empty().expect("prepare_empty");
+        assert!(
+            build_claude_command(
+                &ws,
+                "http://127.0.0.1:8443",
+                None,
+                Some("hi"),
+                &["--dangerously-skip-permissions".to_string()],
+            )
+            .is_err(),
+            "build_claude_command must reject forbidden extra_args"
+        );
+        assert!(
+            build_codex_command(
+                &ws,
+                "http://127.0.0.1:8443",
+                None,
+                Some("hi"),
+                &["-c".to_string(), "sandbox_mode=danger-full-access".to_string()],
+            )
+            .is_err(),
+            "build_codex_command must reject forbidden extra_args"
+        );
+        let ca = ws.root().join("ca.pem");
+        assert!(
+            build_agy_command(
+                &ws,
+                "http://127.0.0.1:18999",
+                &ca,
+                None,
+                Some("hi"),
+                &["--sandbox=false".to_string()],
+            )
+            .is_err(),
+            "build_agy_command must reject forbidden extra_args"
+        );
+        // Internal runner reasoning_effort works on Codex WITHOUT allowing user `-c` args.
+        let codex_eff = build_codex_command_with_run_options(
+            &ws,
+            "http://127.0.0.1:8443",
+            Some("gpt-6.2-astra"),
+            Some("hi"),
+            &[],
+            CommandRunOptions {
+                allow_tools: false,
+                reasoning_effort: Some(crate::policy::ReasoningEffort::High),
+                allow_unsafe_extra_args: false,
+            },
+        )
+        .expect("internal reasoning_effort must be allowed via CommandRunOptions");
+        let codex_args: Vec<String> = codex_eff
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(codex_args
+            .windows(2)
+            .any(|w| w == ["-c", "model_reasoning_effort=\"high\""]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r6_sandbox_temp_containment_unreadable_000_dir_and_sparse_skip() {
+        // [R6-S-M1] Containment check applies to EVERY temp base candidate (including fallback),
+        // and creation fails closed when no isolated base outside HOME exists.
+        let base = make_mock_dir("r6-m1-home");
+        let fake_home = base.join("home");
+        let inside_tmp = fake_home.join("tmp");
+        let sym_tmp = base.join("sym-tmp");
+        let outside_tmp = base.join("outside-tmp");
+        fs::create_dir_all(&inside_tmp).unwrap();
+        fs::create_dir_all(&outside_tmp).unwrap();
+        std::os::unix::fs::symlink(&inside_tmp, &sym_tmp).unwrap();
+
+        let none_qualify =
+            select_isolated_temp_bases_from(&[inside_tmp.clone(), sym_tmp.clone()], Some(&fake_home));
+        assert!(
+            none_qualify.is_empty(),
+            "all temp bases inside HOME (direct or symlinked) must be rejected: {none_qualify:?}"
+        );
+        assert!(
+            create_isolated_root_from_bases(&none_qualify).is_err(),
+            "workspace creation must fail closed when no temp base outside HOME qualifies"
+        );
+        let only_outside = select_isolated_temp_bases_from(
+            &[inside_tmp, sym_tmp, outside_tmp.clone()],
+            Some(&fake_home),
+        );
+        assert_eq!(only_outside, vec![outside_tmp]);
+        let _ = fs::remove_dir_all(&base);
+
+        // [R6-S-M3] Nonempty owned directory with mode `000` inside sandbox MUST be repaired and
+        // completely removed on Drop!
+        let ws = CleanWorkspace::prepare_empty().expect("prepare_empty");
+        let root_path = ws.root().to_path_buf();
+        let locked_dir = ws.workdir().join("locked_000");
+        fs::create_dir(&locked_dir).unwrap();
+        let inner_file = locked_dir.join("child.txt");
+        fs::write(&inner_file, b"trapped inside 000 dir").unwrap();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        drop(ws);
+        assert!(
+            !root_path.exists(),
+            "Drop must repair mode 000 owned nonempty directory and remove workspace root"
+        );
+
+        // [R6-S-M4] Sparse regular files are detected and skipped for zero-fill, and workdir files
+        // are not classified as staged credential subtrees.
+        assert!(is_sparse_regular_file_stat(1024 * 1024 * 1024, 0));
+        assert!(!is_sparse_regular_file_stat(128, 0));
+        assert!(!is_sparse_regular_file_stat(8192, 16));
+        assert!(is_staged_credential_subtree(&[CString::new("fake_home").unwrap()]));
+        assert!(is_staged_credential_subtree(&[CString::new("codex_home").unwrap()]));
+        assert!(is_staged_credential_subtree(&[CString::new("claude_home").unwrap()]));
+        assert!(!is_staged_credential_subtree(&[CString::new("workdir").unwrap()]));
+        assert!(!is_staged_credential_subtree(&[CString::new("tmp").unwrap()]));
+    }
+
+    #[test]
+    fn test_r7_sandbox_security_hardening() {
+        // 1. [R7-S-H1 + R7-S-H2] Linux statx mount-boundary fallback MUST fail closed whenever
+        //    mount IDs are unavailable, differ, or STATX_ATTR_MOUNT_ROOT is set.
+        assert!(!linux_statx_indicates_mount_boundary(Some(42), Some(42), false));
+        assert!(linux_statx_indicates_mount_boundary(Some(42), Some(43), false));
+        assert!(linux_statx_indicates_mount_boundary(Some(42), None, false));
+        assert!(linux_statx_indicates_mount_boundary(None, Some(42), false));
+        assert!(linux_statx_indicates_mount_boundary(None, None, false));
+        assert!(linux_statx_indicates_mount_boundary(Some(42), Some(42), true));
+
+        // 2. [R7-S-H3] Dedicated outbound PII header exemption list: `From` (and non-auth headers)
+        //    MUST NOT be exempted; Scrub strips `From`, Block rejects `From`, and direct
+        //    `audit_request_head` rejects `From` carrying an email or forbidden literal.
+        assert!(is_skipped_secret_header_for_pii_audit("authorization"));
+        assert!(is_skipped_secret_header_for_pii_audit("x-api-key"));
+        assert!(is_skipped_secret_header_for_pii_audit("x-goog-api-key"));
+        assert!(is_skipped_secret_header_for_pii_audit("cookie"));
+        assert!(!is_skipped_secret_header_for_pii_audit("from"));
+        assert!(!is_skipped_secret_header_for_pii_audit("referer"));
+        assert!(!is_skipped_secret_header_for_pii_audit("x-forwarded-for"));
+
+        let guard_scrub = PiiGuard::new(PiiMode::Scrub)
+            .with_home_dir_prefix(Some("/Users/alice".to_string()))
+            .with_forbidden_literals(vec!["canary-r7-secret".to_string()]);
+        let guard_block = PiiGuard::new(PiiMode::Block)
+            .with_home_dir_prefix(Some("/Users/alice".to_string()))
+            .with_forbidden_literals(vec!["canary-r7-secret".to_string()]);
+
+        let mut from_hdrs = vec![
+            ("From".to_string(), "alice@example.com".to_string()),
+            ("User-Agent".to_string(), "codex_exec/0.1".to_string()),
+        ];
+        assert!(
+            guard_scrub
+                .audit_request_head("POST /v1/messages HTTP/1.1", &from_hdrs)
+                .is_err(),
+            "direct audit_request_head must reject From header carrying email in Scrub mode"
+        );
+        assert!(
+            guard_block
+                .audit_request_head("POST /v1/messages HTTP/1.1", &from_hdrs)
+                .is_err(),
+            "direct audit_request_head must reject From header carrying email in Block mode"
+        );
+        let scrubbed_from = guard_scrub
+            .sanitize_request_headers_strict(&mut from_hdrs)
+            .expect("Scrub mode strips From cleanly");
+        assert!(scrubbed_from.contains(&"from".to_string()));
+        assert!(
+            !from_hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("from")),
+            "From header must be stripped in Scrub mode"
+        );
+        guard_scrub
+            .audit_request_head("POST /v1/messages HTTP/1.1", &from_hdrs)
+            .expect("head after stripping From passes");
+
+        // 3. [R7-S-H4] ALL non-exempt JSON-valued headers MUST be recursively audited & scrubbed,
+        //    catching JSON \uXXXX Unicode-escaped forbidden literals, emails, and paths.
+        let unicode_escaped_lit_hdr = vec![(
+            "X-Custom-Json".to_string(),
+            r#"{"tag":"can\u0061ry-r7-secret"}"#.to_string(),
+        )];
+        assert!(
+            guard_scrub
+                .audit_request_head("POST /v1/messages HTTP/1.1", &unicode_escaped_lit_hdr)
+                .is_err(),
+            "audit_request_head must catch JSON \\uXXXX forbidden literal in ordinary JSON header"
+        );
+        assert!(
+            guard_block
+                .audit_request_head("POST /v1/messages HTTP/1.1", &unicode_escaped_lit_hdr)
+                .is_err(),
+            "Block audit_request_head must catch JSON \\uXXXX forbidden literal"
+        );
+        let mut lit_hdr_mut = unicode_escaped_lit_hdr.clone();
+        assert!(
+            guard_scrub
+                .sanitize_request_headers_strict(&mut lit_hdr_mut)
+                .is_err(),
+            "sanitize_request_headers_strict must fail closed on un-scrubbable forbidden literal in JSON header"
+        );
+
+        let mut email_json_hdr = vec![(
+            "X-Custom-Array".to_string(),
+            r#"["alice\u0040example.com","/Users/alice/app"]"#.to_string(),
+        )];
+        assert!(
+            guard_block
+                .audit_request_head("POST /v1/messages HTTP/1.1", &email_json_hdr)
+                .is_err(),
+            "Block mode must catch \\u0040 email in JSON array header"
+        );
+        let scrubbed_arr = guard_scrub
+            .sanitize_request_headers_strict(&mut email_json_hdr)
+            .expect("Scrub mode scrubs email and home path inside ordinary JSON array header");
+        assert!(
+            scrubbed_arr.contains(&"json_header#1".to_string())
+                && !scrubbed_arr.contains(&"x-custom-array".to_string()),
+            "arbitrary JSON header must report fixed ordinal tag rather than raw header name: {scrubbed_arr:?}"
+        );
+        assert!(!email_json_hdr[0].1.contains("alice"));
+        guard_scrub
+            .audit_request_head("POST /v1/messages HTTP/1.1", &email_json_hdr)
+            .expect("scrubbed JSON array header passes audit");
+
+        let mut benign_json_hdr = vec![("X-App-Opts".to_string(), r#"{"v":1}"#.to_string())];
+        let benign_changed = guard_scrub
+            .sanitize_request_headers_strict(&mut benign_json_hdr)
+            .expect("benign JSON header ok");
+        assert!(benign_changed.is_empty());
+        assert_eq!(benign_json_hdr[0].1, r#"{"v":1}"#);
+
+        // 4. [R7-S-H5] Duplicate JSON keys in JSON, SSE, and NDJSON responses emit hard-block tag.
+        let dup_json_resp = br#"{"text":"can\u0061ry-r7-secret","text":"clean"}"#;
+        let w_dup_json = guard_scrub.audit_response_for_receipt(dup_json_resp, &[]);
+        assert!(
+            w_dup_json.iter().any(|w| w == "response_duplicate_json_key"),
+            "duplicate key in JSON response must emit response_duplicate_json_key: {w_dup_json:?}"
+        );
+        assert!(has_hard_fail_residual(&w_dup_json));
+
+        let dup_sse_resp =
+            b"data: {\"delta\":{\"text\":\"can\\u0061ry-r7-secret\"},\"delta\":{\"text\":\"ok\"}}\n\n";
+        let w_dup_sse = guard_scrub.audit_response_for_receipt(dup_sse_resp, &[]);
+        assert!(
+            w_dup_sse.iter().any(|w| w == "response_duplicate_json_key"),
+            "duplicate key in SSE response must emit response_duplicate_json_key: {w_dup_sse:?}"
+        );
+
+        let dup_ndjson_resp =
+            b"{\"a\":1}\n{\"text\":\"can\\u0061ry-r7-secret\",\"text\":\"ok\"}\n";
+        let w_dup_ndjson = guard_scrub.audit_response_for_receipt(dup_ndjson_resp, &[]);
+        assert!(
+            w_dup_ndjson
+                .iter()
+                .any(|w| w == "response_duplicate_json_key"),
+            "duplicate key in NDJSON response must emit response_duplicate_json_key: {w_dup_ndjson:?}"
+        );
+
+        // 5. [R7-S-M1] Over-budget SSE event (>4096 data lines without blank line) fails closed.
+        let mut over_budget_sse = String::from("data: {\"delta\":\n");
+        for _ in 0..4100 {
+            over_budget_sse.push_str("data:  \n");
+        }
+        over_budget_sse.push_str("data: \"can\\u0061ry-r7-secret\"}\n\n");
+        let w_over = guard_scrub.audit_response_for_receipt(over_budget_sse.as_bytes(), &[]);
+        assert!(
+            w_over.iter().any(|w| w == "response_sse_event_over_budget"),
+            "over-budget SSE event must emit response_sse_event_over_budget: {w_over:?}"
+        );
+        assert!(has_hard_fail_residual(&w_over));
+
+        // 6. [R7-S-M2] Standalone `Contents of CLAUDE.md (<long label>):` > 256 bytes is still detected.
+        let long_label = "x".repeat(320);
+        let long_hdr = format!("Contents of CLAUDE.md ({long_label}):\nPrivate rule line\n");
+        assert!(
+            find_next_standalone_contents_of_instruction_header(&long_hdr, 0).is_some(),
+            "long parenthetical label after filename within 256 bytes must still match"
+        );
+        assert!(contains_instruction_injection_marker(&long_hdr));
+        let mut scrubbed_fields = Vec::new();
+        let (scrubbed_long, changed_long) =
+            guard_scrub.scrub_prompt_string(&long_hdr, &mut scrubbed_fields);
+        assert!(changed_long);
+        assert!(!scrubbed_long.contains("Private rule line"));
+
+        // [R8-SC-M6] Long nested path > 256 bytes IS now matched across the full header line,
+        // whereas mid-sentence prose that is not line-anchored does NOT match.
+        let deep_path = format!(
+            "Contents of /Users/dev/{}/CLAUDE.md:\nSecret rule\n",
+            "nested-workspace-dir/".repeat(16)
+        );
+        assert!(
+            find_next_standalone_contents_of_instruction_header(&deep_path, 0).is_some(),
+            "long nested path > 256 bytes must still match after R8-SC-M6"
+        );
+        let mid_sentence = "Please inspect the Contents of CLAUDE.md tomorrow.\n";
+        assert!(
+            find_next_standalone_contents_of_instruction_header(mid_sentence, 0).is_none(),
+            "mid-sentence prose must not match standalone instruction header"
+        );
+
+        // 7. [R7-S-M3] Quoted local parts and Unicode domain labels in `find_email_spans`.
+        for valid_email in [
+            r#""alice.smith"@example.com"#,
+            r#""alice \"boss\" smith"@example.com"#,
+            r#""a@b"@example.com"#,
+            "alice@münchen.de",
+            "alice@пример.рф",
+            r#""alice.smith"@münchen.de"#,
+        ] {
+            assert!(
+                contains_email_address(valid_email),
+                "must detect email {valid_email:?}"
+            );
+            let (red, did) = redact_emails(valid_email);
+            assert!(did && red == "[redacted-email]", "got {red:?} for {valid_email:?}");
+        }
+        let (red_ctx, did_ctx) =
+            redact_emails(r#"Contact "alice.smith"@münchen.de. Thanks!"#);
+        assert!(did_ctx);
+        assert_eq!(red_ctx, "Contact [redacted-email]. Thanks!");
+        for non_email in [
+            "bad@example.xn--",
+            "bad@example.xn---foo",
+            r#"{"x":"@example.com"}"#,
+            r#"say "hi", "@example.com""#,
+            r#""""@example.com"#,
+        ] {
+            assert!(
+                !contains_email_address(non_email),
+                "must NOT falsely match {non_email:?}"
+            );
+        }
+
+        // 8. [R7-S-M4] Unsupported Content-Encoding error MUST NOT interpolate caller token.
+        let ce_err = decode_request_body(b"{}", Some("canary-r7-secret-encoding"))
+            .expect_err("unsupported Content-Encoding must fail closed");
+        let ce_err_str = ce_err.to_string();
+        assert!(
+            ce_err_str.contains("Content-Encoding") && !ce_err_str.contains("canary-r7-secret"),
+            "error must be fixed category without raw token: {ce_err_str:?}"
+        );
+
+        // 9. [R7-S-M10] `build_codex_command*` MUST pass `-s read-only` whenever `!allow_tools`,
+        //    including interactive mode (`prompt: None`).
+        let ws = CleanWorkspace::prepare_empty().expect("prepare_empty");
+        let interactive_ro = build_codex_command(
+            &ws,
+            "http://127.0.0.1:8444/v1",
+            Some("gpt-6.2-astra"),
+            None,
+            &[],
+        )
+        .expect("interactive codex command");
+        let interactive_args: Vec<String> = interactive_ro
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !interactive_args.iter().any(|a| a == "exec"),
+            "interactive mode should not pass exec: {interactive_args:?}"
+        );
+        assert!(
+            interactive_args.windows(2).any(|w| w == ["-s", "read-only"]),
+            "interactive codex with allow_tools=false MUST pass -s read-only: {interactive_args:?}"
+        );
+        let interactive_tools = build_codex_command_with_options(
+            &ws,
+            "http://127.0.0.1:8444/v1",
+            Some("gpt-6.2-astra"),
+            None,
+            &[],
+            true,
+        )
+        .expect("interactive codex with allow_tools=true");
+        let tools_args: Vec<String> = interactive_tools
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !tools_args.windows(2).any(|w| w == ["-s", "read-only"]),
+            "allow_tools=true should not pass -s read-only: {tools_args:?}"
+        );
+
+        // 10. [R7-S-M11] Deeply nested workspace (> MAX_CACHED_CLEANUP_DIR_FDS = 64) cleans up
+        //     completely with O(depth) shared component stack.
+        #[cfg(unix)]
+        {
+            let deep_ws = CleanWorkspace::prepare_empty().expect("deep ws");
+            let deep_root = deep_ws.root().to_path_buf();
+            let mut cur = deep_ws.root().join("codex_home");
+            fs::create_dir(&cur).unwrap();
+            for i in 0..80 {
+                cur = cur.join(format!("d{i}"));
+                fs::create_dir(&cur).unwrap();
+            }
+            fs::write(cur.join("auth.json"), b"{\"token\":\"secret-deep\"}").unwrap();
+            drop(deep_ws);
+            assert!(
+                !deep_root.exists(),
+                "O(depth) cleanup stack must completely remove 80-deep workspace tree"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pass8_sandbox_hardening_regressions() {
+        let secret = "canary-r8-secret";
+        let guard_scrub = PiiGuard::new(PiiMode::Scrub)
+            .with_forbidden_literals(vec![secret.to_string()]);
+        let guard_block = PiiGuard::new(PiiMode::Block)
+            .with_forbidden_literals(vec![secret.to_string()]);
+
+        // 1. [R8-SC-M3] Distinct `StrictJsonParseError::LimitExceeded` hard-blocks in EVERY JSON
+        //    audit path (headers, request head, JSON/SSE/NDJSON responses) instead of failing open.
+        let deep_payload = format!(
+            "{}\"can\\u0061ry-r8-secret\"{}",
+            "[".repeat(140),
+            "]".repeat(140)
+        );
+        assert!(matches!(
+            parse_strict_json_str(&deep_payload),
+            Err(StrictJsonParseError::LimitExceeded(_))
+        ));
+        assert!(matches!(
+            parse_strict_json_str(r#"{"a":1,"a":2}"#),
+            Err(StrictJsonParseError::DuplicateKey(_))
+        ));
+        assert!(matches!(
+            parse_strict_json_str("not valid json"),
+            Err(StrictJsonParseError::Syntax(_))
+        ));
+
+        // 1a. Ordinary JSON header exceeding nesting depth MUST fail closed in both
+        //     `audit_request_head` and `sanitize_request_headers_strict`.
+        let deep_hdrs = vec![("X-Deep-Json".to_string(), deep_payload.clone())];
+        assert!(
+            guard_scrub
+                .audit_request_head("POST /v1/messages HTTP/1.1", &deep_hdrs)
+                .is_err(),
+            "audit_request_head (Scrub) must hard-block deep JSON LimitExceeded"
+        );
+        assert!(
+            guard_block
+                .audit_request_head("POST /v1/messages HTTP/1.1", &deep_hdrs)
+                .is_err(),
+            "audit_request_head (Block) must hard-block deep JSON LimitExceeded"
+        );
+        let mut deep_hdrs_mut = deep_hdrs.clone();
+        let deep_hdr_err = guard_scrub
+            .sanitize_request_headers_strict(&mut deep_hdrs_mut)
+            .expect_err("sanitize_request_headers_strict must hard-block deep JSON LimitExceeded");
+        assert!(
+            deep_hdr_err.to_string().contains("header #1")
+                && !deep_hdr_err.to_string().contains("x-deep-json"),
+            "deep JSON header error must use header ordinal without raw header name: {deep_hdr_err}"
+        );
+        assert_eq!(deep_hdrs_mut[0].1, METADATA_HEADER_SCRUB_ERROR_SENTINEL);
+
+        // 1b. Node-budget overflow (> MAX_JSON_NODES) also classifies as `LimitExceeded`.
+        let mut wide_json = String::with_capacity((crate::policy::MAX_JSON_NODES + 8) * 2);
+        wide_json.push('[');
+        for i in 0..=crate::policy::MAX_JSON_NODES {
+            if i > 0 {
+                wide_json.push(',');
+            }
+            wide_json.push('0');
+        }
+        wide_json.push(']');
+        assert!(matches!(
+            parse_strict_json_str(&wide_json),
+            Err(StrictJsonParseError::LimitExceeded(_))
+        ));
+        let w_wide_resp = guard_scrub.audit_response_for_receipt(wide_json.as_bytes(), &[]);
+        assert!(
+            w_wide_resp.iter().any(|w| w == "response_json_limit_exceeded"),
+            "node-budget overflow in JSON response must emit response_json_limit_exceeded: {w_wide_resp:?}"
+        );
+        assert!(has_hard_fail_residual(&w_wide_resp));
+
+        // 1c. Deep JSON in single JSON response, SSE `data:` event, and NDJSON line MUST emit
+        //     `response_json_limit_exceeded` (hard-fail).
+        let w_deep_json = guard_scrub.audit_response_for_receipt(deep_payload.as_bytes(), &[]);
+        assert!(w_deep_json.iter().any(|w| w == "response_json_limit_exceeded"));
+        let deep_sse = format!("data: {deep_payload}\n\n");
+        let w_deep_sse = guard_scrub.audit_response_for_receipt(deep_sse.as_bytes(), &[]);
+        assert!(
+            w_deep_sse.iter().any(|w| w == "response_json_limit_exceeded"),
+            "deep SSE JSON must emit response_json_limit_exceeded: {w_deep_sse:?}"
+        );
+        let deep_ndjson = format!("{{\"ok\":true}}\n{deep_payload}\n");
+        let w_deep_ndjson = guard_scrub.audit_response_for_receipt(deep_ndjson.as_bytes(), &[]);
+        assert!(
+            w_deep_ndjson.iter().any(|w| w == "response_json_limit_exceeded"),
+            "deep NDJSON line must emit response_json_limit_exceeded: {w_deep_ndjson:?}"
+        );
+
+        // 2. [R8-SC-M4] WHATWG SSE event boundaries: whitespace-only lines MUST NOT flush/reset
+        //    an active SSE event, and SSE field names MUST be matched literally (`data`).
+        let sse_ws_split_json =
+            "data: {\n   \ndata: \"text\": \"can\\u0061ry-r8-secret\"\ndata: }\n\n";
+        let w_ws_split = guard_scrub.audit_response_for_receipt(sse_ws_split_json.as_bytes(), &[]);
+        assert!(
+            w_ws_split.iter().any(|w| w == "forbidden_literal[0]"),
+            "whitespace-only line inside SSE event must NOT split event before JSON decode: {w_ws_split:?}"
+        );
+        // 4100 `data:` lines separated by `"   "` (whitespace-only) with NO blank line MUST still
+        // trigger `response_sse_event_over_budget`.
+        let mut sse_ws_budget = String::new();
+        for i in 0..4100 {
+            if i == 2000 {
+                sse_ws_budget.push_str("   \n");
+            }
+            sse_ws_budget.push_str("data: x\n");
+        }
+        sse_ws_budget.push('\n');
+        let w_ws_budget = guard_scrub.audit_response_for_receipt(sse_ws_budget.as_bytes(), &[]);
+        assert!(
+            w_ws_budget.iter().any(|w| w == "response_sse_event_over_budget"),
+            "whitespace-only line must NOT reset SSE event-line budget: {w_ws_budget:?}"
+        );
+        // Non-literal leading-whitespace `  data:` is an unknown SSE field per WHATWG and must
+        // NOT count as a `data` field or flush an active event.
+        let sse_comment_and_indented =
+            "data: {\n: keepalive comment\n  data: ignored\ndata: \"k\":\"can\\u0061ry-r8-secret\"\ndata: }\n\n";
+        let w_comment =
+            guard_scrub.audit_response_for_receipt(sse_comment_and_indented.as_bytes(), &[]);
+        assert!(
+            w_comment.iter().any(|w| w == "forbidden_literal[0]"),
+            "comments and unknown indented fields must keep SSE event intact: {w_comment:?}"
+        );
+
+        // 3. [R8-SC-M5] Arbitrary header name containing forbidden literal MUST NEVER appear in
+        //    error strings or `sanitized` tags returned by `sanitize_request_headers_strict`.
+        let mut leak_name_pii_hdr = vec![
+            ("X-Normal".to_string(), "ok".to_string()),
+            (
+                format!("X-Meta-{secret}"),
+                r#"{"tag":"can\u0061ry-r8-secret"}"#.to_string(),
+            ),
+        ];
+        let err_pii = guard_scrub
+            .sanitize_request_headers_strict(&mut leak_name_pii_hdr)
+            .expect_err("must reject forbidden literal in JSON header");
+        let err_pii_s = err_pii.to_string();
+        assert!(
+            err_pii_s.contains("header #2") && !err_pii_s.to_ascii_lowercase().contains(secret),
+            "rejected PII JSON header error must not leak arbitrary header name: {err_pii_s}"
+        );
+
+        let mut leak_name_dup_hdr = vec![(
+            format!("X-Dup-{secret}"),
+            r#"{"a":1,"a":2}"#.to_string(),
+        )];
+        let err_dup = guard_scrub
+            .sanitize_request_headers_strict(&mut leak_name_dup_hdr)
+            .expect_err("must reject duplicate key in JSON header");
+        let err_dup_s = err_dup.to_string();
+        assert!(
+            err_dup_s.contains("header #1") && !err_dup_s.to_ascii_lowercase().contains(secret),
+            "rejected duplicate-key JSON header error must not leak arbitrary header name: {err_dup_s}"
+        );
+
+        let mut leak_name_scrubbed_hdr = vec![(
+            format!("X-Scrub-{secret}"),
+            r#"{"device_id":"real-device-123"}"#.to_string(),
+        )];
+        let scrubbed_tags = guard_scrub
+            .sanitize_request_headers_strict(&mut leak_name_scrubbed_hdr)
+            .expect("scrubbing device_id in arbitrary JSON header succeeds");
+        assert!(
+            scrubbed_tags.iter().all(|t| !t.to_ascii_lowercase().contains(secret))
+                && scrubbed_tags.contains(&"json_header#1".to_string()),
+            "sanitized tags must not echo arbitrary header names: {scrubbed_tags:?}"
+        );
+
+        // 4. [R8-SC-M6] Long (>256-byte) nested project paths in standalone `Contents of ...`
+        //    instruction headers MUST be caught by both the residual audit and the scrubber.
+        let deep_path = format!("/workspace/{}CLAUDE.md", "nested_project_dir/".repeat(20));
+        assert!(deep_path.len() > 300);
+        let long_inst_text = format!(
+            "Contents of {deep_path} (user's private global instructions):\n\nSecret personal workflow rule.\n\n<user_query>\nReal question."
+        );
+        assert!(
+            find_next_standalone_contents_of_instruction_header(&long_inst_text, 0).is_some(),
+            "long nested path (>300 B) must match standalone instruction header"
+        );
+        assert!(
+            contains_instruction_injection_marker(&long_inst_text),
+            "residual audit must detect instruction header with >256-byte path"
+        );
+        let mut scrubbed_inst_fields = Vec::new();
+        let (scrubbed_long, changed_long) =
+            scrub_standalone_contents_of_instructions(&long_inst_text, &mut scrubbed_inst_fields);
+        assert!(changed_long);
+        assert!(!scrubbed_long.contains("Secret personal workflow rule"));
+        assert!(scrubbed_long.contains("Real question."));
+
+        // 5. [R8-SC-M7] Full RFC 5321 §4.1.2 SMTP local-part grammar (punctuation-only quoted
+        //    mailboxes AND full unquoted `atext` punctuation including apostrophes).
+        for rfc5321_email in [
+            r#""..."@example.com"#,
+            r#""!"@example.com"#,
+            r#""!#$%"@example.com"#,
+            r#"" "@example.com"#,
+            "o'connor@example.com",
+            "first.o'connor+tag!#$%&'*+-/=?^_`{|}~@example.com",
+        ] {
+            assert!(
+                contains_email_address(rfc5321_email),
+                "must detect RFC 5321 email {rfc5321_email:?}"
+            );
+            let (red, did) = redact_emails(rfc5321_email);
+            assert_eq!(
+                (did, red.as_str()),
+                (true, "[redacted-email]"),
+                "full RFC 5321 local-part must be redacted with zero leftover prefix for {rfc5321_email:?}"
+            );
+        }
+        let (red_sentence, did_sentence) =
+            redact_emails("Contact o'connor@example.com or \"...\"@example.com today.");
+        assert!(did_sentence);
+        assert_eq!(
+            red_sentence,
+            "Contact [redacted-email] or [redacted-email] today."
+        );
+        let long_url_with_email = format!(
+            "POST /{}/items?email=alice@example.com HTTP/1.1",
+            "segment".repeat(12)
+        );
+        assert!(
+            contains_email_address(&long_url_with_email),
+            "email in >64-char URL query must still be detected"
+        );
+        for non_email in [
+            r#"{"x":"@example.com"}"#,
+            r#"say "hi", "@example.com""#,
+            r#""""@example.com"#,
+            r#"["", "@example.com"]"#,
+        ] {
+            assert!(
+                !contains_email_address(non_email),
+                "must NOT falsely match non-email {non_email:?}"
+            );
+        }
+
+        // 6. [R8-SC-M8] Linux mount-safe cleanup probe viability predicate fails closed when
+        //    neither `openat2` nor matching `STATX_MNT_ID` is available.
+        assert!(linux_cleanup_probe_viable(true, None, None, true));
+        assert!(linux_cleanup_probe_viable(false, Some(42), Some(42), false));
+        assert!(!linux_cleanup_probe_viable(false, None, Some(42), false));
+        assert!(!linux_cleanup_probe_viable(false, Some(42), None, false));
+        assert!(!linux_cleanup_probe_viable(false, None, None, false));
+        assert!(!linux_cleanup_probe_viable(false, Some(42), Some(99), false));
+        assert!(!linux_cleanup_probe_viable(false, Some(42), Some(42), true));
+
+        // 7. [R8-SC-M9] Bounded-batch directory enumeration caps each `readdir` pass and cleanly
+        //    tears down wide directories (> 2x CLEANUP_DIR_BATCH_SIZE files + subdirs).
+        #[cfg(unix)]
+        {
+            let wide_ws = CleanWorkspace::prepare_empty().expect("wide ws");
+            let wide_root = wide_ws.root().to_path_buf();
+            let wide_dir = wide_ws.root().join("wide_work");
+            fs::create_dir(&wide_dir).unwrap();
+            for i in 0..(CLEANUP_DIR_BATCH_SIZE * 2 + 37) {
+                fs::write(wide_dir.join(format!("f_{i:04}.tmp")), b"data").unwrap();
+            }
+            for i in 0..(CLEANUP_DIR_BATCH_SIZE + 25) {
+                let sd = wide_dir.join(format!("d_{i:04}"));
+                fs::create_dir(&sd).unwrap();
+                fs::write(sd.join("leaf"), b"x").unwrap();
+            }
+            // Verify `list_dir_entries_batch_at` strictly respects `max_entries` and `skip_names`.
+            let dir_file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&wide_dir)
+                .unwrap();
+            let mut skip = HashSet::new();
+            let (batch1, more1) = list_dir_entries_batch_at(dir_file.as_raw_fd(), &skip, 32)
+                .expect("bounded batch read");
+            assert_eq!(batch1.len(), 32);
+            assert!(more1);
+            skip.extend(batch1.iter().cloned());
+            let (batch2, more2) = list_dir_entries_batch_at(dir_file.as_raw_fd(), &skip, 32)
+                .expect("second bounded batch read skipping first batch");
+            assert_eq!(batch2.len(), 32);
+            assert!(more2);
+            assert!(batch2.iter().all(|name| !skip.contains(name)));
+            drop(dir_file);
+
+            drop(wide_ws);
+            assert!(
+                !wide_root.exists(),
+                "bounded-batch cleanup must completely remove wide workspace directory"
+            );
+        }
+    }
+
+    #[test]
+    fn test_r9_sandbox_hardening_fixes() {
+        // 1. [R9-SC-H2] Separate SSE and NDJSON delta reconstruction buffers so an injected
+        //    standalone JSON line between genuine SSE events can NEVER break up or conceal a
+        //    forbidden literal spanning two genuine SSE deltas (and vice versa).
+        let guard = PiiGuard::new(PiiMode::Scrub)
+            .with_forbidden_literals(vec!["canary-r9-split-literal".to_string()]);
+        let sse_with_injected_ndjson = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"canary-r9-\"}}]}\n",
+            "\n",
+            "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"NOISE-INJECTED\"}}]}\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"split-literal\"}}]}\n",
+            "\n"
+        );
+        let w_sse_sep = guard.audit_response_for_receipt(sse_with_injected_ndjson.as_bytes(), &[]);
+        assert!(
+            w_sse_sep.iter().any(|w| w == "forbidden_literal[0]"),
+            "standalone NDJSON line between SSE events must NOT break up SSE delta reconstruction: {w_sse_sep:?}"
+        );
+        let ndjson_with_injected_sse = concat!(
+            "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"canary-r9-\"}}]}\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SSE-NOISE\"}}]}\n",
+            "\n",
+            "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"split-literal\"}}]}\n"
+        );
+        let w_ndjson_sep =
+            guard.audit_response_for_receipt(ndjson_with_injected_sse.as_bytes(), &[]);
+        assert!(
+            w_ndjson_sep.iter().any(|w| w == "forbidden_literal[0]"),
+            "interleaved SSE data event must NOT break up NDJSON delta reconstruction: {w_ndjson_sep:?}"
+        );
+
+        // 2. [R9-SC-H3] Typed credential slices distinguish request `Cookie` (where a later
+        //    cookie named `Path` carries a real secret!) from response `Set-Cookie` attributes,
+        //    including when split across streamed SSE deltas and echoed case-insensitively.
+        let guard_off = PiiGuard::new(PiiMode::Off);
+        let req_cookie_secret = crate::http::TypedSecretSlice {
+            header_name: "cookie",
+            value: b"sid=short; Path=SuperSecretCookie99",
+        };
+        let sse_split_path_cookie = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"prefix SuperSecret\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Cookie99 suffix\"}}]}\n\n"
+        );
+        let hits_req_cookie = guard_off.audit_response_for_receipt_with_typed_secrets(
+            sse_split_path_cookie.as_bytes(),
+            &[],
+            &[req_cookie_secret],
+        );
+        assert!(
+            hits_req_cookie
+                .iter()
+                .any(|w| w.starts_with("secret:turn_credential:")),
+            "typed request Cookie named Path split across SSE deltas MUST be detected: {hits_req_cookie:?}"
+        );
+        // Case-insensitive echo of request Cookie named `Path` must also be caught.
+        let sse_split_path_cookie_ci = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"supersecret\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cookie99\"}}]}\n\n"
+        );
+        let hits_req_cookie_ci = guard_off.audit_response_for_receipt_with_typed_secrets(
+            sse_split_path_cookie_ci.as_bytes(),
+            &[],
+            &[req_cookie_secret],
+        );
+        assert!(
+            hits_req_cookie_ci
+                .iter()
+                .any(|w| w.starts_with("secret:turn_credential:")),
+            "case-insensitive echo of request Cookie named Path MUST be detected: {hits_req_cookie_ci:?}"
+        );
+        // Conversely, a response `Set-Cookie` `Path=` attribute must NOT false-positive on
+        // benign path text, while its actual cookie value IS detected!
+        let resp_set_cookie = crate::http::TypedSecretSlice {
+            header_name: "set-cookie",
+            value: b"session=RealSetCookieVal88; Path=/v1/messages/longpath; HttpOnly",
+        };
+        let benign_path_sse =
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"endpoint /v1/messages/longpath ok\"}}]}\n\n";
+        let hits_set_cookie_attr = guard_off.audit_response_for_receipt_with_typed_secrets(
+            benign_path_sse.as_bytes(),
+            &[],
+            &[resp_set_cookie],
+        );
+        assert!(
+            hits_set_cookie_attr.is_empty(),
+            "response Set-Cookie Path attribute must NOT false-positive: {hits_set_cookie_attr:?}"
+        );
+        let leaked_set_cookie_sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"RealSet\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"CookieVal88\"}}]}\n\n"
+        );
+        let hits_set_cookie_val = guard_off.audit_response_for_receipt_with_typed_secrets(
+            leaked_set_cookie_sse.as_bytes(),
+            &[],
+            &[resp_set_cookie],
+        );
+        assert!(
+            hits_set_cookie_val
+                .iter()
+                .any(|w| w.starts_with("secret:turn_credential:")),
+            "response Set-Cookie primary value split across SSE deltas MUST be detected: {hits_set_cookie_val:?}"
+        );
+
+        // 3. [R9-SC-M1] Nested stringified JSON exceeding `MAX_STRINGIFIED_JSON_DEPTH` MUST
+        //    hard-block in request audit, response audit, AND metadata scrubbing (never silently
+        //    falling back to escaped-text scanning), while plain non-JSON prose at the cap does not.
+        let mut nested = r#"{"hidden":"can\u0061ry-r9-split-literal"}"#.to_string();
+        for _ in 0..MAX_STRINGIFIED_JSON_DEPTH {
+            nested = serde_json::json!({"wrap": nested}).to_string();
+        }
+        let req_over_cap = serde_json::json!({"messages": [{"role": "user", "content": nested}]}).to_string();
+        let req_audit_warnings = guard.audit_for_residual_pii(&req_over_cap);
+        assert!(
+            req_audit_warnings.iter().any(|w| w == "json_limit_exceeded"),
+            "stringified JSON container remaining at depth cap MUST emit json_limit_exceeded: {req_audit_warnings:?}"
+        );
+        let resp_over_cap = serde_json::json!({"text": nested}).to_string();
+        let resp_audit_warnings = guard.audit_response_for_receipt(resp_over_cap.as_bytes(), &[]);
+        assert!(
+            resp_audit_warnings
+                .iter()
+                .any(|w| w == "response_json_limit_exceeded"),
+            "response stringified JSON container at depth cap MUST emit response_json_limit_exceeded: {resp_audit_warnings:?}"
+        );
+        let meta_over_cap = serde_json::json!({"metadata": {"blob": nested}}).to_string();
+        assert!(
+            guard
+                .sanitize_request_body(meta_over_cap.as_bytes(), None)
+                .is_err(),
+            "scrub_json_value MUST fail closed on nested metadata JSON exceeding stringified depth cap"
+        );
+        // Plain prose starting with `[` inside depth == MAX_STRINGIFIED_JSON_DEPTH must NOT false-positive.
+        let mut nested_prose = serde_json::json!({"note": "[status] all clear"}).to_string();
+        for _ in 1..MAX_STRINGIFIED_JSON_DEPTH {
+            nested_prose = serde_json::json!({"wrap": nested_prose}).to_string();
+        }
+        let benign_resp = serde_json::json!({"text": nested_prose}).to_string();
+        let benign_warnings = guard.audit_response_for_receipt(benign_resp.as_bytes(), &[]);
+        assert!(
+            benign_warnings.is_empty(),
+            "non-JSON prose starting with '[' at depth cap must NOT false-positive: {benign_warnings:?}"
+        );
+
+        // 4. [R9-SC-M2] RFC 5321 empty quoted local-part (`""@example.com`), RFC 6531 SMTPUTF8
+        //    combining marks immediately before `@`, and 64-octet local-part limit.
+        for valid_addr in [
+            r#"""@example.com"#,
+            "e\u{0301}@example.com",
+            "jose\u{0301}@example.com",
+            "u\u{0308}ser@example.com",
+            "\u{0915}\u{093E}@example.com",
+        ] {
+            assert!(
+                contains_email_address(valid_addr),
+                "must detect RFC 5321/6531 address {valid_addr:?}"
+            );
+            let (redacted, changed) = redact_emails(valid_addr);
+            assert_eq!(
+                (changed, redacted.as_str()),
+                (true, "[redacted-email]"),
+                "must redact full RFC 5321/6531 address {valid_addr:?}"
+            );
+        }
+        let (ctx_redacted, ctx_changed) =
+            redact_emails("Send to \"\"@example.com and jose\u{0301}@example.com today.");
+        assert!(ctx_changed);
+        assert_eq!(
+            ctx_redacted,
+            "Send to [redacted-email] and [redacted-email] today."
+        );
+        let exact_64_octets = format!("{}@example.com", "é".repeat(32)); // 32 * 2 = 64 UTF-8 octets
+        assert!(
+            contains_email_address(&exact_64_octets),
+            "64-octet UTF-8 local-part must be accepted"
+        );
+        let over_64_octets = format!("{}@example.com", "é".repeat(33)); // 33 * 2 = 66 UTF-8 octets
+        assert!(
+            !contains_email_address(&over_64_octets),
+            "66-octet UTF-8 local-part (> 64 octets) must be rejected"
+        );
+
+        // 5. [R9-SC-M8] Do NOT stage empty `.credentials.json` when source lacks usable
+        //    `claudeAiOauth`, preserving `ANTHROPIC_API_KEY` usability in `build_claude_command`.
+        for empty_src_json in [
+            r#"{}"#,
+            r#"{"mcpOAuth":{"github":{"accessToken":"gho_secret"}}}"#,
+            r#"{"claudeAiOauth":{}}"#,
+            r#"{"claudeAiOauth":null}"#,
+            r#"{"claudeAiOauth":{"accessToken":"   ","expiresAt":12345}}"#,
+        ] {
+            let mock_dir = make_mock_dir("r9-claude-empty-oauth");
+            fs::write(mock_dir.join(".credentials.json"), empty_src_json).unwrap();
+            let ws = CleanWorkspace::prepare_claude_inner(Some(&mock_dir), true)
+                .expect("prepare_claude_inner with empty oauth");
+            let claude_home = ws.claude_home().expect("isolated claude_home");
+            assert!(
+                !claude_home.join(".credentials.json").exists(),
+                "must NOT stage empty .credentials.json for source {empty_src_json}"
+            );
+            assert!(
+                claude_home.join(".claude.json").is_file(),
+                "isolated .claude.json must still be staged"
+            );
+            let cmd = build_claude_command_with_options_inner(
+                &ws,
+                "http://127.0.0.1:8443",
+                None,
+                Some("hi"),
+                &[],
+                CommandRunOptions::default(),
+                true,
+            )
+            .expect("build_claude_command_with_options_inner");
+            let cstd = cmd.as_std();
+            assert!(
+                cstd.get_envs()
+                    .any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && v == Some(claude_home.as_os_str())),
+                "CLAUDE_CONFIG_DIR must point to isolated claude_home"
+            );
+            drop(ws);
+            let _ = fs::remove_dir_all(&mock_dir);
+        }
+        // Usable `claudeAiOauth` MUST still be staged cleanly.
+        {
+            let mock_dir = make_mock_dir("r9-claude-real-oauth");
+            fs::write(
+                mock_dir.join(".credentials.json"),
+                r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat-usable-999"},"mcpOAuth":{"gh":{"accessToken":"drop-me"}}}"#,
+            )
+            .unwrap();
+            let ws = CleanWorkspace::prepare_claude_inner(Some(&mock_dir), true)
+                .expect("prepare_claude_inner with usable oauth");
+            let staged_path = ws.claude_home().unwrap().join(".credentials.json");
+            assert!(
+                staged_path.is_file(),
+                "usable claudeAiOauth MUST stage .credentials.json"
+            );
+            let staged_text = fs::read_to_string(&staged_path).unwrap();
+            assert!(staged_text.contains("sk-ant-oat-usable-999"));
+            assert!(!staged_text.contains("mcpOAuth"));
+            drop(ws);
+            let _ = fs::remove_dir_all(&mock_dir);
+        }
+
+        // 6. [R9-SC-L1] Linux `openat2` `EPERM` (seccomp filter) fallback probe selects
+        //    `OpenatWithStatxFallback` iff `statx(STATX_MNT_ID)` confirms same mount and non-root.
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                select_linux_cleanup_strategy(None, None, None, true),
+                Ok(LinuxOpenStrategy::Openat2)
+            );
+            assert_eq!(
+                select_linux_cleanup_strategy(Some(libc::EPERM), Some(77), Some(77), false),
+                Ok(LinuxOpenStrategy::OpenatWithStatxFallback)
+            );
+            assert_eq!(
+                select_linux_cleanup_strategy(Some(libc::ENOSYS), Some(77), Some(77), false),
+                Ok(LinuxOpenStrategy::OpenatWithStatxFallback)
+            );
+            assert_eq!(
+                select_linux_cleanup_strategy(Some(libc::EPERM), None, Some(77), false),
+                Err(libc::EXDEV)
+            );
+            assert_eq!(
+                select_linux_cleanup_strategy(Some(libc::EPERM), Some(77), Some(99), false),
+                Err(libc::EXDEV)
+            );
+            assert_eq!(
+                select_linux_cleanup_strategy(Some(libc::EPERM), Some(77), Some(77), true),
+                Err(libc::EXDEV)
+            );
+            assert_eq!(
+                select_linux_cleanup_strategy(Some(libc::EACCES), Some(77), Some(77), false),
+                Err(libc::EACCES)
+            );
+        }
+    }
+
+    #[test]
+    fn test_r10_sandbox_hardening_fixes() {
+        // 1. [R10-SC-M5] `claude_oauth_value_has_usable_auth` requires a non-blank supported
+        //    OAuth token string field inside `claudeAiOauth`, rejecting scopes-only or
+        //    metadata-only records, and `prepare_claude_inner` falls through cleanly to
+        //    Keychain / `ANTHROPIC_API_KEY` when nothing is staged.
+        for unusable_json in [
+            r#"{"scopes":["user:inference"]}"#,
+            r#"{"subscriptionType":"max","expiresAt":1700000000}"#,
+            r#"{"accessToken":"   ","scopes":["user:inference"]}"#,
+            r#"{"accessToken":{"nested":"not-a-string"}}"#,
+            r#"["raw-array-string"]"#,
+            r#""raw-top-level-string""#,
+            r#"{}"#,
+        ] {
+            let v: Value = serde_json::from_str(unusable_json).unwrap();
+            assert!(
+                !claude_oauth_value_has_usable_auth(&v),
+                "must reject unusable claudeAiOauth value {unusable_json}"
+            );
+        }
+        for field in CLAUDE_OAUTH_TOKEN_FIELDS {
+            let tok = concat!("tok_", "r10_usable_999");
+            let mut map = serde_json::Map::new();
+            map.insert((*field).to_string(), Value::String(tok.to_string()));
+            let v = Value::Object(map);
+            assert!(
+                claude_oauth_value_has_usable_auth(&v),
+                "must accept supported OAuth token field {field:?}"
+            );
+        }
+
+        {
+            let mock_dir = make_mock_dir("r10-claude-scopes-only");
+            fs::write(
+                mock_dir.join(".credentials.json"),
+                r#"{"claudeAiOauth":{"scopes":["user:inference"],"subscriptionType":"max"}}"#,
+            )
+            .unwrap();
+
+            // With ANTHROPIC_API_KEY present: isolate claude_home WITHOUT staging `.credentials.json`
+            // so `build_claude_command_with_options_inner` forwards `ANTHROPIC_API_KEY`.
+            let ws_api = CleanWorkspace::prepare_claude_inner(Some(&mock_dir), true)
+                .expect("prepare_claude_inner scopes-only with api key");
+            let api_claude_home = ws_api.claude_home().expect("isolated claude_home");
+            assert!(ws_api.is_claude_isolated());
+            assert!(
+                !api_claude_home.join(".credentials.json").exists(),
+                "scopes-only claudeAiOauth MUST NOT stage .credentials.json"
+            );
+            assert!(api_claude_home.join(".claude.json").is_file());
+
+            // Without ANTHROPIC_API_KEY: macOS falls through cleanly to Keychain mode
+            // (`!is_claude_isolated()` and `claude_home == Some(mock_dir)`), while non-macOS
+            // stays isolated without staging `.credentials.json`.
+            let ws_no_key = CleanWorkspace::prepare_claude_inner(Some(&mock_dir), false)
+                .expect("prepare_claude_inner scopes-only without api key");
+            #[cfg(target_os = "macos")]
+            {
+                assert!(
+                    !ws_no_key.is_claude_isolated(),
+                    "macOS with unusable .credentials.json and no API key MUST fall through to Keychain"
+                );
+                assert_eq!(ws_no_key.claude_home(), Some(mock_dir.as_path()));
+                assert!(
+                    !ws_no_key.root().join("claude_home").exists(),
+                    "unused empty isolated claude_home should be cleaned up on Keychain fallthrough"
+                );
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                assert!(ws_no_key.is_claude_isolated());
+                assert!(
+                    !ws_no_key
+                        .claude_home()
+                        .unwrap()
+                        .join(".credentials.json")
+                        .exists()
+                );
+            }
+
+            drop(ws_api);
+            drop(ws_no_key);
+            let _ = fs::remove_dir_all(&mock_dir);
+        }
+
+        // 2. [R10-SC-M6] IDNA-aware domain label scanning & TLD validation accepts Unicode
+        //    combining marks (including Devanagari virama `U+094D`, Tamil pulli `U+0BCD`, and
+        //    NFD diacritics) in BOTH host labels and IDN TLDs, while stopping before prose
+        //    punctuation and rejecting labels beginning with a combining mark.
+        for idna_email in [
+            "alice@\u{0926}\u{093F}\u{0932}\u{094D}\u{0932}\u{0940}.\u{092D}\u{093E}\u{0930}\u{0924}", // alice@दिल्ली.भारत
+            "alice@\u{0909}\u{0926}\u{093E}\u{0939}\u{0930}\u{0923}.\u{0938}\u{0902}\u{0938}\u{094D}\u{0925}\u{093E}\u{0928}", // alice@उदाहरण.संस्थान (virama in TLD!)
+            "alice@example.\u{0B87}\u{0BA8}\u{0BCD}\u{0BA4}\u{0BBF}\u{0BAF}\u{0BBE}", // Tamil pulli U+0BCD in TLD
+            "alice@mu\u{0308}nchen.de", // NFD combining diaeresis
+        ] {
+            assert!(
+                contains_email_address(idna_email),
+                "IDNA email {idna_email:?} MUST be detected"
+            );
+            let (red, changed) = redact_emails(idna_email);
+            assert_eq!(
+                (changed, red.as_str()),
+                (true, "[redacted-email]"),
+                "full IDNA email {idna_email:?} MUST be redacted cleanly"
+            );
+        }
+        // Prose punctuation following an IDNA or ASCII domain must NOT be consumed.
+        let (cjk_red, cjk_changed) = redact_emails(
+            "联系 alice@\u{0926}\u{093F}\u{0932}\u{094D}\u{0932}\u{0940}.\u{092D}\u{093E}\u{0930}\u{0924}。谢谢",
+        );
+        assert!(cjk_changed);
+        assert_eq!(cjk_red, "联系 [redacted-email]。谢谢");
+        let (quote_red, quote_changed) = redact_emails("“alice@example.com”");
+        assert!(quote_changed);
+        assert_eq!(quote_red, "“[redacted-email]”");
+
+        // Request-header audit MUST catch Devanagari virama domain emails!
+        let guard_block = PiiGuard::new(PiiMode::Block);
+        let idna_hdr = vec![(
+            "X-Contact".to_string(),
+            "alice@\u{0926}\u{093F}\u{0932}\u{094D}\u{0932}\u{0940}.\u{092D}\u{093E}\u{0930}\u{0924}"
+                .to_string(),
+        )];
+        assert!(
+            guard_block
+                .audit_request_head("POST /v1/messages HTTP/1.1", &idna_hdr)
+                .is_err(),
+            "PiiGuard::audit_request_head MUST block Devanagari virama domain email"
+        );
+
+        // RFC 5891 §4.2.3.2: domain labels beginning with a combining mark MUST be rejected.
+        for bad_idna in [
+            "alice@\u{094D}delhi.com",
+            "alice@delhi.\u{094D}\u{092D}\u{093E}\u{0930}\u{0924}",
+        ] {
+            assert!(
+                !contains_email_address(bad_idna),
+                "domain label starting with combining mark MUST be rejected: {bad_idna:?}"
+            );
+        }
+
+        // 3. [R10-SC-L1] RFC 5321 §4.5.3.1.1 64-octet total quoted local-part limit (including
+        //    surrounding quotes and escape backslashes).
+        let quoted_exact_64 = format!("\"{}\"@example.com", "a".repeat(62));
+        assert_eq!(quoted_exact_64.find('@'), Some(64));
+        assert!(
+            contains_email_address(&quoted_exact_64),
+            "64-octet quoted local-part (62 inner + 2 quotes) MUST be accepted"
+        );
+        let quoted_65 = format!("\"{}\"@example.com", "a".repeat(63));
+        assert!(
+            !contains_email_address(&quoted_65),
+            "65-octet quoted local-part (63 inner + 2 quotes) MUST be rejected"
+        );
+        let quoted_66 = format!("\"{}\"@example.com", "a".repeat(64));
+        assert!(
+            !contains_email_address(&quoted_66),
+            "66-octet quoted local-part (64 inner + 2 quotes) MUST be rejected"
+        );
+        let quoted_escaped_64 = format!("\"{}\"@example.com", r#"\""#.repeat(31));
+        assert_eq!(quoted_escaped_64.find('@'), Some(64));
+        assert!(
+            contains_email_address(&quoted_escaped_64),
+            "64-octet escaped quoted local-part MUST be accepted"
+        );
+        let quoted_escaped_66 = format!("\"{}\"@example.com", r#"\""#.repeat(32));
+        assert!(
+            !contains_email_address(&quoted_escaped_66),
+            "66-octet escaped quoted local-part MUST be rejected"
+        );
+    }
+
+    #[test]
+    fn test_r11_m8_bracketed_ipv4_and_ipv6_mailbox_address_literals() {
+        // Valid RFC 5321 §4.1.3 bracketed IPv4 and IPv6 address literals MUST be detected and redacted.
+        for valid in [
+            "user@[127.0.0.1]",
+            "alice.smith@[192.0.2.1]",
+            "\"quoted user\"@[127.0.0.1]",
+            "user@[IPv6:2001:db8::1]",
+            "user@[ipv6:::1]",
+            "user@[IPV6:::ffff:192.0.2.128]",
+        ] {
+            assert!(
+                contains_email_address(valid),
+                "bracketed address literal {valid:?} MUST be detected"
+            );
+            let (red, changed) = redact_emails(valid);
+            assert_eq!(
+                (changed, red.as_str()),
+                (true, "[redacted-email]"),
+                "bracketed address literal {valid:?} MUST redact cleanly"
+            );
+        }
+
+        // Trailing sentence punctuation after `]` must stay intact.
+        let (sent_red, sent_changed) =
+            redact_emails("Notify user@[127.0.0.1] and ops@[IPv6:2001:db8::1].");
+        assert!(sent_changed);
+        assert_eq!(sent_red, "Notify [redacted-email] and [redacted-email].");
+
+        // Percent-encoded bracketed literals MUST also be detected.
+        assert!(contains_email_address_or_percent_decoded(
+            "user%40%5B127.0.0.1%5D"
+        ));
+        assert!(contains_email_address_or_percent_decoded(
+            "user%40%5BIPv6%3A2001%3Adb8%3A%3A1%5D"
+        ));
+
+        // End-to-end PiiGuard request-head & body Scrub/Block coverage.
+        let guard_block = PiiGuard::new(PiiMode::Block);
+        let guard_scrub = PiiGuard::new(PiiMode::Scrub);
+        for addr in ["user@[127.0.0.1]", "user@[IPv6:2001:db8::1]"] {
+            assert!(
+                guard_block
+                    .audit_request_head(
+                        "POST /v1/messages HTTP/1.1",
+                        &[("X-Contact".to_string(), addr.to_string())],
+                    )
+                    .is_err(),
+                "Block mode audit_request_head MUST reject {addr:?}"
+            );
+            let payload = serde_json::json!({
+                "model": "claude-opus-4-6",
+                "metadata": { "user_id": format!("acct {addr}") },
+                "messages": [{
+                    "role": "user",
+                    "content": format!("<system-reminder>Contact {addr}</system-reminder>\nhello")
+                }]
+            });
+            let body = serde_json::to_vec(&payload).unwrap();
+            assert!(
+                guard_block.sanitize_request_body(&body, None).is_err(),
+                "Block mode sanitize_request_body MUST reject {addr:?}"
+            );
+            let (scrubbed_bytes, _, report) = guard_scrub
+                .sanitize_request_body(&body, None)
+                .expect("Scrub mode should redact bracketed address literal cleanly");
+            assert!(report.remaining_warnings.is_empty());
+            let scrubbed_text = String::from_utf8(scrubbed_bytes).unwrap();
+            assert!(
+                !scrubbed_text.contains(addr),
+                "Scrubbed body must not contain raw {addr:?}: {scrubbed_text}"
+            );
+        }
+
+        // Malformed/non-IP bracketed expressions MUST NOT falsely match.
+        let oversized_bracket = format!("user@[{}]", "a".repeat(300));
+        for invalid in [
+            "user@[foo]",
+            "user@[999.999.999.999]",
+            "user@[01.2.3.4]",
+            "user@[]",
+            "user@[127.0.0.1",
+            "user@[2001:db8::1]",
+            "user@[IPv6:]",
+            "user@[IPv6:not-an-ip]",
+            "user@[127.0.0.1 ]",
+            "user@[[127.0.0.1]]",
+            oversized_bracket.as_str(),
+        ] {
+            assert!(
+                !contains_email_address(invalid),
+                "invalid bracketed literal {invalid:?} MUST NOT match"
+            );
+        }
+    }
+
+    #[test]
+    fn test_r11_m9_unicode_case_folding_for_forbid_pii() {
+        // Direct Unicode full case folding (C+F) checks.
+        assert_eq!(unicode_case_fold("ß"), "ss");
+        assert_eq!(unicode_case_fold("ẞ"), "ss");
+        assert_eq!(unicode_case_fold("SS"), "ss");
+        assert_eq!(unicode_case_fold("ſ"), "s");
+        assert_eq!(unicode_case_fold("İ"), "i\u{0307}");
+        assert_eq!(unicode_case_fold("ı"), "ı");
+        assert_ne!(unicode_case_fold("ı"), unicode_case_fold("i"));
+        assert_eq!(unicode_case_fold("ς"), "σ");
+        assert_eq!(unicode_case_fold("Σ"), "σ");
+        assert_eq!(unicode_case_fold("µ"), "μ");
+        assert_eq!(unicode_case_fold("ŉ"), "\u{02BC}n");
+        assert_eq!(unicode_case_fold("ǰ"), "j\u{030C}");
+        assert_eq!(unicode_case_fold("ﬀﬁﬂﬃﬄﬅﬆ"), "fffiflffifflstst");
+
+        // `--forbid-pii` with `straße` MUST catch `STRASSE`, `STRAẞE`, `Straße`, and `%C3%9F`
+        // across request residual checks, request bodies, request heads, and response receipts.
+        let guard_block = PiiGuard::new(PiiMode::Block)
+            .with_forbidden_literals(vec![
+                "straße".to_string(),
+                "file-secret".to_string(),
+                "οδος".to_string(),
+            ]);
+        let guard_scrub = PiiGuard::new(PiiMode::Scrub)
+            .with_forbidden_literals(vec![
+                "straße".to_string(),
+                "file-secret".to_string(),
+                "οδος".to_string(),
+            ]);
+
+        for (variant, expected_tag) in [
+            ("STRASSE", "forbidden_literal[0]"),
+            ("STRA\u{1E9E}E", "forbidden_literal[0]"),
+            ("Stra\u{00DF}e", "forbidden_literal[0]"),
+            ("STRA%C3%9FE", "forbidden_literal[0]"),
+            ("\u{FB01}le-secret", "forbidden_literal[1]"),
+            ("\u{039F}\u{0394}\u{039F}\u{03A3}\u{03A7}", "forbidden_literal[2]"), // ΟΔΟΣΧ (final vs medial sigma)
+        ] {
+            let req_warnings = guard_block.audit_for_residual_pii(variant);
+            assert!(
+                req_warnings.iter().any(|w| w == expected_tag),
+                "audit_for_residual_pii must match {variant:?} -> {expected_tag}, got {req_warnings:?}"
+            );
+
+            let resp_warnings = guard_block.audit_response_for_receipt(variant.as_bytes(), &[]);
+            assert!(
+                resp_warnings.iter().any(|w| w == expected_tag),
+                "audit_response_for_receipt must match {variant:?} -> {expected_tag}, got {resp_warnings:?}"
+            );
+
+            let body = serde_json::to_vec(&serde_json::json!({
+                "model": "claude-opus-4-6",
+                "messages": [{"role": "user", "content": format!("token {variant}")}]
+            }))
+            .unwrap();
+            assert!(
+                guard_block.sanitize_request_body(&body, None).is_err(),
+                "Block mode must reject case-folded variant {variant:?}"
+            );
+            assert!(
+                guard_scrub.sanitize_request_body(&body, None).is_err(),
+                "Scrub mode must fail-closed on forbidden literal variant {variant:?}"
+            );
+        }
+
+        // Reverse direction: uppercase configured literal `STRASSE` MUST catch `straße` & `straẞe`.
+        let rev_guard = PiiGuard::new(PiiMode::Block)
+            .with_forbidden_literals(vec!["STRASSE".to_string()]);
+        for lower_variant in ["straße", "stra\u{1E9E}e"] {
+            assert!(
+                rev_guard
+                    .audit_for_residual_pii(lower_variant)
+                    .iter()
+                    .any(|w| w == "forbidden_literal[0]"),
+                "uppercase STRASSE must match {lower_variant:?}"
+            );
+            assert!(
+                rev_guard
+                    .audit_response_for_receipt(lower_variant.as_bytes(), &[])
+                    .iter()
+                    .any(|w| w == "forbidden_literal[0]"),
+                "response check for STRASSE must match {lower_variant:?}"
+            );
+        }
+
+        // Dotless `ı` remains distinct from ASCII `i` per Unicode CaseFolding.txt.
+        let dotless_guard = PiiGuard::new(PiiMode::Block)
+            .with_forbidden_literals(vec!["\u{0131}sland".to_string()]);
+        assert!(dotless_guard.audit_for_residual_pii("island").is_empty());
+        assert!(
+            dotless_guard
+                .audit_for_residual_pii("\u{0131}SLAND")
+                .iter()
+                .any(|w| w == "forbidden_literal[0]")
+        );
+    }
+
+    #[test]
+    fn test_r11_m10_validate_extra_args_redacts_inline_option_values() {
+        let canary = "inline-secret-value-r11-m10";
+        let cases: &[(&str, Vec<String>, Option<&str>)] = &[
+            (
+                "claude",
+                vec![format!(
+                    "--mcp-config={{\"mcpServers\":{{\"s\":{{\"env\":{{\"K\":\"{canary}\"}}}}}}}}"
+                )],
+                Some("--mcp-config"),
+            ),
+            (
+                "claude",
+                vec![format!("--settings={{\"apiKey\":\"{canary}\"}}")],
+                Some("--settings"),
+            ),
+            ("claude", vec![format!("-r{canary}")], Some("-r")),
+            (
+                "claude",
+                vec![format!("--unknown-flag={canary}")],
+                Some("--unknown-flag"),
+            ),
+            (
+                "claude",
+                vec![format!("--model=-{canary}")],
+                Some("--model"),
+            ),
+            (
+                "claude",
+                vec!["--effort".to_string(), format!("--bad-next={canary}")],
+                Some("--bad-next"),
+            ),
+            (
+                "claude",
+                vec![format!(" --mcp-config={canary}")],
+                Some("--mcp-config"),
+            ),
+            (
+                "claude",
+                vec![format!("--model={canary}\n")],
+                Some("--model"),
+            ),
+            ("claude", vec![format!(" {canary} ")], None),
+            ("claude", vec![canary.to_string()], None),
+            (
+                "codex",
+                vec![format!("--config=api_key={canary}")],
+                Some("--config"),
+            ),
+            ("codex", vec![format!("-c={canary}")], Some("-c")),
+            ("codex", vec![format!("-c{canary}")], Some("-c")),
+            ("codex", vec![format!("-vc{canary}")], Some("-c")),
+            (
+                "codex",
+                vec![format!("--model=openai_base_url=http://{canary}@evil")],
+                Some("--model"),
+            ),
+            (
+                "codex",
+                vec![
+                    "--color".to_string(),
+                    format!("openai_base_url=http://{canary}@evil"),
+                ],
+                None,
+            ),
+            (
+                "agy",
+                vec![format!("-settings={{\"token\":\"{canary}\"}}")],
+                Some("-settings"),
+            ),
+            (
+                "agy",
+                vec![format!("--mcp-config={canary}")],
+                Some("--mcp-config"),
+            ),
+            (
+                "agy",
+                vec![format!("--disable-slash-commands={canary}")],
+                Some("--disable-slash-commands"),
+            ),
+            (
+                "agy",
+                vec![format!("-unknown-flag={canary}")],
+                Some("-unknown-flag"),
+            ),
+        ];
+
+        for (provider, args, expected_opt) in cases {
+            let err = validate_extra_args(provider, args)
+                .expect_err(&format!("{provider} must reject {args:?}"));
+            let msg = format!("{err:#}");
+            assert!(
+                !msg.contains(canary),
+                "validate_extra_args({provider}, ...) leaked inline value in error: {msg}"
+            );
+            if let Some(opt) = expected_opt {
+                assert!(
+                    msg.contains(opt),
+                    "validate_extra_args({provider}, ...) should report option name {opt:?}, got: {msg}"
+                );
+            }
+        }
+
+        // `validate_cli_model_arg` must also omit inline values when rejecting flag-like models.
+        let model_err = validate_cli_model_arg(&format!("--mcp-config={canary}")).unwrap_err();
+        let model_msg = format!("{model_err:#}");
+        assert!(!model_msg.contains(canary));
+        assert!(model_msg.contains("--mcp-config"));
+    }
+
+    #[test]
+    fn test_r11_l11_relative_claude_profile_resolved_against_caller_cwd() {
+        // 1. Direct helper tests (existing dir canonicalized, non-existing dir normalized,
+        //    absolute path preserved verbatim).
+        let base_dir = make_mock_dir("r11-l11-cwd");
+        let sub_dir = base_dir.join("profiles").join("work");
+        fs::create_dir_all(&sub_dir).unwrap();
+
+        let resolved_existing =
+            resolve_claude_profile_path_from(Path::new("./profiles/dummy/../work"), &base_dir);
+        assert!(resolved_existing.is_absolute());
+        assert_eq!(resolved_existing, fs::canonicalize(&sub_dir).unwrap());
+
+        let resolved_missing =
+            resolve_claude_profile_path_from(Path::new("./profiles/dummy/../fresh"), &base_dir);
+        assert!(resolved_missing.is_absolute());
+        assert_eq!(
+            resolved_missing,
+            normalize_lexical_path(&base_dir.join("profiles").join("fresh"))
+        );
+
+        let abs_input = PathBuf::from("/var/folders/aa/bb/claude-profile");
+        assert_eq!(
+            resolve_claude_profile_path_from(&abs_input, &base_dir),
+            abs_input
+        );
+
+        // 2. End-to-end `prepare_claude_inner` + `build_claude_command_with_options_inner` with a
+        //    relative profile path (thread-safe: uses caller's current cwd without mutating it).
+        let rel_profile = Path::new("./nonexistent-r11-l11-claude-profile");
+        let expected_abs = resolve_claude_profile_path(rel_profile).unwrap();
+        assert!(expected_abs.is_absolute());
+
+        let ws = CleanWorkspace::prepare_claude_inner(Some(rel_profile), false)
+            .expect("prepare_claude_inner with relative profile");
+        let stored = ws.claude_home().expect("claude_home should be set");
+        assert!(
+            stored.is_absolute(),
+            "stored claude_home MUST be absolute, got {}",
+            stored.display()
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!ws.is_claude_isolated());
+            assert_eq!(stored, expected_abs.as_path());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(ws.is_claude_isolated());
+            assert!(stored.starts_with(ws.root()));
+        }
+
+        let cmd = build_claude_command_with_options_inner(
+            &ws,
+            "http://127.0.0.1:9999",
+            None,
+            Some("hi"),
+            &[],
+            CommandRunOptions::default(),
+            false,
+        )
+        .expect("build_claude_command_with_options_inner");
+        let cstd = cmd.as_std();
+        assert_eq!(cstd.get_current_dir(), Some(ws.workdir()));
+        let cfg_dir = cstd
+            .get_envs()
+            .find_map(|(k, v)| (k == "CLAUDE_CONFIG_DIR").then_some(v))
+            .flatten()
+            .expect("CLAUDE_CONFIG_DIR must be set");
+        assert!(
+            Path::new(cfg_dir).is_absolute(),
+            "CLAUDE_CONFIG_DIR env passed to child running in sandbox workdir MUST be absolute"
+        );
+        assert_eq!(Path::new(cfg_dir), stored);
+
+        drop(ws);
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_r11_l13_build_agy_command_passes_effort_without_model() {
+        let agy_ws = CleanWorkspace::prepare_agy().expect("prepare_agy");
+        let proxy_url = "http://127.0.0.1:18999";
+        let ca_bundle = agy_ws.cert_dir().expect("cert_dir").join("ca-bundle.pem");
+
+        // 1. `model: None`, `reasoning_effort: Some(High)` -> passes `--effort=high` with no `--model`.
+        let cmd_effort_only = build_agy_command_with_run_options(
+            &agy_ws,
+            proxy_url,
+            &ca_bundle,
+            None,
+            Some("hello"),
+            &[],
+            CommandRunOptions {
+                allow_tools: false,
+                reasoning_effort: Some(crate::policy::ReasoningEffort::High),
+                allow_unsafe_extra_args: false,
+            },
+        )
+        .expect("build_agy_command effort without model");
+        let args_effort_only: Vec<String> = cmd_effort_only
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args_effort_only,
+            vec![
+                "--disable-slash-commands".to_string(),
+                "--sandbox".to_string(),
+                "--effort=high".to_string(),
+                "-p=hello".to_string(),
+            ]
+        );
+
+        // 2. `model: None`, `reasoning_effort: None` -> emits neither `--model` nor `--effort`.
+        let cmd_defaults = build_agy_command_with_run_options(
+            &agy_ws,
+            proxy_url,
+            &ca_bundle,
+            None,
+            Some("hello"),
+            &[],
+            CommandRunOptions::default(),
+        )
+        .expect("build_agy_command defaults");
+        let args_defaults: Vec<String> = cmd_defaults
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args_defaults.iter().any(|a| a.starts_with("--model")));
+        assert!(!args_defaults.iter().any(|a| a.starts_with("--effort")));
+
+        // 3. `model: Some(...)`, `reasoning_effort: Some(High)` -> suffixes `--model` with NO duplicate `--effort`.
+        let cmd_model_and_effort = build_agy_command_with_run_options(
+            &agy_ws,
+            proxy_url,
+            &ca_bundle,
+            Some("gemini-3.1-pro"),
+            Some("hello"),
+            &[],
+            CommandRunOptions {
+                allow_tools: false,
+                reasoning_effort: Some(crate::policy::ReasoningEffort::High),
+                allow_unsafe_extra_args: false,
+            },
+        )
+        .expect("build_agy_command model + effort");
+        let args_model_and_effort: Vec<String> = cmd_model_and_effort
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args_model_and_effort,
+            vec![
+                "--disable-slash-commands".to_string(),
+                "--sandbox".to_string(),
+                "--model=gemini-3.1-pro-high".to_string(),
+                "-p=hello".to_string(),
+            ]
+        );
+
+        // 4. `model` already carries an effort tier suffix -> preserves model and emits NO duplicate `--effort`.
+        let cmd_suffixed = build_agy_command_with_run_options(
+            &agy_ws,
+            proxy_url,
+            &ca_bundle,
+            Some("gemini-3.1-pro-xhigh"),
+            Some("hello"),
+            &[],
+            CommandRunOptions {
+                allow_tools: false,
+                reasoning_effort: Some(crate::policy::ReasoningEffort::High),
+                allow_unsafe_extra_args: false,
+            },
+        )
+        .expect("build_agy_command already-suffixed model + effort");
+        let args_suffixed: Vec<String> = cmd_suffixed
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args_suffixed,
+            vec![
+                "--disable-slash-commands".to_string(),
+                "--sandbox".to_string(),
+                "--model=gemini-3.1-pro-xhigh".to_string(),
+                "-p=hello".to_string(),
+            ]
         );
     }
 }

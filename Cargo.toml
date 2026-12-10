@@ -2,6 +2,7 @@
 name = "noldor"
 version = "0.3.0"
 edition = "2024"
+rust-version = "1.95"
 license = "MIT"
 description = "Post-quantum CNSA 2.0 TLS 1.3 attestation relay, verifier, clean-sandbox runner, and offline receipt checker for LLM APIs"
 repository = "https://github.com/cobuildwithus/noldor"

@@ -9,7 +9,11 @@
 //! and can later selectively disclose individual turns with Merkle inclusion proofs via
 //! [`reveal_turns_from_archive`] and [`verify_revealed_turns`].
 
-use std::collections::HashSet;
+#[cfg(unix)]
+use std::collections::VecDeque;
+#[cfg(unix)]
+use std::ffi::CString;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
@@ -19,8 +23,9 @@ use aes_gcm::aead::{Aead as _, KeyInit as _, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use anyhow::{Context as _, Result, anyhow, bail};
 use ring::rand::{SecureRandom as _, SystemRandom};
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha384};
+use sha2::{Digest as _, Sha256, Sha384};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
@@ -69,22 +74,357 @@ const AES_GCM_NONCE_LEN: usize = 12;
 /// AES-256-GCM authentication tag length in bytes (128 bits).
 const AES_GCM_TAG_LEN: usize = 16;
 
+/// [R7-N-M9] Maximum permitted serialized JSON plaintext size for a [`LocalAuditArchive`] (128 MiB),
+/// shared across turn accumulation, streaming capped archive serialization, and bounded zstd
+/// decompression.
+pub const MAX_AUDIT_ARCHIVE_PLAINTEXT_BYTES: usize = 128 << 20;
+
 /// Maximum bounded zstd decompressed size for an encrypted [`LocalAuditArchive`] (128 MiB).
-const MAX_AUDIT_ARCHIVE_DECOMPRESSED_BYTES: usize = 128 << 20;
+const MAX_AUDIT_ARCHIVE_DECOMPRESSED_BYTES: usize = MAX_AUDIT_ARCHIVE_PLAINTEXT_BYTES;
 
 /// Maximum permitted ciphertext byte length for an encrypted `audit.enc` file (129 MiB).
 pub const MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES: usize =
     MAX_AUDIT_ARCHIVE_DECOMPRESSED_BYTES + (1 << 20);
 
+/// Domain separator for the close-time fast-body audit acknowledgment MAC (`SHA-384`).
+pub const CLOSE_AUDIT_ACK_DOMAIN: &[u8] = b"noldor-v1-close-audit-ack\0";
+
+/// [R7-N-H1] Body-integrity provenance mode indicating that EVERY request/response body and control
+/// frame in the session passed Verifier-enforced preventive QS-1 body ZK
+/// (`strict_body_zk_all_turns == Some(true)`).
+pub const BODY_INTEGRITY_MODE_PREVENTIVE_ZK: &str = "preventive-zk";
+
+/// [R7-N-H1] Body-integrity provenance mode indicating a fast-body close-time `Z`-disclosure
+/// session where the Relay acknowledged the close-time audit MAC
+/// (`strict_body_zk_all_turns == Some(false)`), explicitly distinguished from Verifier-enforced
+/// preventive body ZK.
+pub const BODY_INTEGRITY_MODE_RELAY_ATTESTED_CLOSE_AUDIT: &str = "relay-attested-close-audit";
+
+/// Maximum permitted number of turns in a summary receipt / [`RevealedTurnsBundle`] (anti-DoS cap
+/// enforced during deserialization before allocating large turn vectors).
+pub const MAX_SUMMARY_TURNS: usize = 16_384;
+
+/// Maximum permitted Merkle inclusion proof depth (supports up to `2^32` leaves; enforced during
+/// deserialization before allocating proof step vectors).
+pub const MAX_MERKLE_PROOF_STEPS: usize = 32;
+
+/// Maximum permitted serialized byte length for short protocol identifiers during deserialization.
+const MAX_PROTOCOL_FIELD_LEN: usize = 64;
+
+/// Maximum permitted serialized byte length for canonical SHA-384 hex digest strings during
+/// deserialization (canonical lowercase SHA-384 is 96 chars; 128 allows clean error reporting).
+const MAX_HEX_DIGEST_FIELD_LEN: usize = 128;
+
+/// [R7-N-M8] Shared maximum permitted byte length for [`TurnLeafRecord::request_line`] (16 KiB,
+/// aligned with the accepted 16 KiB HTTP request head limit `MAX_RECORD0_PLAINTEXT_BYTES` so
+/// producers and deserializers enforce the exact same bound).
+pub const MAX_LEAF_REQUEST_LINE_BYTES: usize = 16_384;
+
+/// Maximum permitted serialized byte length for [`TurnLeafRecord::canonical_model`] during deserialization.
+const MAX_CANONICAL_MODEL_FIELD_LEN: usize = 256;
+
+/// Maximum permitted serialized byte length for [`TurnLeafRecord::reasoning_effort`] during deserialization.
+const MAX_REASONING_EFFORT_FIELD_LEN: usize = 64;
+
+/// [R8-NS-L13] Unified maximum permitted byte length for a Noldor `task_id` (aligned across live
+/// protocol handling and offline [`NoldorSummaryReceipt`] verification).
+pub const MAX_TASK_ID_BYTES: usize = 128;
+
 /// Maximum bounded zstd decompressed size for a single turn's request or response body (64 MiB).
 const MAX_TURN_BODY_DECOMPRESSED_BYTES: usize = 64 << 20;
+
+/// Exact maximum base64 byte length encoding [`MAX_TURN_BODY_DECOMPRESSED_BYTES`].
+const MAX_TURN_BODY_B64_BYTES: usize = MAX_TURN_BODY_DECOMPRESSED_BYTES.div_ceil(3) * 4;
+
+/// Maximum permitted compressed zstd byte length for a single turn body stored in a [`LocalAuditArchive`].
+const MAX_TURN_BODY_ZSTD_BYTES: usize = MAX_TURN_BODY_DECOMPRESSED_BYTES + (1 << 20);
 
 /// Maximum cumulative decompressed request + response body bytes across all turns in a single
 /// [`RevealedTurnsBundle`] (128 MiB).
 const MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES: usize = 128 << 20;
 
+/// Maximum permitted serialized JSON byte size for an exported [`RevealedTurnsBundle`] (200 MiB),
+/// aligned with the offline verifier's bounded file reader cap.
+pub const MAX_REVEALED_BUNDLE_SERIALIZED_BYTES: usize = 200 * 1024 * 1024;
+
+/// [R7-N-M7] Maximum cumulative encoded string bytes retained across all turns in a single
+/// [`RevealedTurnsBundle`] during deserialization (aligned with the 200 MiB serialized cap so
+/// every valid exported bundle fits while capping retained string memory before allocation).
+const MAX_REVEAL_BUNDLE_TOTAL_ENCODED_BYTES: usize = MAX_REVEALED_BUNDLE_SERIALIZED_BYTES;
+
 /// Maximum allowed file size when reading an `audit.key` hex file (1 KiB).
 const MAX_AUDIT_KEY_FILE_BYTES: usize = 1024;
+
+/// Maximum allowed file size when reading a `.{stem}.gen.json` bundle generation manifest (16 KiB).
+const MAX_BUNDLE_GEN_MANIFEST_BYTES: usize = 16 * 1024;
+
+/// [R10-NS-M3] Shared maximum allowed file size for a serialized summary receipt (4 MiB),
+/// enforced uniformly across atomic bundle publication, verified summary/bundle readers, and
+/// offline CLI consumers (`verify`, `reveal`).
+pub const MAX_SUMMARY_RECEIPT_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum allowed file size when streaming-verifying `summary.receipt.json` inside a generation dir (4 MiB).
+const MAX_GEN_SUMMARY_FILE_BYTES: usize = MAX_SUMMARY_RECEIPT_FILE_BYTES;
+
+/// Current schema version for `.{stem}.gen.json` atomic bundle generation manifests.
+const BUNDLE_GEN_MANIFEST_VERSION: u32 = 1;
+
+/// Fixed file names stored inside each immutable `.<stem>.gen-<pid>-<nonce>/` generation directory.
+const GEN_SUMMARY_FILENAME: &str = "summary.receipt.json";
+const GEN_ENC_FILENAME: &str = "audit.enc";
+const GEN_KEY_FILENAME: &str = "audit.key";
+
+/// [R11-NS-M8] Current schema version for `.{enc_name}.tx.json` standalone audit rotation
+/// transaction markers.
+const STANDALONE_AUDIT_TX_VERSION: u32 = 1;
+
+/// [R11-NS-M8] Maximum allowed file size when reading a `.{enc_name}.tx.json` transaction marker
+/// (16 KiB).
+const MAX_STANDALONE_AUDIT_TX_BYTES: usize = 16 * 1024;
+
+/// [R11-NS-H3/M4] Fails closed with [`io::ErrorKind::Unsupported`] on non-Unix platforms where
+/// owner-only private ACL enforcement and durable atomic directory replacement are not implemented.
+#[cfg_attr(unix, allow(dead_code))]
+fn unsupported_non_unix_private_write_err(path: &Path, op: &str) -> anyhow::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "refusing to {op} at {} on non-Unix platform without Unix owner-only private ACLs \
+             and durable atomic commit support",
+            path.display()
+        ),
+    )
+    .into()
+}
+
+/// [R11-NS-H3] On macOS, strips any inherited extended ACL (`ACL_TYPE_EXTENDED`) from a newly
+/// created private file/directory descriptor BEFORE secret material is written, and re-verifies no
+/// extended ACL entries remain.
+#[cfg(target_os = "macos")]
+fn clear_and_verify_no_unsafe_acl_on_fd(
+    fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+) -> Result<()> {
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+
+    type AclT = *mut libc::c_void;
+    type AclEntryT = *mut libc::c_void;
+
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> AclT;
+        fn acl_set_fd_np(fd: libc::c_int, acl: AclT, acl_type: libc::c_int) -> libc::c_int;
+        fn acl_init(count: libc::c_int) -> AclT;
+        fn acl_free(obj_p: *mut libc::c_void) -> libc::c_int;
+        fn acl_get_entry(
+            acl: AclT,
+            entry_id: libc::c_int,
+            entry_p: *mut AclEntryT,
+        ) -> libc::c_int;
+    }
+
+    fn fd_has_extended_acl(
+        fd: std::os::fd::RawFd,
+        display_path: &Path,
+        label: &str,
+    ) -> Result<bool> {
+        // SAFETY: `fd` is a valid open file descriptor.
+        let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP)
+            ) {
+                return Ok(false);
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to inspect extended ACL on {label} at {}",
+                    display_path.display()
+                )
+            });
+        }
+        let mut entry: AclEntryT = std::ptr::null_mut();
+        // SAFETY: `acl` is a non-null `acl_t` returned by `acl_get_fd_np`; freed below.
+        let has_entry = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) } == 0;
+        // SAFETY: `acl` was returned by `acl_get_fd_np`.
+        unsafe {
+            acl_free(acl);
+        }
+        Ok(has_entry)
+    }
+
+    if !fd_has_extended_acl(fd, display_path, label)? {
+        return Ok(());
+    }
+
+    // SAFETY: `acl_init(0)` allocates an empty ACL object freed unconditionally below.
+    let empty_acl = unsafe { acl_init(0) };
+    if empty_acl.is_null() {
+        let err = io::Error::last_os_error();
+        return Err(err).with_context(|| {
+            format!(
+                "failed to allocate empty extended ACL for {label} at {}",
+                display_path.display()
+            )
+        });
+    }
+    // SAFETY: `fd` is a valid open file descriptor and `empty_acl` is a valid `acl_t`.
+    let set_rc = unsafe { acl_set_fd_np(fd, empty_acl, ACL_TYPE_EXTENDED) };
+    let set_err = if set_rc != 0 {
+        Some(io::Error::last_os_error())
+    } else {
+        None
+    };
+    // SAFETY: `empty_acl` was returned by `acl_init(0)`.
+    unsafe {
+        acl_free(empty_acl);
+    }
+    if let Some(err) = set_err {
+        return Err(err).with_context(|| {
+            format!(
+                "failed to clear inherited extended ACL on {label} at {}",
+                display_path.display()
+            )
+        });
+    }
+
+    if fd_has_extended_acl(fd, display_path, label)? {
+        bail!(
+            "refusing to write {label} at {}: inherited extended ACL could not be cleared",
+            display_path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn clear_and_verify_no_unsafe_acl_on_fd(
+    _fd: std::os::fd::RawFd,
+    _display_path: &Path,
+    _label: &str,
+) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CASE_SENSITIVE_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// [R11-NS-M5] Detects whether the volume containing `dir` (or its nearest existing ancestor) is
+/// case-sensitive:
+/// - On macOS, queries `fpathconf(dirfd, _PC_CASE_SENSITIVE)` (`0` = confirmed case-insensitive
+///   APFS/HFS+; `1` = case-sensitive APFS/HFS+; `-1`/error fails closed as case-sensitive so
+///   distinct filenames are never folded together).
+/// - On other Unix platforms, treats filesystems as case-sensitive.
+/// - On Windows, treats paths as case-insensitive.
+fn dir_is_case_sensitive(dir: &Path) -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_CASE_SENSITIVE_OVERRIDE.get() {
+        return forced;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let mut cur = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let existing: &Path = loop {
+            match fs::metadata(cur) {
+                Ok(meta) if meta.is_dir() => break cur,
+                Ok(_) => match cur.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => cur = p,
+                    _ => break Path::new("."),
+                },
+                Err(_) => match cur.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => cur = p,
+                    _ => break Path::new("."),
+                },
+            }
+        };
+        let Ok(c_dir) = CString::new(existing.as_os_str().as_bytes()) else {
+            return true;
+        };
+        // SAFETY: `c_dir` is a valid NUL-terminated path.
+        let fd = unsafe {
+            libc::open(
+                c_dir.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return true;
+        }
+        // SAFETY: `fd` was just returned by `libc::open` and is exclusively owned here.
+        let dir_file = unsafe { fs::File::from_raw_fd(fd) };
+        // SAFETY: `dir_file.as_raw_fd()` is a valid open directory fd.
+        let res = unsafe { libc::fpathconf(dir_file.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
+        res != 0
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = dir;
+        true
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        !cfg!(target_os = "windows")
+    }
+}
+
+/// [R6-N-H1] Computes the domain-separated SHA-384 close-time audit acknowledgment MAC binding
+/// the Relay's verified close-time fast-body audit `(conn_id, turns_audited, records_audited)` to
+/// the session's disclosed TLS secret `z` before the Verifier signs `anti_body_tamper_ok = true`.
+///
+/// Exact preimage:
+/// `b"noldor-v1-close-audit-ack\0" || z || conn_id.to_be_bytes() || turns_audited.to_be_bytes() || records_audited.to_be_bytes()`.
+pub fn compute_close_audit_ack_mac(
+    z: &[u8; 32],
+    conn_id: u64,
+    turns_audited: u32,
+    records_audited: u32,
+) -> [u8; 48] {
+    let mut hasher = Sha384::new();
+    hasher.update(CLOSE_AUDIT_ACK_DOMAIN);
+    hasher.update(z);
+    hasher.update(conn_id.to_be_bytes());
+    hasher.update(turns_audited.to_be_bytes());
+    hasher.update(records_audited.to_be_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 48];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Constant-time verification helper matching [`compute_close_audit_ack_mac`].
+pub fn verify_close_audit_ack_mac(
+    z: &[u8; 32],
+    conn_id: u64,
+    turns_audited: u32,
+    records_audited: u32,
+    mac: &[u8; 48],
+) -> bool {
+    let expected = compute_close_audit_ack_mac(z, conn_id, turns_audited, records_audited);
+    bool::from(expected.ct_eq(mac))
+}
+
+/// Canonical 96-char lowercase hex SHA-384 digest committed in [`TurnLeafRecord::tool_calls_digest_sha384`]
+/// when a turn has zero attested tool calls (`SHA-384("")`).
+pub fn empty_tool_calls_digest_sha384_hex() -> String {
+    hex::encode(sha384_bytes(b""))
+}
 
 // ============================================================================
 // 2. Honest 3-Tier Assurance Classification
@@ -210,20 +550,27 @@ pub fn classify_assurance_tier(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnLeafRecord {
     pub turn_index: u64,
+    #[serde(deserialize_with = "deserialize_bounded_request_line")]
     pub request_line: String,
     /// 96-char lowercase hex SHA-384 digest of the raw attested request body bytes.
+    #[serde(deserialize_with = "deserialize_bounded_hex_digest")]
     pub request_body_sha384: String,
     /// 96-char lowercase hex SHA-384 digest of the raw attested response body bytes.
+    #[serde(deserialize_with = "deserialize_bounded_hex_digest")]
     pub response_body_sha384: String,
+    #[serde(deserialize_with = "deserialize_bounded_canonical_model")]
     pub canonical_model: String,
+    #[serde(deserialize_with = "deserialize_bounded_reasoning_effort")]
     pub reasoning_effort: String,
     /// 96-char lowercase hex SHA-384 digest of attested tool calls (`SHA-384("")` when none).
+    #[serde(deserialize_with = "deserialize_bounded_hex_digest")]
     pub tool_calls_digest_sha384: String,
 }
 
 /// A single sibling step along a SHA-384 Merkle inclusion proof path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MerkleProofStep {
+    #[serde(deserialize_with = "deserialize_bounded_hex_digest")]
     pub sibling_sha384_hex: String,
     pub sibling_is_left: bool,
 }
@@ -233,6 +580,7 @@ pub struct MerkleProofStep {
 pub struct MerkleProof {
     pub leaf_index: usize,
     pub total_leaves: usize,
+    #[serde(deserialize_with = "deserialize_bounded_merkle_steps")]
     pub steps: Vec<MerkleProofStep>,
 }
 
@@ -307,6 +655,73 @@ pub fn compute_merkle_root_sha384(leaves: &[[u8; 48]]) -> [u8; 48] {
     layer[0]
 }
 
+/// Pre-builds all levels of the SHA-384 Merkle tree (`levels[0] = leaves`, `levels.last()[0] = root`)
+/// in O(n) time so multiple inclusion proofs can be extracted in O(log n) each without O(n^2) rebuilds.
+fn build_merkle_levels(leaves: &[[u8; 48]]) -> Vec<Vec<[u8; 48]>> {
+    if leaves.is_empty() {
+        return Vec::new();
+    }
+    let mut levels: Vec<Vec<[u8; 48]>> = Vec::new();
+    levels.push(leaves.to_vec());
+    while levels.last().is_some_and(|l| l.len() > 1) {
+        let layer = levels.last().expect("non-empty levels");
+        let mut next = Vec::with_capacity(layer.len().div_ceil(2));
+        let mut i = 0;
+        while i < layer.len() {
+            if i + 1 < layer.len() {
+                next.push(hash_merkle_node(&layer[i], &layer[i + 1]));
+            } else {
+                // Promote lone rightmost node cleanly to the next level.
+                next.push(layer[i]);
+            }
+            i += 2;
+        }
+        levels.push(next);
+    }
+    levels
+}
+
+/// Extracts a [`MerkleProof`] for `index` from pre-built Merkle tree `levels` in O(log n) time.
+fn merkle_proof_from_levels(levels: &[Vec<[u8; 48]>], index: usize) -> Result<MerkleProof> {
+    let Some(base) = levels.first() else {
+        bail!("cannot compute Merkle proof for empty leaf list");
+    };
+    if base.is_empty() {
+        bail!("cannot compute Merkle proof for empty leaf list");
+    }
+    if index >= base.len() {
+        bail!(
+            "Merkle proof leaf index {} out of bounds for {} leaves",
+            index,
+            base.len()
+        );
+    }
+
+    let mut cur_idx = index;
+    let mut steps = Vec::with_capacity(levels.len().saturating_sub(1));
+    for layer in levels.iter().take_while(|l| l.len() > 1) {
+        if cur_idx % 2 == 1 {
+            steps.push(MerkleProofStep {
+                sibling_sha384_hex: hex::encode(layer[cur_idx - 1]),
+                sibling_is_left: true,
+            });
+        } else if cur_idx + 1 < layer.len() {
+            steps.push(MerkleProofStep {
+                sibling_sha384_hex: hex::encode(layer[cur_idx + 1]),
+                sibling_is_left: false,
+            });
+        }
+        // Else: lone odd rightmost node promoted; no sibling step emitted at this level.
+        cur_idx /= 2;
+    }
+
+    Ok(MerkleProof {
+        leaf_index: index,
+        total_leaves: base.len(),
+        steps,
+    })
+}
+
 /// Builds a [`MerkleProof`] proving inclusion of `leaves[index]` in the Merkle tree whose root
 /// is computed by [`compute_merkle_root_sha384`].
 pub fn compute_merkle_proof(leaves: &[[u8; 48]], index: usize) -> Result<MerkleProof> {
@@ -320,44 +735,8 @@ pub fn compute_merkle_proof(leaves: &[[u8; 48]], index: usize) -> Result<MerkleP
             leaves.len()
         );
     }
-
-    let mut layer = leaves.to_vec();
-    let mut cur_idx = index;
-    let mut steps = Vec::new();
-
-    while layer.len() > 1 {
-        if cur_idx % 2 == 1 {
-            steps.push(MerkleProofStep {
-                sibling_sha384_hex: hex::encode(layer[cur_idx - 1]),
-                sibling_is_left: true,
-            });
-        } else if cur_idx + 1 < layer.len() {
-            steps.push(MerkleProofStep {
-                sibling_sha384_hex: hex::encode(layer[cur_idx + 1]),
-                sibling_is_left: false,
-            });
-        }
-        // Else: lone odd rightmost node promoted; no sibling step emitted at this level.
-
-        let mut next = Vec::with_capacity(layer.len().div_ceil(2));
-        let mut i = 0;
-        while i < layer.len() {
-            if i + 1 < layer.len() {
-                next.push(hash_merkle_node(&layer[i], &layer[i + 1]));
-            } else {
-                next.push(layer[i]);
-            }
-            i += 2;
-        }
-        layer = next;
-        cur_idx /= 2;
-    }
-
-    Ok(MerkleProof {
-        leaf_index: index,
-        total_leaves: leaves.len(),
-        steps,
-    })
+    let levels = build_merkle_levels(leaves);
+    merkle_proof_from_levels(&levels, index)
 }
 
 /// Verifies a [`MerkleProof`] for `leaf` against `expected_root`.
@@ -443,6 +822,23 @@ pub struct NoldorSummaryReceipt {
     pub had_session_abort_or_error: bool,
     pub chain_verified: bool,
     pub anti_body_tamper_ok: bool,
+    /// [R7-N-H1] Explicit provenance mode of `anti_body_tamper_ok`:
+    /// - `Some("preventive-zk")` ([`BODY_INTEGRITY_MODE_PREVENTIVE_ZK`]): Verifier-enforced
+    ///   preventive QS-1 body ZK on every turn/control frame (`strict_body_zk_all_turns == Some(true)`).
+    /// - `Some("relay-attested-close-audit")` ([`BODY_INTEGRITY_MODE_RELAY_ATTESTED_CLOSE_AUDIT`]):
+    ///   fast-body close-time `Z`-disclosure acknowledged by the Relay (`strict_body_zk_all_turns == Some(false)`).
+    /// - `None`: legacy summary receipt predating this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anti_body_tamper_mode: Option<String>,
+    /// Explicitly distinguishes sessions where EVERY turn/control frame used preventive QS-1 body
+    /// ZK (`Some(true)`) from sessions that used fast-body close-time `Z`-disclosure (`Some(false)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_body_zk_all_turns: Option<bool>,
+    /// [R6-N-M10] Explicitly records whether any tool definitions or tool calls were observed
+    /// during the session (`Some(false)` = zero tools; `Some(true)` = tools present, incompatible
+    /// with `AssuranceTier::PureInference`; `None` = legacy summary receipt predating this field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_seen: Option<bool>,
     pub commit_before_decrypt: bool,
     pub verifier_require_commit_before_decrypt: bool,
     pub zero_retention: bool,
@@ -607,8 +1003,10 @@ impl SignedSummaryReceipt {
     /// Strictly verifies a [`SignedSummaryReceipt`], failing closed on any cryptographic,
     /// structural, integrity, or assurance-tier inconsistency:
     /// 1. All checks in [`Self::verify_signature_and_digests_only`].
-    /// 2. `turns_count > 0`, `anti_body_tamper_ok == true`, `chain_verified == true`.
-    /// 3. Tier consistency invariants for `PureInference` and `PinnedSandbox`.
+    /// 2. `1 <= turns_count <= MAX_SUMMARY_TURNS`, `anti_body_tamper_ok == true`,
+    ///    consistent `anti_body_tamper_mode` (when present), `chain_verified == true`.
+    /// 3. Strict validation of any present `task_id` before nullifier/tier consistency checks.
+    /// 4. Tier consistency invariants for `PureInference` and `PinnedSandbox`.
     pub fn verify(
         &self,
         expected_vk: Option<&PqDualVerifyingKey>,
@@ -618,18 +1016,70 @@ impl SignedSummaryReceipt {
         if self.payload.turns_count == 0 {
             bail!("summary receipt attests 0 turns (turns_count must be >= 1)");
         }
+        // [R7-N-L3] Enforce MAX_SUMMARY_TURNS on the summary receipt itself.
+        if self.payload.turns_count > MAX_SUMMARY_TURNS {
+            bail!(
+                "summary receipt attests {} turns, exceeding maximum allowed ({MAX_SUMMARY_TURNS})",
+                self.payload.turns_count
+            );
+        }
         if !self.payload.anti_body_tamper_ok {
             bail!("summary receipt failed anti-body-tamper check (anti_body_tamper_ok=false)");
+        }
+        // [R7-N-H1] Enforce strict consistency between `anti_body_tamper_mode` (when present),
+        // `strict_body_zk_all_turns`, and `anti_body_tamper_ok`. Legacy receipts with `None` remain
+        // backward-compatible.
+        if let Some(mode) = self.payload.anti_body_tamper_mode.as_deref() {
+            match mode {
+                BODY_INTEGRITY_MODE_PREVENTIVE_ZK => {
+                    if self.payload.strict_body_zk_all_turns != Some(true)
+                        || !self.payload.anti_body_tamper_ok
+                    {
+                        bail!(
+                            "summary receipt declares anti_body_tamper_mode={mode:?} but \
+                             strict_body_zk_all_turns={:?}, anti_body_tamper_ok={} \
+                             (requires strict_body_zk_all_turns=Some(true) and anti_body_tamper_ok=true)",
+                            self.payload.strict_body_zk_all_turns,
+                            self.payload.anti_body_tamper_ok
+                        );
+                    }
+                }
+                BODY_INTEGRITY_MODE_RELAY_ATTESTED_CLOSE_AUDIT => {
+                    if self.payload.strict_body_zk_all_turns != Some(false)
+                        || !self.payload.anti_body_tamper_ok
+                    {
+                        bail!(
+                            "summary receipt declares anti_body_tamper_mode={mode:?} but \
+                             strict_body_zk_all_turns={:?}, anti_body_tamper_ok={} \
+                             (requires strict_body_zk_all_turns=Some(false) and anti_body_tamper_ok=true)",
+                            self.payload.strict_body_zk_all_turns,
+                            self.payload.anti_body_tamper_ok
+                        );
+                    }
+                }
+                other => {
+                    bail!(
+                        "summary receipt has unrecognized anti_body_tamper_mode {:?} \
+                         (expected {:?} or {:?})",
+                        other,
+                        BODY_INTEGRITY_MODE_PREVENTIVE_ZK,
+                        BODY_INTEGRITY_MODE_RELAY_ATTESTED_CLOSE_AUDIT
+                    );
+                }
+            }
         }
         if !self.payload.chain_verified {
             bail!("summary receipt failed transcript chain check (chain_verified=false)");
         }
+        // [R7-N-L2 + R8-NS-L13] Strictly validate ANY present `task_id` (rejecting empty,
+        // whitespace, control-char, non-ASCII, or >128-byte values via unified `validate_task_id`)
+        // BEFORE checking nullifier and tier task-to-nullifier requirements so a malformed
+        // `task_id` can never evade tier checks or diverge from live protocol validation.
+        if let Some(tid) = self.payload.task_id.as_deref() {
+            validate_summary_task_id(tid)?;
+        }
         if self.payload.account_nullifier_sha384.is_some()
-            && (self
-                .payload
-                .task_id
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
+            && (self.payload.task_id.is_none()
                 || self
                     .payload
                     .nullifier_source
@@ -640,9 +1090,33 @@ impl SignedSummaryReceipt {
                 "summary receipt includes account_nullifier_sha384 without required task_id and nullifier_source"
             );
         }
+        // [R6-N-L6] Reject orphaned nullifier_source when account_nullifier_sha384 is absent.
+        if self.payload.account_nullifier_sha384.is_none()
+            && self.payload.nullifier_source.is_some()
+        {
+            bail!(
+                "summary receipt includes orphaned nullifier_source ({:?}) without account_nullifier_sha384",
+                self.payload.nullifier_source
+            );
+        }
+
+        let has_task_id = self.payload.task_id.is_some();
 
         match self.payload.assurance_tier {
             AssuranceTier::PureInference => {
+                // [R6-N-M10] PureInference forbids any tool definitions or tool calls.
+                if self.payload.tools_seen == Some(true) {
+                    bail!(
+                        "summary receipt claims PureInference tier but records tools_seen=true"
+                    );
+                }
+                // [R6-N-L6] Task-bound PureInference sessions require an account_nullifier_sha384.
+                if has_task_id && self.payload.account_nullifier_sha384.is_none() {
+                    bail!(
+                        "summary receipt claims PureInference tier with task_id {:?} but is missing required account_nullifier_sha384",
+                        self.payload.task_id
+                    );
+                }
                 let pure_ok = self.payload.turns_count == 1
                     && self.payload.strict_anti_forcing_ok
                     && self.payload.pure_single_user_turn
@@ -664,6 +1138,13 @@ impl SignedSummaryReceipt {
                 }
             }
             AssuranceTier::PinnedSandbox => {
+                // [R6-N-L6] Task-bound PinnedSandbox sessions require an account_nullifier_sha384.
+                if has_task_id && self.payload.account_nullifier_sha384.is_none() {
+                    bail!(
+                        "summary receipt claims PinnedSandbox tier with task_id {:?} but is missing required account_nullifier_sha384",
+                        self.payload.task_id
+                    );
+                }
                 let pinned_ok = self.payload.strict_anti_forcing_ok
                     && self.payload.all_turns_completed_2xx
                     && !self.payload.had_session_abort_or_error
@@ -707,11 +1188,15 @@ pub struct LocalAuditTurnEntry {
 }
 
 /// Prover-held local audit archive encrypted at rest into `audit.enc` under `audit.key`.
+///
+/// [R8-NS-M11] Enforces [`MAX_SUMMARY_TURNS`] during deserialization before allocating entries
+/// beyond the cap.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalAuditArchive {
     pub version: u32,
     pub host: String,
     pub conn_id: u64,
+    #[serde(deserialize_with = "deserialize_bounded_local_audit_turns")]
     pub turns: Vec<LocalAuditTurnEntry>,
 }
 
@@ -724,7 +1209,129 @@ pub fn generate_audit_key() -> Result<Zeroizing<[u8; 32]>> {
     Ok(key)
 }
 
+/// [R7-N-M9] Zeroizing streaming `io::Write` sink that aborts immediately if writing would exceed
+/// `max_bytes`, preventing unbounded temporary JSON buffer allocation before size enforcement.
+struct CappedVecWriter {
+    buf: Zeroizing<Vec<u8>>,
+    max_bytes: usize,
+}
+
+impl CappedVecWriter {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: Zeroizing::new(Vec::new()),
+            max_bytes,
+        }
+    }
+
+    fn into_inner(self) -> Zeroizing<Vec<u8>> {
+        self.buf
+    }
+}
+
+impl io::Write for CappedVecWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let new_len = self.buf.len().checked_add(data.len()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "LocalAuditArchive serialized JSON size overflow exceeding maximum allowed ({} bytes)",
+                    self.max_bytes
+                ),
+            )
+        })?;
+        if new_len > self.max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "LocalAuditArchive serialized JSON size exceeds maximum allowed {} bytes",
+                    self.max_bytes
+                ),
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialize_archive_json_capped(
+    archive: &LocalAuditArchive,
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let mut writer = CappedVecWriter::new(max_bytes);
+    serde_json::to_writer(&mut writer, archive).map_err(|err| {
+        if err.is_io() {
+            anyhow!(
+                "LocalAuditArchive serialized JSON size exceeds maximum allowed {max_bytes} bytes: {err}"
+            )
+        } else {
+            anyhow!(err).context("serialize LocalAuditArchive JSON")
+        }
+    })?;
+    Ok(writer.into_inner())
+}
+
+/// [R7-N-M8 + R9-NS-L2] Shared `TurnLeafRecord` field-bound validator enforcing the exact same
+/// bounds used by [`TurnLeafRecord`] deserialization (`MAX_LEAF_REQUEST_LINE_BYTES`,
+/// `MAX_CANONICAL_MODEL_FIELD_LEN`, `MAX_REASONING_EFFORT_FIELD_LEN`, `MAX_HEX_DIGEST_FIELD_LEN`)
+/// plus canonical 96-char lowercase SHA-384 hex format for all three digest fields.
+fn validate_turn_leaf_record(leaf: &TurnLeafRecord) -> Result<()> {
+    if leaf.request_line.len() > MAX_LEAF_REQUEST_LINE_BYTES {
+        bail!(
+            "TurnLeafRecord turn_index {} request_line length ({} bytes) exceeds maximum allowed ({MAX_LEAF_REQUEST_LINE_BYTES} bytes)",
+            leaf.turn_index,
+            leaf.request_line.len()
+        );
+    }
+    if leaf.canonical_model.len() > MAX_CANONICAL_MODEL_FIELD_LEN {
+        bail!(
+            "TurnLeafRecord turn_index {} canonical_model length ({} bytes) exceeds maximum allowed ({MAX_CANONICAL_MODEL_FIELD_LEN} bytes)",
+            leaf.turn_index,
+            leaf.canonical_model.len()
+        );
+    }
+    if leaf.reasoning_effort.len() > MAX_REASONING_EFFORT_FIELD_LEN {
+        bail!(
+            "TurnLeafRecord turn_index {} reasoning_effort length ({} bytes) exceeds maximum allowed ({MAX_REASONING_EFFORT_FIELD_LEN} bytes)",
+            leaf.turn_index,
+            leaf.reasoning_effort.len()
+        );
+    }
+    for (field_name, digest_hex) in [
+        ("request_body_sha384", leaf.request_body_sha384.as_str()),
+        ("response_body_sha384", leaf.response_body_sha384.as_str()),
+        (
+            "tool_calls_digest_sha384",
+            leaf.tool_calls_digest_sha384.as_str(),
+        ),
+    ] {
+        if digest_hex.len() > MAX_HEX_DIGEST_FIELD_LEN {
+            bail!(
+                "TurnLeafRecord turn_index {} {field_name} length ({} bytes) exceeds maximum allowed ({MAX_HEX_DIGEST_FIELD_LEN} bytes)",
+                leaf.turn_index,
+                digest_hex.len()
+            );
+        }
+        decode_sha384_hex(digest_hex).with_context(|| {
+            format!(
+                "TurnLeafRecord turn_index {} has invalid {field_name}",
+                leaf.turn_index
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Encrypts `archive` into `AUDIT_ENC_MAGIC || nonce_12B || AES-256-GCM(key, nonce, zstd(json), aad=AUDIT_ENC_AAD)`.
+///
+/// [R7-N-M8 + R7-N-M9 + R9-NS-L2] Validates every [`TurnLeafRecord`] field against the exact same
+/// bounds enforced by [`decrypt_audit_archive`] and streams JSON serialization through a zeroizing
+/// [`CappedVecWriter`] bounded by [`MAX_AUDIT_ARCHIVE_PLAINTEXT_BYTES`] (128 MiB) so oversized
+/// archives fail immediately without allocating an unbounded intermediate buffer.
 pub fn encrypt_audit_archive(archive: &LocalAuditArchive, key: &[u8; 32]) -> Result<Vec<u8>> {
     if archive.version != LOCAL_AUDIT_ARCHIVE_VERSION {
         bail!(
@@ -733,19 +1340,26 @@ pub fn encrypt_audit_archive(archive: &LocalAuditArchive, key: &[u8; 32]) -> Res
             LOCAL_AUDIT_ARCHIVE_VERSION
         );
     }
-
-    let json =
-        Zeroizing::new(serde_json::to_vec(archive).context("serialize LocalAuditArchive JSON")?);
-    if json.len() > MAX_AUDIT_ARCHIVE_DECOMPRESSED_BYTES {
+    if archive.turns.len() > MAX_SUMMARY_TURNS {
         bail!(
-            "LocalAuditArchive serialized JSON size {} exceeds maximum allowed {} bytes",
-            json.len(),
-            MAX_AUDIT_ARCHIVE_DECOMPRESSED_BYTES
+            "LocalAuditArchive turn count {} exceeds maximum allowed ({MAX_SUMMARY_TURNS})",
+            archive.turns.len()
         );
     }
+    for entry in &archive.turns {
+        validate_turn_leaf_record(&entry.leaf).with_context(|| {
+            format!(
+                "LocalAuditArchive turn_index {} failed leaf validation",
+                entry.leaf.turn_index
+            )
+        })?;
+    }
+
+    let json = serialize_archive_json_capped(archive, MAX_AUDIT_ARCHIVE_PLAINTEXT_BYTES)?;
     let compressed = Zeroizing::new(
         zstd::encode_all(json.as_slice(), 3).context("zstd compress LocalAuditArchive")?,
     );
+    drop(json);
 
     let mut nonce_bytes = [0u8; AES_GCM_NONCE_LEN];
     SystemRandom::new()
@@ -821,6 +1435,14 @@ pub fn decrypt_audit_archive(ciphertext: &[u8], key: &[u8; 32]) -> Result<LocalA
             })?,
     );
 
+    if let Some(declared) = zstd_declared_frame_content_size(compressed.as_slice())
+        && declared > MAX_AUDIT_ARCHIVE_DECOMPRESSED_BYTES as u64
+    {
+        bail!(
+            "encrypted audit archive zstd frame header declares {declared} bytes, exceeding maximum allowed ({MAX_AUDIT_ARCHIVE_DECOMPRESSED_BYTES} bytes)"
+        );
+    }
+
     let json = Zeroizing::new(
         zstd_decode_bounded(compressed.as_slice(), MAX_AUDIT_ARCHIVE_DECOMPRESSED_BYTES)
             .context("bounded zstd decode encrypted audit archive")?,
@@ -835,6 +1457,14 @@ pub fn decrypt_audit_archive(ciphertext: &[u8], key: &[u8; 32]) -> Result<LocalA
             LOCAL_AUDIT_ARCHIVE_VERSION
         );
     }
+    for entry in &archive.turns {
+        validate_turn_leaf_record(&entry.leaf).with_context(|| {
+            format!(
+                "LocalAuditArchive turn_index {} failed leaf validation after decryption",
+                entry.leaf.turn_index
+            )
+        })?;
+    }
     Ok(archive)
 }
 
@@ -842,48 +1472,296 @@ pub fn decrypt_audit_archive(ciphertext: &[u8], key: &[u8; 32]) -> Result<LocalA
 /// key to `key_path`, enforcing restrictive `0o600` permissions (and symlink refusal) on BOTH
 /// files on Unix.
 ///
-/// Pre-validates both target paths and stages both temporary files (`fchmod(0o600)` + `sync_all`)
-/// BEFORE renaming either into place, ensuring a pre-existing `enc_path` is never clobbered if
-/// `key_path` is invalid, a symlink, or unwritable.
+/// [R6-N-H4] Stages and `fsync`s BOTH temporary files BEFORE touching either destination, creates
+/// a private `0o700` backup generation directory (preserving any pre-existing `enc_path`/`key_path`
+/// on disk via hard-link or safe copy+fsync) and `fsync`s it before renaming, restores the previous
+/// generation if any rename or directory `fsync` fails, and removes the backup directory ONLY after
+/// both renames and directory `fsync`s succeed.
 pub fn write_encrypted_audit_files(
     archive: &LocalAuditArchive,
     enc_path: &Path,
     key_path: &Path,
 ) -> Result<()> {
-    if paths_refer_to_same_target(enc_path, key_path)? {
-        bail!(
-            "encrypted audit archive path and key path must be distinct: {} vs {}",
-            enc_path.display(),
-            key_path.display()
-        );
+    write_encrypted_audit_files_inner(
+        archive,
+        enc_path,
+        key_path,
+        #[cfg(test)]
+        GenerationFault::None,
+    )
+}
+
+fn write_encrypted_audit_files_inner(
+    archive: &LocalAuditArchive,
+    enc_path: &Path,
+    key_path: &Path,
+    #[cfg(test)] fault: GenerationFault,
+) -> Result<()> {
+    #[cfg(not(unix))]
+    {
+        #[cfg(test)]
+        let _ = fault;
+        let _ = (archive, key_path);
+        Err(unsupported_non_unix_private_write_err(
+            enc_path,
+            "write encrypted audit files",
+        ))
     }
 
-    validate_private_write_target(enc_path, "encrypted audit archive")?;
-    validate_private_write_target(key_path, "audit archive key")?;
+    #[cfg(unix)]
+    {
+        if paths_refer_to_same_target(enc_path, key_path)? {
+            bail!(
+                "encrypted audit archive path and key path must be distinct: {} vs {}",
+                enc_path.display(),
+                key_path.display()
+            );
+        }
 
-    let key = generate_audit_key()?;
-    let ciphertext = encrypt_audit_archive(archive, &key)?;
+        validate_private_write_target(enc_path, "encrypted audit archive")?;
+        validate_private_write_target(key_path, "audit archive key")?;
 
-    // Format the 64-char lowercase hex key + '\n' directly into a stack Zeroizing<[u8; 65]>
-    // buffer with zero unzeroized temporary String allocations.
-    const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-    let mut key_hex_line = Zeroizing::new([0u8; 65]);
-    for (i, &byte) in key.iter().enumerate() {
-        key_hex_line[i * 2] = HEX_LOWER[(byte >> 4) as usize];
-        key_hex_line[i * 2 + 1] = HEX_LOWER[(byte & 0x0f) as usize];
+        let key = generate_audit_key()?;
+        let ciphertext = encrypt_audit_archive(archive, &key)?;
+
+        // Format the 64-char lowercase hex key + '\n' directly into a stack Zeroizing<[u8; 65]>
+        // buffer with zero unzeroized temporary String allocations.
+        const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+        let mut key_hex_line = Zeroizing::new([0u8; 65]);
+        for (i, &byte) in key.iter().enumerate() {
+            key_hex_line[i * 2] = HEX_LOWER[(byte >> 4) as usize];
+            key_hex_line[i * 2 + 1] = HEX_LOWER[(byte & 0x0f) as usize];
+        }
+        key_hex_line[64] = b'\n';
+
+        let backup_parent = match enc_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let key_parent = match key_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let write_lock_path = standalone_audit_lock_path(enc_path)?;
+        let tx_path = standalone_audit_tx_path(enc_path)?;
+        for &(target_path, target_label) in &[
+            (enc_path, "encrypted audit archive"),
+            (key_path, "audit archive key"),
+        ] {
+            for &(sidecar_path, sidecar_label) in &[
+                (write_lock_path.as_path(), "bundle lock"),
+                (tx_path.as_path(), "standalone audit transaction marker"),
+            ] {
+                if paths_refer_to_same_target(target_path, sidecar_path)? {
+                    bail!(
+                        "{target_label} path {} collides with internal {sidecar_label} sidecar path {}",
+                        target_path.display(),
+                        sidecar_path.display()
+                    );
+                }
+            }
+        }
+        // [R10-NS-M9] Durably create BOTH `enc_path.parent()` and `key_path.parent()` (when distinct)
+        // BEFORE acquiring the writer lock or staging any temp files so a newly created separate key
+        // directory always has its containing-parent fsync durability barrier established.
+        create_dir_all_private_durable(backup_parent).with_context(|| {
+            format!(
+                "failed to durably create output directory {}",
+                backup_parent.display()
+            )
+        })?;
+        if !dirs_match_platform(backup_parent, key_parent) {
+            create_dir_all_private_durable(key_parent).with_context(|| {
+                format!(
+                    "failed to durably create audit archive key directory {}",
+                    key_parent.display()
+                )
+            })?;
+        }
+        // [R10-NS-M8 + R11-NS-M7/M8] Acquire exclusive standalone lock matching direct bundle
+        // readers AND bundle publishers, then recover any interrupted prior transaction marker
+        // before staging or installing the new `(enc_path, key_path)` pair.
+        let _write_lock = acquire_bundle_flock(&write_lock_path)?;
+        recover_stale_standalone_audit_tx(&tx_path, backup_parent, enc_path, key_path)?;
+
+        commit_generation_files_atomic_with_tx(
+            backup_parent,
+            &[
+                (enc_path, &ciphertext, "encrypted audit archive"),
+                (key_path, &key_hex_line[..], "audit archive key"),
+            ],
+            Some(StandaloneTxContext {
+                tx_path: &tx_path,
+                enc_idx: 0,
+                key_idx: 1,
+            }),
+            #[cfg(test)]
+            fault,
+        )
     }
-    key_hex_line[64] = b'\n';
+}
 
-    let enc_tmp = stage_private_temp_file(enc_path, &ciphertext, "encrypted audit archive")?;
-    let key_tmp = stage_private_temp_file(key_path, &key_hex_line[..], "audit archive key")?;
+/// [R6-N-H4 + R7-N-H2 + R7-N-M5 + R8-NS-M2 + R8-NS-M3 + R8-NS-M5 + R8-NS-M12] Atomically and
+/// crash-safely persists a complete 3-file connection attestation bundle (`summary_path`, `enc_path`,
+/// `key_path`) as a single immutable generation:
+/// 1. Validates pairwise distinct, non-symlink regular targets sharing the same parent directory.
+/// 2. On Unix, acquires an exclusive `flock` on the private `0o600` sidecar lock file returned by
+///    [`generation_manifest_and_lock_paths`] (`out_dir/.<stem>.gen.lock`,
+///    `O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC`) so concurrent writers and locked readers serialize cleanly.
+/// 3. Creates a private `0o700` immutable generation directory `.<stem>.gen-<pid>-<nonce>/`
+///    containing `fsync`ed `0o600` copies of `summary.receipt.json`, `audit.enc`, and `audit.key`,
+///    and `fsync`s both the generation directory and its containing parent directory.
+/// 4. Atomically publishes ONE generation manifest `.<stem>.gen.json` (recording `generation_dir`
+///    and SHA-384 digests of all three files) via temp-file + `fsync` + single atomic `rename` +
+///    `fsync(manifest_dir)`. If the post-rename parent `fsync` fails after rename already occurred,
+///    retains BOTH generations so readers never see a manifest pointing at missing files.
+/// 5. Updates the compatibility top-level paths (`enc_path`, `key_path`, `summary_path`) with
+///    private backup/rollback, preserving the backup directory and returning its path whenever
+///    rollback or rollback directory `fsync` fails.
+/// 6. ONLY AFTER step 5 succeeds, validates the superseded manifest's bundle identity and exact
+///    generation directory name format, unlinks ONLY the three known artifact files, and removes
+///    the directory with `remove_dir` (never `remove_dir_all`) so unexpected contents survive.
+pub fn persist_summary_and_audit_bundle_atomic(
+    out_dir: &Path,
+    summary_path: &Path,
+    enc_path: &Path,
+    key_path: &Path,
+    summary_json: &[u8],
+    encrypted_audit_bytes: &[u8],
+    audit_key_bytes: &[u8],
+) -> Result<()> {
+    persist_summary_and_audit_bundle_atomic_inner(
+        out_dir,
+        summary_path,
+        enc_path,
+        key_path,
+        summary_json,
+        encrypted_audit_bytes,
+        audit_key_bytes,
+        #[cfg(test)]
+        GenerationFault::None,
+    )
+}
 
-    // Re-validate both targets right before atomic rename so neither is swapped to a symlink.
-    validate_private_write_target(enc_path, "encrypted audit archive")?;
-    validate_private_write_target(key_path, "audit archive key")?;
+/// [R8-NS-M3 + R8-NS-L14 + R10-NS-M6] Derives the atomic generation manifest path
+/// (`..<stem>.gen.json`) and bundle lock path (`..<stem>.gen.lock`) sitting beside `summary_path`,
+/// using the exact same filename convention shared by the publisher and locked readers (including
+/// case-insensitive suffix stripping and on-disk basename resolution on macOS/Windows).
+pub fn generation_manifest_and_lock_paths(summary_path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let (_, manifest_path, lock_path) = bundle_stem_and_sidecar_paths(summary_path).ok()?;
+    Some((manifest_path, lock_path))
+}
 
-    enc_tmp.commit(enc_path, "encrypted audit archive")?;
-    key_tmp.commit(key_path, "audit archive key")?;
-    Ok(())
+/// [R11-NS-M9] Returns all artifact paths (`summary.receipt.json`, `audit.enc`, `audit.key`)
+/// belonging to the active immutable generation directory when `resolved_summary_path` points to a
+/// generation-resolved summary receipt (`.../.<stem>.gen-<pid>-<32hex>/summary.receipt.json`).
+/// Returns an empty `Vec` for standalone non-generation summary paths.
+pub fn generation_bundle_sibling_paths(resolved_summary_path: &Path) -> Vec<PathBuf> {
+    let Some(file_name) = resolved_summary_path.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    if file_name != GEN_SUMMARY_FILENAME {
+        return Vec::new();
+    }
+    let Some(gen_dir) = resolved_summary_path.parent() else {
+        return Vec::new();
+    };
+    let Some(dir_name) = gen_dir.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    if !is_any_gen_dir_name(dir_name) {
+        return Vec::new();
+    }
+    vec![
+        gen_dir.join(GEN_SUMMARY_FILENAME),
+        gen_dir.join(GEN_ENC_FILENAME),
+        gen_dir.join(GEN_KEY_FILENAME),
+    ]
+}
+
+/// [R8-NS-M3] Verified bundle paths and bytes read atomically from pinned `O_NOFOLLOW` file
+/// descriptors while holding a shared bundle `flock` (`LOCK_SH`).
+pub struct LockedGenerationBundle {
+    pub summary_path: PathBuf,
+    pub enc_path: PathBuf,
+    pub key_path: PathBuf,
+    pub summary_bytes: Vec<u8>,
+    pub enc_bytes: Vec<u8>,
+    pub key_bytes: zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl fmt::Debug for LockedGenerationBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LockedGenerationBundle")
+            .field("summary_path", &self.summary_path)
+            .field("enc_path", &self.enc_path)
+            .field("key_path", &self.key_path)
+            .field("summary_bytes_len", &self.summary_bytes.len())
+            .field("enc_bytes_len", &self.enc_bytes.len())
+            .field("key_bytes", &"<redacted>")
+            .finish()
+    }
+}
+
+/// [R8-NS-M3] Atomically resolves and reads a `(summary_path, enc_path, key_path)` bundle under a
+/// shared `flock` (`LOCK_SH`) on the bundle lockfile derived by
+/// [`generation_manifest_and_lock_paths`], opening all three files (`O_NOFOLLOW`, bounded regular
+/// files, private `0o077 == 0` key permissions on Unix), verifying SHA-384 against the manifest,
+/// and reading their exact bytes from those SAME open file descriptors BEFORE releasing `LOCK_SH`.
+///
+/// Falls back cleanly to reading the passed direct paths when no matching generation manifest sits
+/// beside `summary_path`.
+pub fn read_verified_generation_bundle(
+    summary_path: &Path,
+    enc_path: &Path,
+    key_path: &Path,
+) -> Result<LockedGenerationBundle> {
+    read_verified_generation_bundle_inner(
+        summary_path,
+        enc_path,
+        key_path,
+        #[cfg(test)]
+        None,
+    )
+}
+
+/// [R9-NS-M4] Shared-locked, manifest-aware summary receipt reader for offline verification
+/// (`noldor verify`):
+/// - Checks for the `.<stem>.gen.json` manifest beside `summary_path` and acquires `LOCK_SH` on
+///   `.<stem>.gen.lock` (retrying cleanly on concurrent first-publication races).
+/// - Verifies the summary filename matches the manifest and verifies ONLY the immutable generation
+///   summary file's SHA-384 against `manifest.summary_sha384` (WITHOUT requiring `audit.key` or
+///   `audit.enc`), returning `(resolved_summary_path, summary_bytes)`.
+/// - Falls back cleanly to reading `summary_path` directly with `O_NOFOLLOW` and
+///   [`MAX_SUMMARY_RECEIPT_FILE_BYTES`] when no manifest exists or the manifest does not match
+///   `summary_path`.
+pub fn read_verified_summary_receipt(summary_path: &Path) -> Result<(PathBuf, Vec<u8>)> {
+    read_verified_summary_receipt_inner(
+        summary_path,
+        #[cfg(test)]
+        None,
+    )
+}
+
+/// [R7-N-H2] Atomically resolves a `(summary_path, enc_path, key_path)` bundle through the single
+/// published `.<stem>.gen.json` generation manifest sitting beside `summary_path`, verifying that:
+/// - The manifest is a bounded non-symlink regular file matching this bundle's target paths.
+/// - `generation_dir` is a valid, non-symlink private generation directory inside `summary_path`'s
+///   parent directory.
+/// - All three immutable generation files (`summary.receipt.json`, `audit.enc`, `audit.key`) exist
+///   as non-symlink regular files (with private `0o077 == 0` permissions on `audit.key` on Unix)
+///   and match the manifest's SHA-384 digests in constant time.
+///
+/// Falls back to the passed direct paths `(summary_path, enc_path, key_path)` ONLY when no
+/// manifest sits beside `summary_path` (e.g., standalone copied files) OR when the caller
+/// explicitly passed an alternative `enc_path`/`key_path` outside the manifest's recorded bundle.
+/// Fails closed if a matching manifest is corrupt, truncated, symlinked, or fails SHA-384 checks.
+pub fn resolve_generation_bundle_paths(
+    summary_path: &Path,
+    enc_path: &Path,
+    key_path: &Path,
+) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    resolve_generation_bundle_paths_inner(summary_path, enc_path, key_path)
 }
 
 /// Reads a 256-bit hex-encoded audit archive key from `key_path` into a [`Zeroizing`] buffer.
@@ -910,24 +1788,43 @@ pub fn read_audit_key_file(key_path: &Path) -> Result<Zeroizing<[u8; 32]>> {
 
 /// A single selectively disclosed turn accompanied by its raw base64 bodies, optional exact UTF-8
 /// representation, and SHA-384 Merkle inclusion proof.
+///
+/// [R6-N-M9] Enforces per-field string length bounds and Merkle proof depth (`<= 32` steps)
+/// DURING deserialization before allocating large buffers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevealedTurn {
     pub leaf: TurnLeafRecord,
     pub merkle_proof: MerkleProof,
+    #[serde(deserialize_with = "deserialize_bounded_body_b64")]
     pub request_body_b64: String,
+    #[serde(deserialize_with = "deserialize_bounded_body_b64")]
     pub response_body_b64: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_bounded_body_utf8"
+    )]
     pub request_body_utf8: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_bounded_body_utf8"
+    )]
     pub response_body_utf8: Option<String>,
 }
 
 /// Bundle produced by [`reveal_turns_from_archive`] (`noldor reveal`) and verified offline by
 /// [`verify_revealed_turns`] against a [`SignedSummaryReceipt`].
+///
+/// [R6-N-M9] Enforces [`MAX_SUMMARY_TURNS`], Merkle proof depth (`<= 32` steps), per-field string
+/// length bounds, and cumulative decoded body budget (`<= 128 MiB`) DURING deserialization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevealedTurnsBundle {
+    #[serde(deserialize_with = "deserialize_bounded_protocol")]
     pub protocol: String,
+    #[serde(deserialize_with = "deserialize_bounded_hex_digest")]
     pub summary_merkle_root_sha384: String,
+    #[serde(deserialize_with = "deserialize_bounded_revealed_turns")]
     pub revealed_turns: Vec<RevealedTurn>,
 }
 
@@ -972,6 +1869,18 @@ pub fn verify_archive_merkle_root(
     }
     if archive.turns.is_empty() {
         bail!("LocalAuditArchive contains no turns");
+    }
+    if summary.payload.turns_count > MAX_SUMMARY_TURNS {
+        bail!(
+            "summary receipt turns_count {} exceeds maximum allowed ({MAX_SUMMARY_TURNS})",
+            summary.payload.turns_count
+        );
+    }
+    if archive.turns.len() > MAX_SUMMARY_TURNS {
+        bail!(
+            "LocalAuditArchive turn count {} exceeds maximum allowed ({MAX_SUMMARY_TURNS})",
+            archive.turns.len()
+        );
     }
     if archive.turns.len() != summary.payload.turns_count {
         bail!(
@@ -1019,42 +1928,83 @@ pub fn reveal_turns_from_archive(
     archive: &LocalAuditArchive,
     turn_indices: &[u64],
 ) -> Result<RevealedTurnsBundle> {
+    // [R7-N-L3] Enforce MAX_SUMMARY_TURNS BEFORE hashing leaves, building Merkle levels, or
+    // decompressing turn bodies.
+    if summary.payload.turns_count > MAX_SUMMARY_TURNS {
+        bail!(
+            "summary receipt turns_count {} exceeds maximum allowed ({MAX_SUMMARY_TURNS})",
+            summary.payload.turns_count
+        );
+    }
+    if archive.turns.len() > MAX_SUMMARY_TURNS {
+        bail!(
+            "LocalAuditArchive turn count {} exceeds maximum allowed ({MAX_SUMMARY_TURNS})",
+            archive.turns.len()
+        );
+    }
+
     verify_archive_merkle_root(summary, archive)?;
+
+    // Resolve and bound the turn selection BEFORE building Merkle tree levels, proofs, or bodies!
+    let selected_positions: Vec<usize> = if turn_indices.is_empty() {
+        if archive.turns.len() > MAX_SUMMARY_TURNS {
+            bail!(
+                "reveal-all selection of {} turns exceeds maximum allowed ({MAX_SUMMARY_TURNS})",
+                archive.turns.len()
+            );
+        }
+        (0..archive.turns.len()).collect()
+    } else {
+        let mut pos_by_turn_idx: HashMap<u64, usize> = HashMap::with_capacity(archive.turns.len());
+        for (pos, entry) in archive.turns.iter().enumerate() {
+            pos_by_turn_idx.insert(entry.leaf.turn_index, pos);
+        }
+        let mut seen = HashSet::with_capacity(turn_indices.len().min(MAX_SUMMARY_TURNS));
+        let mut positions = Vec::with_capacity(turn_indices.len().min(MAX_SUMMARY_TURNS));
+        for &req_turn_idx in turn_indices {
+            let Some(&pos) = pos_by_turn_idx.get(&req_turn_idx) else {
+                bail!("requested turn_index {req_turn_idx} not found in LocalAuditArchive");
+            };
+            if seen.insert(pos) {
+                if positions.len() >= MAX_SUMMARY_TURNS {
+                    bail!(
+                        "selected turn count exceeds maximum allowed ({MAX_SUMMARY_TURNS})"
+                    );
+                }
+                positions.push(pos);
+            }
+        }
+        positions
+    };
 
     let leaves: Vec<[u8; 48]> = archive
         .turns
         .iter()
         .map(|entry| compute_turn_leaf_sha384(&entry.leaf))
         .collect();
+    // [A3-L14] Pre-build all Merkle tree levels once in O(n) time so revealing k turns takes
+    // O(n + k log n) instead of O(k * n).
+    let merkle_levels = build_merkle_levels(&leaves);
     let computed_root_hex = summary.payload.transcript_merkle_root_sha384.clone();
-
-    let selected_positions: Vec<usize> = if turn_indices.is_empty() {
-        (0..archive.turns.len()).collect()
-    } else {
-        let mut seen = HashSet::with_capacity(turn_indices.len());
-        let mut positions = Vec::with_capacity(turn_indices.len());
-        for &req_turn_idx in turn_indices {
-            let mut matched = false;
-            for (pos, entry) in archive.turns.iter().enumerate() {
-                if entry.leaf.turn_index == req_turn_idx {
-                    matched = true;
-                    if seen.insert(pos) {
-                        positions.push(pos);
-                    }
-                }
-            }
-            if !matched {
-                bail!("requested turn_index {req_turn_idx} not found in LocalAuditArchive");
-            }
-        }
-        positions
-    };
 
     let mut total_body_bytes: usize = 0;
     let mut revealed_turns = Vec::with_capacity(selected_positions.len());
     for pos in selected_positions {
         let entry = &archive.turns[pos];
 
+        let req_zstd_len =
+            base64_decoded_len_no_alloc(&entry.request_body_zstd_b64).with_context(|| {
+                format!(
+                    "validate base64 length of request_body_zstd_b64 for turn_index {}",
+                    entry.leaf.turn_index
+                )
+            })?;
+        if req_zstd_len > MAX_TURN_BODY_ZSTD_BYTES {
+            bail!(
+                "audit archive compressed request body ({req_zstd_len} bytes) for turn_index {} exceeds maximum allowed ({MAX_TURN_BODY_ZSTD_BYTES} bytes)",
+                entry.leaf.turn_index
+            );
+        }
         let req_zstd = Zeroizing::new(base64_decode(&entry.request_body_zstd_b64).with_context(
             || {
                 format!(
@@ -1063,14 +2013,23 @@ pub fn reveal_turns_from_archive(
                 )
             },
         )?);
+        let req_remaining = MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES.saturating_sub(total_body_bytes);
+        let req_cap = MAX_TURN_BODY_DECOMPRESSED_BYTES.min(req_remaining);
+        if let Some(declared) = zstd_declared_frame_content_size(req_zstd.as_slice())
+            && declared > req_cap as u64
+        {
+            bail!(
+                "audit archive request body zstd frame header for turn_index {} declares {declared} bytes, exceeding remaining budget ({req_cap} bytes)",
+                entry.leaf.turn_index
+            );
+        }
         let req_bytes = Zeroizing::new(
-            zstd_decode_bounded(req_zstd.as_slice(), MAX_TURN_BODY_DECOMPRESSED_BYTES)
-                .with_context(|| {
-                    format!(
-                        "bounded zstd decode request body for turn_index {}",
-                        entry.leaf.turn_index
-                    )
-                })?,
+            zstd_decode_bounded(req_zstd.as_slice(), req_cap).with_context(|| {
+                format!(
+                    "bounded zstd decode request body for turn_index {}",
+                    entry.leaf.turn_index
+                )
+            })?,
         );
         total_body_bytes = total_body_bytes.saturating_add(req_bytes.len());
         if total_body_bytes > MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES {
@@ -1089,6 +2048,19 @@ pub fn reveal_turns_from_archive(
             );
         }
 
+        let resp_zstd_len =
+            base64_decoded_len_no_alloc(&entry.response_body_zstd_b64).with_context(|| {
+                format!(
+                    "validate base64 length of response_body_zstd_b64 for turn_index {}",
+                    entry.leaf.turn_index
+                )
+            })?;
+        if resp_zstd_len > MAX_TURN_BODY_ZSTD_BYTES {
+            bail!(
+                "audit archive compressed response body ({resp_zstd_len} bytes) for turn_index {} exceeds maximum allowed ({MAX_TURN_BODY_ZSTD_BYTES} bytes)",
+                entry.leaf.turn_index
+            );
+        }
         let resp_zstd = Zeroizing::new(base64_decode(&entry.response_body_zstd_b64).with_context(
             || {
                 format!(
@@ -1097,14 +2069,23 @@ pub fn reveal_turns_from_archive(
                 )
             },
         )?);
+        let resp_remaining = MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES.saturating_sub(total_body_bytes);
+        let resp_cap = MAX_TURN_BODY_DECOMPRESSED_BYTES.min(resp_remaining);
+        if let Some(declared) = zstd_declared_frame_content_size(resp_zstd.as_slice())
+            && declared > resp_cap as u64
+        {
+            bail!(
+                "audit archive response body zstd frame header for turn_index {} declares {declared} bytes, exceeding remaining budget ({resp_cap} bytes)",
+                entry.leaf.turn_index
+            );
+        }
         let resp_bytes = Zeroizing::new(
-            zstd_decode_bounded(resp_zstd.as_slice(), MAX_TURN_BODY_DECOMPRESSED_BYTES)
-                .with_context(|| {
-                    format!(
-                        "bounded zstd decode response body for turn_index {}",
-                        entry.leaf.turn_index
-                    )
-                })?,
+            zstd_decode_bounded(resp_zstd.as_slice(), resp_cap).with_context(|| {
+                format!(
+                    "bounded zstd decode response body for turn_index {}",
+                    entry.leaf.turn_index
+                )
+            })?,
         );
         total_body_bytes = total_body_bytes.saturating_add(resp_bytes.len());
         if total_body_bytes > MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES {
@@ -1123,7 +2104,7 @@ pub fn reveal_turns_from_archive(
             );
         }
 
-        let merkle_proof = compute_merkle_proof(&leaves, pos)?;
+        let merkle_proof = merkle_proof_from_levels(&merkle_levels, pos)?;
         let request_body_b64 = base64_encode(req_bytes.as_slice());
         let response_body_b64 = base64_encode(resp_bytes.as_slice());
         let request_body_utf8 = std::str::from_utf8(req_bytes.as_slice())
@@ -1143,11 +2124,57 @@ pub fn reveal_turns_from_archive(
         });
     }
 
-    Ok(RevealedTurnsBundle {
+    let mut bundle = RevealedTurnsBundle {
         protocol: REVEAL_BUNDLE_PROTOCOL.to_string(),
         summary_merkle_root_sha384: computed_root_hex,
         revealed_turns,
-    })
+    };
+    enforce_revealed_bundle_size_limit(&mut bundle, MAX_REVEALED_BUNDLE_SERIALIZED_BYTES)?;
+    Ok(bundle)
+}
+
+struct CountingWriter(usize);
+
+impl io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn measure_pretty_json_bytes<T: Serialize>(value: &T) -> Result<usize> {
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer_pretty(&mut counter, value)
+        .context("measure serialized RevealedTurnsBundle JSON size")?;
+    Ok(counter.0)
+}
+
+/// [A3-L17] Enforces `max_serialized_bytes` (`MAX_REVEALED_BUNDLE_SERIALIZED_BYTES = 200 MiB`)
+/// on an exported [`RevealedTurnsBundle`], omitting optional `request_body_utf8` /
+/// `response_body_utf8` mirrors when needed and failing closed if still over budget.
+fn enforce_revealed_bundle_size_limit(
+    bundle: &mut RevealedTurnsBundle,
+    max_serialized_bytes: usize,
+) -> Result<()> {
+    let initial_bytes = measure_pretty_json_bytes(bundle)?;
+    if initial_bytes <= max_serialized_bytes {
+        return Ok(());
+    }
+    for turn in &mut bundle.revealed_turns {
+        turn.request_body_utf8 = None;
+        turn.response_body_utf8 = None;
+    }
+    let stripped_bytes = measure_pretty_json_bytes(bundle)?;
+    if stripped_bytes > max_serialized_bytes {
+        bail!(
+            "revealed turns bundle serialized JSON size ({stripped_bytes} bytes) exceeds maximum allowed ({max_serialized_bytes} bytes) even after omitting optional UTF-8 mirrors"
+        );
+    }
+    Ok(())
 }
 
 /// Cryptographically verifies a [`RevealedTurnsBundle`] against a [`SignedSummaryReceipt`].
@@ -1191,6 +2218,12 @@ pub fn verify_revealed_turns(
     if bundle.revealed_turns.is_empty() {
         bail!("reveal bundle contains no revealed turns");
     }
+    if bundle.revealed_turns.len() > MAX_SUMMARY_TURNS {
+        bail!(
+            "reveal bundle contains {} turns, exceeding maximum allowed ({MAX_SUMMARY_TURNS})",
+            bundle.revealed_turns.len()
+        );
+    }
     if bundle.revealed_turns.len() > summary.payload.turns_count {
         bail!(
             "reveal bundle contains {} turns, exceeding summary receipt turns_count {}",
@@ -1199,6 +2232,11 @@ pub fn verify_revealed_turns(
         );
     }
 
+    let require_empty_tools = summary.payload.assurance_tier == AssuranceTier::PureInference
+        || summary.payload.tools_seen == Some(false);
+    let empty_tools_digest = empty_tool_calls_digest_sha384_hex();
+
+    let mut total_decoded_body_bytes: usize = 0;
     let mut seen_leaf_indices = HashSet::with_capacity(bundle.revealed_turns.len());
     for (idx, turn) in bundle.revealed_turns.iter().enumerate() {
         if turn.merkle_proof.total_leaves != summary.payload.turns_count {
@@ -1208,9 +2246,72 @@ pub fn verify_revealed_turns(
                 summary.payload.turns_count
             );
         }
+        if turn.merkle_proof.steps.len() > MAX_MERKLE_PROOF_STEPS {
+            bail!(
+                "revealed turn #{idx} proof depth {} exceeds maximum allowed ({MAX_MERKLE_PROOF_STEPS})",
+                turn.merkle_proof.steps.len()
+            );
+        }
         if !seen_leaf_indices.insert(turn.merkle_proof.leaf_index) {
             bail!(
                 "duplicate leaf_index {} in RevealedTurnsBundle",
+                turn.merkle_proof.leaf_index
+            );
+        }
+
+        // Verify Merkle inclusion proof BEFORE allocating/decoding multi-MiB bodies so forged
+        // turns fail immediately with zero body allocation.
+        let leaf_hash = compute_turn_leaf_sha384(&turn.leaf);
+        if !verify_merkle_proof(&leaf_hash, &turn.merkle_proof, &verified.merkle_root_sha384) {
+            bail!(
+                "Merkle inclusion proof verification failed for revealed turn #{idx} (leaf_index {}, turn_index {})",
+                turn.merkle_proof.leaf_index,
+                turn.leaf.turn_index
+            );
+        }
+
+        // [R6-N-M10] Reject any revealed turn whose tool-call digest contradicts PureInference
+        // (or an explicit `tools_seen == Some(false)` claim on the signed summary).
+        if require_empty_tools && turn.leaf.tool_calls_digest_sha384 != empty_tools_digest {
+            bail!(
+                "revealed turn #{idx} (leaf_index {}, turn_index {}) has non-empty tool_calls_digest_sha384 {:?}, \
+                 contradicting summary receipt (assurance_tier={}, tools_seen={:?}; expected empty digest {empty_tools_digest:?})",
+                turn.merkle_proof.leaf_index,
+                turn.leaf.turn_index,
+                turn.leaf.tool_calls_digest_sha384,
+                summary.payload.assurance_tier,
+                summary.payload.tools_seen,
+            );
+        }
+
+        // [R6-N-M9] Validate base64 decoded size against both per-body (64 MiB) and remaining
+        // cumulative bundle (128 MiB) budgets BEFORE allocating/decoding each body.
+        let req_expected_len =
+            base64_decoded_len_no_alloc(&turn.request_body_b64).with_context(|| {
+                format!(
+                    "validate base64 length of request_body_b64 for revealed turn #{idx} (leaf_index {})",
+                    turn.merkle_proof.leaf_index
+                )
+            })?;
+        if req_expected_len > MAX_TURN_BODY_DECOMPRESSED_BYTES {
+            bail!(
+                "revealed turn #{idx} (leaf_index {}) request_body decoded size ({req_expected_len} bytes) exceeds maximum allowed ({MAX_TURN_BODY_DECOMPRESSED_BYTES} bytes)",
+                turn.merkle_proof.leaf_index
+            );
+        }
+        let req_remaining =
+            MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES.saturating_sub(total_decoded_body_bytes);
+        if req_expected_len > req_remaining {
+            bail!(
+                "revealed turn #{idx} (leaf_index {}) request_body decoded size ({req_expected_len} bytes) exceeds remaining cumulative bundle budget ({req_remaining} bytes)",
+                turn.merkle_proof.leaf_index
+            );
+        }
+        if let Some(req_utf8) = &turn.request_body_utf8
+            && req_utf8.len() != req_expected_len
+        {
+            bail!(
+                "revealed turn #{idx} (leaf_index {}) request_body_utf8 does not match decoded request_body_b64",
                 turn.merkle_proof.leaf_index
             );
         }
@@ -1221,6 +2322,12 @@ pub fn verify_revealed_turns(
                 turn.merkle_proof.leaf_index
             )
         })?;
+        total_decoded_body_bytes = total_decoded_body_bytes.saturating_add(req_bytes.len());
+        if total_decoded_body_bytes > MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES {
+            bail!(
+                "cumulative revealed turn body bytes ({total_decoded_body_bytes}) exceeds maximum allowed ({MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES} bytes)"
+            );
+        }
         let actual_req_sha = hex::encode(sha384_bytes(&req_bytes));
         if actual_req_sha != turn.leaf.request_body_sha384 {
             bail!(
@@ -1239,12 +2346,48 @@ pub fn verify_revealed_turns(
             );
         }
 
+        let resp_expected_len =
+            base64_decoded_len_no_alloc(&turn.response_body_b64).with_context(|| {
+                format!(
+                    "validate base64 length of response_body_b64 for revealed turn #{idx} (leaf_index {})",
+                    turn.merkle_proof.leaf_index
+                )
+            })?;
+        if resp_expected_len > MAX_TURN_BODY_DECOMPRESSED_BYTES {
+            bail!(
+                "revealed turn #{idx} (leaf_index {}) response_body decoded size ({resp_expected_len} bytes) exceeds maximum allowed ({MAX_TURN_BODY_DECOMPRESSED_BYTES} bytes)",
+                turn.merkle_proof.leaf_index
+            );
+        }
+        let resp_remaining =
+            MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES.saturating_sub(total_decoded_body_bytes);
+        if resp_expected_len > resp_remaining {
+            bail!(
+                "revealed turn #{idx} (leaf_index {}) response_body decoded size ({resp_expected_len} bytes) exceeds remaining cumulative bundle budget ({resp_remaining} bytes)",
+                turn.merkle_proof.leaf_index
+            );
+        }
+        if let Some(resp_utf8) = &turn.response_body_utf8
+            && resp_utf8.len() != resp_expected_len
+        {
+            bail!(
+                "revealed turn #{idx} (leaf_index {}) response_body_utf8 does not match decoded response_body_b64",
+                turn.merkle_proof.leaf_index
+            );
+        }
+
         let resp_bytes = base64_decode(&turn.response_body_b64).with_context(|| {
             format!(
                 "base64 decode response_body_b64 for revealed turn #{idx} (leaf_index {})",
                 turn.merkle_proof.leaf_index
             )
         })?;
+        total_decoded_body_bytes = total_decoded_body_bytes.saturating_add(resp_bytes.len());
+        if total_decoded_body_bytes > MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES {
+            bail!(
+                "cumulative revealed turn body bytes ({total_decoded_body_bytes}) exceeds maximum allowed ({MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES} bytes)"
+            );
+        }
         let actual_resp_sha = hex::encode(sha384_bytes(&resp_bytes));
         if actual_resp_sha != turn.leaf.response_body_sha384 {
             bail!(
@@ -1262,23 +2405,1425 @@ pub fn verify_revealed_turns(
                 turn.merkle_proof.leaf_index
             );
         }
-
-        let leaf_hash = compute_turn_leaf_sha384(&turn.leaf);
-        if !verify_merkle_proof(&leaf_hash, &turn.merkle_proof, &verified.merkle_root_sha384) {
-            bail!(
-                "Merkle inclusion proof verification failed for revealed turn #{idx} (leaf_index {}, turn_index {})",
-                turn.merkle_proof.leaf_index,
-                turn.leaf.turn_index
-            );
-        }
     }
 
     Ok(bundle.revealed_turns.len())
 }
 
 // ============================================================================
-// 6. Internal Helpers (Canonical Hex Validation & Atomic 0o600 Private File I/O)
+// 6. Internal Helpers (Bounded Deserializers, Zstd/Base64 Pre-Checks & Atomic I/O)
 // ============================================================================
+
+/// [R8-NS-L13] Unified strict `task_id` validator shared across live protocol flows and offline
+/// [`SignedSummaryReceipt::verify`]: non-empty, `<= 128` bytes, printable non-whitespace ASCII
+/// only (`0x21..=0x7E`, rejecting all whitespace, control characters, and non-ASCII bytes).
+pub fn validate_task_id(task_id: &str) -> Result<()> {
+    if task_id.is_empty() || task_id.len() > MAX_TASK_ID_BYTES {
+        bail!(
+            "invalid task_id length {} (must be 1..={MAX_TASK_ID_BYTES} bytes)",
+            task_id.len()
+        );
+    }
+    if !task_id.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        bail!("invalid task_id: all bytes must be printable non-whitespace ASCII 0x21..=0x7E");
+    }
+    Ok(())
+}
+
+/// [R7-N-L2 + R8-NS-L13] Strictly validates a present `task_id` on a [`NoldorSummaryReceipt`]
+/// using the unified [`validate_task_id`] validator.
+fn validate_summary_task_id(tid: &str) -> Result<()> {
+    validate_task_id(tid).with_context(|| format!("summary receipt has invalid task_id {tid:?}"))
+}
+
+/// [R7-N-M7] Parses a serialized [`RevealedTurnsBundle`] JSON slice with strict raw-byte,
+/// per-field, base64 non-whitespace, container depth, turn count, and cumulative encoded-string
+/// pre-validation BEFORE `serde_json` allocates scratch buffers or materializes turn strings.
+pub fn parse_revealed_turns_bundle_bounded(bytes: &[u8]) -> Result<RevealedTurnsBundle> {
+    if bytes.len() > MAX_REVEALED_BUNDLE_SERIALIZED_BYTES {
+        bail!(
+            "RevealedTurnsBundle serialized size ({} bytes) exceeds maximum allowed ({MAX_REVEALED_BUNDLE_SERIALIZED_BYTES} bytes)",
+            bytes.len()
+        );
+    }
+    prevalidate_revealed_bundle_json_raw(bytes)?;
+    serde_json::from_slice(bytes).context("parse RevealedTurnsBundle JSON")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawBundleObjectKind {
+    Root,
+    Turn,
+    Leaf,
+    MerkleProof,
+    ProofStep,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawBundleFieldKind {
+    Protocol,
+    HexDigest,
+    RequestLine,
+    CanonicalModel,
+    ReasoningEffort,
+    BodyB64,
+    BodyUtf8,
+    RevealedTurns,
+    Leaf,
+    MerkleProof,
+    Steps,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawBundleArrayKind {
+    RevealedTurns,
+    Steps,
+    Other,
+}
+
+enum RawBundleContainer {
+    Object {
+        kind: RawBundleObjectKind,
+        expect_key: bool,
+        expect_colon: bool,
+        expect_value: bool,
+        current_key: Option<RawBundleFieldKind>,
+    },
+    Array {
+        kind: RawBundleArrayKind,
+        expect_elem_or_close: bool,
+        count: usize,
+    },
+}
+
+fn classify_raw_bundle_key_for_object(
+    obj_kind: RawBundleObjectKind,
+    key: &[u8],
+) -> RawBundleFieldKind {
+    match (obj_kind, key) {
+        (RawBundleObjectKind::Root, b"protocol") => RawBundleFieldKind::Protocol,
+        (RawBundleObjectKind::Root, b"summary_merkle_root_sha384") => RawBundleFieldKind::HexDigest,
+        (RawBundleObjectKind::Root, b"revealed_turns") => RawBundleFieldKind::RevealedTurns,
+        (RawBundleObjectKind::Turn, b"leaf") => RawBundleFieldKind::Leaf,
+        (RawBundleObjectKind::Turn, b"merkle_proof") => RawBundleFieldKind::MerkleProof,
+        (RawBundleObjectKind::Turn, b"request_body_b64" | b"response_body_b64") => {
+            RawBundleFieldKind::BodyB64
+        }
+        (RawBundleObjectKind::Turn, b"request_body_utf8" | b"response_body_utf8") => {
+            RawBundleFieldKind::BodyUtf8
+        }
+        (RawBundleObjectKind::Leaf, b"request_line") => RawBundleFieldKind::RequestLine,
+        (
+            RawBundleObjectKind::Leaf,
+            b"request_body_sha384" | b"response_body_sha384" | b"tool_calls_digest_sha384",
+        ) => RawBundleFieldKind::HexDigest,
+        (RawBundleObjectKind::Leaf, b"canonical_model") => RawBundleFieldKind::CanonicalModel,
+        (RawBundleObjectKind::Leaf, b"reasoning_effort") => RawBundleFieldKind::ReasoningEffort,
+        (RawBundleObjectKind::MerkleProof, b"steps") => RawBundleFieldKind::Steps,
+        (RawBundleObjectKind::ProofStep, b"sibling_sha384_hex") => RawBundleFieldKind::HexDigest,
+        _ => RawBundleFieldKind::Unknown,
+    }
+}
+
+#[inline]
+fn parse_hex4_u16(slice: &[u8]) -> Option<u16> {
+    if slice.len() != 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in slice {
+        let nib = match b {
+            b'0'..=b'9' => (b - b'0') as u16,
+            b'a'..=b'f' => (b - b'a' + 10) as u16,
+            b'A'..=b'F' => (b - b'A' + 10) as u16,
+            _ => return None,
+        };
+        val = (val << 4) | nib;
+    }
+    Some(val)
+}
+
+#[inline]
+fn is_json_ascii_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// Zero-allocation raw JSON token pre-scanner for [`RevealedTurnsBundle`]. Enforces schema object
+/// form (`[R8-NS-M8]` — rejecting positional-array struct deserialization at the root
+/// `RevealedTurnsBundle`, each `revealed_turns` element, each `leaf`, each `merkle_proof`, and
+/// each `steps` element), nesting depth, array element bounds, per-field raw/unescaped string
+/// lengths, strict base64 non-whitespace, and cumulative encoded-string budget BEFORE `serde_json`
+/// allocates scratch memory for any string.
+fn prevalidate_revealed_bundle_json_raw(bytes: &[u8]) -> Result<()> {
+    const MAX_JSON_DEPTH: usize = 32;
+    const MAX_KEY_RAW_LEN: usize = MAX_LEAF_REQUEST_LINE_BYTES;
+
+    let mut pos = 0usize;
+    let mut stack: Vec<RawBundleContainer> = Vec::with_capacity(8);
+    let mut seen_root = false;
+    let mut cumulative_encoded_bytes: usize = 0;
+
+    while pos < bytes.len() {
+        while pos < bytes.len() && is_json_ascii_ws(bytes[pos]) {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let b = bytes[pos];
+
+        // [R8-NS-M8] Require JSON object form `{...}` at the root `RevealedTurnsBundle`!
+        if stack.is_empty() {
+            if seen_root {
+                bail!("unexpected trailing token after RevealedTurnsBundle root JSON object");
+            }
+            if b != b'{' {
+                bail!("RevealedTurnsBundle JSON root must be an object ({{...}})");
+            }
+            seen_root = true;
+            stack.push(RawBundleContainer::Object {
+                kind: RawBundleObjectKind::Root,
+                expect_key: true,
+                expect_colon: false,
+                expect_value: false,
+                current_key: None,
+            });
+            pos += 1;
+            continue;
+        }
+
+        let mut required_child_obj: Option<RawBundleObjectKind> = None;
+        let mut required_child_arr: Option<RawBundleArrayKind> = None;
+        let mut is_object_key = false;
+        let mut value_field_kind: Option<RawBundleFieldKind> = None;
+
+        match stack.last_mut().expect("stack is non-empty") {
+            RawBundleContainer::Object {
+                expect_key,
+                expect_colon,
+                expect_value,
+                current_key,
+                ..
+            } => {
+                if *expect_colon {
+                    if b != b':' {
+                        bail!("expected ':' after object key in RevealedTurnsBundle JSON");
+                    }
+                    *expect_colon = false;
+                    *expect_value = true;
+                    pos += 1;
+                    continue;
+                }
+                if *expect_key {
+                    if b == b'}' {
+                        stack.pop();
+                        pos += 1;
+                        continue;
+                    }
+                    if b != b'"' {
+                        bail!("expected string object key or '}}' in RevealedTurnsBundle JSON");
+                    }
+                    is_object_key = true;
+                } else if *expect_value {
+                    if matches!(b, b'}' | b']' | b',' | b':') {
+                        bail!("expected JSON value after ':' in RevealedTurnsBundle JSON");
+                    }
+                    match *current_key {
+                        Some(RawBundleFieldKind::Leaf) => {
+                            if b != b'{' {
+                                bail!(
+                                    "TurnLeafRecord field 'leaf' must be a JSON object ({{...}})"
+                                );
+                            }
+                            required_child_obj = Some(RawBundleObjectKind::Leaf);
+                        }
+                        Some(RawBundleFieldKind::MerkleProof) => {
+                            if b != b'{' {
+                                bail!(
+                                    "MerkleProof field 'merkle_proof' must be a JSON object ({{...}})"
+                                );
+                            }
+                            required_child_obj = Some(RawBundleObjectKind::MerkleProof);
+                        }
+                        Some(RawBundleFieldKind::RevealedTurns) => {
+                            if b != b'[' {
+                                bail!(
+                                    "RevealedTurnsBundle field 'revealed_turns' must be a JSON array ([...])"
+                                );
+                            }
+                            required_child_arr = Some(RawBundleArrayKind::RevealedTurns);
+                        }
+                        Some(RawBundleFieldKind::Steps) => {
+                            if b != b'[' {
+                                bail!(
+                                    "MerkleProof field 'steps' must be a JSON array ([...])"
+                                );
+                            }
+                            required_child_arr = Some(RawBundleArrayKind::Steps);
+                        }
+                        other => {
+                            value_field_kind = Some(other.unwrap_or(RawBundleFieldKind::Unknown));
+                        }
+                    }
+                    *expect_value = false;
+                } else {
+                    match b {
+                        b',' => {
+                            *expect_key = true;
+                            *current_key = None;
+                            pos += 1;
+                            continue;
+                        }
+                        b'}' => {
+                            stack.pop();
+                            pos += 1;
+                            continue;
+                        }
+                        _ => {
+                            bail!(
+                                "expected ',' or '}}' after object value in RevealedTurnsBundle JSON"
+                            );
+                        }
+                    }
+                }
+            }
+            RawBundleContainer::Array {
+                kind,
+                expect_elem_or_close,
+                count,
+            } => {
+                if *expect_elem_or_close {
+                    if b == b']' {
+                        stack.pop();
+                        pos += 1;
+                        continue;
+                    }
+                    if matches!(b, b',' | b':' | b'}') {
+                        bail!("expected JSON array element or ']' in RevealedTurnsBundle JSON");
+                    }
+                    *count += 1;
+                    match *kind {
+                        RawBundleArrayKind::RevealedTurns => {
+                            if *count > MAX_SUMMARY_TURNS {
+                                bail!(
+                                    "RevealedTurnsBundle revealed_turns exceeds maximum allowed ({MAX_SUMMARY_TURNS})"
+                                );
+                            }
+                            if b != b'{' {
+                                bail!(
+                                    "each element of RevealedTurnsBundle revealed_turns must be a JSON object ({{...}})"
+                                );
+                            }
+                            required_child_obj = Some(RawBundleObjectKind::Turn);
+                        }
+                        RawBundleArrayKind::Steps => {
+                            if *count > MAX_MERKLE_PROOF_STEPS {
+                                bail!(
+                                    "MerkleProof steps length exceeds maximum allowed ({MAX_MERKLE_PROOF_STEPS})"
+                                );
+                            }
+                            if b != b'{' {
+                                bail!(
+                                    "each element of MerkleProof steps must be a JSON object ({{...}})"
+                                );
+                            }
+                            required_child_obj = Some(RawBundleObjectKind::ProofStep);
+                        }
+                        RawBundleArrayKind::Other => {
+                            value_field_kind = Some(RawBundleFieldKind::Unknown);
+                        }
+                    }
+                    *expect_elem_or_close = false;
+                } else {
+                    match b {
+                        b',' => {
+                            *expect_elem_or_close = true;
+                            pos += 1;
+                            continue;
+                        }
+                        b']' => {
+                            stack.pop();
+                            pos += 1;
+                            continue;
+                        }
+                        _ => {
+                            bail!(
+                                "expected ',' or ']' after array element in RevealedTurnsBundle JSON"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        match b {
+            b'{' => {
+                if stack.len() >= MAX_JSON_DEPTH {
+                    bail!(
+                        "RevealedTurnsBundle JSON nesting depth exceeds maximum allowed ({MAX_JSON_DEPTH})"
+                    );
+                }
+                stack.push(RawBundleContainer::Object {
+                    kind: required_child_obj.unwrap_or(RawBundleObjectKind::Other),
+                    expect_key: true,
+                    expect_colon: false,
+                    expect_value: false,
+                    current_key: None,
+                });
+                pos += 1;
+            }
+            b'[' => {
+                if stack.len() >= MAX_JSON_DEPTH {
+                    bail!(
+                        "RevealedTurnsBundle JSON nesting depth exceeds maximum allowed ({MAX_JSON_DEPTH})"
+                    );
+                }
+                stack.push(RawBundleContainer::Array {
+                    kind: required_child_arr.unwrap_or(RawBundleArrayKind::Other),
+                    expect_elem_or_close: true,
+                    count: 0,
+                });
+                pos += 1;
+            }
+            b'"' => {
+                let field_kind = if is_object_key {
+                    None
+                } else {
+                    Some(value_field_kind.unwrap_or(RawBundleFieldKind::Unknown))
+                };
+
+                let (max_unescaped, max_raw, reject_ws, count_encoded, label) = match field_kind {
+                    None => (MAX_KEY_RAW_LEN, MAX_KEY_RAW_LEN, false, false, "object_key"),
+                    Some(RawBundleFieldKind::Protocol) => (
+                        MAX_PROTOCOL_FIELD_LEN,
+                        MAX_PROTOCOL_FIELD_LEN * 6,
+                        false,
+                        false,
+                        "protocol",
+                    ),
+                    Some(RawBundleFieldKind::HexDigest) => (
+                        MAX_HEX_DIGEST_FIELD_LEN,
+                        MAX_HEX_DIGEST_FIELD_LEN * 6,
+                        false,
+                        true,
+                        "sha384_hex",
+                    ),
+                    Some(RawBundleFieldKind::RequestLine) => (
+                        MAX_LEAF_REQUEST_LINE_BYTES,
+                        MAX_LEAF_REQUEST_LINE_BYTES * 6,
+                        false,
+                        true,
+                        "request_line",
+                    ),
+                    Some(RawBundleFieldKind::CanonicalModel) => (
+                        MAX_CANONICAL_MODEL_FIELD_LEN,
+                        MAX_CANONICAL_MODEL_FIELD_LEN * 6,
+                        false,
+                        true,
+                        "canonical_model",
+                    ),
+                    Some(RawBundleFieldKind::ReasoningEffort) => (
+                        MAX_REASONING_EFFORT_FIELD_LEN,
+                        MAX_REASONING_EFFORT_FIELD_LEN * 6,
+                        false,
+                        true,
+                        "reasoning_effort",
+                    ),
+                    Some(RawBundleFieldKind::BodyB64) => (
+                        MAX_TURN_BODY_B64_BYTES,
+                        MAX_TURN_BODY_B64_BYTES
+                            .saturating_mul(2)
+                            .min(MAX_REVEALED_BUNDLE_SERIALIZED_BYTES),
+                        true,
+                        true,
+                        "turn_body_b64",
+                    ),
+                    Some(RawBundleFieldKind::BodyUtf8) => (
+                        MAX_TURN_BODY_DECOMPRESSED_BYTES,
+                        MAX_REVEALED_BUNDLE_SERIALIZED_BYTES,
+                        false,
+                        true,
+                        "turn_body_utf8",
+                    ),
+                    Some(
+                        RawBundleFieldKind::RevealedTurns
+                        | RawBundleFieldKind::Leaf
+                        | RawBundleFieldKind::MerkleProof
+                        | RawBundleFieldKind::Steps
+                        | RawBundleFieldKind::Unknown,
+                    ) => (
+                        MAX_TURN_BODY_B64_BYTES,
+                        MAX_REVEALED_BUNDLE_SERIALIZED_BYTES,
+                        false,
+                        true,
+                        "string_field",
+                    ),
+                };
+
+                pos += 1; // skip opening '"'
+                let content_start = pos;
+                let mut unescaped_len: usize = 0;
+                let mut key_buf = [0u8; 64];
+                let mut key_buf_len: usize = 0;
+                let mut key_overflow = false;
+                let mut closed = false;
+
+                while pos < bytes.len() {
+                    let ch = bytes[pos];
+                    if ch == b'"' {
+                        pos += 1;
+                        closed = true;
+                        break;
+                    }
+                    let delta = if ch == b'\\' {
+                        pos += 1;
+                        if pos >= bytes.len() {
+                            bail!("unterminated escape sequence in RevealedTurnsBundle JSON string");
+                        }
+                        let esc = bytes[pos];
+                        match esc {
+                            b'"' | b'\\' | b'/' | b'b' | b'f' => {
+                                if is_object_key && !key_overflow {
+                                    if key_buf_len < key_buf.len() {
+                                        key_buf[key_buf_len] = match esc {
+                                            b'"' => b'"',
+                                            b'\\' => b'\\',
+                                            b'/' => b'/',
+                                            b'b' => 0x08,
+                                            b'f' => 0x0c,
+                                            _ => unreachable!(),
+                                        };
+                                        key_buf_len += 1;
+                                    } else {
+                                        key_overflow = true;
+                                    }
+                                }
+                                pos += 1;
+                                1usize
+                            }
+                            b'n' | b'r' | b't' => {
+                                if reject_ws {
+                                    bail!(
+                                        "{label} must not contain ASCII whitespace (found escaped whitespace)"
+                                    );
+                                }
+                                if is_object_key {
+                                    key_overflow = true;
+                                }
+                                pos += 1;
+                                1usize
+                            }
+                            b'u' => {
+                                let Some(hex_slice) = bytes.get(pos + 1..pos + 5) else {
+                                    bail!("truncated \\uXXXX escape in RevealedTurnsBundle JSON string");
+                                };
+                                let Some(code) = parse_hex4_u16(hex_slice) else {
+                                    bail!("invalid \\uXXXX escape in RevealedTurnsBundle JSON string");
+                                };
+                                if reject_ws
+                                    && matches!(code, 0x0009 | 0x000A | 0x000C | 0x000D | 0x0020)
+                                {
+                                    bail!(
+                                        "{label} must not contain ASCII whitespace (found \\u{code:04x})"
+                                    );
+                                }
+                                if is_object_key && !key_overflow {
+                                    if code <= 0x007F && key_buf_len < key_buf.len() {
+                                        key_buf[key_buf_len] = code as u8;
+                                        key_buf_len += 1;
+                                    } else {
+                                        key_overflow = true;
+                                    }
+                                }
+                                pos += 5;
+                                if code <= 0x007F {
+                                    1usize
+                                } else if code <= 0x07FF || (0xD800..=0xDFFF).contains(&code) {
+                                    2usize
+                                } else {
+                                    3usize
+                                }
+                            }
+                            _ => {
+                                bail!("invalid JSON escape sequence in RevealedTurnsBundle");
+                            }
+                        }
+                    } else {
+                        if reject_ws && (ch.is_ascii_whitespace() || ch == 0x0c) {
+                            bail!("{label} must not contain ASCII whitespace");
+                        }
+                        if is_object_key && !key_overflow {
+                            if key_buf_len < key_buf.len() {
+                                key_buf[key_buf_len] = ch;
+                                key_buf_len += 1;
+                            } else {
+                                key_overflow = true;
+                            }
+                        }
+                        pos += 1;
+                        1usize
+                    };
+
+                    let raw_len = pos - content_start;
+                    if raw_len > max_raw {
+                        bail!(
+                            "{label} raw JSON token length ({raw_len} bytes) exceeds maximum allowed ({max_raw} bytes)"
+                        );
+                    }
+                    unescaped_len = unescaped_len.saturating_add(delta);
+                    if unescaped_len > max_unescaped {
+                        bail!(
+                            "{label} length ({unescaped_len} bytes) exceeds maximum allowed ({max_unescaped} bytes)"
+                        );
+                    }
+                    if count_encoded {
+                        cumulative_encoded_bytes = cumulative_encoded_bytes.saturating_add(delta);
+                        if cumulative_encoded_bytes > MAX_REVEAL_BUNDLE_TOTAL_ENCODED_BYTES {
+                            bail!(
+                                "RevealedTurnsBundle cumulative encoded string bytes ({cumulative_encoded_bytes}) exceeds maximum allowed ({MAX_REVEAL_BUNDLE_TOTAL_ENCODED_BYTES} bytes)"
+                            );
+                        }
+                    }
+                }
+                if !closed {
+                    bail!("unterminated JSON string in RevealedTurnsBundle");
+                }
+                if is_object_key
+                    && let Some(RawBundleContainer::Object {
+                        kind,
+                        expect_key,
+                        expect_colon,
+                        current_key,
+                        ..
+                    }) = stack.last_mut()
+                {
+                    *current_key = Some(if key_overflow {
+                        RawBundleFieldKind::Unknown
+                    } else {
+                        classify_raw_bundle_key_for_object(*kind, &key_buf[..key_buf_len])
+                    });
+                    *expect_key = false;
+                    *expect_colon = true;
+                }
+            }
+            _ => {
+                // Consume primitive JSON literal (number, true, false, null).
+                pos += 1;
+                while pos < bytes.len()
+                    && !is_json_ascii_ws(bytes[pos])
+                    && !matches!(bytes[pos], b',' | b'}' | b']' | b':' | b'"' | b'{' | b'[')
+                {
+                    pos += 1;
+                }
+            }
+        }
+    }
+
+    if !seen_root {
+        bail!("empty RevealedTurnsBundle JSON");
+    }
+    if !stack.is_empty() {
+        bail!("unclosed JSON container in RevealedTurnsBundle");
+    }
+
+    Ok(())
+}
+
+fn deserialize_bounded_string<'de, D>(
+    deserializer: D,
+    max_len: usize,
+    field_name: &'static str,
+) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoundedStringVisitor {
+        max_len: usize,
+        field_name: &'static str,
+    }
+
+    impl Visitor<'_> for BoundedStringVisitor {
+        type Value = String;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                f,
+                "a string of at most {} bytes for {}",
+                self.max_len, self.field_name
+            )
+        }
+
+        fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            if v.len() > self.max_len {
+                return Err(E::custom(format!(
+                    "{} length ({} bytes) exceeds maximum allowed ({} bytes)",
+                    self.field_name,
+                    v.len(),
+                    self.max_len
+                )));
+            }
+            Ok(v.to_owned())
+        }
+
+        fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            if v.len() > self.max_len {
+                return Err(E::custom(format!(
+                    "{} length ({} bytes) exceeds maximum allowed ({} bytes)",
+                    self.field_name,
+                    v.len(),
+                    self.max_len
+                )));
+            }
+            Ok(v)
+        }
+    }
+
+    deserializer.deserialize_string(BoundedStringVisitor {
+        max_len,
+        field_name,
+    })
+}
+
+fn deserialize_bounded_b64_string<'de, D>(
+    deserializer: D,
+    max_encoded_len: usize,
+    max_decoded_len: usize,
+    field_name: &'static str,
+) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoundedB64StringVisitor {
+        max_encoded_len: usize,
+        max_decoded_len: usize,
+        field_name: &'static str,
+    }
+
+    impl BoundedB64StringVisitor {
+        fn check<E: de::Error>(&self, v: &str) -> std::result::Result<(), E> {
+            if v.len() > self.max_encoded_len {
+                return Err(E::custom(format!(
+                    "{} encoded length ({} bytes) exceeds remaining/maximum allowed ({} bytes)",
+                    self.field_name,
+                    v.len(),
+                    self.max_encoded_len
+                )));
+            }
+            if v.bytes().any(|b| b.is_ascii_whitespace()) {
+                return Err(E::custom(format!(
+                    "{} must not contain ASCII whitespace",
+                    self.field_name
+                )));
+            }
+            let decoded_est = base64_decoded_len_upper_bound(v);
+            if decoded_est > self.max_decoded_len {
+                return Err(E::custom(format!(
+                    "{} decoded size ({decoded_est} bytes) exceeds remaining/maximum allowed ({} bytes)",
+                    self.field_name, self.max_decoded_len
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    impl Visitor<'_> for BoundedB64StringVisitor {
+        type Value = String;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                f,
+                "a non-whitespace base64 string of at most {} encoded bytes for {}",
+                self.max_encoded_len, self.field_name
+            )
+        }
+
+        fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            self.check::<E>(v)?;
+            Ok(v.to_owned())
+        }
+
+        fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            self.check::<E>(&v)?;
+            Ok(v)
+        }
+    }
+
+    deserializer.deserialize_string(BoundedB64StringVisitor {
+        max_encoded_len,
+        max_decoded_len,
+        field_name,
+    })
+}
+
+fn deserialize_opt_bounded_string<'de, D>(
+    deserializer: D,
+    max_len: usize,
+    field_name: &'static str,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptBoundedStringVisitor {
+        max_len: usize,
+        field_name: &'static str,
+    }
+
+    impl<'de> Visitor<'de> for OptBoundedStringVisitor {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                f,
+                "null or a string of at most {} bytes for {}",
+                self.max_len, self.field_name
+            )
+        }
+
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> std::result::Result<Self::Value, D2::Error>
+        where
+            D2: Deserializer<'de>,
+        {
+            deserialize_bounded_string(deserializer, self.max_len, self.field_name).map(Some)
+        }
+    }
+
+    deserializer.deserialize_option(OptBoundedStringVisitor {
+        max_len,
+        field_name,
+    })
+}
+
+fn deserialize_bounded_protocol<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_string(deserializer, MAX_PROTOCOL_FIELD_LEN, "protocol")
+}
+
+fn deserialize_bounded_hex_digest<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_string(deserializer, MAX_HEX_DIGEST_FIELD_LEN, "sha384_hex")
+}
+
+fn deserialize_bounded_request_line<'de, D>(
+    deserializer: D,
+) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_string(deserializer, MAX_LEAF_REQUEST_LINE_BYTES, "request_line")
+}
+
+fn deserialize_bounded_canonical_model<'de, D>(
+    deserializer: D,
+) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_string(
+        deserializer,
+        MAX_CANONICAL_MODEL_FIELD_LEN,
+        "canonical_model",
+    )
+}
+
+fn deserialize_bounded_reasoning_effort<'de, D>(
+    deserializer: D,
+) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_string(
+        deserializer,
+        MAX_REASONING_EFFORT_FIELD_LEN,
+        "reasoning_effort",
+    )
+}
+
+fn deserialize_bounded_body_b64<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_b64_string(
+        deserializer,
+        MAX_TURN_BODY_B64_BYTES,
+        MAX_TURN_BODY_DECOMPRESSED_BYTES,
+        "turn_body_b64",
+    )
+}
+
+fn deserialize_opt_bounded_body_utf8<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_opt_bounded_string(
+        deserializer,
+        MAX_TURN_BODY_DECOMPRESSED_BYTES,
+        "turn_body_utf8",
+    )
+}
+
+fn deserialize_bounded_merkle_steps<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<MerkleProofStep>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoundedStepsVisitor;
+
+    impl<'de> Visitor<'de> for BoundedStepsVisitor {
+        type Value = Vec<MerkleProofStep>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                f,
+                "a sequence of at most {MAX_MERKLE_PROOF_STEPS} MerkleProofStep entries"
+            )
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let cap = seq.size_hint().unwrap_or(0).min(MAX_MERKLE_PROOF_STEPS);
+            let mut steps = Vec::with_capacity(cap);
+            loop {
+                if steps.len() >= MAX_MERKLE_PROOF_STEPS {
+                    if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                        return Err(de::Error::custom(format!(
+                            "MerkleProof steps length exceeds maximum allowed ({MAX_MERKLE_PROOF_STEPS})"
+                        )));
+                    }
+                    break;
+                }
+                let Some(step) = seq.next_element::<MerkleProofStep>()? else {
+                    break;
+                };
+                steps.push(step);
+            }
+            Ok(steps)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedStepsVisitor)
+}
+
+/// [R8-NS-M11] Bounded sequence deserializer for [`LocalAuditArchive::turns`] that stops
+/// immediately at [`MAX_SUMMARY_TURNS`] BEFORE allocating or deserializing entries past the cap.
+fn deserialize_bounded_local_audit_turns<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<LocalAuditTurnEntry>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoundedLocalAuditTurnsVisitor;
+
+    impl<'de> Visitor<'de> for BoundedLocalAuditTurnsVisitor {
+        type Value = Vec<LocalAuditTurnEntry>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                f,
+                "a sequence of at most {MAX_SUMMARY_TURNS} LocalAuditTurnEntry entries"
+            )
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let cap = seq.size_hint().unwrap_or(0).min(256);
+            let mut turns = Vec::with_capacity(cap);
+            loop {
+                if turns.len() >= MAX_SUMMARY_TURNS {
+                    if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                        return Err(de::Error::custom(format!(
+                            "LocalAuditArchive turn count exceeds maximum allowed ({MAX_SUMMARY_TURNS})"
+                        )));
+                    }
+                    break;
+                }
+                let Some(entry) = seq.next_element::<LocalAuditTurnEntry>()? else {
+                    break;
+                };
+                turns.push(entry);
+            }
+            Ok(turns)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedLocalAuditTurnsVisitor)
+}
+
+struct RemainingBundleBudget {
+    remaining_decoded_bytes: usize,
+    remaining_encoded_bytes: usize,
+}
+
+impl RemainingBundleBudget {
+    fn deduct_encoded<E: de::Error>(&mut self, bytes: usize, label: &str) -> std::result::Result<(), E> {
+        if bytes > self.remaining_encoded_bytes {
+            return Err(E::custom(format!(
+                "RevealedTurnsBundle cumulative encoded string bytes exceeded while parsing {label} \
+                 ({bytes} bytes > {} remaining of {MAX_REVEAL_BUNDLE_TOTAL_ENCODED_BYTES} bytes)",
+                self.remaining_encoded_bytes
+            )));
+        }
+        self.remaining_encoded_bytes -= bytes;
+        Ok(())
+    }
+}
+
+struct BoundedB64FieldSeed {
+    max_encoded_len: usize,
+    max_decoded_len: usize,
+    field_name: &'static str,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedB64FieldSeed {
+    type Value = String;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserialize_bounded_b64_string(
+            deserializer,
+            self.max_encoded_len,
+            self.max_decoded_len,
+            self.field_name,
+        )
+    }
+}
+
+struct OptBoundedUtf8FieldSeed {
+    max_len: usize,
+    field_name: &'static str,
+}
+
+impl<'de> DeserializeSeed<'de> for OptBoundedUtf8FieldSeed {
+    type Value = Option<String>;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserialize_opt_bounded_string(deserializer, self.max_len, self.field_name)
+    }
+}
+
+struct RevealedTurnSeed<'a> {
+    budget: &'a mut RemainingBundleBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for RevealedTurnSeed<'_> {
+    type Value = RevealedTurn;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        enum TurnField {
+            Leaf,
+            MerkleProof,
+            RequestBodyB64,
+            ResponseBodyB64,
+            RequestBodyUtf8,
+            ResponseBodyUtf8,
+            Ignore,
+        }
+
+        impl<'de> Deserialize<'de> for TurnField {
+            fn deserialize<D2>(deserializer: D2) -> std::result::Result<Self, D2::Error>
+            where
+                D2: Deserializer<'de>,
+            {
+                struct FieldVisitor;
+                impl Visitor<'_> for FieldVisitor {
+                    type Value = TurnField;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("a RevealedTurn field identifier")
+                    }
+                    fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E>
+                    where
+                        E: de::Error,
+                    {
+                        Ok(match v {
+                            "leaf" => TurnField::Leaf,
+                            "merkle_proof" => TurnField::MerkleProof,
+                            "request_body_b64" => TurnField::RequestBodyB64,
+                            "response_body_b64" => TurnField::ResponseBodyB64,
+                            "request_body_utf8" => TurnField::RequestBodyUtf8,
+                            "response_body_utf8" => TurnField::ResponseBodyUtf8,
+                            _ => TurnField::Ignore,
+                        })
+                    }
+                }
+                deserializer.deserialize_identifier(FieldVisitor)
+            }
+        }
+
+        struct TurnMapVisitor<'a> {
+            budget: &'a mut RemainingBundleBudget,
+        }
+
+        impl<'de> Visitor<'de> for TurnMapVisitor<'_> {
+            type Value = RevealedTurn;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a RevealedTurn JSON object within cumulative bundle bounds")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut leaf: Option<TurnLeafRecord> = None;
+                let mut merkle_proof: Option<MerkleProof> = None;
+                let mut request_body_b64: Option<String> = None;
+                let mut response_body_b64: Option<String> = None;
+                let mut request_body_utf8: Option<Option<String>> = None;
+                let mut response_body_utf8: Option<Option<String>> = None;
+
+                let mut turn_req_decoded: usize = 0;
+                let mut turn_resp_decoded: usize = 0;
+
+                while let Some(key) = map.next_key::<TurnField>()? {
+                    match key {
+                        TurnField::Leaf => {
+                            if leaf.is_some() {
+                                return Err(de::Error::duplicate_field("leaf"));
+                            }
+                            let rec = map.next_value::<TurnLeafRecord>()?;
+                            let leaf_bytes = rec
+                                .request_line
+                                .len()
+                                .saturating_add(rec.request_body_sha384.len())
+                                .saturating_add(rec.response_body_sha384.len())
+                                .saturating_add(rec.canonical_model.len())
+                                .saturating_add(rec.reasoning_effort.len())
+                                .saturating_add(rec.tool_calls_digest_sha384.len());
+                            self.budget.deduct_encoded::<A::Error>(leaf_bytes, "leaf")?;
+                            leaf = Some(rec);
+                        }
+                        TurnField::MerkleProof => {
+                            if merkle_proof.is_some() {
+                                return Err(de::Error::duplicate_field("merkle_proof"));
+                            }
+                            let proof = map.next_value::<MerkleProof>()?;
+                            let proof_bytes: usize = proof
+                                .steps
+                                .iter()
+                                .map(|s| s.sibling_sha384_hex.len())
+                                .sum();
+                            self.budget
+                                .deduct_encoded::<A::Error>(proof_bytes, "merkle_proof")?;
+                            merkle_proof = Some(proof);
+                        }
+                        TurnField::RequestBodyB64 => {
+                            if request_body_b64.is_some() {
+                                return Err(de::Error::duplicate_field("request_body_b64"));
+                            }
+                            let max_enc =
+                                MAX_TURN_BODY_B64_BYTES.min(self.budget.remaining_encoded_bytes);
+                            let max_dec = MAX_TURN_BODY_DECOMPRESSED_BYTES.min(
+                                self.budget
+                                    .remaining_decoded_bytes
+                                    .saturating_sub(turn_resp_decoded),
+                            );
+                            let val = map.next_value_seed(BoundedB64FieldSeed {
+                                max_encoded_len: max_enc,
+                                max_decoded_len: max_dec,
+                                field_name: "request_body_b64",
+                            })?;
+                            self.budget
+                                .deduct_encoded::<A::Error>(val.len(), "request_body_b64")?;
+                            turn_req_decoded =
+                                turn_req_decoded.max(base64_decoded_len_upper_bound(&val));
+                            request_body_b64 = Some(val);
+                        }
+                        TurnField::ResponseBodyB64 => {
+                            if response_body_b64.is_some() {
+                                return Err(de::Error::duplicate_field("response_body_b64"));
+                            }
+                            let max_enc =
+                                MAX_TURN_BODY_B64_BYTES.min(self.budget.remaining_encoded_bytes);
+                            let max_dec = MAX_TURN_BODY_DECOMPRESSED_BYTES.min(
+                                self.budget
+                                    .remaining_decoded_bytes
+                                    .saturating_sub(turn_req_decoded),
+                            );
+                            let val = map.next_value_seed(BoundedB64FieldSeed {
+                                max_encoded_len: max_enc,
+                                max_decoded_len: max_dec,
+                                field_name: "response_body_b64",
+                            })?;
+                            self.budget
+                                .deduct_encoded::<A::Error>(val.len(), "response_body_b64")?;
+                            turn_resp_decoded =
+                                turn_resp_decoded.max(base64_decoded_len_upper_bound(&val));
+                            response_body_b64 = Some(val);
+                        }
+                        TurnField::RequestBodyUtf8 => {
+                            if request_body_utf8.is_some() {
+                                return Err(de::Error::duplicate_field("request_body_utf8"));
+                            }
+                            let max_dec = MAX_TURN_BODY_DECOMPRESSED_BYTES.min(
+                                self.budget
+                                    .remaining_decoded_bytes
+                                    .saturating_sub(turn_resp_decoded),
+                            );
+                            let max_len = max_dec.min(self.budget.remaining_encoded_bytes);
+                            let val = map.next_value_seed(OptBoundedUtf8FieldSeed {
+                                max_len,
+                                field_name: "request_body_utf8",
+                            })?;
+                            if let Some(ref s) = val {
+                                self.budget
+                                    .deduct_encoded::<A::Error>(s.len(), "request_body_utf8")?;
+                                turn_req_decoded = turn_req_decoded.max(s.len());
+                            }
+                            request_body_utf8 = Some(val);
+                        }
+                        TurnField::ResponseBodyUtf8 => {
+                            if response_body_utf8.is_some() {
+                                return Err(de::Error::duplicate_field("response_body_utf8"));
+                            }
+                            let max_dec = MAX_TURN_BODY_DECOMPRESSED_BYTES.min(
+                                self.budget
+                                    .remaining_decoded_bytes
+                                    .saturating_sub(turn_req_decoded),
+                            );
+                            let max_len = max_dec.min(self.budget.remaining_encoded_bytes);
+                            let val = map.next_value_seed(OptBoundedUtf8FieldSeed {
+                                max_len,
+                                field_name: "response_body_utf8",
+                            })?;
+                            if let Some(ref s) = val {
+                                self.budget
+                                    .deduct_encoded::<A::Error>(s.len(), "response_body_utf8")?;
+                                turn_resp_decoded = turn_resp_decoded.max(s.len());
+                            }
+                            response_body_utf8 = Some(val);
+                        }
+                        TurnField::Ignore => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let turn_decoded = turn_req_decoded.saturating_add(turn_resp_decoded);
+                if turn_decoded > self.budget.remaining_decoded_bytes {
+                    return Err(de::Error::custom(format!(
+                        "RevealedTurnsBundle cumulative decoded body bytes exceeds maximum allowed ({MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES} bytes)"
+                    )));
+                }
+                self.budget.remaining_decoded_bytes -= turn_decoded;
+
+                Ok(RevealedTurn {
+                    leaf: leaf.ok_or_else(|| de::Error::missing_field("leaf"))?,
+                    merkle_proof: merkle_proof
+                        .ok_or_else(|| de::Error::missing_field("merkle_proof"))?,
+                    request_body_b64: request_body_b64
+                        .ok_or_else(|| de::Error::missing_field("request_body_b64"))?,
+                    response_body_b64: response_body_b64
+                        .ok_or_else(|| de::Error::missing_field("response_body_b64"))?,
+                    request_body_utf8: request_body_utf8.flatten(),
+                    response_body_utf8: response_body_utf8.flatten(),
+                })
+            }
+        }
+
+        const FIELDS: &[&str] = &[
+            "leaf",
+            "merkle_proof",
+            "request_body_b64",
+            "response_body_b64",
+            "request_body_utf8",
+            "response_body_utf8",
+        ];
+        deserializer.deserialize_struct("RevealedTurn", FIELDS, TurnMapVisitor { budget: self.budget })
+    }
+}
+
+fn deserialize_bounded_revealed_turns<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<RevealedTurn>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoundedRevealedTurnsVisitor;
+
+    impl<'de> Visitor<'de> for BoundedRevealedTurnsVisitor {
+        type Value = Vec<RevealedTurn>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                f,
+                "a sequence of at most {MAX_SUMMARY_TURNS} RevealedTurn entries within \
+                 {MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES} decoded body bytes and \
+                 {MAX_REVEAL_BUNDLE_TOTAL_ENCODED_BYTES} encoded string bytes"
+            )
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let cap = seq.size_hint().unwrap_or(0).min(256);
+            let mut turns = Vec::with_capacity(cap);
+            let mut budget = RemainingBundleBudget {
+                remaining_decoded_bytes: MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES,
+                remaining_encoded_bytes: MAX_REVEAL_BUNDLE_TOTAL_ENCODED_BYTES,
+            };
+            loop {
+                if turns.len() >= MAX_SUMMARY_TURNS {
+                    if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                        return Err(de::Error::custom(format!(
+                            "RevealedTurnsBundle revealed_turns exceeds maximum allowed ({MAX_SUMMARY_TURNS})"
+                        )));
+                    }
+                    break;
+                }
+                // [R7-N-M7] Pass the live remaining decoded & encoded budgets via `DeserializeSeed`
+                // so EVERY field of the next turn is rejected BEFORE materializing strings!
+                let Some(turn) = seq.next_element_seed(RevealedTurnSeed {
+                    budget: &mut budget,
+                })?
+                else {
+                    break;
+                };
+                turns.push(turn);
+            }
+            Ok(turns)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedRevealedTurnsVisitor)
+}
+
+/// Computes the exact decoded byte length of a strict non-whitespace standard base64 string
+/// WITHOUT heap allocation (`[R7-N-M7]`: strictly rejects ASCII whitespace).
+fn base64_decoded_len_no_alloc(input: &str) -> Result<usize> {
+    let bytes = input.as_bytes();
+    if bytes.iter().any(u8::is_ascii_whitespace) {
+        bail!("base64 input must not contain ASCII whitespace");
+    }
+    if bytes.is_empty() {
+        return Ok(0);
+    }
+    if bytes.len() % 4 != 0 {
+        bail!("invalid base64 length {}", bytes.len());
+    }
+    let last1 = bytes[bytes.len() - 1];
+    let last2 = bytes[bytes.len() - 2];
+    let pad = if last1 == b'=' {
+        if last2 == b'=' { 2 } else { 1 }
+    } else {
+        0
+    };
+    Ok((bytes.len() / 4).saturating_mul(3).saturating_sub(pad))
+}
+
+/// Non-failing upper bound on the decoded byte length of a base64 string (counts raw string length
+/// so whitespace never contributes zero budget; exact for valid non-whitespace base64).
+fn base64_decoded_len_upper_bound(input: &str) -> usize {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    if bytes.len() % 4 == 0 && !bytes.iter().any(u8::is_ascii_whitespace) {
+        let last1 = bytes[bytes.len() - 1];
+        let last2 = bytes[bytes.len() - 2];
+        let pad = if last1 == b'=' {
+            if last2 == b'=' { 2 } else { 1 }
+        } else {
+            0
+        };
+        (bytes.len() / 4).saturating_mul(3).saturating_sub(pad)
+    } else {
+        bytes.len().div_ceil(4).saturating_mul(3)
+    }
+}
+
+/// Parses an RFC 8878 §3.1.1.1 Zstandard frame header (if present) and returns its declared
+/// `Frame_Content_Size` BEFORE allocating or decompressing. Returns `None` if the frame uses
+/// streaming mode without a declared content size or is not a standard Zstandard frame.
+fn zstd_declared_frame_content_size(input: &[u8]) -> Option<u64> {
+    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+    if input.len() < 5 || input[..4] != ZSTD_MAGIC {
+        return None;
+    }
+    let fhd = input[4];
+    let fcs_flag = (fhd >> 6) & 0x03;
+    let single_segment = (fhd >> 5) & 0x01;
+    let dict_id_flag = fhd & 0x03;
+
+    let window_desc_len = if single_segment == 1 { 0usize } else { 1usize };
+    let dict_id_len = match dict_id_flag {
+        0 => 0usize,
+        1 => 1usize,
+        2 => 2usize,
+        3 => 4usize,
+        _ => unreachable!(),
+    };
+    let fcs_off = 5 + window_desc_len + dict_id_len;
+
+    match (fcs_flag, single_segment) {
+        (0, 0) => None,
+        (0, 1) => input.get(fcs_off).map(|&b| u64::from(b)),
+        (1, _) => {
+            let slice = input.get(fcs_off..fcs_off + 2)?;
+            let raw = u16::from_le_bytes([slice[0], slice[1]]);
+            Some(u64::from(raw) + 256)
+        }
+        (2, _) => {
+            let slice = input.get(fcs_off..fcs_off + 4)?;
+            Some(u64::from(u32::from_le_bytes([
+                slice[0], slice[1], slice[2], slice[3],
+            ])))
+        }
+        (3, _) => {
+            let slice = input.get(fcs_off..fcs_off + 8)?;
+            Some(u64::from_le_bytes([
+                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            ]))
+        }
+        _ => unreachable!(),
+    }
+}
 
 fn decode_sha384_hex(s: &str) -> Result<[u8; 48]> {
     if s.len() != 96 {
@@ -1389,9 +3934,80 @@ fn split_canonical_parent_and_name(path: &Path) -> Result<(PathBuf, Option<std::
     }
 }
 
+/// [R10-NS-M5] Compares canonical/existing parent directories for target aliasing:
+/// - On Unix, compares existing parent directories by `(dev, ino)` via `fs::metadata` (catching
+///   Linux bind-mount aliases of absent destinations without falsely folding distinct directories
+///   on case-sensitive macOS APFS volumes), and for missing parent suffixes compares nearest
+///   existing ancestor `(dev, ino)` plus missing suffix components.
+/// - On Windows, compares canonical parent paths case-insensitively.
+fn parent_dirs_match_for_alias(parent_a: &Path, parent_b: &Path) -> bool {
+    if parent_a == parent_b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(parent_a), fs::metadata(parent_b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+        if let (Some((id_a, suffix_a)), Some((id_b, suffix_b))) = (
+            split_existing_dir_identity_and_missing_suffix(parent_a),
+            split_existing_dir_identity_and_missing_suffix(parent_b),
+        ) {
+            if id_a != id_b || suffix_a.len() != suffix_b.len() {
+                return false;
+            }
+            if !dir_is_case_sensitive(parent_a) {
+                return suffix_a.iter().zip(suffix_b.iter()).all(|(sa, sb)| {
+                    sa.to_string_lossy()
+                        .eq_ignore_ascii_case(&sb.to_string_lossy())
+                });
+            }
+            return suffix_a == suffix_b;
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        #[cfg(target_os = "windows")]
+        {
+            parent_a
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&parent_b.to_string_lossy())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+}
+
+fn same_target_with_parents(
+    parent_a: &Path,
+    name_a: Option<&std::ffi::OsStr>,
+    parent_b: &Path,
+    name_b: Option<&std::ffi::OsStr>,
+) -> bool {
+    if !parent_dirs_match_for_alias(parent_a, parent_b) {
+        return false;
+    }
+    if !dir_is_case_sensitive(parent_a) {
+        match (name_a, name_b) {
+            (Some(na), Some(nb)) => na
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&nb.to_string_lossy()),
+            (None, None) => true,
+            _ => false,
+        }
+    } else {
+        name_a == name_b
+    }
+}
+
 /// Returns `true` if `a` and `b` refer to the same target file path, catching lexical aliases
-/// (such as `./audit.enc` vs `audit.enc` or `sub/../audit.enc` vs `audit.enc`), symlinked parent
-/// directories, and (on Unix) existing hard-linked files sharing `(dev, ino)`.
+/// (such as `./audit.enc` vs `audit.enc` or `sub/../audit.enc` vs `audit.enc`), symlinked or
+/// bind-mounted parent directories (`(dev, ino)` on Unix), and existing hard-linked files sharing
+/// `(dev, ino)`.
 pub fn paths_refer_to_same_target(a: &Path, b: &Path) -> Result<bool> {
     if a == b {
         return Ok(true);
@@ -1400,7 +4016,17 @@ pub fn paths_refer_to_same_target(a: &Path, b: &Path) -> Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        if let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b))
+        if let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return Ok(true);
+            }
+            if !ma.file_type().is_symlink() && !mb.file_type().is_symlink() {
+                return Ok(false);
+            }
+        }
+        // Also compare resolved target inodes so a symlink pointing at a protected target
+        // (e.g. a registry `.lock` file) is detected as an alias.
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b))
             && ma.dev() == mb.dev()
             && ma.ino() == mb.ino()
         {
@@ -1410,36 +4036,12 @@ pub fn paths_refer_to_same_target(a: &Path, b: &Path) -> Result<bool> {
 
     let (parent_a, name_a) = split_canonical_parent_and_name(a)?;
     let (parent_b, name_b) = split_canonical_parent_and_name(b)?;
-    if parent_a != parent_b {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        {
-            if !parent_a
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&parent_b.to_string_lossy())
-            {
-                return Ok(false);
-            }
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        {
-            return Ok(false);
-        }
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-        Ok(match (name_a, name_b) {
-            (Some(na), Some(nb)) => na
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&nb.to_string_lossy()),
-            (None, None) => true,
-            _ => false,
-        })
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        Ok(name_a == name_b)
-    }
+    Ok(same_target_with_parents(
+        &parent_a,
+        name_a.as_deref(),
+        &parent_b,
+        name_b.as_deref(),
+    ))
 }
 
 fn validate_private_write_target(path: &Path, label: &str) -> Result<()> {
@@ -1476,50 +4078,86 @@ struct StagedPrivateFile {
     committed: bool,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
+enum StagedCommitOutcome {
+    Committed,
+    PreRenameErr(anyhow::Error),
+    PostRenameSyncErr(anyhow::Error),
+}
+
 impl StagedPrivateFile {
-    fn commit(mut self, target: &Path, label: &str) -> Result<()> {
-        #[cfg(unix)]
-        let parent_dir = {
-            let parent = match target.parent() {
-                Some(p) if !p.as_os_str().is_empty() => p,
-                _ => Path::new("."),
-            };
-            match fs::File::open(parent) {
-                Ok(dir) => Some(dir),
-                Err(err)
-                    if err.kind() == io::ErrorKind::PermissionDenied
-                        || err.kind() == io::ErrorKind::NotFound
-                        || err.raw_os_error() == Some(libc::EACCES)
-                        || err.raw_os_error() == Some(libc::ENOENT) =>
-                {
-                    None
-                }
-                Err(err) => {
-                    return Err(err).with_context(|| {
-                        format!(
-                            "failed to open parent directory {} before committing {label}",
-                            parent.display()
-                        )
-                    });
-                }
-            }
-        };
-
-        fs::rename(&self.tmp_path, target).with_context(|| {
-            format!(
-                "failed to atomically move {label} from {} to {}",
-                self.tmp_path.display(),
-                target.display()
-            )
-        })?;
-        self.committed = true;
-
-        #[cfg(unix)]
-        if let Some(dir) = parent_dir {
-            let _ = dir.sync_all();
+    /// [R8-NS-M2 + R11-NS-M4] Commits the staged file via atomic rename + parent directory `fsync`,
+    /// explicitly distinguishing pre-rename failures from post-rename parent `fsync` failures
+    /// (indeterminate durability where the rename has ALREADY taken effect on disk).
+    /// Fails closed with [`io::ErrorKind::Unsupported`] on non-Unix platforms.
+    fn commit_detailed(
+        #[cfg_attr(not(unix), allow(unused_mut))] mut self,
+        target: &Path,
+        label: &str,
+        #[cfg(test)] fail_post_rename_sync: bool,
+    ) -> StagedCommitOutcome {
+        #[cfg(not(unix))]
+        {
+            #[cfg(test)]
+            let _ = fail_post_rename_sync;
+            let _ = label;
+            return StagedCommitOutcome::PreRenameErr(unsupported_non_unix_private_write_err(
+                target,
+                "atomically commit private file",
+            ));
         }
 
-        Ok(())
+        #[cfg(unix)]
+        {
+            let (parent_path, parent_dir) = {
+                let parent = match target.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                    _ => PathBuf::from("."),
+                };
+                match open_dir_for_sync(&parent, label) {
+                    Ok(dir) => (parent, dir),
+                    Err(err) => return StagedCommitOutcome::PreRenameErr(err),
+                }
+            };
+
+            if let Err(err) = fs::rename(&self.tmp_path, target).with_context(|| {
+                format!(
+                    "failed to atomically move {label} from {} to {}",
+                    self.tmp_path.display(),
+                    target.display()
+                )
+            }) {
+                return StagedCommitOutcome::PreRenameErr(err);
+            }
+            self.committed = true;
+
+            #[cfg(test)]
+            if fail_post_rename_sync {
+                return StagedCommitOutcome::PostRenameSyncErr(anyhow!(
+                    "injected post-rename parent directory fsync failure for {label} at {}",
+                    target.display()
+                ));
+            }
+
+            if let Err(err) = sync_dir_file(&parent_dir, &parent_path, label) {
+                return StagedCommitOutcome::PostRenameSyncErr(err);
+            }
+
+            StagedCommitOutcome::Committed
+        }
+    }
+
+    fn commit(self, target: &Path, label: &str) -> Result<()> {
+        match self.commit_detailed(
+            target,
+            label,
+            #[cfg(test)]
+            false,
+        ) {
+            StagedCommitOutcome::Committed => Ok(()),
+            StagedCommitOutcome::PreRenameErr(err)
+            | StagedCommitOutcome::PostRenameSyncErr(err) => Err(err),
+        }
     }
 }
 
@@ -1532,67 +4170,70 @@ impl Drop for StagedPrivateFile {
 }
 
 fn stage_private_temp_file(path: &Path, data: &[u8], label: &str) -> Result<StagedPrivateFile> {
-    validate_private_write_target(path, label)?;
-
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
+    #[cfg(not(unix))]
     {
-        fs::create_dir_all(parent).with_context(|| {
+        let _ = (data, label);
+        Err(unsupported_non_unix_private_write_err(
+            path,
+            "stage private temporary file",
+        ))
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        validate_private_write_target(path, label)?;
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed to create parent directory {} for {label}",
+                    parent.display()
+                )
+            })?;
+        }
+
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("noldor-private");
+        let mut rand_suffix = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut rand_suffix)
+            .map_err(|_| anyhow!("OS CSPRNG failed for {label} temp file suffix"))?;
+        let tmp_path = parent.join(format!(
+            ".{file_name}.tmp-{}-{}",
+            std::process::id(),
+            hex::encode(rand_suffix)
+        ));
+
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+
+        let mut file = opts.open(&tmp_path).with_context(|| {
             format!(
-                "failed to create parent directory {} for {label}",
-                parent.display()
+                "failed to create temporary {label} file at {}",
+                tmp_path.display()
             )
         })?;
-    }
+        let staged = StagedPrivateFile {
+            tmp_path,
+            committed: false,
+        };
 
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("noldor-private");
-    let mut rand_suffix = [0u8; 16];
-    SystemRandom::new()
-        .fill(&mut rand_suffix)
-        .map_err(|_| anyhow!("OS CSPRNG failed for {label} temp file suffix"))?;
-    let tmp_path = parent.join(format!(
-        ".{file_name}.tmp-{}-{}",
-        std::process::id(),
-        hex::encode(rand_suffix)
-    ));
-
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-
-    let mut file = opts.open(&tmp_path).with_context(|| {
-        format!(
-            "failed to create temporary {label} file at {}",
-            tmp_path.display()
-        )
-    })?;
-    let staged = StagedPrivateFile {
-        tmp_path,
-        committed: false,
-    };
-
-    file.write_all(data).with_context(|| {
-        format!(
-            "failed to write temporary {label} file at {}",
-            staged.tmp_path.display()
-        )
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        // Enforce 0o600 via fchmod on the open fd BEFORE fsync/close (no post-close path TOCTOU).
+        // [R11-NS-H3] Enforce 0o600 via fchmod and strip/reject any inherited extended ACLs
+        // BEFORE writing secret bytes into the staging file.
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .with_context(|| {
                 format!(
@@ -1600,17 +4241,4959 @@ fn stage_private_temp_file(path: &Path, data: &[u8], label: &str) -> Result<Stag
                     staged.tmp_path.display()
                 )
             })?;
+        clear_and_verify_no_unsafe_acl_on_fd(file.as_raw_fd(), &staged.tmp_path, label)?;
+
+        file.write_all(data).with_context(|| {
+            format!(
+                "failed to write temporary {label} file at {}",
+                staged.tmp_path.display()
+            )
+        })?;
+
+        file.sync_all().with_context(|| {
+            format!(
+                "failed to fsync temporary {label} file at {}",
+                staged.tmp_path.display()
+            )
+        })?;
+        drop(file);
+
+        Ok(staged)
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GenerationFault {
+    None,
+    FailBeforeRenameIndex(usize),
+    FailPostRenameDirSync,
+    FailBeforeRenameIndexAndRollbackSync(usize),
+    FailBeforeRenameIndexAndRollbackEinval(usize),
+    FailBeforeRenameIndexAndTargetBecomesDir(usize, usize),
+    FailManifestPreRename,
+    FailManifestPostRenameSync,
+    FailOpenSyncDir,
+    SimulateCrashAfterRenameIndex(usize),
+    SimulateCrashBeforeTxUnlink,
+    CreateTargetBeforeInstallIndex(usize),
+}
+
+/// [R7-N-M5] Opens `dir_path` for `fsync`, NEVER silently converting `PermissionDenied` or
+/// `NotFound` into a skipped sync.
+#[cfg(unix)]
+fn open_dir_for_sync(dir_path: &Path, label: &str) -> Result<fs::File> {
+    fs::File::open(dir_path).with_context(|| {
+        format!(
+            "failed to open directory {} before syncing {label}",
+            dir_path.display()
+        )
+    })
+}
+
+/// [R8-NS-M4] Propagates ALL directory `fsync` errors (including `EINVAL`, `EROFS`, `ENOTSUP`,
+/// `EOPNOTSUPP`, and `ErrorKind::Unsupported`) on durability-critical commit and rollback paths so
+/// rollback NEVER discards its backup directory when durability was not established.
+#[cfg(unix)]
+fn check_dir_sync_result(res: io::Result<()>, dir_path: &Path, label: &str) -> Result<()> {
+    res.with_context(|| format!("failed to fsync {label} at {}", dir_path.display()))
+}
+
+#[cfg(unix)]
+fn sync_dir_file(dir: &fs::File, dir_path: &Path, label: &str) -> Result<()> {
+    check_dir_sync_result(dir.sync_all(), dir_path, label)
+}
+
+fn sync_directory(dir_path: &Path, label: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = open_dir_for_sync(dir_path, label)?;
+        sync_dir_file(&dir, dir_path, label)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir_path, label);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+static SUMMARY_DIR_CREATE_PARENT_FSYNCS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(test, unix))]
+#[derive(Default)]
+struct TestSummaryDirFsyncHook {
+    fail_on_path: Option<PathBuf>,
+    synced_paths: Vec<PathBuf>,
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static TEST_SUMMARY_DIR_FSYNC_HOOK: std::cell::RefCell<TestSummaryDirFsyncHook> =
+        std::cell::RefCell::new(TestSummaryDirFsyncHook::default());
+}
+
+#[cfg(unix)]
+const MAX_DIR_WALK_SYMLINKS: usize = 40;
+
+#[cfg(unix)]
+enum UnixDirWalkComp {
+    Parent,
+    Normal(std::ffi::OsString),
+}
+
+#[cfg(unix)]
+fn push_dir_walk_comps_back(path: &Path, queue: &mut VecDeque<UnixDirWalkComp>) {
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            Component::ParentDir => queue.push_back(UnixDirWalkComp::Parent),
+            Component::Normal(seg) => {
+                queue.push_back(UnixDirWalkComp::Normal(seg.to_os_string()));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn push_dir_walk_comps_front(path: &Path, queue: &mut VecDeque<UnixDirWalkComp>) {
+    let mut comps = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            Component::ParentDir => comps.push(UnixDirWalkComp::Parent),
+            Component::Normal(seg) => {
+                comps.push(UnixDirWalkComp::Normal(seg.to_os_string()));
+            }
+        }
+    }
+    for comp in comps.into_iter().rev() {
+        queue.push_front(comp);
+    }
+}
+
+#[cfg(unix)]
+fn os_str_to_cstring_summary(s: &std::ffi::OsStr, label: &str) -> Result<CString> {
+    use std::os::unix::ffi::OsStrExt as _;
+    CString::new(s.as_bytes()).map_err(|_| anyhow!("{label} contains interior NUL byte"))
+}
+
+#[cfg(unix)]
+fn fstatat_nofollow_summary(
+    dir_fd: std::os::fd::RawFd,
+    name: &CString,
+) -> io::Result<Option<libc::stat>> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is an open directory fd, `name` is NUL-terminated, `st` is valid writable memory.
+    let rc = unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc == 0 {
+        Ok(Some(st))
+    } else {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            Ok(None)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn readlinkat_os_string_summary(
+    dir_fd: std::os::fd::RawFd,
+    name: &CString,
+    display_path: &Path,
+) -> Result<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let mut cap: usize = 256;
+    loop {
+        let mut buf = vec![0u8; cap];
+        // SAFETY: `dir_fd` is a valid open directory fd, `name` is NUL-terminated, and `buf` has
+        // `cap` writable bytes.
+        let n = unsafe {
+            libc::readlinkat(
+                dir_fd,
+                name.as_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            return Err(err).with_context(|| {
+                format!("readlinkat ancestor symlink {}", display_path.display())
+            });
+        }
+        let n = n as usize;
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(std::ffi::OsString::from_vec(buf));
+        }
+        if cap >= 65_536 {
+            bail!(
+                "ancestor symlink target at {} exceeds 64 KiB",
+                display_path.display()
+            );
+        }
+        cap *= 2;
+    }
+}
+
+#[cfg(unix)]
+fn open_root_dir_fd_summary() -> Result<fs::File> {
+    use std::os::fd::FromRawFd as _;
+
+    let c_root = CString::new("/").expect("static '/' has no NUL");
+    // SAFETY: `c_root` is a valid NUL-terminated path (`"/"`).
+    let fd = unsafe {
+        libc::open(
+            c_root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        return Err(err).context("open root directory '/'");
+    }
+    // SAFETY: `fd` was just returned by `libc::open` and is exclusively owned here.
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn fsync_durable_dir_fd(
+    dir_fd: std::os::fd::RawFd,
+    display_path: &Path,
+    purpose: &str,
+) -> Result<()> {
+    #[cfg(test)]
+    {
+        let should_fail = TEST_SUMMARY_DIR_FSYNC_HOOK.with(|hook| {
+            let mut h = hook.borrow_mut();
+            h.synced_paths.push(display_path.to_path_buf());
+            h.fail_on_path
+                .as_deref()
+                .is_some_and(|p| p == display_path)
+        });
+        if should_fail {
+            bail!(
+                "injected fsync failure for {purpose} at {}",
+                display_path.display()
+            );
+        }
+    }
+    // SAFETY: `dir_fd` is a valid open directory file descriptor.
+    let rc = unsafe { libc::fsync(dir_fd) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        return Err(err)
+            .with_context(|| format!("failed to fsync {purpose} at {}", display_path.display()));
+    }
+    Ok(())
+}
+
+/// [R9-NS-M5] Creates any missing directory components along `dir` step-by-step with private
+/// `0o700` permissions on Unix and establishes a containing-parent `fsync` barrier at every
+/// component — including on existing components so retries after an interrupted or failed parent
+/// `fsync` can NEVER skip a previously failed durability barrier.
+///
+/// Follows intermediate symlinks (such as macOS `/var -> private/var` or `/tmp -> private/tmp`),
+/// strictly refuses a symlink as the final target directory, and verifies the final path is a
+/// real directory.
+pub fn create_dir_all_private_durable(dir: &Path) -> Result<()> {
+    if dir.as_os_str().is_empty() {
+        bail!("private output directory path must not be empty");
     }
 
-    file.sync_all().with_context(|| {
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        // SAFETY: `geteuid()` has no preconditions and always succeeds.
+        let euid = unsafe { libc::geteuid() };
+
+        let abs_dir = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .context("failed to determine current working directory")?
+                .join(dir)
+        };
+
+        let mut queue = VecDeque::new();
+        push_dir_walk_comps_back(&abs_dir, &mut queue);
+
+        let mut cur_file = open_root_dir_fd_summary()?;
+        let mut cur_path = PathBuf::from("/");
+        let mut symlinks_followed: usize = 0;
+
+        while let Some(comp) = queue.pop_front() {
+            let is_final = queue.is_empty();
+            match comp {
+                UnixDirWalkComp::Parent => {
+                    let c_dotdot = CString::new("..").expect("static '..' has no NUL");
+                    let next_path = cur_path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| PathBuf::from("/"));
+                    // SAFETY: `cur_file` is an open directory fd and `c_dotdot` is NUL-terminated.
+                    let fd = unsafe {
+                        libc::openat(
+                            cur_file.as_raw_fd(),
+                            c_dotdot.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                        )
+                    };
+                    if fd < 0 {
+                        let err = io::Error::last_os_error();
+                        return Err(err).with_context(|| {
+                            format!("failed to open '..' from {}", cur_path.display())
+                        });
+                    }
+                    // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
+                    cur_file = unsafe { fs::File::from_raw_fd(fd) };
+                    cur_path = next_path;
+                }
+                UnixDirWalkComp::Normal(seg) => {
+                    let c_name = os_str_to_cstring_summary(&seg, "directory path component")?;
+                    let next_path = cur_path.join(&seg);
+                    // SAFETY: `cur_file` is an open directory fd and `c_name` is NUL-terminated.
+                    let fd = unsafe {
+                        libc::openat(
+                            cur_file.as_raw_fd(),
+                            c_name.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if fd >= 0 {
+                        // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
+                        let next_file = unsafe { fs::File::from_raw_fd(fd) };
+                        let meta = next_file.metadata().with_context(|| {
+                            format!("failed to fstat directory {}", next_path.display())
+                        })?;
+                        if !meta.file_type().is_dir() {
+                            bail!("output directory path is not a directory: {}", next_path.display());
+                        }
+                        // [R9-NS-M5] Sync the containing parent directory EVEN on the
+                        // existing-directory branch so retries after a failed parent `fsync`
+                        // cannot bypass the durability barrier for directories already visible on disk.
+                        fsync_durable_dir_fd(
+                            cur_file.as_raw_fd(),
+                            &cur_path,
+                            "containing parent directory for existing component",
+                        )?;
+                        cur_file = next_file;
+                        cur_path = next_path;
+                        continue;
+                    }
+
+                    let open_err = io::Error::last_os_error();
+                    let errno = open_err.raw_os_error();
+
+                    if errno == Some(libc::ENOENT) {
+                        // SAFETY: `cur_file` is an open directory fd and `c_name` is NUL-terminated.
+                        let mk_rc =
+                            unsafe { libc::mkdirat(cur_file.as_raw_fd(), c_name.as_ptr(), 0o700) };
+                        let created_by_us = if mk_rc == 0 {
+                            true
+                        } else {
+                            let mk_err = io::Error::last_os_error();
+                            if mk_err.raw_os_error() == Some(libc::EEXIST) {
+                                false
+                            } else {
+                                return Err(mk_err).with_context(|| {
+                                    format!(
+                                        "failed to create private 0o700 directory {}",
+                                        next_path.display()
+                                    )
+                                });
+                            }
+                        };
+
+                        // [R9-NS-M5] Containing-parent durability barrier immediately after
+                        // `mkdirat` (and on `EEXIST` races where another attempt left the entry
+                        // visible before syncing its parent).
+                        fsync_durable_dir_fd(
+                            cur_file.as_raw_fd(),
+                            &cur_path,
+                            "containing parent directory after mkdirat",
+                        )?;
+                        #[cfg(test)]
+                        if created_by_us {
+                            SUMMARY_DIR_CREATE_PARENT_FSYNCS
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+
+                        // SAFETY: `cur_file` is an open directory fd and `c_name` is NUL-terminated.
+                        let new_fd = unsafe {
+                            libc::openat(
+                                cur_file.as_raw_fd(),
+                                c_name.as_ptr(),
+                                libc::O_RDONLY
+                                    | libc::O_DIRECTORY
+                                    | libc::O_NOFOLLOW
+                                    | libc::O_CLOEXEC,
+                            )
+                        };
+                        if new_fd < 0 {
+                            let err = io::Error::last_os_error();
+                            return Err(err).with_context(|| {
+                                format!(
+                                    "failed to open newly created directory {} with O_DIRECTORY|O_NOFOLLOW",
+                                    next_path.display()
+                                )
+                            });
+                        }
+                        // SAFETY: `new_fd` was just returned by `openat` and is exclusively owned here.
+                        let next_file = unsafe { fs::File::from_raw_fd(new_fd) };
+                        let meta = next_file.metadata().with_context(|| {
+                            format!(
+                                "failed to fstat newly created directory {}",
+                                next_path.display()
+                            )
+                        })?;
+                        if !meta.file_type().is_dir() {
+                            bail!(
+                                "newly created output path is not a directory: {}",
+                                next_path.display()
+                            );
+                        }
+                        if created_by_us {
+                            if meta.uid() != euid {
+                                bail!(
+                                    "newly created directory {} is owned by uid {} (expected euid {euid})",
+                                    next_path.display(),
+                                    meta.uid()
+                                );
+                            }
+                            next_file
+                                .set_permissions(fs::Permissions::from_mode(0o700))
+                                .with_context(|| {
+                                    format!(
+                                        "failed to fchmod 0700 newly created directory {}",
+                                        next_path.display()
+                                    )
+                                })?;
+                            fsync_durable_dir_fd(
+                                next_file.as_raw_fd(),
+                                &next_path,
+                                "newly created directory",
+                            )?;
+                        }
+                        cur_file = next_file;
+                        cur_path = next_path;
+                        continue;
+                    }
+
+                    if let Some(st) =
+                        fstatat_nofollow_summary(cur_file.as_raw_fd(), &c_name).with_context(
+                            || format!("failed to fstatat directory component {}", next_path.display()),
+                        )?
+                        && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+                    {
+                        if is_final {
+                            bail!(
+                                "refusing to use symlink as private output directory {}",
+                                next_path.display()
+                            );
+                        }
+                        symlinks_followed += 1;
+                        if symlinks_followed > MAX_DIR_WALK_SYMLINKS {
+                            bail!(
+                                "too many ancestor symlinks while resolving output directory {}",
+                                dir.display()
+                            );
+                        }
+                        let link_target = readlinkat_os_string_summary(
+                            cur_file.as_raw_fd(),
+                            &c_name,
+                            &next_path,
+                        )?;
+                        let target_bytes = link_target.as_bytes();
+                        if target_bytes.is_empty() {
+                            bail!(
+                                "ancestor symlink {} has empty target",
+                                next_path.display()
+                            );
+                        }
+                        push_dir_walk_comps_front(Path::new(&link_target), &mut queue);
+                        if target_bytes[0] == b'/' {
+                            cur_file = open_root_dir_fd_summary()?;
+                            cur_path = PathBuf::from("/");
+                        }
+                        continue;
+                    }
+
+                    return Err(open_err).with_context(|| {
+                        format!(
+                            "failed to open output directory component {} with O_DIRECTORY|O_NOFOLLOW",
+                            next_path.display()
+                        )
+                    });
+                }
+            }
+        }
+
+        let final_meta = cur_file.metadata().with_context(|| {
+            format!("failed to fstat output directory {}", cur_path.display())
+        })?;
+        if !final_meta.file_type().is_dir() {
+            bail!("output directory path is not a directory: {}", cur_path.display());
+        }
+        fsync_durable_dir_fd(
+            cur_file.as_raw_fd(),
+            &cur_path,
+            "final output directory",
+        )?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create output directory {}", dir.display()))?;
+        if !fs::metadata(dir)
+            .with_context(|| format!("failed to stat output directory {}", dir.display()))?
+            .is_dir()
+        {
+            bail!("output directory path is not a directory: {}", dir.display());
+        }
+        Ok(())
+    }
+}
+
+/// [R7-N-H2 + R10-NS-M7] Acquires an exclusive blocking `flock(LOCK_EX)` on a private `0o600`
+/// sidecar lock file (`O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC`) so concurrent writers to the
+/// same bundle serialize cleanly and NEVER interleave generation publications or renames.
+/// Requires `nlink() == 1` on the opened descriptor BEFORE `fchmod(0o600)` or `flock` so
+/// publication can never mutate permissions of a hard-linked same-owner file.
+#[cfg(unix)]
+fn acquire_bundle_flock(lock_path: &Path) -> Result<fs::File> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    match fs::symlink_metadata(lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to acquire bundle flock on symlink: {}",
+                    lock_path.display()
+                );
+            }
+            if !meta.file_type().is_file() {
+                bail!(
+                    "refusing to acquire bundle flock on non-regular file: {}",
+                    lock_path.display()
+                );
+            }
+            if meta.nlink() != 1 {
+                bail!(
+                    "bundle lock file at {} has hard-link count {} (expected 1; refusing hard-linked inode)",
+                    lock_path.display(),
+                    meta.nlink()
+                );
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to stat bundle lock file {}", lock_path.display()));
+        }
+    }
+
+    let c_path = CString::new(lock_path.as_os_str().as_bytes())
+        .map_err(|_| anyhow!("bundle lock file path contains NUL byte: {}", lock_path.display()))?;
+    // SAFETY: `c_path` is a valid NUL-terminated path and `mode` is promoted to `libc::c_uint`.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        return Err(err).with_context(|| {
+            format!(
+                "failed to open private bundle lock file {}",
+                lock_path.display()
+            )
+        });
+    }
+    // SAFETY: `fd` was just returned by `libc::open` and is exclusively owned here.
+    let lock_file = unsafe { fs::File::from_raw_fd(fd) };
+
+    let meta = lock_file.metadata().with_context(|| {
         format!(
-            "failed to fsync temporary {label} file at {}",
-            staged.tmp_path.display()
+            "failed to fstat bundle lock file {}",
+            lock_path.display()
         )
     })?;
-    drop(file);
+    if !meta.file_type().is_file() {
+        bail!(
+            "bundle lock file is not a regular file: {}",
+            lock_path.display()
+        );
+    }
+    // [R10-NS-M7] Require single hard link (`nlink() == 1`) BEFORE `fchmod(0o600)` or `flock`.
+    if meta.nlink() != 1 {
+        bail!(
+            "bundle lock file at {} has hard-link count {} (expected 1; refusing hard-linked inode)",
+            lock_path.display(),
+            meta.nlink()
+        );
+    }
+    // SAFETY: `geteuid()` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        bail!(
+            "bundle lock file at {} is owned by uid {} (expected euid {euid})",
+            lock_path.display(),
+            meta.uid()
+        );
+    }
+    let mode = meta.mode() & 0o777;
+    if (mode & 0o022) != 0 {
+        bail!(
+            "bundle lock file at {} has group/world-writable mode {:04o}",
+            lock_path.display(),
+            mode
+        );
+    }
+    lock_file
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| {
+            format!(
+                "failed to fchmod 0600 bundle lock file {}",
+                lock_path.display()
+            )
+        })?;
 
-    Ok(staged)
+    loop {
+        // SAFETY: `lock_file.as_raw_fd()` is a valid open file descriptor owned by `lock_file`.
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "failed to acquire exclusive flock on bundle lock file {}",
+                lock_path.display()
+            )
+        });
+    }
+
+    Ok(lock_file)
+}
+
+/// [R11-NS-M7] Computes a canonical total-order key `(parent_dev, parent_ino, basename_key)` for
+/// deterministic deadlock-free acquisition of multiple sidecar lockfiles.
+#[cfg(unix)]
+fn canonical_lock_sort_key(lock_path: &Path) -> Result<(u64, u64, Vec<u8>)> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (parent, name) = split_canonical_parent_and_name(lock_path)?;
+    let parent_meta = fs::metadata(&parent).with_context(|| {
+        format!(
+            "failed to stat parent directory {} for lock ordering",
+            parent.display()
+        )
+    })?;
+    let base_bytes = name
+        .as_deref()
+        .map(|n| {
+            if dir_is_case_sensitive(&parent) {
+                n.as_bytes().to_vec()
+            } else {
+                n.as_bytes()
+                    .iter()
+                    .map(|b| b.to_ascii_lowercase())
+                    .collect()
+            }
+        })
+        .unwrap_or_default();
+    Ok((parent_meta.dev(), parent_meta.ino(), base_bytes))
+}
+
+/// [R11-NS-M7] Deduplicates `lock_paths` by target identity, pre-validates any existing lockfiles,
+/// sorts them in deterministic `(parent_dev, parent_ino, basename)` order, and acquires exclusive
+/// `flock(LOCK_EX)` on each in sorted order to prevent deadlocks or self-deadlocks when a bundle
+/// publisher holds both `.<stem>.gen.lock` and `.{enc_name}.lock`.
+#[cfg(unix)]
+fn acquire_bundle_flocks_ordered(lock_paths: &[&Path]) -> Result<Vec<fs::File>> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let mut unique: Vec<((u64, u64, Vec<u8>), PathBuf)> = Vec::with_capacity(lock_paths.len());
+    for &lp in lock_paths {
+        if unique
+            .iter()
+            .any(|(_, existing)| paths_refer_to_same_target(existing, lp).unwrap_or(false))
+        {
+            continue;
+        }
+        let key = canonical_lock_sort_key(lp)?;
+        if unique.iter().any(|(existing_key, _)| existing_key == &key) {
+            continue;
+        }
+        unique.push((key, lp.to_path_buf()));
+    }
+    unique.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Pre-validate every existing lockfile BEFORE creating or acquiring any lockfile so a
+    // hard-linked/symlink/non-regular lockfile fails cleanly without creating sibling lockfiles.
+    for (_, path) in &unique {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "refusing to acquire bundle flock on symlink: {}",
+                        path.display()
+                    );
+                }
+                if !meta.file_type().is_file() {
+                    bail!(
+                        "refusing to acquire bundle flock on non-regular file: {}",
+                        path.display()
+                    );
+                }
+                if meta.nlink() != 1 {
+                    bail!(
+                        "bundle lock file at {} has hard-link count {} (expected 1; refusing hard-linked inode)",
+                        path.display(),
+                        meta.nlink()
+                    );
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to stat bundle lock file {}", path.display()));
+            }
+        }
+    }
+
+    let mut held = Vec::with_capacity(unique.len());
+    for (_, path) in unique {
+        held.push(acquire_bundle_flock(&path)?);
+    }
+    Ok(held)
+}
+
+/// [R8-NS-M3 + R10-NS-M7] Acquires a shared blocking `flock(LOCK_SH)` on the private `0o600`
+/// sidecar lock file (`O_NOFOLLOW | O_CLOEXEC`) so readers pin the current generation while
+/// verifying and reading all three files from their open descriptors, preventing any concurrent
+/// publisher from deleting that generation mid-read.
+///
+/// When `create_if_missing` is `false`, returns `Ok(None)` without creating a lock file if it does
+/// not exist yet (preserving clean standalone/non-manifest reads). When `create_if_missing` is
+/// `true`, tries read-only open first (so read-only directories with an existing lock file still
+/// lock cleanly) and falls back to `O_CREAT` (`0o600`), degrading to `Ok(None)` ONLY on `EROFS`.
+#[cfg(unix)]
+fn acquire_bundle_flock_shared(
+    lock_path: &Path,
+    create_if_missing: bool,
+) -> Result<Option<fs::File>> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    match fs::symlink_metadata(lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to acquire shared bundle flock on symlink: {}",
+                    lock_path.display()
+                );
+            }
+            if !meta.file_type().is_file() {
+                bail!(
+                    "refusing to acquire shared bundle flock on non-regular file: {}",
+                    lock_path.display()
+                );
+            }
+            if meta.nlink() != 1 {
+                bail!(
+                    "bundle lock file at {} has hard-link count {} (expected 1; refusing hard-linked inode)",
+                    lock_path.display(),
+                    meta.nlink()
+                );
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if !create_if_missing {
+                return Ok(None);
+            }
+        }
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to stat bundle lock file {}", lock_path.display()));
+        }
+    }
+
+    let c_path = CString::new(lock_path.as_os_str().as_bytes())
+        .map_err(|_| anyhow!("bundle lock file path contains NUL byte: {}", lock_path.display()))?;
+
+    let mut opened_rw = false;
+    // SAFETY: `c_path` is a valid NUL-terminated path.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    let fd = if fd >= 0 {
+        fd
+    } else {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            if !create_if_missing {
+                return Ok(None);
+            }
+            opened_rw = true;
+            // SAFETY: `c_path` is a valid NUL-terminated path and `mode` is promoted to `libc::c_uint`.
+            let cfd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if cfd < 0 {
+                let cerr = io::Error::last_os_error();
+                if cerr.raw_os_error() == Some(libc::EROFS) {
+                    return Ok(None);
+                }
+                return Err(cerr).with_context(|| {
+                    format!(
+                        "failed to open private bundle lock file {}",
+                        lock_path.display()
+                    )
+                });
+            }
+            cfd
+        } else {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to open private bundle lock file {}",
+                    lock_path.display()
+                )
+            });
+        }
+    };
+    // SAFETY: `fd` was just returned by `libc::open` and is exclusively owned here.
+    let lock_file = unsafe { fs::File::from_raw_fd(fd) };
+
+    let meta = lock_file.metadata().with_context(|| {
+        format!(
+            "failed to fstat bundle lock file {}",
+            lock_path.display()
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "bundle lock file is not a regular file: {}",
+            lock_path.display()
+        );
+    }
+    if meta.nlink() != 1 {
+        bail!(
+            "bundle lock file at {} has hard-link count {} (expected 1; refusing hard-linked inode)",
+            lock_path.display(),
+            meta.nlink()
+        );
+    }
+    // SAFETY: `geteuid()` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        bail!(
+            "bundle lock file at {} is owned by uid {} (expected euid {euid})",
+            lock_path.display(),
+            meta.uid()
+        );
+    }
+    let mode = meta.mode() & 0o777;
+    if (mode & 0o022) != 0 {
+        bail!(
+            "bundle lock file at {} has group/world-writable mode {:04o}",
+            lock_path.display(),
+            mode
+        );
+    }
+    if opened_rw && mode != 0o600 {
+        lock_file
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| {
+                format!(
+                    "failed to fchmod 0600 bundle lock file {}",
+                    lock_path.display()
+                )
+            })?;
+    }
+
+    loop {
+        // SAFETY: `lock_file.as_raw_fd()` is a valid open file descriptor owned by `lock_file`.
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_SH) };
+        if rc == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "failed to acquire shared flock on bundle lock file {}",
+                lock_path.display()
+            )
+        });
+    }
+
+    Ok(Some(lock_file))
+}
+
+/// [R10-NS-M10] Portable exclusive blocking file lock (`std::fs::File::lock`) for non-Unix
+/// platforms (and directly unit-tested on Unix), refusing symlinks and non-regular files.
+#[cfg(any(not(unix), test))]
+fn acquire_bundle_std_lock_exclusive(lock_path: &Path) -> Result<fs::File> {
+    match fs::symlink_metadata(lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to acquire bundle lock on symlink: {}",
+                    lock_path.display()
+                );
+            }
+            if !meta.file_type().is_file() {
+                bail!(
+                    "refusing to acquire bundle lock on non-regular file: {}",
+                    lock_path.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to stat bundle lock file {}", lock_path.display()));
+        }
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let lock_file = opts.open(lock_path).with_context(|| {
+        format!(
+            "failed to open private bundle lock file {}",
+            lock_path.display()
+        )
+    })?;
+    let meta = lock_file.metadata().with_context(|| {
+        format!(
+            "failed to stat bundle lock file {}",
+            lock_path.display()
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "bundle lock file is not a regular file: {}",
+            lock_path.display()
+        );
+    }
+    loop {
+        match lock_file.lock() {
+            Ok(()) => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to acquire exclusive lock on bundle lock file {}",
+                        lock_path.display()
+                    )
+                });
+            }
+        }
+    }
+    Ok(lock_file)
+}
+
+/// [R10-NS-M10] Portable shared blocking file lock (`std::fs::File::lock_shared`) for non-Unix
+/// platforms (and directly unit-tested on Unix), refusing symlinks and non-regular files.
+#[cfg(any(not(unix), test))]
+fn acquire_bundle_std_lock_shared(
+    lock_path: &Path,
+    create_if_missing: bool,
+) -> Result<Option<fs::File>> {
+    match fs::symlink_metadata(lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to acquire shared bundle lock on symlink: {}",
+                    lock_path.display()
+                );
+            }
+            if !meta.file_type().is_file() {
+                bail!(
+                    "refusing to acquire shared bundle lock on non-regular file: {}",
+                    lock_path.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if !create_if_missing {
+                return Ok(None);
+            }
+        }
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to stat bundle lock file {}", lock_path.display()));
+        }
+    }
+
+    let mut read_opts = fs::OpenOptions::new();
+    read_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        read_opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+
+    let lock_file = match read_opts.open(lock_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if !create_if_missing {
+                return Ok(None);
+            }
+            let mut create_opts = fs::OpenOptions::new();
+            create_opts.read(true).write(true).create(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                create_opts
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            }
+            match create_opts.open(lock_path) {
+                Ok(file) => file,
+                Err(cerr) if cerr.kind() == io::ErrorKind::ReadOnlyFilesystem => return Ok(None),
+                Err(cerr) => {
+                    return Err(cerr).with_context(|| {
+                        format!(
+                            "failed to open private bundle lock file {}",
+                            lock_path.display()
+                        )
+                    });
+                }
+            }
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to open private bundle lock file {}",
+                    lock_path.display()
+                )
+            });
+        }
+    };
+
+    let meta = lock_file.metadata().with_context(|| {
+        format!(
+            "failed to stat bundle lock file {}",
+            lock_path.display()
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "bundle lock file is not a regular file: {}",
+            lock_path.display()
+        );
+    }
+
+    loop {
+        match lock_file.lock_shared() {
+            Ok(()) => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to acquire shared lock on bundle lock file {}",
+                        lock_path.display()
+                    )
+                });
+            }
+        }
+    }
+
+    Ok(Some(lock_file))
+}
+
+#[cfg(not(unix))]
+fn acquire_bundle_flock(lock_path: &Path) -> Result<fs::File> {
+    acquire_bundle_std_lock_exclusive(lock_path)
+}
+
+#[cfg(not(unix))]
+fn acquire_bundle_flock_shared(
+    lock_path: &Path,
+    create_if_missing: bool,
+) -> Result<Option<fs::File>> {
+    acquire_bundle_std_lock_shared(lock_path, create_if_missing)
+}
+
+fn default_bundle_gen_manifest_version() -> u32 {
+    BUNDLE_GEN_MANIFEST_VERSION
+}
+
+/// Atomic single-pointer manifest written to `.<stem>.gen.json` beside `summary_path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BundleGenerationManifest {
+    #[serde(default = "default_bundle_gen_manifest_version")]
+    version: u32,
+    generation_dir: String,
+    summary_sha384: String,
+    enc_sha384: String,
+    key_sha384: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary_file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enc_file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_file_name: Option<String>,
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+fn strip_suffix_ascii_case_insensitive<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let suffix_len = suffix.len();
+    if s.len() >= suffix_len {
+        let split = s.len() - suffix_len;
+        if s.is_char_boundary(split) && s[split..].eq_ignore_ascii_case(suffix) {
+            return Some(&s[..split]);
+        }
+    }
+    None
+}
+
+/// [R10-NS-M6] Resolves the actual on-disk directory-entry basename for an existing non-symlink
+/// `path` on case-insensitive platforms (`macos` / `windows`) without dereferencing a final
+/// symlink, so case-aliased inputs (e.g. `run.JSON` vs `run.json` or `MyRun.json` vs `myrun.JSON`)
+/// always derive the exact same sidecar manifest, lock, and generation directory stem.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn resolve_actual_entry_basename(path: &Path, requested_name: &str) -> Option<String> {
+    let lmeta = fs::symlink_metadata(path).ok()?;
+    if lmeta.file_type().is_symlink() {
+        return None;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let target_dev = lmeta.dev();
+        let target_ino = lmeta.ino();
+
+        // Fast path: `fs::canonicalize` on Darwin (`F_GETPATH`) returns the exact on-disk catalog
+        // casing in O(1); verify it still refers to the same non-symlink inode and matches
+        // `requested_name` ASCII-case-insensitively.
+        if let Ok(canon) = fs::canonicalize(path)
+            && let Some(canon_name) = canon.file_name().and_then(|n| n.to_str())
+            && canon_name.eq_ignore_ascii_case(requested_name)
+            && let Ok(cmeta) = fs::symlink_metadata(&canon)
+            && !cmeta.file_type().is_symlink()
+            && cmeta.dev() == target_dev
+            && cmeta.ino() == target_ino
+            && canon_name != requested_name
+        {
+            return Some(canon_name.to_string());
+        }
+
+        // Authoritative parent `read_dir` inode match (handles filesystems where `realpath`
+        // echoes caller-supplied casing instead of directory-entry casing).
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if let Ok(entries) = fs::read_dir(parent) {
+            let mut ci_match: Option<String> = None;
+            for entry in entries.flatten() {
+                let ename_os = entry.file_name();
+                let Some(ename) = ename_os.to_str() else {
+                    continue;
+                };
+                if !ename.eq_ignore_ascii_case(requested_name) {
+                    continue;
+                }
+                if let Ok(emeta) = fs::symlink_metadata(entry.path())
+                    && !emeta.file_type().is_symlink()
+                    && emeta.dev() == target_dev
+                    && emeta.ino() == target_ino
+                {
+                    if ename == requested_name {
+                        return Some(ename.to_string());
+                    }
+                    if ci_match.is_none() {
+                        ci_match = Some(ename.to_string());
+                    }
+                }
+            }
+            if let Some(found) = ci_match {
+                return Some(found);
+            }
+        }
+
+        Some(requested_name.to_string())
+    }
+
+    #[cfg(not(unix))]
+    {
+        if let Ok(canon) = fs::canonicalize(path)
+            && let Some(canon_name) = canon.file_name().and_then(|n| n.to_str())
+            && canon_name.eq_ignore_ascii_case(requested_name)
+        {
+            return Some(canon_name.to_string());
+        }
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if let Ok(entries) = fs::read_dir(parent) {
+            let mut ci_match: Option<String> = None;
+            for entry in entries.flatten() {
+                let ename_os = entry.file_name();
+                let Some(ename) = ename_os.to_str() else {
+                    continue;
+                };
+                if ename == requested_name {
+                    return Some(ename.to_string());
+                }
+                if ci_match.is_none() && ename.eq_ignore_ascii_case(requested_name) {
+                    ci_match = Some(ename.to_string());
+                }
+            }
+            if let Some(found) = ci_match {
+                return Some(found);
+            }
+        }
+        Some(requested_name.to_string())
+    }
+}
+
+fn strip_summary_manifest_suffix(file_name: &str, case_sensitive: bool) -> &str {
+    if !case_sensitive {
+        strip_suffix_ascii_case_insensitive(file_name, ".summary.receipt.json")
+            .or_else(|| strip_suffix_ascii_case_insensitive(file_name, ".json"))
+            .unwrap_or(file_name)
+    } else {
+        file_name
+            .strip_suffix(".summary.receipt.json")
+            .or_else(|| file_name.strip_suffix(".json"))
+            .unwrap_or(file_name)
+    }
+}
+
+fn is_valid_manifest_stem(stem: &str) -> bool {
+    !stem.is_empty()
+        && stem != "."
+        && stem != ".."
+        && !stem.contains('/')
+        && !stem.contains('\\')
+        && !stem.contains('\0')
+}
+
+/// [R10-NS-M6 + R11-NS-M5] Derives the bundle manifest stem for `summary_path`.
+/// Uses the actual volume case-sensitivity of `summary_path`'s parent directory
+/// (`fpathconf(_PC_CASE_SENSITIVE)` on macOS):
+/// - On confirmed case-insensitive volumes, strips `.summary.receipt.json` and `.json`
+///   case-insensitively and resolves the actual on-disk directory-entry basename so case-aliased
+///   paths derive identical sidecars.
+/// - On case-sensitive volumes (including case-sensitive APFS and Linux), preserves exact casing
+///   and strips suffixes case-sensitively so `sample.json` and `sample.JSON` remain distinct!
+fn bundle_manifest_stem(summary_path: &Path) -> Result<String> {
+    let summary_dir = match summary_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let case_sensitive = dir_is_case_sensitive(summary_dir);
+
+    let raw_file_name = summary_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            anyhow!(
+                "summary receipt path {} does not have a valid UTF-8 file name",
+                summary_path.display()
+            )
+        })?;
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let resolved_name = if !case_sensitive {
+        resolve_actual_entry_basename(summary_path, raw_file_name)
+    } else {
+        None
+    };
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let file_name = resolved_name.as_deref().unwrap_or(raw_file_name);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let file_name = raw_file_name;
+
+    let initial_stem = strip_summary_manifest_suffix(file_name, case_sensitive);
+    if !is_valid_manifest_stem(initial_stem) {
+        bail!(
+            "invalid summary receipt file name {:?} for bundle manifest stem",
+            file_name
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if !case_sensitive && resolved_name.is_none() {
+        let candidate_manifest_name = format!(".{initial_stem}.gen.json");
+        let candidate_manifest_path = summary_dir.join(&candidate_manifest_name);
+        if let Some(actual_manifest_name) =
+            resolve_actual_entry_basename(&candidate_manifest_path, &candidate_manifest_name)
+            && let Some(inner) = actual_manifest_name.strip_prefix('.')
+            && let Some(actual_stem) = strip_suffix_ascii_case_insensitive(inner, ".gen.json")
+            && is_valid_manifest_stem(actual_stem)
+        {
+            return Ok(actual_stem.to_string());
+        }
+    }
+
+    Ok(initial_stem.to_string())
+}
+
+fn bundle_stem_and_sidecar_paths(summary_path: &Path) -> Result<(String, PathBuf, PathBuf)> {
+    let summary_dir = match summary_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let stem = bundle_manifest_stem(summary_path)?;
+    Ok((
+        stem.clone(),
+        summary_dir.join(format!(".{stem}.gen.json")),
+        summary_dir.join(format!(".{stem}.gen.lock")),
+    ))
+}
+
+fn standalone_audit_parent_and_name(enc_path: &Path) -> Result<(&Path, String)> {
+    let parent = match enc_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let raw_enc_name = enc_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            anyhow!(
+                "encrypted audit archive path {} does not have a valid UTF-8 file name",
+                enc_path.display()
+            )
+        })?;
+    if !is_valid_manifest_stem(raw_enc_name) {
+        bail!(
+            "invalid encrypted audit archive file name {:?} for sidecar derivation",
+            raw_enc_name
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if !dir_is_case_sensitive(parent) {
+        if let Some(resolved) = resolve_actual_entry_basename(enc_path, raw_enc_name) {
+            return Ok((parent, resolved));
+        }
+        let candidate_lock_name = format!(".{raw_enc_name}.lock");
+        let candidate_lock_path = parent.join(&candidate_lock_name);
+        if let Some(actual_lock_name) =
+            resolve_actual_entry_basename(&candidate_lock_path, &candidate_lock_name)
+            && let Some(inner) = actual_lock_name.strip_prefix('.')
+            && let Some(actual_name) = strip_suffix_ascii_case_insensitive(inner, ".lock")
+            && is_valid_manifest_stem(actual_name)
+        {
+            return Ok((parent, actual_name.to_string()));
+        }
+    }
+
+    Ok((parent, raw_enc_name.to_string()))
+}
+
+/// [R10-NS-M8 + R11-NS-M7] Shared standalone audit writer lock sidecar path (`.{enc_name}.lock`)
+/// used by [`write_encrypted_audit_files`] (exclusive lock),
+/// [`persist_summary_and_audit_bundle_atomic`] (ordered exclusive lock), direct bundle readers
+/// (shared lock), and CLI output-collision guards.
+pub fn standalone_audit_lock_path(enc_path: &Path) -> Result<PathBuf> {
+    let (parent, enc_name) = standalone_audit_parent_and_name(enc_path)?;
+    Ok(parent.join(format!(".{enc_name}.lock")))
+}
+
+/// [R11-NS-M8] Durable standalone audit rotation transaction marker sidecar path
+/// (`.{enc_name}.tx.json`) written under exclusive `.{enc_name}.lock` before rotating
+/// `(enc_path, key_path)` and removed after both files and parent directories are durably synced.
+pub fn standalone_audit_tx_path(enc_path: &Path) -> Result<PathBuf> {
+    let (parent, enc_name) = standalone_audit_parent_and_name(enc_path)?;
+    Ok(parent.join(format!(".{enc_name}.tx.json")))
+}
+
+fn is_valid_pid_nonce_suffix(rest: &str) -> bool {
+    let Some((pid_str, nonce_hex)) = rest.split_once('-') else {
+        return false;
+    };
+    if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(pid) = pid_str.parse::<u32>() else {
+        return false;
+    };
+    if pid.to_string() != pid_str {
+        return false;
+    }
+    nonce_hex.len() == 32
+        && nonce_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_any_gen_dir_name(name: &str) -> bool {
+    let Some(after_dot) = name.strip_prefix('.') else {
+        return false;
+    };
+    let Some((stem, rest)) = after_dot.rsplit_once(".gen-") else {
+        return false;
+    };
+    if !is_valid_manifest_stem(stem) || !is_valid_pid_nonce_suffix(rest) {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+fn is_valid_backup_dir_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(".conn-backup-") else {
+        return false;
+    };
+    if !is_valid_pid_nonce_suffix(rest) {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+fn is_safe_single_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && {
+            let mut comps = Path::new(name).components();
+            matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+        }
+}
+
+/// [R8-NS-M5 + R9-NS-L3] Strictly validates the exact generated directory name format
+/// `.<stem>.gen-<canonical_u32_pid>-<32_lowercase_hex>` produced by
+/// [`create_private_immutable_gen_dir`] so a stale or corrupt manifest can NEVER match an
+/// arbitrary prefix-sharing sibling directory or non-canonical leading-zero PID directory.
+fn is_valid_gen_dir_name(name: &str, stem: &str) -> bool {
+    let expected_prefix = format!(".{stem}.gen-");
+    let Some(rest) = name.strip_prefix(&expected_prefix) else {
+        return false;
+    };
+    if !is_valid_pid_nonce_suffix(rest) {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+/// [R8-NS-M5] Safely removes a generation directory without EVER calling `remove_dir_all`:
+/// verifies `gen_dir` is a real non-symlink directory, unlinks ONLY regular files matching the
+/// three known artifact names (`GEN_SUMMARY_FILENAME`, `GEN_ENC_FILENAME`, `GEN_KEY_FILENAME`),
+/// and then calls `fs::remove_dir` so any unexpected files, symlinks, or subdirectories survive.
+#[cfg(unix)]
+fn remove_known_gen_dir(gen_dir: &Path) {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let Ok(c_dir) = CString::new(gen_dir.as_os_str().as_bytes()) else {
+        return;
+    };
+    // SAFETY: `c_dir` is a valid NUL-terminated path.
+    let dir_fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return;
+    }
+    // SAFETY: `dir_fd` was just returned by `libc::open` and is exclusively owned here.
+    let dir_file = unsafe { fs::File::from_raw_fd(dir_fd) };
+
+    for name in [GEN_SUMMARY_FILENAME, GEN_ENC_FILENAME, GEN_KEY_FILENAME] {
+        let Ok(c_name) = CString::new(name) else {
+            continue;
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir_file` is an open directory fd, `c_name` is NUL-terminated, `st` is writable.
+        let rc = unsafe {
+            libc::fstatat(
+                dir_file.as_raw_fd(),
+                c_name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+            // SAFETY: `dir_file` is an open directory fd and `c_name` is NUL-terminated.
+            let _ = unsafe { libc::unlinkat(dir_file.as_raw_fd(), c_name.as_ptr(), 0) };
+        }
+    }
+    drop(dir_file);
+    let _ = fs::remove_dir(gen_dir);
+}
+
+/// [R8-NS-M5] Non-Unix fallback for safe non-recursive generation directory cleanup.
+#[cfg(not(unix))]
+fn remove_known_gen_dir(gen_dir: &Path) {
+    let Ok(dir_meta) = fs::symlink_metadata(gen_dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return;
+    }
+    for name in [GEN_SUMMARY_FILENAME, GEN_ENC_FILENAME, GEN_KEY_FILENAME] {
+        let p = gen_dir.join(name);
+        if let Ok(meta) = fs::symlink_metadata(&p)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+        {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    let _ = fs::remove_dir(gen_dir);
+}
+
+/// [R11-NS-L11] RAII guard installed immediately after creating a new private directory so any
+/// subsequent `set_permissions`, ACL-stripping, or `fsync` error automatically removes the empty
+/// newly created directory before returning.
+#[cfg_attr(not(unix), allow(dead_code))]
+struct DirCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl DirCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for DirCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.path {
+            let _ = fs::remove_dir(path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn clear_dir_acl_nofollow(dir_path: &Path, label: &str) -> Result<()> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let c_dir = CString::new(dir_path.as_os_str().as_bytes())
+        .map_err(|_| anyhow!("{label} path contains NUL byte: {}", dir_path.display()))?;
+    // SAFETY: `c_dir` is a valid NUL-terminated path.
+    let fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        return Err(err)
+            .with_context(|| format!("failed to open newly created {label} {}", dir_path.display()));
+    }
+    // SAFETY: `fd` was just returned by `libc::open` and is exclusively owned here.
+    let dir_file = unsafe { fs::File::from_raw_fd(fd) };
+    clear_and_verify_no_unsafe_acl_on_fd(dir_file.as_raw_fd(), dir_path, label)
+}
+
+#[cfg(unix)]
+fn create_private_immutable_gen_dir_with_perms_hook<F>(
+    manifest_dir: &Path,
+    stem: &str,
+    set_perms_fn: F,
+) -> Result<(String, PathBuf)>
+where
+    F: FnOnce(&Path) -> io::Result<()>,
+{
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let mut nonce = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| anyhow!("OS CSPRNG failed for immutable generation directory"))?;
+    let dir_name = format!(
+        ".{stem}.gen-{}-{}",
+        std::process::id(),
+        hex::encode(nonce)
+    );
+    let dir_path = manifest_dir.join(&dir_name);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir_path)
+        .with_context(|| {
+            format!(
+                "failed to create private 0o700 immutable generation directory {}",
+                dir_path.display()
+            )
+        })?;
+    // [R11-NS-L11] Arm cleanup guard IMMEDIATELY after creation so any subsequent permission or
+    // ACL error removes the newly created directory before returning.
+    let mut cleanup = DirCleanupGuard::new(dir_path.clone());
+    set_perms_fn(&dir_path).with_context(|| {
+        format!(
+            "failed to enforce 0o700 on immutable generation directory {}",
+            dir_path.display()
+        )
+    })?;
+    clear_dir_acl_nofollow(&dir_path, "immutable generation directory")?;
+    cleanup.disarm();
+    Ok((dir_name, dir_path))
+}
+
+fn create_private_immutable_gen_dir(manifest_dir: &Path, stem: &str) -> Result<(String, PathBuf)> {
+    #[cfg(not(unix))]
+    {
+        let _ = stem;
+        Err(unsupported_non_unix_private_write_err(
+            manifest_dir,
+            "create private immutable generation directory",
+        ))
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        create_private_immutable_gen_dir_with_perms_hook(manifest_dir, stem, |p| {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o700))
+        })
+    }
+}
+
+fn write_new_private_file_synced(path: &Path, data: &[u8], label: &str) -> Result<()> {
+    #[cfg(not(unix))]
+    {
+        let _ = (data, label);
+        Err(unsupported_non_unix_private_write_err(
+            path,
+            "create private generation file",
+        ))
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let mut file = opts.open(path).with_context(|| {
+            format!(
+                "failed to create immutable generation {label} at {}",
+                path.display()
+            )
+        })?;
+        let write_res: Result<()> = (|| {
+            // [R11-NS-H3] Enforce 0o600 and strip/reject any inherited extended ACLs BEFORE
+            // writing any secret bytes into the file.
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!(
+                        "failed to fchmod 0600 immutable generation {label} at {}",
+                        path.display()
+                    )
+                })?;
+            clear_and_verify_no_unsafe_acl_on_fd(file.as_raw_fd(), path, label)?;
+            file.write_all(data).with_context(|| {
+                format!(
+                    "failed to write immutable generation {label} at {}",
+                    path.display()
+                )
+            })?;
+            file.sync_all().with_context(|| {
+                format!(
+                    "failed to fsync immutable generation {label} at {}",
+                    path.display()
+                )
+            })?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(path);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+/// [R11-NS-M5] Compares two basenames inside `dir` using the directory's actual case sensitivity
+/// and filesystem identity (`(dev, ino)` on Unix):
+/// - On case-sensitive volumes (including case-sensitive APFS and Linux), requires exact equality
+///   so `sample.json` and `sample.JSON` NEVER collide or claim each other's manifest.
+/// - On confirmed case-insensitive volumes, verifies matching `(dev, ino)` when both entries exist
+///   as non-symlinks, falling back to ASCII case-insensitive comparison only when at least one
+///   compat entry is absent.
+fn names_match_in_dir(dir: &Path, a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if dir_is_case_sensitive(dir) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(ma), Ok(mb)) = (
+            fs::symlink_metadata(dir.join(a)),
+            fs::symlink_metadata(dir.join(b)),
+        ) && !ma.file_type().is_symlink()
+            && !mb.file_type().is_symlink()
+        {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    a.eq_ignore_ascii_case(b)
+}
+
+#[cfg(unix)]
+fn split_existing_dir_identity_and_missing_suffix(
+    path: &Path,
+) -> Option<((u64, u64), Vec<std::ffi::OsString>)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let mut cur = path;
+    let mut suffix_rev: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match fs::metadata(cur) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return None;
+                }
+                suffix_rev.reverse();
+                return Some(((meta.dev(), meta.ino()), suffix_rev));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let name = cur.file_name()?.to_os_string();
+                suffix_rev.push(name);
+                cur = cur.parent()?;
+                if cur.as_os_str().is_empty() {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// [R9-NS-M9] Compares canonicalized parent directories by filesystem identity (`(dev, ino)` via
+/// `fs::metadata` on Unix, or exact canonical path equality on non-Unix), NEVER folding ASCII case
+/// across distinct existing directories on case-sensitive macOS APFS volumes. For unresolved
+/// missing suffix components, requires exact component-for-component equality.
+fn dirs_match_platform(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        match (
+            split_existing_dir_identity_and_missing_suffix(a),
+            split_existing_dir_identity_and_missing_suffix(b),
+        ) {
+            (Some((id_a, suffix_a)), Some((id_b, suffix_b))) => {
+                id_a == id_b && suffix_a == suffix_b
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+enum GenVerifyOutcome<T = ()> {
+    Ok(T),
+    NotFound(anyhow::Error),
+    Fatal(anyhow::Error),
+}
+
+/// [R11-NS-L10] Verified open private generation directory handle (`O_RDONLY | O_DIRECTORY |
+/// O_NOFOLLOW | O_CLOEXEC`, owned by current EUID with `mode & 0o077 == 0` on Unix) so all
+/// generation artifacts are opened relative to this exact descriptor via `openat`.
+struct VerifiedGenDir {
+    #[cfg(unix)]
+    dir_file: fs::File,
+    dir_path: PathBuf,
+}
+
+fn open_verified_gen_dir(gen_dir: &Path) -> GenVerifyOutcome<VerifiedGenDir> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let c_dir = match CString::new(gen_dir.as_os_str().as_bytes()) {
+            Ok(c) => c,
+            Err(_) => {
+                return GenVerifyOutcome::Fatal(anyhow!(
+                    "generation directory path contains NUL byte: {}",
+                    gen_dir.display()
+                ));
+            }
+        };
+        // SAFETY: `c_dir` is a valid NUL-terminated path.
+        let fd = unsafe {
+            libc::open(
+                c_dir.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return GenVerifyOutcome::NotFound(anyhow!(err).context(format!(
+                    "generation directory missing at {}",
+                    gen_dir.display()
+                )));
+            }
+            if err.raw_os_error() == Some(libc::ELOOP)
+                || (err.raw_os_error() == Some(libc::ENOTDIR)
+                    && fs::symlink_metadata(gen_dir)
+                        .is_ok_and(|m| m.file_type().is_symlink()))
+            {
+                return GenVerifyOutcome::Fatal(anyhow!(
+                    "refusing to follow symlinked generation directory: {}",
+                    gen_dir.display()
+                ));
+            }
+            if err.raw_os_error() == Some(libc::ENOTDIR) {
+                return GenVerifyOutcome::Fatal(anyhow!(
+                    "generation directory path is not a directory: {}",
+                    gen_dir.display()
+                ));
+            }
+            return GenVerifyOutcome::Fatal(anyhow!(err).context(format!(
+                "failed to open generation directory {}",
+                gen_dir.display()
+            )));
+        }
+        // SAFETY: `fd` was just returned by `libc::open` and is exclusively owned here.
+        let dir_file = unsafe { fs::File::from_raw_fd(fd) };
+        let meta = match dir_file.metadata() {
+            Ok(m) => m,
+            Err(err) => {
+                return GenVerifyOutcome::Fatal(anyhow!(err).context(format!(
+                    "failed to fstat generation directory {}",
+                    gen_dir.display()
+                )));
+            }
+        };
+        if !meta.file_type().is_dir() {
+            return GenVerifyOutcome::Fatal(anyhow!(
+                "generation directory path is not a directory: {}",
+                gen_dir.display()
+            ));
+        }
+        // SAFETY: `geteuid()` has no preconditions and always succeeds.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return GenVerifyOutcome::Fatal(anyhow!(
+                "generation directory {} is owned by uid {} (expected euid {euid})",
+                gen_dir.display(),
+                meta.uid()
+            ));
+        }
+        let mode = meta.mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return GenVerifyOutcome::Fatal(anyhow!(
+                "generation directory {} has overly permissive mode {:04o} (expected no group or world access)",
+                gen_dir.display(),
+                mode
+            ));
+        }
+        GenVerifyOutcome::Ok(VerifiedGenDir {
+            dir_file,
+            dir_path: gen_dir.to_path_buf(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    {
+        match fs::symlink_metadata(gen_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return GenVerifyOutcome::Fatal(anyhow!(
+                        "refusing to follow symlinked generation directory: {}",
+                        gen_dir.display()
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return GenVerifyOutcome::Fatal(anyhow!(
+                        "generation directory path is not a directory: {}",
+                        gen_dir.display()
+                    ));
+                }
+                GenVerifyOutcome::Ok(VerifiedGenDir {
+                    dir_path: gen_dir.to_path_buf(),
+                })
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                GenVerifyOutcome::NotFound(anyhow!(err).context(format!(
+                    "generation directory missing at {}",
+                    gen_dir.display()
+                )))
+            }
+            Err(err) => GenVerifyOutcome::Fatal(anyhow!(err).context(format!(
+                "failed to stat generation directory {}",
+                gen_dir.display()
+            ))),
+        }
+    }
+}
+
+fn open_gen_file_verified(
+    gen_dir: &VerifiedGenDir,
+    file_name: &str,
+    expected_hex: &str,
+    max_bytes: usize,
+    require_private_key_perms: bool,
+    label: &str,
+) -> GenVerifyOutcome<(fs::File, usize, [u8; 48])> {
+    let display_path = gen_dir.dir_path.join(file_name);
+    let expected = match decode_sha384_hex(expected_hex) {
+        Ok(d) => d,
+        Err(err) => {
+            return GenVerifyOutcome::Fatal(
+                err.context(format!("invalid {label} SHA-384 digest in generation manifest")),
+            );
+        }
+    };
+
+    #[cfg(unix)]
+    let file = {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+        let c_name = match CString::new(file_name) {
+            Ok(c) => c,
+            Err(_) => {
+                return GenVerifyOutcome::Fatal(anyhow!(
+                    "generation {label} name contains NUL byte: {:?}",
+                    file_name
+                ));
+            }
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `gen_dir.dir_file` is a verified open directory fd, `c_name` is NUL-terminated.
+        let stat_rc = unsafe {
+            libc::fstatat(
+                gen_dir.dir_file.as_raw_fd(),
+                c_name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if stat_rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return GenVerifyOutcome::NotFound(anyhow!(err).context(format!(
+                    "generation {label} missing at {}",
+                    display_path.display()
+                )));
+            }
+            return GenVerifyOutcome::Fatal(anyhow!(err).context(format!(
+                "failed to fstatat generation {label} at {}",
+                display_path.display()
+            )));
+        }
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype == libc::S_IFLNK {
+            return GenVerifyOutcome::Fatal(anyhow!(
+                "refusing to read symlinked generation {label}: {}",
+                display_path.display()
+            ));
+        }
+        if ftype != libc::S_IFREG {
+            return GenVerifyOutcome::Fatal(anyhow!(
+                "generation {label} is not a regular file: {}",
+                display_path.display()
+            ));
+        }
+
+        // [R11-NS-L10] Open generation artifacts relative to the verified `gen_dir` descriptor!
+        // SAFETY: `gen_dir.dir_file` is a verified open directory fd and `c_name` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                gen_dir.dir_file.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return GenVerifyOutcome::NotFound(anyhow!(err).context(format!(
+                    "generation {label} missing at {}",
+                    display_path.display()
+                )));
+            }
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return GenVerifyOutcome::Fatal(anyhow!(
+                    "refusing to read symlinked generation {label}: {}",
+                    display_path.display()
+                ));
+            }
+            return GenVerifyOutcome::Fatal(anyhow!(err).context(format!(
+                "failed to openat generation {label} at {}",
+                display_path.display()
+            )));
+        }
+        // SAFETY: `fd` was just returned by `libc::openat` and is exclusively owned here.
+        unsafe { fs::File::from_raw_fd(fd) }
+    };
+
+    #[cfg(not(unix))]
+    let file = {
+        let lmeta = match fs::symlink_metadata(&display_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return GenVerifyOutcome::NotFound(anyhow!(err).context(format!(
+                    "generation {label} missing at {}",
+                    display_path.display()
+                )));
+            }
+            Err(err) => {
+                return GenVerifyOutcome::Fatal(anyhow!(err).context(format!(
+                    "failed to stat generation {label} at {}",
+                    display_path.display()
+                )));
+            }
+        };
+        if lmeta.file_type().is_symlink() {
+            return GenVerifyOutcome::Fatal(anyhow!(
+                "refusing to read symlinked generation {label}: {}",
+                display_path.display()
+            ));
+        }
+        if !lmeta.file_type().is_file() {
+            return GenVerifyOutcome::Fatal(anyhow!(
+                "generation {label} is not a regular file: {}",
+                display_path.display()
+            ));
+        }
+        match fs::File::open(&display_path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return GenVerifyOutcome::NotFound(anyhow!(err).context(format!(
+                    "generation {label} missing at {}",
+                    display_path.display()
+                )));
+            }
+            Err(err) => {
+                return GenVerifyOutcome::Fatal(anyhow!(err).context(format!(
+                    "failed to open generation {label} at {}",
+                    display_path.display()
+                )));
+            }
+        }
+    };
+
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => {
+            return GenVerifyOutcome::Fatal(anyhow!(err).context(format!(
+                "failed to fstat generation {label} at {}",
+                display_path.display()
+            )));
+        }
+    };
+    if !meta.is_file() {
+        return GenVerifyOutcome::Fatal(anyhow!(
+            "generation {label} is not a regular file: {}",
+            display_path.display()
+        ));
+    }
+    #[cfg(unix)]
+    if require_private_key_perms {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: `geteuid()` has no preconditions and always succeeds.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return GenVerifyOutcome::Fatal(anyhow!(
+                "generation {label} at {} is owned by uid {} (expected euid {euid})",
+                display_path.display(),
+                meta.uid()
+            ));
+        }
+        let mode = meta.mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return GenVerifyOutcome::Fatal(anyhow!(
+                "generation {label} at {} has overly permissive mode {:04o} (expected no group or world access)",
+                display_path.display(),
+                mode
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = require_private_key_perms;
+
+    if meta.len() > max_bytes as u64 {
+        return GenVerifyOutcome::Fatal(anyhow!(
+            "generation {label} at {} exceeds maximum allowed size ({} > {max_bytes} bytes)",
+            display_path.display(),
+            meta.len()
+        ));
+    }
+    GenVerifyOutcome::Ok((file, meta.len() as usize, expected))
+}
+
+fn stream_verify_gen_file_sha384(
+    gen_dir: &VerifiedGenDir,
+    file_name: &str,
+    expected_hex: &str,
+    max_bytes: usize,
+    require_private_key_perms: bool,
+    label: &str,
+) -> GenVerifyOutcome {
+    let display_path = gen_dir.dir_path.join(file_name);
+    let (mut file, _, expected) = match open_gen_file_verified(
+        gen_dir,
+        file_name,
+        expected_hex,
+        max_bytes,
+        require_private_key_perms,
+        label,
+    ) {
+        GenVerifyOutcome::Ok(v) => v,
+        GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
+        GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
+    };
+
+    let mut hasher = Sha384::new();
+    let mut total: usize = 0;
+    let mut buf = Zeroizing::new([0u8; 65_536]);
+    loop {
+        match file.read(&mut buf[..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n);
+                if total > max_bytes {
+                    return GenVerifyOutcome::Fatal(anyhow!(
+                        "generation {label} at {} exceeds maximum allowed size ({max_bytes} bytes)",
+                        display_path.display()
+                    ));
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return GenVerifyOutcome::Fatal(anyhow!(err).context(format!(
+                    "failed to read generation {label} at {}",
+                    display_path.display()
+                )));
+            }
+        }
+    }
+
+    let digest = hasher.finalize();
+    let mut actual = [0u8; 48];
+    actual.copy_from_slice(&digest);
+    if !bool::from(actual.ct_eq(&expected)) {
+        return GenVerifyOutcome::Fatal(anyhow!(
+            "generation {label} SHA-384 mismatch at {} (computed {} != manifest {})",
+            display_path.display(),
+            hex::encode(actual),
+            expected_hex
+        ));
+    }
+    GenVerifyOutcome::Ok(())
+}
+
+/// [R8-NS-M3 + R11-NS-L10] Opens a generation file via `openat(gen_dir_fd, file_name, O_NOFOLLOW)`,
+/// validates regular-file / size / key metadata, reads its exact bytes AND verifies its SHA-384
+/// digest from that SAME open descriptor.
+fn read_and_verify_gen_file_bytes(
+    gen_dir: &VerifiedGenDir,
+    file_name: &str,
+    expected_hex: &str,
+    max_bytes: usize,
+    label: &str,
+) -> GenVerifyOutcome<Vec<u8>> {
+    let display_path = gen_dir.dir_path.join(file_name);
+    let (mut file, file_len, expected) = match open_gen_file_verified(
+        gen_dir,
+        file_name,
+        expected_hex,
+        max_bytes,
+        false,
+        label,
+    ) {
+        GenVerifyOutcome::Ok(v) => v,
+        GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
+        GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
+    };
+
+    let mut hasher = Sha384::new();
+    let mut out = Vec::with_capacity(file_len.min(max_bytes).min(1 << 20));
+    let mut buf = [0u8; 65_536];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let new_total = out.len().saturating_add(n);
+                if new_total > max_bytes {
+                    return GenVerifyOutcome::Fatal(anyhow!(
+                        "generation {label} at {} exceeds maximum allowed size ({max_bytes} bytes)",
+                        display_path.display()
+                    ));
+                }
+                hasher.update(&buf[..n]);
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return GenVerifyOutcome::Fatal(anyhow!(err).context(format!(
+                    "failed to read generation {label} at {}",
+                    display_path.display()
+                )));
+            }
+        }
+    }
+
+    let digest = hasher.finalize();
+    let mut actual = [0u8; 48];
+    actual.copy_from_slice(&digest);
+    if !bool::from(actual.ct_eq(&expected)) {
+        return GenVerifyOutcome::Fatal(anyhow!(
+            "generation {label} SHA-384 mismatch at {} (computed {} != manifest {})",
+            display_path.display(),
+            hex::encode(actual),
+            expected_hex
+        ));
+    }
+    GenVerifyOutcome::Ok(out)
+}
+
+/// [R8-NS-M3 + R11-NS-L10] Zeroizing variant of [`read_and_verify_gen_file_bytes`] for private
+/// `audit.key` material, opened via `openat(gen_dir_fd, ...)` and enforcing `uid == euid` and
+/// `mode & 0o077 == 0` on the open descriptor.
+fn read_and_verify_gen_key_bytes(
+    gen_dir: &VerifiedGenDir,
+    file_name: &str,
+    expected_hex: &str,
+    max_bytes: usize,
+    label: &str,
+) -> GenVerifyOutcome<Zeroizing<Vec<u8>>> {
+    let display_path = gen_dir.dir_path.join(file_name);
+    let (mut file, file_len, expected) = match open_gen_file_verified(
+        gen_dir,
+        file_name,
+        expected_hex,
+        max_bytes,
+        true,
+        label,
+    ) {
+        GenVerifyOutcome::Ok(v) => v,
+        GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
+        GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
+    };
+
+    let mut hasher = Sha384::new();
+    let mut out = Zeroizing::new(Vec::with_capacity(file_len.min(max_bytes)));
+    let mut buf = Zeroizing::new([0u8; 1024]);
+    loop {
+        match file.read(&mut buf[..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                let new_total = out.len().saturating_add(n);
+                if new_total > max_bytes {
+                    return GenVerifyOutcome::Fatal(anyhow!(
+                        "generation {label} at {} exceeds maximum allowed size ({max_bytes} bytes)",
+                        display_path.display()
+                    ));
+                }
+                hasher.update(&buf[..n]);
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return GenVerifyOutcome::Fatal(anyhow!(err).context(format!(
+                    "failed to read generation {label} at {}",
+                    display_path.display()
+                )));
+            }
+        }
+    }
+
+    let digest = hasher.finalize();
+    let mut actual = [0u8; 48];
+    actual.copy_from_slice(&digest);
+    if !bool::from(actual.ct_eq(&expected)) {
+        return GenVerifyOutcome::Fatal(anyhow!(
+            "generation {label} SHA-384 mismatch at {} (computed {} != manifest {})",
+            display_path.display(),
+            hex::encode(actual),
+            expected_hex
+        ));
+    }
+    GenVerifyOutcome::Ok(out)
+}
+
+/// [R11-NS-M8] Durable standalone audit rotation transaction marker written to `.{enc_name}.tx.json`
+/// under exclusive `.{enc_name}.lock` BEFORE rotating `(enc_path, key_path)` and removed ONLY AFTER
+/// both destinations and their parent directories are durably synced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandaloneAuditTxMarker {
+    version: u32,
+    enc_path: String,
+    key_path: String,
+    enc_sha256: String,
+    key_sha256: String,
+    had_prev_enc: bool,
+    had_prev_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_dir_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_enc_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_key_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev_enc_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev_key_sha256: Option<String>,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+struct StandaloneTxContext<'a> {
+    tx_path: &'a Path,
+    enc_idx: usize,
+    key_idx: usize,
+}
+
+fn sha256_bytes_raw(bytes: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    hex::encode(sha256_bytes_raw(bytes))
+}
+
+fn decode_sha256_hex(hex_str: &str) -> Result<[u8; 32]> {
+    if hex_str.len() != 64 {
+        bail!("expected 64 hex chars for SHA-256 digest, got {}", hex_str.len());
+    }
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(hex_str, &mut out).context("invalid SHA-256 hex digest")?;
+    Ok(out)
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn sha256_regular_file_nofollow(path: &Path, max_bytes: usize, label: &str) -> Result<[u8; 32]> {
+    let lmeta = fs::symlink_metadata(path)
+        .with_context(|| format!("failed to stat {label} at {}", path.display()))?;
+    if lmeta.file_type().is_symlink() {
+        bail!("refusing to hash symlinked {label}: {}", path.display());
+    }
+    if !lmeta.file_type().is_file() {
+        bail!("{label} is not a regular file: {}", path.display());
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("failed to open {label} at {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed to fstat {label} at {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("{label} is not a regular file: {}", path.display());
+    }
+    if meta.len() > max_bytes as u64 {
+        bail!(
+            "{label} at {} exceeds maximum allowed size ({} > {max_bytes} bytes)",
+            path.display(),
+            meta.len()
+        );
+    }
+    let mut hasher = Sha256::new();
+    let mut total: usize = 0;
+    let mut buf = Zeroizing::new([0u8; 65_536]);
+    loop {
+        match file.read(&mut buf[..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n);
+                if total > max_bytes {
+                    bail!(
+                        "{label} at {} exceeds maximum allowed size ({max_bytes} bytes)",
+                        path.display()
+                    );
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to read {label} at {}", path.display()));
+            }
+        }
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(out)
+}
+
+fn read_and_validate_standalone_tx_marker(
+    tx_path: &Path,
+) -> Result<Option<StandaloneAuditTxMarker>> {
+    let lmeta = match fs::symlink_metadata(tx_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to stat standalone audit transaction marker {}",
+                    tx_path.display()
+                )
+            });
+        }
+    };
+    if lmeta.file_type().is_symlink() {
+        bail!(
+            "refusing to read symlinked standalone audit transaction marker: {}",
+            tx_path.display()
+        );
+    }
+    if !lmeta.file_type().is_file() {
+        bail!(
+            "standalone audit transaction marker is not a regular file: {}",
+            tx_path.display()
+        );
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = opts.open(tx_path).with_context(|| {
+        format!(
+            "failed to open standalone audit transaction marker {}",
+            tx_path.display()
+        )
+    })?;
+    let meta = file.metadata().with_context(|| {
+        format!(
+            "failed to fstat standalone audit transaction marker {}",
+            tx_path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        bail!(
+            "standalone audit transaction marker is not a regular file: {}",
+            tx_path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: `geteuid()` has no preconditions and always succeeds.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            bail!(
+                "standalone audit transaction marker {} is owned by uid {} (expected euid {euid})",
+                tx_path.display(),
+                meta.uid()
+            );
+        }
+        let mode = meta.mode() & 0o777;
+        if (mode & 0o022) != 0 {
+            bail!(
+                "standalone audit transaction marker {} has group/world-writable mode {:04o}",
+                tx_path.display(),
+                mode
+            );
+        }
+    }
+    if meta.len() > MAX_STANDALONE_AUDIT_TX_BYTES as u64 {
+        bail!(
+            "standalone audit transaction marker {} exceeds maximum size ({MAX_STANDALONE_AUDIT_TX_BYTES} bytes)",
+            tx_path.display()
+        );
+    }
+
+    let mut limited = file.take((MAX_STANDALONE_AUDIT_TX_BYTES as u64).saturating_add(1));
+    let mut raw = Vec::new();
+    limited.read_to_end(&mut raw).with_context(|| {
+        format!(
+            "failed to read standalone audit transaction marker {}",
+            tx_path.display()
+        )
+    })?;
+    if raw.len() > MAX_STANDALONE_AUDIT_TX_BYTES {
+        bail!(
+            "standalone audit transaction marker {} exceeds maximum size ({MAX_STANDALONE_AUDIT_TX_BYTES} bytes)",
+            tx_path.display()
+        );
+    }
+
+    let marker: StandaloneAuditTxMarker = serde_json::from_slice(&raw).with_context(|| {
+        format!(
+            "failed to parse standalone audit transaction marker JSON at {}",
+            tx_path.display()
+        )
+    })?;
+    if marker.version != STANDALONE_AUDIT_TX_VERSION {
+        bail!(
+            "unsupported standalone audit transaction marker version {} at {} (expected {STANDALONE_AUDIT_TX_VERSION})",
+            marker.version,
+            tx_path.display()
+        );
+    }
+    decode_sha256_hex(&marker.enc_sha256)
+        .with_context(|| format!("invalid enc_sha256 in {}", tx_path.display()))?;
+    decode_sha256_hex(&marker.key_sha256)
+        .with_context(|| format!("invalid key_sha256 in {}", tx_path.display()))?;
+    if let Some(ref h) = marker.prev_enc_sha256 {
+        decode_sha256_hex(h)
+            .with_context(|| format!("invalid prev_enc_sha256 in {}", tx_path.display()))?;
+    }
+    if let Some(ref h) = marker.prev_key_sha256 {
+        decode_sha256_hex(h)
+            .with_context(|| format!("invalid prev_key_sha256 in {}", tx_path.display()))?;
+    }
+    if let Some(ref bdir) = marker.backup_dir_name
+        && !is_valid_backup_dir_name(bdir)
+    {
+        bail!(
+            "invalid backup_dir_name {:?} in standalone audit transaction marker {}",
+            bdir,
+            tx_path.display()
+        );
+    }
+    if let Some(ref bfile) = marker.backup_enc_file
+        && !is_safe_single_filename(bfile)
+    {
+        bail!(
+            "invalid backup_enc_file {:?} in standalone audit transaction marker {}",
+            bfile,
+            tx_path.display()
+        );
+    }
+    if let Some(ref bfile) = marker.backup_key_file
+        && !is_safe_single_filename(bfile)
+    {
+        bail!(
+            "invalid backup_key_file {:?} in standalone audit transaction marker {}",
+            bfile,
+            tx_path.display()
+        );
+    }
+
+    Ok(Some(marker))
+}
+
+#[cfg(unix)]
+fn verify_private_backup_dir_for_recovery(backup_dir: &Path) -> Result<()> {
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let c_dir = CString::new(backup_dir.as_os_str().as_bytes()).map_err(|_| {
+        anyhow!(
+            "backup directory path contains NUL byte: {}",
+            backup_dir.display()
+        )
+    })?;
+    // SAFETY: `c_dir` is a valid NUL-terminated path.
+    let fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        return Err(err).with_context(|| {
+            format!(
+                "failed to open standalone backup directory {} for crash recovery",
+                backup_dir.display()
+            )
+        });
+    }
+    // SAFETY: `fd` was just returned by `libc::open` and is exclusively owned here.
+    let dir_file = unsafe { fs::File::from_raw_fd(fd) };
+    let meta = dir_file.metadata().with_context(|| {
+        format!(
+            "failed to fstat standalone backup directory {}",
+            backup_dir.display()
+        )
+    })?;
+    if !meta.file_type().is_dir() {
+        bail!(
+            "standalone backup path is not a directory: {}",
+            backup_dir.display()
+        );
+    }
+    // SAFETY: `geteuid()` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        bail!(
+            "standalone backup directory {} is owned by uid {} (expected euid {euid})",
+            backup_dir.display(),
+            meta.uid()
+        );
+    }
+    let mode = meta.mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        bail!(
+            "standalone backup directory {} has overly permissive mode {:04o} (expected 0o700)",
+            backup_dir.display(),
+            mode
+        );
+    }
+    Ok(())
+}
+
+/// [R11-NS-M8] Recovers any stale `.{enc_name}.tx.json` left behind by a crashed standalone audit
+/// rotation while the caller holds exclusive `.{enc_name}.lock`:
+/// - If BOTH `enc_path` and `key_path` already match the marker's committed SHA-256 digests,
+///   durably fsyncs parent directories, removes `.{enc_name}.tx.json`, and cleans up any validated
+///   private backup directory.
+/// - Otherwise restores the exact previous state from the validated private `0o700` backup
+///   directory (verifying backed-up SHA-256 digests before restoring) or removes partially created
+///   first-write files, fsyncs parent directories, and removes `.{enc_name}.tx.json` + backup dir.
+/// - Fails closed without removing `.{enc_name}.tx.json` or the backup directory if recovery cannot
+///   be safely completed.
+#[cfg(unix)]
+fn recover_stale_standalone_audit_tx(
+    tx_path: &Path,
+    backup_parent: &Path,
+    enc_path: &Path,
+    key_path: &Path,
+) -> Result<()> {
+    let Some(marker) = read_and_validate_standalone_tx_marker(tx_path).with_context(|| {
+        format!(
+            "interrupted standalone audit rotation detected at {} (unreadable/corrupt marker)",
+            tx_path.display()
+        )
+    })?
+    else {
+        return Ok(());
+    };
+
+    let enc_parent = match enc_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let key_parent = match key_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let tx_parent = match tx_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+
+    let expected_enc = decode_sha256_hex(&marker.enc_sha256)?;
+    let expected_key = decode_sha256_hex(&marker.key_sha256)?;
+
+    // Case A: Prior writer already installed BOTH destinations cleanly and crashed only before
+    // unlinking the transaction marker / backup directory.
+    let already_committed = sha256_regular_file_nofollow(
+        enc_path,
+        MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES,
+        "encrypted audit archive",
+    )
+    .ok()
+    .is_some_and(|d| bool::from(d.ct_eq(&expected_enc)))
+        && sha256_regular_file_nofollow(key_path, MAX_AUDIT_KEY_FILE_BYTES, "audit archive key")
+            .ok()
+            .is_some_and(|d| bool::from(d.ct_eq(&expected_key)));
+
+    if already_committed {
+        sync_directory(enc_parent, "encrypted audit archive parent (tx recovery)")?;
+        if !dirs_match_platform(enc_parent, key_parent) {
+            sync_directory(key_parent, "audit archive key parent (tx recovery)")?;
+        }
+        fs::remove_file(tx_path).with_context(|| {
+            format!(
+                "failed to remove committed standalone audit transaction marker {}",
+                tx_path.display()
+            )
+        })?;
+        sync_directory(tx_parent, "standalone audit transaction marker parent")?;
+        if let Some(ref bdir_name) = marker.backup_dir_name {
+            let bdir = backup_parent.join(bdir_name);
+            if verify_private_backup_dir_for_recovery(&bdir).is_ok() {
+                for maybe_name in [&marker.backup_enc_file, &marker.backup_key_file] {
+                    if let Some(fname) = maybe_name {
+                        let _ = fs::remove_file(bdir.join(fname));
+                    }
+                }
+                let _ = fs::remove_dir(&bdir);
+                let _ = sync_directory(backup_parent, "output directory (tx backup cleanup)");
+            }
+        }
+        return Ok(());
+    }
+
+    // Case B: Prior rotation was interrupted mid-flight -> verify target pair matches the marker
+    // and roll back cleanly from the private backup directory before allowing new writes.
+    if !paths_refer_to_same_target(Path::new(&marker.enc_path), enc_path)?
+        || !paths_refer_to_same_target(Path::new(&marker.key_path), key_path)?
+    {
+        bail!(
+            "interrupted standalone audit rotation detected at {} for different targets \
+             ({}, {}); refusing to overwrite unrecovered transaction for ({}, {})",
+            tx_path.display(),
+            marker.enc_path,
+            marker.key_path,
+            enc_path.display(),
+            key_path.display()
+        );
+    }
+
+    let mut backup_dir_to_clean: Option<PathBuf> = None;
+    if marker.had_prev_enc || marker.had_prev_key {
+        let bdir_name = marker.backup_dir_name.as_deref().ok_or_else(|| {
+            anyhow!(
+                "interrupted standalone audit rotation at {} is missing backup_dir_name for previous pair",
+                tx_path.display()
+            )
+        })?;
+        let bdir = backup_parent.join(bdir_name);
+        verify_private_backup_dir_for_recovery(&bdir).with_context(|| {
+            format!(
+                "cannot recover interrupted standalone audit rotation from {} (preserving marker)",
+                tx_path.display()
+            )
+        })?;
+
+        if marker.had_prev_enc {
+            let bfile_name = marker.backup_enc_file.as_deref().ok_or_else(|| {
+                anyhow!(
+                    "interrupted standalone audit rotation at {} missing backup_enc_file",
+                    tx_path.display()
+                )
+            })?;
+            let bfile = bdir.join(bfile_name);
+            if let Some(ref prev_hex) = marker.prev_enc_sha256 {
+                let expected_prev = decode_sha256_hex(prev_hex)?;
+                let actual_prev = sha256_regular_file_nofollow(
+                    &bfile,
+                    MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES,
+                    "backup encrypted audit archive",
+                )?;
+                if !bool::from(actual_prev.ct_eq(&expected_prev)) {
+                    bail!(
+                        "backup encrypted audit archive at {} failed SHA-256 verification during crash recovery",
+                        bfile.display()
+                    );
+                }
+            }
+            restore_from_backup(&bfile, enc_path, "encrypted audit archive")?;
+        } else {
+            match fs::remove_file(enc_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "failed to remove partial encrypted audit archive {} during crash recovery",
+                            enc_path.display()
+                        )
+                    });
+                }
+            }
+        }
+
+        if marker.had_prev_key {
+            let bfile_name = marker.backup_key_file.as_deref().ok_or_else(|| {
+                anyhow!(
+                    "interrupted standalone audit rotation at {} missing backup_key_file",
+                    tx_path.display()
+                )
+            })?;
+            let bfile = bdir.join(bfile_name);
+            if let Some(ref prev_hex) = marker.prev_key_sha256 {
+                let expected_prev = decode_sha256_hex(prev_hex)?;
+                let actual_prev = sha256_regular_file_nofollow(
+                    &bfile,
+                    MAX_AUDIT_KEY_FILE_BYTES,
+                    "backup audit archive key",
+                )?;
+                if !bool::from(actual_prev.ct_eq(&expected_prev)) {
+                    bail!(
+                        "backup audit archive key at {} failed SHA-256 verification during crash recovery",
+                        bfile.display()
+                    );
+                }
+            }
+            restore_from_backup(&bfile, key_path, "audit archive key")?;
+        } else {
+            match fs::remove_file(key_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "failed to remove partial audit archive key {} during crash recovery",
+                            key_path.display()
+                        )
+                    });
+                }
+            }
+        }
+        backup_dir_to_clean = Some(bdir);
+    } else {
+        for (path, label) in [
+            (enc_path, "encrypted audit archive"),
+            (key_path, "audit archive key"),
+        ] {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "failed to remove partial {label} {} during crash recovery",
+                            path.display()
+                        )
+                    });
+                }
+            }
+        }
+    }
+
+    sync_directory(enc_parent, "encrypted audit archive parent (tx rollback recovery)")?;
+    if !dirs_match_platform(enc_parent, key_parent) {
+        sync_directory(key_parent, "audit archive key parent (tx rollback recovery)")?;
+    }
+    fs::remove_file(tx_path).with_context(|| {
+        format!(
+            "failed to remove recovered standalone audit transaction marker {}",
+            tx_path.display()
+        )
+    })?;
+    sync_directory(tx_parent, "standalone audit transaction marker parent")?;
+
+    if let Some(bdir) = backup_dir_to_clean {
+        for maybe_name in [&marker.backup_enc_file, &marker.backup_key_file] {
+            if let Some(fname) = maybe_name {
+                let _ = fs::remove_file(bdir.join(fname));
+            }
+        }
+        let _ = fs::remove_dir(&bdir);
+        let _ = sync_directory(backup_parent, "output directory (tx recovery backup cleanup)");
+    }
+
+    Ok(())
+}
+
+fn read_direct_bundle_files(
+    summary_path: &Path,
+    enc_path: &Path,
+    key_path: &Path,
+    #[cfg(test)] after_summary_hook: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)] mut after_enc_hook: Option<Box<dyn FnOnce()>>,
+) -> Result<LockedGenerationBundle> {
+    let summary_bytes =
+        read_bounded_regular_file_nofollow(summary_path, MAX_GEN_SUMMARY_FILE_BYTES)
+            .with_context(|| format!("failed to read summary receipt {}", summary_path.display()))?;
+    #[cfg(test)]
+    if let Some(hook) = after_summary_hook {
+        hook();
+    }
+
+    // [R10-NS-M8 + R11-NS-M8] Acquire a shared lock on the standalone audit writer's
+    // `.{enc_name}.lock` sidecar (when present) across inspecting `.{enc_name}.tx.json` and
+    // reading BOTH `enc_path` and `key_path`, and recheck after an unlocked read in case either
+    // sidecar appeared mid-read during a first standalone `write_encrypted_audit_files` rotation.
+    for attempt in 0..3usize {
+        let audit_lock_path = standalone_audit_lock_path(enc_path).ok();
+        let audit_tx_path = standalone_audit_tx_path(enc_path).ok();
+        let use_audit_lock = audit_lock_path.as_ref().is_some_and(|lp| {
+            !paths_refer_to_same_target(enc_path, lp).unwrap_or(false)
+                && !paths_refer_to_same_target(key_path, lp).unwrap_or(false)
+        });
+        let use_audit_tx = audit_tx_path.as_ref().is_some_and(|tp| {
+            !paths_refer_to_same_target(enc_path, tp).unwrap_or(false)
+                && !paths_refer_to_same_target(key_path, tp).unwrap_or(false)
+        });
+        let audit_shared_lock = if use_audit_lock
+            && let Some(ref lp) = audit_lock_path
+        {
+            acquire_bundle_flock_shared(lp, false)?
+        } else {
+            None
+        };
+        let had_audit_lock = audit_shared_lock.is_some();
+
+        let tx_marker_res = if use_audit_tx
+            && let Some(ref tp) = audit_tx_path
+        {
+            read_and_validate_standalone_tx_marker(tp).with_context(|| {
+                format!(
+                    "interrupted standalone audit rotation detected via {}",
+                    tp.display()
+                )
+            })
+        } else {
+            Ok(None)
+        };
+
+        let pair_res: Result<(Vec<u8>, Zeroizing<Vec<u8>>)> = match tx_marker_res {
+            Err(err) => Err(err),
+            Ok(tx_marker_opt) => {
+                let enc_res =
+                    read_bounded_regular_file_nofollow(enc_path, MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES)
+                        .with_context(|| {
+                            format!(
+                                "failed to read encrypted audit archive {}",
+                                enc_path.display()
+                            )
+                        });
+                #[cfg(test)]
+                if let Some(hook) = after_enc_hook.take() {
+                    hook();
+                }
+                match (tx_marker_opt, enc_res) {
+                    (Some(marker), Ok(enc_bytes)) => match read_private_key_bytes(key_path) {
+                        Ok(key_bytes) => {
+                            let expected_enc = decode_sha256_hex(&marker.enc_sha256)?;
+                            let expected_key = decode_sha256_hex(&marker.key_sha256)?;
+                            let actual_enc = sha256_bytes_raw(&enc_bytes);
+                            let actual_key = sha256_bytes_raw(key_bytes.as_slice());
+                            if bool::from(actual_enc.ct_eq(&expected_enc))
+                                && bool::from(actual_key.ct_eq(&expected_key))
+                            {
+                                Ok((enc_bytes, key_bytes))
+                            } else {
+                                Err(anyhow!(
+                                    "interrupted standalone audit rotation detected via {}: \
+                                     ciphertext/key pair at ({}, {}) does not match committed \
+                                     transaction digests (refusing to read potentially mismatched pair)",
+                                    audit_tx_path
+                                        .as_deref()
+                                        .unwrap_or_else(|| Path::new(".tx.json"))
+                                        .display(),
+                                    enc_path.display(),
+                                    key_path.display()
+                                ))
+                            }
+                        }
+                        Err(key_err) => Err(key_err).with_context(|| {
+                            format!(
+                                "interrupted standalone audit rotation detected via {} while reading {}",
+                                audit_tx_path
+                                    .as_deref()
+                                    .unwrap_or_else(|| Path::new(".tx.json"))
+                                    .display(),
+                                key_path.display()
+                            )
+                        }),
+                    },
+                    (Some(_), Err(enc_err)) => Err(enc_err).with_context(|| {
+                        format!(
+                            "interrupted standalone audit rotation detected via {} while reading {}",
+                            audit_tx_path
+                                .as_deref()
+                                .unwrap_or_else(|| Path::new(".tx.json"))
+                                .display(),
+                            enc_path.display()
+                        )
+                    }),
+                    (None, Ok(enc_bytes)) => {
+                        read_private_key_bytes(key_path).map(|key_bytes| (enc_bytes, key_bytes))
+                    }
+                    (None, Err(err)) => Err(err),
+                }
+            }
+        };
+        drop(audit_shared_lock);
+
+        if use_audit_lock && !had_audit_lock && attempt < 2 {
+            let recheck_lock_path = standalone_audit_lock_path(enc_path).ok();
+            let recheck_tx_path = standalone_audit_tx_path(enc_path).ok();
+            if audit_lock_path.as_deref().is_some_and(sidecar_appeared)
+                || recheck_lock_path.as_deref().is_some_and(sidecar_appeared)
+                || audit_tx_path.as_deref().is_some_and(sidecar_appeared)
+                || recheck_tx_path.as_deref().is_some_and(sidecar_appeared)
+            {
+                continue;
+            }
+        }
+
+        let (enc_bytes, key_bytes) = pair_res?;
+        return Ok(LockedGenerationBundle {
+            summary_path: summary_path.to_path_buf(),
+            enc_path: enc_path.to_path_buf(),
+            key_path: key_path.to_path_buf(),
+            summary_bytes,
+            enc_bytes,
+            key_bytes,
+        });
+    }
+
+    bail!(
+        "standalone audit lock state for {} raced too many times while reading direct bundle",
+        enc_path.display()
+    )
+}
+
+fn read_direct_summary_receipt(
+    summary_path: &Path,
+    #[cfg(test)] after_read_hook: Option<Box<dyn FnOnce()>>,
+) -> Result<(PathBuf, Vec<u8>)> {
+    let res = read_bounded_regular_file_nofollow(summary_path, MAX_GEN_SUMMARY_FILE_BYTES)
+        .with_context(|| format!("failed to read summary receipt {}", summary_path.display()))
+        .map(|summary_bytes| (summary_path.to_path_buf(), summary_bytes));
+    #[cfg(test)]
+    if let Some(hook) = after_read_hook {
+        hook();
+    }
+    res
+}
+
+fn sidecar_appeared(path: &Path) -> bool {
+    !matches!(fs::symlink_metadata(path), Err(err) if err.kind() == io::ErrorKind::NotFound)
+}
+
+fn manifest_matches_requested_bundle(
+    manifest: &BundleGenerationManifest,
+    summary_path: &Path,
+    enc_path: &Path,
+    key_path: &Path,
+) -> Result<bool> {
+    let (sum_dir, sum_name) = split_canonical_parent_and_name(summary_path)?;
+    let (enc_dir, enc_name) = split_canonical_parent_and_name(enc_path)?;
+    let (key_dir, key_name) = split_canonical_parent_and_name(key_path)?;
+
+    if !dirs_match_platform(&sum_dir, &enc_dir) || !dirs_match_platform(&sum_dir, &key_dir) {
+        return Ok(false);
+    }
+
+    let Some(expected_sum) = manifest.summary_file_name.as_deref() else {
+        return Ok(false);
+    };
+    if !sum_name
+        .as_deref()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| names_match_in_dir(&sum_dir, n, expected_sum))
+    {
+        return Ok(false);
+    }
+    if let Some(expected_enc) = manifest.enc_file_name.as_deref()
+        && !enc_name
+            .as_deref()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| names_match_in_dir(&enc_dir, n, expected_enc))
+    {
+        return Ok(false);
+    }
+    if let Some(expected_key) = manifest.key_file_name.as_deref()
+        && !key_name
+            .as_deref()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| names_match_in_dir(&key_dir, n, expected_key))
+    {
+        return Ok(false);
+    }
+
+    Ok(true)
+}
+
+fn manifest_matches_requested_summary(
+    manifest: &BundleGenerationManifest,
+    summary_path: &Path,
+) -> Result<bool> {
+    let (sum_dir, sum_name) = split_canonical_parent_and_name(summary_path)?;
+    let Some(expected_sum) = manifest.summary_file_name.as_deref() else {
+        return Ok(false);
+    };
+    if !sum_name
+        .as_deref()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| names_match_in_dir(&sum_dir, n, expected_sum))
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn read_verified_generation_bundle_inner(
+    summary_path: &Path,
+    enc_path: &Path,
+    key_path: &Path,
+    #[cfg(test)] direct_after_summary_hook: Option<Box<dyn FnOnce()>>,
+) -> Result<LockedGenerationBundle> {
+    read_verified_generation_bundle_with_hooks(
+        summary_path,
+        enc_path,
+        key_path,
+        #[cfg(test)]
+        direct_after_summary_hook,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn read_verified_generation_bundle_with_hooks(
+    summary_path: &Path,
+    enc_path: &Path,
+    key_path: &Path,
+    #[cfg(test)] mut direct_after_summary_hook: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)] mut direct_after_enc_hook: Option<Box<dyn FnOnce()>>,
+) -> Result<LockedGenerationBundle> {
+    let summary_dir = match summary_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+
+    for race_attempt in 0..3usize {
+        let Ok((stem, manifest_path, lock_path)) = bundle_stem_and_sidecar_paths(summary_path)
+        else {
+            return read_direct_bundle_files(
+                summary_path,
+                enc_path,
+                key_path,
+                #[cfg(test)]
+                direct_after_summary_hook,
+                #[cfg(test)]
+                direct_after_enc_hook,
+            );
+        };
+
+        // [R8-NS-M3 + R10-NS-M10] If the sidecar bundle lock already exists (or a valid regular
+        // manifest file sits beside `summary_path`), acquire a shared lock BEFORE reading the
+        // manifest so any active publisher finishes first and no concurrent publisher can delete
+        // the resolved generation while we verify and read all three files.
+        let (shared_lock, attempted_lock_acquire) =
+            match acquire_bundle_flock_shared(&lock_path, false)? {
+                Some(lock) => (Some(lock), true),
+                None => match fs::symlink_metadata(&manifest_path) {
+                    Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
+                        (acquire_bundle_flock_shared(&lock_path, true)?, true)
+                    }
+                    _ => (None, false),
+                },
+            };
+
+        match fs::symlink_metadata(&manifest_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "refusing to read symlinked bundle generation manifest: {}",
+                        manifest_path.display()
+                    );
+                }
+                if !meta.file_type().is_file() {
+                    bail!(
+                        "bundle generation manifest is not a regular file: {}",
+                        manifest_path.display()
+                    );
+                }
+                // [R9-NS-M3] If the manifest appeared between our lock probe and stat, retry so
+                // we acquire the shared lock before reading the manifest and generation files.
+                if shared_lock.is_none() && !attempted_lock_acquire && race_attempt < 2 {
+                    continue;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // [R11-NS-M7] Release any held bundle summary lock BEFORE falling back to
+                // `read_direct_bundle_files` (which may acquire `.{enc_name}.lock`) so readers
+                // NEVER hold two sidecar locks simultaneously.
+                let had_shared_lock = shared_lock.is_some();
+                drop(shared_lock);
+                let direct_res = read_direct_bundle_files(
+                    summary_path,
+                    enc_path,
+                    key_path,
+                    #[cfg(test)]
+                    direct_after_summary_hook.take(),
+                    #[cfg(test)]
+                    direct_after_enc_hook.take(),
+                );
+                // [R9-NS-M3] After an unlocked direct read (whether `Ok` with potentially torn
+                // files or `Err`), recheck whether a first publisher created the lockfile or
+                // manifest concurrently; if either appeared, retry under shared lock.
+                if race_attempt < 2 {
+                    let (recheck_manifest, recheck_lock) =
+                        match bundle_stem_and_sidecar_paths(summary_path) {
+                            Ok((_, mp, lp)) => (mp, lp),
+                            Err(_) => (manifest_path.clone(), lock_path.clone()),
+                        };
+                    if sidecar_appeared(&manifest_path)
+                        || sidecar_appeared(&recheck_manifest)
+                        || (!had_shared_lock
+                            && (sidecar_appeared(&lock_path) || sidecar_appeared(&recheck_lock)))
+                    {
+                        continue;
+                    }
+                }
+                return direct_res;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to stat bundle generation manifest {}",
+                        manifest_path.display()
+                    )
+                });
+            }
+        }
+
+        let _shared_lock_guard = shared_lock;
+        for attempt in 0..3usize {
+            let raw =
+                read_bounded_regular_file_nofollow(&manifest_path, MAX_BUNDLE_GEN_MANIFEST_BYTES)
+                    .with_context(|| {
+                        format!(
+                            "failed to read bundle generation manifest {}",
+                            manifest_path.display()
+                        )
+                    })?;
+            let manifest: BundleGenerationManifest =
+                serde_json::from_slice(&raw).with_context(|| {
+                    format!(
+                        "failed to parse bundle generation manifest JSON at {}",
+                        manifest_path.display()
+                    )
+                })?;
+
+            if !manifest_matches_requested_bundle(&manifest, summary_path, enc_path, key_path)? {
+                drop(_shared_lock_guard);
+                return read_direct_bundle_files(
+                    summary_path,
+                    enc_path,
+                    key_path,
+                    #[cfg(test)]
+                    None,
+                    #[cfg(test)]
+                    direct_after_enc_hook.take(),
+                );
+            }
+
+            if manifest.version != BUNDLE_GEN_MANIFEST_VERSION {
+                bail!(
+                    "unsupported bundle generation manifest version {} at {} (expected {BUNDLE_GEN_MANIFEST_VERSION})",
+                    manifest.version,
+                    manifest_path.display()
+                );
+            }
+            if !is_valid_gen_dir_name(&manifest.generation_dir, &stem) {
+                bail!(
+                    "invalid generation_dir {:?} in bundle generation manifest {}",
+                    manifest.generation_dir,
+                    manifest_path.display()
+                );
+            }
+
+            let gen_dir = summary_dir.join(&manifest.generation_dir);
+            let gen_summary = gen_dir.join(GEN_SUMMARY_FILENAME);
+            let gen_enc = gen_dir.join(GEN_ENC_FILENAME);
+            let gen_key = gen_dir.join(GEN_KEY_FILENAME);
+
+            let read_result: GenVerifyOutcome<LockedGenerationBundle> = (|| {
+                let verified_gen_dir = match open_verified_gen_dir(&gen_dir) {
+                    GenVerifyOutcome::Ok(d) => d,
+                    GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
+                    GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
+                };
+                let summary_bytes = match read_and_verify_gen_file_bytes(
+                    &verified_gen_dir,
+                    GEN_SUMMARY_FILENAME,
+                    &manifest.summary_sha384,
+                    MAX_GEN_SUMMARY_FILE_BYTES,
+                    "summary receipt",
+                ) {
+                    GenVerifyOutcome::Ok(b) => b,
+                    GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
+                    GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
+                };
+                let enc_bytes = match read_and_verify_gen_file_bytes(
+                    &verified_gen_dir,
+                    GEN_ENC_FILENAME,
+                    &manifest.enc_sha384,
+                    MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES,
+                    "encrypted audit archive",
+                ) {
+                    GenVerifyOutcome::Ok(b) => b,
+                    GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
+                    GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
+                };
+                let key_bytes = match read_and_verify_gen_key_bytes(
+                    &verified_gen_dir,
+                    GEN_KEY_FILENAME,
+                    &manifest.key_sha384,
+                    MAX_AUDIT_KEY_FILE_BYTES,
+                    "audit archive key",
+                ) {
+                    GenVerifyOutcome::Ok(b) => b,
+                    GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
+                    GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
+                };
+                GenVerifyOutcome::Ok(LockedGenerationBundle {
+                    summary_path: gen_summary,
+                    enc_path: gen_enc,
+                    key_path: gen_key,
+                    summary_bytes,
+                    enc_bytes,
+                    key_bytes,
+                })
+            })();
+
+            match read_result {
+                GenVerifyOutcome::Ok(bundle) => return Ok(bundle),
+                GenVerifyOutcome::Fatal(err) => return Err(err),
+                GenVerifyOutcome::NotFound(err) => {
+                    if attempt < 2
+                        && let Ok(re_raw) = read_bounded_regular_file_nofollow(
+                            &manifest_path,
+                            MAX_BUNDLE_GEN_MANIFEST_BYTES,
+                        )
+                        && let Ok(re_manifest) =
+                            serde_json::from_slice::<BundleGenerationManifest>(&re_raw)
+                        && re_manifest.generation_dir != manifest.generation_dir
+                    {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        bail!(
+            "bundle generation manifest {} rotated too many times while reading generation",
+            manifest_path.display()
+        );
+    }
+
+    bail!(
+        "bundle sidecar state for {} raced too many times while acquiring shared lock",
+        summary_path.display()
+    )
+}
+
+/// [R9-NS-M4 + R10-NS-M6 + R10-NS-M10] Shared-locked, manifest-aware summary receipt reader that
+/// verifies ONLY the immutable generation summary receipt digest without requiring `audit.enc` or
+/// `audit.key`.
+fn read_verified_summary_receipt_inner(
+    summary_path: &Path,
+    #[cfg(test)] mut direct_after_read_hook: Option<Box<dyn FnOnce()>>,
+) -> Result<(PathBuf, Vec<u8>)> {
+    let summary_dir = match summary_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+
+    for race_attempt in 0..3usize {
+        let Ok((stem, manifest_path, lock_path)) = bundle_stem_and_sidecar_paths(summary_path)
+        else {
+            return read_direct_summary_receipt(
+                summary_path,
+                #[cfg(test)]
+                direct_after_read_hook,
+            );
+        };
+
+        let (shared_lock, attempted_lock_acquire) =
+            match acquire_bundle_flock_shared(&lock_path, false)? {
+                Some(lock) => (Some(lock), true),
+                None => match fs::symlink_metadata(&manifest_path) {
+                    Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
+                        (acquire_bundle_flock_shared(&lock_path, true)?, true)
+                    }
+                    _ => (None, false),
+                },
+            };
+
+        match fs::symlink_metadata(&manifest_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "refusing to read symlinked bundle generation manifest: {}",
+                        manifest_path.display()
+                    );
+                }
+                if !meta.file_type().is_file() {
+                    bail!(
+                        "bundle generation manifest is not a regular file: {}",
+                        manifest_path.display()
+                    );
+                }
+                if shared_lock.is_none() && !attempted_lock_acquire && race_attempt < 2 {
+                    continue;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let direct_res = read_direct_summary_receipt(
+                    summary_path,
+                    #[cfg(test)]
+                    direct_after_read_hook.take(),
+                );
+                if shared_lock.is_none() && race_attempt < 2 {
+                    let (recheck_manifest, recheck_lock) =
+                        match bundle_stem_and_sidecar_paths(summary_path) {
+                            Ok((_, mp, lp)) => (mp, lp),
+                            Err(_) => (manifest_path.clone(), lock_path.clone()),
+                        };
+                    if sidecar_appeared(&lock_path)
+                        || sidecar_appeared(&manifest_path)
+                        || sidecar_appeared(&recheck_lock)
+                        || sidecar_appeared(&recheck_manifest)
+                    {
+                        continue;
+                    }
+                }
+                return direct_res;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to stat bundle generation manifest {}",
+                        manifest_path.display()
+                    )
+                });
+            }
+        }
+
+        let _shared_lock_guard = shared_lock;
+        for attempt in 0..3usize {
+            let raw =
+                read_bounded_regular_file_nofollow(&manifest_path, MAX_BUNDLE_GEN_MANIFEST_BYTES)
+                    .with_context(|| {
+                        format!(
+                            "failed to read bundle generation manifest {}",
+                            manifest_path.display()
+                        )
+                    })?;
+            let manifest: BundleGenerationManifest =
+                serde_json::from_slice(&raw).with_context(|| {
+                    format!(
+                        "failed to parse bundle generation manifest JSON at {}",
+                        manifest_path.display()
+                    )
+                })?;
+
+            if !manifest_matches_requested_summary(&manifest, summary_path)? {
+                return read_direct_summary_receipt(
+                    summary_path,
+                    #[cfg(test)]
+                    None,
+                );
+            }
+
+            if manifest.version != BUNDLE_GEN_MANIFEST_VERSION {
+                bail!(
+                    "unsupported bundle generation manifest version {} at {} (expected {BUNDLE_GEN_MANIFEST_VERSION})",
+                    manifest.version,
+                    manifest_path.display()
+                );
+            }
+            if !is_valid_gen_dir_name(&manifest.generation_dir, &stem) {
+                bail!(
+                    "invalid generation_dir {:?} in bundle generation manifest {}",
+                    manifest.generation_dir,
+                    manifest_path.display()
+                );
+            }
+
+            let gen_dir = summary_dir.join(&manifest.generation_dir);
+            let gen_summary = gen_dir.join(GEN_SUMMARY_FILENAME);
+
+            let read_result: GenVerifyOutcome<(PathBuf, Vec<u8>)> = (|| {
+                let verified_gen_dir = match open_verified_gen_dir(&gen_dir) {
+                    GenVerifyOutcome::Ok(d) => d,
+                    GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
+                    GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
+                };
+                let summary_bytes = match read_and_verify_gen_file_bytes(
+                    &verified_gen_dir,
+                    GEN_SUMMARY_FILENAME,
+                    &manifest.summary_sha384,
+                    MAX_GEN_SUMMARY_FILE_BYTES,
+                    "summary receipt",
+                ) {
+                    GenVerifyOutcome::Ok(b) => b,
+                    GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
+                    GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
+                };
+                GenVerifyOutcome::Ok((gen_summary, summary_bytes))
+            })();
+
+            match read_result {
+                GenVerifyOutcome::Ok(pair) => return Ok(pair),
+                GenVerifyOutcome::Fatal(err) => return Err(err),
+                GenVerifyOutcome::NotFound(err) => {
+                    if attempt < 2
+                        && let Ok(re_raw) = read_bounded_regular_file_nofollow(
+                            &manifest_path,
+                            MAX_BUNDLE_GEN_MANIFEST_BYTES,
+                        )
+                        && let Ok(re_manifest) =
+                            serde_json::from_slice::<BundleGenerationManifest>(&re_raw)
+                        && re_manifest.generation_dir != manifest.generation_dir
+                    {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        bail!(
+            "bundle generation manifest {} rotated too many times while reading summary receipt",
+            manifest_path.display()
+        );
+    }
+
+    bail!(
+        "bundle sidecar state for {} raced too many times while acquiring shared lock",
+        summary_path.display()
+    )
+}
+
+fn resolve_generation_bundle_paths_inner(
+    summary_path: &Path,
+    enc_path: &Path,
+    key_path: &Path,
+) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let summary_dir = match summary_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+
+    for race_attempt in 0..3usize {
+        let Ok((stem, manifest_path, lock_path)) = bundle_stem_and_sidecar_paths(summary_path)
+        else {
+            return Ok((
+                summary_path.to_path_buf(),
+                enc_path.to_path_buf(),
+                key_path.to_path_buf(),
+            ));
+        };
+
+        let (shared_lock, attempted_lock_acquire) =
+            match acquire_bundle_flock_shared(&lock_path, false)? {
+                Some(lock) => (Some(lock), true),
+                None => match fs::symlink_metadata(&manifest_path) {
+                    Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
+                        (acquire_bundle_flock_shared(&lock_path, true)?, true)
+                    }
+                    _ => (None, false),
+                },
+            };
+
+        match fs::symlink_metadata(&manifest_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "refusing to read symlinked bundle generation manifest: {}",
+                        manifest_path.display()
+                    );
+                }
+                if !meta.file_type().is_file() {
+                    bail!(
+                        "bundle generation manifest is not a regular file: {}",
+                        manifest_path.display()
+                    );
+                }
+                if shared_lock.is_none() && !attempted_lock_acquire && race_attempt < 2 {
+                    continue;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok((
+                    summary_path.to_path_buf(),
+                    enc_path.to_path_buf(),
+                    key_path.to_path_buf(),
+                ));
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to stat bundle generation manifest {}",
+                        manifest_path.display()
+                    )
+                });
+            }
+        }
+
+        let _shared_lock_guard = shared_lock;
+        for attempt in 0..3usize {
+            let raw =
+                read_bounded_regular_file_nofollow(&manifest_path, MAX_BUNDLE_GEN_MANIFEST_BYTES)
+                    .with_context(|| {
+                        format!(
+                            "failed to read bundle generation manifest {}",
+                            manifest_path.display()
+                        )
+                    })?;
+            let manifest: BundleGenerationManifest =
+                serde_json::from_slice(&raw).with_context(|| {
+                    format!(
+                        "failed to parse bundle generation manifest JSON at {}",
+                        manifest_path.display()
+                    )
+                })?;
+
+            if !manifest_matches_requested_bundle(&manifest, summary_path, enc_path, key_path)? {
+                return Ok((
+                    summary_path.to_path_buf(),
+                    enc_path.to_path_buf(),
+                    key_path.to_path_buf(),
+                ));
+            }
+
+            if manifest.version != BUNDLE_GEN_MANIFEST_VERSION {
+                bail!(
+                    "unsupported bundle generation manifest version {} at {} (expected {BUNDLE_GEN_MANIFEST_VERSION})",
+                    manifest.version,
+                    manifest_path.display()
+                );
+            }
+            if !is_valid_gen_dir_name(&manifest.generation_dir, &stem) {
+                bail!(
+                    "invalid generation_dir {:?} in bundle generation manifest {}",
+                    manifest.generation_dir,
+                    manifest_path.display()
+                );
+            }
+
+            let gen_dir = summary_dir.join(&manifest.generation_dir);
+            let gen_summary = gen_dir.join(GEN_SUMMARY_FILENAME);
+            let gen_enc = gen_dir.join(GEN_ENC_FILENAME);
+            let gen_key = gen_dir.join(GEN_KEY_FILENAME);
+
+            let verify_result: GenVerifyOutcome = (|| {
+                let verified_gen_dir = match open_verified_gen_dir(&gen_dir) {
+                    GenVerifyOutcome::Ok(d) => d,
+                    GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
+                    GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
+                };
+                if let outcome @ (GenVerifyOutcome::NotFound(_) | GenVerifyOutcome::Fatal(_)) =
+                    stream_verify_gen_file_sha384(
+                        &verified_gen_dir,
+                        GEN_SUMMARY_FILENAME,
+                        &manifest.summary_sha384,
+                        MAX_GEN_SUMMARY_FILE_BYTES,
+                        false,
+                        "summary receipt",
+                    )
+                {
+                    return outcome;
+                }
+                if let outcome @ (GenVerifyOutcome::NotFound(_) | GenVerifyOutcome::Fatal(_)) =
+                    stream_verify_gen_file_sha384(
+                        &verified_gen_dir,
+                        GEN_ENC_FILENAME,
+                        &manifest.enc_sha384,
+                        MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES,
+                        false,
+                        "encrypted audit archive",
+                    )
+                {
+                    return outcome;
+                }
+                if let outcome @ (GenVerifyOutcome::NotFound(_) | GenVerifyOutcome::Fatal(_)) =
+                    stream_verify_gen_file_sha384(
+                        &verified_gen_dir,
+                        GEN_KEY_FILENAME,
+                        &manifest.key_sha384,
+                        MAX_AUDIT_KEY_FILE_BYTES,
+                        true,
+                        "audit archive key",
+                    )
+                {
+                    return outcome;
+                }
+                GenVerifyOutcome::Ok(())
+            })();
+
+            match verify_result {
+                GenVerifyOutcome::Ok(()) => return Ok((gen_summary, gen_enc, gen_key)),
+                GenVerifyOutcome::Fatal(err) => return Err(err),
+                GenVerifyOutcome::NotFound(err) => {
+                    // Retry ONLY if a concurrent writer atomically rotated the manifest to a newer
+                    // generation while we were reading the superseded generation directory.
+                    if attempt < 2
+                        && let Ok(re_raw) = read_bounded_regular_file_nofollow(
+                            &manifest_path,
+                            MAX_BUNDLE_GEN_MANIFEST_BYTES,
+                        )
+                        && let Ok(re_manifest) =
+                            serde_json::from_slice::<BundleGenerationManifest>(&re_raw)
+                        && re_manifest.generation_dir != manifest.generation_dir
+                    {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        bail!(
+            "bundle generation manifest {} rotated too many times while resolving generation",
+            manifest_path.display()
+        );
+    }
+
+    bail!(
+        "bundle sidecar state for {} raced too many times while acquiring shared lock",
+        summary_path.display()
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_summary_and_audit_bundle_atomic_inner(
+    out_dir: &Path,
+    summary_path: &Path,
+    enc_path: &Path,
+    key_path: &Path,
+    summary_json: &[u8],
+    encrypted_audit_bytes: &[u8],
+    audit_key_bytes: &[u8],
+    #[cfg(test)] fault: GenerationFault,
+) -> Result<()> {
+    #[cfg(not(unix))]
+    {
+        #[cfg(test)]
+        let _ = fault;
+        let _ = (
+            out_dir,
+            enc_path,
+            key_path,
+            summary_json,
+            encrypted_audit_bytes,
+            audit_key_bytes,
+        );
+        Err(unsupported_non_unix_private_write_err(
+            summary_path,
+            "persist atomic summary and audit bundle",
+        ))
+    }
+
+    #[cfg(unix)]
+    {
+    // [R9-NS-M10] Enforce the exact reader per-file byte limits BEFORE creating any directories,
+    // lockfiles, or staging artifacts so publication can NEVER retire a readable generation in
+    // favor of one the verified readers would reject as oversized.
+    if summary_json.len() > MAX_GEN_SUMMARY_FILE_BYTES {
+        bail!(
+            "summary receipt size ({} bytes) exceeds maximum allowed ({MAX_GEN_SUMMARY_FILE_BYTES} bytes)",
+            summary_json.len()
+        );
+    }
+    if encrypted_audit_bytes.len() > MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES {
+        bail!(
+            "encrypted audit archive size ({} bytes) exceeds maximum allowed ({MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES} bytes)",
+            encrypted_audit_bytes.len()
+        );
+    }
+    if audit_key_bytes.len() > MAX_AUDIT_KEY_FILE_BYTES {
+        bail!(
+            "audit archive key size ({} bytes) exceeds maximum allowed ({MAX_AUDIT_KEY_FILE_BYTES} bytes)",
+            audit_key_bytes.len()
+        );
+    }
+
+    // [R9-NS-L1] Require valid UTF-8 basenames for ALL three bundle paths BEFORE touching disk so
+    // `enc_file_name` / `key_file_name` can NEVER be stored as `None` wildcards in the manifest.
+    let summary_basename = summary_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            anyhow!(
+                "summary receipt path {} does not have a valid UTF-8 file name",
+                summary_path.display()
+            )
+        })?
+        .to_string();
+    let enc_basename = enc_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            anyhow!(
+                "encrypted audit archive path {} does not have a valid UTF-8 file name",
+                enc_path.display()
+            )
+        })?
+        .to_string();
+    let key_basename = key_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            anyhow!(
+                "audit archive key path {} does not have a valid UTF-8 file name",
+                key_path.display()
+            )
+        })?
+        .to_string();
+
+    let files: [(&Path, &[u8], &str); 3] = [
+        (enc_path, encrypted_audit_bytes, "encrypted audit archive"),
+        (key_path, audit_key_bytes, "audit archive key"),
+        (summary_path, summary_json, "summary receipt"),
+    ];
+    for i in 0..files.len() {
+        for j in (i + 1)..files.len() {
+            if paths_refer_to_same_target(files[i].0, files[j].0)? {
+                bail!(
+                    "{} path and {} path must be distinct: {} vs {}",
+                    files[i].2,
+                    files[j].2,
+                    files[i].0.display(),
+                    files[j].0.display()
+                );
+            }
+        }
+    }
+    for &(path, _, label) in &files {
+        validate_private_write_target(path, label)?;
+    }
+
+    // [R8-NS-M12 + R9-NS-M9] Require all three bundle paths to share the same parent directory by
+    // filesystem identity (or exact unresolved suffix) so the published generation manifest ALWAYS
+    // matches the requested bundle layout and split bundles are rejected even on case-sensitive
+    // macOS APFS volumes.
+    let (sum_parent, _) = split_canonical_parent_and_name(summary_path)?;
+    let (enc_parent, _) = split_canonical_parent_and_name(enc_path)?;
+    let (key_parent, _) = split_canonical_parent_and_name(key_path)?;
+    if !dirs_match_platform(&sum_parent, &enc_parent)
+        || !dirs_match_platform(&sum_parent, &key_parent)
+    {
+        bail!(
+            "atomic summary/audit bundle requires summary_path, enc_path, and key_path to share the same parent directory \
+             (summary parent={}, enc parent={}, key parent={})",
+            sum_parent.display(),
+            enc_parent.display(),
+            key_parent.display()
+        );
+    }
+
+    let (stem, manifest_path, lock_path) = bundle_stem_and_sidecar_paths(summary_path)?;
+    let enc_lock_path = standalone_audit_lock_path(enc_path)?;
+    let enc_tx_path = standalone_audit_tx_path(enc_path)?;
+
+    // [R9-NS-M7 + R11-NS-M7/M8] Reject any bundle destination colliding with ANY internal sidecar
+    // (generation manifest, generation lock, standalone ciphertext lock, or standalone tx marker)
+    // AND reject cross-purpose sidecar collisions BEFORE creating any directories or lockfiles.
+    for &(target_path, _, target_label) in &files {
+        for &(sidecar_path, sidecar_label) in &[
+            (manifest_path.as_path(), "bundle generation manifest"),
+            (lock_path.as_path(), "bundle generation lock"),
+            (enc_lock_path.as_path(), "standalone audit lock"),
+            (enc_tx_path.as_path(), "standalone audit transaction marker"),
+        ] {
+            if paths_refer_to_same_target(target_path, sidecar_path)? {
+                bail!(
+                    "{target_label} path {} collides with internal {sidecar_label} sidecar path {}",
+                    target_path.display(),
+                    sidecar_path.display()
+                );
+            }
+        }
+    }
+    for &(a_path, a_label, b_path, b_label) in &[
+        (
+            manifest_path.as_path(),
+            "bundle generation manifest",
+            enc_lock_path.as_path(),
+            "standalone audit lock",
+        ),
+        (
+            manifest_path.as_path(),
+            "bundle generation manifest",
+            enc_tx_path.as_path(),
+            "standalone audit transaction marker",
+        ),
+        (
+            lock_path.as_path(),
+            "bundle generation lock",
+            enc_tx_path.as_path(),
+            "standalone audit transaction marker",
+        ),
+    ] {
+        if paths_refer_to_same_target(a_path, b_path)? {
+            bail!(
+                "internal {a_label} path {} collides with internal {b_label} sidecar path {}",
+                a_path.display(),
+                b_path.display()
+            );
+        }
+    }
+
+    let out_dir_eff = if out_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        out_dir
+    };
+    let manifest_dir = match summary_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let enc_dir_raw = match enc_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    // [R9-NS-M5] Establish containing-parent durability barriers for all newly created (and retried)
+    // private output directory components before writing any bundle artifacts.
+    create_dir_all_private_durable(out_dir_eff).with_context(|| {
+        format!(
+            "failed to durably create private output directory {}",
+            out_dir_eff.display()
+        )
+    })?;
+    if manifest_dir != out_dir_eff {
+        create_dir_all_private_durable(manifest_dir).with_context(|| {
+            format!(
+                "failed to durably create private output directory {}",
+                manifest_dir.display()
+            )
+        })?;
+    }
+
+    // 1. [R7-N-H2 + R8-NS-M3 + R11-NS-M7] Acquire BOTH `.<stem>.gen.lock` AND `.{enc_name}.lock`
+    //    exclusively in deterministic canonical `(parent_dev, parent_ino, basename)` order
+    //    (deduplicated if they alias) so concurrent bundle publishers, standalone
+    //    `write_encrypted_audit_files` writers, and shared-locked readers NEVER interleave.
+    let _bundle_locks =
+        acquire_bundle_flocks_ordered(&[lock_path.as_path(), enc_lock_path.as_path()])?;
+
+    // [R11-NS-M8] Recover any interrupted standalone rotation transaction before inspecting or
+    // updating top-level compatibility files.
+    recover_stale_standalone_audit_tx(&enc_tx_path, enc_dir_raw, enc_path, key_path)?;
+
+    // [R8-NS-M5 + R9-NS-M8 + R10-NS-M4] Under exclusive lock, inspect any pre-existing manifest
+    // BEFORE staging:
+    // - Treat ONLY `io::ErrorKind::NotFound` as absent; propagate ALL stat, symlink, non-regular,
+    //   read, size-limit, or JSON parse errors so an unreadable/corrupt manifest owned by another
+    //   summary can NEVER be silently treated as `None` and overwritten.
+    // - Refuse to overwrite a manifest already owned by a DIFFERENT `summary_file_name` (e.g.
+    //   `run.json` vs `run.summary.receipt.json` colliding on stem `run`) or missing an owner.
+    // - Record the superseded generation directory for safe post-commit cleanup ONLY when the
+    //   previous manifest's version, bundle identity, and exact canonical directory name match.
+    let existing_manifest: Option<BundleGenerationManifest> =
+        match fs::symlink_metadata(&manifest_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "refusing to overwrite symlinked bundle generation manifest: {}",
+                        manifest_path.display()
+                    );
+                }
+                if !meta.file_type().is_file() {
+                    bail!(
+                        "refusing to overwrite non-regular bundle generation manifest: {}",
+                        manifest_path.display()
+                    );
+                }
+                let raw = read_bounded_regular_file_nofollow(
+                    &manifest_path,
+                    MAX_BUNDLE_GEN_MANIFEST_BYTES,
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to read existing bundle generation manifest {} before publication",
+                        manifest_path.display()
+                    )
+                })?;
+                let parsed: BundleGenerationManifest =
+                    serde_json::from_slice(&raw).with_context(|| {
+                        format!(
+                            "failed to parse existing bundle generation manifest JSON at {} before publication",
+                            manifest_path.display()
+                        )
+                    })?;
+                Some(parsed)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to stat existing bundle generation manifest {}",
+                        manifest_path.display()
+                    )
+                });
+            }
+        };
+
+    if let Some(ref existing) = existing_manifest {
+        match existing.summary_file_name.as_deref() {
+            Some(existing_summary_name)
+                if names_match_in_dir(manifest_dir, existing_summary_name, &summary_basename) => {}
+            Some(existing_summary_name) => {
+                bail!(
+                    "bundle generation manifest {} is already owned by summary receipt {:?}; \
+                     refusing to overwrite it with colliding summary receipt {:?}",
+                    manifest_path.display(),
+                    existing_summary_name,
+                    summary_basename
+                );
+            }
+            None => {
+                bail!(
+                    "bundle generation manifest {} has no recorded summary_file_name owner; \
+                     refusing to overwrite ambiguous manifest with {:?}",
+                    manifest_path.display(),
+                    summary_basename
+                );
+            }
+        }
+    }
+
+    let previous_gen_dir: Option<PathBuf> = existing_manifest
+        .as_ref()
+        .filter(|m| {
+            m.version == BUNDLE_GEN_MANIFEST_VERSION
+                && m.summary_file_name.is_some()
+                && m.enc_file_name.is_some()
+                && m.key_file_name.is_some()
+                && is_valid_gen_dir_name(&m.generation_dir, &stem)
+                && manifest_matches_requested_bundle(m, summary_path, enc_path, key_path)
+                    .unwrap_or(false)
+        })
+        .map(|m| manifest_dir.join(&m.generation_dir));
+
+    // 2. Write immutable 0o700 generation directory containing synced 0o600 copies of all 3 files.
+    let (gen_dir_name, gen_dir_path) = create_private_immutable_gen_dir(manifest_dir, &stem)?;
+    let populate_res: Result<()> = (|| {
+        write_new_private_file_synced(
+            &gen_dir_path.join(GEN_SUMMARY_FILENAME),
+            summary_json,
+            "summary receipt",
+        )?;
+        write_new_private_file_synced(
+            &gen_dir_path.join(GEN_ENC_FILENAME),
+            encrypted_audit_bytes,
+            "encrypted audit archive",
+        )?;
+        write_new_private_file_synced(
+            &gen_dir_path.join(GEN_KEY_FILENAME),
+            audit_key_bytes,
+            "audit archive key",
+        )?;
+        sync_directory(&gen_dir_path, "immutable bundle generation directory")?;
+        sync_directory(manifest_dir, "output directory (immutable generation dir)")?;
+        Ok(())
+    })();
+    if let Err(err) = populate_res {
+        remove_known_gen_dir(&gen_dir_path);
+        return Err(err);
+    }
+
+    // 3. Atomically publish ONE manifest file (`temp -> fsync -> single rename -> fsync(manifest_dir)`).
+    //    [R8-NS-M2] Distinguish pre-rename failures (safe to clean up `gen_dir_path`) from
+    //    post-rename parent `fsync` failures (indeterminate durability where `manifest_path`
+    //    ALREADY names `gen_dir_path` — retain BOTH generations so readers never observe a
+    //    dangling manifest!).
+    let manifest = BundleGenerationManifest {
+        version: BUNDLE_GEN_MANIFEST_VERSION,
+        generation_dir: gen_dir_name,
+        summary_sha384: hex::encode(sha384_bytes(summary_json)),
+        enc_sha384: hex::encode(sha384_bytes(encrypted_audit_bytes)),
+        key_sha384: hex::encode(sha384_bytes(audit_key_bytes)),
+        summary_file_name: Some(summary_basename),
+        enc_file_name: Some(enc_basename),
+        key_file_name: Some(key_basename),
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .context("serialize bundle generation manifest JSON")?;
+    if manifest_bytes.len() > MAX_BUNDLE_GEN_MANIFEST_BYTES {
+        remove_known_gen_dir(&gen_dir_path);
+        bail!(
+            "bundle generation manifest size ({} bytes) exceeds maximum allowed ({MAX_BUNDLE_GEN_MANIFEST_BYTES} bytes)",
+            manifest_bytes.len()
+        );
+    }
+    let staged_manifest = match stage_private_temp_file(
+        &manifest_path,
+        &manifest_bytes,
+        "bundle generation manifest",
+    ) {
+        Ok(staged) => staged,
+        Err(err) => {
+            remove_known_gen_dir(&gen_dir_path);
+            return Err(err);
+        }
+    };
+    #[cfg(test)]
+    if fault == GenerationFault::FailManifestPreRename {
+        drop(staged_manifest);
+        remove_known_gen_dir(&gen_dir_path);
+        bail!("injected pre-rename manifest publication failure");
+    }
+    match staged_manifest.commit_detailed(
+        &manifest_path,
+        "bundle generation manifest",
+        #[cfg(test)]
+        (fault == GenerationFault::FailManifestPostRenameSync),
+    ) {
+        StagedCommitOutcome::Committed => {}
+        StagedCommitOutcome::PreRenameErr(err) => {
+            remove_known_gen_dir(&gen_dir_path);
+            return Err(err);
+        }
+        StagedCommitOutcome::PostRenameSyncErr(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "bundle generation manifest rename succeeded at {} (pointing to {}), \
+                     but post-rename parent directory fsync failed; retaining both generations",
+                    manifest_path.display(),
+                    gen_dir_path.display()
+                )
+            });
+        }
+    }
+
+    // 4. Update compatibility top-level paths (`enc_path`, `key_path`, `summary_path`) with
+    //    backup/rollback, crash-safe `.{enc_name}.tx.json` marker, and fail-closed backup
+    //    preservation on rollback sync failure.
+    commit_generation_files_atomic_with_tx(
+        out_dir_eff,
+        &files,
+        Some(StandaloneTxContext {
+            tx_path: &enc_tx_path,
+            enc_idx: 0,
+            key_idx: 1,
+        }),
+        #[cfg(test)]
+        fault,
+    )?;
+
+    // 5. [R8-NS-M5] ONLY AFTER both manifest publication and compatibility updates succeed, safely
+    //    clean up the superseded generation directory by unlinking ONLY the three known artifact
+    //    files and calling `remove_dir` (NEVER `remove_dir_all`) so unexpected contents survive.
+    if let Some(old_gen_dir) = previous_gen_dir
+        && old_gen_dir != gen_dir_path
+    {
+        remove_known_gen_dir(&old_gen_dir);
+        let _ = sync_directory(manifest_dir, "output directory (post-generation-cleanup)");
+    }
+
+    Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn create_private_backup_dir_with_perms_hook<F>(out_dir: &Path, set_perms_fn: F) -> Result<PathBuf>
+where
+    F: FnOnce(&Path) -> io::Result<()>,
+{
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let mut nonce = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| anyhow!("OS CSPRNG failed for backup generation directory"))?;
+    let backup_dir = out_dir.join(format!(
+        ".conn-backup-{}-{}",
+        std::process::id(),
+        hex::encode(nonce)
+    ));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&backup_dir)
+        .with_context(|| {
+            format!(
+                "failed to create private 0o700 backup generation directory {}",
+                backup_dir.display()
+            )
+        })?;
+    // [R11-NS-L11] Arm cleanup guard IMMEDIATELY after creation so any subsequent permission or
+    // ACL error removes the newly created backup directory before returning.
+    let mut cleanup = DirCleanupGuard::new(backup_dir.clone());
+    set_perms_fn(&backup_dir).with_context(|| {
+        format!(
+            "failed to enforce 0o700 on backup generation directory {}",
+            backup_dir.display()
+        )
+    })?;
+    clear_dir_acl_nofollow(&backup_dir, "backup generation directory")?;
+    cleanup.disarm();
+    Ok(backup_dir)
+}
+
+fn create_private_backup_dir(out_dir: &Path) -> Result<PathBuf> {
+    #[cfg(not(unix))]
+    {
+        Err(unsupported_non_unix_private_write_err(
+            out_dir,
+            "create private backup directory",
+        ))
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        create_private_backup_dir_with_perms_hook(out_dir, |p| {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o700))
+        })
+    }
+}
+
+fn copy_regular_file_nofollow_to_private(src: &Path, dst: &Path, label: &str) -> Result<()> {
+    #[cfg(not(unix))]
+    {
+        let _ = (src, label);
+        Err(unsupported_non_unix_private_write_err(
+            dst,
+            "create private backup copy",
+        ))
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        let lmeta = fs::symlink_metadata(src)
+            .with_context(|| format!("failed to stat {label} at {}", src.display()))?;
+        if lmeta.file_type().is_symlink() {
+            bail!("refusing to copy {label} symlink: {}", src.display());
+        }
+        if !lmeta.file_type().is_file() {
+            bail!("refusing to copy non-regular {label}: {}", src.display());
+        }
+
+        let mut read_opts = fs::OpenOptions::new();
+        read_opts
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        let mut src_file = read_opts
+            .open(src)
+            .with_context(|| format!("failed to open {label} at {}", src.display()))?;
+        if !src_file
+            .metadata()
+            .with_context(|| format!("failed to fstat {label} at {}", src.display()))?
+            .is_file()
+        {
+            bail!("{label} is not a regular file: {}", src.display());
+        }
+
+        let mut write_opts = fs::OpenOptions::new();
+        write_opts
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let mut dst_file = write_opts
+            .open(dst)
+            .with_context(|| format!("failed to create private copy of {label} at {}", dst.display()))?;
+
+        let copy_res: Result<()> = (|| {
+            // [R11-NS-H3] Enforce 0o600 and clear any inherited extended ACLs BEFORE copying bytes.
+            dst_file
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!("failed to fchmod 0600 backup copy of {label} at {}", dst.display())
+                })?;
+            clear_and_verify_no_unsafe_acl_on_fd(dst_file.as_raw_fd(), dst, label)?;
+            io::copy(&mut src_file, &mut dst_file).with_context(|| {
+                format!(
+                    "failed to copy {label} from {} to {}",
+                    src.display(),
+                    dst.display()
+                )
+            })?;
+            dst_file.sync_all().with_context(|| {
+                format!("failed to fsync backup copy of {label} at {}", dst.display())
+            })?;
+            Ok(())
+        })();
+        drop(dst_file);
+        if let Err(err) = copy_res {
+            let _ = fs::remove_file(dst);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn backup_existing_file(target: &Path, backup_file: &Path, label: &str) -> Result<()> {
+    validate_private_write_target(target, label)?;
+    if fs::hard_link(target, backup_file).is_ok() {
+        let meta = fs::symlink_metadata(backup_file).with_context(|| {
+            format!("failed to stat hard-linked backup of {label} at {}", backup_file.display())
+        })?;
+        if meta.file_type().is_file() && !meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(backup_file);
+        bail!("backup hard-link for {label} did not resolve to a regular file");
+    }
+    copy_regular_file_nofollow_to_private(target, backup_file, label)
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn restore_from_backup(backup_file: &Path, target: &Path, label: &str) -> Result<()> {
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("noldor-restore");
+    let mut nonce = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| anyhow!("OS CSPRNG failed for restore temp file suffix"))?;
+    let restore_tmp = parent.join(format!(
+        ".{file_name}.restore-{}-{}",
+        std::process::id(),
+        hex::encode(nonce)
+    ));
+
+    if fs::hard_link(backup_file, &restore_tmp).is_err() {
+        copy_regular_file_nofollow_to_private(backup_file, &restore_tmp, label)?;
+    }
+
+    if let Err(err) = fs::rename(&restore_tmp, target) {
+        let _ = fs::remove_file(&restore_tmp);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to restore {label} from {} to {}",
+                backup_file.display(),
+                target.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+/// [R11-NS-M6] Atomically installs a staged private file into a destination recorded as initially
+/// absent with EXCLUSIVE NO-REPLACE semantics so two initially absent destinations that collide
+/// via APFS Unicode normalization (e.g. NFC vs NFD) or concurrent creation fail with `EEXIST` and
+/// trigger rollback instead of overwriting each other:
+/// - On macOS, invokes `renamex_np(src, dst, RENAME_EXCL)` (single atomic syscall, zero transient
+///   `nlink == 2`), falling back to `hard_link` + `remove_file` ONLY on `ENOTSUP`/`EOPNOTSUPP`.
+/// - On other Unix platforms, invokes `std::fs::hard_link` (atomic POSIX `linkat(..., 0)` which
+///   always fails with `EEXIST` if `dst` already exists) and then unlinks the staged temp file.
+#[cfg(unix)]
+fn install_absent_staged_file_exclusive(
+    st: &mut StagedPrivateFile,
+    target: &Path,
+    label: &str,
+    installed_slot: &mut bool,
+) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        const RENAME_EXCL: libc::c_uint = 0x0000_0004;
+        unsafe extern "C" {
+            fn renamex_np(
+                from: *const libc::c_char,
+                to: *const libc::c_char,
+                flags: libc::c_uint,
+            ) -> libc::c_int;
+        }
+
+        let c_src = CString::new(st.tmp_path.as_os_str().as_bytes())
+            .map_err(|_| anyhow!("staged {label} path contains NUL byte"))?;
+        let c_dst = CString::new(target.as_os_str().as_bytes())
+            .map_err(|_| anyhow!("target {label} path contains NUL byte"))?;
+        // SAFETY: Both `c_src` and `c_dst` are valid NUL-terminated path strings.
+        let rc = unsafe { renamex_np(c_src.as_ptr(), c_dst.as_ptr(), RENAME_EXCL) };
+        if rc == 0 {
+            st.committed = true;
+            *installed_slot = true;
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EEXIST) || err.kind() == io::ErrorKind::AlreadyExists {
+            bail!(
+                "refusing to overwrite destination {} for {label}: destination already exists \
+                 (possible Unicode/case normalization collision or concurrent creation)",
+                target.display()
+            );
+        }
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::ENOTSUP | libc::EOPNOTSUPP)
+        ) {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to exclusively install {label} from {} to {}",
+                    st.tmp_path.display(),
+                    target.display()
+                )
+            });
+        }
+    }
+
+    match fs::hard_link(&st.tmp_path, target) {
+        Ok(()) => {
+            // Destination now exists on disk — mark installed immediately so any subsequent error
+            // (including unlinking the staged temp file) rolls back `target` cleanly.
+            *installed_slot = true;
+            fs::remove_file(&st.tmp_path).with_context(|| {
+                format!(
+                    "failed to unlink staged temporary {label} {} after exclusive link to {}",
+                    st.tmp_path.display(),
+                    target.display()
+                )
+            })?;
+            st.committed = true;
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            bail!(
+                "refusing to overwrite destination {} for {label}: destination already exists \
+                 (possible Unicode/case normalization collision or concurrent creation)",
+                target.display()
+            );
+        }
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "failed to exclusively link {label} from {} to {}",
+                st.tmp_path.display(),
+                target.display()
+            )
+        }),
+    }
+}
+
+/// [R6-N-H4] Crash-safe generation-backed atomic persistence across multiple private files (test
+/// wrapper calling [`commit_generation_files_atomic_with_tx`] without a standalone tx marker).
+#[cfg(test)]
+fn commit_generation_files_atomic(
+    out_dir: &Path,
+    files: &[(&Path, &[u8], &str)],
+    fault: GenerationFault,
+) -> Result<()> {
+    commit_generation_files_atomic_with_tx(out_dir, files, None, fault)
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn commit_generation_files_atomic_with_tx(
+    out_dir: &Path,
+    files: &[(&Path, &[u8], &str)],
+    tx_ctx: Option<StandaloneTxContext<'_>>,
+    #[cfg(test)] fault: GenerationFault,
+) -> Result<()> {
+    #[cfg(not(unix))]
+    {
+        #[cfg(test)]
+        let _ = fault;
+        let _ = (files, tx_ctx);
+        Err(unsupported_non_unix_private_write_err(
+            out_dir,
+            "atomically commit private generation files",
+        ))
+    }
+
+    #[cfg(unix)]
+    {
+    // 1. Reject any pairwise target alias (lexical, symlinked parent, hard-link, or case-insensitive).
+    for i in 0..files.len() {
+        for j in (i + 1)..files.len() {
+            if paths_refer_to_same_target(files[i].0, files[j].0)? {
+                bail!(
+                    "{} path and {} path must be distinct: {} vs {}",
+                    files[i].2,
+                    files[j].2,
+                    files[i].0.display(),
+                    files[j].0.display()
+                );
+            }
+        }
+    }
+
+    // 2. Pre-validate every target path before mutating disk.
+    for &(path, _, label) in files {
+        validate_private_write_target(path, label)?;
+    }
+
+    // 3. [R10-NS-M9] Ensure `backup_parent` (`tx_path.parent()` when transactional, else `out_dir`)
+    //    AND every distinct target parent directory exists durably before staging any temp files.
+    let out_dir_parent = if out_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        out_dir
+    };
+    let backup_parent = tx_ctx
+        .as_ref()
+        .and_then(|ctx| ctx.tx_path.parent())
+        .filter(|p| !p.as_os_str().is_empty() && !dirs_match_platform(out_dir_parent, p))
+        .unwrap_or(out_dir_parent);
+    create_dir_all_private_durable(backup_parent).with_context(|| {
+        format!(
+            "failed to durably create output directory {}",
+            backup_parent.display()
+        )
+    })?;
+    let mut created_parents: Vec<PathBuf> = vec![backup_parent.to_path_buf()];
+    for &(path, _, label) in files {
+        let target_parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if !created_parents
+            .iter()
+            .any(|seen| dirs_match_platform(seen, target_parent))
+        {
+            create_dir_all_private_durable(target_parent).with_context(|| {
+                format!(
+                    "failed to durably create parent directory {} for {label}",
+                    target_parent.display()
+                )
+            })?;
+            created_parents.push(target_parent.to_path_buf());
+        }
+    }
+
+    // 4. Stage & fsync ALL new temp files BEFORE touching any existing destination.
+    let mut staged: Vec<Option<StagedPrivateFile>> = Vec::with_capacity(files.len());
+    for &(path, data, label) in files {
+        staged.push(Some(stage_private_temp_file(path, data, label)?));
+    }
+
+    // 5. Re-validate all targets right before opening sync descriptors, backup & rename.
+    for &(path, _, label) in files {
+        validate_private_write_target(path, label)?;
+    }
+
+    // 6. [R10-NS-L1] Pre-open all distinct target parent directories (plus `backup_parent`) for
+    //    post-rename/rollback fsync BEFORE creating `backup_dir` so an `open_dir_for_sync` error
+    //    can NEVER orphan a backup directory containing a previous audit key on disk.
+    let sync_dirs: Vec<(PathBuf, fs::File)> = {
+        let mut dir_paths: Vec<PathBuf> = Vec::new();
+        for &(path, _, _) in files {
+            let p = match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+                _ => PathBuf::from("."),
+            };
+            if !dir_paths.contains(&p) {
+                dir_paths.push(p);
+            }
+        }
+        let bp = backup_parent.to_path_buf();
+        if !dir_paths.contains(&bp) {
+            dir_paths.push(bp);
+        }
+        let mut opened = Vec::with_capacity(dir_paths.len());
+        for d in dir_paths {
+            #[cfg(test)]
+            if fault == GenerationFault::FailOpenSyncDir {
+                bail!(
+                    "injected open_dir_for_sync failure for generation target directory {}",
+                    d.display()
+                );
+            }
+            let f = open_dir_for_sync(&d, "generation target directory")?;
+            opened.push((d, f));
+        }
+        opened
+    };
+
+    // 7. Snapshot any pre-existing targets into a private 0o700 backup generation directory
+    //    and fsync both the backup dir and `backup_parent` BEFORE modifying any target.
+    let mut existed = Vec::with_capacity(files.len());
+    for &(path, _, label) in files {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    bail!(
+                        "refusing to replace non-regular or symlink {label} at {}",
+                        path.display()
+                    );
+                }
+                existed.push(true);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => existed.push(false),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed to stat {label} at {}", path.display()));
+            }
+        }
+    }
+
+    let mut backup_dir_opt: Option<PathBuf> = None;
+    let mut backup_files: Vec<Option<PathBuf>> = vec![None; files.len()];
+    if existed.iter().any(|&e| e) {
+        let backup_dir = create_private_backup_dir(backup_parent)?;
+        let snapshot_res: Result<()> = (|| {
+            for (idx, &(path, _, label)) in files.iter().enumerate() {
+                if !existed[idx] {
+                    continue;
+                }
+                let base = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("target");
+                let backup_file = backup_dir.join(format!("{idx}-{base}"));
+                backup_existing_file(path, &backup_file, label)?;
+                backup_files[idx] = Some(backup_file);
+            }
+            sync_directory(&backup_dir, "backup generation directory")?;
+            sync_directory(backup_parent, "output directory (pre-commit)")?;
+            Ok(())
+        })();
+        if let Err(err) = snapshot_res {
+            let _ = fs::remove_dir_all(&backup_dir);
+            return Err(err);
+        }
+        backup_dir_opt = Some(backup_dir);
+    }
+
+    // 7.5. [R11-NS-M8] For transactional `(enc_path, key_path)` rotations, write and durably fsync
+    //      `.{enc_name}.tx.json` (plus its parent directory) BEFORE mutating any destination so a
+    //      process crash mid-rotation can never leave a torn pair silently readable!
+    let mut tx_marker_written = false;
+    if let Some(ref ctx) = tx_ctx {
+        let (enc_target, enc_data, _) = files[ctx.enc_idx];
+        let (key_target, key_data, _) = files[ctx.key_idx];
+        let canon_enc = {
+            let (p, n) = split_canonical_parent_and_name(enc_target)?;
+            match n {
+                Some(name) => p.join(name),
+                None => p,
+            }
+        };
+        let canon_key = {
+            let (p, n) = split_canonical_parent_and_name(key_target)?;
+            match n {
+                Some(name) => p.join(name),
+                None => p,
+            }
+        };
+        let prev_enc_sha256 = if let Some(ref bfile) = backup_files[ctx.enc_idx] {
+            Some(hex::encode(sha256_regular_file_nofollow(
+                bfile,
+                MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES,
+                "backup encrypted audit archive",
+            )?))
+        } else {
+            None
+        };
+        let prev_key_sha256 = if let Some(ref bfile) = backup_files[ctx.key_idx] {
+            Some(hex::encode(sha256_regular_file_nofollow(
+                bfile,
+                MAX_AUDIT_KEY_FILE_BYTES,
+                "backup audit archive key",
+            )?))
+        } else {
+            None
+        };
+        let marker = StandaloneAuditTxMarker {
+            version: STANDALONE_AUDIT_TX_VERSION,
+            enc_path: canon_enc.to_string_lossy().into_owned(),
+            key_path: canon_key.to_string_lossy().into_owned(),
+            enc_sha256: sha256_bytes_hex(enc_data),
+            key_sha256: sha256_bytes_hex(key_data),
+            had_prev_enc: existed[ctx.enc_idx],
+            had_prev_key: existed[ctx.key_idx],
+            backup_dir_name: backup_dir_opt
+                .as_ref()
+                .and_then(|d| d.file_name())
+                .and_then(|n| n.to_str())
+                .map(str::to_owned),
+            backup_enc_file: backup_files[ctx.enc_idx]
+                .as_ref()
+                .and_then(|f| f.file_name())
+                .and_then(|n| n.to_str())
+                .map(str::to_owned),
+            backup_key_file: backup_files[ctx.key_idx]
+                .as_ref()
+                .and_then(|f| f.file_name())
+                .and_then(|n| n.to_str())
+                .map(str::to_owned),
+            prev_enc_sha256,
+            prev_key_sha256,
+        };
+        let marker_bytes = serde_json::to_vec_pretty(&marker)
+            .context("serialize standalone audit transaction marker JSON")?;
+        if marker_bytes.len() > MAX_STANDALONE_AUDIT_TX_BYTES {
+            if let Some(ref backup_dir) = backup_dir_opt {
+                let _ = fs::remove_dir_all(backup_dir);
+            }
+            bail!(
+                "standalone audit transaction marker size ({} bytes) exceeds maximum ({MAX_STANDALONE_AUDIT_TX_BYTES} bytes)",
+                marker_bytes.len()
+            );
+        }
+        let staged_tx = match stage_private_temp_file(
+            ctx.tx_path,
+            &marker_bytes,
+            "standalone audit transaction marker",
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(ref backup_dir) = backup_dir_opt {
+                    let _ = fs::remove_dir_all(backup_dir);
+                }
+                return Err(err);
+            }
+        };
+        if let Err(err) = staged_tx.commit(ctx.tx_path, "standalone audit transaction marker") {
+            if let Some(ref backup_dir) = backup_dir_opt {
+                let _ = fs::remove_dir_all(backup_dir);
+            }
+            return Err(err);
+        }
+        tx_marker_written = true;
+    }
+
+    // 8. Install all staged files into place (exclusive no-replace for initially absent targets to
+    //    catch APFS Unicode normalization collisions; atomic rename for pre-existing backed-up
+    //    targets) and fsync all parent directories.
+    let mut renamed = vec![false; files.len()];
+    let commit_res: Result<()> = (|| {
+        for (idx, &(target, _, label)) in files.iter().enumerate() {
+            #[cfg(test)]
+            if let GenerationFault::FailBeforeRenameIndexAndTargetBecomesDir(fail_idx, dir_idx) =
+                fault
+                && idx == fail_idx
+            {
+                let dir_target = files[dir_idx].0;
+                let _ = fs::remove_file(dir_target);
+                let _ = fs::create_dir(dir_target);
+                bail!(
+                    "injected rename failure for {label} at {} (after replacing {} with directory)",
+                    target.display(),
+                    dir_target.display()
+                );
+            }
+            #[cfg(test)]
+            if fault == GenerationFault::FailBeforeRenameIndex(idx)
+                || fault == GenerationFault::FailBeforeRenameIndexAndRollbackSync(idx)
+                || fault == GenerationFault::FailBeforeRenameIndexAndRollbackEinval(idx)
+            {
+                bail!(
+                    "injected rename failure for {label} at {}",
+                    target.display()
+                );
+            }
+            #[cfg(test)]
+            if fault == GenerationFault::CreateTargetBeforeInstallIndex(idx) {
+                fs::write(target, b"concurrently-created-target")
+                    .context("inject concurrent target creation")?;
+            }
+            let mut st = staged[idx]
+                .take()
+                .ok_or_else(|| anyhow!("missing staged file for {label}"))?;
+            if existed[idx] {
+                fs::rename(&st.tmp_path, target).with_context(|| {
+                    format!(
+                        "failed to atomically move {label} from {} to {}",
+                        st.tmp_path.display(),
+                        target.display()
+                    )
+                })?;
+                st.committed = true;
+                renamed[idx] = true;
+            } else {
+                install_absent_staged_file_exclusive(&mut st, target, label, &mut renamed[idx])?;
+            }
+
+            #[cfg(test)]
+            if fault == GenerationFault::SimulateCrashAfterRenameIndex(idx) {
+                // Simulate hard process termination (`SIGKILL`) right after installing `idx`
+                // without running in-process rollback (keeping `.tx.json` and `backup_dir`).
+                return Err(anyhow!(
+                    "simulated crash after installing {label} (index {idx})"
+                ));
+            }
+        }
+
+        #[cfg(test)]
+        if fault == GenerationFault::FailPostRenameDirSync {
+            bail!("injected post-rename directory fsync failure");
+        }
+
+        for (dir_path, dir_file) in &sync_dirs {
+            sync_dir_file(dir_file, dir_path, "generation target directory")?;
+        }
+        Ok(())
+    })();
+
+    // [R11-NS-M8] Test-only crash simulation: return immediately without in-process rollback or
+    // tx-marker cleanup so recovery and direct-reader fail-closed paths can be tested directly.
+    #[cfg(test)]
+    if matches!(fault, GenerationFault::SimulateCrashAfterRenameIndex(_))
+        && let Err(crash_err) = commit_res
+    {
+        drop(staged);
+        return Err(crash_err);
+    }
+    #[cfg(test)]
+    if fault == GenerationFault::SimulateCrashBeforeTxUnlink && commit_res.is_ok() {
+        drop(staged);
+        bail!("simulated crash after durable commit before unlinking transaction marker");
+    }
+
+    // 9. On ANY rename or fsync error, roll back all renamed targets from the backup generation.
+    //    [R7-N-M5 + R9-NS-M6] Attempt removal of newly installed targets directly (accepting ONLY
+    //    `NotFound` as already removed — never skipping removal on a metadata error), NEVER discard
+    //    the backup directory or tx marker while ANY rollback error occurred, and propagate
+    //    collected rollback errors regardless of whether a backup directory exists.
+    if let Err(commit_err) = commit_res {
+        let mut rollback_errors: Vec<String> = Vec::new();
+        for (idx, &(target, _, label)) in files.iter().enumerate() {
+            if !renamed[idx] {
+                continue;
+            }
+            if let Some(ref backup_file) = backup_files[idx] {
+                if let Err(re) = restore_from_backup(backup_file, target, label) {
+                    rollback_errors.push(format!("{label} ({}): {re:#}", target.display()));
+                }
+            } else {
+                match fs::remove_file(target) {
+                    Ok(()) => {}
+                    Err(re) if re.kind() == io::ErrorKind::NotFound => {}
+                    Err(re) => {
+                        rollback_errors.push(format!(
+                            "remove newly created {label} ({}): {re}",
+                            target.display()
+                        ));
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        if matches!(
+            fault,
+            GenerationFault::FailBeforeRenameIndexAndRollbackSync(_)
+        ) {
+            rollback_errors.push("injected rollback directory fsync failure".to_string());
+        }
+        #[cfg(all(test, unix))]
+        if matches!(
+            fault,
+            GenerationFault::FailBeforeRenameIndexAndRollbackEinval(_)
+        ) && let Err(re) = check_dir_sync_result(
+            Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            backup_parent,
+            "generation rollback directory",
+        ) {
+            rollback_errors.push(format!(
+                "fsync rollback directory {}: {re:#}",
+                backup_parent.display()
+            ));
+        }
+        for (dir_path, dir_file) in &sync_dirs {
+            if let Err(re) = sync_dir_file(dir_file, dir_path, "generation rollback directory") {
+                rollback_errors.push(format!(
+                    "fsync rollback directory {}: {re:#}",
+                    dir_path.display()
+                ));
+            }
+        }
+        drop(staged);
+
+        if !rollback_errors.is_empty() {
+            if let Some(ref backup_dir) = backup_dir_opt {
+                return Err(commit_err).with_context(|| {
+                    format!(
+                        "atomic generation commit failed and rollback reported errors ({}); \
+                         intact previous generation preserved in {}",
+                        rollback_errors.join("; "),
+                        backup_dir.display()
+                    )
+                });
+            }
+            return Err(commit_err).with_context(|| {
+                format!(
+                    "atomic generation commit failed and rollback reported errors ({})",
+                    rollback_errors.join("; ")
+                )
+            });
+        }
+
+        // Rollback durably restored previous state -> remove tx marker before cleaning up backup.
+        if tx_marker_written
+            && let Some(ref ctx) = tx_ctx
+        {
+            let _ = fs::remove_file(ctx.tx_path);
+            let tx_parent = ctx
+                .tx_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(backup_parent);
+            let _ = sync_directory(tx_parent, "standalone audit transaction marker parent");
+        }
+        if let Some(ref backup_dir) = backup_dir_opt {
+            let _ = fs::remove_dir_all(backup_dir);
+            let _ = sync_directory(backup_parent, "output directory (post-rollback)");
+        }
+        return Err(commit_err);
+    }
+
+    // 10. ONLY AFTER all renames AND directory fsyncs succeed, remove the transaction marker and
+    //     fsync its parent directory, THEN clean up the backup directory.
+    if tx_marker_written
+        && let Some(ref ctx) = tx_ctx
+    {
+        fs::remove_file(ctx.tx_path).with_context(|| {
+            format!(
+                "failed to remove completed standalone audit transaction marker {}",
+                ctx.tx_path.display()
+            )
+        })?;
+        let tx_parent = ctx
+            .tx_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(backup_parent);
+        sync_directory(tx_parent, "standalone audit transaction marker parent")?;
+    }
+    if let Some(ref backup_dir) = backup_dir_opt {
+        let _ = fs::remove_dir_all(backup_dir);
+        let _ = sync_directory(backup_parent, "output directory (post-cleanup)");
+    }
+
+    Ok(())
+    }
 }
 
 /// Atomically writes `data` to `path` with restrictive `0o600` permissions on Unix.
@@ -1693,6 +9276,15 @@ fn read_private_key_bytes(key_path: &Path) -> Result<Zeroizing<Vec<u8>>> {
         bail!(
             "audit key path is not a regular file: {}",
             key_path.display()
+        );
+    }
+    // SAFETY: `geteuid()` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        bail!(
+            "audit key file at {} is owned by uid {} (expected euid {euid})",
+            key_path.display(),
+            meta.uid()
         );
     }
     let mode = meta.mode() & 0o777;
@@ -1859,6 +9451,9 @@ mod tests {
             had_session_abort_or_error: false,
             chain_verified: true,
             anti_body_tamper_ok: true,
+            anti_body_tamper_mode: Some(BODY_INTEGRITY_MODE_PREVENTIVE_ZK.to_string()),
+            strict_body_zk_all_turns: Some(true),
+            tools_seen: Some(false),
             commit_before_decrypt: true,
             verifier_require_commit_before_decrypt: true,
             zero_retention: true,
@@ -3264,5 +10859,4166 @@ mod tests {
         assert_eq!(fs::read(&p).unwrap(), b"v1");
         write_private_file_atomic(&p, b"v2-atomic").expect("write v2");
         assert_eq!(fs::read(&p).unwrap(), b"v2-atomic");
+    }
+
+    #[test]
+    fn test_r5_strict_body_zk_field_linear_merkle_and_revealed_bundle_cap() {
+        let kp = PqDualKeypair::generate().expect("keypair");
+        let vk = kp.verifying_key();
+
+        // 1. [A2-H7 + A3-M6] `strict_body_zk_all_turns` distinguishes strict QS-1 body ZK from
+        //    fast-body Z-disclosed sessions, while remaining backward-compatible with legacy JSON.
+        let leaves_1 = vec![compute_turn_leaf_sha384(&make_turn_entry(1, b"p1", b"r1").leaf)];
+        let root_1 = compute_merkle_root_sha384(&leaves_1);
+
+        let mut s_strict = make_sample_summary(1, root_1, None, None);
+        s_strict.strict_body_zk_all_turns = Some(true);
+        let signed_strict = SignedSummaryReceipt::sign(s_strict, &kp).unwrap();
+        signed_strict.verify(Some(&vk)).expect("strict summary verifies");
+        let json_strict = serde_json::to_string(&signed_strict).unwrap();
+        assert!(json_strict.contains("\"strict_body_zk_all_turns\":true"));
+
+        let mut s_fast = make_sample_summary(1, root_1, None, None);
+        s_fast.strict_body_zk_all_turns = Some(false);
+        s_fast.anti_body_tamper_mode =
+            Some(BODY_INTEGRITY_MODE_RELAY_ATTESTED_CLOSE_AUDIT.to_string());
+        let signed_fast = SignedSummaryReceipt::sign(s_fast, &kp).unwrap();
+        signed_fast.verify(Some(&vk)).expect("fast-body summary verifies");
+        let json_fast = serde_json::to_string(&signed_fast).unwrap();
+        assert!(json_fast.contains("\"strict_body_zk_all_turns\":false"));
+
+        let mut s_legacy = make_sample_summary(1, root_1, None, None);
+        s_legacy.strict_body_zk_all_turns = None;
+        s_legacy.anti_body_tamper_mode = None;
+        let signed_legacy = SignedSummaryReceipt::sign(s_legacy, &kp).unwrap();
+        let json_legacy = serde_json::to_string(&signed_legacy).unwrap();
+        assert!(
+            !json_legacy.contains("strict_body_zk_all_turns"),
+            "None must omit strict_body_zk_all_turns for backward compatibility"
+        );
+        let parsed_legacy: SignedSummaryReceipt = serde_json::from_str(&json_legacy).unwrap();
+        assert_eq!(parsed_legacy.payload.strict_body_zk_all_turns, None);
+        parsed_legacy.verify(Some(&vk)).expect("legacy summary verifies");
+
+        // 2. [A3-L14] Pre-built `build_merkle_levels` + `merkle_proof_from_levels` matches
+        //    `compute_merkle_proof` identically across sizes 1..=33 and scales O(n) in reveal.
+        for n in 1..=33usize {
+            let leaves: Vec<[u8; 48]> = (0..n)
+                .map(|i| sha384_bytes(format!("r5-leaf-{n}-{i}").as_bytes()))
+                .collect();
+            let root = compute_merkle_root_sha384(&leaves);
+            let levels = build_merkle_levels(&leaves);
+            assert_eq!(levels.last().unwrap()[0], root);
+            for (idx, leaf) in leaves.iter().enumerate() {
+                let expected = compute_merkle_proof(&leaves, idx).unwrap();
+                let fast = merkle_proof_from_levels(&levels, idx).unwrap();
+                assert_eq!(fast, expected, "proof mismatch for n={n} idx={idx}");
+                assert!(verify_merkle_proof(leaf, &fast, &root));
+            }
+        }
+
+        let entries: Vec<LocalAuditTurnEntry> = (1..=32u64)
+            .map(|i| {
+                let p = format!("prompt-{i}-{}", "x".repeat(64));
+                let r = format!("response-{i}-{}", "y".repeat(64));
+                make_turn_entry(i, p.as_bytes(), r.as_bytes())
+            })
+            .collect();
+        let leaf_hashes: Vec<[u8; 48]> = entries
+            .iter()
+            .map(|e| compute_turn_leaf_sha384(&e.leaf))
+            .collect();
+        let root_32 = compute_merkle_root_sha384(&leaf_hashes);
+        let summary_32 =
+            SignedSummaryReceipt::sign(make_sample_summary(32, root_32, None, None), &kp).unwrap();
+        let archive_32 = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: summary_32.payload.conn_id,
+            turns: entries,
+        };
+        let all_ids: Vec<u64> = (1..=32).collect();
+        let revealed_all = reveal_turns_from_archive(&summary_32, &archive_32, &all_ids)
+            .expect("32-turn O(n) reveal must succeed");
+        assert_eq!(revealed_all.revealed_turns.len(), 32);
+        verify_revealed_turns(&summary_32, &revealed_all, Some(&vk))
+            .expect("all 32 O(n) Merkle proofs must verify");
+
+        // 3. [A3-L17] `enforce_revealed_bundle_size_limit` omits optional UTF-8 mirrors when over
+        //    limit, and fails closed cleanly if still over limit after stripping UTF-8 mirrors.
+        let big_prompt = "P".repeat(4096);
+        let big_resp = "R".repeat(4096);
+        let big_entry = make_turn_entry(1, big_prompt.as_bytes(), big_resp.as_bytes());
+        let big_root = compute_merkle_root_sha384(&[compute_turn_leaf_sha384(&big_entry.leaf)]);
+        let big_summary =
+            SignedSummaryReceipt::sign(make_sample_summary(1, big_root, None, None), &kp).unwrap();
+        let big_archive = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: big_summary.payload.conn_id,
+            turns: vec![big_entry],
+        };
+        let mut bundle = reveal_turns_from_archive(&big_summary, &big_archive, &[1]).unwrap();
+        assert!(bundle.revealed_turns[0].request_body_utf8.is_some());
+        assert!(bundle.revealed_turns[0].response_body_utf8.is_some());
+
+        let with_utf8_len = serde_json::to_vec_pretty(&bundle).unwrap().len();
+        let mut stripped_probe = bundle.clone();
+        stripped_probe.revealed_turns[0].request_body_utf8 = None;
+        stripped_probe.revealed_turns[0].response_body_utf8 = None;
+        let without_utf8_len = serde_json::to_vec_pretty(&stripped_probe).unwrap().len();
+        assert!(
+            without_utf8_len + 2000 < with_utf8_len,
+            "stripping repetitive UTF-8 mirrors must substantially shrink serialized bundle"
+        );
+
+        // Cap strictly between `without_utf8_len` and `with_utf8_len`: strips UTF-8 mirrors & succeeds!
+        let mid_cap = without_utf8_len + 128;
+        enforce_revealed_bundle_size_limit(&mut bundle, mid_cap)
+            .expect("stripping UTF-8 mirrors must bring bundle under mid_cap");
+        assert!(bundle.revealed_turns[0].request_body_utf8.is_none());
+        assert!(bundle.revealed_turns[0].response_body_utf8.is_none());
+        assert!(serde_json::to_vec_pretty(&bundle).unwrap().len() <= mid_cap);
+        verify_revealed_turns(&big_summary, &bundle, Some(&vk))
+            .expect("bundle with UTF-8 mirrors stripped must still verify cleanly");
+
+        // Cap strictly below `without_utf8_len`: fails closed cleanly!
+        let err_too_big = enforce_revealed_bundle_size_limit(&mut bundle, without_utf8_len - 1)
+            .expect_err("bundle exceeding cap even without UTF-8 mirrors MUST fail closed");
+        assert!(
+            format!("{err_too_big:#}").contains("exceeds maximum allowed"),
+            "unexpected cap error: {err_too_big:#}"
+        );
+    }
+
+    #[test]
+    fn test_r6_close_audit_ack_mac_domain_separation_and_constant_time_verify() {
+        let z1 = [0x11u8; 32];
+        let z2 = [0x22u8; 32];
+
+        let mac = compute_close_audit_ack_mac(&z1, 42, 3, 17);
+        assert!(verify_close_audit_ack_mac(&z1, 42, 3, 17, &mac));
+
+        // Every bound parameter MUST alter the MAC.
+        assert!(!verify_close_audit_ack_mac(&z2, 42, 3, 17, &mac));
+        assert!(!verify_close_audit_ack_mac(&z1, 43, 3, 17, &mac));
+        assert!(!verify_close_audit_ack_mac(&z1, 42, 4, 17, &mac));
+        assert!(!verify_close_audit_ack_mac(&z1, 42, 3, 18, &mac));
+
+        let mut flipped = mac;
+        flipped[47] ^= 0x01;
+        assert!(!verify_close_audit_ack_mac(&z1, 42, 3, 17, &flipped));
+
+        // Verify exact preimage layout matches specification bit-for-bit.
+        let mut expected_hasher = Sha384::new();
+        expected_hasher.update(b"noldor-v1-close-audit-ack\0");
+        expected_hasher.update(z1);
+        expected_hasher.update(42u64.to_be_bytes());
+        expected_hasher.update(3u32.to_be_bytes());
+        expected_hasher.update(17u32.to_be_bytes());
+        let expected_digest = expected_hasher.finalize();
+        let mut expected = [0u8; 48];
+        expected.copy_from_slice(&expected_digest);
+        assert_eq!(mac, expected);
+    }
+
+    #[test]
+    fn test_r6_h4_persist_summary_and_audit_bundle_atomic_generation_rollback() {
+        let dir = TestTempDir::new("r6-h4-atomic-gen");
+        let summary_path = dir.path().join("conn-001.summary.receipt.json");
+        let enc_path = dir.path().join("conn-001.audit.enc");
+        let key_path = dir.path().join("conn-001.audit.key");
+
+        // 1. Fresh generation commit succeeds with 0o600 permissions and zero stray artifacts.
+        let v1_summary = b"{\"gen\":1,\"summary\":\"old\"}\n";
+        let v1_enc = b"NLDRAUD1-v1-ciphertext-bytes";
+        let v1_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+        persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &summary_path,
+            &enc_path,
+            &key_path,
+            v1_summary,
+            v1_enc,
+            v1_key,
+        )
+        .expect("initial atomic 3-file generation commit must succeed");
+        assert_eq!(fs::read(&summary_path).unwrap(), v1_summary);
+        assert_eq!(fs::read(&enc_path).unwrap(), v1_enc);
+        assert_eq!(fs::read(&key_path).unwrap(), v1_key);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for p in [&summary_path, &enc_path, &key_path] {
+                assert_eq!(fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+        }
+
+        // 2. Fault-injected failures mid-replacement (before key rename, before summary rename,
+        //    AND post-rename directory fsync) MUST restore the ENTIRE v1 generation intact!
+        let v2_summary = b"{\"gen\":2,\"summary\":\"new\"}\n";
+        let v2_enc = b"NLDRAUD1-v2-ciphertext-bytes";
+        let v2_key = b"2222222222222222222222222222222222222222222222222222222222222222\n";
+        for fault in [
+            GenerationFault::FailBeforeRenameIndex(1), // fails after enc rename, before key rename
+            GenerationFault::FailBeforeRenameIndex(2), // fails after enc + key rename, before summary
+            GenerationFault::FailPostRenameDirSync,    // fails after all 3 renames during dir fsync
+        ] {
+            let err = commit_generation_files_atomic(
+                dir.path(),
+                &[
+                    (&enc_path, v2_enc, "encrypted audit archive"),
+                    (&key_path, v2_key, "audit archive key"),
+                    (&summary_path, v2_summary, "summary receipt"),
+                ],
+                fault,
+            )
+            .expect_err("fault-injected generation commit MUST return Err");
+            assert!(
+                format!("{err:#}").contains("injected"),
+                "unexpected fault error: {err:#}"
+            );
+            // Entire previous generation (v1) MUST be restored bit-for-bit!
+            assert_eq!(
+                fs::read(&enc_path).unwrap(),
+                v1_enc,
+                "v1 enc_path MUST be restored after {fault:?}"
+            );
+            assert_eq!(
+                fs::read(&key_path).unwrap(),
+                v1_key,
+                "v1 key_path MUST be restored after {fault:?}"
+            );
+            assert_eq!(
+                fs::read(&summary_path).unwrap(),
+                v1_summary,
+                "v1 summary_path MUST be restored after {fault:?}"
+            );
+        }
+
+        // 3. Clean overwrite to v2 succeeds and leaves zero `.tmp-` or `.conn-backup-` artifacts.
+        persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &summary_path,
+            &enc_path,
+            &key_path,
+            v2_summary,
+            v2_enc,
+            v2_key,
+        )
+        .expect("v2 atomic generation replacement must succeed");
+        assert_eq!(fs::read(&summary_path).unwrap(), v2_summary);
+        assert_eq!(fs::read(&enc_path).unwrap(), v2_enc);
+        assert_eq!(fs::read(&key_path).unwrap(), v2_key);
+
+        for entry in fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".tmp-") && !name.contains(".conn-backup-"),
+                "stray temp/backup artifact left behind: {name}"
+            );
+        }
+
+        // 4. First-time partial failure (no pre-existing files) removes newly renamed files cleanly.
+        let fresh_dir = TestTempDir::new("r6-h4-fresh-rollback");
+        let f_sum = fresh_dir.path().join("s.json");
+        let f_enc = fresh_dir.path().join("a.enc");
+        let f_key = fresh_dir.path().join("a.key");
+        assert!(
+            commit_generation_files_atomic(
+                fresh_dir.path(),
+                &[
+                    (&f_enc, v2_enc, "encrypted audit archive"),
+                    (&f_key, v2_key, "audit archive key"),
+                    (&f_sum, v2_summary, "summary receipt"),
+                ],
+                GenerationFault::FailBeforeRenameIndex(2),
+            )
+            .is_err()
+        );
+        assert!(!f_enc.exists(), "newly renamed enc_path must be cleaned up on rollback");
+        assert!(!f_key.exists(), "newly renamed key_path must be cleaned up on rollback");
+        assert!(!f_sum.exists(), "un-renamed summary_path must not exist");
+    }
+
+    #[test]
+    fn test_r6_m9_bounded_deserialization_zstd_header_and_body_budget() {
+        // 1. MerkleProof with > MAX_MERKLE_PROOF_STEPS (33) MUST fail DURING serde deserialization.
+        let bad_steps: Vec<serde_json::Value> = (0..=MAX_MERKLE_PROOF_STEPS)
+            .map(|_| {
+                serde_json::json!({
+                    "sibling_sha384_hex": "00".repeat(48),
+                    "sibling_is_left": false
+                })
+            })
+            .collect();
+        let bad_proof_json = serde_json::json!({
+            "leaf_index": 0,
+            "total_leaves": 1,
+            "steps": bad_steps
+        });
+        let err_steps = serde_json::from_value::<MerkleProof>(bad_proof_json)
+            .expect_err("MerkleProof with 33 steps MUST fail bounded deserialization");
+        assert!(err_steps.to_string().contains("MerkleProof steps length"));
+
+        // 2. Oversized string fields MUST fail DURING deserialization.
+        let bad_proto_bundle = serde_json::json!({
+            "protocol": "x".repeat(MAX_PROTOCOL_FIELD_LEN + 1),
+            "summary_merkle_root_sha384": "00".repeat(48),
+            "revealed_turns": []
+        });
+        assert!(
+            serde_json::from_value::<RevealedTurnsBundle>(bad_proto_bundle).is_err(),
+            "oversized protocol string MUST fail bounded deserialization"
+        );
+        let bad_root_bundle = serde_json::json!({
+            "protocol": REVEAL_BUNDLE_PROTOCOL,
+            "summary_merkle_root_sha384": "0".repeat(MAX_HEX_DIGEST_FIELD_LEN + 1),
+            "revealed_turns": []
+        });
+        assert!(
+            serde_json::from_value::<RevealedTurnsBundle>(bad_root_bundle).is_err(),
+            "oversized summary_merkle_root_sha384 string MUST fail bounded deserialization"
+        );
+
+        // 3. RevealedTurnsBundle with > MAX_SUMMARY_TURNS entries MUST fail DURING deserialization.
+        let tiny_turn = serde_json::json!({
+            "leaf": {
+                "turn_index": 1,
+                "request_line": "POST /v1 HTTP/1.1",
+                "request_body_sha384": "00".repeat(48),
+                "response_body_sha384": "00".repeat(48),
+                "canonical_model": "m",
+                "reasoning_effort": "low",
+                "tool_calls_digest_sha384": empty_tool_calls_digest_sha384_hex()
+            },
+            "merkle_proof": {
+                "leaf_index": 0,
+                "total_leaves": 1,
+                "steps": []
+            },
+            "request_body_b64": "",
+            "response_body_b64": ""
+        });
+        let tiny_turn_str = serde_json::to_string(&tiny_turn).unwrap();
+        let mut huge_turns_json = String::with_capacity(
+            (tiny_turn_str.len() + 1) * (MAX_SUMMARY_TURNS + 2) + 256,
+        );
+        huge_turns_json.push_str("{\"protocol\":\"noldor-reveal-v1\",\"summary_merkle_root_sha384\":\"");
+        huge_turns_json.push_str(&"00".repeat(48));
+        huge_turns_json.push_str("\",\"revealed_turns\":[");
+        for i in 0..=MAX_SUMMARY_TURNS {
+            if i > 0 {
+                huge_turns_json.push(',');
+            }
+            huge_turns_json.push_str(&tiny_turn_str);
+        }
+        huge_turns_json.push_str("]}");
+        let err_turns = serde_json::from_str::<RevealedTurnsBundle>(&huge_turns_json)
+            .expect_err("RevealedTurnsBundle exceeding MAX_SUMMARY_TURNS MUST fail during deserialization");
+        assert!(err_turns.to_string().contains("MAX_SUMMARY_TURNS") || err_turns.to_string().contains("exceeds maximum allowed"));
+
+        // 4. `base64_decoded_len_no_alloc` exact length checks without heap allocation.
+        assert_eq!(base64_decoded_len_no_alloc("").unwrap(), 0);
+        assert_eq!(base64_decoded_len_no_alloc("YQ==").unwrap(), 1);
+        assert_eq!(base64_decoded_len_no_alloc("YWI=").unwrap(), 2);
+        assert_eq!(base64_decoded_len_no_alloc("YWJj").unwrap(), 3);
+        assert!(base64_decoded_len_no_alloc("abc").is_err());
+
+        // 5. RFC 8878 `zstd_declared_frame_content_size` parses all 4 FCS flag modes accurately,
+        //    and `reveal_turns_from_archive` rejects a tiny forged zstd header declaring > 64 MiB
+        //    BEFORE allocating/decompressing!
+        // Mode (0, single_segment=1): 1-byte FCS = 42
+        assert_eq!(
+            zstd_declared_frame_content_size(&[0x28, 0xB5, 0x2F, 0xFD, 0x20, 42]),
+            Some(42)
+        );
+        // Mode (1, single_segment=1): 2-byte FCS = 100 + 256 = 356
+        assert_eq!(
+            zstd_declared_frame_content_size(&[0x28, 0xB5, 0x2F, 0xFD, 0x60, 100, 0]),
+            Some(356)
+        );
+        // Mode (2, single_segment=1): 4-byte FCS = 100 MiB
+        let fcs_100m = (100u32 << 20).to_le_bytes();
+        let forged_100m_hdr = [
+            0x28,
+            0xB5,
+            0x2F,
+            0xFD,
+            0xA0, // fcs_flag=2, single_segment=1, dict=0
+            fcs_100m[0],
+            fcs_100m[1],
+            fcs_100m[2],
+            fcs_100m[3],
+        ];
+        assert_eq!(
+            zstd_declared_frame_content_size(&forged_100m_hdr),
+            Some(100 << 20)
+        );
+        // Mode (3, single_segment=1): 8-byte FCS
+        let fcs_8b = (200u64 << 20).to_le_bytes();
+        let mut hdr_8b = vec![0x28, 0xB5, 0x2F, 0xFD, 0xE0];
+        hdr_8b.extend_from_slice(&fcs_8b);
+        assert_eq!(zstd_declared_frame_content_size(&hdr_8b), Some(200 << 20));
+        // Streaming mode (fcs_flag=0, single_segment=0): None
+        assert_eq!(
+            zstd_declared_frame_content_size(&[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00]),
+            None
+        );
+
+        let kp = PqDualKeypair::generate().unwrap();
+        let mut forged_entry = make_turn_entry(1, b"req", b"resp");
+        forged_entry.request_body_zstd_b64 = base64_encode(&forged_100m_hdr);
+        let forged_root = compute_merkle_root_sha384(&[compute_turn_leaf_sha384(&forged_entry.leaf)]);
+        let forged_sum =
+            SignedSummaryReceipt::sign(make_sample_summary(1, forged_root, None, None), &kp)
+                .unwrap();
+        let forged_archive = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: forged_sum.payload.conn_id,
+            turns: vec![forged_entry],
+        };
+        let err_zstd_hdr = reveal_turns_from_archive(&forged_sum, &forged_archive, &[1])
+            .expect_err("zstd frame header declaring 100 MiB MUST fail before decompression");
+        assert!(
+            format!("{err_zstd_hdr:#}").contains("declares")
+                && format!("{err_zstd_hdr:#}").contains("remaining budget"),
+            "unexpected zstd header error: {err_zstd_hdr:#}"
+        );
+    }
+
+    #[test]
+    fn test_r6_m10_pure_inference_tools_consistency_and_l6_task_nullifier_invariants() {
+        let kp = PqDualKeypair::generate().unwrap();
+        let vk = kp.verifying_key();
+
+        let clean_entry = make_turn_entry(1, b"{\"input\":\"hi\"}", b"{\"output\":\"ok\"}");
+        let clean_root = compute_merkle_root_sha384(&[compute_turn_leaf_sha384(&clean_entry.leaf)]);
+        let base_pure = make_sample_summary(1, clean_root, None, None);
+        assert_eq!(base_pure.assurance_tier, AssuranceTier::PureInference);
+
+        // 1. [R6-N-M10] PureInference with `tools_seen == Some(true)` MUST fail verify().
+        let mut pure_with_tools_flag = base_pure.clone();
+        pure_with_tools_flag.tools_seen = Some(true);
+        let err_tools = SignedSummaryReceipt::sign(pure_with_tools_flag, &kp)
+            .unwrap()
+            .verify(Some(&vk))
+            .expect_err("PureInference with tools_seen=Some(true) MUST fail verify()");
+        assert!(format!("{err_tools:#}").contains("tools_seen=true"));
+
+        // Legacy PureInference (`tools_seen == None`) still passes standalone verify()...
+        let mut legacy_pure = base_pure.clone();
+        legacy_pure.tools_seen = None;
+        let signed_legacy_pure = SignedSummaryReceipt::sign(legacy_pure, &kp).unwrap();
+        signed_legacy_pure.verify(Some(&vk)).expect("legacy PureInference passes standalone verify");
+
+        // ...BUT if a revealed turn carries a non-empty `tool_calls_digest_sha384`,
+        // `verify_revealed_turns` MUST REJECT the contradiction!
+        let mut tool_turn_entry = make_turn_entry(1, b"{\"input\":\"hi\"}", b"{\"output\":\"ok\"}");
+        tool_turn_entry.leaf.tool_calls_digest_sha384 =
+            hex::encode(sha384_bytes(b"[{\"name\":\"bash\",\"args\":\"ls\"}]"));
+        assert_ne!(
+            tool_turn_entry.leaf.tool_calls_digest_sha384,
+            empty_tool_calls_digest_sha384_hex()
+        );
+        let tool_leaf_hash = compute_turn_leaf_sha384(&tool_turn_entry.leaf);
+        let tool_root = compute_merkle_root_sha384(&[tool_leaf_hash]);
+        let mut contradictory_pure = make_sample_summary(1, tool_root, None, None);
+        contradictory_pure.tools_seen = None; // even on legacy receipt without tools_seen!
+        let signed_contradictory = SignedSummaryReceipt::sign(contradictory_pure, &kp).unwrap();
+        let tool_archive = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: signed_contradictory.payload.conn_id,
+            turns: vec![tool_turn_entry],
+        };
+        let revealed_tool = reveal_turns_from_archive(&signed_contradictory, &tool_archive, &[1])
+            .expect("reveal produces bundle with authenticated non-empty tool leaf");
+        let err_reveal_tools = verify_revealed_turns(&signed_contradictory, &revealed_tool, Some(&vk))
+            .expect_err("verify_revealed_turns MUST reject non-empty tool_calls_digest_sha384 under PureInference");
+        assert!(format!("{err_reveal_tools:#}").contains("tool_calls_digest_sha384"));
+
+        // 2. [R6-N-L6] Orphaned `nullifier_source` (without `account_nullifier_sha384`) MUST fail!
+        let mut orphaned_src = base_pure.clone();
+        orphaned_src.task_id = None;
+        orphaned_src.account_nullifier_sha384 = None;
+        orphaned_src.nullifier_source = Some("zk-jwt-sub".to_string());
+        let err_orphan = SignedSummaryReceipt::sign(orphaned_src, &kp)
+            .unwrap()
+            .verify(Some(&vk))
+            .expect_err("orphaned nullifier_source MUST fail verify()");
+        assert!(format!("{err_orphan:#}").contains("orphaned nullifier_source"));
+
+        // Even ApiProvenance MUST reject orphaned `nullifier_source`!
+        let mut orphaned_api = base_pure.clone();
+        orphaned_api.assurance_tier = AssuranceTier::ApiProvenance;
+        orphaned_api.task_id = None;
+        orphaned_api.account_nullifier_sha384 = None;
+        orphaned_api.nullifier_source = Some("anthropic-org".to_string());
+        assert!(
+            SignedSummaryReceipt::sign(orphaned_api, &kp)
+                .unwrap()
+                .verify(Some(&vk))
+                .is_err()
+        );
+
+        // 3. [R6-N-L6] Task-bound PureInference and PinnedSandbox WITHOUT `account_nullifier_sha384`
+        //    MUST fail verify(), matching live HTTP/WS producer invariants!
+        let mut task_no_nul_pure = base_pure.clone();
+        task_no_nul_pure.task_id = Some("task-l6-pure".to_string());
+        task_no_nul_pure.account_nullifier_sha384 = None;
+        task_no_nul_pure.nullifier_source = None;
+        let err_pure_nul = SignedSummaryReceipt::sign(task_no_nul_pure, &kp)
+            .unwrap()
+            .verify(Some(&vk))
+            .expect_err("task-bound PureInference without account_nullifier_sha384 MUST fail verify()");
+        assert!(format!("{err_pure_nul:#}").contains("account_nullifier_sha384"));
+
+        let mut task_no_nul_pinned = make_sample_summary(2, clean_root, None, None);
+        task_no_nul_pinned.assurance_tier = AssuranceTier::PinnedSandbox;
+        task_no_nul_pinned.repo_commit_sha = Some("a".repeat(40));
+        task_no_nul_pinned.task_id = Some("task-l6-pinned".to_string());
+        task_no_nul_pinned.account_nullifier_sha384 = None;
+        task_no_nul_pinned.nullifier_source = None;
+        let err_pinned_nul = SignedSummaryReceipt::sign(task_no_nul_pinned, &kp)
+            .unwrap()
+            .verify(Some(&vk))
+            .expect_err("task-bound PinnedSandbox without account_nullifier_sha384 MUST fail verify()");
+        assert!(format!("{err_pinned_nul:#}").contains("account_nullifier_sha384"));
+
+        // Non-task-bound PureInference (task_id=None, nullifier=None, source=None) still passes!
+        let mut no_task_pure = base_pure;
+        no_task_pure.task_id = None;
+        no_task_pure.account_nullifier_sha384 = None;
+        no_task_pure.nullifier_source = None;
+        SignedSummaryReceipt::sign(no_task_pure, &kp)
+            .unwrap()
+            .verify(Some(&vk))
+            .expect("non-task-bound PureInference without nullifier must still pass");
+    }
+
+    #[test]
+    fn test_r7_h1_anti_body_tamper_mode_and_l2_task_id_and_l3_max_turns() {
+        let kp = PqDualKeypair::generate().unwrap();
+        let vk = kp.verifying_key();
+        let entry = make_turn_entry(1, b"{\"input\":\"hi\"}", b"{\"output\":\"ok\"}");
+        let root = compute_merkle_root_sha384(&[compute_turn_leaf_sha384(&entry.leaf)]);
+        let base = make_sample_summary(1, root, None, None);
+
+        // 1. [R7-N-H1] `anti_body_tamper_mode` consistency with `strict_body_zk_all_turns`.
+        let mut prev_ok = base.clone();
+        prev_ok.anti_body_tamper_mode = Some(BODY_INTEGRITY_MODE_PREVENTIVE_ZK.to_string());
+        prev_ok.strict_body_zk_all_turns = Some(true);
+        SignedSummaryReceipt::sign(prev_ok, &kp)
+            .unwrap()
+            .verify(Some(&vk))
+            .expect("preventive-zk with strict_body_zk_all_turns=Some(true) must pass");
+
+        let mut prev_bad_false = base.clone();
+        prev_bad_false.anti_body_tamper_mode = Some(BODY_INTEGRITY_MODE_PREVENTIVE_ZK.to_string());
+        prev_bad_false.strict_body_zk_all_turns = Some(false);
+        assert!(
+            SignedSummaryReceipt::sign(prev_bad_false, &kp)
+                .unwrap()
+                .verify(Some(&vk))
+                .is_err(),
+            "preventive-zk with strict_body_zk_all_turns=Some(false) MUST fail"
+        );
+
+        let mut prev_bad_none = base.clone();
+        prev_bad_none.anti_body_tamper_mode = Some(BODY_INTEGRITY_MODE_PREVENTIVE_ZK.to_string());
+        prev_bad_none.strict_body_zk_all_turns = None;
+        assert!(
+            SignedSummaryReceipt::sign(prev_bad_none, &kp)
+                .unwrap()
+                .verify(Some(&vk))
+                .is_err(),
+            "preventive-zk with strict_body_zk_all_turns=None MUST fail"
+        );
+
+        let mut close_ok = base.clone();
+        close_ok.anti_body_tamper_mode =
+            Some(BODY_INTEGRITY_MODE_RELAY_ATTESTED_CLOSE_AUDIT.to_string());
+        close_ok.strict_body_zk_all_turns = Some(false);
+        SignedSummaryReceipt::sign(close_ok, &kp)
+            .unwrap()
+            .verify(Some(&vk))
+            .expect("relay-attested-close-audit with strict_body_zk_all_turns=Some(false) must pass");
+
+        let mut close_bad_true = base.clone();
+        close_bad_true.anti_body_tamper_mode =
+            Some(BODY_INTEGRITY_MODE_RELAY_ATTESTED_CLOSE_AUDIT.to_string());
+        close_bad_true.strict_body_zk_all_turns = Some(true);
+        assert!(
+            SignedSummaryReceipt::sign(close_bad_true, &kp)
+                .unwrap()
+                .verify(Some(&vk))
+                .is_err(),
+            "relay-attested-close-audit with strict_body_zk_all_turns=Some(true) MUST fail"
+        );
+
+        let mut unknown_mode = base.clone();
+        unknown_mode.anti_body_tamper_mode = Some("unrecognized-mode".to_string());
+        assert!(
+            SignedSummaryReceipt::sign(unknown_mode, &kp)
+                .unwrap()
+                .verify(Some(&vk))
+                .is_err(),
+            "unrecognized anti_body_tamper_mode MUST fail"
+        );
+
+        let mut legacy_none = base.clone();
+        legacy_none.anti_body_tamper_mode = None;
+        let signed_legacy = SignedSummaryReceipt::sign(legacy_none, &kp).unwrap();
+        assert!(
+            !serde_json::to_string(&signed_legacy)
+                .unwrap()
+                .contains("anti_body_tamper_mode"),
+            "None anti_body_tamper_mode must omit field for legacy backward compatibility"
+        );
+        signed_legacy
+            .verify(Some(&vk))
+            .expect("legacy summary without anti_body_tamper_mode must verify");
+
+        // 2. [R7-N-L2] Any present `task_id` (including whitespace-only `Some("   ")`) MUST fail
+        //    strict validation across ALL tiers even when nullifier is absent!
+        for bad_tid in [
+            "".to_string(),
+            "   ".to_string(),
+            "\t\n".to_string(),
+            " task-1 ".to_string(),
+            "task\n1".to_string(),
+            "task\0id".to_string(),
+            "t".repeat(MAX_TASK_ID_BYTES + 1),
+        ] {
+            for tier in [
+                AssuranceTier::PureInference,
+                AssuranceTier::PinnedSandbox,
+                AssuranceTier::ApiProvenance,
+            ] {
+                let mut s = base.clone();
+                s.assurance_tier = tier;
+                if tier == AssuranceTier::PinnedSandbox {
+                    s.repo_commit_sha = Some("a".repeat(40));
+                }
+                s.task_id = Some(bad_tid.clone());
+                s.account_nullifier_sha384 = None;
+                s.nullifier_source = None;
+                let err = SignedSummaryReceipt::sign(s, &kp)
+                    .unwrap()
+                    .verify(Some(&vk))
+                    .expect_err(&format!("invalid task_id {bad_tid:?} on {tier:?} MUST fail"));
+                assert!(
+                    format!("{err:#}").contains("invalid task_id"),
+                    "unexpected task_id error: {err:#}"
+                );
+            }
+        }
+
+        // 3. [R7-N-L3] `turns_count > MAX_SUMMARY_TURNS` MUST fail BOTH `verify()` AND
+        //    `reveal_turns_from_archive()` immediately before building proofs/bodies!
+        let mut oversized_turns = base;
+        oversized_turns.assurance_tier = AssuranceTier::ApiProvenance;
+        oversized_turns.turns_count = MAX_SUMMARY_TURNS + 1;
+        let signed_oversized = SignedSummaryReceipt::sign(oversized_turns, &kp).unwrap();
+        let err_verify = signed_oversized
+            .verify(Some(&vk))
+            .expect_err("turns_count > MAX_SUMMARY_TURNS MUST fail verify()");
+        assert!(format!("{err_verify:#}").contains("exceeding maximum allowed"));
+
+        let small_archive = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: signed_oversized.payload.conn_id,
+            turns: vec![entry],
+        };
+        let err_reveal = reveal_turns_from_archive(&signed_oversized, &small_archive, &[])
+            .expect_err("reveal_turns_from_archive MUST reject turns_count > MAX_SUMMARY_TURNS early");
+        assert!(format!("{err_reveal:#}").contains("exceeds maximum allowed"));
+    }
+
+    #[test]
+    fn test_r7_h2_m5_atomic_generation_manifest_flock_resolver_and_rollback_sync_backup() {
+        let dir = TestTempDir::new("r7-h2-m5-gen");
+        let summary_path = dir.path().join("conn-001.summary.receipt.json");
+        let enc_path = dir.path().join("conn-001.audit.enc");
+        let key_path = dir.path().join("conn-001.audit.key");
+
+        // 1. No manifest yet -> `resolve_generation_bundle_paths` falls back to direct paths.
+        let (r_sum, r_enc, r_key) =
+            resolve_generation_bundle_paths(&summary_path, &enc_path, &key_path).unwrap();
+        assert_eq!((r_sum, r_enc, r_key), (summary_path.clone(), enc_path.clone(), key_path.clone()));
+
+        // 2. Publish v1 via `persist_summary_and_audit_bundle_atomic`.
+        let v1_summary = b"{\"gen\":1,\"summary\":\"v1\"}\n";
+        let v1_enc = b"NLDRAUD1-r7-v1-ciphertext";
+        let v1_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+        persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &summary_path,
+            &enc_path,
+            &key_path,
+            v1_summary,
+            v1_enc,
+            v1_key,
+        )
+        .expect("v1 atomic generation publication must succeed");
+
+        let manifest_path = dir.path().join(".conn-001.gen.json");
+        assert!(manifest_path.is_file(), "atomic generation manifest must exist");
+
+        let (g1_sum, g1_enc, g1_key) =
+            resolve_generation_bundle_paths(&summary_path, &enc_path, &key_path).unwrap();
+        assert_ne!(g1_sum, summary_path, "must resolve into immutable generation dir");
+        assert_eq!(fs::read(&g1_sum).unwrap(), v1_summary);
+        assert_eq!(fs::read(&g1_enc).unwrap(), v1_enc);
+        assert_eq!(fs::read(&g1_key).unwrap(), v1_key);
+
+        // 3. Simulated mid-rename crash on top-level compatibility files (`enc_path` mutated to v2
+        //    while `summary_path` & `key_path` still hold v1): resolver STILL returns pure v1!
+        fs::write(&enc_path, b"NLDRAUD1-mixed-partial-v2").unwrap();
+        let (crash_sum, crash_enc, crash_key) =
+            resolve_generation_bundle_paths(&summary_path, &enc_path, &key_path).unwrap();
+        assert_eq!(fs::read(&crash_sum).unwrap(), v1_summary);
+        assert_eq!(fs::read(&crash_enc).unwrap(), v1_enc);
+        assert_eq!(fs::read(&crash_key).unwrap(), v1_key);
+
+        // Explicit override path (`wrong.audit.key`) MUST fall back to explicit paths!
+        let alt_key = dir.path().join("wrong.audit.key");
+        fs::write(&alt_key, b"9999999999999999999999999999999999999999999999999999999999999999\n")
+            .unwrap();
+        let (alt_r_sum, alt_r_enc, alt_r_key) =
+            resolve_generation_bundle_paths(&summary_path, &enc_path, &alt_key).unwrap();
+        assert_eq!((alt_r_sum, alt_r_enc, alt_r_key), (summary_path.clone(), enc_path.clone(), alt_key));
+
+        // 4. Tampering with a file inside the immutable generation dir MUST fail closed on SHA-384!
+        fs::write(&g1_enc, b"TAMPERED-IN-GEN-DIR").unwrap();
+        let err_tamper = resolve_generation_bundle_paths(&summary_path, &enc_path, &key_path)
+            .expect_err("tampered immutable generation file MUST fail SHA-384 verification");
+        assert!(format!("{err_tamper:#}").contains("SHA-384 mismatch"));
+
+        // 5. Publish v2 cleanly -> replaces manifest, removes old v1 generation dir, resolves to v2!
+        let v2_summary = b"{\"gen\":2,\"summary\":\"v2\"}\n";
+        let v2_enc = b"NLDRAUD1-r7-v2-ciphertext";
+        let v2_key = b"2222222222222222222222222222222222222222222222222222222222222222\n";
+        persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &summary_path,
+            &enc_path,
+            &key_path,
+            v2_summary,
+            v2_enc,
+            v2_key,
+        )
+        .expect("v2 atomic generation publication must succeed");
+        assert!(!g1_sum.parent().unwrap().exists(), "superseded v1 gen dir must be cleaned up");
+        let (g2_sum, g2_enc, g2_key) =
+            resolve_generation_bundle_paths(&summary_path, &enc_path, &key_path).unwrap();
+        assert_eq!(fs::read(&g2_sum).unwrap(), v2_summary);
+        assert_eq!(fs::read(&g2_enc).unwrap(), v2_enc);
+        assert_eq!(fs::read(&g2_key).unwrap(), v2_key);
+
+        // 6. [R7-N-M5] Rollback `fsync` failure MUST preserve backup directory and return its path!
+        let err_rb = commit_generation_files_atomic(
+            dir.path(),
+            &[
+                (&enc_path, b"NLDRAUD1-v3-fail", "encrypted audit archive"),
+                (&key_path, b"3333333333333333333333333333333333333333333333333333333333333333\n", "audit archive key"),
+                (&summary_path, b"{\"gen\":3}\n", "summary receipt"),
+            ],
+            GenerationFault::FailBeforeRenameIndexAndRollbackSync(1),
+        )
+        .expect_err("rollback directory fsync failure MUST return Err");
+        let err_rb_msg = format!("{err_rb:#}");
+        assert!(
+            err_rb_msg.contains("intact previous generation preserved in")
+                && err_rb_msg.contains(".conn-backup-"),
+            "error must report preserved backup dir path: {err_rb_msg}"
+        );
+        let preserved_backups: Vec<PathBuf> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".conn-backup-"))
+            })
+            .collect();
+        assert_eq!(
+            preserved_backups.len(),
+            1,
+            "backup directory MUST remain intact on disk when rollback fsync fails"
+        );
+        let _ = fs::remove_dir_all(&preserved_backups[0]);
+
+        // [R7-N-M5] `open_dir_for_sync` MUST fail closed on missing or unreadable directory!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert!(open_dir_for_sync(&dir.path().join("nonexistent-dir"), "test").is_err());
+            let no_read_dir = dir.path().join("no-read-dir");
+            fs::create_dir(&no_read_dir).unwrap();
+            fs::set_permissions(&no_read_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            // Skip permission-denied assertion only if running as root (uid 0 bypasses DAC).
+            if unsafe { libc::geteuid() } != 0 {
+                assert!(
+                    open_dir_for_sync(&no_read_dir, "test").is_err(),
+                    "open_dir_for_sync MUST NOT convert PermissionDenied into Ok(None)"
+                );
+            }
+            let _ = fs::set_permissions(&no_read_dir, fs::Permissions::from_mode(0o700));
+        }
+
+        // 7. Concurrent multi-threaded writers serialized by `flock` MUST NEVER produce a mixed gen!
+        let conc_dir = TestTempDir::new("r7-h2-concurrent");
+        let c_sum = conc_dir.path().join("conn-009.summary.receipt.json");
+        let c_enc = conc_dir.path().join("conn-009.audit.enc");
+        let c_key = conc_dir.path().join("conn-009.audit.key");
+        persist_summary_and_audit_bundle_atomic(
+            conc_dir.path(),
+            &c_sum,
+            &c_enc,
+            &c_key,
+            b"GEN:0",
+            b"GEN:0",
+            b"0000000000000000000000000000000000000000000000000000000000000000\n",
+        )
+        .unwrap();
+
+        let handles: Vec<_> = (1u32..=4)
+            .map(|tid| {
+                let d = conc_dir.path().to_path_buf();
+                let s = c_sum.clone();
+                let e = c_enc.clone();
+                let k = c_key.clone();
+                std::thread::spawn(move || {
+                    for iter in 0..4u32 {
+                        let tag = tid * 10 + iter;
+                        let body = format!("GEN:{tag}");
+                        let key_hex = format!("{:064x}\n", tag);
+                        persist_summary_and_audit_bundle_atomic(
+                            &d,
+                            &s,
+                            &e,
+                            &k,
+                            body.as_bytes(),
+                            body.as_bytes(),
+                            key_hex.as_bytes(),
+                        )
+                        .expect("concurrent serialized generation publish must succeed");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("writer thread panicked");
+        }
+        let (final_s, final_e, final_k) =
+            resolve_generation_bundle_paths(&c_sum, &c_enc, &c_key).unwrap();
+        let s_str = fs::read_to_string(&final_s).unwrap();
+        let e_str = fs::read_to_string(&final_e).unwrap();
+        let k_str = fs::read_to_string(&final_k).unwrap();
+        assert_eq!(s_str, e_str, "resolved summary and enc must match exact same generation");
+        let tag: u32 = s_str.strip_prefix("GEN:").unwrap().parse().unwrap();
+        assert_eq!(k_str, format!("{:064x}\n", tag));
+    }
+
+    #[test]
+    fn test_r7_m7_m8_m9_bounded_bundle_parser_16k_request_line_and_capped_archive_writer() {
+        // 1. [R7-N-M8] Shared 16 KiB `MAX_LEAF_REQUEST_LINE_BYTES` round-trips cleanly & rejects >16 KiB.
+        assert_eq!(MAX_LEAF_REQUEST_LINE_BYTES, 16_384);
+        let key = generate_audit_key().unwrap();
+        let mut entry_12k = make_turn_entry(1, b"req", b"resp");
+        entry_12k.leaf.request_line = format!("POST /{} HTTP/1.1", "a".repeat(12_000));
+        assert!(entry_12k.leaf.request_line.len() > 8_192);
+        assert!(entry_12k.leaf.request_line.len() <= MAX_LEAF_REQUEST_LINE_BYTES);
+        let arch_12k = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: 1,
+            turns: vec![entry_12k.clone()],
+        };
+        let ct = encrypt_audit_archive(&arch_12k, &key)
+            .expect("12 KiB request line MUST encrypt cleanly under 16 KiB bound");
+        let dec = decrypt_audit_archive(&ct, &key)
+            .expect("12 KiB request line MUST decrypt cleanly under 16 KiB bound");
+        assert_eq!(dec.turns[0].leaf.request_line, entry_12k.leaf.request_line);
+
+        let mut entry_over_16k = make_turn_entry(1, b"req", b"resp");
+        entry_over_16k.leaf.request_line = "x".repeat(MAX_LEAF_REQUEST_LINE_BYTES + 1);
+        let arch_over_16k = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: 1,
+            turns: vec![entry_over_16k.clone()],
+        };
+        assert!(
+            encrypt_audit_archive(&arch_over_16k, &key).is_err(),
+            "request line > MAX_LEAF_REQUEST_LINE_BYTES MUST be rejected on encrypt"
+        );
+        let over_leaf_json = serde_json::to_vec(&entry_over_16k.leaf).unwrap();
+        assert!(
+            serde_json::from_slice::<TurnLeafRecord>(&over_leaf_json).is_err(),
+            "request line > MAX_LEAF_REQUEST_LINE_BYTES MUST be rejected on deserialize"
+        );
+
+        // 2. [R7-N-M9] Streaming `CappedVecWriter` aborts immediately on exceeding cap.
+        assert_eq!(MAX_AUDIT_ARCHIVE_PLAINTEXT_BYTES, 128 << 20);
+        let big_body = vec![b'Z'; 4096];
+        let small_arch = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: 2,
+            turns: vec![make_turn_entry(1, &big_body, &big_body)],
+        };
+        let full_json = serialize_archive_json_capped(&small_arch, 65_536)
+            .expect("archive under cap must serialize cleanly");
+        assert!(full_json.len() > 256);
+        let err_cap = serialize_archive_json_capped(&small_arch, full_json.len() - 1)
+            .expect_err("CappedVecWriter MUST abort immediately when exceeding max_bytes");
+        assert!(format!("{err_cap:#}").contains("exceeds maximum allowed"));
+
+        // 3. [R7-N-M7] `parse_revealed_turns_bundle_bounded` & strict base64 whitespace rejection.
+        let kp = PqDualKeypair::generate().unwrap();
+        let e1 = make_turn_entry(1, b"hello", b"world");
+        let root = compute_merkle_root_sha384(&[compute_turn_leaf_sha384(&e1.leaf)]);
+        let sum = SignedSummaryReceipt::sign(make_sample_summary(1, root, None, None), &kp).unwrap();
+        let arch = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: sum.payload.conn_id,
+            turns: vec![e1],
+        };
+        let bundle = reveal_turns_from_archive(&sum, &arch, &[1]).unwrap();
+        let valid_bytes = serde_json::to_vec_pretty(&bundle).unwrap();
+        let parsed = parse_revealed_turns_bundle_bounded(&valid_bytes)
+            .expect("valid RevealedTurnsBundle must parse via bounded parser");
+        assert_eq!(parsed, bundle);
+
+        // Strict ASCII whitespace rejection in base64 fields (raw, escaped `\n`, escaped `\u0020`,
+        // AND escaped key `"\u0072equest_body_b64"`).
+        assert!(base64_decoded_len_no_alloc("YQ== ").is_err());
+        assert!(base64_decoded_len_no_alloc("YQ==\n").is_err());
+
+        for (desc, bad_b64_raw) in [
+            ("space in base64", "\"YQ== \""),
+            ("newline escape in base64", "\"YQ==\\n\""),
+            ("unicode space escape in base64", "\"YQ==\\u0020\""),
+        ] {
+            let mut bad_json = serde_json::to_string(&bundle).unwrap();
+            let orig_field = format!("\"request_body_b64\":\"{}\"", bundle.revealed_turns[0].request_body_b64);
+            let repl_field = format!("\"request_body_b64\":{bad_b64_raw}");
+            assert!(bad_json.contains(&orig_field));
+            bad_json = bad_json.replacen(&orig_field, &repl_field, 1);
+            assert!(
+                parse_revealed_turns_bundle_bounded(bad_json.as_bytes()).is_err(),
+                "bounded parser MUST reject {desc}"
+            );
+            assert!(
+                serde_json::from_str::<RevealedTurnsBundle>(&bad_json).is_err(),
+                "serde Deserialize MUST reject {desc}"
+            );
+        }
+
+        // Escaped key disguise (`\u0072equest_body_b64`) with whitespace MUST be caught by raw scanner!
+        let mut disguised_json = serde_json::to_string(&bundle).unwrap();
+        let orig_field = format!("\"request_body_b64\":\"{}\"", bundle.revealed_turns[0].request_body_b64);
+        disguised_json = disguised_json.replacen(&orig_field, "\"\\u0072equest_body_b64\":\"   \"", 1);
+        assert!(
+            parse_revealed_turns_bundle_bounded(disguised_json.as_bytes()).is_err(),
+            "raw pre-scanner MUST catch unicode-escaped key hiding whitespace base64"
+        );
+
+        // Oversized escaped protocol string MUST be rejected before serde scratch allocation!
+        let escaped_proto = format!(
+            "{{\"protocol\":\"{}\",\"summary_merkle_root_sha384\":\"{}\",\"revealed_turns\":[]}}",
+            "\\u0041".repeat(MAX_PROTOCOL_FIELD_LEN + 1),
+            "00".repeat(48)
+        );
+        assert!(
+            parse_revealed_turns_bundle_bounded(escaped_proto.as_bytes()).is_err(),
+            "oversized escaped protocol string MUST be rejected by raw pre-scanner"
+        );
+    }
+
+    #[test]
+    fn test_r8_m2_manifest_post_rename_sync_retains_both_generations() {
+        let dir = TestTempDir::new("r8-m2-manifest-sync");
+        let summary_path = dir.path().join("conn-001.summary.receipt.json");
+        let enc_path = dir.path().join("conn-001.audit.enc");
+        let key_path = dir.path().join("conn-001.audit.key");
+
+        let v1_sum = b"{\"gen\":1,\"summary\":\"v1\"}\n";
+        let v1_enc = b"NLDRAUD1-r8-m2-v1";
+        let v1_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+        persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &summary_path,
+            &enc_path,
+            &key_path,
+            v1_sum,
+            v1_enc,
+            v1_key,
+        )
+        .expect("v1 publish must succeed");
+        let (g1_sum, _, _) =
+            resolve_generation_bundle_paths(&summary_path, &enc_path, &key_path).unwrap();
+        let g1_dir = g1_sum.parent().unwrap().to_path_buf();
+        assert!(g1_dir.is_dir());
+
+        // 1. Pre-rename manifest failure MUST clean up the unpublished v2 generation directory
+        //    and leave the manifest pointing intact to v1!
+        let v2_sum = b"{\"gen\":2,\"summary\":\"v2\"}\n";
+        let v2_enc = b"NLDRAUD1-r8-m2-v2";
+        let v2_key = b"2222222222222222222222222222222222222222222222222222222222222222\n";
+        let err_pre = persist_summary_and_audit_bundle_atomic_inner(
+            dir.path(),
+            &summary_path,
+            &enc_path,
+            &key_path,
+            v2_sum,
+            v2_enc,
+            v2_key,
+            GenerationFault::FailManifestPreRename,
+        )
+        .expect_err("pre-rename manifest failure must return Err");
+        assert!(format!("{err_pre:#}").contains("pre-rename"));
+        let gen_dirs_after_pre: Vec<PathBuf> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| is_valid_gen_dir_name(n, "conn-001"))
+            })
+            .collect();
+        assert_eq!(
+            gen_dirs_after_pre,
+            vec![g1_dir.clone()],
+            "pre-rename failure must remove unpublished generation dir and retain v1"
+        );
+        let b1 = read_verified_generation_bundle(&summary_path, &enc_path, &key_path).unwrap();
+        assert_eq!(b1.summary_bytes, v1_sum);
+
+        // 2. Post-rename parent fsync failure (indeterminate durability): the manifest rename
+        //    ALREADY occurred, so BOTH v1 and v2 generation dirs MUST be retained and readers
+        //    MUST resolve & read v2 cleanly (manifest NEVER points at missing files)!
+        let err_post = persist_summary_and_audit_bundle_atomic_inner(
+            dir.path(),
+            &summary_path,
+            &enc_path,
+            &key_path,
+            v2_sum,
+            v2_enc,
+            v2_key,
+            GenerationFault::FailManifestPostRenameSync,
+        )
+        .expect_err("post-rename manifest parent fsync failure must return Err");
+        let err_post_msg = format!("{err_post:#}");
+        assert!(
+            err_post_msg.contains("retaining both generations"),
+            "unexpected post-rename sync error: {err_post_msg}"
+        );
+        let gen_dirs_after_post: Vec<PathBuf> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| is_valid_gen_dir_name(n, "conn-001"))
+            })
+            .collect();
+        assert_eq!(
+            gen_dirs_after_post.len(),
+            2,
+            "post-rename manifest sync failure MUST retain BOTH v1 and v2 generation directories"
+        );
+        assert!(g1_dir.is_dir(), "previous generation v1 must still exist");
+        let b2 = read_verified_generation_bundle(&summary_path, &enc_path, &key_path)
+            .expect("reader MUST resolve & verify v2 even after post-rename parent sync error");
+        assert_eq!(b2.summary_bytes, v2_sum);
+        assert_eq!(b2.enc_bytes, v2_enc);
+        assert_eq!(b2.key_bytes.as_slice(), v2_key);
+    }
+
+    #[test]
+    fn test_r8_m3_locked_generation_reader_manifest_lock_paths_and_concurrency() {
+        let dir = TestTempDir::new("r8-m3-locked-reader");
+        let summary_path = dir.path().join("conn-007.summary.receipt.json");
+        let enc_path = dir.path().join("conn-007.audit.enc");
+        let key_path = dir.path().join("conn-007.audit.key");
+
+        // 1. `generation_manifest_and_lock_paths` exact path convention.
+        let (expected_manifest, expected_lock) =
+            generation_manifest_and_lock_paths(&summary_path).expect("valid manifest/lock paths");
+        assert_eq!(expected_manifest, dir.path().join(".conn-007.gen.json"));
+        assert_eq!(expected_lock, dir.path().join(".conn-007.gen.lock"));
+        assert!(generation_manifest_and_lock_paths(Path::new("/")).is_none());
+
+        // 2. Standalone non-manifest compatibility bundle reads cleanly WITHOUT creating `.gen.lock`.
+        let standalone_sum = b"{\"standalone\":true}\n";
+        let standalone_enc = b"NLDRAUD1-standalone";
+        let standalone_key = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+        write_private_file_atomic(&summary_path, standalone_sum).unwrap();
+        write_private_file_atomic(&enc_path, standalone_enc).unwrap();
+        write_private_file_atomic(&key_path, standalone_key).unwrap();
+        let standalone = read_verified_generation_bundle(&summary_path, &enc_path, &key_path)
+            .expect("standalone bundle without manifest must read cleanly");
+        assert_eq!(standalone.summary_path, summary_path);
+        assert_eq!(standalone.enc_path, enc_path);
+        assert_eq!(standalone.key_path, key_path);
+        assert_eq!(standalone.summary_bytes, standalone_sum);
+        assert_eq!(standalone.enc_bytes, standalone_enc);
+        assert_eq!(standalone.key_bytes.as_slice(), standalone_key);
+        assert!(
+            format!("{standalone:?}").contains("<redacted>"),
+            "Debug impl must redact key_bytes"
+        );
+        assert!(
+            !expected_lock.exists(),
+            "reading standalone bundle without manifest must not create stray lockfile"
+        );
+
+        // 3. Publish generation v1 -> publisher creates `.conn-007.gen.lock` and `.conn-007.gen.json`,
+        //    and `read_verified_generation_bundle` reads exact pinned generation bytes even if
+        //    compatibility files are corrupted on disk.
+        let v1_sum = b"GEN:100";
+        let v1_enc = b"GEN:100";
+        let v1_key = format!("{:064x}\n", 100u32);
+        persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &summary_path,
+            &enc_path,
+            &key_path,
+            v1_sum,
+            v1_enc,
+            v1_key.as_bytes(),
+        )
+        .expect("v1 publish must succeed");
+        assert!(expected_manifest.is_file());
+        #[cfg(unix)]
+        assert!(expected_lock.is_file(), "publisher must use .<stem>.gen.lock");
+
+        fs::write(&enc_path, b"CORRUPTED-COMPAT-ENC").unwrap();
+        let pinned = read_verified_generation_bundle(&summary_path, &enc_path, &key_path)
+            .expect("locked reader must read pinned generation cleanly");
+        assert_ne!(pinned.summary_path, summary_path);
+        assert_eq!(pinned.summary_bytes, v1_sum);
+        assert_eq!(pinned.enc_bytes, v1_enc);
+        assert_eq!(pinned.key_bytes.as_slice(), v1_key.as_bytes());
+
+        // 4. Tampered generation file MUST fail SHA-384 check inside `read_verified_generation_bundle`.
+        let orig_gen_enc = pinned.enc_bytes.clone();
+        fs::write(&pinned.enc_path, b"TAMPERED-PINNED-ENC").unwrap();
+        let err_tamper = read_verified_generation_bundle(&summary_path, &enc_path, &key_path)
+            .expect_err("tampered pinned generation file must fail SHA-384 check");
+        assert!(format!("{err_tamper:#}").contains("SHA-384 mismatch"));
+        fs::write(&pinned.enc_path, &orig_gen_enc).unwrap();
+
+        // 5. On Unix, holding `LOCK_SH` blocks concurrent publisher until reader drops the lock,
+        //    and multi-threaded concurrent writers + locked readers NEVER observe NotFound or mixed gens!
+        #[cfg(unix)]
+        {
+            use std::sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            };
+
+            let shared_guard = acquire_bundle_flock_shared(&expected_lock, false)
+                .expect("acquire shared flock")
+                .expect("lock file exists");
+            let writer_done = Arc::new(AtomicBool::new(false));
+            let writer_done_bg = Arc::clone(&writer_done);
+            let d = dir.path().to_path_buf();
+            let s = summary_path.clone();
+            let e = enc_path.clone();
+            let k = key_path.clone();
+            let writer_handle = std::thread::spawn(move || {
+                let key_hex = format!("{:064x}\n", 200u32);
+                persist_summary_and_audit_bundle_atomic(
+                    &d,
+                    &s,
+                    &e,
+                    &k,
+                    b"GEN:200",
+                    b"GEN:200",
+                    key_hex.as_bytes(),
+                )
+                .expect("writer completes once shared lock released");
+                writer_done_bg.store(true, Ordering::SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            assert!(
+                !writer_done.load(Ordering::SeqCst),
+                "publisher MUST block on LOCK_EX while reader holds LOCK_SH"
+            );
+            drop(shared_guard);
+            writer_handle.join().expect("writer thread panicked");
+            assert!(writer_done.load(Ordering::SeqCst));
+
+            // Stress test: concurrent writers and locked readers MUST NEVER observe errors or mixed gens!
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut reader_handles = Vec::new();
+            for _ in 0..3 {
+                let stop_r = Arc::clone(&stop);
+                let rs = summary_path.clone();
+                let re = enc_path.clone();
+                let rk = key_path.clone();
+                reader_handles.push(std::thread::spawn(move || {
+                    let mut reads = 0usize;
+                    while !stop_r.load(Ordering::Relaxed) || reads < 5 {
+                        let b = read_verified_generation_bundle(&rs, &re, &rk)
+                            .expect("locked reader must never hit NotFound or torn gen");
+                        assert_eq!(b.summary_bytes, b.enc_bytes);
+                        let tag_str = std::str::from_utf8(&b.summary_bytes).unwrap();
+                        let tag: u32 = tag_str.strip_prefix("GEN:").unwrap().parse().unwrap();
+                        assert_eq!(
+                            b.key_bytes.as_slice(),
+                            format!("{:064x}\n", tag).as_bytes(),
+                            "pinned key must match pinned summary/enc generation"
+                        );
+                        reads += 1;
+                    }
+                }));
+            }
+            let mut writer_handles = Vec::new();
+            for tid in 1u32..=3 {
+                let d = dir.path().to_path_buf();
+                let ws = summary_path.clone();
+                let we = enc_path.clone();
+                let wk = key_path.clone();
+                writer_handles.push(std::thread::spawn(move || {
+                    for iter in 0..6u32 {
+                        let tag = tid * 100 + iter;
+                        let body = format!("GEN:{tag}");
+                        let key_hex = format!("{:064x}\n", tag);
+                        persist_summary_and_audit_bundle_atomic(
+                            &d,
+                            &ws,
+                            &we,
+                            &wk,
+                            body.as_bytes(),
+                            body.as_bytes(),
+                            key_hex.as_bytes(),
+                        )
+                        .expect("concurrent writer must succeed");
+                    }
+                }));
+            }
+            for wh in writer_handles {
+                wh.join().expect("writer panicked");
+            }
+            stop.store(true, Ordering::SeqCst);
+            for rh in reader_handles {
+                rh.join().expect("reader panicked");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r8_m4_sync_dir_file_propagates_einval_erofs_unsupported_and_preserves_rollback_backup() {
+        use std::os::fd::FromRawFd as _;
+
+        let dir = TestTempDir::new("r8-m4-dir-sync");
+
+        // 1. `check_dir_sync_result` MUST propagate EINVAL, EROFS, ENOTSUP, EOPNOTSUPP, and Unsupported!
+        for err in [
+            io::Error::from_raw_os_error(libc::EINVAL),
+            io::Error::from_raw_os_error(libc::EROFS),
+            io::Error::from_raw_os_error(libc::ENOTSUP),
+            io::Error::from_raw_os_error(libc::EOPNOTSUPP),
+            io::Error::new(io::ErrorKind::Unsupported, "fsync unsupported"),
+        ] {
+            assert!(
+                check_dir_sync_result(Err(err), dir.path(), "test rollback dir").is_err(),
+                "sync_dir_file MUST NOT convert EINVAL/EROFS/Unsupported into Ok(())"
+            );
+        }
+
+        // 2. Real kernel `fsync` on a POSIX pipe fd returns `EINVAL` -> `sync_dir_file` MUST return Err!
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for `libc::pipe`.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: both pipe fds were just returned by `libc::pipe`.
+        let pipe_read = unsafe { fs::File::from_raw_fd(fds[0]) };
+        let _pipe_write = unsafe { fs::File::from_raw_fd(fds[1]) };
+        let pipe_err = sync_dir_file(&pipe_read, dir.path(), "pipe-einval-test")
+            .expect_err("sync_dir_file on pipe fd (real kernel EINVAL) MUST return Err");
+        assert!(format!("{pipe_err:#}").contains("failed to fsync"));
+
+        // 3. Rollback receiving EINVAL on directory fsync MUST preserve the `.conn-backup-*` dir!
+        let enc_path = dir.path().join("conn-001.audit.enc");
+        let key_path = dir.path().join("conn-001.audit.key");
+        let summary_path = dir.path().join("conn-001.summary.receipt.json");
+        write_private_file_atomic(&enc_path, b"v1-enc").unwrap();
+        write_private_file_atomic(&key_path, b"v1-key").unwrap();
+        write_private_file_atomic(&summary_path, b"v1-sum").unwrap();
+
+        let err = commit_generation_files_atomic(
+            dir.path(),
+            &[
+                (&enc_path, b"v2-enc", "encrypted audit archive"),
+                (&key_path, b"v2-key", "audit archive key"),
+                (&summary_path, b"v2-sum", "summary receipt"),
+            ],
+            GenerationFault::FailBeforeRenameIndexAndRollbackEinval(1),
+        )
+        .expect_err("rollback EINVAL dir fsync must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("intact previous generation preserved in")
+                && msg.contains(".conn-backup-"),
+            "error must report preserved backup dir on EINVAL rollback sync failure: {msg}"
+        );
+        let preserved_backups: Vec<PathBuf> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".conn-backup-"))
+            })
+            .collect();
+        assert_eq!(
+            preserved_backups.len(),
+            1,
+            "backup dir MUST be preserved when rollback dir sync returns EINVAL"
+        );
+    }
+
+    #[test]
+    fn test_r8_m5_safe_previous_gen_cleanup_and_strict_gen_dir_name() {
+        // 1. Strict `is_valid_gen_dir_name` format checks.
+        assert!(is_valid_gen_dir_name(
+            ".conn-001.gen-42-0123456789abcdef0123456789abcdef",
+            "conn-001"
+        ));
+        for bad in [
+            ".conn-001.gen-unrelated",
+            ".conn-001.gen-42-short",
+            ".conn-001.gen-42-0123456789ABCDEF0123456789abcdef", // uppercase hex
+            ".conn-001.gen-42-0123456789abcdef0123456789abcdef00", // 34 hex chars
+            ".conn-001.gen-abc-0123456789abcdef0123456789abcdef", // non-digit pid
+            ".conn-001.gen--0123456789abcdef0123456789abcdef", // empty pid
+            ".conn-001.gen-42-0123456789abcdef0123456789abcdef-extra",
+            ".conn-002.gen-42-0123456789abcdef0123456789abcdef", // wrong stem
+            "../.conn-001.gen-42-0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(
+                !is_valid_gen_dir_name(bad, "conn-001"),
+                "invalid generation dir name {bad:?} MUST be rejected"
+            );
+        }
+
+        let dir = TestTempDir::new("r8-m5-safe-cleanup");
+        let summary_path = dir.path().join("conn-001.summary.receipt.json");
+        let enc_path = dir.path().join("conn-001.audit.enc");
+        let key_path = dir.path().join("conn-001.audit.key");
+
+        // 2. Publish v1, plant an unexpected file AND subdirectory inside v1's gen dir, then publish v2:
+        //    the 3 known artifacts are unlinked, while unexpected files & subdirs MUST survive!
+        let v1_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+        let v2_key = b"2222222222222222222222222222222222222222222222222222222222222222\n";
+        persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &summary_path,
+            &enc_path,
+            &key_path,
+            b"v1-sum",
+            b"v1-enc",
+            v1_key,
+        )
+        .unwrap();
+        let (g1_sum, g1_enc, g1_key) =
+            resolve_generation_bundle_paths(&summary_path, &enc_path, &key_path).unwrap();
+        let g1_dir = g1_sum.parent().unwrap().to_path_buf();
+        let unexpected_file = g1_dir.join("unrelated-user-file.txt");
+        let unexpected_sub = g1_dir.join("unrelated-subdir");
+        let unexpected_nested = unexpected_sub.join("nested.txt");
+        fs::write(&unexpected_file, b"DO-NOT-DELETE").unwrap();
+        fs::create_dir(&unexpected_sub).unwrap();
+        fs::write(&unexpected_nested, b"DO-NOT-DELETE-NESTED").unwrap();
+
+        persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &summary_path,
+            &enc_path,
+            &key_path,
+            b"v2-sum",
+            b"v2-enc",
+            v2_key,
+        )
+        .unwrap();
+        assert!(!g1_sum.exists(), "known summary artifact must be unlinked");
+        assert!(!g1_enc.exists(), "known enc artifact must be unlinked");
+        assert!(!g1_key.exists(), "known key artifact must be unlinked");
+        assert_eq!(
+            fs::read(&unexpected_file).unwrap(),
+            b"DO-NOT-DELETE",
+            "unexpected file inside old gen dir MUST survive cleanup"
+        );
+        assert_eq!(
+            fs::read(&unexpected_nested).unwrap(),
+            b"DO-NOT-DELETE-NESTED",
+            "unexpected subdirectory inside old gen dir MUST survive cleanup"
+        );
+
+        // 3. Stale/mismatched previous manifest pointing at a different bundle's identity MUST NOT
+        //    authorize deleting that directory!
+        let other_gen_name = ".conn-001.gen-999-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other_gen_dir = dir.path().join(other_gen_name);
+        fs::create_dir(&other_gen_dir).unwrap();
+        let other_sum = other_gen_dir.join(GEN_SUMMARY_FILENAME);
+        fs::write(&other_sum, b"other-bundle-summary").unwrap();
+        let (manifest_path, _) = generation_manifest_and_lock_paths(&summary_path).unwrap();
+        let mismatched_manifest = BundleGenerationManifest {
+            version: BUNDLE_GEN_MANIFEST_VERSION,
+            generation_dir: other_gen_name.to_string(),
+            summary_sha384: hex::encode(sha384_bytes(b"other-bundle-summary")),
+            enc_sha384: hex::encode(sha384_bytes(b"other")),
+            key_sha384: hex::encode(sha384_bytes(b"other")),
+            summary_file_name: Some("conn-001.summary.receipt.json".to_string()),
+            enc_file_name: Some("different-bundle.audit.enc".to_string()),
+            key_file_name: Some("conn-001.audit.key".to_string()),
+        };
+        write_private_file_atomic(
+            &manifest_path,
+            &serde_json::to_vec_pretty(&mismatched_manifest).unwrap(),
+        )
+        .unwrap();
+        persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &summary_path,
+            &enc_path,
+            &key_path,
+            b"v3-sum",
+            b"v3-enc",
+            v2_key,
+        )
+        .unwrap();
+        assert!(
+            other_sum.is_file(),
+            "directory referenced by manifest with mismatched bundle identity MUST NOT be deleted"
+        );
+    }
+
+    #[test]
+    fn test_r8_m8_prevalidate_rejects_positional_array_structs() {
+        let kp = PqDualKeypair::generate().unwrap();
+        let e1 = make_turn_entry(1, b"hello", b"world");
+        let e2 = make_turn_entry(2, b"foo", b"bar");
+        let root = compute_merkle_root_sha384(&[
+            compute_turn_leaf_sha384(&e1.leaf),
+            compute_turn_leaf_sha384(&e2.leaf),
+        ]);
+        let sum = SignedSummaryReceipt::sign(make_sample_summary(2, root, None, None), &kp).unwrap();
+        let arch = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: sum.payload.conn_id,
+            turns: vec![e1, e2],
+        };
+        let bundle = reveal_turns_from_archive(&sum, &arch, &[1]).unwrap();
+        assert!(
+            !bundle.revealed_turns[0].merkle_proof.steps.is_empty(),
+            "2-turn bundle exercises non-empty MerkleProof steps"
+        );
+
+        // Sanity: valid object-form bundle (including explicit `null` optional UTF-8 fields) passes!
+        let mut valid_with_nulls = serde_json::to_value(&bundle).unwrap();
+        valid_with_nulls["revealed_turns"][0]["request_body_utf8"] = serde_json::Value::Null;
+        let valid_bytes = serde_json::to_vec(&valid_with_nulls).unwrap();
+        assert_eq!(
+            parse_revealed_turns_bundle_bounded(&valid_bytes).unwrap().revealed_turns[0].request_body_utf8,
+            None
+        );
+
+        let zero_sha = "00".repeat(48);
+        let empty_tools = empty_tool_calls_digest_sha384_hex();
+
+        // 1. Positional array at root (`RevealedTurnsBundle`) MUST be rejected!
+        let pos_root = format!(r#"["noldor-reveal-v1","{zero_sha}",[]]"#);
+        let err_root = parse_revealed_turns_bundle_bounded(pos_root.as_bytes())
+            .expect_err("positional-array root RevealedTurnsBundle MUST fail pre-validation");
+        assert!(format!("{err_root:#}").contains("root must be an object"));
+
+        // 2. Positional array for `revealed_turns` element (`RevealedTurn`) MUST be rejected!
+        let pos_turn = format!(
+            r#"{{"protocol":"noldor-reveal-v1","summary_merkle_root_sha384":"{zero_sha}","revealed_turns":[[{{}},{{}},"",""]]}}"#
+        );
+        let err_turn = parse_revealed_turns_bundle_bounded(pos_turn.as_bytes())
+            .expect_err("positional-array RevealedTurn MUST fail pre-validation");
+        assert!(format!("{err_turn:#}").contains("revealed_turns must be a JSON object"));
+
+        // 3. Positional array for `leaf` (`TurnLeafRecord`) MUST be rejected (even with huge escaped string)!
+        let pos_leaf = format!(
+            r#"{{"protocol":"noldor-reveal-v1","summary_merkle_root_sha384":"{zero_sha}","revealed_turns":[{{"leaf":[1,"{}","{zero_sha}","{zero_sha}","gpt-5.4","high","{empty_tools}"],"merkle_proof":{{"leaf_index":0,"total_leaves":1,"steps":[]}},"request_body_b64":"","response_body_b64":""}}]}}"#,
+            "\\u0041".repeat(MAX_LEAF_REQUEST_LINE_BYTES + 16),
+        );
+        let err_leaf = parse_revealed_turns_bundle_bounded(pos_leaf.as_bytes())
+            .expect_err("positional-array TurnLeafRecord MUST fail pre-validation");
+        assert!(format!("{err_leaf:#}").contains("field 'leaf' must be a JSON object"));
+
+        // 4. Positional array for `leaf` hidden behind unicode-escaped key `"\u006ceaf"` MUST be rejected!
+        let escaped_key_leaf = pos_leaf.replacen("\"leaf\":", "\"\\u006ceaf\":", 1);
+        let err_esc_leaf = parse_revealed_turns_bundle_bounded(escaped_key_leaf.as_bytes())
+            .expect_err("unicode-escaped positional-array leaf MUST fail pre-validation");
+        assert!(format!("{err_esc_leaf:#}").contains("field 'leaf' must be a JSON object"));
+
+        // 5. Positional array for `merkle_proof` (`MerkleProof`) MUST be rejected!
+        let pos_proof = format!(
+            r#"{{"protocol":"noldor-reveal-v1","summary_merkle_root_sha384":"{zero_sha}","revealed_turns":[{{"leaf":{{"turn_index":1,"request_line":"POST /v1 HTTP/1.1","request_body_sha384":"{zero_sha}","response_body_sha384":"{zero_sha}","canonical_model":"m","reasoning_effort":"low","tool_calls_digest_sha384":"{empty_tools}"}},"merkle_proof":[0,1,[]],"request_body_b64":"","response_body_b64":""}}]}}"#
+        );
+        let err_proof = parse_revealed_turns_bundle_bounded(pos_proof.as_bytes())
+            .expect_err("positional-array MerkleProof MUST fail pre-validation");
+        assert!(format!("{err_proof:#}").contains("field 'merkle_proof' must be a JSON object"));
+
+        // 6. Positional array for `steps` element (`MerkleProofStep`) MUST be rejected!
+        let pos_step = format!(
+            r#"{{"protocol":"noldor-reveal-v1","summary_merkle_root_sha384":"{zero_sha}","revealed_turns":[{{"leaf":{{"turn_index":1,"request_line":"POST /v1 HTTP/1.1","request_body_sha384":"{zero_sha}","response_body_sha384":"{zero_sha}","canonical_model":"m","reasoning_effort":"low","tool_calls_digest_sha384":"{empty_tools}"}},"merkle_proof":{{"leaf_index":0,"total_leaves":2,"steps":[["{}",false]]}},"request_body_b64":"","response_body_b64":""}}]}}"#,
+            "\\u0030".repeat(MAX_HEX_DIGEST_FIELD_LEN + 16),
+        );
+        let err_step = parse_revealed_turns_bundle_bounded(pos_step.as_bytes())
+            .expect_err("positional-array MerkleProofStep MUST fail pre-validation");
+        assert!(format!("{err_step:#}").contains("MerkleProof steps must be a JSON object"));
+    }
+
+    #[test]
+    fn test_r8_m11_local_audit_archive_bounded_turns_deserializer() {
+        let zero_sha = "00".repeat(48);
+        let empty_tools = empty_tool_calls_digest_sha384_hex();
+        let single_turn = format!(
+            r#"{{"leaf":{{"turn_index":1,"request_line":"POST /v1 HTTP/1.1","request_body_sha384":"{zero_sha}","response_body_sha384":"{zero_sha}","canonical_model":"m","reasoning_effort":"low","tool_calls_digest_sha384":"{empty_tools}"}},"request_body_encoding":"identity","request_body_zstd_b64":"","response_body_zstd_b64":""}}"#
+        );
+
+        let mut raw_json =
+            String::with_capacity((single_turn.len() + 1) * (MAX_SUMMARY_TURNS + 2) + 128);
+        raw_json.push_str(r#"{"version":1,"host":"api.openai.com","conn_id":1,"turns":["#);
+        for i in 0..=MAX_SUMMARY_TURNS {
+            if i > 0 {
+                raw_json.push(',');
+            }
+            raw_json.push_str(&single_turn);
+        }
+        raw_json.push_str("]}");
+
+        // 1. Direct serde deserialization MUST stop immediately at MAX_SUMMARY_TURNS.
+        let err_de = serde_json::from_str::<LocalAuditArchive>(&raw_json)
+            .expect_err("LocalAuditArchive with MAX_SUMMARY_TURNS + 1 turns MUST fail deserialization");
+        assert!(
+            err_de.to_string().contains("exceeds maximum allowed"),
+            "unexpected LocalAuditArchive deserializer error: {err_de}"
+        );
+
+        // 2. End-to-end `decrypt_audit_archive` MUST reject an encrypted payload with > MAX_SUMMARY_TURNS
+        //    during JSON deserialization before allocating beyond the cap!
+        let key = generate_audit_key().unwrap();
+        let compressed = zstd::encode_all(raw_json.as_bytes(), 1).unwrap();
+        let nonce_bytes = [0x42u8; AES_GCM_NONCE_LEN];
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key.as_slice()));
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: compressed.as_slice(),
+                    aad: AUDIT_ENC_AAD,
+                },
+            )
+            .unwrap();
+        let mut enc_payload = Vec::with_capacity(AUDIT_ENC_MAGIC.len() + AES_GCM_NONCE_LEN + ct.len());
+        enc_payload.extend_from_slice(AUDIT_ENC_MAGIC);
+        enc_payload.extend_from_slice(&nonce_bytes);
+        enc_payload.extend_from_slice(&ct);
+
+        let err_dec = decrypt_audit_archive(&enc_payload, &key)
+            .expect_err("decrypt_audit_archive MUST reject > MAX_SUMMARY_TURNS during deserialization");
+        assert!(
+            format!("{err_dec:#}").contains("exceeds maximum allowed"),
+            "unexpected decrypt_audit_archive error: {err_dec:#}"
+        );
+    }
+
+    #[test]
+    fn test_r8_m12_rejects_split_directory_bundle_before_publication() {
+        let dir_a = TestTempDir::new("r8-m12-dir-a");
+        let dir_b = TestTempDir::new("r8-m12-dir-b");
+
+        let sum_a = dir_a.path().join("conn-001.summary.receipt.json");
+        let enc_b = dir_b.path().join("conn-001.audit.enc");
+        let key_a = dir_a.path().join("conn-001.audit.key");
+        let key_b = dir_b.path().join("conn-001.audit.key");
+        let valid_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+
+        // Split enc_path into dir_b -> MUST fail before creating any manifest, lockfile, or files!
+        let err_split_enc = persist_summary_and_audit_bundle_atomic(
+            dir_a.path(),
+            &sum_a,
+            &enc_b,
+            &key_a,
+            b"sum",
+            b"enc",
+            valid_key,
+        )
+        .expect_err("split-directory bundle (enc in dir_b) MUST be rejected before publication");
+        assert!(format!("{err_split_enc:#}").contains("same parent directory"));
+
+        // Split key_path into dir_b -> MUST fail too!
+        let enc_a = dir_a.path().join("conn-001.audit.enc");
+        let err_split_key = persist_summary_and_audit_bundle_atomic(
+            dir_a.path(),
+            &sum_a,
+            &enc_a,
+            &key_b,
+            b"sum",
+            b"enc",
+            valid_key,
+        )
+        .expect_err("split-directory bundle (key in dir_b) MUST be rejected before publication");
+        assert!(format!("{err_split_key:#}").contains("same parent directory"));
+
+        // Verify ZERO files, manifests, lockfiles, or generation dirs were created in dir_a or dir_b!
+        assert_eq!(fs::read_dir(dir_a.path()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(dir_b.path()).unwrap().count(), 0);
+
+        // Symlinked parent alias pointing to the SAME canonical directory MUST succeed and resolve!
+        #[cfg(unix)]
+        {
+            let link_parent = TestTempDir::new("r8-m12-link-parent");
+            let alias_dir = link_parent.path().join("alias-to-a");
+            std::os::unix::fs::symlink(dir_a.path(), &alias_dir).unwrap();
+            let enc_via_alias = alias_dir.join("conn-001.audit.enc");
+            persist_summary_and_audit_bundle_atomic(
+                dir_a.path(),
+                &sum_a,
+                &enc_via_alias,
+                &key_a,
+                b"alias-sum",
+                b"alias-enc",
+                valid_key,
+            )
+            .expect("canonical same-parent symlink alias must publish cleanly");
+            let loaded = read_verified_generation_bundle(&sum_a, &enc_via_alias, &key_a)
+                .expect("canonical same-parent alias must resolve through manifest");
+            assert_eq!(loaded.summary_bytes, b"alias-sum");
+            assert_eq!(loaded.enc_bytes, b"alias-enc");
+        }
+    }
+
+    #[test]
+    fn test_r8_l13_unified_strict_validate_task_id() {
+        // 1. Direct `validate_task_id` checks matching live protocol rules (1..=128 printable ASCII 0x21..=0x7E).
+        assert_eq!(MAX_TASK_ID_BYTES, 128);
+        validate_task_id("a").expect("1-byte ASCII task_id valid");
+        validate_task_id(&"x".repeat(128)).expect("128-byte ASCII task_id valid");
+        validate_task_id("task_01-foo.bar:~!#$%").expect("printable ASCII punctuation valid");
+
+        for bad in [
+            "".to_string(),
+            "x".repeat(129),
+            "x".repeat(256),
+            " ".to_string(),
+            "task 1".to_string(),
+            "task\t1".to_string(),
+            "task\n1".to_string(),
+            "task\r1".to_string(),
+            "task\x001".to_string(),
+            "task\x1f1".to_string(),
+            "task\x7f1".to_string(),
+            "task-é".to_string(),
+            "task-🚀".to_string(),
+        ] {
+            assert!(
+                validate_task_id(&bad).is_err(),
+                "validate_task_id MUST reject {bad:?}"
+            );
+        }
+
+        // 2. Offline `SignedSummaryReceipt::verify` enforces the exact same 128-byte printable ASCII rules!
+        let kp = PqDualKeypair::generate().unwrap();
+        let vk = kp.verifying_key();
+        let entry = make_turn_entry(1, b"{\"input\":\"hi\"}", b"{\"output\":\"ok\"}");
+        let root = compute_merkle_root_sha384(&[compute_turn_leaf_sha384(&entry.leaf)]);
+        let base = make_sample_summary(1, root, None, None);
+
+        let mut ok_128 = base.clone();
+        ok_128.task_id = Some("a".repeat(128));
+        SignedSummaryReceipt::sign(ok_128, &kp)
+            .unwrap()
+            .verify(Some(&vk))
+            .expect("128-byte ASCII task_id must pass SignedSummaryReceipt::verify");
+
+        for bad_offline in ["a".repeat(129), "task-é".to_string(), "task-🚀".to_string(), "task\x7fid".to_string()] {
+            let mut bad_sum = base.clone();
+            bad_sum.task_id = Some(bad_offline.clone());
+            let err = SignedSummaryReceipt::sign(bad_sum, &kp)
+                .unwrap()
+                .verify(Some(&vk))
+                .expect_err(&format!(
+                    "SignedSummaryReceipt::verify MUST reject {bad_offline:?}"
+                ));
+            assert!(
+                format!("{err:#}").contains("invalid task_id"),
+                "unexpected offline task_id error: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_r9_m3_direct_read_vs_first_publication_race_retries_under_shared_lock() {
+        let dir = TestTempDir::new("r9-m3-first-pub-race");
+        let summary_path = dir.path().join("conn-001.summary.receipt.json");
+        let enc_path = dir.path().join("conn-001.audit.enc");
+        let key_path = dir.path().join("conn-001.audit.key");
+
+        let v1_sum = b"{\"gen\":1,\"summary\":\"v1\"}\n";
+        let v1_enc = b"NLDRAUD1-v1-standalone";
+        let v1_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+        let v2_sum = b"{\"gen\":2,\"summary\":\"v2\"}\n";
+        let v2_enc = b"NLDRAUD1-v2-published";
+        let v2_key = b"2222222222222222222222222222222222222222222222222222222222222222\n";
+
+        // 1. Standalone v1 bundle (no manifest, no lockfile): first publisher upgrades to v2
+        //    right AFTER reader opens & reads v1 summary_path (before reading enc_path/key_path).
+        //    Direct read would return torn Ok(v1_sum, v2_enc, v2_key); reader MUST detect that
+        //    `.gen.lock`/`.gen.json` appeared, retry under LOCK_SH, and return consistent v2!
+        write_private_file_atomic(&summary_path, v1_sum).unwrap();
+        write_private_file_atomic(&enc_path, v1_enc).unwrap();
+        write_private_file_atomic(&key_path, v1_key).unwrap();
+
+        let d1 = dir.path().to_path_buf();
+        let s1 = summary_path.clone();
+        let e1 = enc_path.clone();
+        let k1 = key_path.clone();
+        let bundle_ok_race = read_verified_generation_bundle_inner(
+            &summary_path,
+            &enc_path,
+            &key_path,
+            Some(Box::new(move || {
+                persist_summary_and_audit_bundle_atomic(
+                    &d1, &s1, &e1, &k1, v2_sum, v2_enc, v2_key,
+                )
+                .expect("concurrent first publication must succeed");
+            })),
+        )
+        .expect("torn Ok first-publication race must retry under LOCK_SH and return v2");
+        assert_ne!(bundle_ok_race.summary_path, summary_path);
+        assert_eq!(bundle_ok_race.summary_bytes, v2_sum);
+        assert_eq!(bundle_ok_race.enc_bytes, v2_enc);
+        assert_eq!(bundle_ok_race.key_bytes.as_slice(), v2_key);
+
+        // 2. Direct read returning Err (top-level enc_path disappears mid-read during first
+        //    publication) MUST ALSO detect `.gen.lock`/`.gen.json`, retry under LOCK_SH, and
+        //    succeed with consistent v2 from the immutable generation directory!
+        let dir2 = TestTempDir::new("r9-m3-first-pub-err-race");
+        let sum2 = dir2.path().join("conn-002.summary.receipt.json");
+        let enc2 = dir2.path().join("conn-002.audit.enc");
+        let key2 = dir2.path().join("conn-002.audit.key");
+        write_private_file_atomic(&sum2, v1_sum).unwrap();
+        write_private_file_atomic(&enc2, v1_enc).unwrap();
+        write_private_file_atomic(&key2, v1_key).unwrap();
+
+        let d2 = dir2.path().to_path_buf();
+        let s2 = sum2.clone();
+        let e2 = enc2.clone();
+        let k2 = key2.clone();
+        let bundle_err_race = read_verified_generation_bundle_inner(
+            &sum2,
+            &enc2,
+            &key2,
+            Some(Box::new(move || {
+                persist_summary_and_audit_bundle_atomic(
+                    &d2, &s2, &e2, &k2, v2_sum, v2_enc, v2_key,
+                )
+                .expect("concurrent first publication must succeed");
+                // Remove top-level enc2 so the in-flight unlocked direct read fails with NotFound!
+                fs::remove_file(&e2).expect("remove top-level enc2 to force direct read Err");
+            })),
+        )
+        .expect("Err direct-read race must retry under LOCK_SH and recover consistent v2");
+        assert_ne!(bundle_err_race.summary_path, sum2);
+        assert_eq!(bundle_err_race.summary_bytes, v2_sum);
+        assert_eq!(bundle_err_race.enc_bytes, v2_enc);
+        assert_eq!(bundle_err_race.key_bytes.as_slice(), v2_key);
+    }
+
+    #[test]
+    fn test_r9_m4_read_verified_summary_receipt_manifest_aware_without_private_key_and_race_retry()
+    {
+        let dir = TestTempDir::new("r9-m4-summary-reader");
+        let summary_path = dir.path().join("conn-009.summary.receipt.json");
+        let enc_path = dir.path().join("conn-009.audit.enc");
+        let key_path = dir.path().join("conn-009.audit.key");
+        let (_, lock_path) = generation_manifest_and_lock_paths(&summary_path).unwrap();
+
+        // 1. Standalone summary receipt (no manifest) reads directly without creating `.gen.lock`.
+        let v1_sum = b"{\"gen\":1,\"summary\":\"standalone\"}\n";
+        write_private_file_atomic(&summary_path, v1_sum).unwrap();
+        let (resolved_standalone, bytes_standalone) =
+            read_verified_summary_receipt(&summary_path).expect("standalone summary must read");
+        assert_eq!(resolved_standalone, summary_path);
+        assert_eq!(bytes_standalone, v1_sum);
+        assert!(
+            !lock_path.exists(),
+            "reading standalone summary without manifest must not create stray lockfile"
+        );
+
+        // 2. Publish v1, then inject post-rename manifest sync failure on v2 (leaving top-level
+        //    `summary_path` on v1 while `.gen.json` points to v2): `read_verified_summary_receipt`
+        //    MUST select v2 — matching `read_verified_generation_bundle`!
+        let v1_enc = b"NLDRAUD1-m4-v1";
+        let v1_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+        let v2_sum = b"{\"gen\":2,\"summary\":\"v2-post-rename-sync-err\"}\n";
+        let v2_enc = b"NLDRAUD1-m4-v2";
+        let v2_key = b"2222222222222222222222222222222222222222222222222222222222222222\n";
+
+        persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &summary_path,
+            &enc_path,
+            &key_path,
+            v1_sum,
+            v1_enc,
+            v1_key,
+        )
+        .unwrap();
+        assert!(
+            persist_summary_and_audit_bundle_atomic_inner(
+                dir.path(),
+                &summary_path,
+                &enc_path,
+                &key_path,
+                v2_sum,
+                v2_enc,
+                v2_key,
+                GenerationFault::FailManifestPostRenameSync,
+            )
+            .is_err()
+        );
+        // Top-level compatibility receipt is still v1, while manifest points at v2!
+        assert_eq!(fs::read(&summary_path).unwrap(), v1_sum);
+        let reveal_bundle =
+            read_verified_generation_bundle(&summary_path, &enc_path, &key_path).unwrap();
+        let (verify_path, verify_bytes) =
+            read_verified_summary_receipt(&summary_path).expect("summary reader must resolve v2");
+        assert_eq!(verify_path, reveal_bundle.summary_path);
+        assert_eq!(verify_bytes, v2_sum);
+
+        // 3. Delete BOTH top-level AND generation-dir `audit.enc` and `audit.key`:
+        //    `read_verified_summary_receipt` MUST STILL SUCCEED without requiring private audit files!
+        fs::remove_file(&enc_path).unwrap();
+        fs::remove_file(&key_path).unwrap();
+        fs::remove_file(&reveal_bundle.enc_path).unwrap();
+        fs::remove_file(&reveal_bundle.key_path).unwrap();
+        let (verify_path_no_key, verify_bytes_no_key) =
+            read_verified_summary_receipt(&summary_path)
+                .expect("summary reader MUST succeed without audit.key or audit.enc");
+        assert_eq!(verify_path_no_key, reveal_bundle.summary_path);
+        assert_eq!(verify_bytes_no_key, v2_sum);
+
+        // 4. Non-matching summary basename sharing the same stem (`conn-009.json`) falls back to
+        //    reading `conn-009.json` directly instead of returning `conn-009.summary.receipt.json`.
+        let other_sum_path = dir.path().join("conn-009.json");
+        let other_sum_bytes = b"{\"other\":true}\n";
+        write_private_file_atomic(&other_sum_path, other_sum_bytes).unwrap();
+        let (other_resolved, other_bytes) = read_verified_summary_receipt(&other_sum_path)
+            .expect("non-matching summary basename must fall back to direct read");
+        assert_eq!(other_resolved, other_sum_path);
+        assert_eq!(other_bytes, other_sum_bytes);
+
+        // 5. Tampering with the generation summary file MUST fail closed on SHA-384!
+        fs::write(&verify_path_no_key, b"{\"tampered\":true}\n").unwrap();
+        let err_tamper = read_verified_summary_receipt(&summary_path)
+            .expect_err("tampered generation summary must fail SHA-384 verification");
+        assert!(format!("{err_tamper:#}").contains("SHA-384 mismatch"));
+
+        // 6. First-publication race on `read_verified_summary_receipt`: both Ok and Err direct
+        //    reads retry under LOCK_SH when `.gen.lock`/`.gen.json` appear!
+        let race_dir = TestTempDir::new("r9-m4-summary-race");
+        let r_sum = race_dir.path().join("race.summary.receipt.json");
+        let r_enc = race_dir.path().join("race.audit.enc");
+        let r_key = race_dir.path().join("race.audit.key");
+        let d_a = race_dir.path().to_path_buf();
+        let s_a = r_sum.clone();
+        let e_a = r_enc.clone();
+        let k_a = r_key.clone();
+        // `r_sum` does not exist yet -> direct read returns Err(NotFound), hook publishes v2 -> retry succeeds!
+        let (r_path, r_bytes) = read_verified_summary_receipt_inner(
+            &r_sum,
+            Some(Box::new(move || {
+                persist_summary_and_audit_bundle_atomic(
+                    &d_a, &s_a, &e_a, &k_a, v2_sum, v2_enc, v2_key,
+                )
+                .unwrap();
+            })),
+        )
+        .expect("Err direct-read race must retry under LOCK_SH and return published summary");
+        assert_ne!(r_path, r_sum);
+        assert_eq!(r_bytes, v2_sum);
+
+        // Also test the Ok direct-read race: standalone v1 exists, hook publishes v2 after direct read -> retry returns v2!
+        let race_dir_ok = TestTempDir::new("r9-m4-summary-race-ok");
+        let r_sum2 = race_dir_ok.path().join("race2.summary.receipt.json");
+        let r_enc2 = race_dir_ok.path().join("race2.audit.enc");
+        let r_key2 = race_dir_ok.path().join("race2.audit.key");
+        write_private_file_atomic(&r_sum2, v1_sum).unwrap();
+        let d_b = race_dir_ok.path().to_path_buf();
+        let s_b = r_sum2.clone();
+        let e_b = r_enc2.clone();
+        let k_b = r_key2.clone();
+        let (r_path2, r_bytes2) = read_verified_summary_receipt_inner(
+            &r_sum2,
+            Some(Box::new(move || {
+                persist_summary_and_audit_bundle_atomic(
+                    &d_b, &s_b, &e_b, &k_b, v2_sum, v2_enc, v2_key,
+                )
+                .unwrap();
+            })),
+        )
+        .expect("Ok direct-read race must retry under LOCK_SH and return published summary");
+        assert_ne!(r_path2, r_sum2);
+        assert_eq!(r_bytes2, v2_sum);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r9_m5_create_dir_all_private_durable_parent_sync_barrier_and_retry() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::atomic::Ordering;
+
+        struct HookResetGuard;
+        impl Drop for HookResetGuard {
+            fn drop(&mut self) {
+                TEST_SUMMARY_DIR_FSYNC_HOOK.with(|hook| {
+                    let mut h = hook.borrow_mut();
+                    h.fail_on_path = None;
+                    h.synced_paths.clear();
+                });
+            }
+        }
+        let _reset_guard = HookResetGuard;
+
+        let root_dir = TestTempDir::new("r9-m5-durable-dir");
+        let canon_root = fs::canonicalize(root_dir.path()).unwrap();
+
+        // 1. Step-by-step creation of 3 nested missing directories enforces 0o700 on every level
+        //    and fsyncs each containing parent directory.
+        let before = SUMMARY_DIR_CREATE_PARENT_FSYNCS.load(Ordering::Relaxed);
+        let d1 = root_dir.path().join("lvl-1");
+        let d2 = d1.join("lvl-2");
+        let d3 = d2.join("lvl-3");
+        create_dir_all_private_durable(&d3).expect("durable 3-level creation must succeed");
+        let after = SUMMARY_DIR_CREATE_PARENT_FSYNCS.load(Ordering::Relaxed);
+        assert!(
+            after.saturating_sub(before) >= 3,
+            "expected >= 3 containing-parent fsync calls for 3 created levels (got {})",
+            after.saturating_sub(before)
+        );
+        for d in [&d1, &d2, &d3] {
+            assert_eq!(
+                fs::metadata(d).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "created directory {} must have strict 0o700 mode",
+                d.display()
+            );
+        }
+
+        // 2. Retry after a failed containing-parent `fsync` MUST NOT skip the failed durability
+        //    barrier on the existing-directory branch!
+        let r1 = root_dir.path().join("retry-1");
+        let r2 = r1.join("retry-2");
+        TEST_SUMMARY_DIR_FSYNC_HOOK.with(|hook| {
+            let mut h = hook.borrow_mut();
+            h.fail_on_path = Some(canon_root.clone());
+            h.synced_paths.clear();
+        });
+        let err1 = create_dir_all_private_durable(&r2)
+            .expect_err("attempt 1 must fail when containing-parent fsync fails");
+        assert!(format!("{err1:#}").contains("injected fsync failure"));
+        assert!(r1.is_dir(), "mkdirat left r1 visible before parent fsync failed");
+        assert!(!r2.exists(), "r2 must not be created after r1 parent fsync failed");
+
+        // Attempt 2 while fault is still active: `r1` now takes the existing-directory branch
+        // and MUST STILL fail closed on `canon_root`!
+        TEST_SUMMARY_DIR_FSYNC_HOOK.with(|hook| hook.borrow_mut().synced_paths.clear());
+        let err2 = create_dir_all_private_durable(&r2)
+            .expect_err("retry MUST NOT skip failed durability barrier on existing-dir branch");
+        assert!(format!("{err2:#}").contains("injected fsync failure"));
+        assert!(!r2.exists());
+
+        // Attempt 3 after clearing fault: MUST sync `canon_root`, then durably create & sync `r2`.
+        TEST_SUMMARY_DIR_FSYNC_HOOK.with(|hook| {
+            let mut h = hook.borrow_mut();
+            h.fail_on_path = None;
+            h.synced_paths.clear();
+        });
+        create_dir_all_private_durable(&r2).expect("attempt 3 must succeed after clearing fault");
+        let canon_r1 = fs::canonicalize(&r1).unwrap();
+        let canon_r2 = fs::canonicalize(&r2).unwrap();
+        TEST_SUMMARY_DIR_FSYNC_HOOK.with(|hook| {
+            let synced = &hook.borrow().synced_paths;
+            assert!(
+                synced.iter().any(|p| p == &canon_root),
+                "retry MUST fsync containing parent {} on existing-dir branch (synced={synced:?})",
+                canon_root.display()
+            );
+            assert!(synced.iter().any(|p| p == &canon_r1));
+            assert!(synced.iter().any(|p| p == &canon_r2));
+        });
+
+        // 3. Final symlink target MUST be rejected!
+        let sym_out = root_dir.path().join("sym-out");
+        std::os::unix::fs::symlink(&d3, &sym_out).unwrap();
+        let err_sym = create_dir_all_private_durable(&sym_out)
+            .expect_err("symlink as final output dir MUST be rejected");
+        assert!(format!("{err_sym:#}").contains("symlink"));
+
+        // 4. `persist_summary_and_audit_bundle_atomic` uses `create_dir_all_private_durable` for
+        //    missing nested output directories.
+        let nested_out = root_dir.path().join("bundle-out").join("nested");
+        let valid_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+        let before_bundle = SUMMARY_DIR_CREATE_PARENT_FSYNCS.load(Ordering::Relaxed);
+        persist_summary_and_audit_bundle_atomic(
+            &nested_out,
+            &nested_out.join("conn-001.summary.receipt.json"),
+            &nested_out.join("conn-001.audit.enc"),
+            &nested_out.join("conn-001.audit.key"),
+            b"sum",
+            b"enc",
+            valid_key,
+        )
+        .expect("bundle persist into nested missing dir must succeed durably");
+        let after_bundle = SUMMARY_DIR_CREATE_PARENT_FSYNCS.load(Ordering::Relaxed);
+        assert!(after_bundle.saturating_sub(before_bundle) >= 2);
+        assert_eq!(
+            fs::metadata(root_dir.path().join("bundle-out"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&nested_out).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn test_r9_m6_commit_rollback_removes_newly_installed_directly_and_propagates_without_backup() {
+        // 1. Mixed existing + newly installed targets: `enc_path` already exists (backed up in
+        //    `.conn-backup-*`), `key_path` is newly installed at idx 1, and commit fails at idx 2
+        //    after `key_path` becomes an un-unlinkable directory. Rollback MUST attempt
+        //    `fs::remove_file` directly, record the non-NotFound error, PRESERVE `.conn-backup-*`,
+        //    and report the rollback error + backup path!
+        let dir1 = TestTempDir::new("r9-m6-rollback-backup");
+        let enc_path = dir1.path().join("conn-001.audit.enc");
+        let key_path = dir1.path().join("conn-001.audit.key");
+        let sum_path = dir1.path().join("conn-001.summary.receipt.json");
+        write_private_file_atomic(&enc_path, b"v1-enc").unwrap();
+
+        let err1 = commit_generation_files_atomic(
+            dir1.path(),
+            &[
+                (&enc_path, b"v2-enc", "encrypted audit archive"),
+                (&key_path, b"v2-key", "audit archive key"),
+                (&sum_path, b"v2-sum", "summary receipt"),
+            ],
+            GenerationFault::FailBeforeRenameIndexAndTargetBecomesDir(2, 1),
+        )
+        .expect_err("rollback failure on newly installed target MUST fail closed");
+        let msg1 = format!("{err1:#}");
+        assert!(
+            msg1.contains("remove newly created audit archive key")
+                && msg1.contains("intact previous generation preserved in")
+                && msg1.contains(".conn-backup-"),
+            "error must report newly-created removal failure AND preserved backup dir: {msg1}"
+        );
+        let backups: Vec<PathBuf> = fs::read_dir(dir1.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".conn-backup-"))
+            })
+            .collect();
+        assert_eq!(
+            backups.len(),
+            1,
+            "backup directory MUST NOT be deleted when removing a newly installed target fails"
+        );
+        // Existing `enc_path` was still restored to v1!
+        assert_eq!(fs::read(&enc_path).unwrap(), b"v1-enc");
+
+        // 2. Fresh directory with NO backup directory (`backup_dir_opt == None`): collected
+        //    rollback errors MUST STILL be propagated in the returned error!
+        let dir2 = TestTempDir::new("r9-m6-rollback-no-backup");
+        let f_enc = dir2.path().join("fresh.audit.enc");
+        let f_key = dir2.path().join("fresh.audit.key");
+        let f_sum = dir2.path().join("fresh.summary.receipt.json");
+        let err2 = commit_generation_files_atomic(
+            dir2.path(),
+            &[
+                (&f_enc, b"v1-enc", "encrypted audit archive"),
+                (&f_key, b"v1-key", "audit archive key"),
+                (&f_sum, b"v1-sum", "summary receipt"),
+            ],
+            GenerationFault::FailBeforeRenameIndexAndRollbackSync(1),
+        )
+        .expect_err("fresh commit failure with rollback error must return Err");
+        let msg2 = format!("{err2:#}");
+        assert!(
+            msg2.contains("rollback reported errors")
+                && msg2.contains("injected rollback directory fsync failure"),
+            "collected rollback errors MUST be propagated even when no backup dir exists: {msg2}"
+        );
+    }
+
+    #[test]
+    fn test_r9_m7_rejects_bundle_destinations_colliding_with_manifest_or_lock_sidecars() {
+        let dir = TestTempDir::new("r9-m7-sidecar-collision");
+        let summary_path = dir.path().join("conn-001.summary.receipt.json");
+        let enc_path = dir.path().join("conn-001.audit.enc");
+        let key_path = dir.path().join("conn-001.audit.key");
+        let (manifest_path, lock_path) = generation_manifest_and_lock_paths(&summary_path).unwrap();
+        let valid_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+
+        let lexical_manifest = dir.path().join(".").join(".conn-001.gen.json");
+        let cases: [(&Path, &Path, &Path, &str); 5] = [
+            (&summary_path, &manifest_path, &key_path, "enc == manifest"),
+            (&summary_path, &enc_path, &manifest_path, "key == manifest"),
+            (&summary_path, &lock_path, &key_path, "enc == lock"),
+            (&summary_path, &enc_path, &lock_path, "key == lock"),
+            (
+                &summary_path,
+                &lexical_manifest,
+                &key_path,
+                "enc == lexical alias of manifest",
+            ),
+        ];
+
+        for (s, e, k, desc) in cases {
+            let err = persist_summary_and_audit_bundle_atomic(
+                dir.path(),
+                s,
+                e,
+                k,
+                b"sum",
+                b"enc",
+                valid_key,
+            )
+            .expect_err(&format!("sidecar collision ({desc}) MUST be rejected"));
+            assert!(
+                format!("{err:#}").contains("collides with internal"),
+                "unexpected error for {desc}: {err:#}"
+            );
+        }
+
+        // ZERO files, manifests, lockfiles, or generation dirs may be created on rejection!
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn test_r9_m8_rejects_manifest_collision_between_distinct_summary_basenames() {
+        let dir = TestTempDir::new("r9-m8-manifest-owner-collision");
+        let sum_a = dir.path().join("run.summary.receipt.json");
+        let enc_a = dir.path().join("run.audit.enc");
+        let key_a = dir.path().join("run.audit.key");
+
+        let sum_b = dir.path().join("run.json");
+        let enc_b = dir.path().join("run2.audit.enc");
+        let key_b = dir.path().join("run2.audit.key");
+
+        let a_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+        let b_key = b"2222222222222222222222222222222222222222222222222222222222222222\n";
+
+        // Both derive the exact same manifest stem `"run"`.
+        assert_eq!(
+            generation_manifest_and_lock_paths(&sum_a),
+            generation_manifest_and_lock_paths(&sum_b)
+        );
+
+        persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &sum_a,
+            &enc_a,
+            &key_a,
+            b"bundle-a-sum",
+            b"bundle-a-enc",
+            a_key,
+        )
+        .expect("bundle A publish must succeed");
+
+        // Bundle B (`run.json`) MUST be rejected under LOCK_EX instead of overwriting `.run.gen.json`!
+        let err = persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &sum_b,
+            &enc_b,
+            &key_b,
+            b"bundle-b-sum",
+            b"bundle-b-enc",
+            b_key,
+        )
+        .expect_err("colliding summary basename sharing stem 'run' MUST be rejected");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("already owned by summary receipt")
+                && msg.contains("run.summary.receipt.json")
+                && msg.contains("run.json"),
+            "unexpected manifest collision error: {msg}"
+        );
+
+        // Bundle B's files were not written, and Bundle A's generation remains 100% intact!
+        assert!(!sum_b.exists());
+        assert!(!enc_b.exists());
+        assert!(!key_b.exists());
+        let loaded_a = read_verified_generation_bundle(&sum_a, &enc_a, &key_a).unwrap();
+        assert_eq!(loaded_a.summary_bytes, b"bundle-a-sum");
+        assert_eq!(loaded_a.enc_bytes, b"bundle-a-enc");
+        assert_eq!(loaded_a.key_bytes.as_slice(), a_key);
+        let (_, verified_sum_a) = read_verified_summary_receipt(&sum_a).unwrap();
+        assert_eq!(verified_sum_a, b"bundle-a-sum");
+
+        // Republishing Bundle A with its own summary basename still succeeds cleanly!
+        persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &sum_a,
+            &enc_a,
+            &key_a,
+            b"bundle-a-v2-sum",
+            b"bundle-a-v2-enc",
+            b_key,
+        )
+        .expect("republishing same summary basename must succeed");
+        let loaded_a2 = read_verified_generation_bundle(&sum_a, &enc_a, &key_a).unwrap();
+        assert_eq!(loaded_a2.summary_bytes, b"bundle-a-v2-sum");
+    }
+
+    #[test]
+    fn test_r9_m9_dirs_match_platform_uses_fs_identity_and_exact_missing_suffix() {
+        let dir = TestTempDir::new("r9-m9-dir-identity");
+        let valid_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+
+        // 1. Unresolved missing suffix components differing ONLY in ASCII case MUST NOT match on
+        //    ANY platform (including macOS!), and split missing-parent publication MUST fail!
+        let missing_upper = dir.path().join("MissingSub");
+        let missing_lower = dir.path().join("missingsub");
+        assert!(
+            !dirs_match_platform(&missing_upper, &missing_lower),
+            "missing directory suffixes differing in ASCII case MUST NOT match"
+        );
+        assert!(dirs_match_platform(&missing_upper, &missing_upper));
+
+        let err_split_missing = persist_summary_and_audit_bundle_atomic(
+            &missing_upper,
+            &missing_upper.join("conn-001.summary.receipt.json"),
+            &missing_lower.join("conn-001.audit.enc"),
+            &missing_upper.join("conn-001.audit.key"),
+            b"sum",
+            b"enc",
+            valid_key,
+        )
+        .expect_err("split bundle across case-differing missing dirs MUST fail");
+        assert!(format!("{err_split_missing:#}").contains("same parent directory"));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        // 2. Distinct existing directories NEVER match.
+        let sub_a = dir.path().join("sub_a");
+        let sub_b = dir.path().join("sub_b");
+        fs::create_dir(&sub_a).unwrap();
+        fs::create_dir(&sub_b).unwrap();
+        assert!(!dirs_match_platform(&sub_a, &sub_b));
+
+        // 3. On Unix, symlink alias to the SAME existing directory matches by (dev, ino), and
+        //    preserves exact-match semantics on unresolved missing suffixes.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+
+            let alias_a = dir.path().join("alias_a");
+            std::os::unix::fs::symlink(&sub_a, &alias_a).unwrap();
+            assert!(dirs_match_platform(&sub_a, &alias_a));
+            assert!(dirs_match_platform(&sub_a.join("newdir"), &alias_a.join("newdir")));
+            assert!(!dirs_match_platform(&sub_a.join("NewDir"), &alias_a.join("newdir")));
+
+            // Probe actual volume case-sensitivity cleanly so this test passes on BOTH
+            // case-sensitive and case-insensitive APFS/Unix filesystems!
+            let case_upper = dir.path().join("CaseProbe");
+            let case_lower = dir.path().join("caseprobe");
+            fs::create_dir(&case_upper).unwrap();
+            match fs::create_dir(&case_lower) {
+                Ok(()) => {
+                    // Case-sensitive volume: distinct inodes MUST NOT match!
+                    let mu = fs::metadata(&case_upper).unwrap();
+                    let ml = fs::metadata(&case_lower).unwrap();
+                    assert_ne!((mu.dev(), mu.ino()), (ml.dev(), ml.ino()));
+                    assert!(
+                        !dirs_match_platform(&case_upper, &case_lower),
+                        "distinct existing dirs differing only in case MUST NOT match on case-sensitive volume"
+                    );
+                    let err_case_split = persist_summary_and_audit_bundle_atomic(
+                        &case_upper,
+                        &case_upper.join("conn-001.summary.receipt.json"),
+                        &case_lower.join("conn-001.audit.enc"),
+                        &case_upper.join("conn-001.audit.key"),
+                        b"sum",
+                        b"enc",
+                        valid_key,
+                    )
+                    .expect_err("split bundle across distinct case-differing dirs MUST fail");
+                    assert!(format!("{err_case_split:#}").contains("same parent directory"));
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    // Case-insensitive volume: same inode matches via (dev, ino).
+                    let mu = fs::metadata(&case_upper).unwrap();
+                    let ml = fs::metadata(&case_lower).unwrap();
+                    assert_eq!((mu.dev(), mu.ino()), (ml.dev(), ml.ino()));
+                    assert!(dirs_match_platform(&case_upper, &case_lower));
+                }
+                Err(err) => panic!("unexpected error probing filesystem case sensitivity: {err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_r9_m10_prechecks_reader_byte_limits_before_retiring_previous_generation() {
+        let dir = TestTempDir::new("r9-m10-byte-limits");
+        let summary_path = dir.path().join("conn-001.summary.receipt.json");
+        let enc_path = dir.path().join("conn-001.audit.enc");
+        let key_path = dir.path().join("conn-001.audit.key");
+
+        let v1_sum = b"{\"gen\":1,\"summary\":\"valid-v1\"}\n";
+        let v1_enc = b"NLDRAUD1-m10-v1";
+        let v1_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+        persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &summary_path,
+            &enc_path,
+            &key_path,
+            v1_sum,
+            v1_enc,
+            v1_key,
+        )
+        .expect("v1 publish must succeed");
+        let (v1_gen_sum, _, _) =
+            resolve_generation_bundle_paths(&summary_path, &enc_path, &key_path).unwrap();
+        let v1_gen_dir = v1_gen_sum.parent().unwrap().to_path_buf();
+
+        // 1. Oversized audit key (> MAX_AUDIT_KEY_FILE_BYTES) MUST fail BEFORE staging or retiring v1!
+        let oversized_key = vec![b'a'; MAX_AUDIT_KEY_FILE_BYTES + 1];
+        let err_key = persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &summary_path,
+            &enc_path,
+            &key_path,
+            b"v2-sum",
+            b"v2-enc",
+            &oversized_key,
+        )
+        .expect_err("oversized audit_key_bytes MUST be rejected before publication");
+        assert!(format!("{err_key:#}").contains("exceeds maximum allowed"));
+        assert!(v1_gen_dir.is_dir(), "previous v1 generation MUST survive oversized replacement");
+        let still_v1 = read_verified_generation_bundle(&summary_path, &enc_path, &key_path).unwrap();
+        assert_eq!(still_v1.summary_bytes, v1_sum);
+        assert_eq!(still_v1.enc_bytes, v1_enc);
+        assert_eq!(still_v1.key_bytes.as_slice(), v1_key);
+
+        // 2. Oversized summary (> MAX_GEN_SUMMARY_FILE_BYTES) and oversized ciphertext
+        //    (> MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES) fail BEFORE creating any files on a fresh dir!
+        let fresh = TestTempDir::new("r9-m10-fresh-oversized");
+        let f_sum = fresh.path().join("conn-002.summary.receipt.json");
+        let f_enc = fresh.path().join("conn-002.audit.enc");
+        let f_key = fresh.path().join("conn-002.audit.key");
+        {
+            let oversized_sum = vec![b' '; MAX_GEN_SUMMARY_FILE_BYTES + 1];
+            let err_sum = persist_summary_and_audit_bundle_atomic(
+                fresh.path(),
+                &f_sum,
+                &f_enc,
+                &f_key,
+                &oversized_sum,
+                v1_enc,
+                v1_key,
+            )
+            .expect_err("oversized summary_json MUST be rejected before publication");
+            assert!(format!("{err_sum:#}").contains("exceeds maximum allowed"));
+        }
+        {
+            let oversized_enc = vec![0u8; MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES + 1];
+            let err_enc = persist_summary_and_audit_bundle_atomic(
+                fresh.path(),
+                &f_sum,
+                &f_enc,
+                &f_key,
+                v1_sum,
+                &oversized_enc,
+                v1_key,
+            )
+            .expect_err("oversized encrypted_audit_bytes MUST be rejected before publication");
+            assert!(format!("{err_enc:#}").contains("exceeds maximum allowed"));
+        }
+        assert_eq!(
+            fs::read_dir(fresh.path()).unwrap().count(),
+            0,
+            "oversized pre-checks must reject before creating any lockfile, manifest, or gen dir"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r9_l1_rejects_non_utf8_basenames_before_publication() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = TestTempDir::new("r9-l1-non-utf8-basenames");
+        let valid_sum = dir.path().join("conn-001.summary.receipt.json");
+        let valid_enc = dir.path().join("conn-001.audit.enc");
+        let valid_key_path = dir.path().join("conn-001.audit.key");
+        let valid_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+
+        let bad_sum = dir.path().join(OsStr::from_bytes(b"bad-\xff.summary.receipt.json"));
+        let bad_enc = dir.path().join(OsStr::from_bytes(b"bad-\xff.audit.enc"));
+        let bad_key = dir.path().join(OsStr::from_bytes(b"bad-\xff.audit.key"));
+
+        for (s, e, k, label) in [
+            (&bad_sum, &valid_enc, &valid_key_path, "non-UTF-8 summary_path"),
+            (&valid_sum, &bad_enc, &valid_key_path, "non-UTF-8 enc_path"),
+            (&valid_sum, &valid_enc, &bad_key, "non-UTF-8 key_path"),
+        ] {
+            let err = persist_summary_and_audit_bundle_atomic(
+                dir.path(),
+                s,
+                e,
+                k,
+                b"sum",
+                b"enc",
+                valid_key,
+            )
+            .expect_err(&format!("{label} MUST be rejected before publication"));
+            assert!(
+                format!("{err:#}").contains("valid UTF-8 file name"),
+                "unexpected error for {label}: {err:#}"
+            );
+        }
+
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "non-UTF-8 basename rejection must occur before creating any files or sidecars"
+        );
+    }
+
+    #[test]
+    fn test_r9_l2_shared_turn_leaf_validation_between_encrypt_and_decrypt() {
+        let key = generate_audit_key().unwrap();
+
+        // 1. Exact boundary lengths (`MAX_CANONICAL_MODEL_FIELD_LEN` = 256,
+        //    `MAX_REASONING_EFFORT_FIELD_LEN` = 64) round-trip cleanly through encrypt + decrypt!
+        let mut exact_entry = make_turn_entry(1, b"req", b"resp");
+        exact_entry.leaf.canonical_model = "m".repeat(MAX_CANONICAL_MODEL_FIELD_LEN);
+        exact_entry.leaf.reasoning_effort = "e".repeat(MAX_REASONING_EFFORT_FIELD_LEN);
+        let exact_arch = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: 1,
+            turns: vec![exact_entry.clone()],
+        };
+        let ct_exact = encrypt_audit_archive(&exact_arch, &key)
+            .expect("exact-limit model and effort MUST encrypt cleanly");
+        let dec_exact = decrypt_audit_archive(&ct_exact, &key)
+            .expect("exact-limit model and effort MUST decrypt cleanly");
+        assert_eq!(dec_exact, exact_arch);
+
+        // 2. Oversized `canonical_model` (257 B) and `reasoning_effort` (65 B) MUST be rejected on
+        //    BOTH encryption AND deserialization!
+        let mut bad_model = make_turn_entry(1, b"req", b"resp");
+        bad_model.leaf.canonical_model = "m".repeat(MAX_CANONICAL_MODEL_FIELD_LEN + 1);
+        let arch_bad_model = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: 1,
+            turns: vec![bad_model.clone()],
+        };
+        assert!(
+            encrypt_audit_archive(&arch_bad_model, &key).is_err(),
+            "257-byte canonical_model MUST be rejected by encrypt_audit_archive"
+        );
+        assert!(
+            serde_json::from_slice::<TurnLeafRecord>(&serde_json::to_vec(&bad_model.leaf).unwrap())
+                .is_err()
+        );
+
+        let mut bad_effort = make_turn_entry(1, b"req", b"resp");
+        bad_effort.leaf.reasoning_effort = "e".repeat(MAX_REASONING_EFFORT_FIELD_LEN + 1);
+        let arch_bad_effort = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: 1,
+            turns: vec![bad_effort.clone()],
+        };
+        assert!(
+            encrypt_audit_archive(&arch_bad_effort, &key).is_err(),
+            "65-byte reasoning_effort MUST be rejected by encrypt_audit_archive"
+        );
+        assert!(
+            serde_json::from_slice::<TurnLeafRecord>(&serde_json::to_vec(&bad_effort.leaf).unwrap())
+                .is_err()
+        );
+
+        // 3. Invalid SHA-384 hex digests (short, uppercase, or >128 B) in ANY of the three leaf
+        //    digest fields MUST be rejected by BOTH `encrypt_audit_archive` AND `decrypt_audit_archive`!
+        let make_encrypted_raw = |arch: &LocalAuditArchive| -> Vec<u8> {
+            let json = serde_json::to_vec(arch).unwrap();
+            let comp = zstd::encode_all(json.as_slice(), 1).unwrap();
+            let nonce = [0x55u8; AES_GCM_NONCE_LEN];
+            let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key.as_slice()));
+            let ct = cipher
+                .encrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: comp.as_slice(),
+                        aad: AUDIT_ENC_AAD,
+                    },
+                )
+                .unwrap();
+            let mut out = Vec::with_capacity(AUDIT_ENC_MAGIC.len() + AES_GCM_NONCE_LEN + ct.len());
+            out.extend_from_slice(AUDIT_ENC_MAGIC);
+            out.extend_from_slice(&nonce);
+            out.extend_from_slice(&ct);
+            out
+        };
+
+        for (mutator_name, mutate) in [
+            (
+                "short request_body_sha384",
+                (|e: &mut LocalAuditTurnEntry| e.leaf.request_body_sha384 = "abcd".to_string())
+                    as fn(&mut LocalAuditTurnEntry),
+            ),
+            (
+                "uppercase response_body_sha384",
+                (|e: &mut LocalAuditTurnEntry| {
+                    e.leaf.response_body_sha384 = e.leaf.response_body_sha384.to_ascii_uppercase();
+                }) as fn(&mut LocalAuditTurnEntry),
+            ),
+            (
+                "oversized tool_calls_digest_sha384",
+                (|e: &mut LocalAuditTurnEntry| {
+                    e.leaf.tool_calls_digest_sha384 = "0".repeat(MAX_HEX_DIGEST_FIELD_LEN + 1);
+                }) as fn(&mut LocalAuditTurnEntry),
+            ),
+        ] {
+            let mut bad_entry = make_turn_entry(1, b"req", b"resp");
+            mutate(&mut bad_entry);
+            let bad_arch = LocalAuditArchive {
+                version: LOCAL_AUDIT_ARCHIVE_VERSION,
+                host: "api.openai.com".to_string(),
+                conn_id: 1,
+                turns: vec![bad_entry],
+            };
+            assert!(
+                encrypt_audit_archive(&bad_arch, &key).is_err(),
+                "encrypt_audit_archive MUST reject {mutator_name}"
+            );
+            let raw_ct = make_encrypted_raw(&bad_arch);
+            assert!(
+                decrypt_audit_archive(&raw_ct, &key).is_err(),
+                "decrypt_audit_archive MUST reject {mutator_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_r9_l3_is_valid_gen_dir_name_requires_canonical_decimal_pid() {
+        let valid_nonce = "0123456789abcdef0123456789abcdef";
+        for good_pid in ["0", "1", "42", "12345", "4294967295"] {
+            let name = format!(".conn-001.gen-{good_pid}-{valid_nonce}");
+            assert!(
+                is_valid_gen_dir_name(&name, "conn-001"),
+                "canonical decimal PID {good_pid:?} must be accepted"
+            );
+        }
+        for bad_pid in ["00", "01", "00123", "042", "00000001", "+42", "4294967296"] {
+            let name = format!(".conn-001.gen-{bad_pid}-{valid_nonce}");
+            assert!(
+                !is_valid_gen_dir_name(&name, "conn-001"),
+                "non-canonical PID {bad_pid:?} MUST be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_r10_m3_shared_4mib_summary_receipt_limit() {
+        assert_eq!(MAX_SUMMARY_RECEIPT_FILE_BYTES, 4 * 1024 * 1024);
+        assert_eq!(MAX_GEN_SUMMARY_FILE_BYTES, MAX_SUMMARY_RECEIPT_FILE_BYTES);
+
+        let dir = TestTempDir::new("r10-m3-shared-4mib-limit");
+        let summary_path = dir.path().join("conn-001.summary.receipt.json");
+        let enc_path = dir.path().join("conn-001.audit.enc");
+        let key_path = dir.path().join("conn-001.audit.key");
+        let v1_sum = b"{\"gen\":1}\n";
+        let v1_enc = b"NLDRAUD1-r10-m3-v1";
+        let v1_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+
+        persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &summary_path,
+            &enc_path,
+            &key_path,
+            v1_sum,
+            v1_enc,
+            v1_key,
+        )
+        .expect("v1 publish must succeed");
+
+        // 1. Summary receipt of 4 MiB + 1 byte MUST be rejected by publisher BEFORE retiring v1.
+        let oversized_sum = vec![b' '; MAX_SUMMARY_RECEIPT_FILE_BYTES + 1];
+        let err_pub = persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &summary_path,
+            &enc_path,
+            &key_path,
+            &oversized_sum,
+            v1_enc,
+            v1_key,
+        )
+        .expect_err("summary > 4 MiB MUST be rejected before publication");
+        assert!(format!("{err_pub:#}").contains("exceeds maximum allowed"));
+        let (_, still_v1) = read_verified_summary_receipt(&summary_path).unwrap();
+        assert_eq!(still_v1, v1_sum);
+
+        // 2. Exact 4 MiB summary publishes and reads cleanly through BOTH verified readers.
+        let exact_sum = vec![b' '; MAX_SUMMARY_RECEIPT_FILE_BYTES];
+        persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &summary_path,
+            &enc_path,
+            &key_path,
+            &exact_sum,
+            v1_enc,
+            v1_key,
+        )
+        .expect("exact 4 MiB summary must publish cleanly");
+        let (_, read_sum) = read_verified_summary_receipt(&summary_path).unwrap();
+        assert_eq!(read_sum.len(), MAX_SUMMARY_RECEIPT_FILE_BYTES);
+        let read_bundle = read_verified_generation_bundle(&summary_path, &enc_path, &key_path)
+            .expect("exact 4 MiB summary must read cleanly via bundle reader");
+        assert_eq!(read_bundle.summary_bytes.len(), MAX_SUMMARY_RECEIPT_FILE_BYTES);
+
+        // 3. Standalone direct summary file of 4 MiB + 1 byte is rejected by BOTH readers.
+        let standalone_dir = TestTempDir::new("r10-m3-standalone-oversized");
+        let s_sum = standalone_dir.path().join("standalone.summary.receipt.json");
+        let s_enc = standalone_dir.path().join("standalone.audit.enc");
+        let s_key = standalone_dir.path().join("standalone.audit.key");
+        write_private_file_atomic(&s_sum, &oversized_sum).unwrap();
+        write_private_file_atomic(&s_enc, v1_enc).unwrap();
+        write_private_file_atomic(&s_key, v1_key).unwrap();
+        assert!(
+            read_verified_summary_receipt(&s_sum).is_err(),
+            "read_verified_summary_receipt MUST enforce 4 MiB cap"
+        );
+        assert!(
+            read_verified_generation_bundle(&s_sum, &s_enc, &s_key).is_err(),
+            "read_verified_generation_bundle MUST enforce 4 MiB cap"
+        );
+    }
+
+    #[test]
+    fn test_r10_m4_publisher_propagates_manifest_read_and_parse_errors() {
+        let valid_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+
+        // 1. Corrupt JSON manifest MUST fail closed instead of being treated as None and overwritten.
+        let dir1 = TestTempDir::new("r10-m4-corrupt-manifest");
+        let sum1 = dir1.path().join("run.json");
+        let enc1 = dir1.path().join("run.audit.enc");
+        let key1 = dir1.path().join("run.audit.key");
+        let (manifest1, _) = generation_manifest_and_lock_paths(&sum1).unwrap();
+        let corrupt_bytes = b"{not-valid-manifest-json";
+        write_private_file_atomic(&manifest1, corrupt_bytes).unwrap();
+
+        let err_parse = persist_summary_and_audit_bundle_atomic(
+            dir1.path(),
+            &sum1,
+            &enc1,
+            &key1,
+            b"sum",
+            b"enc",
+            valid_key,
+        )
+        .expect_err("corrupt existing manifest JSON MUST propagate error instead of overwriting");
+        assert!(
+            format!("{err_parse:#}").contains("parse existing bundle generation manifest"),
+            "unexpected parse error: {err_parse:#}"
+        );
+        assert_eq!(
+            fs::read(&manifest1).unwrap(),
+            corrupt_bytes,
+            "corrupt manifest must remain untouched on disk"
+        );
+        assert!(!sum1.exists());
+        assert!(!enc1.exists());
+        assert!(!key1.exists());
+
+        // 2. Oversized existing manifest (> MAX_BUNDLE_GEN_MANIFEST_BYTES) MUST propagate read error.
+        let dir2 = TestTempDir::new("r10-m4-oversized-manifest");
+        let sum2 = dir2.path().join("run.json");
+        let enc2 = dir2.path().join("run.audit.enc");
+        let key2 = dir2.path().join("run.audit.key");
+        let (manifest2, _) = generation_manifest_and_lock_paths(&sum2).unwrap();
+        let oversized = vec![b' '; MAX_BUNDLE_GEN_MANIFEST_BYTES + 1];
+        write_private_file_atomic(&manifest2, &oversized).unwrap();
+
+        let err_size = persist_summary_and_audit_bundle_atomic(
+            dir2.path(),
+            &sum2,
+            &enc2,
+            &key2,
+            b"sum",
+            b"enc",
+            valid_key,
+        )
+        .expect_err("oversized existing manifest MUST propagate read error instead of overwriting");
+        assert!(
+            format!("{err_size:#}").contains("read existing bundle generation manifest"),
+            "unexpected oversized-manifest error: {err_size:#}"
+        );
+        assert_eq!(fs::read(&manifest2).unwrap().len(), oversized.len());
+        assert!(!sum2.exists());
+
+        // 3. On Unix (non-root), an unreadable 0o000 manifest MUST propagate PermissionDenied.
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let dir3 = TestTempDir::new("r10-m4-unreadable-manifest");
+            let sum3 = dir3.path().join("run.json");
+            let enc3 = dir3.path().join("run.audit.enc");
+            let key3 = dir3.path().join("run.audit.key");
+            let (manifest3, _) = generation_manifest_and_lock_paths(&sum3).unwrap();
+            let owner_manifest = br#"{"version":1,"generation_dir":".run.gen-1-00000000000000000000000000000000","summary_sha384":"","enc_sha384":"","key_sha384":"","summary_file_name":"run.summary.receipt.json"}"#;
+            write_private_file_atomic(&manifest3, owner_manifest).unwrap();
+            fs::set_permissions(&manifest3, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let err_perm = persist_summary_and_audit_bundle_atomic(
+                dir3.path(),
+                &sum3,
+                &enc3,
+                &key3,
+                b"sum",
+                b"enc",
+                valid_key,
+            )
+            .expect_err("unreadable existing manifest MUST fail closed instead of overwriting");
+            fs::set_permissions(&manifest3, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(
+                format!("{err_perm:#}").contains("read existing bundle generation manifest"),
+                "unexpected unreadable-manifest error: {err_perm:#}"
+            );
+            assert_eq!(
+                fs::read(&manifest3).unwrap(),
+                owner_manifest,
+                "unreadable manifest owned by another summary MUST remain intact"
+            );
+            assert!(!sum3.exists());
+        }
+    }
+
+    #[test]
+    fn test_r10_m5_paths_refer_to_same_target_compares_parent_dev_ino() {
+        let dir = TestTempDir::new("r10-m5-parent-dev-ino");
+        let dir_a = dir.path().join("dir_a");
+        let dir_b = dir.path().join("dir_b");
+        fs::create_dir(&dir_a).unwrap();
+        fs::create_dir(&dir_b).unwrap();
+
+        assert!(
+            !paths_refer_to_same_target(&dir_a.join("audit.enc"), &dir_b.join("audit.enc"))
+                .unwrap()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::fs::MetadataExt as _;
+
+            // Simulate two distinct mount/alias paths pointing at the exact same parent directory
+            // `(dev, ino)` (as occurs with Linux bind mounts where `fs::canonicalize` keeps
+            // distinct mount-path prefixes): `alias_a != dir_a`, yet `fs::metadata` matches `(dev, ino)`.
+            let alias_a = dir.path().join("bind_alias_a");
+            std::os::unix::fs::symlink(&dir_a, &alias_a).unwrap();
+            assert_ne!(alias_a, dir_a);
+            let ma = fs::metadata(&alias_a).unwrap();
+            let mr = fs::metadata(&dir_a).unwrap();
+            assert_eq!((ma.dev(), ma.ino()), (mr.dev(), mr.ino()));
+
+            assert!(
+                parent_dirs_match_for_alias(&alias_a, &dir_a),
+                "distinct paths with identical parent (dev, ino) MUST match"
+            );
+            assert!(
+                same_target_with_parents(
+                    &alias_a,
+                    Some(OsStr::new("audit.enc")),
+                    &dir_a,
+                    Some(OsStr::new("audit.enc")),
+                ),
+                "absent files with same basename under same parent (dev, ino) MUST collide"
+            );
+            assert!(
+                same_target_with_parents(
+                    &alias_a.join("missing_sub"),
+                    Some(OsStr::new("audit.enc")),
+                    &dir_a.join("missing_sub"),
+                    Some(OsStr::new("audit.enc")),
+                ),
+                "absent files under missing child of same ancestor (dev, ino) MUST collide"
+            );
+            assert!(
+                !same_target_with_parents(
+                    &alias_a,
+                    Some(OsStr::new("audit.enc")),
+                    &dir_a,
+                    Some(OsStr::new("audit.key")),
+                ),
+                "distinct basenames under same parent (dev, ino) must remain distinct"
+            );
+            assert!(
+                !same_target_with_parents(
+                    &dir_b,
+                    Some(OsStr::new("audit.enc")),
+                    &dir_a,
+                    Some(OsStr::new("audit.enc")),
+                ),
+                "same basename under distinct parent (dev, ino) must remain distinct"
+            );
+            assert!(
+                paths_refer_to_same_target(&alias_a.join("absent.enc"), &dir_a.join("absent.enc"))
+                    .unwrap()
+            );
+
+            // Probe case-sensitivity of the underlying filesystem: distinct existing parent
+            // directories differing only in ASCII case MUST NOT alias on case-sensitive volumes.
+            let upper_dir = dir.path().join("ParentCase");
+            let lower_dir = dir.path().join("parentcase");
+            fs::create_dir(&upper_dir).unwrap();
+            match fs::create_dir(&lower_dir) {
+                Ok(()) => {
+                    assert!(
+                        !parent_dirs_match_for_alias(&upper_dir, &lower_dir),
+                        "distinct existing parent inodes differing in case MUST NOT match"
+                    );
+                    assert!(
+                        !paths_refer_to_same_target(
+                            &upper_dir.join("absent.enc"),
+                            &lower_dir.join("absent.enc"),
+                        )
+                        .unwrap()
+                    );
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    assert!(parent_dirs_match_for_alias(&upper_dir, &lower_dir));
+                    assert!(
+                        paths_refer_to_same_target(
+                            &upper_dir.join("absent.enc"),
+                            &lower_dir.join("absent.enc"),
+                        )
+                        .unwrap()
+                    );
+                }
+                Err(err) => panic!("unexpected error probing filesystem case sensitivity: {err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_r10_m6_case_insensitive_suffix_and_actual_basename_sidecar_resolution() {
+        // 1. Portable unit tests for ASCII case-insensitive suffix stripping (including UTF-8 prefixes).
+        assert_eq!(
+            strip_suffix_ascii_case_insensitive("run.JSON", ".json"),
+            Some("run")
+        );
+        assert_eq!(
+            strip_suffix_ascii_case_insensitive(
+                "run.SUMMARY.RECEIPT.JSON",
+                ".summary.receipt.json"
+            ),
+            Some("run")
+        );
+        assert_eq!(
+            strip_suffix_ascii_case_insensitive("café.JsOn", ".json"),
+            Some("café")
+        );
+        assert_eq!(
+            strip_suffix_ascii_case_insensitive("run.txt", ".json"),
+            None
+        );
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let dir = TestTempDir::new("r10-m6-ci-sidecars");
+            // Probe whether the test volume is case-insensitive.
+            let probe_lower = dir.path().join("ci_probe.txt");
+            let probe_upper = dir.path().join("CI_PROBE.TXT");
+            fs::write(&probe_lower, b"probe").unwrap();
+            let is_case_insensitive = probe_upper.exists();
+            let _ = fs::remove_file(&probe_lower);
+            assert_eq!(
+                !dir_is_case_sensitive(dir.path()),
+                is_case_insensitive,
+                "dir_is_case_sensitive must match actual filesystem case-sensitivity"
+            );
+
+            if is_case_insensitive {
+                // Case-insensitive suffix stripping works even before any file exists on disk.
+                assert_eq!(
+                    bundle_manifest_stem(&dir.path().join("sample.JSON")).unwrap(),
+                    "sample"
+                );
+                assert_eq!(
+                    bundle_manifest_stem(&dir.path().join("sample.SUMMARY.RECEIPT.JSON")).unwrap(),
+                    "sample"
+                );
+                let sum_canon = dir.path().join("MyRun.json");
+                let sum_alias = dir.path().join("myrun.JSON");
+                let enc_path = dir.path().join("MyRun.audit.enc");
+                let key_path = dir.path().join("MyRun.audit.key");
+                let v1_sum = b"{\"gen\":1,\"stale_compat\":true}\n";
+                let v1_enc = b"NLDRAUD1-m6-v1";
+                let v1_key =
+                    b"1111111111111111111111111111111111111111111111111111111111111111\n";
+                let v2_sum = b"{\"gen\":2,\"fresh_manifest\":true}\n";
+                let v2_enc = b"NLDRAUD1-m6-v2";
+                let v2_key =
+                    b"2222222222222222222222222222222222222222222222222222222222222222\n";
+
+                persist_summary_and_audit_bundle_atomic(
+                    dir.path(),
+                    &sum_canon,
+                    &enc_path,
+                    &key_path,
+                    v1_sum,
+                    v1_enc,
+                    v1_key,
+                )
+                .expect("v1 publish must succeed");
+                // Interrupt v2 after manifest rename so top-level `MyRun.json` stays on stale v1
+                // while `.MyRun.gen.json` points to v2!
+                assert!(
+                    persist_summary_and_audit_bundle_atomic_inner(
+                        dir.path(),
+                        &sum_canon,
+                        &enc_path,
+                        &key_path,
+                        v2_sum,
+                        v2_enc,
+                        v2_key,
+                        GenerationFault::FailManifestPostRenameSync,
+                    )
+                    .is_err()
+                );
+                assert_eq!(fs::read(&sum_canon).unwrap(), v1_sum);
+
+                // Passing `myrun.JSON` MUST derive the EXACT same `.MyRun.gen.json`/`.MyRun.gen.lock`
+                // sidecars and return v2 from BOTH verified readers (never stale compatibility v1)!
+                assert_eq!(
+                    generation_manifest_and_lock_paths(&sum_alias),
+                    generation_manifest_and_lock_paths(&sum_canon),
+                    "case-aliased summary path MUST resolve to exact same sidecar paths"
+                );
+                let (resolved_sum_path, sum_bytes) = read_verified_summary_receipt(&sum_alias)
+                    .expect("case-aliased summary reader must resolve v2 generation");
+                assert_ne!(resolved_sum_path, sum_alias);
+                assert_eq!(sum_bytes, v2_sum);
+
+                let bundle = read_verified_generation_bundle(&sum_alias, &enc_path, &key_path)
+                    .expect("case-aliased bundle reader must resolve v2 generation");
+                assert_eq!(bundle.summary_bytes, v2_sum);
+                assert_eq!(bundle.enc_bytes, v2_enc);
+                assert_eq!(bundle.key_bytes.as_slice(), v2_key);
+
+                // Even if the top-level compatibility `MyRun.json` is absent (interrupted first
+                // publish), `myrun.JSON` STILL resolves `.MyRun.gen.json` and returns v2!
+                fs::remove_file(&sum_canon).unwrap();
+                let (_, sum_bytes_no_compat) = read_verified_summary_receipt(&sum_alias)
+                    .expect("case-aliased reader must resolve manifest even without compat file");
+                assert_eq!(sum_bytes_no_compat, v2_sum);
+
+                // Also verify `.summary.receipt.json` vs `.SUMMARY.RECEIPT.JSON` aliasing.
+                let full_canon = dir.path().join("ConnSeven.summary.receipt.json");
+                let full_alias = dir.path().join("connseven.SUMMARY.RECEIPT.JSON");
+                let full_enc = dir.path().join("ConnSeven.audit.enc");
+                let full_key = dir.path().join("ConnSeven.audit.key");
+                persist_summary_and_audit_bundle_atomic(
+                    dir.path(),
+                    &full_canon,
+                    &full_enc,
+                    &full_key,
+                    v1_sum,
+                    v1_enc,
+                    v1_key,
+                )
+                .unwrap();
+                assert!(
+                    persist_summary_and_audit_bundle_atomic_inner(
+                        dir.path(),
+                        &full_canon,
+                        &full_enc,
+                        &full_key,
+                        v2_sum,
+                        v2_enc,
+                        v2_key,
+                        GenerationFault::FailManifestPostRenameSync,
+                    )
+                    .is_err()
+                );
+                assert_eq!(
+                    generation_manifest_and_lock_paths(&full_alias),
+                    generation_manifest_and_lock_paths(&full_canon)
+                );
+                let (_, full_v2) = read_verified_summary_receipt(&full_alias).unwrap();
+                assert_eq!(full_v2, v2_sum);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r10_m7_acquire_bundle_flock_rejects_hard_linked_lock_without_fchmod() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TestTempDir::new("r10-m7-hardlink-lock");
+        let sum_path = dir.path().join("conn-001.summary.receipt.json");
+        let enc_path = dir.path().join("conn-001.audit.enc");
+        let key_path = dir.path().join("conn-001.audit.key");
+        let (_, lock_path) = generation_manifest_and_lock_paths(&sum_path).unwrap();
+        let valid_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+
+        // 1. Hard-link a same-owner `0o644` file at `.conn-001.gen.lock`: bundle publisher MUST
+        //    reject `nlink() != 1` BEFORE `fchmod(0o600)` or `flock`, leaving victim mode `0o644`!
+        let victim = dir.path().join("unrelated-victim.txt");
+        fs::write(&victim, b"unrelated-public-data").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::hard_link(&victim, &lock_path).unwrap();
+
+        let err_pub = persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &sum_path,
+            &enc_path,
+            &key_path,
+            b"sum",
+            b"enc",
+            valid_key,
+        )
+        .expect_err("hard-linked bundle lockfile MUST be rejected");
+        assert!(
+            format!("{err_pub:#}").contains("hard-link count 2"),
+            "unexpected hard-linked bundle lock error: {err_pub:#}"
+        );
+        assert_eq!(
+            fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "unrelated hard-linked victim file permissions MUST NOT be mutated to 0o600"
+        );
+
+        let err_shared = acquire_bundle_flock_shared(&lock_path, false)
+            .expect_err("shared bundle lock MUST also reject hard-linked lock inode");
+        assert!(format!("{err_shared:#}").contains("hard-link count 2"));
+        assert_eq!(
+            fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        // 2. Standalone `write_encrypted_audit_files` MUST also reject hard-linked `.{enc}.lock`
+        //    without mutating the unrelated victim's permissions!
+        let standalone_enc = dir.path().join("standalone.audit.enc");
+        let standalone_key = dir.path().join("standalone.audit.key");
+        let standalone_lock = standalone_audit_lock_path(&standalone_enc).unwrap();
+        let victim2 = dir.path().join("unrelated-victim-2.txt");
+        fs::write(&victim2, b"unrelated-2").unwrap();
+        fs::set_permissions(&victim2, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::hard_link(&victim2, &standalone_lock).unwrap();
+
+        let archive = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: 10,
+            turns: vec![make_turn_entry(1, b"req", b"resp")],
+        };
+        let err_standalone = write_encrypted_audit_files(&archive, &standalone_enc, &standalone_key)
+            .expect_err("hard-linked standalone audit lockfile MUST be rejected");
+        assert!(format!("{err_standalone:#}").contains("hard-link count 2"));
+        assert_eq!(
+            fs::metadata(&victim2).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "standalone writer MUST NOT mutate permissions of hard-linked file"
+        );
+    }
+
+    #[test]
+    fn test_r10_m8_direct_bundle_read_acquires_standalone_audit_writer_lock() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let decode_key_bytes = |raw: &[u8]| -> [u8; 32] {
+            let trimmed = std::str::from_utf8(raw).unwrap().trim();
+            let mut key = [0u8; 32];
+            hex::decode_to_slice(trimmed, &mut key).unwrap();
+            key
+        };
+
+        // 1. First-publication standalone race: `enc_path` and `key_path` exist without any
+        //    `.{enc_name}.lock` yet; a concurrent `write_encrypted_audit_files` rotates BOTH files
+        //    right AFTER reader reads v1 `enc_path` and BEFORE reader reads `key_path`. Direct
+        //    reader MUST detect `.{enc_name}.lock` appeared mid-read, retry under shared lock, and
+        //    return consistent v2 `(enc, key)` that decrypts cleanly!
+        let dir = TestTempDir::new("r10-m8-standalone-race");
+        let sum_path = dir.path().join("standalone.summary.receipt.json");
+        let enc_path = dir.path().join("standalone.audit.enc");
+        let key_path = dir.path().join("standalone.audit.key");
+        let standalone_lock = standalone_audit_lock_path(&enc_path).unwrap();
+
+        let arch_v1 = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: 1,
+            turns: vec![make_turn_entry(1, b"v1-req", b"v1-resp")],
+        };
+        let arch_v2 = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: 2,
+            turns: vec![make_turn_entry(1, b"v2-req", b"v2-resp")],
+        };
+
+        let v1_key = generate_audit_key().unwrap();
+        let v1_ct = encrypt_audit_archive(&arch_v1, &v1_key).unwrap();
+        let v1_key_hex = format!("{}\n", hex::encode(v1_key.as_slice()));
+        write_private_file_atomic(&sum_path, b"{\"standalone\":true}\n").unwrap();
+        write_private_file_atomic(&enc_path, &v1_ct).unwrap();
+        write_private_file_atomic(&key_path, v1_key_hex.as_bytes()).unwrap();
+        assert!(!standalone_lock.exists());
+
+        let e_hook = enc_path.clone();
+        let k_hook = key_path.clone();
+        let arch_v2_hook = arch_v2.clone();
+        let bundle = read_verified_generation_bundle_with_hooks(
+            &sum_path,
+            &enc_path,
+            &key_path,
+            None,
+            Some(Box::new(move || {
+                write_encrypted_audit_files(&arch_v2_hook, &e_hook, &k_hook)
+                    .expect("concurrent standalone write_encrypted_audit_files must succeed");
+            })),
+        )
+        .expect("direct bundle read must recover from first-publication standalone race");
+        assert!(standalone_lock.is_file());
+        let decrypted = decrypt_audit_archive(
+            &bundle.enc_bytes,
+            &decode_key_bytes(bundle.key_bytes.as_slice()),
+        )
+        .expect("retried direct bundle read MUST return consistent (enc, key) pair");
+        assert_eq!(decrypted, arch_v2);
+
+        // 2. Holding shared lock on `.{enc_name}.lock` blocks concurrent `write_encrypted_audit_files`
+        //    until dropped.
+        let shared_guard = acquire_bundle_flock_shared(&standalone_lock, false)
+            .expect("acquire standalone shared lock")
+            .expect("standalone lock exists");
+        let writer_done = Arc::new(AtomicBool::new(false));
+        let writer_done_bg = Arc::clone(&writer_done);
+        let e_bg = enc_path.clone();
+        let k_bg = key_path.clone();
+        let arch_v3 = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: 3,
+            turns: vec![make_turn_entry(1, b"v3-req", b"v3-resp")],
+        };
+        let writer = std::thread::spawn(move || {
+            write_encrypted_audit_files(&arch_v3, &e_bg, &k_bg).unwrap();
+            writer_done_bg.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(
+            !writer_done.load(Ordering::SeqCst),
+            "write_encrypted_audit_files MUST block while direct reader holds shared standalone lock"
+        );
+        drop(shared_guard);
+        writer.join().expect("writer thread panicked");
+        assert!(writer_done.load(Ordering::SeqCst));
+
+        // 3. Multi-threaded stress test: repeated standalone rotations vs concurrent direct bundle
+        //    readers MUST NEVER observe torn `(enc, key)` decryption failures!
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let stop_r = Arc::clone(&stop);
+            let rs = sum_path.clone();
+            let re = enc_path.clone();
+            let rk = key_path.clone();
+            readers.push(std::thread::spawn(move || {
+                let mut reads = 0usize;
+                while !stop_r.load(Ordering::Relaxed) || reads < 5 {
+                    let b = read_verified_generation_bundle(&rs, &re, &rk)
+                        .expect("direct reader under standalone lock must not fail");
+                    let k = decode_key_bytes(b.key_bytes.as_slice());
+                    let dec = decrypt_audit_archive(&b.enc_bytes, &k)
+                        .expect("direct reader must never observe torn standalone (enc, key)");
+                    assert_eq!(dec.turns.len(), 1);
+                    reads += 1;
+                }
+            }));
+        }
+        for gen_idx in 10u64..25u64 {
+            let arch = LocalAuditArchive {
+                version: LOCAL_AUDIT_ARCHIVE_VERSION,
+                host: "api.openai.com".to_string(),
+                conn_id: gen_idx,
+                turns: vec![make_turn_entry(
+                    1,
+                    format!("req-{gen_idx}").as_bytes(),
+                    format!("resp-{gen_idx}").as_bytes(),
+                )],
+            };
+            write_encrypted_audit_files(&arch, &enc_path, &key_path).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().expect("reader thread panicked");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r10_m9_write_encrypted_audit_files_durably_creates_distinct_key_parent() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::atomic::Ordering;
+
+        struct HookResetGuard;
+        impl Drop for HookResetGuard {
+            fn drop(&mut self) {
+                TEST_SUMMARY_DIR_FSYNC_HOOK.with(|hook| {
+                    let mut h = hook.borrow_mut();
+                    h.fail_on_path = None;
+                    h.synced_paths.clear();
+                });
+            }
+        }
+        let _reset_guard = HookResetGuard;
+
+        let root_dir = TestTempDir::new("r10-m9-distinct-key-parent");
+        let canon_root = fs::canonicalize(root_dir.path()).unwrap();
+        let enc_dir = root_dir.path().join("enc-dir");
+        let key_parent_top = root_dir.path().join("keys-top");
+        let key_dir = key_parent_top.join("nested-key-dir");
+        let enc_path = enc_dir.join("audit.enc");
+        let key_path = key_dir.join("audit.key");
+
+        let archive = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: 99,
+            turns: vec![make_turn_entry(1, b"m9-req", b"m9-resp")],
+        };
+
+        TEST_SUMMARY_DIR_FSYNC_HOOK.with(|hook| {
+            let mut h = hook.borrow_mut();
+            h.fail_on_path = None;
+            h.synced_paths.clear();
+        });
+        let before_fsyncs = SUMMARY_DIR_CREATE_PARENT_FSYNCS.load(Ordering::Relaxed);
+        write_encrypted_audit_files(&archive, &enc_path, &key_path)
+            .expect("write_encrypted_audit_files with distinct new key parent must succeed");
+        let after_fsyncs = SUMMARY_DIR_CREATE_PARENT_FSYNCS.load(Ordering::Relaxed);
+        assert!(
+            after_fsyncs.saturating_sub(before_fsyncs) >= 3,
+            "expected >= 3 containing-parent fsync barriers for enc-dir, keys-top, and nested-key-dir (got {})",
+            after_fsyncs.saturating_sub(before_fsyncs)
+        );
+        for created in [&enc_dir, &key_parent_top, &key_dir] {
+            assert_eq!(
+                fs::metadata(created).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "newly created directory {} must have strict 0o700 mode",
+                created.display()
+            );
+        }
+        let canon_enc_dir = fs::canonicalize(&enc_dir).unwrap();
+        let canon_keys_top = fs::canonicalize(&key_parent_top).unwrap();
+        let canon_key_dir = fs::canonicalize(&key_dir).unwrap();
+        TEST_SUMMARY_DIR_FSYNC_HOOK.with(|hook| {
+            let synced = &hook.borrow().synced_paths;
+            for expected in [&canon_root, &canon_enc_dir, &canon_keys_top, &canon_key_dir] {
+                assert!(
+                    synced.iter().any(|p| p == expected),
+                    "expected durable fsync barrier on {} (synced={synced:?})",
+                    expected.display()
+                );
+            }
+        });
+        let loaded_key = read_audit_key_file(&key_path).unwrap();
+        let loaded_arch = decrypt_audit_archive(&fs::read(&enc_path).unwrap(), &loaded_key).unwrap();
+        assert_eq!(loaded_arch, archive);
+
+        // If containing-parent fsync fails while creating the distinct key parent, fail BEFORE
+        // staging or writing `enc_path`!
+        let enc2_dir = root_dir.path().join("enc2-dir");
+        let keys2_top = root_dir.path().join("keys2-top");
+        fs::create_dir(&keys2_top).unwrap();
+        let canon_keys2_top = fs::canonicalize(&keys2_top).unwrap();
+        let enc2_path = enc2_dir.join("audit.enc");
+        let key2_path = keys2_top.join("fail-nested").join("audit.key");
+        TEST_SUMMARY_DIR_FSYNC_HOOK.with(|hook| {
+            let mut h = hook.borrow_mut();
+            h.fail_on_path = Some(canon_keys2_top.clone());
+            h.synced_paths.clear();
+        });
+        let err = write_encrypted_audit_files(&archive, &enc2_path, &key2_path)
+            .expect_err("failed key-parent durability barrier MUST abort before staging/writing");
+        assert!(format!("{err:#}").contains("injected fsync failure"));
+        assert!(
+            !enc2_path.exists(),
+            "enc_path MUST NOT be written when key_path parent durability fails"
+        );
+        assert!(!key2_path.exists());
+    }
+
+    #[test]
+    fn test_r10_m10_portable_std_bundle_locks_exclusive_and_shared() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = TestTempDir::new("r10-m10-std-bundle-locks");
+        let lock_path = dir.path().join(".bundle.gen.lock");
+
+        // 1. `create_if_missing = false` returns Ok(None) without creating a stray lockfile.
+        assert!(
+            acquire_bundle_std_lock_shared(&lock_path, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!lock_path.exists());
+
+        // 2. Exclusive `File::lock()` creates the lockfile and blocks a concurrent shared reader
+        //    until the exclusive lock guard is dropped.
+        let excl = acquire_bundle_std_lock_exclusive(&lock_path).unwrap();
+        assert!(lock_path.is_file());
+        let shared_done = Arc::new(AtomicBool::new(false));
+        let shared_done_bg = Arc::clone(&shared_done);
+        let lp_bg = lock_path.clone();
+        let reader = std::thread::spawn(move || {
+            let _sh = acquire_bundle_std_lock_shared(&lp_bg, false)
+                .expect("shared lock succeeds after exclusive drop")
+                .expect("lock file exists");
+            shared_done_bg.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(
+            !shared_done.load(Ordering::SeqCst),
+            "shared lock MUST block while exclusive lock is held"
+        );
+        drop(excl);
+        reader.join().expect("reader thread panicked");
+        assert!(shared_done.load(Ordering::SeqCst));
+
+        // 3. Multiple concurrent shared locks succeed simultaneously while blocking an exclusive
+        //    writer until ALL shared lock guards drop.
+        let sh1 = acquire_bundle_std_lock_shared(&lock_path, true)
+            .unwrap()
+            .expect("first shared lock");
+        let sh2 = acquire_bundle_std_lock_shared(&lock_path, false)
+            .unwrap()
+            .expect("second concurrent shared lock");
+        let excl_done = Arc::new(AtomicBool::new(false));
+        let excl_done_bg = Arc::clone(&excl_done);
+        let lp_bg2 = lock_path.clone();
+        let writer = std::thread::spawn(move || {
+            let _ex = acquire_bundle_std_lock_exclusive(&lp_bg2)
+                .expect("exclusive lock succeeds after all shared guards drop");
+            excl_done_bg.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(
+            !excl_done.load(Ordering::SeqCst),
+            "exclusive lock MUST block while shared locks are held"
+        );
+        drop(sh1);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            !excl_done.load(Ordering::SeqCst),
+            "exclusive lock MUST remain blocked until the last shared lock drops"
+        );
+        drop(sh2);
+        writer.join().expect("writer thread panicked");
+        assert!(excl_done.load(Ordering::SeqCst));
+
+        // 4. Non-regular directory (and symlink on Unix) MUST be rejected.
+        let dir_lock = dir.path().join(".dir.gen.lock");
+        fs::create_dir(&dir_lock).unwrap();
+        assert!(acquire_bundle_std_lock_exclusive(&dir_lock).is_err());
+        assert!(acquire_bundle_std_lock_shared(&dir_lock, false).is_err());
+
+        #[cfg(unix)]
+        {
+            let sym_lock = dir.path().join(".sym.gen.lock");
+            let target = dir.path().join("target.txt");
+            fs::write(&target, b"").unwrap();
+            std::os::unix::fs::symlink(&target, &sym_lock).unwrap();
+            assert!(acquire_bundle_std_lock_exclusive(&sym_lock).is_err());
+            assert!(acquire_bundle_std_lock_shared(&sym_lock, false).is_err());
+        }
+    }
+
+    #[test]
+    fn test_r10_l1_commit_opens_sync_dirs_before_creating_backup() {
+        let dir = TestTempDir::new("r10-l1-open-sync-before-backup");
+        let enc_path = dir.path().join("conn-001.audit.enc");
+        let key_path = dir.path().join("conn-001.audit.key");
+        let v1_enc = b"v1-enc-intact";
+        let v1_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+        write_private_file_atomic(&enc_path, v1_enc).unwrap();
+        write_private_file_atomic(&key_path, v1_key).unwrap();
+
+        let err = commit_generation_files_atomic(
+            dir.path(),
+            &[
+                (&enc_path, b"v2-enc", "encrypted audit archive"),
+                (&key_path, b"2222222222222222222222222222222222222222222222222222222222222222\n", "audit archive key"),
+            ],
+            GenerationFault::FailOpenSyncDir,
+        )
+        .expect_err("open_dir_for_sync failure MUST fail closed");
+        assert!(
+            format!("{err:#}").contains("injected open_dir_for_sync failure"),
+            "unexpected error: {err:#}"
+        );
+
+        // ZERO `.conn-backup-*` directories or `.tmp-*` staging files may be left behind!
+        let leftover: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".conn-backup-") || name.contains(".tmp-"))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "open_dir_for_sync failure MUST NOT orphan backup directories or temp files (found {leftover:?})"
+        );
+
+        // Pre-existing files remain 100% intact.
+        assert_eq!(fs::read(&enc_path).unwrap(), v1_enc);
+        assert_eq!(fs::read(&key_path).unwrap(), v1_key);
+    }
+
+    #[test]
+    fn test_r11_h3_m4_non_unix_unsupported_err_and_macos_acl_stripping() {
+        let err = unsupported_non_unix_private_write_err(Path::new("audit.key"), "write key");
+        let io_err = err
+            .downcast_ref::<io::Error>()
+            .expect("non-Unix rejection MUST carry downcastable io::Error");
+        assert_eq!(io_err.kind(), io::ErrorKind::Unsupported);
+
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd as _;
+
+            const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+            const ACL_FIRST_ENTRY: libc::c_int = 0;
+            unsafe extern "C" {
+                fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> *mut libc::c_void;
+                fn acl_free(obj_p: *mut libc::c_void) -> libc::c_int;
+                fn acl_get_entry(
+                    acl: *mut libc::c_void,
+                    entry_id: libc::c_int,
+                    entry_p: *mut *mut libc::c_void,
+                ) -> libc::c_int;
+            }
+            let file_has_ext_acl = |p: &Path| -> bool {
+                let f = fs::File::open(p).unwrap();
+                let acl = unsafe { acl_get_fd_np(f.as_raw_fd(), ACL_TYPE_EXTENDED) };
+                if acl.is_null() {
+                    return false;
+                }
+                let mut entry: *mut libc::c_void = std::ptr::null_mut();
+                let has = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) } == 0;
+                unsafe {
+                    acl_free(acl);
+                }
+                has
+            };
+
+            let dir = TestTempDir::new("r11-h3-macos-acl");
+            // Attach an inherited read ACL to `dir` via macOS `chmod +a` if supported on this volume.
+            let acl_attach_ok = std::process::Command::new("chmod")
+                .args(["+a", "everyone allow read,file_inherit,directory_inherit"])
+                .arg(dir.path())
+                .status()
+                .is_ok_and(|s| s.success());
+            if acl_attach_ok {
+                // Control file created normally inherits the extended ACL.
+                let plain = dir.path().join("plain-inherited.txt");
+                fs::write(&plain, b"plain").unwrap();
+                assert!(
+                    file_has_ext_acl(&plain),
+                    "control file in ACL-inheriting directory must inherit extended ACL"
+                );
+
+                // Private files created via `write_new_private_file_synced`,
+                // `stage_private_temp_file`, and `write_encrypted_audit_files` MUST strip the
+                // inherited extended ACL before writing secret bytes!
+                let gen_file = dir.path().join("gen-key.key");
+                write_new_private_file_synced(&gen_file, b"secret-gen-key", "audit archive key")
+                    .unwrap();
+                assert!(
+                    !file_has_ext_acl(&gen_file),
+                    "write_new_private_file_synced MUST strip inherited extended ACL"
+                );
+
+                let staged_target = dir.path().join("staged-key.key");
+                write_private_file_atomic(&staged_target, b"secret-staged-key").unwrap();
+                assert!(
+                    !file_has_ext_acl(&staged_target),
+                    "stage_private_temp_file MUST strip inherited extended ACL"
+                );
+
+                let enc_path = dir.path().join("acl-test.audit.enc");
+                let key_path = dir.path().join("acl-test.audit.key");
+                let archive = LocalAuditArchive {
+                    version: LOCAL_AUDIT_ARCHIVE_VERSION,
+                    host: "api.openai.com".to_string(),
+                    conn_id: 11,
+                    turns: vec![make_turn_entry(1, b"req", b"resp")],
+                };
+                write_encrypted_audit_files(&archive, &enc_path, &key_path).unwrap();
+                assert!(
+                    !file_has_ext_acl(&key_path),
+                    "write_encrypted_audit_files key MUST have zero inherited extended ACL entries"
+                );
+                assert!(
+                    !file_has_ext_acl(&enc_path),
+                    "write_encrypted_audit_files enc MUST have zero inherited extended ACL entries"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_r11_m5_case_sensitive_apfs_distinguishes_sample_json_and_uppercase_json() {
+        struct CaseSensitivityResetGuard;
+        impl Drop for CaseSensitivityResetGuard {
+            fn drop(&mut self) {
+                TEST_CASE_SENSITIVE_OVERRIDE.set(None);
+            }
+        }
+        let _reset = CaseSensitivityResetGuard;
+
+        let dir = TestTempDir::new("r11-m5-case-sensitive-apfs");
+        // Verify real volume detection matches a live filesystem case-sensitivity probe.
+        let probe_lo = dir.path().join("r11_probe.txt");
+        let probe_hi = dir.path().join("R11_PROBE.TXT");
+        fs::write(&probe_lo, b"p").unwrap();
+        let volume_is_case_sensitive = !probe_hi.exists();
+        let _ = fs::remove_file(&probe_lo);
+        assert_eq!(dir_is_case_sensitive(dir.path()), volume_is_case_sensitive);
+
+        // Simulate a case-sensitive APFS volume (`case_sensitive == true`).
+        TEST_CASE_SENSITIVE_OVERRIDE.set(Some(true));
+
+        let lower_sum = dir.path().join("sample.json");
+        let upper_sum = dir.path().join("sample.JSON");
+        assert_eq!(strip_summary_manifest_suffix("sample.json", true), "sample");
+        assert_eq!(
+            strip_summary_manifest_suffix("sample.JSON", true),
+            "sample.JSON"
+        );
+        assert_eq!(bundle_manifest_stem(&lower_sum).unwrap(), "sample");
+        assert_eq!(bundle_manifest_stem(&upper_sum).unwrap(), "sample.JSON");
+        assert_ne!(
+            generation_manifest_and_lock_paths(&lower_sum),
+            generation_manifest_and_lock_paths(&upper_sum),
+            "sample.json and sample.JSON MUST derive distinct sidecars on case-sensitive volumes"
+        );
+        assert!(
+            !names_match_in_dir(dir.path(), "sample.json", "sample.JSON"),
+            "names_match_in_dir MUST NOT fold ASCII case on case-sensitive volumes"
+        );
+        assert!(names_match_in_dir(dir.path(), "sample.json", "sample.json"));
+
+        // A manifest recorded for `sample.JSON` MUST NOT match `sample.json` on a case-sensitive
+        // volume, AND attempting to overwrite `.sample.gen.json` owned by `sample.JSON` (or an
+        // ambiguous manifest with `summary_file_name: None`) MUST fail closed!
+        let enc_path = dir.path().join("sample.audit.enc");
+        let key_path = dir.path().join("sample.audit.key");
+        let valid_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+        let (lower_manifest_path, _) = generation_manifest_and_lock_paths(&lower_sum).unwrap();
+        let foreign_case_manifest = BundleGenerationManifest {
+            version: BUNDLE_GEN_MANIFEST_VERSION,
+            generation_dir: ".sample.gen-1-00000000000000000000000000000000".to_string(),
+            summary_sha384: hex::encode(sha384_bytes(b"upper-receipt")),
+            enc_sha384: hex::encode(sha384_bytes(b"upper-enc")),
+            key_sha384: hex::encode(sha384_bytes(valid_key)),
+            summary_file_name: Some("sample.JSON".to_string()),
+            enc_file_name: Some("sample.audit.enc".to_string()),
+            key_file_name: Some("sample.audit.key".to_string()),
+        };
+        assert!(
+            !manifest_matches_requested_summary(&foreign_case_manifest, &lower_sum).unwrap(),
+            "manifest owned by sample.JSON MUST NOT match sample.json on case-sensitive volume"
+        );
+        assert!(
+            !manifest_matches_requested_bundle(
+                &foreign_case_manifest,
+                &lower_sum,
+                &enc_path,
+                &key_path
+            )
+            .unwrap()
+        );
+        write_private_file_atomic(
+            &lower_manifest_path,
+            &serde_json::to_vec_pretty(&foreign_case_manifest).unwrap(),
+        )
+        .unwrap();
+        let err_owner = persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &lower_sum,
+            &enc_path,
+            &key_path,
+            b"lower-receipt",
+            b"lower-enc",
+            valid_key,
+        )
+        .expect_err("publisher MUST refuse to overwrite manifest owned by sample.JSON on case-sensitive volume");
+        assert!(format!("{err_owner:#}").contains("already owned by summary receipt"));
+
+        // Ownerless/ambiguous manifest (`summary_file_name: None`) MUST also be rejected.
+        let ownerless = BundleGenerationManifest {
+            summary_file_name: None,
+            ..foreign_case_manifest
+        };
+        assert!(!manifest_matches_requested_summary(&ownerless, &lower_sum).unwrap());
+        write_private_file_atomic(
+            &lower_manifest_path,
+            &serde_json::to_vec_pretty(&ownerless).unwrap(),
+        )
+        .unwrap();
+        let err_ambig = persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &lower_sum,
+            &enc_path,
+            &key_path,
+            b"lower-receipt",
+            b"lower-enc",
+            valid_key,
+        )
+        .expect_err("publisher MUST refuse to overwrite ambiguous ownerless manifest");
+        assert!(format!("{err_ambig:#}").contains("ambiguous manifest"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r11_m6_exclusive_absent_install_catches_apfs_unicode_and_concurrent_collision() {
+        let dir = TestTempDir::new("r11-m6-exclusive-absent-install");
+
+        // 1. Portable Unix test: destination 1 is initially absent, then collides at install time
+        //    (`CreateTargetBeforeInstallIndex(1)`): exclusive no-replace MUST fail with collision
+        //    error, preserve destination 1's existing bytes, AND roll back newly installed dest 0!
+        let d0 = dir.path().join("first.audit.enc");
+        let d1 = dir.path().join("second.audit.key");
+        let err_conc = commit_generation_files_atomic(
+            dir.path(),
+            &[
+                (&d0, b"first-payload", "encrypted audit archive"),
+                (&d1, b"second-payload", "audit archive key"),
+            ],
+            GenerationFault::CreateTargetBeforeInstallIndex(1),
+        )
+        .expect_err("exclusive absent install MUST reject pre-existing colliding destination");
+        assert!(
+            format!("{err_conc:#}").contains("destination already exists"),
+            "unexpected exclusive collision error: {err_conc:#}"
+        );
+        assert!(
+            !d0.exists(),
+            "newly installed first destination MUST be rolled back when second destination collides"
+        );
+        assert_eq!(
+            fs::read(&d1).unwrap(),
+            b"concurrently-created-target",
+            "existing colliding destination MUST NOT be overwritten"
+        );
+
+        // 2. macOS APFS Unicode canonical normalization collision (NFC `caf\u{00e9}` vs NFD
+        //    `cafe\u{0301}`) when BOTH destinations are initially absent: `write_encrypted_audit_files`
+        //    MUST fail closed on exclusive install and roll back leaving NEITHER file on disk!
+        #[cfg(target_os = "macos")]
+        {
+            let norm_dir = TestTempDir::new("r11-m6-apfs-nfc-nfd");
+            let probe_nfc = norm_dir.path().join("probe-caf\u{00e9}");
+            let probe_nfd = norm_dir.path().join("probe-cafe\u{0301}");
+            fs::write(&probe_nfc, b"norm").unwrap();
+            let normalizes_unicode = probe_nfd.exists();
+            let _ = fs::remove_file(&probe_nfc);
+
+            if normalizes_unicode {
+                let enc_nfc = norm_dir.path().join("caf\u{00e9}.audit");
+                let key_nfd = norm_dir.path().join("cafe\u{0301}.audit");
+                let archive = LocalAuditArchive {
+                    version: LOCAL_AUDIT_ARCHIVE_VERSION,
+                    host: "api.openai.com".to_string(),
+                    conn_id: 66,
+                    turns: vec![make_turn_entry(1, b"nfc", b"nfd")],
+                };
+                let err_norm = write_encrypted_audit_files(&archive, &enc_nfc, &key_nfd)
+                    .expect_err("initially absent NFC/NFD colliding destinations MUST fail closed");
+                assert!(
+                    format!("{err_norm:#}").contains("destination already exists")
+                        || format!("{err_norm:#}").contains("must be distinct"),
+                    "unexpected NFC/NFD collision error: {err_norm:#}"
+                );
+                assert!(
+                    !enc_nfc.exists() && !key_nfd.exists(),
+                    "rollback MUST remove NFC ciphertext after NFD key collision (no clobbered file)"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r11_m7_shared_lock_ordering_dedup_collision_guards_and_exported_helpers() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = TestTempDir::new("r11-m7-shared-lock-ordering");
+        let sum_path = dir.path().join("conn-7.summary.receipt.json");
+        let enc_path = dir.path().join("conn-7.audit.enc");
+        let key_path = dir.path().join("conn-7.audit.key");
+        let enc_lock = standalone_audit_lock_path(&enc_path).unwrap();
+        let enc_tx = standalone_audit_tx_path(&enc_path).unwrap();
+        assert_eq!(enc_lock, dir.path().join(".conn-7.audit.enc.lock"));
+        assert_eq!(enc_tx, dir.path().join(".conn-7.audit.enc.tx.json"));
+
+        // 1. Reject output destinations colliding with `.{enc_name}.lock` or `.{enc_name}.tx.json`.
+        let valid_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+        let err_pub_enc_lock = persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &sum_path,
+            &enc_path,
+            &enc_lock,
+            b"sum",
+            b"enc",
+            valid_key,
+        )
+        .expect_err("key colliding with standalone enc lock MUST be rejected");
+        assert!(format!("{err_pub_enc_lock:#}").contains("collides with internal"));
+
+        let err_pub_enc_tx = persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &sum_path,
+            &enc_path,
+            &enc_tx,
+            b"sum",
+            b"enc",
+            valid_key,
+        )
+        .expect_err("key colliding with standalone tx marker MUST be rejected");
+        assert!(format!("{err_pub_enc_tx:#}").contains("collides with internal"));
+
+        let archive_check = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: 7,
+            turns: vec![make_turn_entry(1, b"r", b"p")],
+        };
+        let err_standalone_tx = write_encrypted_audit_files(&archive_check, &enc_path, &enc_tx)
+            .expect_err("standalone key colliding with tx marker MUST be rejected");
+        assert!(format!("{err_standalone_tx:#}").contains("collides with internal"));
+
+        // 2. Holding exclusive `.{enc_name}.lock` blocks `persist_summary_and_audit_bundle_atomic`
+        //    until released (proving publisher coordinates with standalone `write_encrypted_audit_files`).
+        let held_enc_lock = acquire_bundle_flock(&enc_lock).unwrap();
+        let pub_done = Arc::new(AtomicBool::new(false));
+        let pub_done_bg = Arc::clone(&pub_done);
+        let d_bg = dir.path().to_path_buf();
+        let s_bg = sum_path.clone();
+        let e_bg = enc_path.clone();
+        let k_bg = key_path.clone();
+        let publisher = std::thread::spawn(move || {
+            persist_summary_and_audit_bundle_atomic(
+                &d_bg,
+                &s_bg,
+                &e_bg,
+                &k_bg,
+                b"{\"gen\":1}\n",
+                b"NLDRAUD1-pub",
+                valid_key,
+            )
+            .unwrap();
+            pub_done_bg.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(
+            !pub_done.load(Ordering::SeqCst),
+            "persist_summary_and_audit_bundle_atomic MUST block while .{{enc}}.lock is held"
+        );
+        drop(held_enc_lock);
+        publisher.join().expect("publisher thread panicked");
+        assert!(pub_done.load(Ordering::SeqCst));
+
+        // 3. `generation_bundle_sibling_paths` returns all 3 sibling artifacts for a resolved
+        //    generation summary path and empty Vec for a standalone summary path.
+        assert!(generation_bundle_sibling_paths(&sum_path).is_empty());
+        let (resolved_sum, _) = read_verified_summary_receipt(&sum_path).unwrap();
+        let siblings = generation_bundle_sibling_paths(&resolved_sum);
+        assert_eq!(siblings.len(), 3);
+        let gen_dir = resolved_sum.parent().unwrap();
+        assert_eq!(siblings[0], gen_dir.join(GEN_SUMMARY_FILENAME));
+        assert_eq!(siblings[1], gen_dir.join(GEN_ENC_FILENAME));
+        assert_eq!(siblings[2], gen_dir.join(GEN_KEY_FILENAME));
+
+        // 4. Deduplication prevents self-deadlock when `.<stem>.gen.lock` == `.{enc_name}.lock`
+        //    (e.g., `summary = foo.json` -> `.foo.gen.lock` and `enc = foo.gen` -> `.foo.gen.lock`).
+        let dedup_dir = TestTempDir::new("r11-m7-lock-dedup");
+        let dedup_sum = dedup_dir.path().join("foo.json");
+        let dedup_enc = dedup_dir.path().join("foo.gen");
+        let dedup_key = dedup_dir.path().join("foo.key");
+        assert_eq!(
+            generation_manifest_and_lock_paths(&dedup_sum).unwrap().1,
+            standalone_audit_lock_path(&dedup_enc).unwrap()
+        );
+        persist_summary_and_audit_bundle_atomic(
+            dedup_dir.path(),
+            &dedup_sum,
+            &dedup_enc,
+            &dedup_key,
+            b"{\"dedup\":true}\n",
+            b"NLDRAUD1-dedup",
+            valid_key,
+        )
+        .expect("aliased summary_lock and enc_lock MUST deduplicate without self-deadlock");
+
+        // 5. Concurrent `persist_summary_and_audit_bundle_atomic` + `write_encrypted_audit_files`
+        //    + direct reader on the SAME `(enc_path, key_path)` MUST NEVER deadlock or tear!
+        let stress_dir = TestTempDir::new("r11-m7-concurrent-writers");
+        let st_sum = stress_dir.path().join("conn-stress.summary.receipt.json");
+        let st_other_sum = stress_dir.path().join("direct-only.summary.receipt.json");
+        let st_enc = stress_dir.path().join("shared.audit.enc");
+        let st_key = stress_dir.path().join("shared.audit.key");
+        write_private_file_atomic(&st_other_sum, b"{\"direct\":true}\n").unwrap();
+        let init_arch = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: 0,
+            turns: vec![make_turn_entry(1, b"init-req", b"init-resp")],
+        };
+        write_encrypted_audit_files(&init_arch, &st_enc, &st_key).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_r = Arc::clone(&stop);
+        let rs = st_other_sum.clone();
+        let re = st_enc.clone();
+        let rk = st_key.clone();
+        let reader = std::thread::spawn(move || {
+            let mut count = 0usize;
+            while !stop_r.load(Ordering::Relaxed) || count < 5 {
+                let b = read_verified_generation_bundle(&rs, &re, &rk).unwrap();
+                let mut k = [0u8; 32];
+                hex::decode_to_slice(
+                    std::str::from_utf8(b.key_bytes.as_slice()).unwrap().trim(),
+                    &mut k,
+                )
+                .unwrap();
+                let dec = decrypt_audit_archive(&b.enc_bytes, &k)
+                    .expect("concurrent bundle publisher and standalone writer MUST NEVER tear (enc, key)");
+                assert_eq!(dec.turns.len(), 1);
+                count += 1;
+            }
+        });
+
+        let sd = stress_dir.path().to_path_buf();
+        let ps = st_sum.clone();
+        let pe = st_enc.clone();
+        let pk = st_key.clone();
+        let bundle_writer = std::thread::spawn(move || {
+            for i in 1u64..15u64 {
+                let arch = LocalAuditArchive {
+                    version: LOCAL_AUDIT_ARCHIVE_VERSION,
+                    host: "api.openai.com".to_string(),
+                    conn_id: 100 + i,
+                    turns: vec![make_turn_entry(
+                        1,
+                        format!("pub-req-{i}").as_bytes(),
+                        format!("pub-resp-{i}").as_bytes(),
+                    )],
+                };
+                let key = generate_audit_key().unwrap();
+                let ct = encrypt_audit_archive(&arch, &key).unwrap();
+                let key_line = format!("{}\n", hex::encode(key.as_slice()));
+                persist_summary_and_audit_bundle_atomic(
+                    &sd,
+                    &ps,
+                    &pe,
+                    &pk,
+                    format!("{{\"pub\":{i}}}\n").as_bytes(),
+                    &ct,
+                    key_line.as_bytes(),
+                )
+                .unwrap();
+            }
+        });
+
+        for i in 1u64..15u64 {
+            let arch = LocalAuditArchive {
+                version: LOCAL_AUDIT_ARCHIVE_VERSION,
+                host: "api.openai.com".to_string(),
+                conn_id: 200 + i,
+                turns: vec![make_turn_entry(
+                    1,
+                    format!("standalone-req-{i}").as_bytes(),
+                    format!("standalone-resp-{i}").as_bytes(),
+                )],
+            };
+            write_encrypted_audit_files(&arch, &st_enc, &st_key).unwrap();
+        }
+        bundle_writer.join().expect("bundle_writer thread panicked");
+        stop.store(true, Ordering::Relaxed);
+        reader.join().expect("reader thread panicked");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r11_m8_standalone_tx_crash_recovery_and_direct_reader_fail_closed() {
+        let decode_key_bytes = |raw: &[u8]| -> [u8; 32] {
+            let mut k = [0u8; 32];
+            hex::decode_to_slice(std::str::from_utf8(raw).unwrap().trim(), &mut k).unwrap();
+            k
+        };
+
+        let dir = TestTempDir::new("r11-m8-standalone-tx-recovery");
+        let sum_path = dir.path().join("standalone.summary.receipt.json");
+        let enc_path = dir.path().join("standalone.audit.enc");
+        let key_path = dir.path().join("standalone.audit.key");
+        let tx_path = standalone_audit_tx_path(&enc_path).unwrap();
+        write_private_file_atomic(&sum_path, b"{\"standalone\":true}\n").unwrap();
+
+        let arch_v1 = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: 1,
+            turns: vec![make_turn_entry(1, b"v1-req", b"v1-resp")],
+        };
+        let arch_v2 = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: 2,
+            turns: vec![make_turn_entry(1, b"v2-req", b"v2-resp")],
+        };
+        let arch_v3 = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: 3,
+            turns: vec![make_turn_entry(1, b"v3-req", b"v3-resp")],
+        };
+        let arch_v4 = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            host: "api.openai.com".to_string(),
+            conn_id: 4,
+            turns: vec![make_turn_entry(1, b"v4-req", b"v4-resp")],
+        };
+
+        // 1. Clean v1 write leaves NO `.tx.json` marker behind.
+        write_encrypted_audit_files(&arch_v1, &enc_path, &key_path).unwrap();
+        assert!(!tx_path.exists());
+        let v1_enc_bytes = fs::read(&enc_path).unwrap();
+        let v1_key_bytes = fs::read(&key_path).unwrap();
+
+        // 2. Simulate SIGKILL mid-rotation after installing v2 `enc_path` and BEFORE installing v2
+        //    `key_path`: `enc_path` is now v2, `key_path` is still v1, and `.tx.json` remains!
+        assert!(
+            write_encrypted_audit_files_inner(
+                &arch_v2,
+                &enc_path,
+                &key_path,
+                GenerationFault::SimulateCrashAfterRenameIndex(0),
+            )
+            .is_err()
+        );
+        assert!(tx_path.is_file(), "crash mid-rotation MUST leave .tx.json on disk");
+        assert_ne!(fs::read(&enc_path).unwrap(), v1_enc_bytes);
+        assert_eq!(fs::read(&key_path).unwrap(), v1_key_bytes);
+
+        // Direct reader MUST fail closed with interrupted-rotation error (NEVER returning torn v2/v1).
+        let err_read = read_verified_generation_bundle(&sum_path, &enc_path, &key_path)
+            .expect_err("direct reader MUST reject mismatched pair when .tx.json is present");
+        assert!(
+            format!("{err_read:#}").contains("interrupted standalone audit rotation detected"),
+            "unexpected interrupted-rotation reader error: {err_read:#}"
+        );
+
+        // 3. Subsequent `write_encrypted_audit_files(&arch_v3, ...)` automatically recovers from
+        //    the backup dir, cleans up `.tx.json` + backup dir, and cleanly installs v3!
+        write_encrypted_audit_files(&arch_v3, &enc_path, &key_path)
+            .expect("writer MUST recover from interrupted standalone rotation and succeed");
+        assert!(!tx_path.exists());
+        let b3 = read_verified_generation_bundle(&sum_path, &enc_path, &key_path).unwrap();
+        assert_eq!(
+            decrypt_audit_archive(&b3.enc_bytes, &decode_key_bytes(b3.key_bytes.as_slice()))
+                .unwrap(),
+            arch_v3
+        );
+
+        // 4. Simulate crash AFTER BOTH v4 files + dir fsync committed, right BEFORE unlinking
+        //    `.tx.json`: direct reader sees both digests match and returns v4 cleanly, AND a
+        //    subsequent writer finalizes/removes `.tx.json` cleanly!
+        assert!(
+            write_encrypted_audit_files_inner(
+                &arch_v4,
+                &enc_path,
+                &key_path,
+                GenerationFault::SimulateCrashBeforeTxUnlink,
+            )
+            .is_err()
+        );
+        assert!(tx_path.is_file());
+        let b4 = read_verified_generation_bundle(&sum_path, &enc_path, &key_path)
+            .expect("committed pair matching .tx.json digests MUST remain readable");
+        assert_eq!(
+            decrypt_audit_archive(&b4.enc_bytes, &decode_key_bytes(b4.key_bytes.as_slice()))
+                .unwrap(),
+            arch_v4
+        );
+        write_encrypted_audit_files(&arch_v1, &enc_path, &key_path)
+            .expect("writer MUST finalize already-committed .tx.json before writing next version");
+        assert!(!tx_path.exists());
+
+        // 5. Unrecoverable crash (backup dir deleted while `.tx.json` marks torn state): writer
+        //    MUST fail closed cleanly and preserve `.tx.json`!
+        assert!(
+            write_encrypted_audit_files_inner(
+                &arch_v2,
+                &enc_path,
+                &key_path,
+                GenerationFault::SimulateCrashAfterRenameIndex(0),
+            )
+            .is_err()
+        );
+        let marker = read_and_validate_standalone_tx_marker(&tx_path)
+            .unwrap()
+            .unwrap();
+        let bdir = dir.path().join(marker.backup_dir_name.unwrap());
+        fs::remove_dir_all(&bdir).unwrap();
+        let err_unrec = write_encrypted_audit_files(&arch_v3, &enc_path, &key_path)
+            .expect_err("writer MUST fail closed when crash-recovery backup directory is missing");
+        assert!(
+            format!("{err_unrec:#}").contains("cannot recover interrupted standalone audit rotation"),
+            "unexpected unrecoverable crash error: {err_unrec:#}"
+        );
+        assert!(
+            tx_path.is_file(),
+            ".tx.json MUST remain on disk when crash recovery cannot complete"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r11_l10_gen_dir_owner_and_mode_validation_and_openat() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TestTempDir::new("r11-l10-gen-dir-perms");
+        let sum_path = dir.path().join("conn-l10.summary.receipt.json");
+        let enc_path = dir.path().join("conn-l10.audit.enc");
+        let key_path = dir.path().join("conn-l10.audit.key");
+        let valid_key = b"1111111111111111111111111111111111111111111111111111111111111111\n";
+
+        persist_summary_and_audit_bundle_atomic(
+            dir.path(),
+            &sum_path,
+            &enc_path,
+            &key_path,
+            b"{\"l10\":true}\n",
+            b"NLDRAUD1-l10",
+            valid_key,
+        )
+        .unwrap();
+
+        let (resolved_sum, _, _) =
+            resolve_generation_bundle_paths(&sum_path, &enc_path, &key_path).unwrap();
+        let gen_dir = resolved_sum.parent().unwrap().to_path_buf();
+        assert_eq!(fs::metadata(&gen_dir).unwrap().permissions().mode() & 0o777, 0o700);
+
+        // Loosening generation directory permissions (group/world bits non-zero) MUST fail closed
+        // across ALL three verified generation readers!
+        for bad_mode in [0o755, 0o710, 0o705] {
+            fs::set_permissions(&gen_dir, fs::Permissions::from_mode(bad_mode)).unwrap();
+
+            let err_bundle = read_verified_generation_bundle(&sum_path, &enc_path, &key_path)
+                .expect_err("overly permissive gen_dir MUST be rejected by read_verified_generation_bundle");
+            assert!(
+                format!("{err_bundle:#}").contains("overly permissive mode"),
+                "unexpected bundle error for mode {bad_mode:04o}: {err_bundle:#}"
+            );
+
+            let err_sum = read_verified_summary_receipt(&sum_path)
+                .expect_err("overly permissive gen_dir MUST be rejected by read_verified_summary_receipt");
+            assert!(
+                format!("{err_sum:#}").contains("overly permissive mode"),
+                "unexpected summary error for mode {bad_mode:04o}: {err_sum:#}"
+            );
+
+            let err_res = resolve_generation_bundle_paths(&sum_path, &enc_path, &key_path)
+                .expect_err("overly permissive gen_dir MUST be rejected by resolve_generation_bundle_paths");
+            assert!(
+                format!("{err_res:#}").contains("overly permissive mode"),
+                "unexpected resolve error for mode {bad_mode:04o}: {err_res:#}"
+            );
+        }
+
+        // Restoring strict `0o700` allows all three verified readers to succeed cleanly via `openat`.
+        fs::set_permissions(&gen_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(read_verified_generation_bundle(&sum_path, &enc_path, &key_path).is_ok());
+        assert!(read_verified_summary_receipt(&sum_path).is_ok());
+        assert!(resolve_generation_bundle_paths(&sum_path, &enc_path, &key_path).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r11_l11_dir_cleanup_guard_removes_orphan_dir_on_set_permissions_error() {
+        let dir = TestTempDir::new("r11-l11-dir-cleanup-guard");
+
+        let err_gen = create_private_immutable_gen_dir_with_perms_hook(dir.path(), "conn-11", |_| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected set_permissions failure on gen dir",
+            ))
+        })
+        .expect_err("set_permissions error MUST propagate from create_private_immutable_gen_dir");
+        assert!(format!("{err_gen:#}").contains("injected set_permissions failure on gen dir"));
+
+        let err_bak = create_private_backup_dir_with_perms_hook(dir.path(), |_| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected set_permissions failure on backup dir",
+            ))
+        })
+        .expect_err("set_permissions error MUST propagate from create_private_backup_dir");
+        assert!(format!("{err_bak:#}").contains("injected set_permissions failure on backup dir"));
+
+        let leftovers: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "RAII DirCleanupGuard MUST remove newly created directories on set_permissions failure (found {leftovers:?})"
+        );
     }
 }
