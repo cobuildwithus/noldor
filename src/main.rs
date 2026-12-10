@@ -75,10 +75,10 @@ use noldor::{
     },
     proxy_protocol::{IpCidr, canonicalize_ip, parse_proxy_v2_header, per_ip_bucket_key},
     sandbox::{
-        CleanWorkspace, CommandRunOptions, PiiAuditReport, PiiGuard, PiiMode,
-        build_agy_command_with_run_options, build_claude_command_with_run_options,
-        build_codex_command_with_run_options, collect_local_pii_hints, gunzip_bounded,
-        is_zstd_frame_magic, validate_cli_model_arg, validate_extra_args,
+        AgyPromptTooLong, MAX_AGY_PROMPT_ARG_BYTES, CleanWorkspace, CommandRunOptions, PROMPT_STDIN_THRESHOLD, PiiAuditReport, PiiGuard,
+        PiiMode, build_agy_command_with_run_options, build_claude_command_with_run_options,
+        build_codex_command_with_run_options, gunzip_bounded, is_zstd_frame_magic,
+        validate_cli_model_arg, validate_extra_args,
     },
     summary::{
         AssuranceTier, LOCAL_AUDIT_ARCHIVE_VERSION, LocalAuditArchive, LocalAuditTurnEntry,
@@ -399,9 +399,19 @@ enum Cmd {
         /// CLI provider to launch (`claude`, `codex`, or `agy`).
         #[arg(long, value_enum)]
         provider: RunProvider,
-        /// Prompt text to send to the provider CLI.
+        /// Prompt text to send to the provider CLI, or - to read standard input.
+        #[arg(
+            long,
+            required_unless_present = "prompt_file",
+            conflicts_with = "prompt_file"
+        )]
+        prompt: Option<String>,
+        /// Read the UTF-8 prompt from a file.
         #[arg(long)]
-        prompt: String,
+        prompt_file: Option<PathBuf>,
+        /// Wall-clock limit for the provider CLI in seconds.
+        #[arg(long)]
+        timeout: Option<u64>,
         /// Output directory for attested receipts, metadata, audits, and verifier public key.
         #[arg(long)]
         out_dir: PathBuf,
@@ -565,9 +575,9 @@ enum Cmd {
         /// Path to the local `0o600` AES-256-GCM audit key (`conn-NNN.audit.key`).
         #[arg(long)]
         audit_key: PathBuf,
-        /// Optional comma-separated or repeatable 1-based turn indices to reveal (if omitted, reveals all archived turns).
+        /// Comma-separated or repeatable turn indices, or "all" (the default).
         #[arg(long = "turns", value_delimiter = ',')]
-        turns: Vec<u64>,
+        turns: Vec<String>,
         /// Output path for the Merkle-verified `RevealedTurnsBundle` JSON (`0o600`).
         #[arg(long)]
         out: PathBuf,
@@ -720,6 +730,8 @@ async fn main() -> Result<()> {
         Cmd::Run {
             provider,
             prompt,
+            prompt_file,
+            timeout,
             out_dir,
             verifier,
             verifier_pubkey,
@@ -752,42 +764,72 @@ async fn main() -> Result<()> {
             tee_measurement,
             tee_backend,
         } => {
-            cmd_run(
-                provider,
-                prompt,
-                out_dir,
-                verifier,
-                verifier_pubkey,
-                allow_unpinned_verifier,
-                source_profile,
-                model,
-                reasoning_effort,
-                pii_mode,
-                forbid_pii,
-                strict_body_zk,
-                prefer_aes128,
-                extra_args,
-                allow_tools,
-                unsafe_extra_args,
-                task_id,
-                commit_before_decrypt,
-                nullifier_epoch,
-                nullifier_db,
-                enforce_unique_task_nullifier,
-                allow_shared_google_consumer_project,
-                require_commit_before_decrypt,
-                policy_preset,
-                allow_model,
-                min_reasoning_effort,
-                summary_only,
-                signing,
-                redact_summary_text,
-                repo_commit_sha,
-                allow_output_forcing,
-                tee_measurement,
-                tee_backend,
-            )
-            .await
+            let mut summary_written = false;
+            let result = async {
+                let prompt = read_run_prompt(provider, prompt, prompt_file)?;
+                cmd_run(
+                    provider,
+                    prompt,
+                    timeout,
+                    out_dir,
+                    verifier,
+                    verifier_pubkey,
+                    allow_unpinned_verifier,
+                    source_profile,
+                    model,
+                    reasoning_effort,
+                    pii_mode,
+                    forbid_pii,
+                    strict_body_zk,
+                    prefer_aes128,
+                    extra_args,
+                    allow_tools,
+                    unsafe_extra_args,
+                    task_id,
+                    commit_before_decrypt,
+                    nullifier_epoch,
+                    nullifier_db,
+                    enforce_unique_task_nullifier,
+                    allow_shared_google_consumer_project,
+                    require_commit_before_decrypt,
+                    policy_preset,
+                    allow_model,
+                    min_reasoning_effort,
+                    summary_only,
+                    signing,
+                    redact_summary_text,
+                    repo_commit_sha,
+                    allow_output_forcing,
+                    tee_measurement,
+                    tee_backend,
+                    &mut summary_written,
+                )
+                .await
+            }
+            .await;
+            if let Err(err) = &result
+                && !summary_written
+            {
+                let (code, reason, hint) = if err.is::<AgyPromptTooLong>() {
+                    (
+                        "agy_prompt_too_long",
+                        AgyPromptTooLong::REASON,
+                        AgyPromptTooLong::REMEDIATION,
+                    )
+                } else {
+                    (
+                        "run_failed",
+                        "run ended before the session summary was available",
+                        diagnostic_for("run_failed").1,
+                    )
+                };
+                eprintln!("[run] {code}. {hint}");
+                println!(
+                    "{}",
+                    serde_json::json!({"error_code":code,"error_reason":reason,"remediation":hint})
+                );
+            }
+            result
         }
         Cmd::Verify {
             receipt,
@@ -834,7 +876,13 @@ async fn main() -> Result<()> {
             audit_key,
             turns,
             out,
-        } => cmd_reveal(summary_receipt, audit_log, audit_key, turns, out),
+        } => cmd_reveal(
+            summary_receipt,
+            audit_log,
+            audit_key,
+            parse_reveal_turns(&turns)?,
+            out,
+        ),
         Cmd::SelfBench {
             summary_only,
             simulated_rtt_ms,
@@ -2255,16 +2303,6 @@ fn default_refuse_paths_for_host(host: &str) -> Vec<String> {
     }
 }
 
-fn merge_forbid_pii(user_forbid: Vec<String>, auto_hints: Vec<String>) -> Vec<String> {
-    let mut merged = user_forbid;
-    for hint in auto_hints {
-        if !hint.is_empty() && !merged.iter().any(|existing| existing.eq_ignore_ascii_case(&hint)) {
-            merged.push(hint);
-        }
-    }
-    merged
-}
-
 fn extract_raw_content_encoding(raw_head: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(raw_head).ok()?;
     let vals: Vec<&str> = text
@@ -2542,11 +2580,11 @@ fn decode_receipt_bodies_for_leaf(rcpt: &NoldorReceipt) -> (Vec<u8>, Vec<u8>) {
 /// Maximum distinct typed turn credentials retained across a single `noldor run` / `noldor relay`
 /// lifetime for receipt, summary, and post-run child stream credential-leak auditing
 /// (`[R10-SC-H2 / R11-SC-H1]`).
-const MAX_RUN_TRACKED_CREDENTIALS: usize = 256;
+const MAX_RUN_TRACKED_CREDENTIALS: usize = 1024;
 
 /// Maximum cumulative byte budget across all retained typed turn credentials in
-/// [`RunCredentialTracker`] (256 KiB, `[R10-SC-H2 / R11-SC-H1]`).
-const MAX_RUN_TRACKED_CREDENTIAL_BYTES: usize = 256 * 1024;
+/// [`RunCredentialTracker`] (1 MiB, `[R10-SC-H2 / R11-SC-H1]`).
+const MAX_RUN_TRACKED_CREDENTIAL_BYTES: usize = 1024 * 1024;
 
 /// Hard-block audit tag emitted whenever [`RunCredentialTracker`] overflowed its bounded capacity,
 /// forcing receipt, summary, and child-stream publication to fail closed (`[R11-SC-H1]`).
@@ -2591,7 +2629,7 @@ impl RunCredentialSnapshot {
 /// seen across HTTP requests/responses (including refused routes) and WebSocket upgrades/turns
 /// (`[R10-SC-H2 / R11-SC-H1 / R11-SC-H2]`).
 ///
-/// If either the distinct-entry cap (`256`) or cumulative byte cap (`256 KiB`) is exceeded,
+/// If either the distinct-entry cap (`1024`) or cumulative byte cap (`1 MiB`) is exceeded,
 /// `overflowed` is latched permanently so receipt, summary, and child-stream publication fail
 /// closed instead of releasing artifacts that may echo untracked opaque credentials.
 #[derive(Default)]
@@ -3493,6 +3531,7 @@ struct RelayServerContext {
     local_ws_audit_failures: Option<Arc<StdMutex<BoundedAuditTracker>>>,
     sybil_errors: Option<Arc<StdMutex<BoundedErrorLog>>>,
     policy_errors: Option<Arc<StdMutex<BoundedErrorLog>>>,
+    saw_retryable: Arc<AtomicBool>,
     secret_leak_errors: Option<Arc<StdMutex<BoundedErrorLog>>>,
     pii_errors: Option<Arc<StdMutex<BoundedErrorLog>>>,
     summary_errors: Option<Arc<StdMutex<BoundedErrorLog>>>,
@@ -5887,20 +5926,23 @@ async fn handle_local_ws_socket(
     drain_and_persist_daemon_audits(&ctx).await;
 }
 
+const RETRYABLE_HTTP_RESPONSE: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
 async fn write_json_http_error(
     sock: &mut TcpStream,
     status_line: &str,
     err_type: &str,
     message: &str,
 ) {
-    let msg = serde_json::json!({
-        "type": "error",
-        "error": {
-            "type": err_type,
-            "message": message,
-        }
-    })
-    .to_string();
+    let mut payload =
+        serde_json::json!({"type":"error","error":{"type":err_type,"message":message}});
+    if matches!(err_type, "policy_rejected" | "sybil_duplicate") {
+        let (code, hint) = diagnostic_for(message);
+        payload["error"]["error_code"] = code.into();
+        payload["error"]["remediation"] = hint.into();
+    }
+    let msg = payload.to_string();
     let head = format!(
         "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         msg.len()
@@ -6469,6 +6511,14 @@ async fn handle_local_relay_socket(
                     drain_pending_summary_finalizations(&ctx).await;
                 }
                 split.secret_bytes.zeroize();
+                if e.is::<noldor::protocol::UpstreamRetryable>() {
+                    ctx.saw_retryable.store(true, Ordering::Relaxed);
+                    if !wrote_any {
+                        let _ = local_sock.write_all(RETRYABLE_HTTP_RESPONSE).await;
+                    }
+                    let _ = local_sock.shutdown().await;
+                    break;
+                }
                 let err_msg = format!("{e:#}");
                 eprintln!("[relay] turn FAILED: {err_msg}");
                 let is_sybil = err_msg.contains("SYBIL_DUPLICATE");
@@ -6481,7 +6531,16 @@ async fn handle_local_relay_socket(
                 }
                 // NEVER inject an error response mid-stream if bytes were already written!
                 if !wrote_any {
-                    if is_sybil {
+                    if let Some(fatal) = e.downcast_ref::<noldor::protocol::UnverifiableTransient>()
+                    {
+                        write_json_http_error(
+                            &mut local_sock,
+                            "409 Conflict",
+                            "upstream_audit_failed",
+                            &fatal.to_string(),
+                        )
+                        .await;
+                    } else if is_sybil {
                         write_json_http_error(
                             &mut local_sock,
                             "403 Forbidden",
@@ -6700,12 +6759,11 @@ async fn cmd_relay(
             .map(|p| normalize_url_path(p))
             .collect(),
     );
-    let effective_forbid_pii = if pii_mode == PiiMode::Off {
-        forbid_pii
-    } else {
-        merge_forbid_pii(forbid_pii, collect_local_pii_hints(None))
-    };
-    let pii_guard = Arc::new(PiiGuard::new(pii_mode).with_forbidden_literals(effective_forbid_pii));
+    let pii_guard = Arc::new(
+        PiiGuard::new(pii_mode)
+            .with_forbidden_literals(forbid_pii)
+            .with_local_hints(None),
+    );
 
     eprintln!(
         "[relay] NOTE: standalone `noldor relay` does not isolate child CLI workspaces or environment variables; prefer `noldor run` for automatic CleanWorkspace isolation."
@@ -6775,6 +6833,7 @@ async fn cmd_relay(
         local_ws_audit_failures: Some(local_ws_audit_failures.clone()),
         sybil_errors: None,
         policy_errors: None,
+        saw_retryable: Arc::default(),
         secret_leak_errors: Some(recorded_secret_leak_errors.clone()),
         pii_errors: Some(recorded_pii_errors.clone()),
         summary_errors: Some(recorded_summary_errors.clone()),
@@ -7048,6 +7107,12 @@ fn is_false(b: &bool) -> bool {
 
 #[derive(Serialize)]
 struct RunSummaryOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remediation: Option<&'static str>,
     provider: RunProvider,
     upstream_host: String,
     ephemeral_verifier: bool,
@@ -7612,7 +7677,7 @@ fn verify_run_receipts_incremental(
                 let pos = primary_policy_pos;
                 let is_first_inference = pos == 0 || (pos == 1 && prev_primary_was_codex_ws_warmup);
                 let allow_attested_warmup_prev_id = pos == 1 && prev_primary_was_codex_ws_warmup;
-                if let Err(e) = verify_receipt_policy_with_turn_opts(
+                if let Err(e) = primary_chain.verify_next_policy(
                     &rcpt,
                     &verified_data,
                     mp,
@@ -7629,12 +7694,12 @@ fn verify_run_receipts_incremental(
                         && is_codex_ws_warmup_request_bytes(&verified_data.request_body);
                 }
                 primary_policy_pos += 1;
-            } else if !seen_any_primary {
+            } else if !seen_any_primary && let Some(chain) = fallback_chain.as_ref() {
                 let pos = fallback_policy_pos;
                 let is_first_inference =
                     pos == 0 || (pos == 1 && prev_fallback_was_codex_ws_warmup);
                 let allow_attested_warmup_prev_id = pos == 1 && prev_fallback_was_codex_ws_warmup;
-                if let Err(e) = verify_receipt_policy_with_turn_opts(
+                if let Err(e) = chain.verify_next_policy(
                     &rcpt,
                     &verified_data,
                     mp,
@@ -8301,10 +8366,91 @@ fn is_summary_eligible_primary_receipt(rcpt: &NoldorReceipt) -> bool {
     }
 }
 
+fn diagnostic_for(text: &str) -> (&'static str, &'static str) {
+    let words = text.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
+    for word in words {
+        if let Some(&entry) = noldor::protocol::RUN_REMEDIATIONS
+            .iter()
+            .find(|(code, _)| *code == word)
+        {
+            return entry;
+        }
+    }
+    ("run_failed", "inspect the run diagnostics before retrying")
+}
+
+fn effective_run_effort(
+    requested: Option<ReasoningEffort>,
+    policy: Option<&ModelPolicy>,
+) -> Option<ReasoningEffort> {
+    requested.or_else(|| policy.and_then(|p| p.min_reasoning_effort))
+}
+
+async fn child_stop_requested(
+    timeout_secs: Option<u64>,
+    shutdown: impl std::future::Future<Output = ()>,
+    timed_out: &AtomicBool,
+) {
+    if let Some(secs) = timeout_secs {
+        tokio::select! {
+            _ = shutdown => (),
+            _ = tokio::time::sleep(Duration::from_secs(secs)) => timed_out.store(true, Ordering::Relaxed),
+        }
+    } else {
+        shutdown.await
+    }
+}
+
+fn read_run_prompt(
+    provider: RunProvider,
+    prompt: Option<String>,
+    path: Option<PathBuf>,
+) -> Result<String> {
+    read_prompt_source(provider, prompt, path, std::io::stdin().lock())
+}
+
+fn read_prompt_source(
+    provider: RunProvider,
+    prompt: Option<String>,
+    path: Option<PathBuf>,
+    mut stdin: impl std::io::Read,
+) -> Result<String> {
+    use std::io::Read;
+    let read_text = |reader: &mut dyn Read| -> Result<String> {
+        let mut bytes = Vec::new();
+        if provider == RunProvider::Agy {
+            reader
+                .take(MAX_AGY_PROMPT_ARG_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            AgyPromptTooLong::check(bytes.len())?;
+        } else {
+            reader.read_to_end(&mut bytes)?;
+        }
+        Ok(String::from_utf8(bytes)?)
+    };
+    if let Some(path) = path {
+        return read_text(&mut std::fs::File::open(path).context("open prompt file")?)
+            .context("read UTF-8 prompt file");
+    }
+    match prompt {
+        Some(value) if value == "-" => {
+            read_text(&mut stdin).context("read UTF-8 prompt from stdin")
+        }
+        Some(value) => {
+            if provider == RunProvider::Agy {
+                AgyPromptTooLong::check(value.len())?;
+            }
+            Ok(value)
+        }
+        None => bail!("provide --prompt or --prompt-file"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_run(
     provider: RunProvider,
     prompt: String,
+    timeout_secs: Option<u64>,
     out_dir: PathBuf,
     verifier: Option<SocketAddr>,
     verifier_pubkey_path: Option<PathBuf>,
@@ -8336,6 +8482,7 @@ async fn cmd_run(
     allow_output_forcing: bool,
     tee_measurement: Option<String>,
     tee_backend: Option<TeeBackend>,
+    summary_written: &mut bool,
 ) -> Result<()> {
     if let Some(ref m) = model {
         validate_cli_model_arg(m).context("validate --model argument")?;
@@ -8360,6 +8507,7 @@ async fn cmd_run(
         );
     }
 
+    let reasoning_effort = effective_run_effort(reasoning_effort, model_policy.as_ref());
     validate_run_provider_profile_config(provider, source_profile.as_deref())?;
 
     validate_run_path_config(
@@ -8569,15 +8717,11 @@ async fn cmd_run(
         saved_vk_path
     };
 
-    let effective_forbid_pii = if pii_mode == PiiMode::Off {
-        forbid_pii
-    } else {
-        merge_forbid_pii(
-            forbid_pii,
-            collect_local_pii_hints(source_profile.as_deref()),
-        )
-    };
-    let pii_guard = Arc::new(PiiGuard::new(pii_mode).with_forbidden_literals(effective_forbid_pii));
+    let pii_guard = Arc::new(
+        PiiGuard::new(pii_mode)
+            .with_forbidden_literals(forbid_pii)
+            .with_local_hints(source_profile.as_deref()),
+    );
     let recorded_receipts: Arc<StdMutex<Vec<(u64, PathBuf)>>> = Arc::new(StdMutex::new(Vec::new()));
     let recorded_summaries: Arc<StdMutex<Vec<(u64, PathBuf, PathBuf, PathBuf)>>> =
         Arc::new(StdMutex::new(Vec::new()));
@@ -8587,6 +8731,7 @@ async fn cmd_run(
         Arc::new(StdMutex::new(BoundedAuditTracker::unbounded()));
     let recorded_sybil_errors: Arc<StdMutex<BoundedErrorLog>> =
         Arc::new(StdMutex::new(BoundedErrorLog::default()));
+    let saw_retryable = Arc::new(AtomicBool::new(false));
     let recorded_policy_errors: Arc<StdMutex<BoundedErrorLog>> =
         Arc::new(StdMutex::new(BoundedErrorLog::default()));
     let recorded_secret_leak_errors: Arc<StdMutex<BoundedErrorLog>> =
@@ -8637,6 +8782,7 @@ async fn cmd_run(
         local_ws_audit_failures: Some(local_ws_audit_failures.clone()),
         sybil_errors: Some(recorded_sybil_errors.clone()),
         policy_errors: Some(recorded_policy_errors.clone()),
+        saw_retryable: saw_retryable.clone(),
         secret_leak_errors: Some(recorded_secret_leak_errors.clone()),
         pii_errors: Some(recorded_pii_errors.clone()),
         summary_errors: Some(recorded_summary_errors.clone()),
@@ -8789,9 +8935,14 @@ async fn cmd_run(
     // [R9-SC-H1] Pipe BOTH child stdout AND child stderr (never inherit raw stderr directly!) so
     // provider human renderers (e.g. Codex) cannot leak prompt or response text to terminal/CI
     // logs before privacy auditing completes cleanly.
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let pipe_prompt = provider != RunProvider::Agy && prompt.len() > PROMPT_STDIN_THRESHOLD;
+    cmd.stdin(if pipe_prompt {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     #[cfg(unix)]
     {
         cmd.process_group(0);
@@ -8805,6 +8956,15 @@ async fn cmd_run(
         .id()
         .and_then(|pid| libc::pid_t::try_from(pid).ok())
         .filter(|&pgid| pgid > 0);
+
+    let stdin_writer = child.stdin.take().map(|mut stdin| {
+        tokio::spawn(async move {
+            let prompt = Zeroizing::new(prompt);
+            stdin.write_all(prompt.as_bytes()).await
+        })
+    });
+    let timed_out = AtomicBool::new(false);
+    let stop = child_stop_requested(timeout_secs, wait_for_shutdown_signal(), &timed_out);
 
     let mut stdout_pipe = child.stdout.take();
     let stdout_capture = Arc::new(StdMutex::new(SharedStdoutCapture::default()));
@@ -8837,20 +8997,26 @@ async fn cmd_run(
     });
 
     #[cfg(unix)]
-    let child_status = wait_for_child_keeping_pgid_pinned_until_kill(
-        &mut child,
-        child_pgid,
-        wait_for_shutdown_signal(),
-    )
-    .await?;
+    let child_status =
+        wait_for_child_keeping_pgid_pinned_until_kill(&mut child, child_pgid, stop).await?;
     #[cfg(not(unix))]
     let child_status = tokio::select! {
         res = child.wait() => res.context("wait for provider CLI child process")?,
-        _ = wait_for_shutdown_signal() => {
+        _ = stop => {
             eprintln!("[run] shutdown signal received; terminating child CLI process...");
             let _ = child.kill().await;
             child.wait().await.context("wait for killed child process")?
         }
+    };
+    let prompt_write_failed = if let Some(mut writer) = stdin_writer {
+        let delivered = matches!(
+            timeout(Duration::from_secs(1), &mut writer).await,
+            Ok(Ok(Ok(())))
+        );
+        writer.abort();
+        !delivered
+    } else {
+        false
     };
     let mut cli_stdout_error: Option<String> = None;
     let mut cli_stdout_incomplete = false;
@@ -9319,7 +9485,56 @@ async fn cmd_run(
         eprintln!("[run] child CLI stderr omitted ({reason})");
     }
 
+    let failed = timed_out.load(Ordering::Relaxed)
+        || prompt_write_failed
+        || exit_code != 0
+        || !produced_any
+        || !anti_body_tamper_ok
+        || !audit_errors.is_empty()
+        || !chain_ok
+        || !sybil_errs.is_empty()
+        || !policy_errs.is_empty()
+        || !secret_leak_errs.is_empty()
+        || !pii_errs.is_empty()
+        || !summary_errs.is_empty()
+        || !receipt_write_errs.is_empty()
+        || has_incomplete_response_audit
+        || policy_verified == Some(false);
+    let diagnostic = failed.then(|| {
+        let (code, reason) = if timed_out.load(Ordering::Relaxed) {
+            (
+                "child_timeout",
+                "provider CLI exceeded its wall-clock limit",
+            )
+        } else if let Some((code, _)) = sybil_errs
+            .samples
+            .iter()
+            .chain(&policy_errs.samples)
+            .map(|e| diagnostic_for(e))
+            .find(|(code, _)| *code != "run_failed")
+        {
+            (code, "verifier rejected the turn")
+        } else if saw_retryable.load(Ordering::Relaxed)
+            && anti_body_tamper_ok
+            && !produced_any
+            && sybil_errs.is_empty()
+            && policy_errs.samples.is_empty()
+        {
+            (
+                "upstream_retryable",
+                "upstream service temporarily unavailable",
+            )
+        } else {
+            ("run_failed", "run did not complete successfully")
+        };
+        let (_, hint) = diagnostic_for(code);
+        eprintln!("[run] {code}. {hint}");
+        (code, reason, hint)
+    });
     let summary = RunSummaryOutput {
+        error_code: diagnostic.map(|d| d.0),
+        error_reason: diagnostic.map(|d| d.1),
+        remediation: diagnostic.map(|d| d.2),
         provider,
         upstream_host,
         ephemeral_verifier,
@@ -9338,6 +9553,8 @@ async fn cmd_run(
         summary_receipt_files,
         audit_archive_files,
         all_receipts_verified: produced_any
+            && !prompt_write_failed
+            && !timed_out.load(Ordering::Relaxed)
             && sybil_errs.is_empty()
             && policy_errs.is_empty()
             && secret_leak_errs.is_empty()
@@ -9362,6 +9579,13 @@ async fn cmd_run(
     drop(_out_dir_lock);
 
     println!("{}", serde_json::to_string_pretty(&summary)?);
+    *summary_written = true;
+    if timed_out.load(Ordering::Relaxed) {
+        bail!("child_timeout. Provider CLI exceeded its wall-clock limit");
+    }
+    if prompt_write_failed {
+        bail!("failed to deliver the complete prompt to provider stdin");
+    }
 
     if !audit_errors.is_empty() {
         bail!(
@@ -9674,14 +9898,17 @@ fn verify_offline_chain_streaming(
                 .with_context(|| format!("verify chain receipt {}", p.display()))?;
             let is_first_inference = idx == 0 || (idx == 1 && prev_was_codex_ws_warmup);
             let allow_attested_warmup_prev_id = idx == 1 && prev_was_codex_ws_warmup;
-            verify_receipt_policy_with_turn_opts(
-                &rcpt,
-                &verified,
-                mp,
-                is_first_inference,
-                allow_attested_warmup_prev_id,
-            )
-            .with_context(|| format!("verify model policy for chain receipt {}", p.display()))?;
+            streaming
+                .verify_next_policy(
+                    &rcpt,
+                    &verified,
+                    mp,
+                    is_first_inference,
+                    allow_attested_warmup_prev_id,
+                )
+                .with_context(|| {
+                    format!("verify model policy for chain receipt {}", p.display())
+                })?;
             if idx == 0 {
                 prev_was_codex_ws_warmup = rcpt.payload.request_line.starts_with("WS ")
                     && is_codex_ws_warmup_request_bytes(&verified.request_body);
@@ -10114,6 +10341,19 @@ struct RevealCliOutput {
     out_path: String,
 }
 
+fn parse_reveal_turns(turns: &[String]) -> Result<Vec<u64>> {
+    if turns.len() == 1 && turns[0] == "all" {
+        return Ok(vec![]);
+    }
+    turns
+        .iter()
+        .map(|s| {
+            s.parse()
+                .context("--turns requires indices or the single value all")
+        })
+        .collect()
+}
+
 fn cmd_reveal(
     summary_receipt_path: PathBuf,
     audit_log_path: PathBuf,
@@ -10337,6 +10577,97 @@ async fn cmd_self_bench(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn v041_audit_agy_prompt_limit_precedes_run_setup() -> Result<()> {
+        let at_limit = "é".repeat(MAX_AGY_PROMPT_ARG_BYTES / 2);
+        let over = format!("{at_limit}x");
+        let stdin_prompt = |provider, value: &str| {
+            read_prompt_source(provider, Some("-".into()), None, value.as_bytes())
+        };
+        assert_eq!(stdin_prompt(RunProvider::Agy, &at_limit)?, at_limit);
+        let dir = CleanWorkspace::prepare_empty()?;
+        let path = dir.workdir().join("long-prompt.txt");
+        std::fs::write(&path, &over)?;
+        for err in [
+            stdin_prompt(RunProvider::Agy, &over).unwrap_err(),
+            read_run_prompt(RunProvider::Agy, None, Some(path)).unwrap_err(),
+            read_run_prompt(RunProvider::Agy, Some(over.clone()), None).unwrap_err(),
+        ] {
+            assert!(err.is::<AgyPromptTooLong>());
+            let message = format!("{err:#}");
+            for detail in ["-p=", "64 KiB", "--provider claude", "--provider codex"] {
+                assert!(message.contains(detail));
+            }
+        }
+        for provider in [RunProvider::Codex, RunProvider::Claude] {
+            assert_eq!(stdin_prompt(provider, &over)?, over);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn v041_run_inputs_timeout_and_retry_diagnostics() -> Result<()> {
+        let args = [
+            "noldor",
+            "run",
+            "--provider",
+            "codex",
+            "--out-dir",
+            "output",
+            "--timeout",
+            "9",
+            "--prompt-file",
+            "fixture.txt",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(args)?.cmd,
+            Cmd::Run {
+                prompt: None,
+                prompt_file: Some(_),
+                timeout: Some(9),
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--prompt", "extra"])).is_err());
+        assert_eq!(
+            read_prompt_source(RunProvider::Codex, Some("-".into()), None, b"matte glaze\n".as_slice())?,
+            "matte glaze\n"
+        );
+        let dir = CleanWorkspace::prepare_agy()?;
+        let path = dir.workdir().join("fixture");
+        let large = "wheel ".repeat(8000);
+        std::fs::write(&path, &large)?;
+        assert_eq!(read_run_prompt(RunProvider::Codex, None, Some(path))?, large);
+        let preset = ModelPolicy::from_parts(Some(PolicyPreset::FrontierHigh), &[], None)?;
+        assert_eq!(
+            effective_run_effort(None, preset.as_ref()),
+            Some(ReasoningEffort::High)
+        );
+        let minimum = ModelPolicy::from_parts(None, &[], Some(ReasoningEffort::XHigh))?;
+        assert_eq!(
+            effective_run_effort(None, minimum.as_ref()),
+            Some(ReasoningEffort::XHigh)
+        );
+        assert_eq!(
+            effective_run_effort(Some(ReasoningEffort::Medium), minimum.as_ref()),
+            Some(ReasoningEffort::Medium)
+        );
+        assert!(parse_reveal_turns(&["all".to_owned()])?.is_empty());
+        assert_eq!(parse_reveal_turns(&["7".into(), "3".into()])?, [7, 3]);
+        assert!(parse_reveal_turns(&["all".into(), "7".into()]).is_err());
+        let limit = AtomicBool::new(false);
+        child_stop_requested(None, std::future::ready(()), &limit).await;
+        assert!(!limit.load(Ordering::Relaxed));
+        child_stop_requested(Some(0), std::future::pending(), &limit).await;
+        assert!(limit.load(Ordering::Relaxed));
+        assert_eq!(
+            diagnostic_for("POLICY_REJECTED: thinking_mismatch.").0,
+            "thinking_mismatch"
+        );
+        assert_eq!(RETRYABLE_HTTP_RESPONSE, b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        Ok(())
+    }
+
     #[test]
     fn v6_release_cli_defaults_and_benchmark_options() {
         assert_eq!(
@@ -10974,7 +11305,7 @@ mod tests {
 
         // 1. Duplicate Content-Encoding: identity + gzip with scrubbable home path -> decoded,
         //    scrubbed, BOTH Content-Encoding headers removed, and Content-Length updated.
-        let plain_json = br#"{"messages":[{"role":"user","content":"open /Users/alice/notes.txt"}]}"#;
+        let plain_json = br#"{"system":"read /Users/alice/notes.txt"}"#;
         let gz_body = gzip_stored(plain_json);
         let mut raw_head = format!(
             "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer sk-ant-test-secret\r\nContent-Encoding: identity\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
@@ -11457,7 +11788,7 @@ mod tests {
         );
         let (hard2, _) = audit_receipt_response_before_write(&guard, &rcpt_leak);
         assert!(hard2.contains(&"personal_home_path".to_string()));
-        assert!(hard2.contains(&"forbidden_literal[0]".to_string()));
+        assert!(hard2.contains(&"forbidden_literal[user:0]".to_string()));
         assert!(hard2.iter().any(|t| t.starts_with("secret:")));
     }
 
@@ -11541,7 +11872,9 @@ mod tests {
         ])
         .expect("parse reveal subcommand");
         match cli_rev.cmd {
-            Cmd::Reveal { turns, .. } => assert_eq!(turns, vec![1, 3]),
+            Cmd::Reveal { turns, .. } => {
+                assert_eq!(parse_reveal_turns(&turns).unwrap(), vec![1, 3])
+            }
             _ => panic!("expected Cmd::Reveal"),
         }
 
@@ -11730,6 +12063,7 @@ mod tests {
             anti_body_tamper_ok: true,
             anti_body_tamper_mode: Some("preventive-zk".to_string()),
             strict_body_zk_all_turns: Some(true),
+            tool_calls_seen: None,
             tools_seen: Some(false),
             commit_before_decrypt: true,
             verifier_require_commit_before_decrypt: true,
@@ -13636,6 +13970,7 @@ mod tests {
                 anti_body_tamper_ok: true,
                 anti_body_tamper_mode: Some("preventive-zk".to_string()),
                 strict_body_zk_all_turns: Some(true),
+                tool_calls_seen: None,
                 tools_seen: Some(false),
                 commit_before_decrypt: true,
                 verifier_require_commit_before_decrypt: true,
@@ -13905,7 +14240,7 @@ mod tests {
             assert!(
                 reason_pii
                     .as_deref()
-                    .is_some_and(|r| r.contains("forbidden_literal[0]"))
+                    .is_some_and(|r| r.contains("forbidden_literal[user:0]"))
             );
 
             let mut clean_stderr = b"codex: completed in 0.4s\n".to_vec();
@@ -14382,6 +14717,7 @@ mod tests {
                         anti_body_tamper_ok: true,
                         anti_body_tamper_mode: Some("preventive-zk".to_string()),
                         strict_body_zk_all_turns: Some(true),
+                        tool_calls_seen: None,
                         tools_seen: Some(false),
                         commit_before_decrypt: true,
                         verifier_require_commit_before_decrypt: true,
@@ -14662,7 +14998,7 @@ mod tests {
             assert!(res_ovf.credential_tracker_overflow_blocked);
             assert!(out_ovf.is_empty() && err_ovf.is_empty());
 
-            // Cumulative byte cap overflow (> 256 KiB) also latches `overflowed = true`.
+            // Cumulative byte cap overflow (> 1 MiB) also latches `overflowed = true`.
             let mut capped_bytes = RunCredentialTracker::default();
             let big = vec![b'x'; MAX_RUN_TRACKED_CREDENTIAL_BYTES + 1];
             capped_bytes.record_one("authorization", &big);
@@ -14797,6 +15133,7 @@ mod tests {
                     anti_body_tamper_ok: true,
                     anti_body_tamper_mode: Some("preventive-zk".to_string()),
                     strict_body_zk_all_turns: Some(true),
+                    tool_calls_seen: None,
                     tools_seen: Some(false),
                     commit_before_decrypt: true,
                     verifier_require_commit_before_decrypt: true,
@@ -15149,6 +15486,7 @@ mod tests {
                         anti_body_tamper_ok: true,
                         anti_body_tamper_mode: Some("preventive-zk".to_string()),
                         strict_body_zk_all_turns: Some(true),
+                        tool_calls_seen: None,
                         tools_seen: Some(false),
                         commit_before_decrypt: true,
                         verifier_require_commit_before_decrypt: true,
@@ -15524,6 +15862,7 @@ mod tests {
                     anti_body_tamper_ok: true,
                     anti_body_tamper_mode: Some("preventive-zk".to_string()),
                     strict_body_zk_all_turns: Some(true),
+                    tool_calls_seen: None,
                     tools_seen: Some(false),
                     commit_before_decrypt: true,
                     verifier_require_commit_before_decrypt: true,

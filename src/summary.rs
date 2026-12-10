@@ -859,6 +859,9 @@ pub struct NoldorSummaryReceipt {
     pub repo_commit_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tee_attestation: Option<crate::tee::TeeAttestationBundle>,
+    /// Observed invocations and results, independent of advertised tool definitions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls_seen: Option<bool>,
 }
 
 /// [`NoldorSummaryReceipt`] signed with BOTH `ML-DSA-87` (FIPS 204) AND `SLH-DSA-SHA2-256f`
@@ -1100,15 +1103,18 @@ impl SignedSummaryReceipt {
             );
         }
 
+        if self.payload.tools_seen == Some(false) && self.payload.tool_calls_seen == Some(true) {
+            bail!("summary receipt contains contradictory tool activity claims");
+        }
         let has_task_id = self.payload.task_id.is_some();
 
         match self.payload.assurance_tier {
             AssuranceTier::PureInference => {
                 // [R6-N-M10] PureInference forbids any tool definitions or tool calls.
-                if self.payload.tools_seen == Some(true) {
-                    bail!(
-                        "summary receipt claims PureInference tier but records tools_seen=true"
-                    );
+                if self.payload.tools_seen == Some(true)
+                    || self.payload.tool_calls_seen == Some(true)
+                {
+                    bail!("summary receipt claims PureInference tier but records tools_seen=true");
                 }
                 // [R6-N-L6] Task-bound PureInference sessions require an account_nullifier_sha384.
                 if has_task_id && self.payload.account_nullifier_sha384.is_none() {
@@ -1963,7 +1969,14 @@ pub fn reveal_turns_from_archive(
         let mut positions = Vec::with_capacity(turn_indices.len().min(MAX_SUMMARY_TURNS));
         for &req_turn_idx in turn_indices {
             let Some(&pos) = pos_by_turn_idx.get(&req_turn_idx) else {
-                bail!("requested turn_index {req_turn_idx} not found in LocalAuditArchive");
+                let available: Vec<_> = archive
+                    .turns
+                    .iter()
+                    .map(|turn| turn.leaf.turn_index)
+                    .collect();
+                bail!(
+                    "requested turn_index {req_turn_idx} not found in LocalAuditArchive (available turn indices: {available:?})"
+                );
             };
             if seen.insert(pos) {
                 if positions.len() >= MAX_SUMMARY_TURNS {
@@ -2233,7 +2246,8 @@ pub fn verify_revealed_turns(
     }
 
     let require_empty_tools = summary.payload.assurance_tier == AssuranceTier::PureInference
-        || summary.payload.tools_seen == Some(false);
+        || summary.payload.tools_seen == Some(false)
+        || summary.payload.tool_calls_seen == Some(false);
     let empty_tools_digest = empty_tool_calls_digest_sha384_hex();
 
     let mut total_decoded_body_bytes: usize = 0;
@@ -2404,6 +2418,33 @@ pub fn verify_revealed_turns(
                 "revealed turn #{idx} (leaf_index {}) response_body_utf8 does not match decoded response_body_b64",
                 turn.merkle_proof.leaf_index
             );
+        }
+        if summary.payload.tool_calls_seen == Some(false) {
+            // Leaves commit the wire bodies but carry no encoding or framing headers.
+            let mut decoded = req_bytes;
+            for _ in 0..4 {
+                let remaining = MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES - total_decoded_body_bytes;
+                let limit = remaining.min(MAX_TURN_BODY_DECOMPRESSED_BYTES);
+                decoded = if crate::sandbox::is_zstd_frame_magic(&decoded) {
+                    zstd_decode_bounded(&decoded, limit)?
+                } else if decoded.starts_with(&[0x1f, 0x8b]) {
+                    crate::sandbox::gunzip_bounded(&decoded, limit)?
+                } else {
+                    break;
+                };
+                total_decoded_body_bytes += decoded.len();
+            }
+            let request = crate::policy::parse_json_value_no_duplicate_keys(&decoded)
+                .with_context(|| format!("inspect revealed request for turn #{idx}"))?;
+            if crate::protocol::observed_tool_activity(
+                Some(&request),
+                &resp_bytes,
+                crate::policy::ResponseBodyFraming::Auto,
+                summary.payload.all_turns_completed_2xx,
+            ) != Some(false)
+            {
+                bail!("revealed turn #{idx} does not substantiate tool_calls_seen=false");
+            }
         }
     }
 
@@ -9453,6 +9494,7 @@ pub(crate) mod tests {
             anti_body_tamper_ok: true,
             anti_body_tamper_mode: Some(BODY_INTEGRITY_MODE_PREVENTIVE_ZK.to_string()),
             strict_body_zk_all_turns: Some(true),
+            tool_calls_seen: None,
             tools_seen: Some(false),
             commit_before_decrypt: true,
             verifier_require_commit_before_decrypt: true,
@@ -9467,6 +9509,89 @@ pub(crate) mod tests {
             transcript_merkle_root_sha384: hex::encode(merkle_root),
             repo_commit_sha: None,
             tee_attestation: None,
+        }
+    }
+
+    #[test]
+    fn v041_audit_reveal_checks_negative_tool_activity_against_both_bodies() -> Result<()> {
+        use serde_json::json;
+        let keys = PqDualKeypair::generate()?;
+        let vk = keys.verifying_key();
+        let messages = json!([{"role":"user","content":"Describe the reef."}]);
+        let plain =
+            json!({"choices":[{"message":{"role":"assistant","content":"Shallow water."}}]});
+        let mut cited = plain.clone();
+        cited["choices"][0]["message"]["annotations"] = json!([{"type":"url_citation"}]);
+        for (request, response, accepted) in [
+            (json!({"messages":messages}), &plain, true),
+            (json!({"messages":messages}), &cited, false),
+            (
+                json!({"model":"gpt-4o-search-preview","messages":messages}),
+                &plain,
+                false,
+            ),
+            (
+                json!({"web_search_options":{},"messages":messages}),
+                &plain,
+                false,
+            ),
+        ] {
+            let mut wire_request = serde_json::to_vec(&request)?;
+            if accepted || request.get("model").is_some() {
+                // The reveal contains wire bytes and no Content-Encoding header.
+                for _ in 0..2 {
+                    wire_request = zstd::encode_all(wire_request.as_slice(), 1)?;
+                }
+            }
+            let mut entry = make_turn_entry(1, &wire_request, &serde_json::to_vec(response)?);
+            entry.leaf.request_line = "POST /v1/chat/completions HTTP/1.1".into();
+            assert_eq!(
+                entry.leaf.tool_calls_digest_sha384,
+                empty_tool_calls_digest_sha384_hex()
+            );
+            let root = compute_merkle_root_sha384(&[compute_turn_leaf_sha384(&entry.leaf)]);
+            let mut summary = make_sample_summary(1, root, None, None);
+            summary.tool_calls_seen = Some(false);
+            let archive = LocalAuditArchive {
+                version: LOCAL_AUDIT_ARCHIVE_VERSION,
+                conn_id: summary.conn_id,
+                host: summary.host.clone(),
+                turns: vec![entry],
+            };
+            let signed = SignedSummaryReceipt::sign(summary, &keys)?;
+            let bundle = reveal_turns_from_archive(&signed, &archive, &[1])?;
+            let result = verify_revealed_turns(&signed, &bundle, Some(&vk));
+            if accepted {
+                assert_eq!(result?, 1);
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("tool_calls_seen=false")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v041_optional_activity_roundtrips_legacy_and_inspected_receipts() {
+        let mut receipt = make_sample_summary(1, [42; 48], None, None);
+        for claim in [None, Some(false), Some(true)] {
+            receipt.tool_calls_seen = claim;
+            let json = serde_json::to_value(&receipt).unwrap();
+            assert_eq!(
+                json.get("tool_calls_seen")
+                    .and_then(serde_json::Value::as_bool),
+                claim
+            );
+            assert_eq!(
+                serde_json::from_value::<NoldorSummaryReceipt>(json)
+                    .unwrap()
+                    .tool_calls_seen,
+                claim
+            );
         }
     }
 
@@ -10251,7 +10376,12 @@ pub(crate) mod tests {
         );
 
         // 3. Missing requested turn_index fails in reveal_turns_from_archive.
-        assert!(reveal_turns_from_archive(&summary, &archive, &[99]).is_err());
+        assert_eq!(
+            reveal_turns_from_archive(&summary, &archive, &[99])
+                .unwrap_err()
+                .to_string(),
+            "requested turn_index 99 not found in LocalAuditArchive (available turn indices: [1, 2, 3, 4, 5])"
+        );
 
         // 4. Tampered revealed request_body_b64 MUST be rejected.
         let mut bad_req = selective.clone();

@@ -5,6 +5,15 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-10
+
+- Retain daemon protocol 6 and the v0.4.0 handshake layout. Continuations bind Gemini function results to attested calls and Anthropic server tool results and paused turns to the preceding assistant content.
+- Keep tool definitions committed across turns. Claude Code disables tool discovery, fast mode, background tasks and auto-memory. Antigravity passes Claude effort explicitly.
+- Preserve healthy HTTP sessions on pre-send policy rejections. Authenticated transient upstream failures preserve the predecessor anchor. Under commit-before-decrypt the relay returns an empty 503 with a fixed two-second retry delay and withholds close-time key disclosure.
+- Deduplicate typed secret candidates across rotating credentials with separate per-header and aggregate memory limits. Restrict tracking-field scrubbing to request envelopes and audit protected transcript and schema content before release.
+- Signed JSON summaries can report observed tool calls separately from enabled tools. v0.4.1 verifies legacy summaries. Verifying a summary that signs the new `tool_calls_seen` field requires an updated reader. Codex prompt previews skip a standalone environment preamble when a user prompt follows.
+- `run` accepts `--prompt-file`, `--prompt -` and `--timeout`, streams large Claude and Codex prompts over stdin, defaults effort from the configured policy and reports structured failure diagnostics. `reveal --turns all` selects the entire archive, and missing-index errors list available turns.
+
 ## [0.4.0] - 2026-12-10
 
 - Relay and Verifier now require daemon wire protocol v6. The handshake negotiates release policy, streaming windows and both Ferret prewarm budgets. Both ends must be upgraded together.

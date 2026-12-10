@@ -59,7 +59,7 @@ use crate::{
     },
     policy::{
         ExtractedRequestPolicyInfo, ModelPolicy, PolicyEventMeta, ReasoningEffort,
-        RequestResponseFamily, ResponseBodyFraming, canonical_policy_hash_sha384_hex,
+        RequestResponseFamily, ResponseBodyFraming, anthropic_server_result, canonical_policy_hash_sha384_hex,
         canonicalize_model_id, extract_google_url_path_model,
         extract_request_model_and_effort_for_endpoint,
         extract_response_model_and_effort_for_request_with_family,
@@ -1582,6 +1582,24 @@ pub fn verify_receipt_policy_with_turn_opts(
     is_first_turn: bool,
     allow_attested_warmup_prev_id: bool,
 ) -> Result<()> {
+    verify_policy_with_predecessor(
+        rcpt,
+        verified,
+        policy,
+        is_first_turn,
+        allow_attested_warmup_prev_id,
+        None,
+    )
+}
+
+fn verify_policy_with_predecessor(
+    rcpt: &SignedReceipt,
+    verified: &VerifiedReceiptData,
+    policy: &ModelPolicy,
+    is_first_turn: bool,
+    allow_attested_warmup_prev_id: bool,
+    predecessor: Option<&DecodedChainTurn>,
+) -> Result<()> {
     if !policy.is_active() {
         return Ok(());
     }
@@ -1635,13 +1653,10 @@ pub fn verify_receipt_policy_with_turn_opts(
         &rcpt.payload.request_body_encoding,
     )
     .map_err(|e| anyhow!("POLICY_REJECTED: failed to decode receipt request body: {e:#}"))?;
-    let req_val_opt = if is_first_turn {
-        Some(parse_json_value_no_duplicate_keys(&decoded_req).map_err(|e| {
-            anyhow!("POLICY_REJECTED: invalid or duplicate-key JSON in receipt request body: {e:#}")
-        })?)
-    } else {
-        None
-    };
+    let req = parse_json_value_no_duplicate_keys(&decoded_req).map_err(|e| {
+        anyhow!("POLICY_REJECTED: invalid or duplicate-key JSON in receipt request body: {e:#}")
+    })?;
+    let req_val_opt = is_first_turn.then_some(&req);
     // [R10-Pr-H3] Use the shared fresh-connection warm-up predicate so a later warm-up-shaped
     // receipt on a reused WebSocket connection NEVER receives first-turn empty-output privileges.
     let is_codex_ws_warmup = req_val_opt
@@ -1665,13 +1680,55 @@ pub fn verify_receipt_policy_with_turn_opts(
             "POLICY_REJECTED: Turn 1 receipt must not reference opaque server-side state ({opaque_ptr})"
         );
     }
-    let req_info = policy.validate_request_for_endpoint_with_turn_opts(
+    let replay = predecessor.filter(|prev| {
+        !is_first_turn
+            && prev.status_ok
+            && prev.is_primary
+            && prev.host == rcpt.payload.host
+            && prev.verifier_pubkey == rcpt.verifier_pubkey
+            && prev.task_id == rcpt.payload.task_id
+            && prev.account_nullifier_sha384 == rcpt.payload.account_nullifier_sha384
+    });
+    let needs_result_binding = has_bound_tool_results(&req);
+    let anthropic = anthropic_message_transcript(&req, Some(&rcpt.payload.host), Some(target));
+    let previous_replay = replay
+        .filter(|_| anthropic || needs_result_binding)
+        .and_then(|prev| {
+            AnthropicReplay::from_response(
+                &prev.response_body,
+                prev.response_framing,
+                &prev.inherited_server_calls,
+            )
+        });
+    let paused = anthropic && previous_replay.as_ref().is_some_and(|r| r.paused);
+    let matched = (needs_result_binding || paused)
+        && replay.is_some_and(|prev| {
+            primary_request_extends_previous_with_endpoint_and_framing(
+                &prev.decoded_body,
+                &decoded_req,
+                Some(&prev.response_body),
+                &prev.response_text_preview,
+                prev.response_framing,
+                Some(&prev.host),
+                Some(&prev.target),
+                Some(target),
+                previous_replay.as_ref(),
+            )
+        });
+    if needs_result_binding && !matched {
+        bail!(
+            "POLICY_REJECTED: tool_calls_mismatch. Tool results require a matching attested predecessor"
+        );
+    }
+    let attested_pause = paused && matched;
+    let req_info = policy.validate_request_json_with_replay(
         Some(&rcpt.payload.host),
         Some(target),
-        &decoded_req,
+        &req,
         is_first_turn,
         is_codex_ws_warmup,
         effective_allow_warmup_prev_id,
+        attested_pause,
     )?;
     let response_framing = if is_ws {
         ResponseBodyFraming::Auto
@@ -1877,6 +1934,7 @@ enum ChainConnKey {
 }
 
 struct DecodedChainTurn {
+    inherited_server_calls: Vec<[u8; 48]>,
     host: String,
     verifier_pubkey: PqDualVerifyingKey,
     task_id: Option<String>,
@@ -1933,6 +1991,24 @@ impl StreamingReceiptChainVerifier {
             first_was_empty_codex_ws_warmup: false,
             prev_turn: None,
         }
+    }
+
+    pub fn verify_next_policy(
+        &self,
+        receipt: &SignedReceipt,
+        verified: &VerifiedReceiptData,
+        policy: &ModelPolicy,
+        is_first_turn: bool,
+        allow_warmup: bool,
+    ) -> Result<()> {
+        verify_policy_with_predecessor(
+            receipt,
+            verified,
+            policy,
+            is_first_turn,
+            allow_warmup,
+            self.prev_turn.as_ref().filter(|_| self.all_ok),
+        )
     }
 
     /// Cryptographically verifies the next chronological receipt in the chain and links it against
@@ -2034,7 +2110,8 @@ impl StreamingReceiptChainVerifier {
         });
         let curr_response_framing = response_body_framing_for_receipt_payload(&receipt.payload);
 
-        let curr_turn = DecodedChainTurn {
+        let mut curr_turn = DecodedChainTurn {
+            inherited_server_calls: Vec::new(),
             host: receipt.payload.host.clone(),
             verifier_pubkey: receipt.verifier_pubkey.clone(),
             task_id: receipt.payload.task_id.clone(),
@@ -2150,7 +2227,7 @@ impl StreamingReceiptChainVerifier {
                 ResponseIdSource::ExtractFromBody,
                 self.chain_used_response_id_delta,
                 prev_was_empty_warmup_for_anchor,
-                false,
+                &prev_t.inherited_server_calls,
             )
         });
         let prev_anchor_ok = prev_anchor.is_some();
@@ -2237,7 +2314,8 @@ impl StreamingReceiptChainVerifier {
                             );
                             let curr_t_opt =
                                 (!curr_turn.target.is_empty()).then_some(curr_turn.target.as_str());
-                            let delta_ok = !delta_input_has_disallowed_roles(cv)
+                            let delta_ok = !has_bound_tool_results(cv)
+                                && !delta_input_has_disallowed_roles(cv)
                                 && request_has_opaque_server_state_for_target(cv, curr_t_opt, true)
                                     .is_none();
                             let is_turn1_after_empty_warmup = idx == 1
@@ -2292,18 +2370,24 @@ impl StreamingReceiptChainVerifier {
                                             && ca.len() > pa.len()
                                             && pa.iter().zip(ca.iter()).all(|(p_it, c_it)| {
                                                 canonicalize_json_value(&normalize_transcript_item(
-                                                    p_it,
+                                                    p_it, field_name,
                                                 )) == canonicalize_json_value(
-                                                    &normalize_transcript_item(c_it),
+                                                    &normalize_transcript_item(c_it, field_name),
                                                 )
                                             });
                                         let asst_ok = prev_t.status_ok
+                                            && result_transcript_is_scoped(
+                                                cv,
+                                                Some(&curr_turn.host),
+                                                curr_t_opt,
+                                            )
                                             && verify_assistant_turn_continuity_with_framing(
                                                 &prev_t.response_body,
                                                 &prev_t.response_text_preview,
                                                 prev_t.response_framing,
                                                 field_name,
                                                 &ca[pa.len().min(ca.len())..],
+                                                prev_anchor.as_ref().map(|a| &a.anthropic_replay),
                                             );
                                         (
                                             Some(field_name.to_string()),
@@ -2358,6 +2442,15 @@ impl StreamingReceiptChainVerifier {
             || !curr_turn.status_ok
         {
             self.all_ok = false;
+        }
+
+        if self.all_ok
+            && curr_turn.parsed_val.as_ref().is_some_and(|req| {
+                anthropic_message_transcript(req, Some(&curr_turn.host), Some(&curr_turn.target))
+            })
+            && let Some(anchor) = prev_anchor
+        {
+            curr_turn.inherited_server_calls = anchor.anthropic_replay.pending_server_calls;
         }
 
         self.links.push(ChainLinkReport {
@@ -2471,7 +2564,12 @@ fn extract_single_transcript(v: &Value) -> SingleTranscript {
         }
     }
 
-    if key_count > 1 {
+    if key_count > 1
+        || (found
+            .as_ref()
+            .is_some_and(|(f, _)| matches!(*f, "contents" | "request.contents"))
+            && !crate::policy::single_gemini_transcript(v))
+    {
         return SingleTranscript::Ambiguous;
     }
     match found {
@@ -2890,13 +2988,24 @@ fn extract_effective_canonical_model_from_value(
 /// Strips ONLY the top-level `"cache_control"` key from a JSON object (without recursing into
 /// nested application-owned subtrees such as `input_schema`, `parameters`, `input`, `arguments`,
 /// or structured `tool_result` JSON objects).
+fn valid_cache_control(value: &Value) -> bool {
+    value.as_object().is_some_and(|m| {
+        m.get("type").and_then(Value::as_str) == Some("ephemeral")
+            && m.iter().all(|(k, v)| match k.as_str() {
+                "type" => true,
+                "ttl" => matches!(v.as_str(), Some("5m" | "1h")),
+                _ => false,
+            })
+    })
+}
+
 fn strip_top_level_cache_control(v: &Value) -> Value {
     let Value::Object(map) = v else {
         return v.clone();
     };
     let mut out = serde_json::Map::with_capacity(map.len());
     for (k, val) in map {
-        if k == "cache_control" {
+        if k == "cache_control" && valid_cache_control(val) {
             continue;
         }
         out.insert(k.clone(), val.clone());
@@ -2908,8 +3017,32 @@ fn strip_top_level_cache_control(v: &Value) -> Value {
 /// positions — top-level `system` block objects (`/system`, `/request/system`) and top-level tool
 /// definition objects (`/tools`, `/request/tools`, `/functions`, `/request/functions`, NEVER inside
 /// `input_schema` or `parameters`!). All other context pointers are returned verbatim.
-fn normalize_context_pointer_value(ptr: &str, v: &Value) -> Value {
+fn normalize_context_pointer_value(req: &Value, ptr: &str, v: &Value) -> Value {
     match ptr {
+        "/system"
+            if req.get("messages").is_some_and(Value::is_array)
+                && ["/contents", "/request/contents", "/input"]
+                    .iter()
+                    .all(|p| req.pointer(p).is_none())
+                && v.is_array() =>
+        {
+            let mut blocks: Vec<_> = v
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(strip_top_level_cache_control)
+                .collect();
+            if let Some(block) = blocks.first_mut()
+                && block.as_object().is_some_and(|m| m.len() == 2)
+                && block["type"] == "text"
+                && let Some(text) = block["text"].as_str()
+                && let Some(checksum) = crate::policy::billing_checksum(text)
+            {
+                block["text"] =
+                    Value::String(text.replace(&format!("cch={checksum}"), "cch=00000"));
+            }
+            Value::Array(blocks)
+        }
         "/system" | "/request/system" => match v {
             Value::Array(arr) => Value::Array(arr.iter().map(strip_top_level_cache_control).collect()),
             Value::Object(_) => strip_top_level_cache_control(v),
@@ -2929,19 +3062,54 @@ fn normalize_context_pointer_value(ptr: &str, v: &Value) -> Value {
 ///   `tool_result` JSON payloads!).
 /// - Rewrites `"content": [{"type":"text"|"input_text","text":"..."}]` <-> `"content": "..."`
 ///   ONLY on the top-level message object!
-fn normalize_transcript_item(item: &Value) -> Value {
+fn normalize_transcript_item(item: &Value, field: &str) -> Value {
     let Value::Object(map) = item else {
         return item.clone();
     };
     let mut out = serde_json::Map::with_capacity(map.len());
     for (k, val) in map {
-        if k == "cache_control" {
+        if k == "cache_control" && valid_cache_control(val) {
+            continue;
+        }
+        if field == "input" && k == "content" && val.is_null() && item["type"] == "reasoning" {
             continue;
         }
         if k == "content"
             && let Value::Array(arr) = val
         {
-            let norm_blocks: Vec<Value> = arr.iter().map(strip_top_level_cache_control).collect();
+            let norm_blocks: Vec<Value> = arr
+                .iter()
+                .map(|block| {
+                    let mut block = strip_top_level_cache_control(block);
+                    if field == "messages"
+                        && item.get("role").and_then(Value::as_str) == Some("user")
+                        && block.get("type").and_then(Value::as_str) == Some("tool_result")
+                        && block
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| !id.is_empty())
+                        && let Some(content) =
+                            block.get_mut("content").and_then(Value::as_array_mut)
+                    {
+                        for child in content {
+                            let provider_block = match child.get("type").and_then(Value::as_str) {
+                                Some("text") => child["text"].is_string(),
+                                Some("image" | "document") => child["source"].is_object(),
+                                Some("search_result") => {
+                                    child["source"].is_string()
+                                        && child["title"].is_string()
+                                        && child["content"].is_array()
+                                }
+                                _ => false,
+                            };
+                            if provider_block {
+                                *child = strip_top_level_cache_control(child);
+                            }
+                        }
+                    }
+                    block
+                })
+                .collect();
             // Anthropic CLIs wrap `"content": "str"` in `[{"type":"text","text":"str","cache_control":...}]`
             // on the latest turn and unwrap it back to `"str"` on the next turn.
             if norm_blocks.len() == 1
@@ -2968,8 +3136,8 @@ fn context_pointer_values_match(ptr: &str, pv: &Value, cv: &Value) -> bool {
     match (pv.pointer(ptr), cv.pointer(ptr)) {
         (None, None) => true,
         (Some(a), Some(b)) => {
-            let na = normalize_context_pointer_value(ptr, a);
-            let nb = normalize_context_pointer_value(ptr, b);
+            let na = normalize_context_pointer_value(pv, ptr, a);
+            let nb = normalize_context_pointer_value(cv, ptr, b);
             canonicalize_json_value(&na) == canonicalize_json_value(&nb)
         }
         _ => false,
@@ -3006,6 +3174,7 @@ fn primary_request_extends_previous_with_endpoint_and_framing(
     host: Option<&str>,
     prev_target: Option<&str>,
     curr_target: Option<&str>,
+    replay: Option<&AnthropicReplay>,
 ) -> bool {
     let (Ok(pv), Ok(cv)) = (
         parse_json_value_no_duplicate_keys(prev_body),
@@ -3013,7 +3182,7 @@ fn primary_request_extends_previous_with_endpoint_and_framing(
     ) else {
         return false;
     };
-    if !pv.is_object() || !cv.is_object() {
+    if !pv.is_object() || !cv.is_object() || !result_transcript_is_scoped(&cv, host, curr_target) {
         return false;
     }
     if cv
@@ -3049,28 +3218,19 @@ fn primary_request_extends_previous_with_endpoint_and_framing(
     }
     // [A2-H3 / A2-M18] Compare scoped-normalized canonicalized JSON (integer/float parity!).
     if !pa.iter().zip(ca.iter()).all(|(p_it, c_it)| {
-        canonicalize_json_value(&normalize_transcript_item(p_it))
-            == canonicalize_json_value(&normalize_transcript_item(c_it))
+        canonicalize_json_value(&normalize_transcript_item(p_it, field_name))
+            == canonicalize_json_value(&normalize_transcript_item(c_it, field_name))
     }) {
         return false;
     }
-    if let Some(resp_bytes) = prev_response_body {
-        verify_assistant_turn_continuity_with_framing(
-            resp_bytes,
-            prev_response_preview,
-            prev_response_framing,
-            field_name,
-            &ca[pa.len()..],
-        )
-    } else {
-        verify_assistant_turn_continuity_with_framing(
-            &[],
-            prev_response_preview,
-            prev_response_framing,
-            field_name,
-            &ca[pa.len()..],
-        )
-    }
+    verify_assistant_turn_continuity_with_framing(
+        prev_response_body.unwrap_or_default(),
+        prev_response_preview,
+        prev_response_framing,
+        field_name,
+        &ca[pa.len()..],
+        replay,
+    )
 }
 
 #[cfg(test)]
@@ -3093,6 +3253,12 @@ fn primary_request_extends_previous_with_endpoint(
         host,
         prev_target,
         curr_target,
+        AnthropicReplay::from_response(
+            prev_response_body.unwrap_or_default(),
+            ResponseBodyFraming::Auto,
+            &[],
+        )
+        .as_ref(),
     )
 }
 
@@ -3425,6 +3591,9 @@ fn canonical_tool_call_matches(
     if expected.server_label != actual.server_label {
         return false;
     }
+    if expected.kind == "gemini_function_call" && expected.call_id != actual.call_id {
+        return false;
+    }
     if let Some(ref exp_id) = expected.call_id
         && actual.call_id.as_deref() != Some(exp_id.as_str())
     {
@@ -3639,7 +3808,10 @@ fn normalize_openai_reasoning_item(item: &Value) -> Value {
     };
     let mut out = serde_json::Map::with_capacity(map.len());
     for (k, val) in map {
-        if k == "cache_control" {
+        if k == "cache_control" && valid_cache_control(val) {
+            continue;
+        }
+        if k == "content" && val.is_null() {
             continue;
         }
         if k == "status" && (val.is_null() || val.as_str() == Some("completed")) {
@@ -3779,7 +3951,12 @@ fn verify_assistant_turn_continuity_with_framing(
     framing: ResponseBodyFraming,
     transcript_field: &str,
     new_items: &[Value],
+    replay: Option<&AnthropicReplay>,
 ) -> bool {
+    if !replay.is_some_and(|r| r.matches(transcript_field, new_items))
+    {
+        return false;
+    }
     let Some(actual) = inspect_new_request_items(new_items, transcript_field) else {
         return false;
     };
@@ -3866,6 +4043,7 @@ fn verify_assistant_turn_continuity(
         ResponseBodyFraming::Auto,
         "messages",
         new_items,
+        AnthropicReplay::from_response(prev_response_body, ResponseBodyFraming::Auto, &[]).as_ref(),
     )
 }
 
@@ -4065,11 +4243,29 @@ fn extract_tool_call_from_obj<'a>(obj: &'a Value, fallback: &'a str) -> Canonica
     }
 }
 
+fn valid_gemini_call(fc: &Value) -> bool {
+    fc.get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        && fc
+            .get("id")
+            .is_none_or(|v| v.as_str().is_some_and(|s| !s.is_empty() && s == s.trim()))
+}
+
 fn extract_gemini_function_call(fc: &Value) -> CanonicalToolCall {
     CanonicalToolCall {
-        kind: "gemini_function_call".to_string(),
-        name: extract_tool_name_from_obj(fc, "function_call"),
-        call_id: extract_tool_call_id_from_obj(fc),
+        kind: if valid_gemini_call(fc) {
+            "gemini_function_call"
+        } else {
+            "invalid_gemini_call"
+        }
+        .to_owned(),
+        name: fc
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        call_id: fc.get("id").and_then(Value::as_str).map(str::to_owned),
         server_label: extract_tool_server_label_from_obj(fc),
         args_canonical: extract_tool_args_for_kind(fc, "gemini_function_call"),
     }
@@ -5028,6 +5224,553 @@ fn extract_assistant_text_from_json_response(val: &Value) -> Option<String> {
     None
 }
 
+const MAX_PENDING_SERVER_CALLS: usize = 64;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AnthropicReplay {
+    digest: Option<[u8; 48]>,
+    paused: bool,
+    pending_server_calls: Vec<[u8; 48]>,
+}
+
+// Strip only an ephemeral cache directive on a direct assistant content block.
+// Nested values (in particular tool inputs and result payloads) remain committed.
+fn anthropic_replay_digest(mut blocks: Vec<Value>) -> Option<[u8; 48]> {
+    for block in &mut blocks {
+        if let Some(cache) = block.get("cache_control") {
+            if !valid_cache_control(cache) {
+                return None;
+            }
+            block.as_object_mut()?.remove("cache_control");
+        }
+    }
+    Some(sha384_bytes(
+        canonicalize_json_value(&Value::Array(blocks)).as_bytes(),
+    ))
+}
+
+impl AnthropicReplay {
+    fn from_response(
+        body: &[u8],
+        framing: ResponseBodyFraming,
+        inherited: &[[u8; 48]],
+    ) -> Option<Self> {
+        if inherited.len() > MAX_PENDING_SERVER_CALLS {
+            return None;
+        }
+        let mut blocks = Vec::new();
+        let mut stop_was_pause = None;
+        let mut required = false;
+        let mut valid = true;
+        let mut input_json = Zeroizing::new(String::new());
+        let mut active = None;
+        for_each_policy_event_json_with_meta(body, framing, |meta, ev| {
+            if !meta.is_recognized_output_event
+                || !(meta.resolved_event_type.is_none()
+                    && ev["stop_reason"].is_string()
+                    && ev["content"].is_array()
+                    || matches!(
+                        meta.resolved_event_type.as_deref(),
+                        Some(
+                            "message"
+                                | "message_start"
+                                | "message_delta"
+                                | "message_stop"
+                                | "content_block_start"
+                                | "content_block_delta"
+                                | "content_block_stop"
+                        )
+                    ))
+            {
+                return;
+            }
+            let reason = match meta.resolved_event_type.as_deref() {
+                Some("message_delta") => ev.pointer("/delta/stop_reason"),
+                None | Some("message") => ev.get("stop_reason"),
+                _ => None,
+            };
+            if let Some(reason) = reason.and_then(Value::as_str) {
+                let pause = reason.trim().eq_ignore_ascii_case("pause_turn");
+                valid &= stop_was_pause.is_none();
+                stop_was_pause = Some(pause);
+                required |= pause;
+            }
+            if let Some(arr) = ev
+                .get("content")
+                .or_else(|| ev.pointer("/message/content"))
+                .and_then(Value::as_array)
+            {
+                required |= arr
+                    .iter()
+                    .any(|b| b["type"].as_str().is_some_and(anthropic_server_result));
+                valid &= blocks.is_empty();
+                blocks.extend(arr.iter().cloned());
+            }
+            match meta.resolved_event_type.as_deref() {
+                Some("content_block_start") => {
+                    let Some(block) = ev.get("content_block").filter(|b| b.is_object()) else {
+                        valid = false;
+                        return;
+                    };
+                    required |= block["type"].as_str().is_some_and(anthropic_server_result);
+                    valid &= active.is_none() && ev["index"].as_u64() == Some(blocks.len() as u64);
+                    active = Some(blocks.len() as u64);
+                    blocks.push(block.clone());
+                }
+                Some("content_block_delta") => {
+                    valid &= active.is_some() && active == ev["index"].as_u64();
+                    let Some(block) = blocks.last_mut().filter(|b| b.is_object()) else {
+                        valid = false;
+                        return;
+                    };
+                    let delta = &ev["delta"];
+                    match delta["type"].as_str() {
+                        Some("input_json_delta") => {
+                            if let Some(s) = delta["partial_json"].as_str() {
+                                input_json.push_str(s);
+                            } else {
+                                valid = false;
+                            }
+                        }
+                        Some("text_delta" | "thinking_delta" | "signature_delta") => {
+                            let key = delta["type"].as_str().unwrap().trim_end_matches("_delta");
+                            if block.get(key).is_none() {
+                                block[key] = Value::String(String::new());
+                            }
+                            if let (Some(Value::String(out)), Some(s)) =
+                                (block.get_mut(key), delta[key].as_str())
+                            {
+                                out.push_str(s);
+                            } else {
+                                valid = false;
+                            }
+                        }
+                        Some("citations_delta") if delta["citation"].is_object() => {
+                            if block.get("citations").is_none() {
+                                block["citations"] = Value::Array(Vec::new());
+                            }
+                            if let Some(c) = block["citations"].as_array_mut() {
+                                c.push(delta["citation"].clone());
+                            } else {
+                                valid = false;
+                            }
+                        }
+                        _ => valid = false,
+                    }
+                }
+                Some("content_block_stop") => {
+                    valid &= active.is_some() && active.take() == ev["index"].as_u64();
+                    if !input_json.is_empty() {
+                        if let (Some(block), Ok(input)) = (
+                            blocks.last_mut().filter(|b| b.is_object()),
+                            parse_json_value_no_duplicate_keys(input_json.as_bytes()),
+                        ) {
+                            if block
+                                .get("input")
+                                .is_none_or(|v| v.as_object().is_none_or(|m| !m.is_empty()))
+                            {
+                                valid = false;
+                            }
+                            block["input"] = input;
+                        } else {
+                            valid = false;
+                        }
+                        input_json.zeroize();
+                    }
+                }
+                _ => {}
+            }
+        });
+        let paused = stop_was_pause == Some(true);
+        let has_server_call = blocks.iter().any(|b| b["type"] == "server_tool_use");
+        let mut pending = inherited.to_vec();
+        if !required && !has_server_call && pending.is_empty() {
+            return Some(Self::default());
+        }
+        if !valid || active.is_some() || (required && blocks.is_empty()) {
+            return None;
+        }
+        let mut completed = HashSet::new();
+        for block in &blocks {
+            if block["type"] == "server_tool_use" {
+                let id = block.get("id")?.as_str()?;
+                let hash = sha384_bytes(id.as_bytes());
+                if id.trim().is_empty()
+                    || pending.len() >= MAX_PENDING_SERVER_CALLS
+                    || pending.contains(&hash)
+                    || completed.contains(&hash)
+                {
+                    return None;
+                }
+                pending.push(hash);
+            } else if block["type"].as_str().is_some_and(anthropic_server_result) {
+                let hash = sha384_bytes(block.get("tool_use_id")?.as_str()?.as_bytes());
+                let index = pending.iter().position(|h| *h == hash)?;
+                pending.remove(index);
+                completed.insert(hash);
+            }
+        }
+        Some(Self {
+            digest: if required {
+                Some(anthropic_replay_digest(blocks)?)
+            } else {
+                None
+            },
+            paused,
+            pending_server_calls: pending,
+        })
+    }
+
+    fn matches(&self, field: &str, items: &[Value]) -> bool {
+        let has_results = items.iter().any(crate::policy::has_anthropic_server_result);
+        let Some(expected) = self.digest else {
+            return !has_results;
+        };
+        let Some((assistant, tail)) = items.split_first() else {
+            return false;
+        };
+        field == "messages"
+            && assistant["role"] == "assistant"
+            && assistant.as_object().is_some_and(|m| m.len() == 2)
+            && assistant
+                .get("content")
+                .and_then(Value::as_array)
+                .cloned()
+                .and_then(anthropic_replay_digest)
+                == Some(expected)
+            && tail
+                .iter()
+                .all(|i| i["role"] == "user" && !crate::policy::has_anthropic_server_result(i))
+    }
+}
+
+fn merge_activity(left: Option<bool>, right: Option<bool>) -> Option<bool> {
+    match (left, right) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
+}
+
+fn has_url_citation(item: &Value) -> bool {
+    item.get("annotations")
+        .and_then(Value::as_array)
+        .is_some_and(|annotations| {
+            annotations.iter().any(|a| {
+                a["type"] == "url_citation" || a.get("url_citation").is_some_and(Value::is_object)
+            })
+        })
+}
+
+// Inspect provider-owned item and content-block positions only. Never interpret tool
+// schemas, tool arguments, user JSON, or text that resembles a tool call as execution.
+fn item_activity(item: &Value) -> Option<bool> {
+    let m = item.as_object()?;
+    let t = m.get("type").and_then(Value::as_str).unwrap_or("");
+    if is_supported_tool_call_kind(t)
+        || (item["role"] == "assistant" && has_url_citation(item))
+        || t == "tool_result"
+        || t.strip_suffix("_output")
+            .is_some_and(is_supported_tool_call_kind)
+        || anthropic_server_result(t)
+        || matches!(
+            m.get("role").and_then(Value::as_str),
+            Some("tool" | "function")
+        )
+        || [
+            "function_call",
+            "functionCall",
+            "functionResponse",
+            "function_response",
+            "executableCode",
+            "codeExecutionResult",
+            "executable_code",
+            "code_execution_result",
+        ]
+        .iter()
+        .any(|k| m.get(*k).is_some_and(Value::is_object))
+        || m.get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    {
+        return Some(true);
+    }
+    if [
+        "tool_calls",
+        "function_call",
+        "functionCall",
+        "functionResponse",
+        "executableCode",
+        "codeExecutionResult",
+    ]
+    .iter()
+    .any(|k| {
+        m.get(*k)
+            .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+    }) {
+        return None;
+    }
+    if t.is_empty()
+        && m.get("role").is_none()
+        && m.get("content").is_none()
+        && m.get("parts").is_none()
+        && m.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "text"
+                    | "thought"
+                    | "thoughtSignature"
+                    | "inlineData"
+                    | "fileData"
+                    | "annotations"
+                    | "refusal"
+            )
+        })
+    {
+        return None;
+    }
+    if t.is_empty()
+        && ![
+            "role",
+            "content",
+            "parts",
+            "text",
+            "thoughtSignature",
+            "inlineData",
+            "fileData",
+        ]
+        .iter()
+        .any(|k| m.contains_key(*k))
+        && !m.is_empty()
+    {
+        return None;
+    }
+    if ["content", "parts"].iter().any(|k| {
+        m.get(*k)
+            .is_some_and(|v| !v.is_null() && !v.is_string() && !v.is_array())
+    }) {
+        return None;
+    }
+    let mut seen = matches!(
+        t,
+        "" | "message"
+            | "text"
+            | "input_text"
+            | "output_text"
+            | "thinking"
+            | "redacted_thinking"
+            | "reasoning"
+            | "reasoning_text"
+            | "summary_text"
+            | "image"
+            | "input_image"
+            | "document"
+            | "input_file"
+            | "refusal"
+    )
+    .then_some(false);
+    for k in ["parts", "content"] {
+        if let Some(blocks) = item.get(k).and_then(Value::as_array) {
+            for block in blocks {
+                seen = merge_activity(seen, item_activity(block));
+            }
+        }
+    }
+    seen
+}
+
+fn event_activity(ev: &Value, event_type: Option<&str>) -> Option<bool> {
+    let root = ev.get("response").unwrap_or(ev);
+    let mut seen = Some(false);
+    let mut recognized = false;
+    for blocks in [
+        root.get("content"),
+        root.get("output"),
+        ev.pointer("/message/content"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(array) = blocks.as_array() {
+            recognized = true;
+            for item in array {
+                seen = merge_activity(seen, item_activity(item));
+            }
+        }
+    }
+    for item in [ev.get("item"), ev.get("content_block"), ev.get("part")]
+        .into_iter()
+        .flatten()
+    {
+        recognized = true;
+        seen = merge_activity(seen, item_activity(item));
+    }
+    if let Some(candidates) = root.get("candidates").and_then(Value::as_array) {
+        recognized = true;
+        for cand in candidates {
+            for key in ["webSearchQueries", "groundingChunks"] {
+                if cand
+                    .get("groundingMetadata")
+                    .and_then(|m| m.get(key))
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    return Some(true);
+                }
+            }
+            if let Some(content) = cand.get("content") {
+                seen = merge_activity(seen, item_activity(content));
+            }
+        }
+    }
+    if let Some(choices) = root.get("choices").and_then(Value::as_array) {
+        recognized = true;
+        for choice in choices {
+            for item in [choice.get("message"), choice.get("delta")]
+                .into_iter()
+                .flatten()
+            {
+                // Streaming Chat deltas may omit the role even when they carry citations.
+                if has_url_citation(item) {
+                    return Some(true);
+                }
+                seen = merge_activity(seen, item_activity(item));
+            }
+        }
+    }
+    let t = event_type.unwrap_or("");
+    if t.starts_with("response.")
+        && ["_call.", "_call_", "function_call_arguments"]
+            .iter()
+            .any(|k| t.contains(k))
+    {
+        return Some(true);
+    }
+    if t == "content_block_delta"
+        && ev.pointer("/delta/type").and_then(Value::as_str) == Some("input_json_delta")
+    {
+        return Some(true);
+    }
+    if recognized
+        || matches!(
+            t,
+            "message_start"
+                | "message_delta"
+                | "message_stop"
+                | "content_block_delta"
+                | "content_block_stop"
+                | "response.created"
+                | "response.in_progress"
+                | "response.output_text.delta"
+                | "response.output_text.done"
+                | "response.reasoning_summary_text.delta"
+                | "response.reasoning_summary_text.done"
+                | "response.output_text.annotation.added"
+        )
+    {
+        seen
+    } else {
+        None
+    }
+}
+
+pub(crate) fn observed_tool_activity(
+    request: Option<&Value>,
+    body: &[u8],
+    framing: ResponseBodyFraming,
+    clean: bool,
+) -> Option<bool> {
+    let search_model = request.is_some_and(crate::policy::request_uses_chat_search_model);
+    let mut seen = None;
+    if let Some(req) = request {
+        seen = match extract_single_transcript(req) {
+            SingleTranscript::Found(_, items) => items
+                .iter()
+                .fold(Some(false), |a, i| merge_activity(a, item_activity(i))),
+            SingleTranscript::None if req.get("prompt").is_some_and(Value::is_string) => {
+                Some(false)
+            }
+            _ => None,
+        };
+        if search_model || crate::policy::request_enables_web_search(req) {
+            seen = merge_activity(seen, None);
+        }
+        if seen == Some(false) && crate::policy::single_gemini_transcript(req) {
+            let mut tools_enabled = false;
+            let mut server_tools = false;
+            let mut visibility = None;
+            for root in [Some(req), req.get("request")].into_iter().flatten() {
+                if let Some(tools) = root.get("tools") {
+                    tools_enabled |= tools.as_array().is_none_or(|a| !a.is_empty());
+                    server_tools |= tools.as_array().is_none_or(|a| {
+                        a.iter().any(|t| {
+                            t.as_object().is_none_or(|m| {
+                                m.keys().any(|k| {
+                                    !matches!(
+                                        k.as_str(),
+                                        "functionDeclarations" | "function_declarations"
+                                    )
+                                })
+                            })
+                        })
+                    });
+                }
+                for config in ["toolConfig", "tool_config"]
+                    .iter()
+                    .filter_map(|k| root.get(*k))
+                {
+                    for flag in [
+                        "includeServerSideToolInvocations",
+                        "include_server_side_tool_invocations",
+                    ]
+                    .iter()
+                    .filter_map(|k| config.get(*k))
+                    {
+                        visibility = Some(visibility.is_none() && flag == true);
+                    }
+                }
+            }
+            if tools_enabled && (visibility == Some(false) || server_tools && visibility.is_none())
+            {
+                seen = None;
+            }
+        }
+    }
+    let mut saw_chat_choices = false;
+    let mut response_search_model = None;
+    let mut events = 0;
+    for_each_policy_event_json_with_meta(body, framing, |meta, event| {
+        if meta.resolved_event_type.as_deref() == Some("ping")
+            && event
+                .as_object()
+                .is_some_and(|m| m.len() == 1 && event["type"] == "ping")
+        {
+            return;
+        }
+        if meta.is_recognized_output_event
+            && let Some(choices) = event.get("choices").and_then(Value::as_array)
+        {
+            saw_chat_choices |= !choices.is_empty();
+            if let Some(model) = event.get("model").and_then(Value::as_str) {
+                response_search_model = Some(crate::policy::is_chat_search_model(model));
+            }
+        }
+        events += 1;
+        seen = merge_activity(
+            seen,
+            if meta.is_recognized_output_event {
+                event_activity(event, meta.resolved_event_type.as_deref())
+            } else {
+                None
+            },
+        );
+    });
+    if saw_chat_choices && response_search_model.unwrap_or(search_model) {
+        return merge_activity(seen, clean.then_some(true));
+    }
+    merge_activity(seen, (clean && events > 0).then_some(false))
+}
+
 struct InspectedAssistantTurn {
     has_assistant: bool,
     tool_calls: Vec<CanonicalToolCall>,
@@ -5061,6 +5804,46 @@ fn is_implicit_gemini_user_turn(item: &Value, transcript_field: &str) -> bool {
     !parts.is_empty() && parts.iter().all(Value::is_object)
 }
 
+fn has_bound_tool_results(req: &Value) -> bool {
+    ["/contents", "/request/contents"].iter().any(|p| {
+        req.pointer(p)
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(crate::policy::has_gemini_result))
+    }) || ["/messages", "/request/messages"].iter().any(|p| {
+        req.pointer(p)
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(crate::policy::has_anthropic_server_result))
+    })
+}
+
+fn anthropic_message_transcript(req: &Value, host: Option<&str>, target: Option<&str>) -> bool {
+    req.get("messages").is_some_and(Value::is_array)
+        && [
+            "/input",
+            "/contents",
+            "/request/input",
+            "/request/messages",
+            "/request/contents",
+        ]
+        .iter()
+        .all(|p| req.pointer(p).is_none())
+        && ((host.is_none() && target.is_none())
+            || resolve_expected_response_family_for_endpoint(host, target, Some(req))
+                == Some(RequestResponseFamily::AnthropicMessages))
+}
+
+fn result_transcript_is_scoped(req: &Value, host: Option<&str>, target: Option<&str>) -> bool {
+    if !has_bound_tool_results(req) {
+        return true;
+    }
+    req.get("previous_response_id").is_none_or(Value::is_null)
+        && (anthropic_message_transcript(req, host, target)
+            || (crate::policy::single_gemini_transcript(req)
+                && ((host.is_none() && target.is_none())
+                    || resolve_expected_response_family_for_endpoint(host, target, Some(req))
+                        == Some(RequestResponseFamily::GoogleGenerateContent))))
+}
+
 /// Inspects ALL newly appended items (`items`) in a multi-turn continuation request:
 /// - Unconditionally rejects ANY `item_reference` or bare untyped/roleless `ItemReference` item
 ///   anywhere in `items` (while recognizing valid implicit Gemini `"user"` Content objects with
@@ -5088,6 +5871,9 @@ fn inspect_new_request_items(
     let mut anthropic_thinking_blocks: Vec<CanonicalAnthropicThinkingBlock> = Vec::new();
     let mut reasoning_digests_sha384: Vec<[u8; 48]> = Vec::new();
     let mut ended_assistant_turn = false;
+    let mut other_user_item = false;
+    let mut identified_results = HashSet::new();
+    let mut ordered_results = Vec::new();
 
     for item in items {
         let implicit_gemini_user = is_implicit_gemini_user_turn(item, transcript_field);
@@ -5114,10 +5900,33 @@ fn inspect_new_request_items(
             return None;
         }
 
+        if matches!(transcript_field, "contents" | "request.contents")
+            && crate::policy::has_gemini_result(item)
+        {
+            let parts = crate::policy::pure_gemini_results(transcript_field, item)?;
+            if !has_assistant || other_user_item {
+                return None;
+            }
+            for part in parts {
+                let result = &part["functionResponse"];
+                let name = result["name"].as_str()?;
+                let id = result.get("id").and_then(Value::as_str);
+                if let Some(id) = id {
+                    if !identified_results.insert((name, id)) {
+                        return None;
+                    }
+                } else {
+                    ordered_results.push(name);
+                }
+            }
+            ended_assistant_turn = true;
+            continue;
+        }
         let is_user_or_tool_output = implicit_gemini_user
             || matches!(role, Some("user" | "tool" | "function"))
             || item_type.is_some_and(|t| t.ends_with("_call_output") || t == "tool_result");
 
+        other_user_item |= is_user_or_tool_output;
         if ended_assistant_turn {
             if matches!(role, Some("assistant" | "model" | "developer" | "system")) {
                 return None;
@@ -5226,6 +6035,9 @@ fn inspect_new_request_items(
                             if let Some(t) = blk_obj.get("text").and_then(Value::as_str) {
                                 out.push_str(t);
                             }
+                        }
+                        Some(t) if anthropic_server_result(t) && transcript_field == "messages" => {
+                            // The entire ordered assistant content is matched by AnthropicReplay.
                         }
                         Some("thinking") => {
                             // [R6-Pr-H9] Strict key allowlist for Anthropic `thinking` blocks and
@@ -5337,6 +6149,15 @@ fn inspect_new_request_items(
                 // ALWAYS extract Gemini `functionCall` / `function_call` BEFORE `thought == Some(true)`!
                 for fc_key in ["functionCall", "function_call"] {
                     if let Some(fc) = part_obj.get(fc_key).filter(|v| !v.is_null()) {
+                        if !valid_gemini_call(fc)
+                            || !fc
+                                .as_object()?
+                                .keys()
+                                .all(|k| matches!(k.as_str(), "id" | "name" | "args"))
+                            || fc.get("args").is_some_and(|v| !v.is_object())
+                        {
+                            return None;
+                        }
                         tool_calls.push(extract_gemini_function_call(fc));
                     }
                 }
@@ -5351,6 +6172,35 @@ fn inspect_new_request_items(
                 if let Some(t) = part_obj.get("text").and_then(Value::as_str) {
                     out.push_str(t);
                 }
+            }
+        }
+    }
+
+    if !identified_results.is_empty() || !ordered_results.is_empty() {
+        if (!identified_results.is_empty() && !ordered_results.is_empty())
+            || identified_results.len() + ordered_results.len() != tool_calls.len()
+            || !items
+                .iter()
+                .take_while(|i| !crate::policy::has_gemini_result(i))
+                .all(|i| {
+                    i["role"] == "model"
+                        && i.get("parts").is_some_and(Value::is_array)
+                        && i.as_object().is_some_and(|m| {
+                            m.keys().all(|k| matches!(k.as_str(), "parts" | "role"))
+                        })
+                })
+        {
+            return None;
+        }
+        let mut ordered = ordered_results.into_iter();
+        for call in &tool_calls {
+            if call.kind != "gemini_function_call" {
+                return None;
+            }
+            match call.call_id.as_deref() {
+                Some(id) if identified_results.remove(&(call.name.as_str(), id)) => {}
+                None if ordered.next() == Some(call.name.as_str()) => {}
+                _ => return None,
             }
         }
     }
@@ -5441,7 +6291,7 @@ fn compute_request_context_digest_sha384(val: &Value) -> [u8; 48] {
             None => hasher.update([0u8]),
             Some(v) => {
                 hasher.update([1u8]);
-                let norm = normalize_context_pointer_value(ptr, v);
+                let norm = normalize_context_pointer_value(val, ptr, v);
                 let canon = canonicalize_json_value(&norm);
                 hasher.update((canon.len() as u64).to_be_bytes());
                 hasher.update(canon.as_bytes());
@@ -5454,8 +6304,8 @@ fn compute_request_context_digest_sha384(val: &Value) -> [u8; 48] {
     out
 }
 
-fn hash_normalized_transcript_item_sha384(item: &Value) -> [u8; 48] {
-    let norm = normalize_transcript_item(item);
+fn hash_normalized_transcript_item_sha384(item: &Value, field: &str) -> [u8; 48] {
+    let norm = normalize_transcript_item(item, field);
     let canon = canonicalize_json_value(&norm);
     let mut hasher = Sha384::new();
     hasher.update(TRANSCRIPT_ITEM_DOMAIN);
@@ -5507,10 +6357,10 @@ fn hash_thought_text_sha384(trimmed_text: &str) -> Option<[u8; 48]> {
     Some(out)
 }
 
-fn compute_transcript_prefix_hash_sha384(items: &[Value]) -> [u8; 48] {
+fn compute_transcript_prefix_hash_sha384(items: &[Value], field: &str) -> [u8; 48] {
     let mut acc = sha384_bytes(PREFIX_CHAIN_SEED_DOMAIN);
     for item in items {
-        let item_hash = hash_normalized_transcript_item_sha384(item);
+        let item_hash = hash_normalized_transcript_item_sha384(item, field);
         let mut hasher = Sha384::new();
         hasher.update(PREFIX_CHAIN_STEP_DOMAIN);
         hasher.update(acc);
@@ -5633,6 +6483,11 @@ impl AnchorToolCall {
             (None, None) => {}
             _ => return false,
         }
+        if actual.kind == "gemini_function_call"
+            && actual.call_id.is_some() != self.call_id_sha384.is_some()
+        {
+            return false;
+        }
         if let Some(exp_id_hash) = self.call_id_sha384 {
             let Some(act_id) = actual.call_id.as_deref() else {
                 return false;
@@ -5670,6 +6525,7 @@ enum ResponseIdSource {
 /// tool names, or tool arguments, regardless of `zero_retention`).
 #[derive(Debug, Clone)]
 struct TurnContinuityAnchor {
+    anthropic_replay: AnthropicReplay,
     context_digest_sha384: [u8; 48],
     effective_canonical_model_sha384: Option<[u8; 48]>,
     transcript_field: Option<&'static str>,
@@ -5698,7 +6554,7 @@ impl TurnContinuityAnchor {
         response_id_source: ResponseIdSource,
         prev_was_delta: bool,
         prev_was_empty_warmup: bool,
-        _zero_retention: bool,
+        inherited_server_calls: &[[u8; 48]],
     ) -> Option<Self> {
         if !req_val.is_object() {
             return None;
@@ -5712,7 +6568,7 @@ impl TurnContinuityAnchor {
             match extract_single_transcript(req_val) {
                 SingleTranscript::Found(field, items) => (
                     Some(field),
-                    compute_transcript_prefix_hash_sha384(&items),
+                    compute_transcript_prefix_hash_sha384(&items, field),
                     items.len(),
                 ),
                 SingleTranscript::None => (None, sha384_bytes(PREFIX_CHAIN_SEED_DOMAIN), 0),
@@ -5792,6 +6648,11 @@ impl TurnContinuityAnchor {
         };
 
         Some(Self {
+            anthropic_replay: AnthropicReplay::from_response(
+                resp_bytes,
+                response_framing,
+                inherited_server_calls,
+            )?,
             context_digest_sha384,
             effective_canonical_model_sha384,
             transcript_field,
@@ -5815,7 +6676,7 @@ impl TurnContinuityAnchor {
         resp_bytes: &[u8],
         resp_preview: &str,
         explicit_response_id: Option<String>,
-        zero_retention: bool,
+        _zero_retention: bool,
     ) -> Option<Self> {
         let src = match explicit_response_id {
             Some(id) => ResponseIdSource::Authoritative(Some(id)),
@@ -5831,7 +6692,7 @@ impl TurnContinuityAnchor {
             src,
             false,
             false,
-            zero_retention,
+            &[],
         )
     }
 
@@ -5847,14 +6708,25 @@ impl TurnContinuityAnchor {
         target: Option<&str>,
         allow_previous_response_id: bool,
     ) -> bool {
-        if !curr_val.is_object() {
-            return false;
+        self.check_continuation(curr_val, host, target, allow_previous_response_id)
+            .is_ok()
+    }
+
+    fn check_continuation(
+        &self,
+        curr_val: &Value,
+        host: Option<&str>,
+        target: Option<&str>,
+        allow_previous_response_id: bool,
+    ) -> Result<(), &'static str> {
+        if !curr_val.is_object() || !result_transcript_is_scoped(curr_val, host, target) {
+            return Err("context_digest_mismatch");
         }
         if curr_val
             .pointer("/request/previous_response_id")
             .is_some_and(|v| !v.is_null())
         {
-            return false;
+            return Err("context_digest_mismatch");
         }
         // [A2-H4 / R6-Pr-M21] Enforce exact effective endpoint-derived canonical model digest agreement!
         let curr_effective_model_sha384 =
@@ -5867,65 +6739,79 @@ impl TurnContinuityAnchor {
         ) {
             (Some(exp), Some(act)) => {
                 if !bool::from(act.ct_eq(&exp)) {
-                    return false;
+                    return Err("context_digest_mismatch");
                 }
             }
             (None, None) => {}
-            _ => return false,
+            _ => return Err("context_digest_mismatch"),
         }
         match curr_val.get("previous_response_id") {
             Some(Value::String(prev_rid)) => {
                 if !allow_previous_response_id {
-                    return false;
+                    return Err("assistant_turn_mismatch");
                 }
                 if prev_rid.is_empty() || prev_rid.len() > MAX_ANCHOR_RESPONSE_ID_BYTES {
-                    return false;
+                    return Err("assistant_turn_mismatch");
                 }
                 let Some(exp_rid_hash) = self.last_response_id_sha384 else {
-                    return false;
+                    return Err("assistant_turn_mismatch");
                 };
                 if !bool::from(hash_response_id_sha384(prev_rid).ct_eq(&exp_rid_hash)) {
-                    return false;
+                    return Err("assistant_turn_mismatch");
                 }
-                bool::from(
+                (bool::from(
                     compute_request_context_digest_sha384(curr_val)
                         .ct_eq(&self.context_digest_sha384),
                 ) && !delta_input_has_disallowed_roles(curr_val)
-                    && request_has_opaque_server_state_for_target(curr_val, target, true).is_none()
+                    && request_has_opaque_server_state_for_target(curr_val, target, true).is_none())
+                .then_some(())
+                .ok_or("context_digest_mismatch")
             }
             Some(Value::Null) | None => {
                 // [A2-H2] NEVER allow a non-`previous_response_id` full-transcript prefix check
                 // against a delta-only anchor!
                 if self.is_delta_anchor {
-                    return false;
+                    return Err("assistant_turn_mismatch");
                 }
                 if request_is_response_append(curr_val).is_some()
                     || request_has_opaque_server_state_for_target(curr_val, target, false).is_some()
                 {
-                    return false;
+                    return Err("assistant_turn_mismatch");
                 }
                 if !bool::from(
                     compute_request_context_digest_sha384(curr_val)
                         .ct_eq(&self.context_digest_sha384),
                 ) {
-                    return false;
+                    return Err("context_digest_mismatch");
                 }
                 let SingleTranscript::Found(cf, ca) = extract_single_transcript(curr_val) else {
-                    return false;
+                    return Err("prefix_hash_mismatch");
                 };
                 if self.transcript_field != Some(cf) {
-                    return false;
+                    return Err("prefix_hash_mismatch");
                 }
                 if self.item_count == 0 || ca.len() <= self.item_count {
-                    return false;
+                    return Err("prefix_hash_mismatch");
                 }
                 let actual_prefix_hash =
-                    compute_transcript_prefix_hash_sha384(&ca[..self.item_count]);
+                    compute_transcript_prefix_hash_sha384(&ca[..self.item_count], cf);
                 if !bool::from(actual_prefix_hash.ct_eq(&self.prefix_hash_sha384)) {
-                    return false;
+                    return Err("prefix_hash_mismatch");
+                }
+                if !self.anthropic_replay.matches(cf, &ca[self.item_count..]) {
+                    return Err("assistant_turn_mismatch");
                 }
                 let Some(actual) = inspect_new_request_items(&ca[self.item_count..], cf) else {
-                    return false;
+                    return Err(
+                        if ca[self.item_count..]
+                            .iter()
+                            .any(crate::policy::has_gemini_result)
+                        {
+                            "tool_calls_mismatch"
+                        } else {
+                            "assistant_turn_mismatch"
+                        },
+                    );
                 };
                 // [A2-M16] Verify Gemini `thoughtSignature` sequence digest & echoed thought text!
                 let actual_thought_sigs_hash =
@@ -5933,38 +6819,38 @@ impl TurnContinuityAnchor {
                 match (self.expected_thought_signatures_sha384, actual_thought_sigs_hash) {
                     (Some(exp_sig), Some(act_sig)) => {
                         if !bool::from(act_sig.ct_eq(&exp_sig)) {
-                            return false;
+                            return Err("thinking_mismatch");
                         }
                     }
                     (None, None) => {}
-                    _ => return false,
+                    _ => return Err("thinking_mismatch"),
                 }
                 if !actual.thought_text.trim().is_empty() {
                     let Some(exp_thought_hash) = self.expected_thought_text_sha384 else {
-                        return false;
+                        return Err("thinking_mismatch");
                     };
                     let Some(act_thought_hash) =
                         hash_thought_text_sha384(actual.thought_text.trim())
                     else {
-                        return false;
+                        return Err("thinking_mismatch");
                     };
                     if !bool::from(act_thought_hash.ct_eq(&exp_thought_hash)) {
-                        return false;
+                        return Err("thinking_mismatch");
                     }
                 }
                 // [R6-Pr-H9] Verify any echoed Anthropic `thinking` / `redacted_thinking` blocks
                 // against the compact SHA-384 digest committed from the previous response.
                 if !actual.anthropic_thinking_blocks.is_empty() {
                     let Some(exp_anthropic_hash) = self.expected_anthropic_thinking_sha384 else {
-                        return false;
+                        return Err("thinking_mismatch");
                     };
                     let Some(act_anthropic_hash) =
                         hash_anthropic_thinking_sha384(&actual.anthropic_thinking_blocks)
                     else {
-                        return false;
+                        return Err("thinking_mismatch");
                     };
                     if !bool::from(act_anthropic_hash.ct_eq(&exp_anthropic_hash)) {
-                        return false;
+                        return Err("thinking_mismatch");
                     }
                 }
                 // [R8-Pr-H4] Bind any echoed OpenAI Responses `reasoning` items during the
@@ -5976,37 +6862,47 @@ impl TurnContinuityAnchor {
                         &self.reasoning_digests_sha384,
                     )
                 {
-                    return false;
+                    return Err("thinking_mismatch");
                 }
                 if self.expected_assistant_empty {
                     if !actual.text.trim().is_empty() {
-                        return false;
+                        return Err("assistant_turn_mismatch");
                     }
                     if !self.expected_tool_calls.is_empty() {
                         return anchor_tool_calls_match(
                             &self.expected_tool_calls,
                             &actual.tool_calls,
-                        );
+                        )
+                        .then_some(())
+                        .ok_or("tool_calls_mismatch");
                     }
-                    return actual.has_assistant && actual.tool_calls.is_empty();
+                    return (actual.has_assistant && actual.tool_calls.is_empty())
+                        .then_some(())
+                        .ok_or("assistant_turn_mismatch");
                 }
                 let Some(exp_text_hash) = self.expected_assistant_text_sha384 else {
-                    return false;
+                    return Err("assistant_turn_mismatch");
                 };
                 if !actual.has_assistant
                     || !bool::from(
                         hash_assistant_text_sha384(actual.text.trim()).ct_eq(&exp_text_hash),
                     )
                 {
-                    return false;
+                    return Err("assistant_turn_mismatch");
                 }
                 if self.expected_tool_calls.is_empty() {
-                    actual.tool_calls.is_empty()
+                    actual
+                        .tool_calls
+                        .is_empty()
+                        .then_some(())
+                        .ok_or("tool_calls_mismatch")
                 } else {
                     anchor_tool_calls_match(&self.expected_tool_calls, &actual.tool_calls)
+                        .then_some(())
+                        .ok_or("tool_calls_mismatch")
                 }
             }
-            Some(_) => false,
+            Some(_) => Err("assistant_turn_mismatch"),
         }
     }
 }
@@ -6054,6 +6950,7 @@ fn extract_initial_user_prompt_text(req_val: &Value) -> Option<String> {
         SingleTranscript::Found(field, items) => {
             let allow_omitted_role_as_user =
                 matches!(field, "contents" | "request.contents");
+            let mut wrapper = None;
             for item in &items {
                 let role = item
                     .get("role")
@@ -6067,11 +6964,42 @@ fn extract_initial_user_prompt_text(req_val: &Value) -> Option<String> {
                     continue;
                 }
                 let txt = extract_item_text(item);
-                if !txt.is_empty() {
+                if !txt.trim().is_empty() {
+                    let only_text = item.get("content").is_some_and(|content| {
+                        content.is_string()
+                            || content.as_array().is_some_and(|a| {
+                                a.iter().all(|b| {
+                                    b.as_object().is_some_and(|m| {
+                                        m.keys().all(|k| matches!(k.as_str(), "type" | "text"))
+                                            && m.get("text").is_some_and(Value::is_string)
+                                            && matches!(
+                                                m.get("type").and_then(Value::as_str),
+                                                Some("input_text" | "text")
+                                            )
+                                    })
+                                })
+                            })
+                    });
+                    if wrapper.is_none()
+                        && field == "input"
+                        && role == Some("user")
+                        && only_text
+                        && txt
+                            .trim()
+                            .strip_prefix("<environment_context>")
+                            .and_then(|s| s.strip_suffix("</environment_context>"))
+                            .is_some_and(|s| {
+                                !s.contains("</environment_context>")
+                                    && !s.contains("<environment_context>")
+                            })
+                    {
+                        wrapper = Some(txt);
+                        continue;
+                    }
                     return Some(txt);
                 }
             }
-            None
+            wrapper
         }
         SingleTranscript::Ambiguous => None,
         // [R9-Pr-M11] Support legacy completions `/prompt` literal forms consistently with
@@ -9500,6 +10428,7 @@ struct LinkAnchorEntry {
     /// disconnect before Turn 1 can resume cleanly under `--enforce-unique-task-nullifier`.
     is_warmup_anchor: bool,
     warmup_disqualifies_pure_inference: bool,
+    tool_calls_seen: Option<bool>,
     warmup_any_tools_seen: bool,
     warmup_strict_body_zk: bool,
     warmup_commit_before_decrypt: bool,
@@ -9694,6 +10623,19 @@ impl LinkAnchorCache {
         key
     }
 
+    /// Return an unused handoff after an authenticated transient. Its original lifetime
+    /// and account binding still apply, and a newer owner always takes precedence.
+    fn restore_after_transient(&mut self, host: &str, task_id: &Option<String>, entry: LinkAnchorEntry) {
+        self.prune_expired();
+        let key = Self::make_key(host, task_id, entry.is_ws, &entry.target_path);
+        if entry.inserted_at.elapsed() <= MAX_LINK_ANCHOR_TTL && !self.entries.iter().any(|(k, current)|
+            k == &key || current.source_conn_id == entry.source_conn_id
+            || (task_id.is_some() && k.0 == key.0 && k.1 == key.1))
+        {
+            self.insert(host, task_id, entry);
+        }
+    }
+
     /// [R6-Pr-M11] Evicts `key` ONLY when the stored entry is owned by `owner_conn_id`, ensuring
     /// an error on an older session can NEVER evict a newer session's anchor published under the
     /// same key.
@@ -9802,6 +10744,7 @@ struct SessionSummaryAccumulator {
     final_output_sha384: String,
     merkle_leaves: Vec<[u8; 48]>,
     any_tools_seen: bool,
+    tool_calls_seen: Option<bool>,
     had_session_abort_or_error: bool,
     /// [R8-Pr-H3 / R8-NS-H1] Source `conn_id` of an inherited fast-body Codex WS warm-up whose
     /// `CloseAuditAck` MUST be verified by the Verifier before this session can sign
@@ -9863,6 +10806,7 @@ impl SessionSummaryAccumulator {
             final_output_sha384: empty_sha,
             merkle_leaves: Vec::new(),
             any_tools_seen: false,
+            tool_calls_seen: Some(false),
             had_session_abort_or_error: false,
             inherited_fast_body_source_conn_id: None,
         }
@@ -10154,6 +11098,11 @@ impl SessionSummaryAccumulator {
             final_output_sha384: std::mem::take(&mut self.final_output_sha384),
             merkle_leaves: std::mem::take(&mut self.merkle_leaves),
             any_tools_seen: self.any_tools_seen,
+            tool_calls_seen: merge_activity(
+                self.tool_calls_seen,
+                (self.turns_count > 0 && !self.had_session_abort_or_error && self.chain_verified)
+                    .then_some(false),
+            ),
             close_audit_z_disclosed,
             inherited_fast_body_source_conn_id: self.inherited_fast_body_source_conn_id,
         }
@@ -10190,6 +11139,7 @@ struct FinalizedSummaryState {
     final_output_sha384: String,
     merkle_leaves: Vec<[u8; 48]>,
     any_tools_seen: bool,
+    tool_calls_seen: Option<bool>,
     /// [R6-Pr-H6 / R6-N-H1] For fast-body sessions whose close-time `Z` was disclosed, stores
     /// `(ack_z_key, expected_fast_body_turns, expected_fast_body_records)` so `FinalizeSummary`
     /// only upgrades `anti_body_tamper_ok` to `true` after verifying the Relay's [`CloseAuditAck`].
@@ -10431,6 +11381,7 @@ struct ActiveTlsSession {
     fast_body_records_sent: u32,
     force_close_after_turn: bool,
     closed_for_turns: bool,
+    closed_after_transient: bool,
     z_disclosure_forbidden: bool,
 }
 
@@ -10487,10 +11438,22 @@ impl ActiveTlsSession {
         self.ws_state = None;
     }
 
+    fn close_after_transient(&mut self) {
+        self.closed_after_transient = !self.summary.had_session_abort_or_error;
+        self.summary.had_session_abort_or_error = true;
+        self.summary.tool_calls_seen = merge_activity(self.summary.tool_calls_seen, None);
+        self.close_for_turns();
+    }
+
+    fn evict_anchor_on_close(&self) -> bool {
+        self.summary.had_session_abort_or_error && !self.closed_after_transient
+    }
+
     /// Marks `summary.had_session_abort_or_error = true`, unreserves any anchor reserved by this
     /// session, and evicts all entries seeded by this session from `link_anchors` so an errored
     /// session can never seed a reconnect continuation.
     fn mark_error(&mut self, link_anchors: &mut LinkAnchorCache) {
+        self.closed_after_transient = false;
         self.summary.had_session_abort_or_error = true;
         let cid = self.summary.conn_id;
         link_anchors.unreserve(cid);
@@ -10516,6 +11479,119 @@ pub struct VerifierDaemonSummary {
     pub connections_opened: u64,
     pub rx_bytes: usize,
     pub tx_bytes: usize,
+}
+
+pub const UPSTREAM_RETRYABLE: &str = "UPSTREAM_RETRYABLE";
+const CBD_REJECTED: &str = "POLICY_REJECTED: cbd_response_policy_rejected";
+fn response_policy_error(cbd: bool, detail: impl FnOnce() -> String) -> String {
+    if cbd { CBD_REJECTED.into() } else { detail() }
+}
+
+fn ws_response_model_error(
+    conflict: Option<&str>,
+    tracker_model: Option<&str>,
+    policy_model: Option<&str>,
+    cbd: bool,
+) -> Option<String> {
+    if let Some(detail) = conflict {
+        return Some(response_policy_error(cbd, || {
+            format!("POLICY_REJECTED: {detail}")
+        }));
+    }
+    let (tracker, policy) = (tracker_model?, policy_model?);
+    (canonicalize_model_id(tracker).0 != canonicalize_model_id(policy).0).then(|| {
+        response_policy_error(cbd, || format!(
+            "POLICY_REJECTED: WS tracker model {tracker:?} disagrees with policy response model {policy:?}"
+        ))
+    })
+}
+
+const PRE_SEND: &str = "PRE_SEND_REJECTED ";
+pub const RUN_REMEDIATIONS: &[(&str, &str)] = &[
+    (
+        "model_not_allowed",
+        "select a model allowed by the verifier policy",
+    ),
+    (
+        "reasoning_effort_below_minimum",
+        "pass --reasoning-effort high or the configured minimum",
+    ),
+    (
+        "missing_commit_before_decrypt",
+        "pass --commit-before-decrypt",
+    ),
+    (
+        "trailing_model_prefill",
+        "remove uncommitted assistant or model prefills",
+    ),
+    (
+        "context_digest_mismatch",
+        "do not change system prompt, model, or tools mid-session (for Claude Code, ensure ENABLE_TOOL_SEARCH=false)",
+    ),
+    (
+        "prefix_hash_mismatch",
+        "resend the complete committed transcript prefix",
+    ),
+    (
+        "assistant_turn_mismatch",
+        "echo the preceding attested assistant content exactly",
+    ),
+    (
+        "tool_calls_mismatch",
+        "preserve the attested tool calls and return each result once",
+    ),
+    (
+        "thinking_mismatch",
+        "preserve the attested reasoning and signatures",
+    ),
+    (
+        "task_id_already_used",
+        "resume the original attested task transcript",
+    ),
+    (
+        "request_policy_rejected",
+        "check the verifier request policy and retry",
+    ),
+    (
+        "cbd_response_policy_rejected",
+        "retry with the configured model and reasoning policy",
+    ),
+    (
+        "upstream_retryable",
+        "retry the same request after a short delay",
+    ),
+    ("child_timeout", "increase --timeout or shorten the run"),
+    ("run_failed", "inspect the run diagnostics before retrying"),
+];
+
+fn rejection_message(class: &str, code: &str) -> String {
+    let hint = RUN_REMEDIATIONS
+        .iter()
+        .find(|(c, _)| *c == code)
+        .expect("static rejection code")
+        .1;
+    format!("{class}: {code}. {hint}")
+}
+
+fn pre_send_rejection(class: &str, code: &str) -> String {
+    format!("{PRE_SEND}{}", rejection_message(class, code))
+}
+
+fn request_rejection_code(error: &anyhow::Error) -> &'static str {
+    let msg = error.to_string();
+    for &(code, _) in RUN_REMEDIATIONS {
+        if msg
+            .strip_prefix("POLICY_REJECTED: ")
+            .is_some_and(|s| s.starts_with(code))
+        {
+            return code;
+        }
+    }
+    "request_policy_rejected"
+}
+
+fn retryable_final_status(status: Option<u16>, complete: bool) -> bool {
+    complete && matches!(status, Some(429 | 502 | 503 | 529))
 }
 
 fn ensure_policy_rejected_prefix(err: anyhow::Error) -> String {
@@ -10716,9 +11792,10 @@ async fn enforce_session_task_nullifier_async(
             session.registered_task_nullifier = Some((tid.to_string(), nullifier.to_string()));
             Ok(())
         }
-        Ok(false) => Err(format!(
-            "SYBIL_DUPLICATE: account nullifier already attested for task_id={tid:?}"
-        )),
+        Ok(false) => Err(
+            "SYBIL_DUPLICATE: task_id_already_used. Resume the original attested transcript"
+                .to_string(),
+        ),
         Err(e) => Err(format!("nullifier store error: {e:#}")),
     }
 }
@@ -11746,6 +12823,7 @@ async fn run_verifier_connection_with_timeouts(
                         fast_body_records_sent: 0,
                         force_close_after_turn: false,
                         closed_for_turns: false,
+                        closed_after_transient: false,
                         z_disclosure_forbidden: false,
                     },
                 );
@@ -11782,13 +12860,13 @@ async fn run_verifier_connection_with_timeouts(
                 max_turn_id = turn_id;
 
                 if let Some(ref tid) = task_id {
-                    if let Err(e) = validate_task_id(tid) {
+                    if validate_task_id(tid).is_err() {
                         consecutive_noop_msgs += 1;
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
-                                message: format!("invalid task_id: {e:#}"),
+                                message: "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. supply a valid task_id".into(),
                             },
                         )
                         .await?;
@@ -11805,9 +12883,7 @@ async fn run_verifier_connection_with_timeouts(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
-                                message: format!(
-                                    "POLICY_REJECTED: task_id={tid:?} is not in verifier allowed_task_ids"
-                                ),
+                                message: "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. choose a task from allowed_task_ids".to_owned(),
                             },
                         )
                         .await?;
@@ -11823,7 +12899,7 @@ async fn run_verifier_connection_with_timeouts(
                         &mut ctrl,
                         &ServerMsg::Error {
                             conn_id: Some(conn_id),
-                            message: "jwt_nullifier_spec provided without task_id".to_string(),
+                            message: "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. jwt_nullifier_spec provided without task_id".to_string(),
                         },
                     )
                     .await?;
@@ -11927,12 +13003,11 @@ async fn run_verifier_connection_with_timeouts(
                     && jwt_nullifier_spec.is_none()
                 {
                     consecutive_noop_msgs += 1;
-                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
                             conn_id: Some(conn_id),
-                            message: "chatgpt.com requires an in-ZK QS-2 JWT nullifier spec when task_id is set (chatgpt-account-id is spoofable and never trusted)".to_string(),
+                            message: "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. chatgpt.com requires an in-ZK QS-2 JWT nullifier spec when task_id is set (chatgpt-account-id is spoofable and never trusted)".to_string(),
                         },
                     )
                     .await?;
@@ -11948,13 +13023,12 @@ async fn run_verifier_connection_with_timeouts(
                     // `cloudcode-pa.googleapis.com`, `generativelanguage.googleapis.com`).
                     if is_non_chatgpt_known_llm_host(&session.host) {
                         consecutive_noop_msgs += 1;
-                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
                                 message: format!(
-                                    "POLICY_REJECTED: jwt_nullifier_spec is forbidden on host {} (only chatgpt.com uses QS-2 JWT nullifiers)",
+                                    "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. jwt_nullifier_spec is forbidden on host {} (only chatgpt.com uses QS-2 JWT nullifiers)",
                                     session.host
                                 ),
                             },
@@ -11971,13 +13045,12 @@ async fn run_verifier_connection_with_timeouts(
                         && spec.claim_key != JwtClaimKey::ChatgptUserId
                     {
                         consecutive_noop_msgs += 1;
-                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
                                 message: format!(
-                                    "chatgpt.com requires JwtClaimKey::ChatgptUserId (got {:?}); fallback to 'sub' is forbidden",
+                                    "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. chatgpt.com requires JwtClaimKey::ChatgptUserId (got {:?}); fallback to 'sub' is forbidden",
                                     spec.claim_key.name()
                                 ),
                             },
@@ -11988,14 +13061,13 @@ async fn run_verifier_connection_with_timeouts(
                         }
                         continue;
                     }
-                    if let Err(e) = validate_jwt_nullifier_spec(&layout, spec) {
+                    if validate_jwt_nullifier_spec(&layout, spec).is_err() {
                         consecutive_noop_msgs += 1;
-                        session.mark_error(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
-                                message: format!("JwtNullifierSpec validation failed: {e:#}"),
+                                message: pre_send_rejection("POLICY_REJECTED", "request_policy_rejected"),
                             },
                         )
                         .await?;
@@ -12006,12 +13078,11 @@ async fn run_verifier_connection_with_timeouts(
                     }
                     if layout.secret_block_indices().is_empty() {
                         consecutive_noop_msgs += 1;
-                        session.mark_error(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
-                                message: "JwtNullifierSpec requested but Record0Layout has no secret blocks".to_string(),
+                                message: "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. JwtNullifierSpec requested but Record0Layout has no secret blocks".to_string(),
                             },
                         )
                         .await?;
@@ -12042,10 +13113,7 @@ async fn run_verifier_connection_with_timeouts(
                     && task_id.as_deref() != Some(prev_tid.as_str())
                 {
                     consecutive_noop_msgs += 1;
-                    let msg = format!(
-                        "SYBIL_DUPLICATE: cannot drop or change task_id on active TLS session ({prev_tid:?} -> {task_id:?})"
-                    );
-                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                    let msg = pre_send_rejection("SYBIL_DUPLICATE", "task_id_already_used");
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
@@ -12062,14 +13130,11 @@ async fn run_verifier_connection_with_timeouts(
                 if let Some(ref bound) = session.bound_task_id {
                     if bound.is_none() && task_id.is_some() {
                         consecutive_noop_msgs += 1;
-                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
-                                message: format!(
-                                    "SYBIL_DUPLICATE: cannot attach task_id={task_id:?} to active TLS session started without task_id"
-                                ),
+                                message: pre_send_rejection("SYBIL_DUPLICATE", "task_id_already_used"),
                             },
                         )
                         .await?;
@@ -12081,10 +13146,7 @@ async fn run_verifier_connection_with_timeouts(
                     // [R2-M1] Unconditionally forbid changing or dropping bound `task_id` mid-session.
                     if bound != &task_id {
                         consecutive_noop_msgs += 1;
-                        let msg = format!(
-                            "SYBIL_DUPLICATE: cannot change bound task_id on active TLS session ({bound:?} -> {task_id:?})"
-                        );
-                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                        let msg = pre_send_rejection("SYBIL_DUPLICATE", "task_id_already_used");
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -12113,13 +13175,12 @@ async fn run_verifier_connection_with_timeouts(
                         .find(|h| is_chatgpt_forbidden_secondary_auth_header(h))
                     {
                         consecutive_noop_msgs += 1;
-                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
                                 message: format!(
-                                    "POLICY_REJECTED: chatgpt.com forbids secondary auth header {bad_hdr:?} when task_id is set"
+                                    "PRE_SEND_REJECTED POLICY_REJECTED: chatgpt.com forbids secondary auth header {bad_hdr:?} when task_id is set"
                                 ),
                             },
                         )
@@ -12132,15 +13193,11 @@ async fn run_verifier_connection_with_timeouts(
                     if is_primary && !is_canonical_chatgpt_codex_responses_target(&validated.target)
                     {
                         consecutive_noop_msgs += 1;
-                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
-                                message: format!(
-                                    "POLICY_REJECTED: chatgpt.com primary HTTP turn must target canonical /backend-api/codex/responses (got {:?})",
-                                    validated.target
-                                ),
+                                message: "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. use the canonical /backend-api/codex/responses route".to_owned(),
                             },
                         )
                         .await?;
@@ -12161,15 +13218,11 @@ async fn run_verifier_connection_with_timeouts(
                     && !is_eligible_generation
                 {
                     consecutive_noop_msgs += 1;
-                    session.mark_error(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
                             conn_id: Some(conn_id),
-                            message: format!(
-                                "POLICY_REJECTED: task-bound request to non-generation route {:?} on host {} is rejected under enforce_unique_task_nullifier",
-                                validated.target, session.host
-                            ),
+                            message: "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. use a primary generation route for task-bound inference".into(),
                         },
                     )
                     .await?;
@@ -12201,10 +13254,6 @@ async fn run_verifier_connection_with_timeouts(
                     continue;
                 }
 
-                if is_primary || task_id.is_some() {
-                    session.bound_task_id.get_or_insert_with(|| task_id.clone());
-                }
-
                 // [Audit1 HIGH-3 / Audit3 CRITICAL-1 / R2-M1] Verifier-enforced commit_before_decrypt
                 // policy on primary turns whenever task_id is set OR session holds a bound/registered task.
                 if config.require_commit_before_decrypt
@@ -12215,12 +13264,11 @@ async fn run_verifier_connection_with_timeouts(
                     && !commit_before_decrypt
                 {
                     consecutive_noop_msgs += 1;
-                    session.mark_error(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
                             conn_id: Some(conn_id),
-                            message: "POLICY_REJECTED: verifier requires commit_before_decrypt=true when task_id is set".to_string(),
+                            message: pre_send_rejection("POLICY_REJECTED", "missing_commit_before_decrypt"),
                         },
                     )
                     .await?;
@@ -12237,16 +13285,13 @@ async fn run_verifier_connection_with_timeouts(
                 let decoded_req_body = ZeroizingCow(
                     match decode_request_body_for_json(&body, req_body_encoding_str) {
                         Ok(b) => b,
-                        Err(e) => {
+                        Err(_) => {
                             consecutive_noop_msgs += 1;
-                            session.mark_error(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
                                     conn_id: Some(conn_id),
-                                    message: format!(
-                                        "request body Content-Encoding decode failed: {e:#}"
-                                    ),
+                                    message: "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. send a body matching its Content-Encoding".into(),
                                 },
                             )
                             .await?;
@@ -12274,12 +13319,11 @@ async fn run_verifier_connection_with_timeouts(
                             && (config.enforce_unique_task_nullifier || task_id.is_some())))
                 {
                     consecutive_noop_msgs += 1;
-                    session.mark_error(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
                             conn_id: Some(conn_id),
-                            message: "POLICY_REJECTED: daily-cloudcode-pa.googleapis.com request must not include x-goog-user-project header".to_string(),
+                            message: "PRE_SEND_REJECTED POLICY_REJECTED: daily-cloudcode-pa.googleapis.com request must not include x-goog-user-project header".to_string(),
                         },
                     )
                     .await?;
@@ -12291,15 +13335,11 @@ async fn run_verifier_connection_with_timeouts(
                 if is_load_code_assist {
                     if load_code_assist_target_has_disallowed_query(&validated.target) {
                         consecutive_noop_msgs += 1;
-                        session.mark_error(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
-                                message: format!(
-                                    "POLICY_REJECTED: :loadCodeAssist target contains disallowed query parameters: {:?}",
-                                    validated.target
-                                ),
+                                message: "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. remove disallowed query parameters on :loadCodeAssist".into(),
                             },
                         )
                         .await?;
@@ -12312,12 +13352,11 @@ async fn run_verifier_connection_with_timeouts(
                         Ok(false) => {}
                         Ok(true) => {
                             consecutive_noop_msgs += 1;
-                            session.mark_error(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
                                     conn_id: Some(conn_id),
-                                    message: "POLICY_REJECTED: :loadCodeAssist request must not include a caller-chosen project override".to_string(),
+                                    message: "PRE_SEND_REJECTED POLICY_REJECTED: :loadCodeAssist request must not include a caller-chosen project override".to_string(),
                                 },
                             )
                             .await?;
@@ -12326,14 +13365,13 @@ async fn run_verifier_connection_with_timeouts(
                             }
                             continue;
                         }
-                        Err(e) => {
+                        Err(_) => {
                             consecutive_noop_msgs += 1;
-                            session.mark_error(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
                                     conn_id: Some(conn_id),
-                                    message: format!("POLICY_REJECTED: invalid :loadCodeAssist request body: {e:#}"),
+                                    message: "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. provide valid :loadCodeAssist JSON".into(),
                                 },
                             )
                             .await?;
@@ -12388,41 +13426,35 @@ async fn run_verifier_connection_with_timeouts(
                     matched_reconnect_entry
                         .as_ref()
                         .and_then(|entry| entry.account_nullifier_sha384.clone());
-                if session.summary.turns_count == 0 && !is_reconnect_continuation {
-                    session.summary.is_reconnect_continuation = false;
-                }
                 let is_first_primary_turn =
                     session.summary.turns_count == 0 && !is_reconnect_continuation;
 
+                let replay_anchor = matched_reconnect_entry.as_ref().map(|entry| &entry.anchor).or(session.continuity_anchor.as_ref());
+                let attested_pause = replay_anchor.is_some_and(|a| a.anthropic_replay.paused && parsed_req_val.as_ref().is_ok_and(|v|
+                    anthropic_message_transcript(v, Some(&session.host), Some(&validated.target)) &&
+                    a.verify_continuation_with_endpoint(v, Some(&session.host), Some(&validated.target), false)));
                 // Live endpoint-aware ModelPolicy request check BEFORE prove_record0 / BodyRecords AND BEFORE NullifierStore!
                 let req_policy_info: Option<ExtractedRequestPolicyInfo> = if is_primary
                     && let Some(ref mp) = config.model_policy
                     && mp.is_active()
                 {
-                    match mp.validate_request_for_endpoint_with_turn_opts(
+                    match parsed_req_val.as_ref().map_err(|_| anyhow!("invalid request JSON")).and_then(|val| mp.validate_request_json_with_replay(
                         Some(&session.host),
                         Some(&validated.target),
-                        &decoded_req_body,
+                        val,
                         is_first_primary_turn,
                         false,
                         false,
-                    ) {
+                        attested_pause,
+                    )) {
                         Ok(info) => Some(info),
                         Err(e) => {
                             consecutive_noop_msgs += 1;
-                            if is_reconnect_continuation {
-                                // [R8-Pr-M4] Pre-auth policy rejection MUST invalidate ONLY the
-                                // candidate connection and release any reservation — NEVER evict
-                                // the predecessor's anchor before account identity verification!
-                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
-                            } else {
-                                session.mark_error(&mut link_last_primary_anchor);
-                            }
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
                                     conn_id: Some(conn_id),
-                                    message: ensure_policy_rejected_prefix(e),
+                                    message: pre_send_rejection("POLICY_REJECTED", request_rejection_code(&e)),
                                 },
                             )
                             .await?;
@@ -12445,13 +13477,14 @@ async fn run_verifier_connection_with_timeouts(
                 // `allow_output_forcing == true`.
                 let turn_anti_forcing_ok = if is_primary {
                     parsed_req_val.as_ref().is_ok_and(|val| {
-                        validate_request_anti_forcing_with_options(
+                        crate::policy::validate_anti_forcing_with_replay(
                             &session.host,
                             &validated.target,
                             val,
                             is_first_primary_turn,
                             false,
                             false,
+                            attested_pause,
                         )
                         .is_ok()
                     })
@@ -12467,7 +13500,7 @@ async fn run_verifier_connection_with_timeouts(
                 // is inactive!
                 if is_primary
                     && is_first_primary_turn
-                    && (task_id.is_some()
+                    && (is_eligible_generation || task_id.is_some()
                         || config.enforce_unique_task_nullifier
                         || config.model_policy.as_ref().is_some_and(|m| m.is_active()))
                 {
@@ -12482,14 +13515,15 @@ async fn run_verifier_connection_with_timeouts(
                                 )
                             {
                                 consecutive_noop_msgs += 1;
-                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
                                 send_ctrl(
                                     &mut ctrl,
                                     &ServerMsg::Error {
                                         conn_id: Some(conn_id),
-                                        message: format!(
-                                            "POLICY_REJECTED: Turn 1 primary inference request must not reference opaque server-side state ({field})"
-                                        ),
+                                        message: if field.ends_with("/functionResponse") || field.ends_with("/server_tool_result") {
+                                            pre_send_rejection("POLICY_REJECTED", "tool_calls_mismatch")
+                                        } else { format!(
+                                            "PRE_SEND_REJECTED POLICY_REJECTED: Turn 1 primary inference request must not reference opaque server-side state ({field})"
+                                        ) },
                                     },
                                 )
                                 .await?;
@@ -12499,16 +13533,13 @@ async fn run_verifier_connection_with_timeouts(
                                 continue;
                             }
                         }
-                        Err(e) => {
+                        Err(_) => {
                             consecutive_noop_msgs += 1;
-                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
                                     conn_id: Some(conn_id),
-                                    message: format!(
-                                        "POLICY_REJECTED: invalid or duplicate-key JSON in primary request body: {e:#}"
-                                    ),
+                                    message: "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. send a valid primary JSON object with unique keys".into(),
                                 },
                             )
                             .await?;
@@ -12550,6 +13581,31 @@ async fn run_verifier_connection_with_timeouts(
                     })
                 };
 
+                // A valid response can finish at TLS close_notify, which clears the session
+                // anchor. Keep the verified same-connection calls through response processing.
+                let pending_on_connection = session.continuity_anchor.as_ref()
+                    .filter(|_| turn_chain_ok && !is_first_primary_turn && !is_reconnect_continuation)
+                    .map(|anchor| anchor.anthropic_replay.pending_server_calls.clone())
+                    .unwrap_or_default();
+                let needs_result_binding = parsed_req_val.as_ref().is_ok_and(has_bound_tool_results);
+                let needs_replay = replay_anchor.is_some_and(|a| a.anthropic_replay.digest.is_some());
+                let needs_pause_binding = replay_anchor.is_some_and(|a| a.anthropic_replay.paused);
+                if is_primary && (needs_result_binding || needs_replay)
+                    && (is_first_primary_turn || !turn_chain_ok || !session.summary.chain_verified
+                        || (needs_pause_binding && !attested_pause)) {
+                    consecutive_noop_msgs += 1;
+                    let code = replay_anchor.zip(parsed_req_val.as_ref().ok())
+                        .and_then(|(anchor, req)| anchor.check_continuation(
+                            req, Some(&session.host), Some(&validated.target), false).err())
+                        .unwrap_or(if needs_pause_binding { "assistant_turn_mismatch" } else { "tool_calls_mismatch" });
+                    send_ctrl(&mut ctrl, &ServerMsg::Error {
+                        conn_id: Some(conn_id),
+                        message: pre_send_rejection("POLICY_REJECTED", code),
+                    }).await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS { break; }
+                    continue;
+                }
+
                 // Early anti-Sybil check on already-registered keep-alive HTTP sessions:
                 // reject task_id swaps or prompt-reset / non-extending transcripts BEFORE burning ZK or RTT!
                 if config.enforce_unique_task_nullifier
@@ -12559,10 +13615,7 @@ async fn run_verifier_connection_with_timeouts(
                 {
                     if prev_tid != tid {
                         consecutive_noop_msgs += 1;
-                        let msg = format!(
-                            "SYBIL_DUPLICATE: cannot change task_id on active TLS session ({prev_tid:?} -> {tid:?})"
-                        );
-                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                        let msg = pre_send_rejection("SYBIL_DUPLICATE", "task_id_already_used");
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
@@ -12580,18 +13633,13 @@ async fn run_verifier_connection_with_timeouts(
                     // preserving HTTP's `allow_previous_response_id = false` restriction and rejecting
                     // opaque server-managed context such as Anthropic `container` / `thread_id`) BEFORE
                     // forwarding, even when retained raw bodies are present!
-                    let anchor_ok = !session.continuity_anchor_unavailable
-                        && parsed_req_val.as_ref().is_ok_and(|val| {
-                            session.continuity_anchor.as_ref().is_some_and(|a| {
-                                a.verify_continuation_with_endpoint(
-                                    val,
-                                    Some(&session.host),
-                                    Some(&validated.target),
-                                    false,
-                                )
-                            })
-                        });
-                    let extends_prev = if !anchor_ok {
+                    let anchor_check = (|| {
+                        if session.continuity_anchor_unavailable { return Err("assistant_turn_mismatch"); }
+                        let req = parsed_req_val.as_ref().map_err(|_| "prefix_hash_mismatch")?;
+                        session.continuity_anchor.as_ref().ok_or("assistant_turn_mismatch")?
+                            .check_continuation(req, Some(&session.host), Some(&validated.target),false)
+                    })();
+                    let extends_prev = if anchor_check.is_err() {
                         false
                     } else if config.zero_retention
                         || session.last_primary_request_body.is_none()
@@ -12616,17 +13664,17 @@ async fn run_verifier_connection_with_timeouts(
                                     Some(&session.host),
                                     session.last_primary_target.as_deref(),
                                     Some(&validated.target),
+                                    session.continuity_anchor.as_ref().map(|a| &a.anthropic_replay),
                                 )
                             })
                     };
                     if !extends_prev {
                         consecutive_noop_msgs += 1;
-                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
-                                message: "SYBIL_DUPLICATE: primary request on keep-alive connection does not monotonically extend previous turn transcript".to_string(),
+                                message: pre_send_rejection("SYBIL_DUPLICATE", anchor_check.err().unwrap_or("assistant_turn_mismatch")),
                             },
                         )
                         .await?;
@@ -12648,14 +13696,11 @@ async fn run_verifier_connection_with_timeouts(
                     && link_registered_task_ids.len() >= max_new_tasks_per_link
                 {
                     consecutive_noop_msgs += 1;
-                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::Error {
                             conn_id: Some(conn_id),
-                            message: format!(
-                                "nullifier store error: per-link new task registration cap reached ({max_new_tasks_per_link})"
-                            ),
+                            message: "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. per-link new task registration cap reached".into(),
                         },
                     )
                     .await?;
@@ -12679,12 +13724,11 @@ async fn run_verifier_connection_with_timeouts(
                 {
                     let Some(sess_proj) = session.google_project_id.as_deref() else {
                         consecutive_noop_msgs += 1;
-                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
-                                message: "missing verified Google :loadCodeAssist cloudaicompanionProject before primary inference with task_id".to_string(),
+                                message: "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. missing verified Google :loadCodeAssist cloudaicompanionProject before primary inference with task_id".to_string(),
                             },
                         )
                         .await?;
@@ -12698,12 +13742,11 @@ async fn run_verifier_connection_with_timeouts(
                         && !config.allow_shared_google_consumer_project
                     {
                         consecutive_noop_msgs += 1;
-                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
-                                message: "SYBIL_DUPLICATE: shared Google consumer project \"aicode-consumers\" cannot enforce unique per-user task nullifiers".to_string(),
+                                message: "PRE_SEND_REJECTED SYBIL_DUPLICATE: shared Google consumer project \"aicode-consumers\" cannot enforce unique per-user task nullifiers".to_string(),
                             },
                         )
                         .await?;
@@ -12715,12 +13758,11 @@ async fn run_verifier_connection_with_timeouts(
                     let Some(req_proj) = extract_google_project_from_request(&decoded_req_body)
                     else {
                         consecutive_noop_msgs += 1;
-                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
-                                message: "Google Cloud Code primary inference request missing canonical 'project' field".to_string(),
+                                message: "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. Google Cloud Code primary inference request missing canonical 'project' field".to_string(),
                             },
                         )
                         .await?;
@@ -12731,12 +13773,11 @@ async fn run_verifier_connection_with_timeouts(
                     };
                     if sess_proj != req_proj {
                         consecutive_noop_msgs += 1;
-                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
-                                message: "Google project mismatch between verified :loadCodeAssist project and request project".to_string(),
+                                message: "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. Google project mismatch between verified :loadCodeAssist project and request project".to_string(),
                             },
                         )
                         .await?;
@@ -12763,12 +13804,11 @@ async fn run_verifier_connection_with_timeouts(
                         };
                         if cross_account {
                             consecutive_noop_msgs += 1;
-                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
                                     conn_id: Some(conn_id),
-                                    message: "SYBIL_DUPLICATE: cross-account reconnect continuation rejected"
+                                    message: "PRE_SEND_REJECTED SYBIL_DUPLICATE: cross-account reconnect continuation rejected"
                                         .to_string(),
                                 },
                             )
@@ -12793,12 +13833,15 @@ async fn run_verifier_connection_with_timeouts(
                         .await
                         {
                             consecutive_noop_msgs += 1;
-                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
                                 &ServerMsg::Error {
                                     conn_id: Some(conn_id),
-                                    message: err_msg,
+                                    message: if err_msg.starts_with("SYBIL_DUPLICATE:") {
+                                        pre_send_rejection("SYBIL_DUPLICATE", "task_id_already_used")
+                                    } else {
+                                        "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. check nullifier store capacity".into()
+                                    },
                                 },
                             )
                             .await?;
@@ -12948,28 +13991,12 @@ async fn run_verifier_connection_with_timeouts(
                         .saturating_add(self_extra);
                     if projected_retained > MAX_LINK_RETAINED_BODY_BYTES {
                         consecutive_noop_msgs += 1;
-                        if let Some(session) = sessions.get_mut(&conn_id) {
-                            if is_reconnect_continuation && !needs_deferred_account_check {
-                                if let (Some(key), Some(entry)) = (
-                                    matched_reconnect_key.as_ref(),
-                                    matched_reconnect_entry.as_ref(),
-                                ) {
-                                    link_last_primary_anchor.evict_key(key, entry.source_conn_id);
-                                }
-                                if let Some(ref entry) = matched_reconnect_entry {
-                                    link_last_primary_anchor.evict_source_conn(entry.source_conn_id);
-                                }
-                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
-                            } else {
-                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
-                            }
-                        }
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
                                 message: format!(
-                                    "per-link retained request body cap exceeded ({other_retained} + {} + {self_extra} > {MAX_LINK_RETAINED_BODY_BYTES} bytes)",
+                                    "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. per-link retained request body cap exceeded ({other_retained} + {} + {self_extra} > {MAX_LINK_RETAINED_BODY_BYTES} bytes)",
                                     body.len()
                                 ),
                             },
@@ -13073,6 +14100,10 @@ async fn run_verifier_connection_with_timeouts(
                     }
                     session.last_request_body = Some(body.to_vec());
                 }
+                if is_primary || task_id.is_some() {
+                    session.bound_task_id.get_or_insert_with(|| task_id.clone());
+                }
+
                 session.client_seq = after_rec0_seq;
 
                 // [Audit1 CRITICAL-3 / Audit2 #2] Forbid Z disclosure BEFORE handing out any
@@ -13546,12 +14577,7 @@ async fn run_verifier_connection_with_timeouts(
                                     let was_headers_complete = tracker.headers_complete();
                                     if let Err(e) = tracker.feed(&pt) {
                                         session.close_for_turns();
-                                        turn_error = Some(if commit_before_decrypt {
-                                            "HTTP response framing error (details withheld under commit_before_decrypt)"
-                                                .into()
-                                        } else {
-                                            format!("HTTP response framing error: {e:#}")
-                                        });
+                                        turn_error = Some(response_policy_error(commit_before_decrypt, || format!("HTTP response framing error: {e:#}")));
                                         break;
                                     }
 
@@ -13966,6 +14992,17 @@ async fn run_verifier_connection_with_timeouts(
                     continue;
                 }
 
+                if retryable_final_status(tracker.status_code(), tracker.is_complete()) {
+                    // No generation or nullifier consumption at a final non-2xx status.
+                    // A pre-authenticated handoff may have consumed its source before Record 0.
+                    if let Some(entry) = consumed_reconnect_entry.take() {
+                        link_last_primary_anchor.restore_after_transient(&session.host, &task_id, entry);
+                    }
+                    session.close_after_transient();
+                    send_ctrl(&mut ctrl, &ServerMsg::Error { conn_id: Some(conn_id), message: UPSTREAM_RETRYABLE.into() }).await?;
+                    continue;
+                }
+
                 // 4. Parse response, compute Anti-Sybil nullifier & enforce NullifierStore
                 //    BEFORE releasing buffered plaintext (in commit_before_decrypt mode) or signing!
                 let mut parsed_resp = match tracker.parsed_summary() {
@@ -13976,12 +15013,7 @@ async fn run_verifier_connection_with_timeouts(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
-                                message: if commit_before_decrypt {
-                                    "response summary error (details withheld under commit_before_decrypt)"
-                                        .into()
-                                } else {
-                                    format!("response summary error: {e:#}")
-                                },
+                                message: response_policy_error(commit_before_decrypt, || format!("response summary error: {e:#}")),
                             },
                         )
                         .await?;
@@ -14266,13 +15298,8 @@ async fn run_verifier_connection_with_timeouts(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
-                                message: if commit_before_decrypt {
-                                    "POLICY_REJECTED: upstream response failed model/reasoning policy validation"
-                                        .into()
-                                } else {
-                                    "POLICY_REJECTED: upstream HTTP response reported conflicting model identifiers"
-                                        .into()
-                                },
+                                message: response_policy_error(commit_before_decrypt, || "POLICY_REJECTED: upstream HTTP response reported conflicting model identifiers"
+                                        .into()),
                             },
                         )
                         .await?;
@@ -14294,12 +15321,7 @@ async fn run_verifier_connection_with_timeouts(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
-                                message: if commit_before_decrypt {
-                                    "POLICY_REJECTED: upstream response failed model/reasoning policy validation"
-                                        .into()
-                                } else {
-                                    ensure_policy_rejected_prefix(e)
-                                },
+                                message: response_policy_error(commit_before_decrypt, || ensure_policy_rejected_prefix(e)),
                             },
                         )
                         .await?;
@@ -14327,11 +15349,20 @@ async fn run_verifier_connection_with_timeouts(
                         .as_ref()
                         .is_some_and(|e| e.anchor.is_delta_anchor);
                 let new_primary_anchor: Option<TurnContinuityAnchor> =
-                    if is_eligible_generation
+                    if is_eligible_generation && resp_is_2xx && raw_response_valid
                         && !(session.registered_task_nullifier.is_some() && task_id.is_none())
                     {
                         let anchor = parsed_req_val.as_ref().ok().and_then(|val| {
-                            TurnContinuityAnchor::from_turn_with_opts(
+                            let inherited = if turn_chain_ok && session.summary.chain_verified
+                                && anthropic_message_transcript(val, Some(&session.host), Some(&validated.target))
+                            {
+                                consumed_reconnect_entry.as_ref().map_or(pending_on_connection.as_slice(), |entry| {
+                                    entry.anchor.anthropic_replay.pending_server_calls.as_slice()
+                                })
+                            } else {
+                                &[]
+                            };
+                            let anchor = TurnContinuityAnchor::from_turn_with_opts(
                                 val,
                                 Some(&session.host),
                                 Some(&validated.target),
@@ -14341,8 +15372,20 @@ async fn run_verifier_connection_with_timeouts(
                                 ResponseIdSource::ExtractFromBody,
                                 prev_was_delta,
                                 false,
-                                config.zero_retention,
-                            )
+                                inherited,
+                            )?;
+                            if parsed_resp_body.as_slice() != receipt_resp_body.as_slice() {
+                                if anthropic_message_transcript(val, Some(&session.host), Some(&validated.target))
+                                    && AnthropicReplay::from_response(&parsed_resp_body, http_resp_framing, inherited).as_ref() != Some(&anchor.anthropic_replay) {
+                                    return None;
+                                }
+                                if crate::policy::single_gemini_transcript(val) && !extract_tool_calls_from_response_with_framing(
+                                    &parsed_resp_body, http_resp_framing).iter().map(AnchorToolCall::from_canonical)
+                                    .eq(anchor.expected_tool_calls.iter().cloned()) {
+                                    return None;
+                                }
+                            }
+                            Some(anchor)
                         });
                         let req_entered_delta = parsed_req_val.as_ref().is_ok_and(|val| {
                             request_is_response_append(val).is_some()
@@ -14487,6 +15530,13 @@ async fn run_verifier_connection_with_timeouts(
                 // (excluding non-generation endpoints such as `/v1/embeddings`, `:loadCodeAssist`,
                 // and `/count_tokens`).
                 if is_eligible_generation {
+                    if let Some(entry) = &consumed_reconnect_entry {
+                        session.summary.tool_calls_seen = merge_activity(session.summary.tool_calls_seen,entry.tool_calls_seen);
+                        session.summary.any_tools_seen |= entry.tool_calls_seen == Some(true);
+                    }
+                    let activity = observed_tool_activity(parsed_req_val.as_ref().ok(), &parsed_resp_body, http_resp_framing, resp_is_2xx && raw_response_valid);
+                    session.summary.tool_calls_seen = merge_activity(session.summary.tool_calls_seen, activity);
+                    session.summary.any_tools_seen |= activity == Some(true);
                     if let Err(e) = session.summary.record_primary_turn(
                         &facts,
                         parsed_req_val.as_ref().ok(),
@@ -14536,6 +15586,7 @@ async fn run_verifier_connection_with_timeouts(
                                 reserved_by: None,
                                 is_warmup_anchor: false,
                                 warmup_disqualifies_pure_inference: false,
+                                tool_calls_seen: session.summary.tool_calls_seen,
                                 warmup_any_tools_seen: false,
                                 warmup_strict_body_zk: true,
                                 warmup_commit_before_decrypt: true,
@@ -14651,7 +15702,7 @@ async fn run_verifier_connection_with_timeouts(
                         &mut ctrl,
                         &ServerMsg::Error {
                             conn_id: Some(conn_id),
-                            message: "jwt_nullifier_spec provided without task_id".to_string(),
+                            message: "PRE_SEND_REJECTED POLICY_REJECTED: request_policy_rejected. jwt_nullifier_spec provided without task_id".to_string(),
                         },
                     )
                     .await?;
@@ -15484,9 +16535,7 @@ async fn run_verifier_connection_with_timeouts(
                                     &mut ctrl,
                                     &ServerMsg::Error {
                                         conn_id: Some(conn_id),
-                                        message: format!(
-                                            "SYBIL_DUPLICATE: account nullifier already attested for task_id={tid:?}"
-                                        ),
+                                        message: "SYBIL_DUPLICATE: task_id_already_used. Resume the original attested transcript".to_string(),
                                     },
                                 )
                                 .await?;
@@ -15777,7 +16826,7 @@ async fn run_verifier_connection_with_timeouts(
                         &mut ctrl,
                         &ServerMsg::Error {
                             conn_id: Some(conn_id),
-                            message: "POLICY_REJECTED: verifier requires commit_before_decrypt=true when task_id is set".to_string(),
+                            message: rejection_message("POLICY_REJECTED","missing_commit_before_decrypt"),
                         },
                     )
                     .await?;
@@ -16102,7 +17151,7 @@ async fn run_verifier_connection_with_timeouts(
                                 &mut ctrl,
                                 &ServerMsg::Error {
                                     conn_id: Some(conn_id),
-                                    message: ensure_policy_rejected_prefix(e),
+                                    message: rejection_message("POLICY_REJECTED", request_rejection_code(&e)),
                                 },
                             )
                             .await?;
@@ -16398,6 +17447,7 @@ async fn run_verifier_connection_with_timeouts(
                                             Some(&session.host),
                                             session.last_primary_target.as_deref(),
                                             Some(&ws_target),
+                                            session.continuity_anchor.as_ref().map(|a| &a.anthropic_replay),
                                         )
                                 }
                                 Some(_) => false,
@@ -16405,13 +17455,14 @@ async fn run_verifier_connection_with_timeouts(
                         })()
                     };
                     if !continuity_ok {
+                        let message = rejection_message("SYBIL_DUPLICATE", parsed_ws_req_val.as_ref().ok().and_then(|v| session.continuity_anchor.as_ref()?.check_continuation(v, Some(&session.host), Some(&ws_target), true).err()).unwrap_or("assistant_turn_mismatch"));
                         consecutive_noop_msgs += 1;
                         session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
-                                message: "SYBIL_DUPLICATE: WebSocket turn does not monotonically extend previous turn transcript or match previous_response_id".to_string(),
+                                message,
                             },
                         )
                         .await?;
@@ -16673,6 +17724,10 @@ async fn run_verifier_connection_with_timeouts(
                     .expect("active WS session validated above");
                 if session.summary.turns_count == 0 {
                     session.summary.is_reconnect_continuation = is_reconnect_continuation;
+                    if let Some(entry) = &effective_ws_reconnect_entry {
+                        session.summary.tool_calls_seen = merge_activity(session.summary.tool_calls_seen,entry.tool_calls_seen);
+                        session.summary.any_tools_seen |= entry.tool_calls_seen == Some(true);
+                    }
                     if let Some(ref matched_entry) = effective_ws_reconnect_entry
                         && matched_entry.is_warmup_anchor
                     {
@@ -17026,12 +18081,7 @@ async fn run_verifier_connection_with_timeouts(
                                         Ok(m) => m,
                                         Err(e) => {
                                             session.close_for_turns();
-                                            turn_error = Some(if commit_before_decrypt {
-                                                "server WebSocket frame decode error (details withheld under commit_before_decrypt)"
-                                                    .into()
-                                            } else {
-                                                format!("server WebSocket frame decode error: {e:#}")
-                                            });
+                                            turn_error = Some(response_policy_error(commit_before_decrypt, || format!("server WebSocket frame decode error: {e:#}")));
                                             break;
                                         }
                                     };
@@ -17040,10 +18090,7 @@ async fn run_verifier_connection_with_timeouts(
                                     for ws_msg in ws_msgs {
                                         if saw_close_in_batch {
                                             session.close_for_turns();
-                                            turn_error = Some(
-                                                "unexpected WebSocket frame after peer Close frame in active Codex turn"
-                                                    .into(),
-                                            );
+                                            turn_error = Some(response_policy_error(commit_before_decrypt, || "unexpected WebSocket frame after peer Close frame in active Codex turn".into()));
                                             break;
                                         }
                                         match ws_msg {
@@ -17051,20 +18098,12 @@ async fn run_verifier_connection_with_timeouts(
                                                 // [Audit3 HIGH-5] Reject unattested trailing Text frames after terminal event!
                                                 if tracker.is_complete() {
                                                     session.close_for_turns();
-                                                    turn_error = Some(
-                                                        "unexpected trailing WebSocket Text frame after Codex turn completed"
-                                                            .into(),
-                                                    );
+                                                    turn_error = Some(response_policy_error(commit_before_decrypt, || "unexpected trailing WebSocket Text frame after Codex turn completed".into()));
                                                     break;
                                                 }
                                                 if let Err(e) = tracker.feed_server_text(&ev) {
                                                     session.close_for_turns();
-                                                    turn_error = Some(if commit_before_decrypt {
-                                                        "Codex WS server event error (details withheld under commit_before_decrypt)"
-                                                            .into()
-                                                    } else {
-                                                        format!("Codex WS server event error: {e:#}")
-                                                    });
+                                                    turn_error = Some(response_policy_error(commit_before_decrypt, || format!("Codex WS server event error: {e:#}")));
                                                     break;
                                                 }
                                             }
@@ -17074,10 +18113,7 @@ async fn run_verifier_connection_with_timeouts(
                                                 // bytes absent from the signed receipt are NEVER
                                                 // released to the local client!
                                                 session.close_for_turns();
-                                                turn_error = Some(
-                                                    "POLICY_REJECTED: unexpected WebSocket Binary frame during active text-only Codex turn"
-                                                        .into(),
-                                                );
+                                                turn_error = Some(response_policy_error(commit_before_decrypt, || "POLICY_REJECTED: unexpected WebSocket Binary frame during active text-only Codex turn".into()));
                                                 break;
                                             }
                                             WsMessage::Close(_, _) => {
@@ -17106,18 +18142,12 @@ async fn run_verifier_connection_with_timeouts(
                                             .has_buffered_incomplete()
                                     {
                                         session.close_for_turns();
-                                        turn_error = Some(
-                                            "unexpected trailing incomplete WebSocket frame buffered after Codex turn completed"
-                                                .into(),
-                                        );
+                                        turn_error = Some(response_policy_error(commit_before_decrypt, || "unexpected trailing incomplete WebSocket frame buffered after Codex turn completed".into()));
                                         break;
                                     }
                                     if upstream_closed && !is_complete {
                                         session.close_for_turns();
-                                        turn_error = Some(
-                                            "upstream sent WebSocket Close before Codex turn reached terminal event"
-                                                .into(),
-                                        );
+                                        turn_error = Some(response_policy_error(commit_before_decrypt, || "upstream sent WebSocket Close before Codex turn reached terminal event".into()));
                                         break;
                                     }
 
@@ -17615,45 +18645,14 @@ async fn run_verifier_connection_with_timeouts(
                 // [R6-H-M10] Reject conflicting models detected by `CodexWsTurnTracker` or
                 // canonical disagreement between tracker model and policy-extracted response model
                 // BEFORE signing the WS receipt or releasing CBD plaintext!
-                if let Some(conflict_msg) = tracker.model_conflict() {
-                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
-                    send_ctrl(
-                        &mut ctrl,
-                        &ServerMsg::Error {
-                            conn_id: Some(conn_id),
-                            message: if commit_before_decrypt {
-                                "POLICY_REJECTED: upstream WebSocket response reported conflicting models"
-                                    .into()
-                            } else {
-                                format!("POLICY_REJECTED: {conflict_msg}")
-                            },
-                        },
-                    )
-                    .await?;
-                    continue;
-                }
-                if let (Some(tm), Some(pm)) = (
+                if let Some(message) = ws_response_model_error(
+                    tracker.model_conflict(),
                     tracker.response_model(),
                     resp_policy_info.raw_model.as_deref(),
-                ) && canonicalize_model_id(tm).0 != canonicalize_model_id(pm).0
-                {
+                    commit_before_decrypt,
+                ) {
                     session.close_for_error_and_evict(&mut link_last_primary_anchor);
-                    send_ctrl(
-                        &mut ctrl,
-                        &ServerMsg::Error {
-                            conn_id: Some(conn_id),
-                            message: if commit_before_decrypt {
-                                "POLICY_REJECTED: upstream WebSocket response model mismatch"
-                                    .into()
-                            } else {
-                                format!(
-                                    "POLICY_REJECTED: WS tracker model {:?} disagrees with policy response model {:?}",
-                                    tm, pm
-                                )
-                            },
-                        },
-                    )
-                    .await?;
+                    send_ctrl(&mut ctrl, &ServerMsg::Error { conn_id: Some(conn_id), message }).await?;
                     continue;
                 }
 
@@ -17678,12 +18677,7 @@ async fn run_verifier_connection_with_timeouts(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
-                                message: if commit_before_decrypt {
-                                    "POLICY_REJECTED: upstream response failed model/reasoning policy validation"
-                                        .into()
-                                } else {
-                                    ensure_policy_rejected_prefix(e)
-                                },
+                                message: response_policy_error(commit_before_decrypt, || ensure_policy_rejected_prefix(e)),
                             },
                         )
                         .await?;
@@ -17735,7 +18729,7 @@ async fn run_verifier_connection_with_timeouts(
                         ResponseIdSource::Authoritative(ws_response_id.clone()),
                         prev_was_delta,
                         prev_was_empty_warmup,
-                        config.zero_retention,
+                        &[],
                     )
                 });
                 let req_entered_delta = parsed_ws_req_val.as_ref().is_ok_and(|val| {
@@ -17883,6 +18877,9 @@ async fn run_verifier_connection_with_timeouts(
                 // warm-up anchor so disconnecting before Turn 1 can resume cleanly under
                 // `--enforce-unique-task-nullifier`!
                 if is_eligible_ws_generation {
+                    let activity = observed_tool_activity(parsed_ws_req_val.as_ref().ok(), &resp_body, ResponseBodyFraming::Auto, (200..300).contains(&facts.response_status_code) && raw_response_valid);
+                    session.summary.tool_calls_seen = merge_activity(session.summary.tool_calls_seen, activity);
+                    session.summary.any_tools_seen |= activity == Some(true);
                     if !is_ws_warmup {
                         if let Err(e) = session.summary.record_primary_turn(
                             &facts,
@@ -17931,6 +18928,7 @@ async fn run_verifier_connection_with_timeouts(
                                     reserved_by: None,
                                     is_warmup_anchor: false,
                                     warmup_disqualifies_pure_inference: false,
+                                    tool_calls_seen: session.summary.tool_calls_seen,
                                     warmup_any_tools_seen: false,
                                     warmup_strict_body_zk: true,
                                     warmup_commit_before_decrypt: true,
@@ -17975,6 +18973,7 @@ async fn run_verifier_connection_with_timeouts(
                                     warmup_disqualifies_pure_inference: session
                                         .summary
                                         .warmup_disqualifies_pure_inference,
+                                    tool_calls_seen: session.summary.tool_calls_seen,
                                     warmup_any_tools_seen: session.summary.any_tools_seen,
                                     warmup_strict_body_zk: session.summary.all_turns_strict_body_zk
                                         && !session.any_fast_body_record_sent,
@@ -18593,7 +19592,7 @@ async fn run_verifier_connection_with_timeouts(
                 let had_pending = pending.remove(&conn_id).is_some();
                 if let Some(session) = sessions.remove(&conn_id) {
                     consecutive_noop_msgs = 0;
-                    if session.summary.had_session_abort_or_error {
+                    if session.evict_anchor_on_close() {
                         if let Some(ref key) = session.link_anchor_key {
                             link_last_primary_anchor.evict_key(key, session.summary.conn_id);
                         }
@@ -18878,6 +19877,7 @@ async fn run_verifier_connection_with_timeouts(
                     commit_before_decrypt: fin.commit_before_decrypt,
                     verifier_require_commit_before_decrypt: config.require_commit_before_decrypt,
                     zero_retention: config.zero_retention,
+                    tool_calls_seen: fin.tool_calls_seen,
                     tools_seen: Some(fin.any_tools_seen),
                     task_id: fin.task_id.take(),
                     account_nullifier_sha384: fin.account_nullifier_sha384.take(),
@@ -20631,7 +21631,7 @@ impl RelayDaemonInner {
                         ResponseIdSource::ExtractFromBody,
                         false,
                         false,
-                        true,
+                        &[],
                     )
                 })
                 .map(|a| (p.request_line.clone(), a, Instant::now()));
@@ -21025,6 +22025,7 @@ impl RelayDaemonInner {
                     res.prior_closed_audits = prior_closed_audits;
                     return Ok(res);
                 }
+                Err(TurnFailure::PreSend(err)) => return Err(err),
                 Err(TurnFailure::StalePooledBeforeLocalOutput(err)) if reused && attempt == 0 => {
                     tracing::warn!(
                         "reused upstream TLS connection failed before any response byte ({err:#}); closing/auditing & retrying on fresh connection"
@@ -21062,6 +22063,13 @@ impl RelayDaemonInner {
                         prior_closed_audits.push(rep);
                     }
                     continue;
+                }
+                Err(TurnFailure::Fatal(err)) if err.is::<UpstreamRetryable>() => {
+                    let report = self.close_active_upstream_and_audit().await?;
+                    return Err(transient_after_audit(
+                        report.as_ref(),
+                        self.config.commit_before_decrypt,
+                    ));
                 }
                 Err(TurnFailure::StalePooledBeforeLocalOutput(err))
                 | Err(TurnFailure::Fatal(err)) => {
@@ -21885,6 +22893,13 @@ impl RelayDaemonInner {
                 }) if cid == conn_id && tid == turn_id => {
                     (record0_seq, body_record_count, v_nonce, nullifier_salt)
                 }
+                Ok(ServerMsg::Error {
+                    conn_id: Some(cid),
+                    message,
+                }) if cid == conn_id && message.starts_with(PRE_SEND) => {
+                    ctrl_guard.disarm();
+                    return Err(TurnFailure::PreSend(anyhow!(message)));
+                }
                 Ok(ServerMsg::Error { message, .. }) => {
                     ctrl_guard.disarm();
                     return Err(TurnFailure::Fatal(anyhow!(
@@ -22384,8 +23399,14 @@ impl RelayDaemonInner {
                         break;
                     }
                 }
-                Ok(ServerMsg::Error { message, .. }) => {
+                Ok(ServerMsg::Error {
+                    message,
+                    conn_id: error_conn,
+                }) => {
                     ctrl_guard.disarm();
+                    if error_conn == Some(conn_id) && message == UPSTREAM_RETRYABLE {
+                        return Err(TurnFailure::Fatal(anyhow::Error::new(UpstreamRetryable)));
+                    }
                     let is_policy_rejection = message.contains("SYBIL_DUPLICATE")
                         || message.contains("POLICY_REJECTED")
                         || message.contains("account nullifier")
@@ -22460,6 +23481,13 @@ impl RelayDaemonInner {
             {
                 let keep = ack.keep_alive_ok;
                 (TurnEvidence::Deferred(ack), keep)
+            }
+            Ok(ServerMsg::Error {
+                message,
+                conn_id: Some(cid),
+            }) if cid == conn_id && message == UPSTREAM_RETRYABLE => {
+                ctrl_guard.disarm();
+                return Err(TurnFailure::Fatal(anyhow::Error::new(UpstreamRetryable)));
             }
             Ok(ServerMsg::Error { message, .. }) => {
                 ctrl_guard.disarm();
@@ -25710,8 +26738,7 @@ impl RelayDaemonInner {
                         body_records_audited: 0,
                         anti_body_tamper_ok: false,
                         error: Some(
-                            "verifier withheld Z (Ack) after transmitting fast-body or server records"
-                                .to_string(),
+                            WITHHELD_Z_AUDIT_ERROR.into(),
                         ),
                     })
                 }
@@ -26154,7 +27181,50 @@ impl RelayDaemonInner {
     }
 }
 
+#[derive(Debug)]
+pub struct UpstreamRetryable;
+
+impl std::fmt::Display for UpstreamRetryable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(UPSTREAM_RETRYABLE)
+    }
+}
+impl std::error::Error for UpstreamRetryable {}
+
+const WITHHELD_Z_AUDIT_ERROR: &str =
+    "verifier withheld Z (Ack) after transmitting fast-body or server records";
+
+#[derive(Debug)]
+pub struct UnverifiableTransient {
+    cbd_withheld_z: bool,
+}
+
+impl std::fmt::Display for UnverifiableTransient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.cbd_withheld_z {
+            f.write_str("CBD withheld Z after an upstream transient. ")?;
+        }
+        f.write_str(
+            "The upstream transient has no verifiable close-time audit. Restart the run cleanly.",
+        )
+    }
+}
+
+impl std::error::Error for UnverifiableTransient {}
+
+fn transient_after_audit(report: Option<&ConnectionAuditReport>, cbd: bool) -> anyhow::Error {
+    if report.is_some_and(|r| r.anti_body_tamper_ok) {
+        return UpstreamRetryable.into();
+    }
+    UnverifiableTransient {
+        cbd_withheld_z: cbd
+            && report.and_then(|r| r.error.as_deref()) == Some(WITHHELD_Z_AUDIT_ERROR),
+    }
+    .into()
+}
+
 enum TurnFailure {
+    PreSend(anyhow::Error),
     StalePooledBeforeLocalOutput(anyhow::Error),
     Fatal(anyhow::Error),
 }
@@ -27471,6 +28541,671 @@ pub async fn read_local_http_request<R: AsyncRead + Unpin>(
 mod tests {
     use super::*;
     use crate::policy::extract_response_model_and_effort;
+
+    #[test]
+    fn v041_protocol_six_hello_wire_layout() -> Result<()> {
+        let hello = ClientMsg::DaemonHello {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            release_policy: ReleasePolicy::SignedPerTurn,
+            streaming_window_records: 3,
+            streaming_window_bytes: 65536,
+            prewarm_qs1_cots: 8,
+            prewarm_qs2_cots: 16,
+        };
+        let wire = bincode::serialize(&hello)?;
+        let expected = hex::decode(
+            "000000000600000000000000030000000000010008000000000000001000000000000000",
+        )?;
+        assert_eq!(wire, expected);
+        assert!(matches!(
+            bincode::deserialize::<ClientMsg>(&expected)?,
+            ClientMsg::DaemonHello {
+                protocol_version: 6,
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn v041_signed_gemini_chain_rejects_orphan_and_duplicate_results() -> Result<()> {
+        use serde_json::json;
+        let keys = PqDualKeypair::generate()?;
+        let vk = keys.verifying_key();
+        let target = "/v1internal:generateContent";
+        let model = "gemini-3.1-pro";
+        let host = "daily-cloudcode-pa.googleapis.com";
+        let user = json!({"role":"user","parts":[{"text":"Inspect the glaze samples."}]});
+        let call =
+            json!({"role":"model","parts":[{"functionCall":{"name":"sample_count","args":{}}}]});
+        let hit = json!({"role":"model","parts":[{"functionResponse":{"name":"sample_count","response":{"count":5}}}]});
+        let sign = |index, items: Value, output: Value| -> Result<SignedReceipt> {
+            let request = json!({"model":model,"request":{"contents":items}});
+            let mut payload = make_synthetic_signed_receipt(
+                &keys,
+                11,
+                index,
+                "2026-08-24T16:45:00Z",
+                &request,
+                "",
+            )?
+            .payload;
+            payload.host = host.into();
+            payload.request_line = format!("POST {target} HTTP/1.1");
+            payload.request_headers_masked =
+                format!("{}\r\nHost: {host}\r\n\r\n", payload.request_line);
+            payload.request_model = Some(model.into());
+            payload.response_model = Some(model.into());
+            let body = serde_json::to_vec(
+                &json!({"response":{"candidates":[{"index":0,"content":output,"finishReason":"STOP"}],"modelVersion":model}}),
+            )?;
+            payload.response_body_bytes = body.len();
+            payload.response_body_sha384 = hex::encode(sha384_bytes(&body));
+            payload.response_body_zstd_b64 = base64_encode(&zstd::encode_all(body.as_slice(), 3)?);
+            SignedReceipt::sign(payload, &keys)
+        };
+        let first = sign(1, json!([user]), call.clone())?;
+        let final_output = json!({"role":"model","parts":[{"text":"Five samples."}]});
+        for (items, ok) in [
+            (json!([user, call, hit]), true),
+            (json!([user, hit]), false),
+            (json!([user, call, hit, hit]), false),
+        ] {
+            let second = sign(2, items, final_output.clone())?;
+            assert_eq!(
+                verify_receipt_chain(&[first.clone(), second], Some(&vk))?.chain_verified,
+                ok
+            );
+        }
+        let orphan = sign(1, json!([user, hit]), final_output)?;
+        assert!(!verify_receipt_chain(&[orphan], Some(&vk))?.chain_verified);
+        Ok(())
+    }
+
+    #[test]
+    fn v041_gemini_tool_result_continuity_in_both_verifiers() {
+        use serde_json::json;
+        let user = json!({"role":"user","parts":[{"text":"Count the ceramic tiles."}]});
+        let call = json!({"role":"model","parts":[{"functionCall":{"name":"tile_count","id":"batch-k","args":{"tray":3}}}]});
+        let result = json!({"role":"model","parts":[{"functionResponse":{"name":"tile_count","id":"batch-k","response":{"total":8}}}]});
+        let prev = json!({"model":"gemini-3.1-pro","request":{"contents":[user],"tools":[]}});
+        let resp = json!({"response":{"candidates":[{"content":call,"finishReason":"STOP"}]}});
+        let bytes = serde_json::to_vec(&resp).unwrap();
+        let anchor = TurnContinuityAnchor::from_turn(&prev, &bytes, "", None, true).unwrap();
+        let check = |req: Value, ok| {
+            assert_eq!(anchor.verify_continuation(&req, false), ok);
+            assert_eq!(
+                primary_request_extends_previous(
+                    &serde_json::to_vec(&prev).unwrap(),
+                    &serde_json::to_vec(&req).unwrap(),
+                    Some(&bytes),
+                    ""
+                ),
+                ok
+            );
+        };
+        let mut next = prev.clone();
+        next["request"]["contents"] = json!([user, call, result]);
+        check(next.clone(), true);
+        for mut invalid in [result.clone(), result.clone(), result.clone()]
+            .into_iter()
+            .enumerate()
+        {
+            match invalid.0 {
+                0 => invalid.1["parts"][0]["functionResponse"]["id"] = json!("other"),
+                1 => invalid.1["parts"][0]["thought"] = json!(true),
+                _ => invalid.1["parts"][0]["functionResponse"]["unrecognized"] = json!({}),
+            }
+            let mut req = next.clone();
+            req["request"]["contents"][2] = invalid.1;
+            check(req, false);
+        }
+        for tail in [
+            json!([user, result]),
+            json!([user, call, result, result]),
+            json!([user, call, result, call]),
+        ] {
+            let mut req = next.clone();
+            req["request"]["contents"] = tail;
+            check(req, false);
+        }
+        let mut changed = next.clone();
+        changed["request"]["tools"] = json!([{"functionDeclarations":[{"name":"measure"}]}]);
+        check(changed, false);
+        next["messages"] = json!([]);
+        check(next, false);
+        let no_ids = |name: &str| json!({"functionCall":{"name":name,"args":{}}});
+        let out = |name: &str| json!({"functionResponse":{"name":name,"response":{}}});
+        let pair = json!({"role":"model","parts":[no_ids("bake"), no_ids("glaze")]});
+        for (parts, ok) in [
+            (json!([out("bake"), out("glaze")]), true),
+            (json!([out("glaze"), out("bake")]), false),
+        ] {
+            assert_eq!(
+                inspect_new_request_items(&[pair.clone(), json!({"parts":parts})], "contents")
+                    .is_some(),
+                ok
+            );
+        }
+    }
+
+    #[test]
+    fn v041_pause_turn_and_annotated_server_results_bind_the_whole_assistant_turn() {
+        use serde_json::json;
+        let user = json!({"role":"user","content":"Look up kiln schedules."});
+        let prev = json!({"messages":[user]});
+        for kind in [
+            "web_search_tool_result",
+            "web_fetch_tool_result",
+            "code_execution_tool_result",
+            "tool_search_tool_result",
+        ] {
+            let blocks = json!([{"type":"server_tool_use","id":"lookup-a","name":"kiln_lookup","input":{}},
+                {"type":kind,"tool_use_id":"lookup-a","content":[{"type":"text","text":"Evening firing"}]}]);
+            let response = json!({"type":"message","role":"assistant","stop_reason":"pause_turn","content":blocks});
+            let bytes = serde_json::to_vec(&response).unwrap();
+            let anchor = TurnContinuityAnchor::from_turn(&prev, &bytes, "", None, true).unwrap();
+            let mut req = json!({"messages":[user,{"role":"assistant","content":blocks}]});
+            assert!(anchor.anthropic_replay.paused);
+            let events = [
+                json!({"type":"message_start","message":{"content":[]}}),
+                json!({"type":"content_block_start","index":0,"content_block":blocks[0]}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"content_block_start","index":1,"content_block":blocks[1]}),
+                json!({"type":"content_block_stop","index":1}),
+                json!({"type":"message_delta","delta":{"stop_reason":"pause_turn"}}),
+                json!({"type":"message_stop"}),
+            ];
+            let sse = events
+                .iter()
+                .map(|ev| format!("data: {ev}\n\n"))
+                .collect::<String>();
+            assert_eq!(
+                AnthropicReplay::from_response(sse.as_bytes(), ResponseBodyFraming::Sse, &[]).as_ref(),
+                Some(&anchor.anthropic_replay)
+            );
+            assert!(anchor.verify_continuation(&req, false), "{kind}");
+            assert!(primary_request_extends_previous(
+                &serde_json::to_vec(&prev).unwrap(),
+                &serde_json::to_vec(&req).unwrap(),
+                Some(&bytes),
+                ""
+            ));
+            assert!(
+                crate::policy::validate_anti_forcing_with_replay(
+                    "api.anthropic.com",
+                    "/v1/messages",
+                    &req,
+                    false,
+                    false,
+                    false,
+                    true
+                )
+                .is_ok()
+            );
+            assert!(
+                crate::policy::validate_request_anti_forcing_with_options(
+                    "api.anthropic.com",
+                    "/v1/messages",
+                    &req,
+                    false,
+                    false,
+                    false
+                )
+                .is_err()
+            );
+            assert!(
+                request_has_first_turn_opaque_server_state_for_endpoint(&req, None, None, false)
+                    .is_some()
+            );
+            req["messages"][1]["content"][1]["content"][0]["text"] = json!("altered");
+            assert!(!anchor.verify_continuation(&req, false));
+            req["messages"][1]["content"] = blocks.clone();
+            req["messages"][1]["content"]
+                .as_array_mut()
+                .unwrap()
+                .reverse();
+            assert!(!anchor.verify_continuation(&req, false));
+            req["messages"][1]["content"] = blocks;
+            req["messages"][1]["content"][1]["tool_use_id"] = json!("lookup-b");
+            assert!(!anchor.verify_continuation(&req, false));
+        }
+    }
+
+    #[test]
+    fn v041_audit_chat_search_activity() {
+        use serde_json::json;
+        let response = json!({"choices":[{"message":{"role":"assistant","content":"A map."}}]});
+        let mut request = json!({"messages":[{"role":"user","content":"Locate the ridge."}]});
+        let activity = |req: &Value, resp: &Value, clean| {
+            observed_tool_activity(
+                Some(req),
+                &serde_json::to_vec(resp).unwrap(),
+                ResponseBodyFraming::Json,
+                clean,
+            )
+        };
+        assert_eq!(activity(&request, &response, true), Some(false));
+        for model in [
+            "gpt-4o-mini-search-preview-20250311",
+            "gpt-5-search-api",
+            "gpt-4o-search-latest",
+        ] {
+            request["model"] = json!(model);
+            assert!(crate::policy::request_has_tools(&request));
+            assert_eq!(activity(&request, &response, true), Some(true));
+            assert_eq!(activity(&request, &response, false), None);
+        }
+        request["model"] = json!("gpt-4o");
+        let mut reported_search = response.clone();
+        reported_search["model"] = json!("gpt-4o-search-preview");
+        assert_eq!(activity(&request, &reported_search, true), Some(true));
+        assert_eq!(activity(&request, &reported_search, false), None);
+        request["web_search_options"] = json!({});
+        assert_eq!(activity(&request, &response, true), None);
+        for annotation in [
+            json!({"type":"url_citation"}),
+            json!({"url_citation":{"title":"Atlas"}}),
+        ] {
+            let mut cited = response.clone();
+            cited["choices"][0]["message"]["annotations"] = json!([annotation]);
+            assert_eq!(activity(&request, &cited, true), Some(true));
+            let chunk = json!({"choices":[{"delta":{"annotations":[annotation]}}]});
+            let sse = format!("data: {chunk}\n\n");
+            assert_eq!(
+                observed_tool_activity(
+                    Some(&request),
+                    sse.as_bytes(),
+                    ResponseBodyFraming::Sse,
+                    true
+                ),
+                Some(true)
+            );
+        }
+        request["web_search_options"] = Value::Null;
+        request["tools"] = json!([{"parameters":{"annotations":[{"type":"url_citation"}]}}]);
+        assert_eq!(activity(&request, &response, true), Some(false));
+    }
+
+    #[test]
+    fn v041_audit_deferred_anthropic_result_survives_three_signed_turns() -> Result<()> {
+        use serde_json::json;
+        let keys = PqDualKeypair::generate()?;
+        let vk = keys.verifying_key();
+        let model = "claude-opus-4-6";
+        let user = json!({"role":"user","content":"Compare the two maps."});
+        let mut req = json!({"model":model, "messages":[user]});
+        let sign = |i, req: &Value, content: &Value, reason| -> Result<SignedReceipt> {
+            let mut payload =
+                make_synthetic_signed_receipt(&keys, 1, i, "2026-05-16T13:30:00Z", req, "")?
+                    .payload;
+            let body = serde_json::to_vec(
+                &json!({"type":"message","role":"assistant","model":model,"stop_reason":reason,"content":content}),
+            )?;
+            payload.response_body_bytes = body.len();
+            payload.response_body_sha384 = hex::encode(sha384_bytes(&body));
+            payload.response_body_zstd_b64 = base64_encode(&zstd::encode_all(body.as_slice(), 1)?);
+            SignedReceipt::sign(payload, &keys)
+        };
+        let calls = json!([
+            {"type":"server_tool_use","id":"fetch-map","name":"web_fetch","input":{}},
+            {"type":"tool_use","id":"local-map","name":"read_scale","input":{}}
+        ]);
+        let first = sign(1, &req, &calls, "tool_use")?;
+        let response1 = first.verify(Some(&vk))?;
+        let anchor1 =
+            TurnContinuityAnchor::from_turn(&req, &response1.response_body, "", None, true)
+                .unwrap();
+        assert_eq!(
+            anchor1.anthropic_replay.pending_server_calls,
+            [sha384_bytes(b"fetch-map")]
+        );
+        req["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":calls}),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"local-map","content":"1:25000"}]}),
+        ]);
+        assert!(anchor1.verify_continuation(&req, false));
+        let deferred = json!([{"type":"web_fetch_tool_result","tool_use_id":"fetch-map","content":{"type":"web_fetch_result","title":"Contour lines"}}]);
+        let second = sign(2, &req, &deferred, "end_turn")?;
+        let response2 = second.verify(Some(&vk))?;
+        let anchor2 = TurnContinuityAnchor::from_turn_with_opts(
+            &req,
+            None,
+            None,
+            &response2.response_body,
+            "",
+            ResponseBodyFraming::Json,
+            ResponseIdSource::ExtractFromBody,
+            false,
+            false,
+            &anchor1.anthropic_replay.pending_server_calls,
+        )
+        .unwrap();
+        assert!(anchor2.anthropic_replay.pending_server_calls.is_empty());
+        req["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":deferred}),
+            json!({"role":"user","content":"Summarize."}),
+        ]);
+        assert!(anchor2.verify_continuation(&req, false));
+        let final_blocks = json!([{"type":"text","text":"Both maps agree."}]);
+        let third = sign(3, &req, &final_blocks, "end_turn")?;
+        let mut chain = StreamingReceiptChainVerifier::new(Some(&vk));
+        chain.push(&first)?;
+        chain.push(&second)?;
+        let policy = ModelPolicy {
+            allowed_models: vec![model.into()],
+            ..Default::default()
+        };
+        chain.verify_next_policy(&third, &third.verify(Some(&vk))?, &policy, false, false)?;
+        chain.push(&third)?;
+        assert!(chain.finish()?.chain_verified);
+        req["messages"][3]["content"][0]["tool_use_id"] = json!("other-map");
+        assert!(!anchor2.verify_continuation(&req, false));
+        let forged = sign(3, &req, &final_blocks, "end_turn")?;
+        assert!(!verify_receipt_chain(&[first, second, forged], Some(&vk))?.chain_verified);
+        Ok(())
+    }
+
+    #[test]
+    fn v041_audit_pending_calls_are_unique_bounded_and_consumed_once() {
+        use serde_json::json;
+        let call = |id| json!({"type":"server_tool_use","id":id,"name":"web_fetch","input":{}});
+        let result = |id| json!({"type":"web_fetch_tool_result","tool_use_id":id,"content":[]});
+        let parse = |blocks: Vec<Value>, pending: &[[u8; 48]]| {
+            let body = json!({"type":"message","stop_reason":"tool_use","content":blocks});
+            AnthropicReplay::from_response(
+                body.to_string().as_bytes(),
+                ResponseBodyFraming::Json,
+                pending,
+            )
+        };
+        let base: Vec<_> = (0..MAX_PENDING_SERVER_CALLS)
+            .map(|i| call(i.to_string()))
+            .collect();
+        let full = parse(base, &[]).unwrap();
+        assert_eq!(full.pending_server_calls.len(), MAX_PENDING_SERVER_CALLS);
+        assert!(parse(vec![call("new".into())], &full.pending_server_calls).is_none());
+        let id = "deferred";
+        let inherited = [sha384_bytes(id.as_bytes())];
+        assert!(parse(vec![call(id.into()), call(id.into())], &[]).is_none());
+        assert!(parse(vec![call(id.into())], &inherited).is_none());
+        assert!(parse(vec![result(id)], &[]).is_none());
+        assert!(parse(vec![result(id), result(id)], &inherited).is_none());
+        assert!(parse(vec![result(id), call(id.into())], &inherited).is_none());
+    }
+
+    #[test]
+    fn v041_audit_replay_cache_control_is_block_scoped() {
+        use serde_json::json;
+        let ephemeral = json!({"type":"ephemeral","ttl":"5m"});
+        let blocks = json!([
+            {"type":"server_tool_use","id":"index","name":"web_search","input":{"cache_control":{"type":"ephemeral"}}},
+            {"type":"web_search_tool_result","tool_use_id":"index","content":[{"title":"Tide table"}]}
+        ]);
+        for reason in ["pause_turn", "end_turn"] {
+            for annotate_response in [false, true] {
+                let mut source = blocks.clone();
+                let mut echo = blocks.clone();
+                let annotated = if annotate_response {
+                    &mut source
+                } else {
+                    &mut echo
+                };
+                annotated[0]["cache_control"] = ephemeral.clone();
+                annotated[1]["cache_control"] = ephemeral.clone();
+                let body = json!({"type":"message","stop_reason":reason,"content":source});
+                let replay = AnthropicReplay::from_response(
+                    body.to_string().as_bytes(),
+                    ResponseBodyFraming::Json,
+                    &[],
+                )
+                .unwrap();
+                let matches = |b: &Value| {
+                    replay.matches("messages", &[json!({"role":"assistant","content":b})])
+                };
+                assert!(matches(&echo));
+                for (path, value) in [
+                    ("/0/input/cache_control", Value::Null),
+                    ("/1/content/0/title", json!("Harbor map")),
+                ] {
+                    let mut changed = echo.clone();
+                    *changed.pointer_mut(path).unwrap() = value;
+                    assert!(!matches(&changed));
+                }
+                echo[0]["cache_control"] = json!({"type":"ephemeral","ttl":"2h"});
+                assert!(!matches(&echo));
+            }
+        }
+    }
+
+    #[test]
+    fn v041_audit_cbd_response_model_errors_are_indistinguishable() {
+        let errors = [
+            ws_response_model_error(Some("tracker conflict"), None, None, true).unwrap(),
+            ws_response_model_error(None, Some("model-a"), Some("model-b"), true).unwrap(),
+            response_policy_error(true, || {
+                ensure_policy_rejected_prefix(anyhow!("response validation"))
+            }),
+            response_policy_error(true, || panic!("withheld detail must not be evaluated")),
+        ];
+        assert!(errors.iter().all(|message| message == CBD_REJECTED));
+        assert!(ws_response_model_error(None, Some("model-a"), Some("model-a"), true).is_none());
+        assert_ne!(
+            ws_response_model_error(None, Some("model-a"), Some("model-b"), false).as_deref(),
+            Some(CBD_REJECTED)
+        );
+    }
+
+    #[test]
+    fn v041_audit_transient_requires_a_verified_close() {
+        let mut report = ConnectionAuditReport {
+            conn_id: 1,
+            host: String::new(),
+            cipher_suite: String::new(),
+            key_exchange_group: String::new(),
+            turns_completed: 0,
+            turns_audited: 0,
+            body_records_audited: 0,
+            anti_body_tamper_ok: false,
+            error: Some(WITHHELD_Z_AUDIT_ERROR.into()),
+        };
+        let err = transient_after_audit(Some(&report), true);
+        assert!(err.is::<UnverifiableTransient>() && !err.is::<UpstreamRetryable>());
+        assert!(err.to_string().contains("CBD withheld Z") && err.to_string().contains("Restart"));
+        assert!(!transient_after_audit(None, false).is::<UpstreamRetryable>());
+        assert!(!transient_after_audit(Some(&report), false).is::<UpstreamRetryable>());
+        report.anti_body_tamper_ok = true;
+        report.error = None;
+        assert!(transient_after_audit(Some(&report), false).is::<UpstreamRetryable>());
+    }
+
+    #[test]
+    fn v041_activity_is_three_valued_across_wire_formats() {
+        use serde_json::json;
+        let req = json!({"messages":[{"role":"user","content":"Build a clay bowl."}],"tools":[{"input_schema":{"type":"tool_use"}}]});
+        let plain = json!({"type":"message","role":"assistant","content":[{"type":"text","text":"tool_use"}]});
+        let inspect = |req: &Value, resp: &Value| {
+            observed_tool_activity(
+                Some(req),
+                &serde_json::to_vec(resp).unwrap(),
+                ResponseBodyFraming::Json,
+                true,
+            )
+        };
+        assert_eq!(inspect(&req, &plain), Some(false));
+        for t in [
+            "tool_use",
+            "tool_result",
+            "server_tool_use",
+            "web_search_tool_result",
+            "web_fetch_tool_result",
+            "code_execution_tool_result",
+            "tool_search_tool_result",
+            "web_search_call",
+            "code_interpreter_call",
+            "file_search_call",
+            "mcp_call",
+            "custom_tool_call",
+            "function_call",
+            "function_call_output",
+        ] {
+            let response = json!({"type":"message","role":"assistant","content":[{"type":t}]});
+            assert_eq!(inspect(&req, &response), Some(true), "{t}");
+            let ws = json!({"type":"response.output_item.added","item":{"type":t}});
+            assert_eq!(
+                observed_tool_activity(
+                    Some(&req),
+                    ws.to_string().as_bytes(),
+                    ResponseBodyFraming::Auto,
+                    true
+                ),
+                Some(true)
+            );
+            let sse = format!(
+                "event: content_block_start
+data: {}
+
+",
+                json!({"type":"content_block_start","content_block":{"type":t}})
+            );
+            assert_eq!(
+                observed_tool_activity(Some(&req), sse.as_bytes(), ResponseBodyFraming::Sse, true),
+                Some(true)
+            );
+        }
+        let mut gem = json!({"contents":[{"role":"user","parts":[{"text":"Mix slip."}]}],"tools":[{"googleSearch":{}}],
+            "toolConfig":{"includeServerSideToolInvocations":false,"functionCallingConfig":{"mode":"AUTO"}}});
+        assert_eq!(inspect(&gem, &plain), None);
+        let mixed = json!({"request":{"contents":gem["contents"],"toolConfig":gem["toolConfig"]}, "tools":gem["tools"]});
+        assert_eq!(inspect(&mixed, &plain), None);
+        gem["toolConfig"]["includeServerSideToolInvocations"] = json!(true);
+        assert_eq!(inspect(&gem, &plain), Some(false));
+        for part in [
+            json!({"executableCode":{}}),
+            json!({"codeExecutionResult":{}}),
+            json!({"functionCall":{}}),
+            json!({"functionResponse":{}}),
+        ] {
+            assert_eq!(
+                inspect(
+                    &gem,
+                    &json!({"candidates":[{"content":{"role":"model","parts":[part]}}]})
+                ),
+                Some(true)
+            );
+        }
+        assert_eq!(
+            inspect(
+                &gem,
+                &json!({"candidates":[{"groundingMetadata":{"webSearchQueries":["kiln"]}}]})
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            inspect(&req, &json!({"content":[{"type":"unidentified"}]})),
+            None
+        );
+        assert_eq!(
+            observed_tool_activity(Some(&req), b"invalid", ResponseBodyFraming::Json, false),
+            None
+        );
+    }
+
+    #[test]
+    fn v041_prompt_and_normalization_preserve_application_content() {
+        use serde_json::json;
+        let wrapper = "<environment_context>sample workspace</environment_context>";
+        let first = json!({"role":"user","content":wrapper});
+        let second = json!({"role":"user","content":"Sort the glazes."});
+        let mut req = json!({"input":[first,second]});
+        assert_eq!(
+            extract_initial_user_prompt_text(&req).as_deref(),
+            Some("Sort the glazes.")
+        );
+        assert_eq!(
+            extract_initial_user_prompt_text(&json!({"input":[first]})).as_deref(),
+            Some(wrapper)
+        );
+        req["input"][0]["content"] = json!(format!("prefix {wrapper}"));
+        assert_eq!(
+            extract_initial_user_prompt_text(&req),
+            Some(format!("prefix {wrapper}"))
+        );
+        req["input"][0]["content"] = json!([{"type":"input_text","text":wrapper},{"type":"input_image","image_url":"fixture"}]);
+        assert_eq!(
+            extract_initial_user_prompt_text(&req).as_deref(),
+            Some(wrapper)
+        );
+        let r =
+            json!({"type":"reasoning","id":"piece-7","summary":[],"encrypted_content":"opaque"});
+        let mut n = r.clone();
+        n["content"] = Value::Null;
+        assert_eq!(
+            hash_openai_reasoning_item_sha384(&r),
+            hash_openai_reasoning_item_sha384(&n)
+        );
+        n["content"] = json!([]);
+        assert_ne!(
+            hash_openai_reasoning_item_sha384(&r),
+            hash_openai_reasoning_item_sha384(&n)
+        );
+        let original = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"part-r","content":[{"type":"text","text":"fired"}]}]});
+        let mut annotated = original.clone();
+        annotated["content"][0]["content"][0]["cache_control"] =
+            json!({"type":"ephemeral","ttl":"5m"});
+        assert_eq!(normalize_transcript_item(&annotated, "messages"), original);
+        annotated["content"][0]["content"][0]["cache_control"]["extra"] = json!(3);
+        assert_ne!(normalize_transcript_item(&annotated, "messages"), original);
+        for block in [
+            json!({"type":"tool_use","input":{"cache_control":{"type":"ephemeral"}}}),
+            json!({"type":"tool_result","tool_use_id":"part-r","content":{"cache_control":{"type":"ephemeral"}}}),
+        ] {
+            let item = json!({"role":"user","content":[block]});
+            assert_eq!(normalize_transcript_item(&item, "messages"), item);
+        }
+        let bill = |checksum: &str| json!({"messages":[],"system":[{"type":"text","text":format!("x-anthropic-billing-header: cc_version=4.2.1; cch={checksum};")}]});
+        assert!(primary_request_contexts_match(
+            &bill("abcde"),
+            &bill("ff321")
+        ));
+        assert!(!primary_request_contexts_match(
+            &bill("abcde"),
+            &bill("invalid")
+        ));
+    }
+
+    #[test]
+    fn v041_retry_requires_an_authenticated_complete_transient_status() {
+        for status in [200, 401, 429, 500, 502, 503, 504, 529] {
+            assert!(!retryable_final_status(Some(status), false));
+            assert_eq!(
+                retryable_final_status(Some(status), true),
+                matches!(status, 429 | 502 | 503 | 529)
+            );
+        }
+        assert!(!retryable_final_status(None, true));
+        let mut http = HttpResponseStreamTracker::for_method("POST");
+        http.feed(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 503 Busy\r\nRetry-After: private-marker\r\nContent-Length: 7\r\n\r\n").unwrap();
+        assert!(!retryable_final_status(
+            http.status_code(),
+            http.is_complete()
+        ));
+        http.feed(b"private").unwrap();
+        assert!(retryable_final_status(
+            http.status_code(),
+            http.is_complete()
+        ));
+        assert_eq!(UpstreamRetryable.to_string(), UPSTREAM_RETRYABLE);
+        for &(code, hint) in RUN_REMEDIATIONS {
+            let error = pre_send_rejection("POLICY_REJECTED", code);
+            assert!(error.starts_with(PRE_SEND) && error.contains(code) && error.contains(hint));
+        }
+        assert_eq!(
+            CBD_REJECTED,
+            "POLICY_REJECTED: cbd_response_policy_rejected"
+        );
+    }
 
     #[test]
     fn fleet_epoch_keys_and_signing_limits_are_shared_across_connections() -> Result<()> {
@@ -29927,6 +31662,23 @@ mod tests {
             "prompt-reset Sybil MUST write 0 bytes to local_writer (wrote {} B)",
             sink_reset.len()
         );
+        assert!(reset_msg.contains("prefix_hash_mismatch"));
+        let mut continued: Value = serde_json::from_slice(&split2.body)?;
+        continued["messages"].as_array_mut().unwrap().extend([
+            serde_json::json!({"role":"assistant","content":res2.payload().response_text_preview}),
+            serde_json::json!({"role":"user","content":"Describe the rim of the next vessel."}),
+        ]);
+        let resumed = daemon1
+            .execute_turn(
+                &build_http_split(continued["messages"].clone())?,
+                &mut Vec::new(),
+            )
+            .await?;
+        assert_eq!(resumed.payload().conn_id, res2.payload().conn_id);
+        assert_eq!(
+            resumed.payload().account_nullifier_sha384.as_deref(),
+            Some(null1.as_str())
+        );
         let _ = daemon1.shutdown_and_audit(None).await;
 
         // 4. Separate 2nd connection for SAME task_id = "task-http-1" & SAME org ID with
@@ -31147,8 +32899,13 @@ mod tests {
                 "output_text": "FrontierHigh attested answer."
             })
             .to_string();
+            let status = if req_text.contains("simulate_busy_service") {
+                "503 Service Unavailable"
+            } else {
+                "200 OK"
+            };
             let resp = format!(
-                "HTTP/1.1 200 OK\r\n\
+                "HTTP/1.1 {status}\r\n\
                  Content-Type: application/json\r\n\
                  Content-Length: {}\r\n\
                  Connection: keep-alive\r\n\
@@ -31334,7 +33091,7 @@ mod tests {
             .await
             .expect_err("low reasoning effort MUST be rejected");
         assert!(
-            format!("{err_low:#}").contains("POLICY_REJECTED"),
+            format!("{err_low:#}").contains("reasoning_effort_below_minimum"),
             "expected POLICY_REJECTED for low effort, got: {err_low:#}"
         );
         assert!(sink_low.is_empty());
@@ -31352,7 +33109,7 @@ mod tests {
             .await
             .expect_err("disallowed model gpt-6-astra MUST be rejected");
         assert!(
-            format!("{err_old:#}").contains("POLICY_REJECTED"),
+            format!("{err_old:#}").contains("model_not_allowed"),
             "expected POLICY_REJECTED for gpt-6-astra, got: {err_old:#}"
         );
         assert!(sink_old.is_empty());
@@ -31372,7 +33129,7 @@ mod tests {
             .await
             .expect_err("server-side model downgrade MUST be rejected");
         assert!(
-            format!("{err_down:#}").contains("POLICY_REJECTED"),
+            format!("{err_down:#}").contains(CBD_REJECTED),
             "expected POLICY_REJECTED for server downgrade, got: {err_down:#}"
         );
         assert!(
@@ -31392,6 +33149,31 @@ mod tests {
             format!("{shutdown_err:#}").contains("verifier withheld Z (Ack)"),
             "unexpected shutdown_and_audit error: {shutdown_err:#}"
         );
+        // Exercise the actual transient -> close -> audit path on a fresh daemon in each mode.
+        let busy = build_req("gpt-6.2-astra", "high", "simulate_busy_service")?;
+        for cbd in [true, false] {
+            let relay = RelayDaemon::connect(RelayConfig {
+                verifier_addr: v_addr,
+                verifier_pubkey: Some(vk.clone()),
+                upstream_host: host.into(),
+                upstream_dial_override: Some(up_addr),
+                skip_webpki_for_sim: true,
+                commit_before_decrypt: cbd,
+                ..test_relay_config()
+            })
+            .await?;
+            let mut output = Vec::new();
+            let err = relay.execute_turn(&busy, &mut output).await.unwrap_err();
+            let audits = relay.recorded_audits().await;
+            assert_eq!(audits.len(), 1);
+            assert_eq!(err.is::<UpstreamRetryable>(), !cbd);
+            assert_eq!(audits[0].anti_body_tamper_ok, !cbd);
+            if cbd {
+                assert!(err.is::<UnverifiableTransient>() && output.is_empty());
+                assert_eq!(audits[0].error.as_deref(), Some(WITHHELD_Z_AUDIT_ERROR));
+            }
+            assert_eq!(relay.shutdown_and_audit(None).await.is_ok(), !cbd);
+        }
         v_task.abort();
         up_task.abort();
         Ok(())
@@ -32831,9 +34613,13 @@ mod tests {
             continuity_anchor_unavailable: false,
             force_close_after_turn: false,
             closed_for_turns: false,
+            closed_after_transient: false,
             z_disclosure_forbidden: false,
         };
-        session.close_for_turns();
+        session.z_disclosure_forbidden = true;
+        session.close_after_transient();
+        assert!(session.z_disclosure_forbidden && session.summary.had_session_abort_or_error);
+        assert!(!session.evict_anchor_on_close());
         assert!(session.closed_for_turns);
         assert!(session.server_traffic.is_none());
         assert!(session.post_hs_buf.is_empty());
@@ -37450,6 +39236,7 @@ mod tests {
                 reserved_by: None,
                 is_warmup_anchor: false,
                 warmup_disqualifies_pure_inference: false,
+                tool_calls_seen: None,
                 warmup_any_tools_seen: false,
                 warmup_strict_body_zk: true,
                 warmup_commit_before_decrypt: true,
@@ -37781,6 +39568,7 @@ mod tests {
                 reserved_by: None,
                 is_warmup_anchor: false,
                 warmup_disqualifies_pure_inference: false,
+                tool_calls_seen: None,
                 warmup_any_tools_seen: false,
                 warmup_strict_body_zk: true,
                 warmup_commit_before_decrypt: true,
@@ -37797,9 +39585,23 @@ mod tests {
             "second take MUST return None (one-shot consume)"
         );
 
+        let task = Some("task-c2".to_owned());
+        cache.restore_after_transient("api.anthropic.com", &task, taken.clone());
+        let mut conflict = taken.clone();
+        conflict.account_nullifier_sha384 = Some("b".repeat(96));
+        cache.restore_after_transient("api.anthropic.com", &task, conflict);
+        let restored = cache.take("api.anthropic.com", &task, false, "/v1/messages").unwrap();
+        assert_eq!(restored.inserted_at, taken.inserted_at);
+        assert_eq!(restored.source_conn_id, taken.source_conn_id);
+        assert_eq!(restored.account_nullifier_sha384, taken.account_nullifier_sha384);
+
         // Expired entry (> MAX_LINK_ANCHOR_TTL) MUST be ignored by get() and take().
         if let Some(expired_ts) = Instant::now().checked_sub(MAX_LINK_ANCHOR_TTL + Duration::from_secs(5))
         {
+            let mut expired = taken;
+            expired.inserted_at = expired_ts;
+            cache.restore_after_transient("api.anthropic.com", &task, expired);
+            assert!(cache.entries.is_empty());
             cache.insert(
                 "api.anthropic.com",
                 &Some("task-expired".to_string()),
@@ -37814,6 +39616,7 @@ mod tests {
                     reserved_by: None,
                     is_warmup_anchor: false,
                     warmup_disqualifies_pure_inference: false,
+                    tool_calls_seen: None,
                     warmup_any_tools_seen: false,
                     warmup_strict_body_zk: true,
                     warmup_commit_before_decrypt: true,
@@ -38343,7 +40146,7 @@ mod tests {
             match err_drop_tid {
                 ServerMsg::Error { message, .. } => {
                     assert!(
-                        message.contains("cannot change bound task_id"),
+                        message.contains("task_id_already_used"),
                         "expected bound task_id error, got: {message}"
                     );
                 }
@@ -38600,6 +40403,7 @@ mod tests {
                 continuity_anchor_unavailable: false,
                 force_close_after_turn: false,
                 closed_for_turns: false,
+                closed_after_transient: false,
                 z_disclosure_forbidden: false,
             };
 
@@ -38853,21 +40657,23 @@ mod tests {
             });
             let anchor = TurnContinuityAnchor::from_turn(&dummy_req, b"", "hello", None, true)
                 .expect("valid anchor");
-            let make_entry = |source_conn_id: u64, is_ws: bool, target_path: &str| LinkAnchorEntry {
-                anchor: anchor.clone(),
-                is_ws,
-                target_path: target_path.to_string(),
-                registered_task_nullifier: None,
-                account_nullifier_sha384: Some("aa".repeat(48)),
-                source_conn_id,
-                inserted_at: Instant::now(),
-                reserved_by: None,
-                is_warmup_anchor: false,
-                warmup_disqualifies_pure_inference: false,
-                warmup_any_tools_seen: false,
-                warmup_strict_body_zk: true,
-                warmup_commit_before_decrypt: true,
-            };
+            let make_entry =
+                |source_conn_id: u64, is_ws: bool, target_path: &str| LinkAnchorEntry {
+                    anchor: anchor.clone(),
+                    is_ws,
+                    target_path: target_path.to_string(),
+                    registered_task_nullifier: None,
+                    account_nullifier_sha384: Some("aa".repeat(48)),
+                    source_conn_id,
+                    inserted_at: Instant::now(),
+                    reserved_by: None,
+                    is_warmup_anchor: false,
+                    warmup_disqualifies_pure_inference: false,
+                    tool_calls_seen: None,
+                    warmup_any_tools_seen: false,
+                    warmup_strict_body_zk: true,
+                    warmup_commit_before_decrypt: true,
+                };
 
             let mut cache = LinkAnchorCache::new();
             let tid = Some("task-r3-cache".to_string());
@@ -39475,6 +41281,7 @@ mod tests {
                 continuity_anchor_unavailable: false,
                 force_close_after_turn: false,
                 closed_for_turns: false,
+                closed_after_transient: false,
                 z_disclosure_forbidden: false,
             };
             assert_eq!(s1.retained_body_bytes(), 1000);
@@ -40255,7 +42062,7 @@ mod tests {
                 match recv_ctrl::<_, ServerMsg>(&mut guard.ctrl).await? {
                     ServerMsg::Error { message, .. } => {
                         assert!(
-                            message.contains("Content-Encoding decode failed"),
+                            message.contains("Content-Encoding"),
                             "expected pre-send mark_error rejection #{i}, got: {message}"
                         );
                     }
@@ -40405,7 +42212,7 @@ mod tests {
                 ResponseIdSource::Authoritative(Some("resp_1".to_string())),
                 false,
                 false,
-                true,
+                &[],
             )
             .expect("t1 anchor");
             assert!(!a1.is_delta_anchor);
@@ -40435,7 +42242,7 @@ mod tests {
                 ResponseIdSource::Authoritative(Some("resp_2".to_string())),
                 a1.is_delta_anchor,
                 false,
-                true,
+                &[],
             )
             .expect("t2 delta anchor");
             assert!(a2.is_delta_anchor, "delta turn MUST set is_delta_anchor=true");
@@ -40582,7 +42389,7 @@ mod tests {
                 ResponseIdSource::Authoritative(Some("resp_1".to_string())),
                 false,
                 true, // prev_was_empty_warmup == true!
-                true,
+                &[],
             )
             .unwrap();
             assert!(!a_t1_after_w.is_delta_anchor);
@@ -40826,7 +42633,7 @@ mod tests {
                 ResponseIdSource::ExtractFromBody,
                 false,
                 false,
-                true,
+                &[],
             )
             .unwrap();
             assert_eq!(
@@ -40929,6 +42736,7 @@ mod tests {
                     reserved_by: None,
                     is_warmup_anchor: false,
                     warmup_disqualifies_pure_inference: false,
+                    tool_calls_seen: None,
                     warmup_any_tools_seen: false,
                     warmup_strict_body_zk: true,
                     warmup_commit_before_decrypt: true,
@@ -41609,7 +43417,9 @@ mod tests {
                                 }
                                 let body = serde_json::to_vec(&serde_json::json!({
                                     "id": "msg_2",
+                                    "type": "message",
                                     "model": "claude-opus-4-6",
+                                    "stop_reason": "tool_use",
                                     "content": blocks
                                 }))
                                 .unwrap();
@@ -41622,7 +43432,9 @@ mod tests {
                             } else {
                                 let body = serde_json::to_vec(&serde_json::json!({
                                     "id": "msg_1",
+                                    "type": "message",
                                     "model": "claude-opus-4-6",
+                                    "stop_reason": "end_turn",
                                     "content": [{ "type": "text", "text": "Reply One" }]
                                 }))
                                 .unwrap();
@@ -43168,7 +44980,7 @@ mod tests {
                     ResponseIdSource::ExtractFromBody,
                     false,
                     false,
-                    true,
+                    &[],
                 )
                 .is_none(),
                 "R6-Pr-H7: anchor MUST return None when tool_calls exceed MAX_ANCHOR_TOOL_CALLS"
@@ -43299,7 +45111,7 @@ mod tests {
                     ResponseIdSource::ExtractFromBody,
                     false,
                     false,
-                    true,
+                    &[],
                 )
                 .expect("anth thinking anchor");
                 let good_new_items = &good_next["messages"].as_array().unwrap()[1..];
@@ -43375,7 +45187,7 @@ mod tests {
                 ResponseIdSource::Authoritative(None),
                 false,
                 false,
-                true,
+                &[],
             )
             .expect("anchor with invalidated response_id");
             assert_eq!(
@@ -43434,6 +45246,7 @@ mod tests {
                     reserved_by: None,
                     is_warmup_anchor: false,
                     warmup_disqualifies_pure_inference: false,
+                    tool_calls_seen: None,
                     warmup_any_tools_seen: false,
                     warmup_strict_body_zk: true,
                     warmup_commit_before_decrypt: true,
@@ -44665,6 +46478,7 @@ mod tests {
                 continuity_anchor_unavailable: false,
                 force_close_after_turn: false,
                 closed_for_turns: false,
+                closed_after_transient: false,
                 z_disclosure_forbidden: false,
             };
             let link_tasks: HashSet<String> = HashSet::new();
@@ -44982,6 +46796,7 @@ mod tests {
                                 BODY_INTEGRITY_MODE_PREVENTIVE_ZK.to_string(),
                             ),
                             strict_body_zk_all_turns: Some(true),
+                            tool_calls_seen: None,
                             tools_seen: Some(false),
                             commit_before_decrypt: true,
                             verifier_require_commit_before_decrypt: false,
@@ -45299,7 +47114,7 @@ mod tests {
                 ResponseIdSource::ExtractFromBody,
                 false,
                 false,
-                true,
+                &[],
             )
             .expect("anchor for >256B Gemini URL model");
             assert!(
@@ -47823,7 +49638,7 @@ mod tests {
                 ResponseIdSource::ExtractFromBody,
                 false,
                 false,
-                true,
+                &[],
             )
             .expect("SSE anchor");
             let t2_good = serde_json::json!({
@@ -49021,6 +50836,7 @@ mod tests {
                         reserved_by: Some(8),
                         is_warmup_anchor: false,
                         warmup_disqualifies_pure_inference: false,
+                        tool_calls_seen: None,
                         warmup_any_tools_seen: false,
                         warmup_strict_body_zk: true,
                         warmup_commit_before_decrypt: true,
@@ -49055,6 +50871,7 @@ mod tests {
                     reserved_by: None,
                     is_warmup_anchor: false,
                     warmup_disqualifies_pure_inference: false,
+                    tool_calls_seen: None,
                     warmup_any_tools_seen: false,
                     warmup_strict_body_zk: true,
                     warmup_commit_before_decrypt: true,
@@ -49223,7 +51040,7 @@ mod tests {
                 ResponseIdSource::ExtractFromBody,
                 false,
                 false,
-                true,
+                &[],
             )
             .expect("Gemini turn 1 anchor");
             assert!(

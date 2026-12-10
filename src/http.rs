@@ -65,6 +65,10 @@ const MAX_SECRET_CANDIDATE_TOTAL_BYTES: usize = 64 * 1024;
 
 /// Maximum total encoded needle bytes (raw + hex + base64 + URL + JSON) per secret (256 KiB).
 const MAX_ENCODED_CANDIDATE_BYTES: usize = 256 * 1024;
+const MAX_UNIQUE_CANDIDATES: usize = 1024;
+const MAX_TOTAL_RAW_BYTES: usize = 256 * 1024;
+const MAX_TOTAL_ENCODED_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SCANNER_TAGS: usize = 128 * 1024;
 
 /// Maximum zstd decoder window log (`2^25 = 32 MiB`) to prevent window-memory OOM bombs.
 const ZSTD_WINDOW_LOG_MAX: u32 = 25;
@@ -4330,15 +4334,6 @@ fn trim_ascii_ows_bytes(mut s: &[u8]) -> &[u8] {
     s
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
-
 #[derive(Default)]
 struct AggregateCandidateBudget {
     count: usize,
@@ -4349,7 +4344,6 @@ struct AggregateCandidateBudget {
 #[derive(Default)]
 struct SecretCandidateSet {
     items: Vec<Vec<u8>>,
-    seen_hashes: HashSet<u64>,
     #[cfg(test)]
     total_bytes: usize,
     budget_exceeded: bool,
@@ -4377,10 +4371,7 @@ impl SecretCandidateSet {
             agg.exceeded = true;
             return false;
         }
-        let h = fnv1a_64(val);
-        if self.seen_hashes.contains(&h)
-            && self.items.iter().any(|existing| existing.as_slice() == val)
-        {
+        if self.items.iter().any(|existing| existing.as_slice() == val) {
             return true;
         }
         if agg.count >= MAX_SECRET_CANDIDATES
@@ -4399,7 +4390,6 @@ impl SecretCandidateSet {
         {
             self.total_bytes += val.len();
         }
-        self.seen_hashes.insert(h);
         self.items.push(val.to_vec());
         true
     }
@@ -4512,9 +4502,9 @@ impl SecretAhoCorasickBuilder {
         }
     }
 
-    fn insert(&mut self, pattern: &[u8], tag: LeakMatchTag) {
+    fn insert(&mut self, pattern: &[u8], sources: &[usize], kind: u8) -> bool {
         if pattern.is_empty() {
-            return;
+            return true;
         }
         let mut state: usize = 0;
         for &b in pattern {
@@ -4523,6 +4513,9 @@ impl SecretAhoCorasickBuilder {
                     state = self.nodes[state].edges[pos].1 as usize;
                 }
                 Err(insert_pos) => {
+                    if self.nodes.len() > MAX_TOTAL_ENCODED_BYTES {
+                        return false;
+                    }
                     let next_id = self.nodes.len() as u32;
                     self.nodes[state].edges.insert(insert_pos, (b, next_id));
                     self.nodes.push(AcNode {
@@ -4538,9 +4531,13 @@ impl SecretAhoCorasickBuilder {
             }
         }
         let outs = &mut self.node_outputs[state];
-        if !outs.contains(&tag) {
-            outs.push(tag);
-        }
+        // Work is bounded by the number of emitted associations. Duplicate tags from
+        // coincident encodings simply set the same bit in the per-source hit mask.
+        outs.extend(sources.iter().map(|&idx| LeakMatchTag {
+            secret_idx: idx as u32,
+            kind,
+        }));
+        true
     }
 
     fn build(mut self) -> SecretAhoCorasick {
@@ -5435,66 +5432,80 @@ pub fn scan_for_typed_secret_leaks(
     // Build ONE aggregate-budgeted multi-pattern Aho-Corasick automaton across ALL secrets
     // combined (failing closed immediately if aggregate raw-candidate or encoded-needle budgets
     // are exceeded) BEFORE allocating any decoded haystack scratch buffers.
-    let mut agg_raw_budget = AggregateCandidateBudget::default();
-    let mut agg_encoded_bytes = 0usize;
-    let mut agg_encoded_exceeded = false;
-    let mut ac_builder = SecretAhoCorasickBuilder::new();
-
+    // Keep typed extraction independent. Identical slices share one automaton terminal
+    // per encoding while every originating header retains its own diagnostic tag.
+    let mut unique: Vec<(Zeroizing<Vec<u8>>, Vec<usize>)> = Vec::new();
+    let mut raw_bytes = 0;
+    let mut associations = 0;
+    if secrets.len() > MAX_SCANNER_TAGS {
+        return vec!["secret scan source budget exceeded (fail-closed)".into()];
+    }
     for (secret_idx, typed) in secrets.iter().enumerate() {
-        let secret = typed.value;
-        if secret.len() < MIN_SECRET_SLICE_LEN {
-            continue;
-        }
-
-        // 1-3. Extract strictly aggregate-budgeted candidate slices (aggregate count <=
-        //      MAX_SECRET_CANDIDATES, aggregate bytes <= MAX_SECRET_CANDIDATE_TOTAL_BYTES).
         let hdr_ctx = (!typed.header_name.is_empty()).then_some(typed.header_name);
-        let candidates =
-            extract_typed_secret_candidates_with_budget(hdr_ctx, secret, &mut agg_raw_budget);
-        if candidates.budget_exceeded || agg_raw_budget.exceeded {
-            leaks.push(format!(
+        let mut candidates = extract_typed_secret_candidates_with_budget(
+            hdr_ctx,
+            typed.value,
+            &mut AggregateCandidateBudget::default(),
+        );
+        if candidates.budget_exceeded {
+            return vec![format!(
                 "secret #{secret_idx}: secret scan candidate budget exceeded (fail-closed)"
-            ));
-            return leaks;
+            )];
         }
-
-        // 4. Expand encoded needles under ONE aggregate MAX_ENCODED_CANDIDATE_BYTES cap across
-        //    all secrets, inserting into the shared automaton and immediately zeroizing temporary
-        //    per-secret buffers on drop.
+        while let Some(raw) = candidates.items.pop() {
+            let raw = Zeroizing::new(raw);
+            associations += 1;
+            if associations > MAX_SCANNER_TAGS {
+                return vec!["secret scan association budget exceeded (fail-closed)".into()];
+            }
+            if let Some((_, sources)) = unique.iter_mut().find(|(v, _)| **v == *raw) {
+                sources.push(secret_idx);
+            } else {
+                raw_bytes += raw.len();
+                if unique.len() == MAX_UNIQUE_CANDIDATES || raw_bytes > MAX_TOTAL_RAW_BYTES {
+                    return vec![format!(
+                        "secret #{secret_idx}: secret scan candidate budget exceeded (fail-closed)"
+                    )];
+                }
+                unique.push((raw, vec![secret_idx]));
+            }
+        }
+    }
+    let mut ac_builder = SecretAhoCorasickBuilder::new();
+    let mut source_cost = vec![0usize; secrets.len()];
+    let mut total_cost = 0;
+    let mut tags = 0;
+    for (candidate, sources) in unique {
+        let c = &*candidate;
         let mut encoded = EncodedNeedles::default();
-
-        for c in &candidates.items {
-            if agg_encoded_exceeded {
-                break;
-            }
-            if c.len() < MIN_SECRET_SLICE_LEN {
-                continue;
-            }
+        let mut encoded_bytes = 0;
+        let mut exceeded = false;
+        'encode: {
             if !push_encoded_needle(
                 &mut encoded.raw,
-                &mut agg_encoded_bytes,
-                &mut agg_encoded_exceeded,
+                &mut encoded_bytes,
+                &mut exceeded,
                 c.clone(),
             ) {
-                break;
+                break 'encode;
             }
             let hl = hex::encode(c);
             if !push_encoded_needle(
                 &mut encoded.hex_lower,
-                &mut agg_encoded_bytes,
-                &mut agg_encoded_exceeded,
+                &mut encoded_bytes,
+                &mut exceeded,
                 hl.into_bytes(),
             ) {
-                break;
+                break 'encode;
             }
             let hu = hex::encode_upper(c);
             if !push_encoded_needle(
                 &mut encoded.hex_upper,
-                &mut agg_encoded_bytes,
-                &mut agg_encoded_exceeded,
+                &mut encoded_bytes,
+                &mut exceeded,
                 hu.into_bytes(),
             ) {
-                break;
+                break 'encode;
             }
 
             // Alignment-invariant base64 cores for all 3 possible byte offsets (0, 1, 2 mod 3).
@@ -5511,8 +5522,8 @@ pub fn scan_for_typed_secret_leaks(
                         .collect();
                     if !push_encoded_needle(
                         &mut encoded.b64_std,
-                        &mut agg_encoded_bytes,
-                        &mut agg_encoded_exceeded,
+                        &mut encoded_bytes,
+                        &mut exceeded,
                         core,
                     ) {
                         url_core.zeroize();
@@ -5520,8 +5531,8 @@ pub fn scan_for_typed_secret_leaks(
                     }
                     if !push_encoded_needle(
                         &mut encoded.b64_url,
-                        &mut agg_encoded_bytes,
-                        &mut agg_encoded_exceeded,
+                        &mut encoded_bytes,
+                        &mut exceeded,
                         url_core,
                     ) {
                         break;
@@ -5530,8 +5541,8 @@ pub fn scan_for_typed_secret_leaks(
                     core.zeroize();
                 }
             }
-            if agg_encoded_exceeded {
-                break;
+            if exceeded {
+                break 'encode;
             }
 
             // URL-encoded variants (uppercase `%XX` and lowercase `%xx`), only when distinct from raw.
@@ -5539,20 +5550,20 @@ pub fn scan_for_typed_secret_leaks(
             if url_upper.as_slice() != c.as_slice() {
                 if !push_encoded_needle(
                     &mut encoded.url,
-                    &mut agg_encoded_bytes,
-                    &mut agg_encoded_exceeded,
+                    &mut encoded_bytes,
+                    &mut exceeded,
                     url_upper,
                 ) {
-                    break;
+                    break 'encode;
                 }
                 let url_lower = url_encode_bytes(c, false);
                 if !push_encoded_needle(
                     &mut encoded.url,
-                    &mut agg_encoded_bytes,
-                    &mut agg_encoded_exceeded,
+                    &mut encoded_bytes,
+                    &mut exceeded,
                     url_lower,
                 ) {
-                    break;
+                    break 'encode;
                 }
             } else {
                 url_upper.zeroize();
@@ -5566,8 +5577,8 @@ pub fn scan_for_typed_secret_leaks(
                 if je.as_slice() != c.as_slice() {
                     if !push_encoded_needle(
                         &mut encoded.json,
-                        &mut agg_encoded_bytes,
-                        &mut agg_encoded_exceeded,
+                        &mut encoded_bytes,
+                        &mut exceeded,
                         je,
                     ) {
                         break;
@@ -5578,14 +5589,18 @@ pub fn scan_for_typed_secret_leaks(
             }
         }
 
-        if agg_encoded_exceeded {
-            leaks.push(format!(
-                "secret #{secret_idx}: secret scan encoded needle budget exceeded (fail-closed)"
-            ));
-            return leaks;
+        total_cost += encoded_bytes;
+        for &idx in &sources {
+            source_cost[idx] += encoded_bytes;
+            if exceeded
+                || source_cost[idx] > MAX_ENCODED_CANDIDATE_BYTES
+                || total_cost > MAX_TOTAL_ENCODED_BYTES
+            {
+                return vec![format!(
+                    "secret #{idx}: secret scan encoded needle budget exceeded (fail-closed)"
+                )];
+            }
         }
-
-        let sec_u32 = secret_idx as u32;
         for (list, kind) in [
             (&encoded.raw, LEAK_KIND_RAW),
             (&encoded.hex_lower, LEAK_KIND_HEX_LOWER),
@@ -5595,15 +5610,16 @@ pub fn scan_for_typed_secret_leaks(
             (&encoded.url, LEAK_KIND_URL),
             (&encoded.json, LEAK_KIND_JSON),
         ] {
-            let tag = LeakMatchTag {
-                secret_idx: sec_u32,
-                kind,
-            };
             for needle in list {
-                ac_builder.insert(needle, tag);
+                tags += sources.len();
+                if tags > MAX_SCANNER_TAGS {
+                    return vec!["secret scan output tag budget exceeded (fail-closed)".into()];
+                }
+                if !ac_builder.insert(needle, &sources, kind) {
+                    return vec!["secret scan automaton budget exceeded (fail-closed)".into()];
+                }
             }
         }
-        // `candidates` and `encoded` automatically zeroize all derived needle buffers on Drop.
     }
 
     let ac = ac_builder.build();
@@ -6987,6 +7003,61 @@ fn inflate_raw(input: &[u8], out: &mut Vec<u8>, member_start: usize) -> Result<u
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn v041_rotating_cookie_and_bearer_credentials_share_needles_but_keep_all_sources() {
+        let mut headers = Vec::new();
+        let mut tokens = Vec::new();
+        for rotation in 0..36 {
+            let token = format!("fired-{rotation:04}-{}", "1c9ac5a1".repeat(24));
+            let sig = format!("signature{rotation:04}{}", "bead".repeat(40));
+            let jwt = format!("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmaXh0dXJlIn0.{sig}");
+            headers.push(("cookie", format!("__cf_bm={token}; session_token={jwt}")));
+            headers.push((
+                "set-cookie",
+                format!("__cf_bm={token}; Secure; HttpOnly; Path=/"),
+            ));
+            headers.push(("authorization", format!("Bearer {jwt}")));
+            tokens.push((token, jwt));
+        }
+        let secrets: Vec<_> = headers
+            .iter()
+            .map(|(h, v)| TypedSecretSlice {
+                header_name: h,
+                value: v.as_bytes(),
+            })
+            .collect();
+        assert!(
+            scan_for_typed_secret_leaks(&[("clean", b"published pottery instructions")], &secrets)
+                .is_empty()
+        );
+        let labeled: Vec<_> = tokens
+            .iter()
+            .enumerate()
+            .flat_map(|(i, (t, j))| {
+                [
+                    (format!("cookie-{i}"), t.as_bytes()),
+                    (format!("jwt-{i}"), j.as_bytes()),
+                ]
+            })
+            .collect();
+        let probes: Vec<_> = labeled
+            .iter()
+            .map(|(label, value)| (label.as_str(), *value))
+            .collect();
+        let leaks = scan_for_typed_secret_leaks(&probes, &secrets);
+        for i in 0..tokens.len() {
+            for (label, index) in [
+                ("cookie", 3 * i),
+                ("cookie", 3 * i + 1),
+                ("jwt", 3 * i),
+                ("jwt", 3 * i + 2),
+            ] {
+                assert!(leaks.contains(&format!("{label}-{i}: leaked secret #{index} (raw)")));
+            }
+        }
+        assert!(leaks.iter().all(|msg| !msg.contains("budget")));
+    }
 
     #[test]
     fn test_secret_header_classification_and_redaction() {
@@ -9567,9 +9638,9 @@ mod tests {
         assert!(overflow_hits[0].contains("budget exceeded"));
 
         // 2. [R6-H-M3] Aggregate budget across MANY small secrets fails closed (not reset per secret).
-        let owned_secrets: Vec<Vec<u8>> = (0..40)
+        let owned_secrets: Vec<Vec<u8>> = (0..110)
             .map(|i| {
-                // Each secret has 10 distinct cookie values -> 400 total > MAX_SECRET_CANDIDATES (256).
+                // Each secret has 10 distinct cookie values -> 1100 unique candidates exceed the aggregate cap.
                 (0..10)
                     .map(|j| format!("c{j}=Sec_{i:02}_{j:02}_ABCDEF"))
                     .collect::<Vec<_>>()

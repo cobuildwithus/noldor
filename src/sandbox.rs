@@ -2349,6 +2349,40 @@ pub struct PiiAuditReport {
     pub blocked: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuditScope {
+    Root,
+    Request,
+    Metadata,
+    TurnMetadata,
+    Payload,
+}
+
+impl AuditScope {
+    fn nested(self) -> Self {
+        match self {
+            Self::Metadata | Self::TurnMetadata => Self::Metadata,
+            _ => Self::Payload,
+        }
+    }
+
+    fn field(self, key: &str, value: &Value) -> Self {
+        if self != Self::Payload && key.eq_ignore_ascii_case("x-codex-turn-metadata") {
+            return Self::TurnMetadata;
+        }
+        if self == Self::Root && key == "request" && value.is_object() {
+            return Self::Request;
+        }
+        if matches!(self, Self::Root | Self::Request) {
+            let lower = key.to_ascii_lowercase();
+            if matches!(lower.as_str(), "metadata" | "client_metadata") || is_email_key(&lower) {
+                return Self::Metadata;
+            }
+        }
+        self.nested()
+    }
+}
+
 /// Stateful per-session PII sanitizer and fail-closed pre-transmission guard.
 ///
 /// Generates fresh ephemeral identifiers (`ephemeral_device_id`, `ephemeral_account_uuid`,
@@ -2359,6 +2393,7 @@ pub struct PiiGuard {
     mode: PiiMode,
     forbidden_literals: Vec<String>,
     forbidden_literals_folded: Vec<String>,
+    literal_sources: Vec<&'static str>,
     ephemeral_device_id: String,
     ephemeral_account_uuid: String,
     ephemeral_session_id: String,
@@ -2377,6 +2412,7 @@ impl PiiGuard {
             mode,
             forbidden_literals: Vec::new(),
             forbidden_literals_folded: Vec::new(),
+            literal_sources: Vec::new(),
             ephemeral_device_id: random_hex(32),
             ephemeral_account_uuid: random_uuid_v4(),
             ephemeral_session_id: random_uuid_v4(),
@@ -2391,12 +2427,78 @@ impl PiiGuard {
     /// real `account_uuid`, real username) that must never appear in transmitted payloads.
     pub fn with_forbidden_literals(mut self, literals: Vec<String>) -> Self {
         for lit in literals {
-            if !lit.trim().is_empty() && !self.forbidden_literals.iter().any(|x| x == &lit) {
-                self.forbidden_literals_folded.push(unicode_case_fold(&lit));
-                self.forbidden_literals.push(lit);
+            self.add_literal(lit, "user");
+        }
+        self
+    }
+
+    fn add_literal(&mut self, lit: String, source: &'static str) {
+        if lit.trim().is_empty() {
+            return;
+        }
+        if let Some(i) = self.forbidden_literals.iter().position(|v| v == &lit) {
+            if source == "user" || self.literal_sources[i] == "hostname" {
+                self.literal_sources[i] = source;
+            }
+            return;
+        }
+        self.forbidden_literals_folded.push(unicode_case_fold(&lit));
+        self.forbidden_literals.push(lit);
+        self.literal_sources.push(source);
+    }
+
+    pub fn with_local_hints(mut self, profile: Option<&Path>) -> Self {
+        if self.mode != PiiMode::Off {
+            for host in local_host_hints() {
+                self.add_literal(host, "hostname");
+            }
+            for lit in profile_hints(profile) {
+                let source = if lit.contains('@') {
+                    "email"
+                } else {
+                    "profile"
+                };
+                self.add_literal(lit, source);
             }
         }
         self
+    }
+
+    fn literal_tag(&self, idx: usize) -> String {
+        format!("forbidden_literal[{}:{idx}]", self.literal_sources[idx])
+    }
+
+    fn short_host(&self, idx: usize) -> bool {
+        self.literal_sources[idx] == "hostname"
+            && self.forbidden_literals[idx].len() < 8
+            && !self.forbidden_literals[idx].contains('.')
+    }
+
+    fn folded_literal_matches(&self, idx: usize, text: &str, literal: &str) -> bool {
+        if !self.short_host(idx) {
+            return text.contains(literal);
+        }
+        text.char_indices().any(|(start, _)| {
+            text[start..].strip_prefix(literal).is_some_and(|tail| {
+                !text[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric)
+                    && !tail.chars().next().is_some_and(char::is_alphanumeric)
+            })
+        })
+    }
+
+    fn byte_literal_matches(&self, idx: usize, bytes: &[u8], literal: &[u8]) -> bool {
+        if self.short_host(idx) {
+            self.folded_literal_matches(
+                idx,
+                &unicode_case_fold(&String::from_utf8_lossy(bytes)),
+                &self.forbidden_literals_folded[idx],
+            )
+        } else {
+            bytes_contain_ignore_ascii_case(bytes, literal)
+        }
     }
 
     /// Overrides the detected personal `$HOME` directory prefix (useful for deterministic
@@ -2468,8 +2570,8 @@ impl PiiGuard {
         if has_wrapper_metadata {
             for chunk in &wrapper_metadata {
                 for (idx, lit) in self.forbidden_literals.iter().enumerate() {
-                    if !lit.is_empty() && bytes_contain_ignore_ascii_case(chunk, lit.as_bytes()) {
-                        push_unique(&mut wrapper_warnings, format!("forbidden_literal[{idx}]"));
+                    if !lit.is_empty() && self.byte_literal_matches(idx, chunk, lit.as_bytes()) {
+                        push_unique(&mut wrapper_warnings, self.literal_tag(idx));
                     }
                 }
                 let lossy = String::from_utf8_lossy(chunk);
@@ -2484,8 +2586,8 @@ impl PiiGuard {
             if wrapper_metadata.len() > 1 {
                 let joined = wrapper_metadata.concat();
                 for (idx, lit) in self.forbidden_literals.iter().enumerate() {
-                    if !lit.is_empty() && bytes_contain_ignore_ascii_case(&joined, lit.as_bytes()) {
-                        push_unique(&mut wrapper_warnings, format!("forbidden_literal[{idx}]"));
+                    if !lit.is_empty() && self.byte_literal_matches(idx, &joined, lit.as_bytes()) {
+                        push_unique(&mut wrapper_warnings, self.literal_tag(idx));
                     }
                 }
                 let joined_lossy = String::from_utf8_lossy(&joined);
@@ -2535,7 +2637,7 @@ impl PiiGuard {
             .context("valid JSON request body must be UTF-8")?;
         let mut pre_warnings = wrapper_warnings;
         self.audit_string_into(original_text, &mut pre_warnings);
-        self.audit_json_value_for_residual_pii(&json_val, false, 0, &mut pre_warnings);
+        self.audit_json_value_for_residual_pii(&json_val, AuditScope::Root, 0, &mut pre_warnings);
 
         let mut scrubbed_fields = Vec::new();
         if has_wrapper_metadata {
@@ -2566,7 +2668,7 @@ impl PiiGuard {
         let final_text = std::str::from_utf8(&final_plain_bytes)
             .context("scrubbed JSON request body must be UTF-8")?;
         let mut remaining_warnings = self.audit_plain_text_for_residual_pii(final_text);
-        self.audit_json_value_for_residual_pii(&json_val, false, 0, &mut remaining_warnings);
+        self.audit_json_value_for_residual_pii(&json_val, AuditScope::Root, 0, &mut remaining_warnings);
 
         // Fail-closed in Scrub mode if any hard-fail residual PII still remains.
         if has_hard_fail_residual(&remaining_warnings) {
@@ -2661,7 +2763,7 @@ impl PiiGuard {
     /// object keys) for any residual PII or personal instruction leaks.
     ///
     /// Returns machine-readable warning tags (never echoing raw secret values):
-    /// - `"forbidden_literal[<i>]"` for any case-insensitive match in `forbidden_literals`
+    /// - `"forbidden_literal[<source>:<i>]"` for a match against a configured literal
     /// - `"userEmail_marker"` for `# userEmail` or `userEmail:`
     /// - `"instruction_file_leak"` for `CLAUDE.md` / `AGENTS.md` instruction injection markers
     /// - `"user_rules_block"` for residual `<user_rules>` / `<user_information>` tags
@@ -2672,7 +2774,7 @@ impl PiiGuard {
         let mut warnings = self.audit_plain_text_for_residual_pii(text);
         match parse_strict_json_str(text) {
             Ok(val) => {
-                self.audit_json_value_for_residual_pii(&val, false, 0, &mut warnings);
+                self.audit_json_value_for_residual_pii(&val, AuditScope::Root, 0, &mut warnings);
             }
             Err(StrictJsonParseError::DuplicateKey(_)) => {
                 push_unique(&mut warnings, "duplicate_json_key");
@@ -2697,8 +2799,8 @@ impl PiiGuard {
         }
         let folded = unicode_case_fold(text);
         for (idx, folded_lit) in self.forbidden_literals_folded.iter().enumerate() {
-            if !folded_lit.is_empty() && folded.contains(folded_lit.as_str()) {
-                push_unique(warnings, format!("forbidden_literal[{idx}]"));
+            if !folded_lit.is_empty() && self.folded_literal_matches(idx, &folded, folded_lit) {
+                push_unique(warnings, self.literal_tag(idx));
             }
         }
     }
@@ -2801,10 +2903,11 @@ impl PiiGuard {
     fn audit_json_value_for_residual_pii(
         &self,
         val: &Value,
-        in_metadata: bool,
+        scope: AuditScope,
         string_json_depth: usize,
         warnings: &mut Vec<String>,
     ) {
+        let in_metadata = scope.nested() == AuditScope::Metadata;
         match val {
             Value::String(s) => {
                 self.audit_string_into(s, warnings);
@@ -2812,13 +2915,16 @@ impl PiiGuard {
                     push_unique(warnings, "email_in_metadata_or_system_reminder");
                 }
                 let trimmed = s.trim_start();
-                if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                if scope == AuditScope::TurnMetadata
+                    || trimmed.starts_with('{')
+                    || trimmed.starts_with('[')
+                {
                     match parse_strict_json_str(s) {
                         Ok(inner) => {
                             if string_json_depth < MAX_STRINGIFIED_JSON_DEPTH {
                                 self.audit_json_value_for_residual_pii(
                                     &inner,
-                                    in_metadata,
+                                    scope.nested(),
                                     string_json_depth + 1,
                                     warnings,
                                 );
@@ -2830,14 +2936,14 @@ impl PiiGuard {
                             }
                         }
                         Err(StrictJsonParseError::DuplicateKey(_)) => {
-                            if in_metadata {
-                                push_unique(warnings, "duplicate_json_key");
-                            } else if string_json_depth >= MAX_STRINGIFIED_JSON_DEPTH {
-                                push_unique(warnings, "json_limit_exceeded");
-                            }
+                            // Ambiguous JSON cannot establish that every decoded value is safe.
+                            push_unique(warnings, "duplicate_json_key");
                         }
                         Err(StrictJsonParseError::LimitExceeded(_)) => {
                             push_unique(warnings, "json_limit_exceeded");
+                        }
+                        Err(_) if scope == AuditScope::TurnMetadata => {
+                            push_unique(warnings, "unparseable_turn_metadata");
                         }
                         Err(_) => {}
                     }
@@ -2847,7 +2953,7 @@ impl PiiGuard {
                 for item in items {
                     self.audit_json_value_for_residual_pii(
                         item,
-                        in_metadata,
+                        scope.nested(),
                         string_json_depth,
                         warnings,
                     );
@@ -2859,47 +2965,10 @@ impl PiiGuard {
                     if in_metadata && contains_email_address_or_percent_decoded(k) {
                         push_unique(warnings, "email_in_metadata_or_system_reminder");
                     }
-                    let kl = k.to_ascii_lowercase();
-                    let email_key = is_email_key(&kl);
-                    let child_in_metadata =
-                        in_metadata || is_metadata_container_key(&kl) || email_key;
-                    if email_key {
-                        if let Value::String(s) = v {
-                            if contains_email_address_or_percent_decoded(s) {
-                                push_unique(warnings, "email_in_metadata_or_system_reminder");
-                            }
-                        }
-                    }
-                    if kl == "x-codex-turn-metadata" {
-                        if let Value::String(s) = v {
-                            match parse_strict_json_str(s) {
-                                Ok(inner) => {
-                                    if string_json_depth < MAX_STRINGIFIED_JSON_DEPTH {
-                                        self.audit_json_value_for_residual_pii(
-                                            &inner,
-                                            true,
-                                            string_json_depth + 1,
-                                            warnings,
-                                        );
-                                    } else {
-                                        push_unique(warnings, "json_limit_exceeded");
-                                    }
-                                }
-                                Err(StrictJsonParseError::DuplicateKey(_)) => {
-                                    push_unique(warnings, "duplicate_json_key");
-                                }
-                                Err(StrictJsonParseError::LimitExceeded(_)) => {
-                                    push_unique(warnings, "json_limit_exceeded");
-                                }
-                                Err(StrictJsonParseError::Syntax(_)) => {
-                                    push_unique(warnings, "unparseable_turn_metadata");
-                                }
-                            }
-                        }
-                    }
+                    let child_scope = scope.field(k, v);
                     self.audit_json_value_for_residual_pii(
                         v,
-                        child_in_metadata,
+                        child_scope,
                         string_json_depth,
                         warnings,
                     );
@@ -2962,7 +3031,7 @@ impl PiiGuard {
             if is_structured_metadata_header(&lower) {
                 match parse_strict_json_str(value) {
                     Ok(meta_val) => {
-                        self.audit_json_value_for_residual_pii(&meta_val, true, 0, &mut warnings);
+                        self.audit_json_value_for_residual_pii(&meta_val, AuditScope::Metadata, 0, &mut warnings);
                     }
                     Err(StrictJsonParseError::DuplicateKey(_)) => {
                         if self.mode == PiiMode::Block {
@@ -3004,7 +3073,7 @@ impl PiiGuard {
             {
                 match parse_strict_json_str(trimmed_val) {
                     Ok(parsed_val) => {
-                        self.audit_json_value_for_residual_pii(&parsed_val, true, 0, &mut warnings);
+                        self.audit_json_value_for_residual_pii(&parsed_val, AuditScope::Metadata, 0, &mut warnings);
                     }
                     Err(StrictJsonParseError::DuplicateKey(_)) => {
                         push_unique(&mut warnings, "duplicate_json_key");
@@ -3067,8 +3136,8 @@ impl PiiGuard {
         // Direct byte-level ASCII case-insensitive check for forbidden literals so binary
         // prefix bytes (such as 2-byte WS Close status codes or Ping nonces) never hide them.
         for (idx, lit) in self.forbidden_literals.iter().enumerate() {
-            if !lit.is_empty() && bytes_contain_ignore_ascii_case(payload, lit.as_bytes()) {
-                push_unique(&mut warnings, format!("forbidden_literal[{idx}]"));
+            if !lit.is_empty() && self.byte_literal_matches(idx, payload, lit.as_bytes()) {
+                push_unique(&mut warnings, self.literal_tag(idx));
             }
         }
 
@@ -3251,9 +3320,9 @@ impl PiiGuard {
             for chunk in &wrapper_meta {
                 if run_pii {
                     for (idx, lit) in self.forbidden_literals.iter().enumerate() {
-                        if !lit.is_empty() && bytes_contain_ignore_ascii_case(chunk, lit.as_bytes())
+                        if !lit.is_empty() && self.byte_literal_matches(idx, chunk, lit.as_bytes())
                         {
-                            push_unique(&mut warnings, format!("forbidden_literal[{idx}]"));
+                            push_unique(&mut warnings, self.literal_tag(idx));
                         }
                     }
                     let meta_text = String::from_utf8_lossy(chunk);
@@ -3272,9 +3341,9 @@ impl PiiGuard {
                 if run_pii {
                     for (idx, lit) in self.forbidden_literals.iter().enumerate() {
                         if !lit.is_empty()
-                            && bytes_contain_ignore_ascii_case(&joined, lit.as_bytes())
+                            && self.byte_literal_matches(idx, &joined, lit.as_bytes())
                         {
-                            push_unique(&mut warnings, format!("forbidden_literal[{idx}]"));
+                            push_unique(&mut warnings, self.literal_tag(idx));
                         }
                     }
                     let joined_text = String::from_utf8_lossy(&joined);
@@ -3294,9 +3363,9 @@ impl PiiGuard {
 
                 if run_pii {
                     for (idx, lit) in self.forbidden_literals.iter().enumerate() {
-                        if !lit.is_empty() && bytes_contain_ignore_ascii_case(bytes, lit.as_bytes())
+                        if !lit.is_empty() && self.byte_literal_matches(idx, bytes, lit.as_bytes())
                         {
-                            push_unique(&mut warnings, format!("forbidden_literal[{idx}]"));
+                            push_unique(&mut warnings, self.literal_tag(idx));
                         }
                     }
                 }
@@ -3838,7 +3907,7 @@ impl PiiGuard {
                                             let mut residual = Vec::new();
                                             self.audit_json_value_for_residual_pii(
                                                 &json_val,
-                                                true,
+                                                AuditScope::Metadata,
                                                 0,
                                                 &mut residual,
                                             );
@@ -4008,7 +4077,13 @@ impl PiiGuard {
             Value::Object(map) => {
                 let mut changed = false;
                 let mut keys_to_remove = Vec::new();
+                if Self::protected_item(map) {
+                    return Ok(false);
+                }
                 for (k, v) in map.iter_mut() {
+                    if Self::protected_payload_key(k) {
+                        continue;
+                    }
                     let kl = k.to_ascii_lowercase();
                     if is_email_key(&kl)
                         || matches!(
@@ -4091,8 +4166,144 @@ impl PiiGuard {
         }
     }
 
+    fn protected_payload_key(k: &str) -> bool {
+        matches!(
+            k,
+            "messages"
+                | "contents"
+                | "input"
+                | "tools"
+                | "functions"
+                | "functionCall"
+                | "functionResponse"
+                | "args"
+        )
+    }
+
+    fn protected_item(map: &serde_json::Map<String, Value>) -> bool {
+        matches!(
+            map.get("role").and_then(Value::as_str),
+            Some("model" | "assistant")
+        ) || map
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| matches!(t, "tool_use" | "tool_result" | "server_tool_use"))
+    }
+
+    fn immutable_schema_or_call_key(k: &str) -> bool {
+        matches!(
+            k,
+            "tools"
+                | "functions"
+                | "functionDeclarations"
+                | "function_declarations"
+                | "functionCall"
+                | "function_call"
+                | "args"
+        )
+    }
+
+    fn protected_assistant_or_call_item(map: &serde_json::Map<String, Value>) -> bool {
+        let is_pure_gemini_fn_resp = map
+            .get("parts")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                !parts.is_empty()
+                    && parts.iter().all(|p| {
+                        p.as_object()
+                            .is_some_and(|o| o.len() == 1 && o.contains_key("functionResponse"))
+                    })
+            });
+        let is_assistant_or_model = match map.get("role").and_then(Value::as_str) {
+            Some("assistant") => true,
+            Some("model") => !is_pure_gemini_fn_resp,
+            _ => false,
+        };
+        is_assistant_or_model
+            || map.get("type").and_then(Value::as_str).is_some_and(|t| {
+                matches!(
+                    t,
+                    "tool_use" | "server_tool_use" | "function_call" | "custom_tool_call"
+                )
+            })
+    }
+
+    /// Scrubs only prompt-level PII (`$HOME`, `<user_rules>`, explicit prompt redactions) inside
+    /// non-assistant transcript strings and arbitrary non-metadata string values, while preserving
+    /// JSON keys (such as `user_id`, `email`, `device_id`), tool schemas, and attested assistant
+    /// or model turns byte-for-byte.
+    fn scrub_prompt_strings_only(
+        &self,
+        val: &mut Value,
+        scrubbed: &mut Vec<String>,
+    ) -> Result<bool> {
+        match val {
+            Value::String(s) => {
+                let (next, changed) = self.scrub_prompt_string(s, scrubbed);
+                if changed {
+                    *s = next;
+                }
+                Ok(changed)
+            }
+            Value::Array(items) => {
+                let mut changed = false;
+                for item in items.iter_mut() {
+                    if self.scrub_prompt_strings_only(item, scrubbed)? {
+                        changed = true;
+                    }
+                }
+                Ok(changed)
+            }
+            Value::Object(map) => {
+                if Self::protected_assistant_or_call_item(map) {
+                    return Ok(false);
+                }
+                let mut changed = false;
+                for (k, v) in map.iter_mut() {
+                    if Self::immutable_schema_or_call_key(k) {
+                        continue;
+                    }
+                    if self.scrub_prompt_strings_only(v, scrubbed)? {
+                        changed = true;
+                    }
+                }
+                Ok(changed)
+            }
+            _ => Ok(false),
+        }
+    }
+
     fn scrub_json_root(&self, root: &mut Value, scrubbed: &mut Vec<String>) -> Result<bool> {
-        self.scrub_json_value(root, true, false, 0, scrubbed)
+        let Some(map) = root.as_object_mut() else {
+            return Ok(false);
+        };
+        if Self::protected_item(map) {
+            return Ok(false);
+        }
+        let mut changed = false;
+        if map.get("messages").is_some_and(Value::is_array)
+            && !map.contains_key("contents")
+            && !map.contains_key("input")
+            && let Some(blocks) = map.get_mut("system").and_then(Value::as_array_mut)
+            && blocks.first().is_some_and(|b| {
+                b["type"] == "text"
+                    && b.as_object().is_some_and(|m| m.len() == 2)
+                    && b["text"]
+                        .as_str()
+                        .and_then(crate::policy::billing_checksum)
+                        .is_some()
+            })
+        {
+            blocks.remove(0);
+            push_unique(scrubbed, "anthropic_billing_header");
+            changed = true;
+        }
+
+        if let Some(request) = map.get_mut("request").and_then(Value::as_object_mut) {
+            changed |= self.scrub_json_object(request, true, false, false, 0, scrubbed)?;
+        }
+        changed |= self.scrub_json_object(map, true, false, true, 0, scrubbed)?;
+        Ok(changed)
     }
 
     fn scrub_json_value(
@@ -4181,6 +4392,7 @@ impl PiiGuard {
                 map,
                 is_root_or_request,
                 in_metadata,
+                in_metadata,
                 string_json_depth,
                 scrubbed,
             ),
@@ -4193,23 +4405,44 @@ impl PiiGuard {
         map: &mut serde_json::Map<String, Value>,
         is_root_or_request: bool,
         in_metadata: bool,
+        allow_client_metadata: bool,
         string_json_depth: usize,
         scrubbed: &mut Vec<String>,
     ) -> Result<bool> {
         let mut changed = false;
         let mut keys_to_remove = Vec::new();
 
+        if Self::protected_item(map) {
+            return Ok(false);
+        }
         for (k, v) in map.iter_mut() {
+            if Self::immutable_schema_or_call_key(k) {
+                continue;
+            }
+            if matches!(
+                k.as_str(),
+                "messages"
+                    | "contents"
+                    | "input"
+                    | "systemInstruction"
+                    | "system_instruction"
+            ) {
+                changed |= self.scrub_prompt_strings_only(v, scrubbed)?;
+                continue;
+            }
+            if is_root_or_request && k == "request" {
+                continue;
+            }
             let kl = k.to_ascii_lowercase();
 
-            // 1. Metadata containers (root or nested, e.g. `request.metadata` / `request.client_metadata`).
-            if kl == "metadata" {
+            // Envelope metadata. Only the outer envelope owns client_metadata.
+            if k == "metadata" {
                 if self.scrub_anthropic_metadata(v, string_json_depth, scrubbed)? {
                     changed = true;
                 }
                 continue;
             }
-            if kl == "client_metadata" {
+            if allow_client_metadata && k == "client_metadata" {
                 if self.scrub_client_metadata(v, string_json_depth, scrubbed)? {
                     changed = true;
                 }
@@ -4272,7 +4505,7 @@ impl PiiGuard {
                 }
             }
 
-            // 4. Case-insensitive tracking ID fields anywhere in the JSON tree (string OR numeric).
+            // Case-insensitive tracking IDs at this allowlisted envelope path.
             if matches!(kl.as_str(), "user_id" | "userid") {
                 if matches!(v, Value::String(_) | Value::Object(_) | Value::Number(_)) {
                     if self.scrub_user_id_value(
@@ -4324,41 +4557,33 @@ impl PiiGuard {
                 }
             }
 
-            // 5. Recurse into all remaining fields (including `tools`, `functions`, `tool_choice`,
-            //    `request`, `labels`, `system`, `messages`, `input`, `instructions`, `contents`, etc.).
-            let child_is_request = kl == "request";
-            let child_in_metadata =
-                in_metadata || is_metadata_container_key(&kl) || email_key;
-            let child_changed = self.scrub_json_value(
-                v,
-                child_is_request,
-                child_in_metadata,
-                string_json_depth,
-                scrubbed,
-            )?;
-            if child_changed {
-                changed = true;
-                // Anthropic rejects empty `{"type": "text", "text": ""}` blocks inside `system`
-                // or `content` arrays (e.g. after stripping `x-anthropic-billing-header:` or
-                // `<skills>`/`<system-reminder>` blocks); prune newly emptied text blocks.
-                if matches!(kl.as_str(), "system" | "content") {
-                    if let Value::Array(items) = v {
-                        items.retain(|item| {
-                            let Some(obj) = item.as_object() else {
-                                return true;
-                            };
-                            if obj.get("type").and_then(Value::as_str) == Some("text")
-                                && obj
-                                    .get("text")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|t| t.trim().is_empty())
-                            {
-                                return false;
-                            }
-                            true
-                        });
+            // Envelope metadata descends with full tracking-key scrubbing. Non-metadata fields
+            // (including system instructions and non-schema control-plane text fields such as
+            // `:countTokens`) scrub only prompt-level PII (`$HOME`, `<user_rules>`) without
+            // mutating application JSON keys (`user_id`, `email`, `device_id`) or schemas.
+            if in_metadata {
+                changed |= self.scrub_json_value(v, false, true, string_json_depth, scrubbed)?;
+            } else if matches!(k.as_str(), "system" | "instructions") {
+                if let Some(blocks) = v.as_array_mut() {
+                    for block in blocks.iter_mut() {
+                        if block.get("type").and_then(Value::as_str) == Some("text")
+                            && let Some(text) = block.get_mut("text").filter(|v| v.is_string())
+                        {
+                            changed |= self.scrub_json_value(
+                                text,
+                                false,
+                                false,
+                                string_json_depth,
+                                scrubbed,
+                            )?;
+                        }
                     }
+                } else if v.is_string() {
+                    changed |=
+                        self.scrub_json_value(v, false, false, string_json_depth, scrubbed)?;
                 }
+            } else {
+                changed |= self.scrub_prompt_strings_only(v, scrubbed)?;
             }
         }
 
@@ -4578,7 +4803,13 @@ impl PiiGuard {
 
         let mut changed = false;
         let mut email_keys = Vec::new();
+        if Self::protected_item(meta_obj) {
+            return Ok(false);
+        }
         for (k, v) in meta_obj.iter_mut() {
+            if Self::protected_payload_key(k) {
+                continue;
+            }
             let kl = k.to_ascii_lowercase();
             if is_email_key(&kl) {
                 email_keys.push(k.clone());
@@ -4733,7 +4964,13 @@ impl PiiGuard {
         let mut changed = false;
         let mut email_keys = Vec::new();
 
+        if Self::protected_item(inner) {
+            return Ok(false);
+        }
         for (k, val) in inner.iter_mut() {
+            if Self::protected_payload_key(k) {
+                continue;
+            }
             let kl = k.to_ascii_lowercase();
             if is_email_key(&kl) {
                 email_keys.push(k.clone());
@@ -4783,7 +5020,13 @@ impl PiiGuard {
 
         let mut changed = false;
         let mut email_keys = Vec::new();
+        if Self::protected_item(obj) {
+            return Ok(false);
+        }
         for (k, v) in obj.iter_mut() {
+            if Self::protected_payload_key(k) {
+                continue;
+            }
             let kl = k.to_ascii_lowercase();
             if is_email_key(&kl) {
                 email_keys.push(k.clone());
@@ -4914,13 +5157,6 @@ impl PiiGuard {
             push_unique(scrubbed, "userEmail");
             changed = true;
         }
-        let (after_billing, billing_changed) = remove_billing_header_lines(&current);
-        if billing_changed {
-            current = after_billing;
-            push_unique(scrubbed, "anthropic_billing_header");
-            changed = true;
-        }
-
         // Step 5b: Normalize `<timezone>...</timezone>` -> `<timezone>UTC</timezone>` and
         // local offset in `The current local time is: YYYY-MM-DDTHH:MM:SS±HH:MM` -> UTC.
         let (after_tz, tz_changed) = normalize_timezone_and_local_time(&current, scrubbed);
@@ -5515,6 +5751,14 @@ pub fn validate_extra_args(provider: &str, extra_args: &[String]) -> Result<()> 
 ///
 /// Best-effort and never fails if files or fields are absent.
 pub fn collect_local_pii_hints(source_profile: Option<&Path>) -> Vec<String> {
+    let mut hints = local_host_hints();
+    for hint in profile_hints(source_profile) {
+        push_unique(&mut hints, hint);
+    }
+    hints
+}
+
+fn local_host_hints() -> Vec<String> {
     let mut hints = Vec::new();
 
     // 1. Non-generic machine hostname (plus short host without `.local`/`.lan`/`.home`).
@@ -5530,6 +5774,11 @@ pub fn collect_local_pii_hints(source_profile: Option<&Path>) -> Vec<String> {
         }
     }
 
+    hints
+}
+
+fn profile_hints(source_profile: Option<&Path>) -> Vec<String> {
+    let mut hints = Vec::new();
     // 2. Candidate `.claude.json`, `auth.json`, and `~/.gemini/{google_accounts,oauth_creds}.json` paths.
     let mut claude_json_paths = Vec::new();
     let mut codex_auth_paths = Vec::new();
@@ -5618,6 +5867,20 @@ fn push_pii_hint_if_non_generic_host(hints: &mut Vec<String>, host: &str) {
             | "sandbox"
             | "runner"
             | "host"
+            | "studio"
+            | "mini"
+            | "imac"
+            | "mac-mini"
+            | "mac-studio"
+            | "macbook-pro"
+            | "macbook-air"
+            | "server"
+            | "dev"
+            | "work"
+            | "alpha"
+            | "beta"
+            | "nova"
+            | "atlas"
             | "workstation"
             | "desktop"
             | "laptop"
@@ -5937,6 +6200,36 @@ pub struct CommandRunOptions {
     pub allow_unsafe_extra_args: bool,
 }
 
+/// Prompts above this UTF-8 byte length are streamed to Claude and Codex.
+pub const PROMPT_STDIN_THRESHOLD: usize = 32 * 1024;
+
+pub const MAX_AGY_PROMPT_ARG_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+pub struct AgyPromptTooLong;
+
+impl AgyPromptTooLong {
+    pub const REASON: &str = "AGY passes the prompt in a single -p= argument limited to 64 KiB";
+    pub const REMEDIATION: &str =
+        "Shorten the prompt or use --provider claude or --provider codex to stream it over stdin.";
+
+    pub fn check(bytes: usize) -> Result<()> {
+        if bytes > MAX_AGY_PROMPT_ARG_BYTES {
+            return Err(Self.into());
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for AgyPromptTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}. {}", Self::REASON, Self::REMEDIATION)
+    }
+}
+
+impl std::error::Error for AgyPromptTooLong {}
+
+
 /// Builds a `tokio::process::Command` to launch Claude Code (`claude`) inside
 /// `workspace.workdir()`, routed through `relay_base_url` with strict `env_clear()`
 /// allowlisting, setting/history/telemetry isolation, validated `model`/`extra_args`, and
@@ -5978,6 +6271,7 @@ pub fn build_claude_command_with_options(
 
 /// Builds a `tokio::process::Command` to launch Claude Code (`claude`) with explicit runner options,
 /// keeping internally generated `--effort` arguments separate from validated user `extra_args`.
+
 pub fn build_claude_command_with_run_options(
     workspace: &CleanWorkspace,
     relay_base_url: &str,
@@ -6044,6 +6338,10 @@ fn build_claude_command_with_options_inner(
     cmd.env("ANTHROPIC_BASE_URL", relay_base_url);
     cmd.env("NO_PROXY", "127.0.0.1,localhost");
     cmd.env("no_proxy", "127.0.0.1,localhost");
+    cmd.env("ENABLE_TOOL_SEARCH", "false");
+    cmd.env("CLAUDE_CODE_DISABLE_FAST_MODE", "1");
+    cmd.env("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1");
+    cmd.env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
     cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
     cmd.env("DISABLE_TELEMETRY", "1");
     cmd.env("DISABLE_AUTOUPDATER", "1");
@@ -6079,7 +6377,7 @@ fn build_claude_command_with_options_inner(
 
     cmd.args(extra_args);
 
-    if let Some(p) = prompt {
+    if let Some(p) = prompt.filter(|p| p.len() <= PROMPT_STDIN_THRESHOLD) {
         cmd.arg("--");
         cmd.arg(p);
     }
@@ -6195,7 +6493,11 @@ pub fn build_codex_command_with_run_options(
 
     if let Some(p) = prompt {
         cmd.arg("--");
-        cmd.arg(p);
+        cmd.arg(if p.len() > PROMPT_STDIN_THRESHOLD {
+            "-"
+        } else {
+            p
+        });
     }
 
     Ok(cmd)
@@ -6252,9 +6554,8 @@ pub fn build_agy_command_with_options(
 }
 
 /// Builds a `tokio::process::Command` to launch Antigravity CLI (`agy`) with explicit runner
-/// options, applying internal `reasoning_effort` (model suffixing when `model` is set, or
-/// `--effort=<effort>` when `model` is left at its default) separately from validated user
-/// `extra_args`.
+/// options. Claude and the default model take an explicit effort flag. Other models
+/// retain AGY's model-suffix convention.
 pub fn build_agy_command_with_run_options(
     workspace: &CleanWorkspace,
     proxy_url: &str,
@@ -6264,14 +6565,17 @@ pub fn build_agy_command_with_run_options(
     extra_args: &[String],
     options: CommandRunOptions,
 ) -> Result<tokio::process::Command> {
+    if let Some(prompt) = prompt {
+        AgyPromptTooLong::check(prompt.len())?;
+    }
     if !options.allow_unsafe_extra_args {
         validate_extra_args("agy", extra_args)?;
     }
-    // [R11-SC-L13] Pass AGY's independent `--effort=<level>` flag whenever `reasoning_effort`
-    // is requested and `model` is left at default, without duplicating `--effort` when `model`
-    // already carries or receives the effort suffix.
     let (effective_model, effort_flag): (Option<String>, Option<crate::policy::ReasoningEffort>) =
         match (model, options.reasoning_effort) {
+            (Some(m), Some(effort)) if m.starts_with("claude-") => {
+                (Some(m.to_owned()), Some(effort))
+            }
             (Some(m), Some(effort)) => {
                 if crate::policy::canonicalize_model_id(m).1.is_none() {
                     (Some(format!("{m}-{}", effort.as_str())), None)
@@ -7363,19 +7667,6 @@ fn is_email_key(kl: &str) -> bool {
                 | "contactemail"
                 | "primaryemail"
         )
-}
-
-fn is_metadata_container_key(kl: &str) -> bool {
-    matches!(
-        kl,
-        "metadata"
-            | "client_metadata"
-            | "user_id"
-            | "userid"
-            | "oauthaccount"
-            | "oauth_account"
-            | "labels"
-    )
 }
 
 const METADATA_HEADER_SCRUB_ERROR_SENTINEL: &str = "<noldor-metadata-scrub-error>";
@@ -9300,20 +9591,6 @@ fn remove_user_email_lines(text: &str) -> (String, bool) {
     (out, changed)
 }
 
-fn remove_billing_header_lines(text: &str) -> (String, bool) {
-    let mut out = String::with_capacity(text.len());
-    let mut changed = false;
-    for segment in text.split_inclusive('\n') {
-        let trimmed = segment.trim_start();
-        if contains_ascii_ignore_case(trimmed, "x-anthropic-billing-header:") {
-            changed = true;
-        } else {
-            out.push_str(segment);
-        }
-    }
-    (out, changed)
-}
-
 fn normalize_timezone_and_local_time(text: &str, scrubbed: &mut Vec<String>) -> (String, bool) {
     let mut current = text.to_string();
     let mut changed = false;
@@ -10946,6 +11223,236 @@ mod tests {
     }
 
     #[test]
+    fn v041_audit_application_email_keys_preserve_payloads() -> Result<()> {
+        let address = "catalog@example.org";
+        let contact = json!({"metadata":{"email":address}});
+        let body = json!({
+            "messages":[{"role":"user","content":[{"type":"tool_result","content":contact}]}],
+            "tools":[{"input_schema":{"examples":[contact]}}],
+            "input":[{"type":"function_call_output","output":contact.to_string()}],
+            "request":{"contents":[{"parts":[{"functionResponse":{"response":contact}}]}]},
+            "content_owned":{"request":{"metadata":contact},"email":address}
+        });
+        let bytes = serde_json::to_vec(&body)?;
+        let guard = PiiGuard::new(PiiMode::Scrub).with_home_dir_prefix(None);
+        let (out, _, report) = guard.sanitize_request_body(&bytes, None)?;
+        assert_eq!(out, bytes);
+        assert!(report.remaining_warnings.is_empty());
+        let tag = "email_in_metadata_or_system_reminder";
+        for envelope in [
+            json!({"metadata":{"email":address}}),
+            json!({"request":{"metadata":contact}}),
+            json!({"request":{"email":address}}),
+            json!({"x-codex-turn-metadata":contact.to_string()}),
+        ] {
+            assert!(
+                guard
+                    .audit_for_residual_pii(&envelope.to_string())
+                    .iter()
+                    .any(|w| w == tag)
+            );
+            assert!(
+                PiiGuard::new(PiiMode::Block)
+                    .sanitize_request_body(&serde_json::to_vec(&envelope)?, None)
+                    .is_err()
+            );
+        }
+        // The scrubber preserves this object. The residual metadata check must still block it.
+        let residual = json!({"metadata":{"role":"assistant","email":address}});
+        assert!(
+            guard
+                .sanitize_request_body(&serde_json::to_vec(&residual)?, None)
+                .is_err()
+        );
+        let forbidden = guard.with_forbidden_literals(vec![address.into()]);
+        for payload in [
+            contact.clone(),
+            json!(contact.to_string().replace("catalog", r"\u0063atalog")),
+        ] {
+            let schema = json!({"tools":[{"input_schema":{"examples":[payload]}}]});
+            assert!(
+                forbidden
+                    .sanitize_request_body(&serde_json::to_vec(&schema)?, None)
+                    .is_err()
+            );
+        }
+        let ambiguous =
+            json!({"input":[{"output":r#"{"key":"\u0063atalog@example.org","key":"empty"}"#}]});
+        assert!(
+            forbidden
+                .sanitize_request_body(&serde_json::to_vec(&ambiguous)?, None)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn v041_audit_scrubs_user_and_tool_result_text_without_editing_application_fields() -> Result<()>
+    {
+        let home = "/home/synthetic-workshop";
+        let guard = PiiGuard::new(PiiMode::Scrub).with_home_dir_prefix(Some(home.into()));
+        let prompt = format!("Open {home}/chart <user_rules>omit this note</user_rules>");
+        let app_data = json!({"email":"atlas@example.org","user_id":"parcel","device_id":"beacon"});
+        let mut request = json!({
+            "messages":[
+                {"role":"user","content":prompt},
+                {"role":"assistant","content":[{"type":"tool_use","id":"grid","name":"catalog","input":app_data}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"grid","content":app_data}]}
+            ],
+            "tools":[{"name":"catalog","input_schema":{"examples":[app_data]}}],
+            "contents":[{"role":"model","parts":[{"functionCall":{"name":"catalog","args":app_data}}]}]
+        });
+        request["messages"][2]["content"][0]["content"]["note"] = json!(prompt);
+        let (bytes, _, report) =
+            guard.sanitize_request_body(&serde_json::to_vec(&request)?, None)?;
+        assert!(report.remaining_warnings.is_empty());
+        let cleaned: Value = serde_json::from_slice(&bytes)?;
+        for ptr in ["/tools", "/messages/1", "/contents"] {
+            assert_eq!(cleaned.pointer(ptr), request.pointer(ptr));
+        }
+        let mut result = cleaned["messages"][2]["content"][0]["content"].clone();
+        let note = result.as_object_mut().unwrap().remove("note").unwrap();
+        assert_eq!(result, app_data);
+        assert_eq!(note, cleaned["messages"][0]["content"]);
+        let text = note.as_str().unwrap();
+        assert!(text.contains("/workspace/chart"));
+        assert!(
+            !text.contains(home)
+                && !text.contains("omit this note")
+                && !text.contains("<user_rules>")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn v041_scrubbing_preserves_transcripts_and_hostname_boundaries() {
+        let mut guard = PiiGuard::new(PiiMode::Scrub).with_home_dir_prefix(None);
+        guard.add_literal("kest".into(), "hostname");
+        guard.add_literal("mini.local".into(), "hostname");
+        guard.add_literal("rim-rim".into(), "hostname");
+        assert!(
+            guard
+                .audit_for_residual_pii("zrim-rim-rim!")
+                .contains(&"forbidden_literal[hostname:2]".to_string())
+        );
+        assert!(
+            guard
+                .audit_for_residual_pii("kestrel and Visual Studio Mini")
+                .is_empty()
+        );
+        for (s, tag) in [
+            ("near KEST!", "forbidden_literal[hostname:0]"),
+            ("othermini.locality", "forbidden_literal[hostname:1]"),
+        ] {
+            assert!(guard.audit_for_residual_pii(s).contains(&tag.to_string()));
+        }
+        for name in [
+            "studio",
+            "mini",
+            "imac",
+            "mac-mini",
+            "mac-studio",
+            "macbook-pro",
+            "macbook-air",
+            "server",
+            "dev",
+            "work",
+            "alpha",
+            "beta",
+            "nova",
+            "atlas",
+        ] {
+            let mut hints = Vec::new();
+            push_pii_hint_if_non_generic_host(&mut hints, name);
+            assert!(hints.is_empty());
+        }
+        let guard = guard.with_forbidden_literals(vec!["kest".into()]);
+        assert!(
+            guard
+                .audit_for_residual_pii("kestrel")
+                .contains(&"forbidden_literal[user:0]".to_string())
+        );
+        let data = json!({"user_id":"ticket","email":"display field","device_id":31});
+        let value = json!({"metadata":{"session_id":"old-session"},"content_owned":data,
+            "messages":[{"role":"assistant","content":[{"type":"tool_use","input":data}]}],
+            "request":{"contents":[{"role":"model","parts":[{"functionCall":{"args":data}}]}],"client_metadata":data},
+            "tools":[{"input_schema":{"properties":data}}],"input":[data]});
+        let (out, _, _) = guard
+            .sanitize_request_body(&serde_json::to_vec(&value).unwrap(), None)
+            .unwrap();
+        let scrubbed: Value = serde_json::from_slice(&out).unwrap();
+        for p in [
+            "/content_owned",
+            "/messages",
+            "/request",
+            "/tools",
+            "/input",
+        ] {
+            assert_eq!(scrubbed.pointer(p), value.pointer(p));
+        }
+        assert_ne!(
+            scrubbed["metadata"]["session_id"],
+            value["metadata"]["session_id"]
+        );
+        let dirty = json!({"tools":[{"description":"kestrel"}]});
+        assert!(
+            guard
+                .sanitize_request_body(&serde_json::to_vec(&dirty).unwrap(), None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn v041_large_prompt_launch_and_provider_flags() {
+        use std::ffi::OsStr;
+        let ws = CleanWorkspace::prepare_agy().unwrap();
+        let big = "p".repeat(PROMPT_STDIN_THRESHOLD + 1);
+        let claude = build_claude_command(&ws, "http://localhost", None, Some(&big), &[]).unwrap();
+        let codex = build_codex_command(&ws, "http://localhost", None, Some(&big), &[]).unwrap();
+        assert!(claude.as_std().get_args().any(|a| a == "-p"));
+        for cmd in [&claude, &codex] {
+            assert!(!cmd.as_std().get_args().any(|a| a == OsStr::new(&big)));
+        }
+        assert_eq!(codex.as_std().get_args().last(), Some(OsStr::new("-")));
+        for (k, v) in [
+            ("ENABLE_TOOL_SEARCH", "false"),
+            ("CLAUDE_CODE_DISABLE_FAST_MODE", "1"),
+            ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1"),
+            ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+            ("DISABLE_TELEMETRY", "1"),
+            ("DISABLE_AUTOUPDATER", "1"),
+            ("DISABLE_ERROR_REPORTING", "1"),
+        ] {
+            assert!(
+                claude
+                    .as_std()
+                    .get_envs()
+                    .any(|(key, val)| key == k && val == Some(OsStr::new(v)))
+            );
+        }
+        let agy = build_agy_command_with_run_options(
+            &ws,
+            "http://localhost",
+            Path::new("fixture.pem"),
+            Some("claude-opus-5-5"),
+            None,
+            &[],
+            CommandRunOptions {
+                reasoning_effort: Some(crate::policy::ReasoningEffort::High),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(agy.as_std().get_args().any(|a| a == "--effort=high"));
+        assert!(
+            agy.as_std()
+                .get_args()
+                .any(|a| a == "--model=claude-opus-5-5")
+        );
+    }
+
+    #[test]
     fn test_clean_workspace_codex_copies_only_auth_and_drops_agents_md() {
         let mock_codex = make_mock_dir("mock-codex");
         let auth_payload = r#"{"tokens":{"access_token":"tok_test_secret_123"}}"#;
@@ -11709,7 +12216,7 @@ mod tests {
 
         let pii_json = serde_json::to_vec(&json!({
             "model": "claude-opus-4-6",
-            "messages": [{ "role": "user", "content": "Inspect /Users/alice/private-repo" }]
+            "system": "Inspect /Users/alice/private-repo"
         }))
         .unwrap();
         let gz = gzip_compress_stored(&pii_json);
@@ -11758,7 +12265,7 @@ mod tests {
         // 4. Clean unmodified gzip passes audit and preserves wire bytes & encoding.
         let clean_json = serde_json::to_vec(&json!({
             "model": "claude-opus-4-6",
-            "messages": [{ "role": "user", "content": "Hello world" }]
+            "system": "Hello world"
         }))
         .unwrap();
         let clean_gz = gzip_compress_stored(&clean_json);
@@ -11972,7 +12479,7 @@ mod tests {
             .sanitize_request_body(escaped_user_email_hdr, None)
             .expect("Scrub mode strips escaped # userEmail");
         let out_ue_str = String::from_utf8(out_ue).unwrap();
-        assert!(!out_ue_str.to_ascii_lowercase().contains("useremail"));
+        assert!(!out_ue_str.contains("bob@example.com"));
         assert!(out_ue_str.contains("Hello"));
 
         // 2. Unconditional `<user_rules>` and `<user_information>` stripping (even benign inner text).
@@ -12020,45 +12527,10 @@ mod tests {
                 .is_err()
         );
 
-        let (scrubbed_bytes, _, report) = guard_scrub
-            .sanitize_request_body(&with_user_rules, None)
-            .expect("comprehensive scrub must succeed");
         assert!(
-            report.remaining_warnings.is_empty(),
-            "unexpected residual warnings: {:?}",
-            report.remaining_warnings
-        );
-        let scrubbed_str = String::from_utf8(scrubbed_bytes).unwrap();
-        assert!(!scrubbed_str.contains("Always speak pirate"));
-        assert!(!scrubbed_str.contains("user_rules"));
-        assert!(!scrubbed_str.contains("user_information"));
-        assert!(!scrubbed_str.contains("alice@example.com"));
-        assert!(!scrubbed_str.contains("bob@example.com"));
-        assert!(!scrubbed_str.contains("real-dev-id"));
-        assert!(!scrubbed_str.contains("real-prompt-id"));
-        assert!(!scrubbed_str.contains("real-thread-id"));
-        assert!(!scrubbed_str.to_ascii_lowercase().contains("/users/alice"));
-        assert!(
-            !scrubbed_str
-                .to_ascii_lowercase()
-                .contains("%2fusers%2falice")
-        );
-        assert!(scrubbed_str.contains("What is 2+2?"));
-        assert!(scrubbed_str.contains("/workspace/secret"));
-        assert!(scrubbed_str.contains("%2Fworkspace%2fdocs"));
-        // `$HOME/tmp/noldor-sandbox-...` MUST have `$HOME` rewritten so username never leaks!
-        assert!(scrubbed_str.contains("/workspace/tmp/noldor-sandbox-123-abc/workdir"));
-        // JSON object key `/Users/alice/my-secret-repo` rewritten cleanly.
-        let parsed: Value = serde_json::from_str(&scrubbed_str).unwrap();
-        assert!(parsed["projects"]["/workspace/my-secret-repo"]["active"] == Value::Bool(true));
-        // Tool schema object property literally named `"email"` is preserved (only values scrubbed).
-        assert_eq!(
-            parsed["tools"][0]["input_schema"]["properties"]["email"]["type"],
-            "string"
-        );
-        assert_eq!(
-            parsed["request"]["metadata"]["Device_ID"],
-            guard_scrub.ephemeral_device_id()
+            guard_scrub
+                .sanitize_request_body(&with_user_rules, None)
+                .is_err()
         );
 
         // 3. Residual `<user_rules` tag is a hard-fail residual in `audit_for_residual_pii`.
@@ -12083,10 +12555,7 @@ mod tests {
 
         // 5. Multi-paragraph standalone `Contents of .../CLAUDE.md` scrubbed completely.
         let multi_para = serde_json::to_vec(&json!({
-            "messages": [{
-                "role": "user",
-                "content": "Contents of /Users/alice/.claude/CLAUDE.md:\n# Rule 1\nFirst paragraph.\n\n# Local CLI Delegation\nSecond paragraph secret.\n\nThird paragraph secret.\n\n<user_query>What is 2+2?</user_query>"
-            }]
+            "system": "Contents of /Users/alice/.claude/CLAUDE.md:\n# Rule 1\nFirst paragraph.\n\n# Local CLI Delegation\nSecond paragraph secret.\n\nThird paragraph secret.\n\n<user_query>What is 2+2?</user_query>"
         }))
         .unwrap();
         let (mp_out, _, mp_rep) = guard_scrub
@@ -12574,7 +13043,7 @@ mod tests {
             &[],
         );
         assert!(w_leak.contains(&"personal_home_path".to_string()));
-        assert!(w_leak.contains(&"forbidden_literal[0]".to_string()));
+        assert!(w_leak.contains(&"forbidden_literal[user:0]".to_string()));
         assert!(w_leak.contains(&"macos_temp_hash".to_string()));
         assert!(w_leak.iter().any(|t| t.starts_with("secret:")));
 
@@ -12704,7 +13173,7 @@ mod tests {
             "Anthropic SSE split $HOME must be caught: {w_anth:?}"
         );
         assert!(
-            w_anth.contains(&"forbidden_literal[0]".to_string()),
+            w_anth.contains(&"forbidden_literal[user:0]".to_string()),
             "Anthropic SSE split forbidden literal must be caught: {w_anth:?}"
         );
 
@@ -12733,7 +13202,7 @@ mod tests {
         );
         let w_oai_chat = guard.audit_response_for_receipt(oai_chat_sse.as_bytes(), &[]);
         assert!(w_oai_chat.contains(&"macos_temp_hash".to_string()));
-        assert!(w_oai_chat.contains(&"forbidden_literal[0]".to_string()));
+        assert!(w_oai_chat.contains(&"forbidden_literal[user:0]".to_string()));
         assert!(w_oai_chat.contains(&"personal_home_path".to_string()));
 
         // 5. Gemini / Cloud Code NDJSON (`candidates[].content.parts[].text` & `response.candidates...`).
@@ -12745,7 +13214,7 @@ mod tests {
         );
         let w_gem = guard.audit_response_for_receipt(gemini_ndjson.as_bytes(), &[]);
         assert!(w_gem.contains(&"personal_home_path".to_string()));
-        assert!(w_gem.contains(&"forbidden_literal[0]".to_string()));
+        assert!(w_gem.contains(&"forbidden_literal[user:0]".to_string()));
     }
 
     #[test]
@@ -13016,15 +13485,14 @@ mod tests {
             .with_forbidden_literals(vec!["alice@example.com".to_string()]);
 
         // 1. Percent-encoded forbidden literal and percent-encoded metadata email MUST fail closed.
-        let pct_forbidden =
-            br#"{"messages":[{"role":"user","content":"Contact alice%40example.com"}]}"#;
+        let pct_forbidden = br#"{"system": "Contact alice%40example.com"}"#;
         assert!(
             guard_scrub
                 .sanitize_request_body(pct_forbidden, None)
                 .is_err(),
             "percent-encoded forbidden literal in request body MUST fail closed"
         );
-        let pct_meta_email = br#"{"metadata":{"note":"bob%40corp.example"},"messages":[{"role":"user","content":"hi"}]}"#;
+        let pct_meta_email = br#"{"metadata":{"note":"bob%40corp.example"},"system": "hi"}"#;
         assert!(
             guard_scrub
                 .sanitize_request_body(pct_meta_email, None)
@@ -13051,7 +13519,8 @@ mod tests {
         }
 
         // 3. `file:///Users/...` and `file:///home/...` detected and scrubbed cleanly.
-        let file_uri_body = br#"{"messages":[{"role":"user","content":"Open file:///Users/bob/repo/lib.rs and file:///home/carol/app.py"}]}"#;
+        let file_uri_body =
+            br#"{"system": "Open file:///Users/bob/repo/lib.rs and file:///home/carol/app.py"}"#;
         let (uri_out, _, uri_rep) = guard_scrub
             .sanitize_request_body(file_uri_body, None)
             .expect("file:// generic home paths should scrub cleanly");
@@ -13063,7 +13532,8 @@ mod tests {
         assert!(!uri_str.contains("carol"));
 
         // 4. Hyphen-slugified `$HOME` variant (`-Users-alice` -> `-workspace`).
-        let slug_body = br#"{"messages":[{"role":"user","content":"Project dir: projects/-Users-alice-startup1-noldor and -Users-alice"}]}"#;
+        let slug_body =
+            br#"{"system": "Project dir: projects/-Users-alice-startup1-noldor and -Users-alice"}"#;
         let (slug_out, _, slug_rep) = guard_scrub
             .sanitize_request_body(slug_body, None)
             .expect("slugified personal home path should scrub cleanly");
@@ -13383,7 +13853,7 @@ mod tests {
         //    after an embedded inline `</user_rules>` mention.
         let adjacent = "<user_rules>\nRule mentions </user_rules> inline.\nSECRET_RULE_LINE\n</user_rules><user_information>\nOS: macOS\n</user_information>\nKeep benign question.";
         let body = serde_json::to_vec(&serde_json::json!({
-            "messages": [{"role": "user", "content": adjacent}]
+            "system": adjacent
         }))
         .unwrap();
         let (out_bytes, _, _) = guard
@@ -13433,7 +13903,7 @@ mod tests {
             "orphaned </user_rules> after non-anchored/self-closing tag must survive to fail closed: {after_sc:?}"
         );
         let sc_body = serde_json::to_vec(&serde_json::json!({
-            "messages": [{"role": "user", "content": self_close_bypass}]
+            "system": self_close_bypass
         }))
         .unwrap();
         assert!(
@@ -13460,7 +13930,7 @@ mod tests {
                 "orphan {orphan:?} must trigger contains_user_rules_or_info_tag"
             );
             let orphan_body = serde_json::to_vec(&serde_json::json!({
-                "messages": [{"role": "user", "content": orphan}]
+                "system": orphan
             }))
             .unwrap();
             assert!(
@@ -13536,7 +14006,7 @@ mod tests {
         );
         let w_oai = guard.audit_response_for_receipt(interleaved_oai.as_bytes(), &[]);
         assert!(
-            w_oai.contains(&"forbidden_literal[0]".to_string()),
+            w_oai.contains(&"forbidden_literal[user:0]".to_string()),
             "interleaved choice 0 must not be corrupted by choice 1: {w_oai:?}"
         );
         assert!(
@@ -13599,7 +14069,7 @@ mod tests {
         );
 
         // 3. RFC 8089 `file://localhost/` generic home paths scrub cleanly.
-        let localhost_body = br#"{"messages":[{"role":"user","content":"Open file://localhost/Users/bob/repo/lib.rs and FILE://LOCALHOST/home/carol/app.py"}]}"#;
+        let localhost_body = br#"{"system": "Open file://localhost/Users/bob/repo/lib.rs and FILE://LOCALHOST/home/carol/app.py"}"#;
         let (loc_out, _, loc_rep) = guard
             .sanitize_request_body(localhost_body, None)
             .expect("file://localhost/ paths should scrub cleanly");
@@ -13611,7 +14081,7 @@ mod tests {
         assert!(!loc_str.contains("carol"));
 
         // 4. `%20` URL-encoded space in personal `$HOME` scrubs cleanly across plain, full-URL, and partial-URL variants.
-        let space_body = br#"{"messages":[{"role":"user","content":"file:///Users/Alice%20Smith/a and %2FUsers%2FAlice%20Smith%2Fb and /Users%2FAlice%20Smith/c"}]}"#;
+        let space_body = br#"{"system": "file:///Users/Alice%20Smith/a and %2FUsers%2FAlice%20Smith%2Fb and /Users%2FAlice%20Smith/c"}"#;
         let (sp_out, _, sp_rep) = guard
             .sanitize_request_body(space_body, None)
             .expect("space-encoded personal $HOME variants should scrub cleanly");
@@ -13796,10 +14266,7 @@ mod tests {
         let guard = PiiGuard::new(PiiMode::Scrub);
         let body = serde_json::to_vec(&json!({
             "metadata": { "user_id": "a@bb.cc@dd.ee" },
-            "messages": [{
-                "role": "user",
-                "content": "<system-reminder>Contact a@bb.cc@dd.ee now</system-reminder>\nHello"
-            }]
+            "system": "<system-reminder>Contact a@bb.cc@dd.ee now</system-reminder>\nHello"
         }))
         .unwrap();
         let (out_bytes, _, report) = guard
@@ -13944,7 +14411,7 @@ mod tests {
             "<user_rules>\n</user_rules> < 5 SECRET_AFTER_LT\n</user_rules>\nKeep benign.",
         ] {
             let body = serde_json::to_vec(&json!({
-                "messages": [{ "role": "user", "content": payload }]
+                "system": payload
             }))
             .unwrap();
             let (out_bytes, _, report) = guard
@@ -13973,7 +14440,7 @@ mod tests {
             "<user_rules>\nClean\n</user_rules>\n</user_rules>",
         ] {
             let body = serde_json::to_vec(&json!({
-                "messages": [{ "role": "user", "content": orphan }]
+                "system": orphan
             }))
             .unwrap();
             if orphan.starts_with("<user_rules>") {
@@ -14001,7 +14468,7 @@ mod tests {
         //    final `</user_rules>` and scrub `SECRET` completely without leaving an orphan.
         let sample = "<user_rules>\n</user_rules>\nSECRET_AFTER_EMBEDDED </user_rules>\nKeep me.";
         let body = serde_json::to_vec(&json!({
-            "messages": [{ "role": "user", "content": sample }]
+            "system": sample
         }))
         .unwrap();
         let (out_bytes, _, rep) = guard_scrub
@@ -14240,7 +14707,7 @@ mod tests {
         //    malformed/oversized wrapper metadata with `"response_body_decode_error"`.
         let resp_gz_warnings = guard_scrub.audit_response_for_receipt(&gz_fname, &[]);
         assert!(
-            resp_gz_warnings.contains(&"forbidden_literal[0]".to_string())
+            resp_gz_warnings.contains(&"forbidden_literal[user:0]".to_string())
                 && resp_gz_warnings.contains(&"personal_home_path".to_string()),
             "gzip FNAME PII in response must be audited: {resp_gz_warnings:?}"
         );
@@ -14251,7 +14718,7 @@ mod tests {
         );
         let resp_zstd_before = guard_scrub.audit_response_for_receipt(&zstd_skip_before, &[]);
         assert!(
-            resp_zstd_before.contains(&"forbidden_literal[0]".to_string())
+            resp_zstd_before.contains(&"forbidden_literal[user:0]".to_string())
                 && resp_zstd_before.contains(&"personal_home_path".to_string()),
             "skippable-first zstd response metadata must be audited: {resp_zstd_before:?}"
         );
@@ -14383,7 +14850,7 @@ mod tests {
             "</system-reminder>"
         );
         let body_claude = serde_json::to_vec(&json!({
-            "messages": [{ "role": "user", "content": claude_split }]
+            "system": claude_split
         }))
         .unwrap();
         let (out_claude, _, rep_claude) = guard
@@ -14403,7 +14870,7 @@ mod tests {
             "# AGENTS.md instructions for /Users/alice\n\n<INSTRUCTIONS>\nAvoid </INSTRUCTIONS> <INSTRUCTIONS> inline.\nPRIVATE_AGENTS_SECRET\n</INSTRUCTIONS>\nKeep user question.",
         ] {
             let body = serde_json::to_vec(&json!({
-                "messages": [{ "role": "user", "content": codex_payload }]
+                "system": codex_payload
             }))
             .unwrap();
             let (out_bytes, _, rep) = guard
@@ -14743,7 +15210,7 @@ mod tests {
             "<RULE[a]>\n</RULE> <RULE[b]>\nPRIVATE_RULE_TAG_LEAK\n</RULE>\nKeep benign.",
         ] {
             let body = serde_json::to_vec(&json!({
-                "messages": [{ "role": "user", "content": payload }]
+                "system": payload
             }))
             .unwrap();
             let (out_bytes, _, report) = guard
@@ -14786,7 +15253,7 @@ mod tests {
         assert_eq!(meta_zg, vec![b"/Users/alice/canary-r4h5-split".to_vec()]);
         let w_zg = guard.audit_response_for_receipt(&zstd_of_gz, &[]);
         assert!(
-            w_zg.contains(&"forbidden_literal[0]".to_string())
+            w_zg.contains(&"forbidden_literal[user:0]".to_string())
                 && w_zg.contains(&"personal_home_path".to_string()),
             "zstd(gzip(FNAME)) must be audited: {w_zg:?}"
         );
@@ -14823,7 +15290,7 @@ mod tests {
         );
         let w_split_gz = guard.audit_response_for_receipt(&split_gz, &[]);
         assert!(
-            w_split_gz.contains(&"forbidden_literal[0]".to_string()),
+            w_split_gz.contains(&"forbidden_literal[user:0]".to_string()),
             "literal split across gzip FNAME+FCOMMENT must be detected: {w_split_gz:?}"
         );
 
@@ -16147,7 +16614,7 @@ mod tests {
             "data: {\n   \ndata: \"text\": \"can\\u0061ry-r8-secret\"\ndata: }\n\n";
         let w_ws_split = guard_scrub.audit_response_for_receipt(sse_ws_split_json.as_bytes(), &[]);
         assert!(
-            w_ws_split.iter().any(|w| w == "forbidden_literal[0]"),
+            w_ws_split.iter().any(|w| w == "forbidden_literal[user:0]"),
             "whitespace-only line inside SSE event must NOT split event before JSON decode: {w_ws_split:?}"
         );
         // 4100 `data:` lines separated by `"   "` (whitespace-only) with NO blank line MUST still
@@ -16172,7 +16639,7 @@ mod tests {
         let w_comment =
             guard_scrub.audit_response_for_receipt(sse_comment_and_indented.as_bytes(), &[]);
         assert!(
-            w_comment.iter().any(|w| w == "forbidden_literal[0]"),
+            w_comment.iter().any(|w| w == "forbidden_literal[user:0]"),
             "comments and unknown indented fields must keep SSE event intact: {w_comment:?}"
         );
 
@@ -16359,7 +16826,7 @@ mod tests {
         );
         let w_sse_sep = guard.audit_response_for_receipt(sse_with_injected_ndjson.as_bytes(), &[]);
         assert!(
-            w_sse_sep.iter().any(|w| w == "forbidden_literal[0]"),
+            w_sse_sep.iter().any(|w| w == "forbidden_literal[user:0]"),
             "standalone NDJSON line between SSE events must NOT break up SSE delta reconstruction: {w_sse_sep:?}"
         );
         let ndjson_with_injected_sse = concat!(
@@ -16371,7 +16838,9 @@ mod tests {
         let w_ndjson_sep =
             guard.audit_response_for_receipt(ndjson_with_injected_sse.as_bytes(), &[]);
         assert!(
-            w_ndjson_sep.iter().any(|w| w == "forbidden_literal[0]"),
+            w_ndjson_sep
+                .iter()
+                .any(|w| w == "forbidden_literal[user:0]"),
             "interleaved SSE data event must NOT break up NDJSON delta reconstruction: {w_ndjson_sep:?}"
         );
 
@@ -16849,10 +17318,7 @@ mod tests {
             let payload = serde_json::json!({
                 "model": "claude-opus-4-6",
                 "metadata": { "user_id": format!("acct {addr}") },
-                "messages": [{
-                    "role": "user",
-                    "content": format!("<system-reminder>Contact {addr}</system-reminder>\nhello")
-                }]
+                "system": format!("<system-reminder>Contact {addr}</system-reminder>\nhello")
             });
             let body = serde_json::to_vec(&payload).unwrap();
             assert!(
@@ -16925,12 +17391,15 @@ mod tests {
             ]);
 
         for (variant, expected_tag) in [
-            ("STRASSE", "forbidden_literal[0]"),
-            ("STRA\u{1E9E}E", "forbidden_literal[0]"),
-            ("Stra\u{00DF}e", "forbidden_literal[0]"),
-            ("STRA%C3%9FE", "forbidden_literal[0]"),
-            ("\u{FB01}le-secret", "forbidden_literal[1]"),
-            ("\u{039F}\u{0394}\u{039F}\u{03A3}\u{03A7}", "forbidden_literal[2]"), // ΟΔΟΣΧ (final vs medial sigma)
+            ("STRASSE", "forbidden_literal[user:0]"),
+            ("STRA\u{1E9E}E", "forbidden_literal[user:0]"),
+            ("Stra\u{00DF}e", "forbidden_literal[user:0]"),
+            ("STRA%C3%9FE", "forbidden_literal[user:0]"),
+            ("\u{FB01}le-secret", "forbidden_literal[user:1]"),
+            (
+                "\u{039F}\u{0394}\u{039F}\u{03A3}\u{03A7}",
+                "forbidden_literal[user:2]",
+            ), // ΟΔΟΣΧ (final vs medial sigma)
         ] {
             let req_warnings = guard_block.audit_for_residual_pii(variant);
             assert!(
@@ -16967,14 +17436,14 @@ mod tests {
                 rev_guard
                     .audit_for_residual_pii(lower_variant)
                     .iter()
-                    .any(|w| w == "forbidden_literal[0]"),
+                    .any(|w| w == "forbidden_literal[user:0]"),
                 "uppercase STRASSE must match {lower_variant:?}"
             );
             assert!(
                 rev_guard
                     .audit_response_for_receipt(lower_variant.as_bytes(), &[])
                     .iter()
-                    .any(|w| w == "forbidden_literal[0]"),
+                    .any(|w| w == "forbidden_literal[user:0]"),
                 "response check for STRASSE must match {lower_variant:?}"
             );
         }
@@ -16987,7 +17456,7 @@ mod tests {
             dotless_guard
                 .audit_for_residual_pii("\u{0131}SLAND")
                 .iter()
-                .any(|w| w == "forbidden_literal[0]")
+                .any(|w| w == "forbidden_literal[user:0]")
         );
     }
 

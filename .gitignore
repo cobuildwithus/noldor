@@ -9,3 +9,4 @@ nullifiers.json
 receipts/
 .DS_Store
 *.log
+audit-packages/

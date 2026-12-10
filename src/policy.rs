@@ -668,6 +668,28 @@ impl ModelPolicy {
         is_codex_ws_warmup: bool,
         allow_attested_warmup_prev_id: bool,
     ) -> Result<ExtractedRequestPolicyInfo> {
+        self.validate_request_json_with_replay(
+            host,
+            target,
+            req_val,
+            is_first_turn,
+            is_codex_ws_warmup,
+            allow_attested_warmup_prev_id,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn validate_request_json_with_replay(
+        &self,
+        host: Option<&str>,
+        target: Option<&str>,
+        req_val: &Value,
+        is_first_turn: bool,
+        is_codex_ws_warmup: bool,
+        allow_attested_warmup_prev_id: bool,
+        attested_pause_replay: bool,
+    ) -> Result<ExtractedRequestPolicyInfo> {
         let info =
             extract_request_model_and_effort_from_value(host, target, req_val).map_err(|err| {
                 let msg = format!("{err:#}");
@@ -682,7 +704,7 @@ impl ModelPolicy {
             match info.canonical_model.as_deref() {
                 Some(m) if !m.is_empty() && self.allows_canonical_model(m) => {}
                 _ => bail!(
-                    "POLICY_REJECTED: request model {:?} (canonical {:?}) is not in allowed models {:?}",
+                    "POLICY_REJECTED: model_not_allowed. request model {:?} (canonical {:?}) is not in allowed models {:?}",
                     info.raw_model,
                     info.canonical_model,
                     self.allowed_models
@@ -741,7 +763,7 @@ impl ModelPolicy {
             && !info.effective_effort.is_some_and(|e| e >= min_eff)
         {
             bail!(
-                "POLICY_REJECTED: request reasoning effort {:?} (signals={:?}) is below required minimum {}",
+                "POLICY_REJECTED: reasoning_effort_below_minimum. request reasoning effort {:?} (signals={:?}) is below required minimum {}",
                 info.effective_effort,
                 info.effort_signals,
                 min_eff
@@ -760,19 +782,25 @@ impl ModelPolicy {
                 allow_attested_warmup_prev_id,
             )
         {
+            if ptr.ends_with("/functionResponse") || ptr.ends_with("/server_tool_result") {
+                bail!(
+                    "POLICY_REJECTED: tool_calls_mismatch. Turn-1 tool result has no attested predecessor"
+                );
+            }
             bail!(
                 "POLICY_REJECTED: Turn-1 opaque server-state/continuation via {ptr} is forbidden (opaque prior state)"
             );
         }
 
         if !self.allow_output_forcing {
-            validate_request_anti_forcing_with_options(
+            validate_anti_forcing_with_replay(
                 host.unwrap_or(""),
                 target.unwrap_or(""),
                 req_val,
                 is_first_turn,
                 is_codex_ws_warmup,
                 allow_attested_warmup_prev_id,
+                attested_pause_replay,
             )?;
         }
 
@@ -3667,6 +3695,24 @@ pub fn find_first_turn_opaque_server_state_for_endpoint(
     req_val: &Value,
     allow_attested_warmup_prev_id: bool,
 ) -> Option<String> {
+    for ptr in ["/messages", "/request/messages"] {
+        if req_val
+            .pointer(ptr)
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(has_anthropic_server_result))
+        {
+            return Some(format!("{ptr}/server_tool_result"));
+        }
+    }
+    for ptr in ["/contents", "/request/contents"] {
+        if req_val
+            .pointer(ptr)
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.iter().any(has_gemini_result))
+        {
+            return Some(format!("{ptr}/functionResponse"));
+        }
+    }
     if let Some(ptr) =
         find_first_turn_server_continuation_pointer(req_val, allow_attested_warmup_prev_id)
     {
@@ -3934,27 +3980,236 @@ fn check_anthropic_legacy_prompt_prefill(req_val: &Value, is_first_turn: bool) -
     Ok(())
 }
 
+/// Recognize only a complete Claude Code billing annotation with a numeric version
+/// and bounded hexadecimal checksum. Unknown fields and surrounding prose stay committed.
+pub(crate) fn billing_checksum(text: &str) -> Option<&str> {
+    if text.contains(['\r', '\n']) {
+        return None;
+    }
+    let fields = text
+        .strip_prefix("x-anthropic-billing-header: ")?
+        .trim_end_matches(';');
+    let mut version = None;
+    let mut entry = None;
+    let mut checksum = None;
+    for field in fields.split(';') {
+        let (key, value) = field.trim().split_once('=')?;
+        match key {
+            "cc_version" if version.is_none() && value.len() <= 32 => {
+                let parts: Vec<_> = value.split('.').collect();
+                if !(2..=4).contains(&parts.len())
+                    || !parts.iter().enumerate().all(|(i, p)| {
+                        !p.is_empty()
+                            && p.len() <= 8
+                            && p.bytes()
+                                .all(|b| b.is_ascii_digit() || (i == 3 && b.is_ascii_hexdigit()))
+                    })
+                {
+                    return None;
+                }
+                version = Some(value);
+            }
+            "cc_entrypoint" if value == "cli" && entry.is_none() => entry = Some(value),
+            "cch"
+                if checksum.is_none()
+                    && (4..=16).contains(&value.len())
+                    && value.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                checksum = Some(value)
+            }
+            _ => return None,
+        }
+    }
+    version.and(checksum)
+}
+
+pub(crate) fn anthropic_server_result(t: &str) -> bool {
+    matches!(
+        t,
+        "web_search_tool_result"
+            | "web_fetch_tool_result"
+            | "code_execution_tool_result"
+            | "tool_search_tool_result"
+    )
+}
+
+pub(crate) fn has_anthropic_server_result(item: &Value) -> bool {
+    item.get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|a| {
+            a.iter().any(|b| {
+                b.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(anthropic_server_result)
+            })
+        })
+}
+
+pub(crate) fn has_gemini_result(item: &Value) -> bool {
+    item.get("parts")
+        .and_then(Value::as_array)
+        .is_some_and(|parts| {
+            parts.iter().any(|p| {
+                p.get("functionResponse").is_some() || p.get("function_response").is_some()
+            })
+        })
+}
+
+fn nonempty_string(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
+fn valid_function_response_part(part: &Value) -> bool {
+    let Some(obj) = part.as_object().filter(|o| o.len() == 1) else {
+        return false;
+    };
+    let (data, payload) = if let Some(inline) = obj.get("inlineData") {
+        (inline, "data")
+    } else if let Some(file) = obj.get("fileData") {
+        (file, "fileUri")
+    } else {
+        return false;
+    };
+    data.as_object().is_some_and(|m| {
+        m.keys()
+            .all(|k| k == payload || k == "mimeType" || k == "displayName")
+            && m.get(payload).and_then(Value::as_str).is_some_and(|value| {
+                if payload == "fileUri" {
+                    return value.split_once(':').is_some_and(|(scheme, path)| {
+                        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                            && scheme
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+                            && !path.is_empty()
+                            && !path.chars().any(|c| c.is_control() || c.is_whitespace())
+                    });
+                }
+                let data = value.trim_end_matches('=');
+                let padding = value.len() - data.len();
+                !data.is_empty()
+                    && data.len() % 4 != 1
+                    && padding <= 2
+                    && (padding == 0 || value.len().is_multiple_of(4))
+                    && data
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"+/-_".contains(&b))
+            })
+            && m.get("mimeType")
+                .and_then(Value::as_str)
+                .and_then(|s| s.split_once('/'))
+                .is_some_and(|(top, sub)| {
+                    [top, sub].iter().all(|s| {
+                        !s.is_empty()
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+                    })
+                })
+            && m.get("displayName").is_none_or(Value::is_string)
+    })
+}
+
+/// The caller supplies the single transcript field selected from duplicate-free JSON.
+pub(crate) fn pure_gemini_results<'a>(field: &str, item: &'a Value) -> Option<&'a [Value]> {
+    if !matches!(field, "contents" | "request.contents") {
+        return None;
+    }
+    let obj = item.as_object()?;
+    if !obj.keys().all(|k| matches!(k.as_str(), "role" | "parts"))
+        || obj
+            .get("role")
+            .is_some_and(|v| !matches!(v.as_str(), Some("user" | "model" | "function")))
+    {
+        return None;
+    }
+    let parts = obj.get("parts")?.as_array()?;
+    let valid = !parts.is_empty()
+        && parts.iter().all(|part| {
+            let Some(m) = part
+                .as_object()
+                .filter(|p| p.len() == 1)
+                .and_then(|p| p.get("functionResponse"))
+                .and_then(Value::as_object)
+            else {
+                return false;
+            };
+            m.get("name").is_some_and(nonempty_string)
+                && m.get("response").is_some_and(Value::is_object)
+                && m.iter().all(|(k, v)| match k.as_str() {
+                    "name" | "response" => true,
+                    "id" => nonempty_string(v) && v.as_str().is_some_and(|id| id.trim() == id),
+                    "willContinue" => v.is_boolean(),
+                    "scheduling" => matches!(
+                        v.as_str(),
+                        Some("SILENT" | "WHEN_IDLE" | "INTERRUPT" | "SCHEDULING_UNSPECIFIED")
+                    ),
+                    "parts" => v
+                        .as_array()
+                        .is_some_and(|p| p.iter().all(valid_function_response_part)),
+                    _ => false,
+                })
+        });
+    valid.then_some(parts.as_slice())
+}
+
+pub(crate) fn single_gemini_transcript(req: &Value) -> bool {
+    ["/contents", "/request/contents"]
+        .iter()
+        .filter(|p| req.pointer(p).is_some())
+        .count()
+        == 1
+        && [
+            "/input",
+            "/messages",
+            "/request/input",
+            "/request/messages",
+            "/prompt",
+            "/request/prompt",
+        ]
+        .iter()
+        .all(|p| req.pointer(p).is_none())
+}
+
 fn check_turn_messages_prefill(
     req_val: &Value,
     ptr: &str,
     reject_anywhere: bool,
+    google_wire: bool,
 ) -> Result<()> {
     let Some(items) = req_val.pointer(ptr).and_then(Value::as_array) else {
         return Ok(());
     };
     if reject_anywhere {
         for item in items {
+            if matches!(ptr, "/contents" | "/request/contents") && has_gemini_result(item) {
+                bail!(
+                    "POLICY_REJECTED: tool_calls_mismatch. Turn-1 tool result has no attested predecessor"
+                );
+            }
             if let Some(role) = item_assistant_or_model_role(item) {
                 bail!(
-                    "POLICY_REJECTED: Turn-1 assistant/model prefill is forbidden (found role={role:?} in {ptr})"
+                    "POLICY_REJECTED: trailing_model_prefill. Turn-1 assistant/model prefill is forbidden (found role={role:?} in {ptr})"
                 );
             }
         }
     } else if let Some(last) = items.last()
         && let Some(role) = item_assistant_or_model_role(last)
     {
+        if google_wire
+            && single_gemini_transcript(req_val)
+            && pure_gemini_results(
+                match ptr {
+                    "/contents" => "contents",
+                    "/request/contents" => "request.contents",
+                    _ => "",
+                },
+                last,
+            )
+            .is_some()
+        {
+            return Ok(());
+        }
         bail!(
-            "POLICY_REJECTED: trailing assistant/model prefill is forbidden (found trailing role={role:?} in {ptr})"
+            "POLICY_REJECTED: trailing_model_prefill. trailing assistant/model prefill is forbidden (found trailing role={role:?} in {ptr})"
         );
     }
     Ok(())
@@ -4065,14 +4320,14 @@ fn check_openai_input_prefill(
             if role_str.eq_ignore_ascii_case("assistant") || role_str.eq_ignore_ascii_case("model")
             {
                 bail!(
-                    "POLICY_REJECTED: Turn-1 assistant/model prefill is forbidden (found role={role_str:?} in {ptr})"
+                    "POLICY_REJECTED: trailing_model_prefill. Turn-1 assistant/model prefill is forbidden (found role={role_str:?} in {ptr})"
                 );
             }
         }
     } else if let Some(last) = items.last() {
         if let Some(role) = item_assistant_or_model_role(last) {
             bail!(
-                "POLICY_REJECTED: trailing assistant/model prefill is forbidden (found trailing role={role:?} in {ptr})"
+                "POLICY_REJECTED: trailing_model_prefill. trailing assistant/model prefill is forbidden (found trailing role={role:?} in {ptr})"
             );
         }
         if let Some(ty) = item_type_lowercase(last)
@@ -4113,6 +4368,27 @@ fn is_non_forcing_google_tool_config(val: &Value) -> bool {
         Value::Null => true,
         Value::Object(map) if map.is_empty() => true,
         Value::Object(map) => {
+            if map.contains_key("functionCallingConfig")
+                && map.contains_key("function_calling_config")
+            {
+                return false;
+            }
+            if let Some(include) = map.get("includeServerSideToolInvocations") {
+                if !include.is_boolean() || map.len() != 2 {
+                    return false;
+                }
+                return map
+                    .get("functionCallingConfig")
+                    .or_else(|| map.get("function_calling_config"))
+                    .and_then(Value::as_object)
+                    .is_some_and(|fcc| {
+                        fcc.len() == 1
+                            && matches!(
+                                fcc.get("mode").and_then(Value::as_str),
+                                Some("AUTO" | "NONE")
+                            )
+                    });
+            }
             if !map
                 .keys()
                 .all(|k| k == "functionCallingConfig" || k == "function_calling_config")
@@ -4189,6 +4465,26 @@ pub fn validate_request_anti_forcing_with_options(
     is_first_turn: bool,
     is_codex_ws_warmup: bool,
     allow_attested_warmup_prev_id: bool,
+) -> Result<()> {
+    validate_anti_forcing_with_replay(
+        host,
+        target,
+        req_val,
+        is_first_turn,
+        is_codex_ws_warmup,
+        allow_attested_warmup_prev_id,
+        false,
+    )
+}
+
+pub(crate) fn validate_anti_forcing_with_replay(
+    host: &str,
+    target: &str,
+    req_val: &Value,
+    is_first_turn: bool,
+    is_codex_ws_warmup: bool,
+    allow_attested_warmup_prev_id: bool,
+    attested_pause_replay: bool,
 ) -> Result<()> {
     if !req_val.is_object() {
         bail!("POLICY_REJECTED: request JSON body must be a JSON object");
@@ -4499,6 +4795,22 @@ pub fn validate_request_anti_forcing_with_options(
         "/request/toolConfig",
         "/request/tool_config",
     ] {
+        if req_val
+            .pointer(ptr)
+            .is_some_and(|v| v.get("includeServerSideToolInvocations").is_some())
+            && [
+                "/toolConfig",
+                "/tool_config",
+                "/request/toolConfig",
+                "/request/tool_config",
+            ]
+            .iter()
+            .filter(|p| req_val.pointer(p).is_some())
+            .count()
+                != 1
+        {
+            bail!("POLICY_REJECTED: conflicting Google tool configuration aliases");
+        }
         if let Some(v) = req_val.pointer(ptr)
             && !is_non_forcing_google_tool_config(v)
         {
@@ -4557,7 +4869,16 @@ pub fn validate_request_anti_forcing_with_options(
         "/contents",
         "/request/contents",
     ] {
-        check_turn_messages_prefill(req_val, ptr, is_first_turn)?;
+        if ptr == "/messages" && !is_first_turn && attested_pause_replay {
+            continue;
+        }
+        check_turn_messages_prefill(
+            req_val,
+            ptr,
+            is_first_turn,
+            resolve_expected_response_family_for_endpoint(host_opt, target_opt, Some(req_val))
+                == Some(RequestResponseFamily::GoogleGenerateContent),
+        )?;
     }
     for ptr in ["/input", "/request/input"] {
         check_openai_input_prefill(req_val, ptr, is_first_turn)?;
@@ -4611,6 +4932,34 @@ fn is_benign_google_tool_config(val: &Value) -> bool {
     }
 }
 
+pub(crate) fn is_chat_search_model(raw: &str) -> bool {
+    let (model, _) = canonicalize_model_id(raw);
+    model.contains("-search-preview")
+        || model.contains("-search-api")
+        || model.starts_with("gpt-4o-search-")
+        || model.starts_with("gpt-4o-mini-search-")
+}
+
+pub(crate) fn request_uses_chat_search_model(req: &Value) -> bool {
+    ["/model", "/request/model"].iter().any(|ptr| {
+        req.pointer(ptr)
+            .and_then(Value::as_str)
+            .is_some_and(is_chat_search_model)
+    })
+}
+
+pub(crate) fn request_enables_web_search(req: &Value) -> bool {
+    // An empty options object enables retrieval as well.
+    [
+        "/web_search_options",
+        "/request/web_search_options",
+        "/webSearchOptions",
+        "/request/webSearchOptions",
+    ]
+    .iter()
+    .any(|ptr| req.pointer(ptr).is_some_and(|v| !v.is_null()))
+}
+
 /// Returns `true` if a decoded LLM request advertises any callable tools/functions, MCP servers,
 /// web search options, active Google `toolConfig`, or explicitly forces a tool/function choice.
 ///
@@ -4638,14 +4987,8 @@ pub fn request_has_tools(req_val: &Value) -> bool {
         }
     }
 
-    // Flag OpenAI search models with built-in web search (`-search-preview` / `-search-api`).
-    for ptr in ["/model", "/request/model"] {
-        if let Some(raw_model) = req_val.pointer(ptr).and_then(Value::as_str) {
-            let (canon, _) = canonicalize_model_id(raw_model);
-            if canon.contains("-search-preview") || canon.contains("-search-api") {
-                return true;
-            }
-        }
+    if request_uses_chat_search_model(req_val) || request_enables_web_search(req_val) {
+        return true;
     }
 
     // Also detect Anthropic inline `{"type": "tool_addition", ...}` content blocks inside `messages[*]`.
@@ -4678,18 +5021,6 @@ pub fn request_has_tools(req_val: &Value) -> bool {
                     }
                 }
             }
-        }
-    }
-
-    // Even an empty object `{}` enables built-in web search in OpenAI Chat Completions.
-    for ptr in [
-        "/web_search_options",
-        "/request/web_search_options",
-        "/webSearchOptions",
-        "/request/webSearchOptions",
-    ] {
-        if req_val.pointer(ptr).is_some_and(|v| !v.is_null()) {
-            return true;
         }
     }
 
@@ -7919,12 +8250,12 @@ fn inspect_response_value(
                         || sr.eq_ignore_ascii_case("refusal")
                         || sr.eq_ignore_ascii_case("model_context_window_exceeded")
                         || sr.eq_ignore_ascii_case("compaction")
-                        || sr.eq_ignore_ascii_case("pause_turn")
                     {
                         if state.error_event.is_none() {
                             state.error_event = Some(format!("{ptr}={sr:?}"));
                         }
-                    } else if sr.eq_ignore_ascii_case("end_turn")
+                    } else if sr.eq_ignore_ascii_case("pause_turn")
+                        || sr.eq_ignore_ascii_case("end_turn")
                         || sr.eq_ignore_ascii_case("tool_use")
                         || sr.eq_ignore_ascii_case("stop_sequence")
                     {
@@ -9506,6 +9837,63 @@ pub fn extract_response_model_and_effort_for_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v041_gemini_results_and_invocation_visibility_are_strictly_scoped() {
+        use serde_json::json;
+        let part = json!({"functionResponse":{"name":"tile_count","response":{"n":2}}});
+        for role in ["user", "model", "function", "omitted"] {
+            let mut item = json!({"parts":[part]});
+            if role != "omitted" {
+                item["role"] = json!(role);
+            }
+            assert!(pure_gemini_results("contents", &item).is_some());
+            assert!(pure_gemini_results("messages", &item).is_none());
+            let req = json!({"contents":[item]});
+            assert!(check_turn_messages_prefill(&req, "/contents", true, true).is_err());
+            assert!(check_turn_messages_prefill(&req, "/contents", false, true).is_ok());
+        }
+        let good = json!({"role":"model","parts":[part]});
+        let mut attachment = json!({"parts":[{"functionResponse":{"id":"tile-a","name":"tile_count","response":{},
+            "willContinue":false,"scheduling":"WHEN_IDLE","parts":[{"inlineData":{"mimeType":"image/png","data":"AQI="}}]}}]});
+        assert!(pure_gemini_results("contents", &attachment).is_some());
+        attachment["parts"][0]["functionResponse"]["parts"][0]["inlineData"]["data"] =
+            json!("plain text");
+        assert!(pure_gemini_results("contents", &attachment).is_none());
+        for bad in [
+            json!({"role":"model","parts":[]}),
+            json!({"role":"assistant","parts":[part]}),
+            json!({"parts":[part,{"text":"prefill"}]}),
+            json!({"parts":[part],"id":"extra"}),
+            json!({"parts":[{"functionResponse":{"name":"x","response":{},"parts":[{"text":"extra"}]}}]}),
+            json!({"parts":[{"functionResponse":{"name":"x","response":{},"willContinue":{}}}]}),
+            json!({"parts":[{"functionResponse":{"response":{}}}]}),
+        ] {
+            assert!(pure_gemini_results("contents", &bad).is_none());
+        }
+        assert!(
+            check_turn_messages_prefill(
+                &json!({"contents":[good],"messages":[]}),
+                "/contents",
+                false,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            check_turn_messages_prefill(&json!({"contents":[good]}), "/contents", false, false)
+                .is_err()
+        );
+        for mode in ["AUTO", "NONE", "ANY"] {
+            let mut config = json!({"functionCallingConfig":{"mode":mode},"includeServerSideToolInvocations":false});
+            assert_eq!(is_non_forcing_google_tool_config(&config), mode != "ANY");
+            config["functionCallingConfig"]["allowedFunctionNames"] = json!([]);
+            assert!(!is_non_forcing_google_tool_config(&config));
+        }
+        let target = "/v1beta/models/gemini-3.1-pro:generateContent";
+        assert!(validate_request_anti_forcing_with_options("generativelanguage.googleapis.com",target,
+            &json!({"contents":[{"role":"user","parts":[{"text":"glaze"}]}],"generationConfig":{"temperature":0}}),true,false,false).is_err());
+    }
 
     #[test]
     fn test_reasoning_effort_ordering_display_parse_and_serde() {
@@ -15130,7 +15518,7 @@ mod tests {
         }
 
         // 2. [A4-H10] Anthropic compaction requests disqualified from PureInference,
-        //    and `stop_reason` `"compaction"` / `"pause_turn"` classified as incomplete!
+        //    and compaction is incomplete. A pause can be resumed by replaying the committed content.
         for compaction_req in [
             serde_json::json!({"model": "claude-opus-5-5", "context_management": {"edits": [{"type": "compact_20260112"}]}, "messages": [{"role": "user", "content": "hi"}]}),
             serde_json::json!({"model": "claude-opus-5-5", "request": {"context_management": {"edits": []}}, "messages": [{"role": "user", "content": "hi"}]}),
@@ -15176,9 +15564,13 @@ mod tests {
             .as_bytes(),
         ] {
             let info = extract_response_model_and_effort(non_final_resp);
+            if non_final_resp.windows(10).any(|w| w == b"pause_turn") {
+                assert!(!info.has_error_or_incomplete, "{info:?}");
+                continue;
+            }
             assert!(
                 info.has_error_or_incomplete && info.error_reason.is_some(),
-                "A4-H10 must mark compaction/pause_turn as incomplete: {info:?}"
+                "A4-H10 must mark compaction as incomplete: {info:?}"
             );
             assert!(
                 policy
