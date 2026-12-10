@@ -23,7 +23,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
-RUN cargo build --release --locked --bin noldor \
+RUN cargo build --release --locked --features postgres --bin noldor \
     && strip /build/target/release/noldor
 
 # Minimal non-root runtime image (zero shell, zero SSH, zero cloud SDKs).

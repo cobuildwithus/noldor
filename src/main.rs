@@ -53,6 +53,7 @@ use noldor::{
         parse_and_split_http_request, read_http_request_with_expect, scan_for_typed_secret_leaks,
         zstd_decode_bounded,
     },
+    http_sidecar::{SidecarState, serve_http_sidecar},
     jwt_nullifier::TaskNullifierRegistry,
     policy::{
         ModelPolicy, PolicyPreset, ReasoningEffort, canonical_policy_hash_sha384_hex,
@@ -72,6 +73,7 @@ use noldor::{
         scan_pre_send_request_for_own_secrets_with_typed_extra,
         scan_turn_for_secret_leaks_with_typed_extra, verify_receipt_policy_with_turn_opts,
     },
+    proxy_protocol::{IpCidr, canonicalize_ip, parse_proxy_v2_header, per_ip_bucket_key},
     sandbox::{
         CleanWorkspace, CommandRunOptions, PiiAuditReport, PiiGuard, PiiMode,
         build_agy_command_with_run_options, build_claude_command_with_run_options,
@@ -181,6 +183,51 @@ enum RunProvider {
     Agy,
 }
 
+fn parse_concurrency(value: &str) -> std::result::Result<usize, String> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=Semaphore::MAX_PERMITS).contains(n))
+        .ok_or_else(|| "expected a positive concurrency limit within semaphore bounds".into())
+}
+
+#[derive(clap::Args)]
+struct FleetOptions {
+    /// Maximum number of active verifier connections.
+    #[arg(long, default_value_t = MAX_CONCURRENT_VERIFIER_CONNS, value_parser = parse_concurrency)]
+    max_conns: usize,
+    /// Maximum connections per client IPv4 address or IPv6 /64.
+    #[arg(long, default_value_t = MAX_VERIFIER_CONNS_PER_IP, value_parser = parse_concurrency)]
+    max_conns_per_ip: usize,
+    #[arg(long, value_parser = parse_concurrency)]
+    max_pq_handshake_concurrency: Option<usize>,
+    #[arg(long, value_parser = parse_concurrency)]
+    max_pq_sign_concurrency: Option<usize>,
+    /// Require PROXY protocol v2 from a trusted TCP peer.
+    #[arg(long)]
+    proxy_protocol: bool,
+    #[arg(long, value_name = "CIDR")]
+    trusted_proxy_cidr: Vec<String>,
+    /// Serve verifier metadata, liveness and readiness on this address.
+    #[arg(long)]
+    http_listen: Option<SocketAddr>,
+    /// Private mode-0600 file containing the raw 32-byte cluster key.
+    #[arg(long)]
+    nullifier_hmac_key_file: Option<PathBuf>,
+    /// Postgres connection URL. May also be supplied via NOLDOR_NULLIFIER_POSTGRES_URL.
+    #[arg(long, conflicts_with = "nullifier_db")]
+    nullifier_postgres_url: Option<String>,
+    #[arg(long)]
+    nullifier_postgres_ca_cert: Option<PathBuf>,
+    #[arg(long)]
+    allow_insecure_nullifier_postgres_tls: bool,
+    #[arg(long, default_value_t = 16, value_parser = parse_concurrency)]
+    nullifier_postgres_max_conns: usize,
+    /// Per-account task quota shared by all Postgres verifiers in the epoch.
+    #[arg(long, default_value_t = 2048, value_parser = parse_concurrency)]
+    nullifier_max_account_tasks: usize,
+}
+
 #[derive(Parser)]
 #[command(
     name = "noldor",
@@ -196,6 +243,8 @@ struct Cli {
 enum Cmd {
     /// Run the persistent Post-Quantum Verifier daemon (`ML-DSA-87 + SLH-DSA-SHA2-256f`).
     Verifier {
+        #[command(flatten)]
+        fleet: FleetOptions,
         /// TCP listen address for Relay daemon connections.
         #[arg(long, default_value = "127.0.0.1:7443")]
         listen: SocketAddr,
@@ -540,6 +589,7 @@ async fn main() -> Result<()> {
 
     match cli.cmd {
         Cmd::Verifier {
+            fleet,
             listen,
             key_file,
             ephemeral_key,
@@ -558,6 +608,7 @@ async fn main() -> Result<()> {
             min_reasoning_effort,
         } => {
             cmd_verifier(
+                fleet,
                 listen,
                 key_file,
                 ephemeral_key,
@@ -825,10 +876,13 @@ fn validate_verifier_path_config(
     ephemeral_key: bool,
     pubkey_out: Option<&Path>,
     nullifier_db: Option<&Path>,
+    postgres: bool,
+    shared_key: bool,
+    input_files: &[(&str, &Path)],
 ) -> Result<Option<PathBuf>> {
-    if ephemeral_key && nullifier_db.is_some() {
+    if ephemeral_key && (nullifier_db.is_some() || postgres) && !shared_key {
         bail!(
-            "--ephemeral-key cannot be combined with persistent --nullifier-db because ephemeral signing keys rotate the nullifier epoch secret across restarts"
+            "--ephemeral-key with --nullifier-db or --nullifier-postgres-url requires a shared nullifier HMAC key"
         );
     }
 
@@ -856,6 +910,7 @@ fn validate_verifier_path_config(
     if let Some(ref lp) = lock_path {
         labeled.push(("--nullifier-db lock", lp.as_path()));
     }
+    labeled.extend_from_slice(input_files);
     validate_distinct_paths(&labeled)?;
 
     Ok(effective_pub_path)
@@ -869,6 +924,7 @@ fn validate_verifier_pubkey_not_aliasing_registry(
     pub_out_path: &Path,
     key_file: &Path,
     nullifier_db: Option<&Path>,
+    input_files: &[(&str, &Path)],
 ) -> Result<()> {
     let lock_path = nullifier_db.map(sidecar_lock_path);
     let mut labeled: Vec<(&str, &Path)> = vec![
@@ -881,6 +937,7 @@ fn validate_verifier_pubkey_not_aliasing_registry(
     if let Some(ref lp) = lock_path {
         labeled.push(("--nullifier-db lock", lp.as_path()));
     }
+    labeled.extend_from_slice(input_files);
     validate_distinct_paths(&labeled)
 }
 
@@ -1044,8 +1101,136 @@ fn ensure_not_protected_input_path(
     Ok(())
 }
 
+fn secret_env(name: &str) -> Result<Option<Zeroizing<String>>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(Zeroizing::new(value))),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(_) => bail!("invalid encoding in {name}"),
+    }
+}
+
+fn load_nullifier_hmac_key(
+    path: Option<&Path>,
+    hex_env: Option<Zeroizing<String>>,
+) -> Result<Option<Zeroizing<[u8; 32]>>> {
+    let mut key = Zeroizing::new([0; 32]);
+    match (path, hex_env) {
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => {
+            bail!("choose only one of --nullifier-hmac-key-file and NOLDOR_NULLIFIER_HMAC_KEY_HEX")
+        }
+        (None, Some(encoded)) => hex::decode_to_slice(encoded.as_bytes(), key.as_mut_slice())
+            .context("NOLDOR_NULLIFIER_HMAC_KEY_HEX must contain exactly 64 hexadecimal digits")?,
+        #[cfg(unix)]
+        (Some(path), None) => {
+            use std::io::Read;
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                .context("open nullifier HMAC key file")?;
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.mode() & 0o7777 != 0o600 || meta.nlink() != 1 {
+                bail!("nullifier HMAC key must be a single-link regular file with mode 0600");
+            }
+            if meta.len() != 32 {
+                bail!("nullifier HMAC key file must contain exactly 32 bytes");
+            }
+            file.read_exact(key.as_mut_slice())?;
+            if file.read(&mut [0; 1])? != 0 {
+                bail!("unexpected trailing HMAC key data");
+            }
+        }
+        #[cfg(not(unix))]
+        (Some(_), None) => {
+            bail!("secure HMAC key file loading requires Unix; use NOLDOR_NULLIFIER_HMAC_KEY_HEX")
+        }
+    }
+    if *key == [0; 32] {
+        bail!("nullifier HMAC key must be nonzero");
+    }
+    Ok(Some(key))
+}
+
+#[cfg(unix)]
+fn warn_fd_limit(max_conns: usize) {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let needed = max_conns.saturating_mul(2).saturating_add(128) as u64;
+    // SAFETY: limit points to a writable rlimit for the duration of the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0
+        && (limit.rlim_cur as u64) < needed
+    {
+        warn!(
+            "RLIMIT_NOFILE is {}, verifier connection budget needs {needed}",
+            limit.rlim_cur
+        );
+    }
+}
+
+/// Only the TCP peer can establish trust in a PROXY header.
+async fn verifier_peer_ip(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    raw_ip: IpAddr,
+    proxy_protocol: bool,
+    trusted_cidrs: &[IpCidr],
+) -> Result<IpAddr> {
+    let peer = canonicalize_ip(raw_ip);
+    if !proxy_protocol {
+        return Ok(peer);
+    }
+    if !trusted_cidrs.iter().any(|cidr| cidr.matches(peer)) {
+        bail!("untrusted PROXY protocol peer");
+    }
+    let source = parse_proxy_v2_header(stream, Duration::from_secs(2)).await?;
+    Ok(source.map_or(peer, |addr| addr.ip()))
+}
+
+type IpCounts = Arc<StdMutex<BTreeMap<IpAddr, usize>>>;
+
+struct PerIpConnGuard {
+    counts: IpCounts,
+    ip: IpAddr,
+}
+
+impl PerIpConnGuard {
+    fn acquire(counts: &IpCounts, ip: IpAddr, proxied: bool, max_per_ip: usize) -> Option<Self> {
+        let ip = per_ip_bucket_key(ip);
+        let limit = if ip.is_loopback() && !proxied {
+            max_per_ip.max(MAX_VERIFIER_CONNS_PER_LOOPBACK_IP)
+        } else {
+            max_per_ip
+        };
+        let mut map = counts.lock().unwrap_or_else(|e| e.into_inner());
+        let count = map.entry(ip).or_default();
+        if *count >= limit {
+            return None;
+        }
+        *count += 1;
+        Some(Self {
+            counts: Arc::clone(counts),
+            ip,
+        })
+    }
+}
+
+impl Drop for PerIpConnGuard {
+    fn drop(&mut self) {
+        let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_verifier(
+    mut fleet: FleetOptions,
     listen: SocketAddr,
     key_file: PathBuf,
     ephemeral_key: bool,
@@ -1071,11 +1256,65 @@ async fn cmd_verifier(
         );
     }
 
+    let max_conns = fleet.max_conns;
+    #[cfg(unix)]
+    warn_fd_limit(max_conns);
+    let trusted_cidrs = Arc::new(
+        fleet
+            .trusted_proxy_cidr
+            .iter()
+            .map(|c| c.parse::<IpCidr>())
+            .collect::<Result<Vec<_>>>()
+            .context("invalid --trusted-proxy-cidr")?,
+    );
+    if fleet.proxy_protocol && trusted_cidrs.is_empty() {
+        bail!("--proxy-protocol requires at least one --trusted-proxy-cidr");
+    }
+    let pg_url = match fleet.nullifier_postgres_url.take() {
+        Some(url) => Some(Zeroizing::new(url)),
+        None => secret_env("NOLDOR_NULLIFIER_POSTGRES_URL")?,
+    };
+    let postgres = pg_url.is_some();
+    if postgres && nullifier_db.is_some() {
+        bail!("--nullifier-db conflicts with the nullifier Postgres URL");
+    }
+    #[cfg(not(feature = "postgres"))]
+    if postgres {
+        bail!("--nullifier-postgres-url requires a build with --features postgres");
+    }
+    if !postgres
+        && (fleet.nullifier_postgres_ca_cert.is_some()
+            || fleet.allow_insecure_nullifier_postgres_tls
+            || fleet.nullifier_max_account_tasks != 2048
+            || fleet.nullifier_postgres_max_conns != 16)
+    {
+        bail!("Postgres quota, pool and TLS options require a nullifier Postgres URL");
+    }
+    let master_key = load_nullifier_hmac_key(
+        fleet.nullifier_hmac_key_file.as_deref(),
+        secret_env("NOLDOR_NULLIFIER_HMAC_KEY_HEX")?,
+    )?;
+    let input_files = [
+        fleet
+            .nullifier_hmac_key_file
+            .as_deref()
+            .map(|p| ("--nullifier-hmac-key-file", p)),
+        fleet
+            .nullifier_postgres_ca_cert
+            .as_deref()
+            .map(|p| ("--nullifier-postgres-ca-cert", p)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
     let effective_pub_path = validate_verifier_path_config(
         &key_file,
         ephemeral_key,
         pubkey_out.as_deref(),
         nullifier_db.as_deref(),
+        postgres,
+        master_key.is_some(),
+        &input_files,
     )?;
 
     let (keypair, key_source_label, pub_output_path, print_ephemeral_vk) = if ephemeral_key {
@@ -1097,37 +1336,107 @@ async fn cmd_verifier(
     let vk_json_bytes = serde_json::to_vec_pretty(&vk)?;
 
     let vk_fp = vk.fingerprint_sha384_hex();
-    let enforce_unique = enforce_unique_task_nullifier || nullifier_db.is_some();
-    let nullifier_registry = match &nullifier_db {
-        Some(path) => Arc::new(
-            TaskNullifierRegistry::open_or_create_bound(
-                path,
-                Some(&vk_fp),
-                Some(&nullifier_epoch),
-            )
-            .with_context(|| {
-                format!("open or create nullifier registry at {}", path.display())
-            })?,
-        ),
-        None => Arc::new(TaskNullifierRegistry::new_in_memory()),
-    };
+    let enforce_unique = enforce_unique_task_nullifier || nullifier_db.is_some() || postgres;
+    let mut config = VerifierConfig::production(prewarm)
+        .with_nullifier_epoch(nullifier_epoch.clone())
+        .with_enforce_unique_task_nullifier(enforce_unique)
+        .with_allow_shared_google_consumer_project(allow_shared_google_consumer_project)
+        .with_require_commit_before_decrypt(require_commit_before_decrypt)
+        .with_model_policy(model_policy.clone())
+        .with_zero_retention(summary_only)
+        .with_redact_summary_text(redact_summary_text);
+    if let Some(key) = master_key {
+        config = config.with_nullifier_hmac_master_key(key)?;
+    }
+    if let Some(n) = fleet.max_pq_handshake_concurrency {
+        config = config.with_pq_handshake_sign_concurrency(n);
+    }
+    if let Some(n) = fleet.max_pq_sign_concurrency {
+        config = config.with_pq_session_sign_concurrency(n);
+    }
+    let binding = config.store_binding(&keypair);
+    if let Some(path) = &nullifier_db {
+        let (id, epoch) = binding.file_binding();
+        config = config.with_nullifier_registry(Arc::new(
+            TaskNullifierRegistry::open_or_create_bound(path, Some(&id), Some(epoch))
+                .context("open bound file nullifier registry")?,
+        ));
+    }
+    #[cfg(feature = "postgres")]
+    if let Some(url) = pg_url {
+        use noldor::postgres_nullifier::{PostgresNullifierConfig, PostgresNullifierStore};
+        let cfg = PostgresNullifierConfig {
+            url,
+            ca_cert_path: fleet.nullifier_postgres_ca_cert.clone(),
+            allow_insecure_tls: fleet.allow_insecure_nullifier_postgres_tls,
+            max_conns: fleet.nullifier_postgres_max_conns,
+            max_account_tasks: fleet
+                .nullifier_max_account_tasks
+                .try_into()
+                .context("Postgres quota exceeds i32 range")?,
+            query_timeout: Duration::from_secs(5),
+        };
+        config = config.with_async_nullifier_store(Arc::new(
+            PostgresNullifierStore::connect_and_verify(cfg, binding.clone()).await?,
+        ));
+    }
+    config
+        .async_nullifier_store
+        .verify_binding(&binding)
+        .await?;
+    config.skip_per_conn_binding_check = true;
 
     // [R9-NS-M2] Repeat path-alias verification AFTER opening/creating the registry (when the DB
     // and `.lock` inodes exist on disk) so Unicode-equivalent names on case-insensitive volumes
     // cannot pass the pre-create check and replace the active lock inode.
     if let Some(ref out_p) = pub_output_path {
-        validate_verifier_pubkey_not_aliasing_registry(out_p, &key_file, nullifier_db.as_deref())?;
+        validate_verifier_pubkey_not_aliasing_registry(
+            out_p,
+            &key_file,
+            nullifier_db.as_deref(),
+            &input_files,
+        )?;
     }
 
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("bind verifier listener on {listen}"))?;
 
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let (sidecar_stop, sidecar_shutdown) = tokio::sync::watch::channel(false);
+    let sidecar = if let Some(addr) = fleet.http_listen {
+        let http = TcpListener::bind(addr).await.context("bind HTTP sidecar")?;
+        let info = serde_json::json!({
+            "version": noldor::VERSION,
+            "protocol_version": noldor::protocol::DAEMON_PROTOCOL_VERSION,
+            "fingerprint_sha384": vk_fp,
+            "nullifier_epoch": nullifier_epoch,
+            "nullifier_domain_id": config.nullifier_domain_id_sha384_hex(&keypair),
+            "zero_retention": summary_only,
+            "require_commit_before_decrypt": require_commit_before_decrypt,
+            "policy": model_policy,
+        });
+        let state = SidecarState {
+            info_json: serde_json::to_vec(&info)?.into(),
+            pubkey_json: vk_json_bytes.clone().into(),
+            nullifier_store: Arc::clone(&config.async_nullifier_store),
+            shutting_down: Arc::clone(&shutting_down),
+        };
+        Some((http, state))
+    } else {
+        None
+    };
+
     // Publish the companion `.pqpub.json` ONLY AFTER registry validation, post-open inode alias
     // re-verification (`[R9-NS-M2]`), and listener acquisition succeed so a rejected startup can
     // never overwrite an existing consumer pin or active registry lock.
     let written_pub_path = if let Some(ref out_p) = pub_output_path {
-        validate_verifier_pubkey_not_aliasing_registry(out_p, &key_file, nullifier_db.as_deref())?;
+        validate_verifier_pubkey_not_aliasing_registry(
+            out_p,
+            &key_file,
+            nullifier_db.as_deref(),
+            &input_files,
+        )?;
         write_private_output_file(out_p, &vk_json_bytes)
             .with_context(|| format!("write verifier public key to {}", out_p.display()))?;
         out_p.display().to_string()
@@ -1135,8 +1444,12 @@ async fn cmd_verifier(
         "stderr (in-memory ephemeral key; pass --pubkey-out <PATH> to write a file)".to_string()
     };
 
+    let listen = listener.local_addr()?;
+    if let Some((http, _)) = &sidecar {
+        eprintln!("verifier HTTP sidecar listening on {}", http.local_addr()?);
+    }
     eprintln!(
-        "noldor v{} verifier listening on {listen} | max_conns={MAX_CONCURRENT_VERIFIER_CONNS} | prewarm={prewarm} | zero_retention={summary_only} redact_summary_text={redact_summary_text} | dual-PQ fingerprint (SHA-384): {}",
+        "noldor v{} verifier listening on {listen} | max_conns={max_conns} | prewarm={prewarm} | zero_retention={summary_only} redact_summary_text={redact_summary_text} | dual-PQ fingerprint (SHA-384): {}",
         noldor::VERSION,
         vk.fingerprint_sha384_hex()
     );
@@ -1151,88 +1464,46 @@ async fn cmd_verifier(
         nullifier_db
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "in-memory".to_string())
+            .unwrap_or_else(|| if postgres { "postgres" } else { "in-memory" }.to_string())
     );
     eprintln!(
         "verifier policy: require_commit_before_decrypt={require_commit_before_decrypt} | {}",
         format_model_policy(model_policy.as_ref())
     );
 
-    let daemon_counter = Arc::new(AtomicUsize::new(1));
-    let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFIER_CONNS));
-    let per_ip_conns: Arc<StdMutex<BTreeMap<IpAddr, usize>>> =
-        Arc::new(StdMutex::new(BTreeMap::new()));
-    let recorded_task_errors: Arc<StdMutex<BoundedErrorLog>> =
-        Arc::new(StdMutex::new(BoundedErrorLog::default()));
-    let mut conn_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-
-    struct PerIpConnGuard {
-        counts: Arc<StdMutex<BTreeMap<IpAddr, usize>>>,
-        ip: IpAddr,
-    }
-    impl Drop for PerIpConnGuard {
-        fn drop(&mut self) {
-            if let Ok(mut map) = self.counts.lock() {
-                if let Some(c) = map.get_mut(&self.ip) {
-                    *c = c.saturating_sub(1);
-                    if *c == 0 {
-                        map.remove(&self.ip);
-                    }
-                }
-            }
+    let mut next_conn_id = 1u64;
+    let conn_semaphore = Arc::new(Semaphore::new(max_conns));
+    let per_ip_conns = IpCounts::default();
+    let mut connections = tokio::task::JoinSet::new();
+    let mut task_errors = BoundedErrorLog::default();
+    let mut record_join = |result: std::result::Result<(), tokio::task::JoinError>| {
+        if let Err(error) = result {
+            let msg = format!("[verifier] connection task panicked: {error}");
+            warn!("{msg}");
+            task_errors.record(msg);
         }
-    }
+    };
+
+    let mut sidecar_task = sidecar.map(|(listener, state)| {
+        tokio::spawn(serve_http_sidecar(listener, state, sidecar_shutdown))
+    });
+    let shutdown_signal = wait_for_shutdown_signal();
+    tokio::pin!(shutdown_signal);
 
     loop {
         tokio::select! {
-            _ = wait_for_shutdown_signal() => {
-                drop(listener);
-                reap_finished_conn_handles(&mut conn_handles, &recorded_task_errors, "[verifier]").await;
-                eprintln!(
-                    "[verifier] shutdown signal received; draining {} active connection(s) (up to 30s grace period)...",
-                    conn_handles.len()
-                );
-                let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-                let mut aborted = 0usize;
-                for mut h in conn_handles.drain(..) {
-                    match timeout_at(drain_deadline, &mut h).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(join_err)) => {
-                            let msg = format!("[verifier] connection task panicked: {join_err}");
-                            warn!("{msg}");
-                            if let Ok(mut errs) = recorded_task_errors.lock() {
-                                errs.record(msg);
-                            }
-                        }
-                        Err(_) => {
-                            h.abort();
-                            aborted += 1;
-                        }
-                    }
-                }
-                if aborted > 0 {
-                    warn!(
-                        "[verifier] aborted {aborted} active connection(s) past 30s shutdown grace deadline"
-                    );
-                }
-                let task_errs = recorded_task_errors
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
-                if !task_errs.is_empty() {
-                    bail!(
-                        "verifier connection task(s) panicked before shutdown: {}",
-                        task_errs.format_joined()
-                    );
-                }
-                eprintln!(
-                    "[verifier] exiting cleanly (peak RSS {:.1} MB)",
-                    peak_rss_mb()
-                );
+            biased;
+            _ = &mut shutdown_signal => {
+                shutting_down.store(true, Ordering::SeqCst);
                 break;
             }
+            Some(result) = connections.join_next(), if !connections.is_empty() => record_join(result),
+            result = async { sidecar_task.as_mut().expect("guarded sidecar task").await }, if sidecar_task.is_some() => {
+                result??;
+                bail!("HTTP sidecar stopped unexpectedly");
+            }
             accepted = listener.accept() => {
-                let (sock, peer) = match accepted {
+                let (mut sock, peer) = match accepted {
                     Ok(v) => v,
                     Err(err) => {
                         warn!("[verifier] accept error (retrying): {err}");
@@ -1240,54 +1511,27 @@ async fn cmd_verifier(
                         continue;
                     }
                 };
-                reap_finished_conn_handles(&mut conn_handles, &recorded_task_errors, "[verifier]").await;
                 let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
                     warn!(
-                        "[verifier] rejecting {peer}: concurrency limit ({MAX_CONCURRENT_VERIFIER_CONNS}) reached"
+                        "[verifier] rejecting {peer}: concurrency limit ({max_conns}) reached"
                     );
                     drop(sock);
                     continue;
                 };
-                let peer_ip = peer.ip();
-                let per_ip_cap = if peer_ip.is_loopback() {
-                    MAX_VERIFIER_CONNS_PER_LOOPBACK_IP
-                } else {
-                    MAX_VERIFIER_CONNS_PER_IP
-                };
-                let ip_guard = {
-                    let mut map = per_ip_conns
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let cur = map.get(&peer_ip).copied().unwrap_or(0);
-                    if cur >= per_ip_cap {
-                        warn!(
-                            "[verifier] rejecting {peer}: per-IP concurrency limit ({per_ip_cap}) reached for {peer_ip}"
-                        );
-                        drop(map);
-                        drop(permit);
-                        drop(sock);
-                        continue;
-                    }
-                    map.insert(peer_ip, cur + 1);
-                    PerIpConnGuard {
-                        counts: per_ip_conns.clone(),
-                        ip: peer_ip,
-                    }
-                };
-                let kp = keypair.clone();
-                let id = daemon_counter.fetch_add(1, Ordering::SeqCst);
-                let cfg = VerifierConfig::production(prewarm)
-                    .with_nullifier_epoch(nullifier_epoch.clone())
-                    .with_enforce_unique_task_nullifier(enforce_unique)
-                    .with_allow_shared_google_consumer_project(allow_shared_google_consumer_project)
-                    .with_nullifier_registry(nullifier_registry.clone())
-                    .with_require_commit_before_decrypt(require_commit_before_decrypt)
-                    .with_model_policy(model_policy.clone())
-                    .with_zero_retention(summary_only)
-                    .with_redact_summary_text(redact_summary_text);
-                let h = tokio::spawn(async move {
+                let counts = Arc::clone(&per_ip_conns);
+                let trusted = Arc::clone(&trusted_cidrs);
+                let kp = Arc::clone(&keypair);
+                let cfg = config.clone();
+                let id = next_conn_id;
+                next_conn_id = next_conn_id.wrapping_add(1);
+                connections.spawn(async move {
                     let _permit = permit;
-                    let _ip_guard = ip_guard;
+                    let Ok(ip) = verifier_peer_ip(&mut sock, peer.ip(), fleet.proxy_protocol, &trusted).await else {
+                        return;
+                    };
+                    let Some(_ip_guard) = PerIpConnGuard::acquire(&counts, ip, fleet.proxy_protocol, fleet.max_conns_per_ip) else {
+                        return;
+                    };
                     let t = Instant::now();
                     match run_verifier_connection(sock, kp, cfg).await {
                         Ok(summary) => eprintln!(
@@ -1305,11 +1549,32 @@ async fn cmd_verifier(
                         ),
                     }
                 });
-                conn_handles.push(h);
             }
         }
     }
 
+    drop(listener);
+    eprintln!("[verifier] draining {} active connection(s) for up to 30s", connections.len());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !connections.is_empty() {
+        match timeout_at(deadline, connections.join_next()).await {
+            Ok(Some(result)) => record_join(result),
+            Ok(None) => break,
+            Err(_) => {
+                warn!("[verifier] aborting {} connections after shutdown grace period", connections.len());
+                connections.abort_all();
+                break;
+            }
+        }
+    }
+    let _ = sidecar_stop.send(true);
+    if let Some(task) = sidecar_task {
+        task.await??;
+    }
+    if !task_errors.is_empty() {
+        bail!("verifier connection task(s) panicked before shutdown: {}", task_errors.format_joined());
+    }
+    eprintln!("[verifier] exiting cleanly (peak RSS {:.1} MB)", peak_rss_mb());
     Ok(())
 }
 
@@ -8096,9 +8361,15 @@ async fn cmd_run(
             let stop_flag = verifier_stop.clone();
             let kp_clone = kp.clone();
             let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFIER_CONNS));
-            let v_epoch = nullifier_epoch.clone();
-            let v_registry = nullifier_registry.clone();
-            let v_model_policy = model_policy.clone();
+            let verifier_config = VerifierConfig::production(false)
+                .with_nullifier_epoch(nullifier_epoch.clone())
+                .with_enforce_unique_task_nullifier(enforce_unique)
+                .with_allow_shared_google_consumer_project(allow_shared_google_consumer_project)
+                .with_nullifier_registry(nullifier_registry)
+                .with_require_commit_before_decrypt(require_commit_before_decrypt)
+                .with_model_policy(model_policy.clone())
+                .with_zero_retention(summary_only)
+                .with_redact_summary_text(redact_summary_text);
 
             let task = tokio::spawn(async move {
                 loop {
@@ -8118,17 +8389,7 @@ async fn cmd_run(
                                 continue;
                             };
                             let kp_conn = kp_clone.clone();
-                            let v_cfg = VerifierConfig::production(false)
-                                .with_nullifier_epoch(v_epoch.clone())
-                                .with_enforce_unique_task_nullifier(enforce_unique)
-                                .with_allow_shared_google_consumer_project(
-                                    allow_shared_google_consumer_project,
-                                )
-                                .with_nullifier_registry(v_registry.clone())
-                                .with_require_commit_before_decrypt(require_commit_before_decrypt)
-                                .with_model_policy(v_model_policy.clone())
-                                .with_zero_retention(summary_only)
-                                .with_redact_summary_text(redact_summary_text);
+                            let v_cfg = verifier_config.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 let _ = run_verifier_connection(sock, kp_conn, v_cfg).await;
@@ -10001,6 +10262,154 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
+    #[tokio::test]
+    async fn fleet_only_trusted_proxy_peers_can_supply_a_header() -> Result<()> {
+        let trusted = ["10.8.0.0/16".parse()?];
+        let bytes = b"\r\n\r\n\0\r\nQUIT\n\x20\x00\x00\x00";
+        let mut stream = bytes.as_slice();
+        let peer = "::ffff:192.0.2.1".parse()?;
+        assert!(
+            verifier_peer_ip(&mut stream, peer, true, &trusted)
+                .await
+                .is_err()
+        );
+        assert_eq!(stream, bytes);
+        assert_eq!(
+            verifier_peer_ip(&mut stream, peer, false, &trusted).await?,
+            "192.0.2.1".parse::<IpAddr>()?
+        );
+        assert_eq!(stream, bytes);
+        let peer = "::ffff:10.8.0.9".parse()?;
+        assert_eq!(
+            verifier_peer_ip(&mut stream, peer, true, &trusted).await?,
+            "10.8.0.9".parse::<IpAddr>()?
+        );
+        assert!(stream.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn fleet_cli_limits_and_proxy_bucket_lifetime() -> Result<()> {
+        for flag in [
+            "--max-conns",
+            "--max-conns-per-ip",
+            "--max-pq-sign-concurrency",
+            "--max-pq-handshake-concurrency",
+            "--nullifier-postgres-max-conns",
+            "--nullifier-max-account-tasks",
+        ] {
+            assert!(Cli::try_parse_from(["noldor", "verifier", flag, "0"]).is_err());
+        }
+        let cli = Cli::try_parse_from([
+            "noldor",
+            "verifier",
+            "--proxy-protocol",
+            "--trusted-proxy-cidr",
+            "10.0.0.0/8",
+            "--trusted-proxy-cidr",
+            "fd00::/8",
+            "--http-listen",
+            "[::1]:8080",
+            "--max-conns",
+            "77",
+        ])?;
+        let Cmd::Verifier { fleet, .. } = cli.cmd else {
+            unreachable!()
+        };
+        assert_eq!(fleet.max_conns, 77);
+        assert_eq!(fleet.trusted_proxy_cidr.len(), 2);
+        assert_eq!(fleet.max_conns_per_ip, 8);
+        let counts = IpCounts::default();
+        for (ip, alias) in [
+            ("2001:db8:1:2::1", "2001:db8:1:2::3"),
+            ("::ffff:127.0.0.1", "127.0.0.1"),
+            ("::1", "::1"),
+        ] {
+            let guard = PerIpConnGuard::acquire(&counts, ip.parse()?, true, 1).unwrap();
+            assert!(PerIpConnGuard::acquire(&counts, alias.parse()?, true, 1).is_none());
+            drop(guard);
+            assert!(counts.lock().unwrap().is_empty());
+        }
+        assert!(
+            validate_verifier_path_config(Path::new("key"), true, None, None, true, false, &[])
+                .is_err()
+        );
+        assert!(
+            validate_verifier_path_config(Path::new("key"), true, None, None, true, true, &[])
+                .is_ok()
+        );
+        assert!(
+            validate_verifier_path_config(
+                Path::new("key"),
+                true,
+                None,
+                Some(Path::new("registry")),
+                false,
+                true,
+                &[]
+            )
+            .is_ok()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fleet_hmac_hex_rejects_ambiguity_and_invalid_lengths() -> Result<()> {
+        let decode = |v: &str| load_nullifier_hmac_key(None, Some(Zeroizing::new(v.into())));
+        assert_eq!(*decode(&"1b".repeat(32))?.unwrap(), [0x1b; 32]);
+        for invalid in [
+            "00".repeat(32),
+            "01".repeat(31),
+            "ff".repeat(33),
+            "gg".repeat(32),
+        ] {
+            assert!(decode(&invalid).is_err());
+        }
+        assert!(
+            load_nullifier_hmac_key(
+                Some(Path::new("unused")),
+                Some(Zeroizing::new("ff".repeat(32)))
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fleet_hmac_file_enforces_inode_mode_and_length() -> Result<()> {
+        use std::{fs, io::Write, os::unix::fs::symlink};
+        let dir = std::env::temp_dir().join(format!("noldor-key-{:016x}", rand::random::<u64>()));
+        fs::create_dir(&dir)?;
+        let key = dir.join("key");
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&key)?;
+        file.write_all(&[0xae; 32])?;
+        assert_eq!(
+            *load_nullifier_hmac_key(Some(&key), None)?.unwrap(),
+            [0xae; 32]
+        );
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o640))?;
+        assert!(load_nullifier_hmac_key(Some(&key), None).is_err());
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+        let alias = dir.join("alias");
+        symlink(&key, &alias)?;
+        assert!(load_nullifier_hmac_key(Some(&alias), None).is_err());
+        fs::remove_file(&alias)?;
+        fs::hard_link(&key, &alias)?;
+        assert!(load_nullifier_hmac_key(Some(&key), None).is_err());
+        fs::remove_file(&alias)?;
+        for data in [vec![0; 32], vec![3; 31], vec![3; 33]] {
+            fs::write(&key, data)?;
+            assert!(load_nullifier_hmac_key(Some(&key), None).is_err());
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn normalize_refuse_paths_blocks_traversal_and_double_slashes() {
         let refuse = vec![normalize_url_path("/api/event_logging")];
@@ -11659,8 +12068,9 @@ mod tests {
         let db_lock = sidecar_lock_path(&db);
 
         // 1. cmd_verifier: --ephemeral-key + --nullifier-db MUST fail closed.
-        let err = validate_verifier_path_config(&key, true, Some(&pubk), Some(&db))
-            .expect_err("--ephemeral-key + --nullifier-db must be rejected");
+        let err =
+            validate_verifier_path_config(&key, true, Some(&pubk), Some(&db), false, false, &[])
+                .expect_err("--ephemeral-key + --nullifier-db must be rejected");
         assert!(
             err.to_string().contains("ephemeral-key")
                 && err.to_string().contains("nullifier-db"),
@@ -11670,17 +12080,52 @@ mod tests {
         // 2. cmd_verifier: --ephemeral-key + --pubkey-out aliasing key_file MUST fail closed.
         let key_alias = base.join(".").join("verifier.pqkey.json");
         assert!(
-            validate_verifier_path_config(&key, true, Some(&key_alias), None).is_err(),
+            validate_verifier_path_config(&key, true, Some(&key_alias), None, false, false, &[])
+                .is_err(),
             "--ephemeral-key --pubkey-out aliasing key_file must be rejected"
         );
 
         // 3. cmd_verifier: pairwise checks across key_file, pubkey_out, nullifier_db, and <db>.lock.
-        assert!(validate_verifier_path_config(&key, false, Some(&key), None).is_err());
-        assert!(validate_verifier_path_config(&key, false, Some(&pubk), Some(&key)).is_err());
-        assert!(validate_verifier_path_config(&key, false, Some(&pubk), Some(&pubk)).is_err());
-        assert!(validate_verifier_path_config(&db_lock, false, Some(&pubk), Some(&db)).is_err());
-        assert!(validate_verifier_path_config(&key, false, Some(&db_lock), Some(&db)).is_err());
-        assert!(validate_verifier_path_config(&key, false, Some(&pubk), Some(&db)).is_ok());
+        assert!(
+            validate_verifier_path_config(&key, false, Some(&key), None, false, false, &[])
+                .is_err()
+        );
+        assert!(
+            validate_verifier_path_config(&key, false, Some(&pubk), Some(&key), false, false, &[])
+                .is_err()
+        );
+        assert!(
+            validate_verifier_path_config(&key, false, Some(&pubk), Some(&pubk), false, false, &[])
+                .is_err()
+        );
+        assert!(
+            validate_verifier_path_config(
+                &db_lock,
+                false,
+                Some(&pubk),
+                Some(&db),
+                false,
+                false,
+                &[]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_verifier_path_config(
+                &key,
+                false,
+                Some(&db_lock),
+                Some(&db),
+                false,
+                false,
+                &[]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_verifier_path_config(&key, false, Some(&pubk), Some(&db), false, false, &[])
+                .is_ok()
+        );
 
         // 4. cmd_run: ephemeral in-process verifier (`verifier = None`) + --nullifier-db MUST fail.
         assert!(
@@ -13741,7 +14186,8 @@ mod tests {
                 validate_verifier_pubkey_not_aliasing_registry(
                     &sym_alias,
                     &key_path,
-                    Some(&db_path)
+                    Some(&db_path),
+                    &[]
                 )
                 .is_err(),
                 "post-open alias check MUST reject pubkey output aliasing opened registry lock"
@@ -13751,7 +14197,8 @@ mod tests {
                 validate_verifier_pubkey_not_aliasing_registry(
                     &distinct_pub,
                     &key_path,
-                    Some(&db_path)
+                    Some(&db_path),
+                    &[]
                 )
                 .is_ok()
             );

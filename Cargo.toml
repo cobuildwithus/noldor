@@ -12,7 +12,16 @@ categories = ["cryptography", "command-line-utilities", "network-programming"]
 
 [workspace]
 
+[features]
+postgres = ["dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:deadpool-postgres", "dep:rustls", "dep:webpki-roots", "dep:rustls-pemfile"]
+
 [dependencies]
+tokio-postgres = { version = "0.7", optional = true }
+tokio-postgres-rustls = { version = "0.13", optional = true }
+deadpool-postgres = { version = "0.14", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
+rustls-pemfile = { version = "2", optional = true }
 tlsn-core = { git = "https://github.com/tlsnotary/tlsn", rev = "40a069565a2eaecbb5e691dbc634be20e8498daf", features = ["mozilla-certs"] }
 tlsn-tls-core = { git = "https://github.com/tlsnotary/tlsn", rev = "40a069565a2eaecbb5e691dbc634be20e8498daf" }
 tlsn-mux = { git = "https://github.com/tlsnotary/tlsn-utils", rev = "e2f31e6a30bc5d1641ed6407fb1a38a595e523ce" }

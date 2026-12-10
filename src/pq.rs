@@ -1267,9 +1267,9 @@ pub type PqVerifyingKey = PqDualVerifyingKey;
 /// secrecy still relies on `ML-KEM-1024` MLWE without a classical fallback).
 #[derive(Clone)]
 pub struct PqDualKeypair {
-    mldsa_sk: Box<ml_dsa_87::PrivateKey>,
-    mldsa_pk_bytes: Box<[u8; ml_dsa_87::PK_LEN]>,
-    slh_sk: slh_dsa_sha2_256f::PrivateKey,
+    mldsa_sk: Arc<ml_dsa_87::PrivateKey>,
+    mldsa_pk_bytes: Arc<[u8; ml_dsa_87::PK_LEN]>,
+    slh_sk: Arc<slh_dsa_sha2_256f::PrivateKey>,
     slh_pk_bytes: [u8; slh_dsa_sha2_256f::PK_LEN],
 }
 
@@ -1554,7 +1554,7 @@ impl Serialize for PqDualKeypair {
         use serde::ser::SerializeStruct as _;
 
         let mldsa_sk_bytes = Zeroizing::new(MlDsaSerDes::into_bytes((*self.mldsa_sk).clone()));
-        let slh_sk_bytes = Zeroizing::new(SlhDsaSerDes::into_bytes(self.slh_sk.clone()));
+        let slh_sk_bytes = Zeroizing::new(SlhDsaSerDes::into_bytes((*self.slh_sk).clone()));
 
         let mut mldsa_sk_hex = Zeroizing::new(vec![0u8; mldsa_sk_bytes.len() * 2]);
         hex::encode_to_slice(mldsa_sk_bytes.as_slice(), mldsa_sk_hex.as_mut_slice())
@@ -2021,9 +2021,9 @@ impl<'de> Deserialize<'de> for PqDualKeypair {
         }
 
         Ok(Self {
-            mldsa_sk: Box::new(mldsa_sk),
-            mldsa_pk_bytes: Box::new(mldsa_pk_arr),
-            slh_sk,
+            mldsa_sk: Arc::new(mldsa_sk),
+            mldsa_pk_bytes: Arc::new(mldsa_pk_arr),
+            slh_sk: Arc::new(slh_sk),
             slh_pk_bytes: slh_pk_arr,
         })
     }
@@ -2589,9 +2589,9 @@ impl PqDualKeypair {
         let slh_pk_bytes = SlhDsaSerDes::into_bytes(slh_pk);
 
         Ok(Self {
-            mldsa_sk: Box::new(mldsa_sk),
-            mldsa_pk_bytes: Box::new(mldsa_pk_bytes),
-            slh_sk,
+            mldsa_sk: Arc::new(mldsa_sk),
+            mldsa_pk_bytes: Arc::new(mldsa_pk_bytes),
+            slh_sk: Arc::new(slh_sk),
             slh_pk_bytes,
         })
     }
@@ -3117,6 +3117,38 @@ impl PqDualKeypair {
         })
     }
 
+    /// Holds the permit on the blocking thread even if the awaiting connection is cancelled.
+    pub(crate) async fn with_signing_permit<T: Send + 'static>(
+        keypair: Arc<Self>,
+        sem: &Arc<Semaphore>,
+        sign: impl FnOnce(&Self) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let permit = Arc::clone(sem).acquire_owned().await?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            sign(&keypair)
+        })
+        .await?
+    }
+
+    pub async fn sign_receipt_payload_offloaded(
+        keypair: Arc<Self>,
+        sem: &Arc<Semaphore>,
+        payload_bytes: Vec<u8>,
+    ) -> Result<PqDualSignature> {
+        let bytes = Zeroizing::new(payload_bytes);
+        Self::with_signing_permit(keypair, sem, move |kp| kp.sign(&bytes)).await
+    }
+
+    pub async fn sign_fast_mldsa87_offloaded(
+        keypair: Arc<Self>,
+        sem: &Arc<Semaphore>,
+        ctx: &'static [u8],
+        msg: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        Self::with_signing_permit(keypair, sem, move |kp| kp.sign_fast_mldsa87(ctx, &msg)).await
+    }
+
     /// Fast (~0.2 ms) `ML-DSA-87`-only signature under a caller-supplied FIPS 204 domain context
     /// `ctx` (e.g., for pre-send commitments).
     ///
@@ -3135,7 +3167,7 @@ impl PqDualKeypair {
     /// Verifier's private signing keys and `epoch`, without exposing raw secret key bytes.
     pub fn derive_nullifier_epoch_key(&self, epoch: &str) -> Zeroizing<[u8; 32]> {
         let mldsa_sk_bytes = Zeroizing::new(MlDsaSerDes::into_bytes((*self.mldsa_sk).clone()));
-        let slh_sk_bytes = Zeroizing::new(SlhDsaSerDes::into_bytes(self.slh_sk.clone()));
+        let slh_sk_bytes = Zeroizing::new(SlhDsaSerDes::into_bytes((*self.slh_sk).clone()));
         let mut seed = Zeroizing::new(Vec::with_capacity(
             mldsa_sk_bytes.len() + slh_sk_bytes.len(),
         ));
@@ -4000,9 +4032,27 @@ where
 /// When `tee_attestation` is `None`, the emitted `ServerHello` wire bytes are 100% identical to
 /// [`server_accept_pq_authenticated`].
 pub async fn server_accept_pq_authenticated_with_attestation<S>(
-    mut stream: S,
+    stream: S,
     server_identity: Option<&PqDualKeypair>,
     tee_attestation: Option<&crate::tee::TeeAttestationBundle>,
+) -> Result<PqTransportStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    server_accept_pq_authenticated_with_attestation_and_sem(
+        stream,
+        server_identity.cloned().map(Arc::new),
+        tee_attestation,
+        pq_handshake_sign_semaphore(),
+    )
+    .await
+}
+
+pub async fn server_accept_pq_authenticated_with_attestation_and_sem<S>(
+    mut stream: S,
+    server_identity: Option<Arc<PqDualKeypair>>,
+    tee_attestation: Option<&crate::tee::TeeAttestationBundle>,
+    sign_sem: &Arc<Semaphore>,
 ) -> Result<PqTransportStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -4099,7 +4149,7 @@ where
         // cannot starve Tokio async worker threads.
         let permit = tokio::time::timeout(
             PQ_HANDSHAKE_SIGN_ACQUIRE_TIMEOUT,
-            pq_handshake_sign_semaphore().clone().acquire_owned(),
+            Arc::clone(sign_sem).acquire_owned(),
         )
         .await
         .map_err(|_| {
@@ -4109,7 +4159,7 @@ where
             )
         })?
         .map_err(|_| anyhow!("PQ transport handshake signing semaphore closed"))?;
-        let kp_for_sign = kp.clone();
+        let kp_for_sign = Arc::clone(&kp);
         let (mldsa_sig, slh_sig) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             kp_for_sign.sign_raw_with_ctx(&signing_input, PQ_TRANSPORT_AUTH_SIG_CTX)
@@ -4616,6 +4666,79 @@ mod tests {
     use rand::RngExt as _;
     use rand::SeedableRng as _;
     use rand::rngs::StdRng;
+
+    #[tokio::test]
+    async fn fleet_handshake_queue_isolated_from_session_signing() -> Result<()> {
+        let key = Arc::new(PqDualKeypair::generate()?);
+        let vk = key.verifying_key();
+        let handshake = Arc::new(Semaphore::new(1));
+        let session = Arc::new(Semaphore::new(1));
+        let held = handshake.try_acquire()?;
+        let (client, server) = tokio::io::duplex(65536);
+        let work = async {
+            tokio::try_join!(
+                client_connect_pq_authenticated(client, Some(&vk)),
+                server_accept_pq_authenticated_with_attestation_and_sem(
+                    server,
+                    Some(key.clone()),
+                    None,
+                    &handshake
+                )
+            )
+        };
+        tokio::pin!(work);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), &mut work)
+                .await
+                .is_err()
+        );
+        let payload = b"test fixture";
+        let sig =
+            PqDualKeypair::sign_receipt_payload_offloaded(key.clone(), &session, payload.to_vec())
+                .await?;
+        vk.verify(payload, &sig)?;
+        let fast = PqDualKeypair::sign_fast_mldsa87_offloaded(
+            key.clone(),
+            &session,
+            b"test/context",
+            payload.to_vec(),
+        )
+        .await?;
+        vk.verify_fast_mldsa87(b"test/context", payload, &fast)?;
+        drop(held);
+        let (client, server) = work.await?;
+        assert_eq!(
+            client.handshake_transcript_hash(),
+            server.handshake_transcript_hash()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fleet_cancelled_signer_holds_permit_until_blocking_work_exits() -> Result<()> {
+        let key = Arc::new(PqDualKeypair::generate()?);
+        let sem = Arc::new(Semaphore::new(1));
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let sem_task = Arc::clone(&sem);
+        let runtime_thread = std::thread::current().id();
+        let task = tokio::spawn(async move {
+            PqDualKeypair::with_signing_permit(key, &sem_task, move |_| {
+                assert_ne!(runtime_thread, std::thread::current().id());
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5))?;
+                Ok(())
+            })
+            .await
+        });
+        running.await?;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(sem.try_acquire().is_err());
+        release.send(())?;
+        let _permit = tokio::time::timeout(Duration::from_secs(2), sem.acquire()).await??;
+        Ok(())
+    }
 
     #[test]
     fn x25519_mlkem768_round_trip_and_tamper_detection() {

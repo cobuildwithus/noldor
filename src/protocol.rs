@@ -34,7 +34,7 @@ use tlsn_mux::{Connection as MuxConnection, Handle as MuxHandleInner, Stream as 
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::Mutex as AsyncMutex,
+    sync::{Mutex as AsyncMutex, Semaphore},
     time::{timeout, timeout_at},
 };
 use tokio_util::compat::TokioAsyncReadCompatExt;
@@ -48,10 +48,11 @@ use crate::{
         scan_for_typed_secret_leaks, verifier_validate_record0_layout, zstd_decode_bounded,
     },
     jwt_nullifier::{
-        JwtClaimKey, JwtNullifierSpec, NullifierStore, TaskNullifierRegistry,
-        compute_ram_account_quota_key_sha384, compute_ram_nullifier_sha384, derive_nullifier_salt,
-        finalize_qs2_nullifier_sha384, locate_jwt_nullifier_spec,
-        locate_jwt_nullifier_spec_with_key, validate_jwt_nullifier_spec,
+        AsyncNullifierStore, JwtClaimKey, JwtNullifierSpec, NullifierStore, StoreBinding,
+        SyncNullifierStoreAdapter, TaskNullifierRegistry, compute_nullifier_domain_id_sha384_hex,
+        compute_ram_account_quota_key_sha384, compute_ram_nullifier_sha384,
+        derive_nullifier_epoch_key, derive_nullifier_salt, finalize_qs2_nullifier_sha384,
+        locate_jwt_nullifier_spec, locate_jwt_nullifier_spec_with_key, validate_jwt_nullifier_spec,
     },
     policy::{
         ExtractedRequestPolicyInfo, ModelPolicy, PolicyEventMeta, ReasoningEffort,
@@ -68,7 +69,8 @@ use crate::{
     pq::{
         EphemeralX25519MlKem768, GROUP_X25519_MLKEM768, PqDualKeypair, PqDualSignature,
         PqDualVerifyingKey, X25519_MLKEM768_CLIENT_SHARE_LEN, client_connect_pq_authenticated,
-        encapsulate_x25519_mlkem768_for_test, server_accept_pq_authenticated_with_attestation,
+        encapsulate_x25519_mlkem768_for_test,
+        server_accept_pq_authenticated_with_attestation_and_sem,
     },
     sandbox::PiiAuditReport,
     summary::{
@@ -2104,6 +2106,7 @@ fn is_legacy_completions_target(target: &str) -> bool {
 /// Returns the JSON pointer of any opaque server-side state reference present in `val`
 /// (non-null, non-empty string, or any `item_reference` entry in `/input` or `/request/input`),
 /// used to forbid Turn-1 server-state smuggling.
+#[cfg(test)]
 fn request_has_opaque_server_state(val: &Value) -> Option<&'static str> {
     request_has_opaque_server_state_for_target(val, None, false)
 }
@@ -8482,7 +8485,11 @@ pub struct VerifierConfig {
     /// Pluggable uniqueness store tracking attested `(task_id, nullifier)` pairs.
     /// Startup key/epoch binding (`verify_binding`) and membership-independent pre-auth capacity
     /// checks (`check_capacity_pre_auth`) dispatch directly through this trait object (`[R7-Pr-M11]`).
-    pub nullifier_store: Arc<dyn NullifierStore>,
+    pub async_nullifier_store: Arc<dyn AsyncNullifierStore>,
+    nullifier_hmac_master_key: Option<Zeroizing<[u8; 32]>>,
+    pub skip_per_conn_binding_check: bool,
+    pq_handshake_sign_sem: Arc<Semaphore>,
+    pq_session_sign_sem: Arc<Semaphore>,
     /// If `true`, rejects primary HTTP/WS turns with `task_id` set unless `commit_before_decrypt == true`.
     pub require_commit_before_decrypt: bool,
     /// Optional live anti-cheat model allowlist + minimum reasoning effort policy.
@@ -8518,6 +8525,10 @@ impl fmt::Debug for VerifierConfig {
             .field("prewarm_on_connect", &self.prewarm_on_connect)
             .field("nullifier_epoch", &self.nullifier_epoch)
             .field(
+                "nullifier_hmac_master_key",
+                &self.nullifier_hmac_master_key.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
                 "enforce_unique_task_nullifier",
                 &self.enforce_unique_task_nullifier,
             )
@@ -8543,11 +8554,16 @@ impl fmt::Debug for VerifierConfig {
 impl VerifierConfig {
     pub fn production(prewarm_on_connect: bool) -> Self {
         let reg = Arc::new(TaskNullifierRegistry::new_in_memory());
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
         Self {
             prewarm_on_connect,
             nullifier_epoch: DEFAULT_NULLIFIER_EPOCH.to_string(),
             enforce_unique_task_nullifier: false,
-            nullifier_store: reg as Arc<dyn NullifierStore>,
+            async_nullifier_store: Arc::new(SyncNullifierStoreAdapter(reg)),
+            nullifier_hmac_master_key: None,
+            skip_per_conn_binding_check: false,
+            pq_handshake_sign_sem: Arc::new(Semaphore::new((cpus / 2).max(1))),
+            pq_session_sign_sem: Arc::new(Semaphore::new(cpus)),
             require_commit_before_decrypt: false,
             model_policy: None,
             zero_retention: false,
@@ -8562,6 +8578,7 @@ impl VerifierConfig {
 
     pub fn with_nullifier_epoch(mut self, epoch: String) -> Self {
         self.nullifier_epoch = epoch;
+        self.skip_per_conn_binding_check = false;
         self
     }
 
@@ -8570,13 +8587,69 @@ impl VerifierConfig {
         self
     }
 
-    pub fn with_nullifier_registry(mut self, registry: Arc<TaskNullifierRegistry>) -> Self {
-        self.nullifier_store = registry as Arc<dyn NullifierStore>;
+    pub fn with_nullifier_registry(self, registry: Arc<TaskNullifierRegistry>) -> Self {
+        self.with_nullifier_store(registry)
+    }
+
+    pub fn with_nullifier_store(self, store: Arc<dyn NullifierStore>) -> Self {
+        self.with_async_nullifier_store(Arc::new(SyncNullifierStoreAdapter(store)))
+    }
+
+    pub fn with_async_nullifier_store(mut self, store: Arc<dyn AsyncNullifierStore>) -> Self {
+        self.async_nullifier_store = store;
+        self.skip_per_conn_binding_check = false;
         self
     }
 
-    pub fn with_nullifier_store(mut self, store: Arc<dyn NullifierStore>) -> Self {
-        self.nullifier_store = store;
+    pub fn with_nullifier_hmac_master_key(mut self, key: Zeroizing<[u8; 32]>) -> Result<Self> {
+        if *key == [0; 32] {
+            bail!("nullifier HMAC master key must be nonzero");
+        }
+        self.nullifier_hmac_master_key = Some(key);
+        self.skip_per_conn_binding_check = false;
+        Ok(self)
+    }
+
+    pub fn effective_nullifier_epoch_key(&self, keypair: &PqDualKeypair) -> Zeroizing<[u8; 32]> {
+        match &self.nullifier_hmac_master_key {
+            Some(master) => Zeroizing::new(derive_nullifier_epoch_key(
+                master.as_slice(),
+                &self.nullifier_epoch,
+            )),
+            None => keypair.derive_nullifier_epoch_key(&self.nullifier_epoch),
+        }
+    }
+
+    pub fn nullifier_domain_id_sha384_hex(&self, keypair: &PqDualKeypair) -> String {
+        compute_nullifier_domain_id_sha384_hex(
+            &self.effective_nullifier_epoch_key(keypair),
+            &self.nullifier_epoch,
+        )
+    }
+
+    pub fn store_binding(&self, keypair: &PqDualKeypair) -> StoreBinding {
+        let epoch = self.nullifier_epoch.clone();
+        if self.nullifier_hmac_master_key.is_some() {
+            StoreBinding::ClusterDomain {
+                domain_id_sha384: self.nullifier_domain_id_sha384_hex(keypair),
+                epoch,
+            }
+        } else {
+            StoreBinding::LegacySigningKey {
+                signing_key_fingerprint_sha384: keypair.verifying_key().fingerprint_sha384_hex(),
+                epoch,
+            }
+        }
+    }
+
+    pub fn with_pq_handshake_sign_concurrency(mut self, limit: usize) -> Self {
+        self.pq_handshake_sign_sem =
+            Arc::new(Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS)));
+        self
+    }
+
+    pub fn with_pq_session_sign_concurrency(mut self, limit: usize) -> Self {
+        self.pq_session_sign_sem = Arc::new(Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS)));
         self
     }
 
@@ -9865,40 +9938,6 @@ fn ensure_policy_rejected_prefix(err: anyhow::Error) -> String {
     }
 }
 
-/// Offloads [`NullifierStore::contains`] onto Tokio's blocking pool so disk I/O never stalls
-/// async worker threads.
-async fn nullifier_store_contains(
-    store: &Arc<dyn NullifierStore>,
-    tid: &str,
-    nullifier: &str,
-) -> Result<bool> {
-    let store = Arc::clone(store);
-    let tid = tid.to_string();
-    let nullifier = nullifier.to_string();
-    tokio::task::spawn_blocking(move || store.contains(&tid, &nullifier))
-        .await
-        .map_err(|e| anyhow!("nullifier store contains task join failed: {e}"))?
-}
-
-/// Offloads [`NullifierStore::check_and_record`] onto Tokio's blocking pool so atomic file
-/// writes + `fsync` never stall async worker threads.
-async fn nullifier_store_check_and_record(
-    store: &Arc<dyn NullifierStore>,
-    tid: &str,
-    nullifier: &str,
-    account_quota_key: Option<&str>,
-) -> Result<bool> {
-    let store = Arc::clone(store);
-    let tid = tid.to_string();
-    let nullifier = nullifier.to_string();
-    let account_quota_key = account_quota_key.map(str::to_string);
-    tokio::task::spawn_blocking(move || {
-        store.check_and_record(&tid, &nullifier, account_quota_key.as_deref())
-    })
-    .await
-    .map_err(|e| anyhow!("nullifier store check_and_record task join failed: {e}"))?
-}
-
 /// Computes aggregate retained raw request/response body bytes across all active sessions on a
 /// link excluding `exclude_conn_id`, accounting for all four retained body buffers per session.
 fn link_retained_body_bytes_excluding(
@@ -9967,20 +10006,6 @@ struct VerifierCtrl {
     op_timeout: Duration,
 }
 
-/// Offloads a membership-independent pre-authentication capacity check onto Tokio's blocking pool
-/// so capacity limits fail fast before burning an upstream turn WITHOUT disclosing whether a
-/// specific `(task_id, nullifier)` pair already exists in the registry (`[R6-Pr-M10 / R6-N-M3 / R7-Pr-M11]`).
-async fn nullifier_store_check_capacity_pre_auth(
-    store: &Arc<dyn NullifierStore>,
-    tid: &str,
-) -> Result<()> {
-    let tid = tid.to_string();
-    let store = Arc::clone(store);
-    tokio::task::spawn_blocking(move || store.check_capacity_pre_auth(&tid))
-        .await
-        .map_err(|e| anyhow!("nullifier store check_capacity_pre_auth task join failed: {e}"))?
-}
-
 /// Read-only capacity & session-consistency pre-check executed BEFORE upstream authenticates a
 /// request (Record 0 / pre-send).
 ///
@@ -9992,7 +10017,7 @@ async fn nullifier_store_check_capacity_pre_auth(
 #[allow(clippy::too_many_arguments)]
 async fn precheck_session_task_nullifier_with_registry_async(
     session: &ActiveTlsSession,
-    store: &Arc<dyn NullifierStore>,
+    store: &Arc<dyn AsyncNullifierStore>,
     _registry: Option<&Arc<TaskNullifierRegistry>>,
     tid: &str,
     nullifier: &str,
@@ -10023,7 +10048,7 @@ async fn precheck_session_task_nullifier_with_registry_async(
             "nullifier store error: per-link new task registration cap reached ({max_new_tasks_per_link})"
         ));
     }
-    if let Err(e) = nullifier_store_check_capacity_pre_auth(store, tid).await {
+    if let Err(e) = store.check_capacity_pre_auth(tid).await {
         return Err(format!("nullifier store error: {e:#}"));
     }
     Ok(())
@@ -10033,7 +10058,7 @@ async fn precheck_session_task_nullifier_with_registry_async(
 #[allow(clippy::too_many_arguments)]
 async fn precheck_session_task_nullifier_async(
     session: &ActiveTlsSession,
-    store: &Arc<dyn NullifierStore>,
+    store: &Arc<dyn AsyncNullifierStore>,
     tid: &str,
     nullifier: &str,
     _account_quota_key: Option<&str>,
@@ -10060,7 +10085,7 @@ async fn precheck_session_task_nullifier_async(
 #[allow(clippy::too_many_arguments)]
 async fn enforce_session_task_nullifier_async(
     session: &mut ActiveTlsSession,
-    store: &Arc<dyn NullifierStore>,
+    store: &Arc<dyn AsyncNullifierStore>,
     tid: &str,
     nullifier: &str,
     account_quota_key: Option<&str>,
@@ -10092,7 +10117,10 @@ async fn enforce_session_task_nullifier_async(
             "nullifier store error: per-link new task registration cap reached ({max_new_tasks_per_link})"
         ));
     }
-    match nullifier_store_check_and_record(store, tid, nullifier, account_quota_key).await {
+    match store
+        .check_and_record(tid, nullifier, account_quota_key)
+        .await
+    {
         Ok(true) => {
             link_registered_task_ids.insert(tid.to_string());
             session.registered_task_nullifier = Some((tid.to_string(), nullifier.to_string()));
@@ -10144,10 +10172,13 @@ async fn run_verifier_connection_with_timeouts(
     // installed via `with_nullifier_registry` or `with_nullifier_store`) is bound to this
     // Verifier's signing key fingerprint and configured nullifier epoch BEFORE serving traffic.
     let serving_key_fp = keypair.verifying_key().fingerprint_sha384_hex();
-    config
-        .nullifier_store
-        .verify_binding(&serving_key_fp, &config.nullifier_epoch)
-        .context("attached NullifierStore binding mismatch with serving key/epoch")?;
+    if !config.skip_per_conn_binding_check {
+        config
+            .async_nullifier_store
+            .verify_binding(&config.store_binding(&keypair))
+            .await
+            .context("attached NullifierStore binding mismatch with serving key/epoch")?;
+    }
     sock.set_nodelay(true)?;
     let counter = WireCounter::new();
     let counting = CountingStream::new(sock, counter.clone());
@@ -10174,10 +10205,11 @@ async fn run_verifier_connection_with_timeouts(
     //    and optionally carrying the hardware TEE attestation bundle.
     let pq_stream = timeout(
         PQ_HANDSHAKE_TIMEOUT.min(max_link_lifetime),
-        server_accept_pq_authenticated_with_attestation(
+        server_accept_pq_authenticated_with_attestation_and_sem(
             counting,
-            Some(&keypair),
+            Some(Arc::clone(&keypair)),
             tee_attestation.as_ref(),
+            &config.pq_handshake_sign_sem,
         ),
     )
     .await
@@ -10194,7 +10226,7 @@ async fn run_verifier_connection_with_timeouts(
     let mpz_session = build_mpz_session(mux_handle.clone());
 
     // Derive Verifier's per-epoch anti-Sybil nullifier HMAC key once for this connection.
-    let k_epoch = keypair.derive_nullifier_epoch_key(&config.nullifier_epoch);
+    let k_epoch = config.effective_nullifier_epoch_key(&keypair);
 
     // One persistent Dual-Ferret pool for ALL turns and ALL upstream TLS reconnects!
     let mut dual_ferret = DualFerretServer::new();
@@ -12103,7 +12135,7 @@ async fn run_verifier_connection_with_timeouts(
                     if config.enforce_unique_task_nullifier {
                         if let Err(err_msg) = precheck_session_task_nullifier_with_registry_async(
                             session,
-                            &config.nullifier_store,
+                            &config.async_nullifier_store,
                             None,
                             tid,
                             &google_null,
@@ -12545,7 +12577,7 @@ async fn run_verifier_connection_with_timeouts(
                         continue;
                     }
                     if let Err(e) =
-                        nullifier_store_check_capacity_pre_auth(&config.nullifier_store, tid).await
+                        config.async_nullifier_store.check_capacity_pre_auth(tid).await
                     {
                         session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
@@ -12662,7 +12694,12 @@ async fn run_verifier_connection_with_timeouts(
                         &body_commit_sha384,
                     );
                     let commit_sig_mldsa87 =
-                        keypair.sign_fast_mldsa87(FAST_BODY_COMMIT_SIG_CTX, &commit_msg)?;
+                        PqDualKeypair::sign_fast_mldsa87_offloaded(
+                            Arc::clone(&keypair),
+                            &config.pq_session_sign_sem,
+                            FAST_BODY_COMMIT_SIG_CTX,
+                            commit_msg,
+                        ).await?;
                     send_ctrl(
                         &mut ctrl,
                         &ServerMsg::BodyRecords {
@@ -13062,7 +13099,7 @@ async fn run_verifier_connection_with_timeouts(
                                             if let Err(err_msg) =
                                                 enforce_session_task_nullifier_async(
                                                     session,
-                                                    &config.nullifier_store,
+                                                    &config.async_nullifier_store,
                                                     tid,
                                                     &nullifier,
                                                     quota_key.as_deref(),
@@ -13495,7 +13532,7 @@ async fn run_verifier_connection_with_timeouts(
                     if !nullifier_checked_early {
                         if let Err(err_msg) = enforce_session_task_nullifier_async(
                             session,
-                            &config.nullifier_store,
+                            &config.async_nullifier_store,
                             tid,
                             nullifier,
                             account_quota_key.as_deref(),
@@ -13795,7 +13832,11 @@ async fn run_verifier_connection_with_timeouts(
                     raw_response_valid: Some(raw_response_valid),
                 };
 
-                let mut signed_receipt = SignedReceipt::sign(receipt_payload, &keypair)?;
+                let mut signed_receipt = PqDualKeypair::with_signing_permit(
+                    Arc::clone(&keypair),
+                    &config.pq_session_sign_sem,
+                    move |kp| SignedReceipt::sign(receipt_payload, kp),
+                ).await?;
                 let signed_receipt_json = serde_json::to_vec(&signed_receipt)
                     .context("serialize SignedReceipt JSON for TurnComplete")?;
                 let mut turn_complete_msg = ServerMsg::TurnComplete {
@@ -14447,7 +14488,7 @@ async fn run_verifier_connection_with_timeouts(
                     if config.enforce_unique_task_nullifier {
                         if let Err(err_msg) = precheck_session_task_nullifier_with_registry_async(
                             session,
-                            &config.nullifier_store,
+                            &config.async_nullifier_store,
                             None,
                             tid,
                             &nullifier,
@@ -14825,7 +14866,7 @@ async fn run_verifier_connection_with_timeouts(
                             .await?;
                             continue;
                         }
-                        match nullifier_store_contains(&config.nullifier_store, tid, nullifier)
+                        match config.async_nullifier_store.contains(tid, nullifier)
                             .await
                         {
                             Ok(true) => {
@@ -14856,19 +14897,9 @@ async fn run_verifier_connection_with_timeouts(
                                 continue;
                             }
                         }
-                        let store_clone = Arc::clone(&config.nullifier_store);
-                        let tid_owned = tid.to_string();
-                        let nul_owned = nullifier.to_string();
-                        let qk_owned = account_quota_key.clone();
-                        let cap_res = tokio::task::spawn_blocking(move || {
-                            store_clone.check_capacity_for_new_entry(
-                                &tid_owned,
-                                &nul_owned,
-                                qk_owned.as_deref(),
-                            )
-                        })
-                        .await
-                        .map_err(|e| anyhow!("post-101 nullifier check_capacity join failed: {e}"))?;
+                        let cap_res = config.async_nullifier_store
+                            .check_capacity_for_new_entry(tid, nullifier, account_quota_key.as_deref())
+                            .await;
                         if let Err(e) = cap_res {
                             session.close_for_error_and_evict(&mut link_last_primary_anchor);
                             send_ctrl(
@@ -15949,7 +15980,7 @@ async fn run_verifier_connection_with_timeouts(
                     if let Some((tid, nullifier, ws_quota_key)) = ws_pair
                         && let Err(err_msg) = enforce_session_task_nullifier_async(
                             session,
-                            &config.nullifier_store,
+                            &config.async_nullifier_store,
                             &tid,
                             &nullifier,
                             ws_quota_key.as_deref(),
@@ -16206,7 +16237,12 @@ async fn run_verifier_connection_with_timeouts(
                         &body_commit_sha384,
                     );
                     let commit_sig_mldsa87 =
-                        keypair.sign_fast_mldsa87(FAST_BODY_COMMIT_SIG_CTX, &commit_msg)?;
+                        PqDualKeypair::sign_fast_mldsa87_offloaded(
+                            Arc::clone(&keypair),
+                            &config.pq_session_sign_sem,
+                            FAST_BODY_COMMIT_SIG_CTX,
+                            commit_msg,
+                        ).await?;
                     let mut records_msg = ServerMsg::WsClientRecords {
                         conn_id,
                         turn_id,
@@ -16748,11 +16784,12 @@ async fn run_verifier_connection_with_timeouts(
                                                             pong_first_seq,
                                                             &pong_commit_sha384,
                                                         );
-                                                    let pong_commit_sig = keypair
-                                                        .sign_fast_mldsa87(
-                                                            FAST_BODY_COMMIT_SIG_CTX,
-                                                            &pong_commit_msg,
-                                                        )?;
+                                                    let pong_commit_sig = PqDualKeypair::sign_fast_mldsa87_offloaded(
+                                                        Arc::clone(&keypair),
+                                                        &config.pq_session_sign_sem,
+                                                        FAST_BODY_COMMIT_SIG_CTX,
+                                                        pong_commit_msg,
+                                                    ).await?;
                                                     send_ctrl(
                                                         &mut ctrl,
                                                         &ServerMsg::WsControlRecords {
@@ -17232,7 +17269,11 @@ async fn run_verifier_connection_with_timeouts(
                     session.close_for_turns();
                 }
 
-                let mut signed_receipt = SignedReceipt::sign(receipt_payload, &keypair)?;
+                let mut signed_receipt = PqDualKeypair::with_signing_permit(
+                    Arc::clone(&keypair),
+                    &config.pq_session_sign_sem,
+                    move |kp| SignedReceipt::sign(receipt_payload, kp),
+                ).await?;
                 let signed_receipt_json = serde_json::to_vec(&signed_receipt)
                     .context("serialize WS SignedReceipt JSON for TurnComplete")?;
                 let mut turn_complete_msg = ServerMsg::TurnComplete {
@@ -17670,7 +17711,12 @@ async fn run_verifier_connection_with_timeouts(
                     let commit_msg =
                         fast_body_commit_signing_msg(conn_id, 0, first_seq, &body_commit_sha384);
                     let commit_sig_mldsa87 =
-                        keypair.sign_fast_mldsa87(FAST_BODY_COMMIT_SIG_CTX, &commit_msg)?;
+                        PqDualKeypair::sign_fast_mldsa87_offloaded(
+                            Arc::clone(&keypair),
+                            &config.pq_session_sign_sem,
+                            FAST_BODY_COMMIT_SIG_CTX,
+                            commit_msg,
+                        ).await?;
 
                     if is_close {
                         session.close_for_turns();
@@ -18061,7 +18107,11 @@ async fn run_verifier_connection_with_timeouts(
                         // ONLY AFTER Relay closed the upstream TCP socket and Verifier destroyed conn_id!
                         let close_msg = close_audit_signing_msg(conn_id, cipher_suite, &z);
                         let close_sig_mldsa87 =
-                            keypair.sign_fast_mldsa87(CLOSE_AUDIT_SIG_CTX, &close_msg)?;
+                            PqDualKeypair::with_signing_permit(
+                                Arc::clone(&keypair),
+                                &config.pq_session_sign_sem,
+                                move |kp| kp.sign_fast_mldsa87(CLOSE_AUDIT_SIG_CTX, &close_msg),
+                            ).await?;
                         let mut closed_msg = ServerMsg::ConnectionClosed {
                             conn_id,
                             cipher_suite,
@@ -18277,7 +18327,11 @@ async fn run_verifier_connection_with_timeouts(
                     tee_attestation: tee_attestation.clone(),
                 };
 
-                let mut signed_summary = SignedSummaryReceipt::sign(payload, &keypair)?;
+                let mut signed_summary = PqDualKeypair::with_signing_permit(
+                    Arc::clone(&keypair),
+                    &config.pq_session_sign_sem,
+                    move |kp| SignedSummaryReceipt::sign(payload, kp),
+                ).await?;
                 let signed_summary_json = serde_json::to_vec(&signed_summary)
                     .context("serialize SignedSummaryReceipt JSON for SummaryReceipt")?;
                 let mut reply = ServerMsg::SummaryReceipt {
@@ -26589,6 +26643,58 @@ pub async fn read_local_http_request<R: AsyncRead + Unpin>(
 mod tests {
     use super::*;
     use crate::policy::extract_response_model_and_effort;
+
+    #[test]
+    fn fleet_epoch_keys_and_signing_limits_are_shared_across_connections() -> Result<()> {
+        let kp = PqDualKeypair::generate()?;
+        let other = PqDualKeypair::generate()?;
+        let legacy = VerifierConfig::production(false);
+        assert_eq!(
+            legacy.effective_nullifier_epoch_key(&kp),
+            kp.derive_nullifier_epoch_key(&legacy.nullifier_epoch)
+        );
+        assert!(matches!(
+            legacy.store_binding(&kp),
+            StoreBinding::LegacySigningKey { .. }
+        ));
+        assert!(!legacy.skip_per_conn_binding_check);
+        assert!(
+            legacy
+                .clone()
+                .with_nullifier_hmac_master_key(Zeroizing::new([0; 32]))
+                .is_err()
+        );
+        let cluster = legacy
+            .with_nullifier_hmac_master_key(Zeroizing::new([91; 32]))?
+            .with_pq_handshake_sign_concurrency(1)
+            .with_pq_session_sign_concurrency(3);
+        assert_eq!(cluster.store_binding(&kp), cluster.store_binding(&other));
+        assert_eq!(
+            cluster.effective_nullifier_epoch_key(&kp),
+            cluster.effective_nullifier_epoch_key(&other)
+        );
+        assert_ne!(
+            cluster.nullifier_domain_id_sha384_hex(&kp),
+            cluster
+                .clone()
+                .with_nullifier_epoch("other".into())
+                .nullifier_domain_id_sha384_hex(&kp)
+        );
+        assert_ne!(
+            cluster.store_binding(&kp),
+            cluster
+                .clone()
+                .with_nullifier_hmac_master_key(Zeroizing::new([18; 32]))?
+                .store_binding(&kp)
+        );
+        assert!(!format!("{cluster:?}").contains("91, 91"));
+        let conn = cluster.clone();
+        let _handshake = conn.pq_handshake_sign_sem.try_acquire()?;
+        assert!(cluster.pq_handshake_sign_sem.try_acquire().is_err());
+        let _signers = cluster.pq_session_sign_sem.try_acquire_many(3)?;
+        assert!(conn.pq_session_sign_sem.try_acquire().is_err());
+        Ok(())
+    }
 
     #[test]
     fn base64_roundtrip_edge_cases() {
@@ -36761,7 +36867,8 @@ mod tests {
             let store_reg = TaskNullifierRegistry::new_in_memory();
             // Fill one entry and verify precheck catches duplicates cleanly.
             assert!(store_reg.check_and_record("t-pre", "nul-1", None)?);
-            let store: Arc<dyn NullifierStore> = Arc::new(store_reg);
+            let store: Arc<dyn AsyncNullifierStore> =
+                Arc::new(SyncNullifierStoreAdapter(Arc::new(store_reg)));
             let link_tasks: HashSet<String> = HashSet::new();
 
             let dummy_session = ActiveTlsSession {
@@ -36912,7 +37019,8 @@ mod tests {
                     bail!("per-account task capacity reached (test)")
                 }
             }
-            let full_store: Arc<dyn NullifierStore> = Arc::new(AlwaysFullStore);
+            let full_store: Arc<dyn AsyncNullifierStore> =
+                Arc::new(SyncNullifierStoreAdapter(Arc::new(AlwaysFullStore)));
             let cap_err = precheck_session_task_nullifier_async(
                 sess_ref,
                 &full_store,
@@ -42744,7 +42852,8 @@ mod tests {
             let spy = Arc::new(SpyStore {
                 saw_real_nullifier_or_quota: AtomicBool::new(false),
             });
-            let store: Arc<dyn NullifierStore> = spy.clone();
+            let store: Arc<dyn AsyncNullifierStore> =
+                Arc::new(SyncNullifierStoreAdapter(spy.clone()));
             let reg = Arc::new(TaskNullifierRegistry::new_in_memory());
             let dummy = ActiveTlsSession {
                 host: "api.anthropic.com".to_string(),
@@ -43694,13 +43803,14 @@ mod tests {
             let custom_dyn: Arc<dyn NullifierStore> = custom.clone();
 
             // Pre-auth capacity dispatches directly to `check_capacity_pre_auth`.
-            let cap_err = nullifier_store_check_capacity_pre_auth(&custom_dyn, "task-r7-m11")
+            let cap_err = SyncNullifierStoreAdapter(custom_dyn.clone())
+                .check_capacity_pre_auth("task-r7-m11")
                 .await
                 .expect_err("R7-Pr-M11: check_capacity_pre_auth MUST run on custom store");
             assert!(custom.saw_pre_auth_cap.load(Ordering::SeqCst));
             assert!(format!("{cap_err:#}").contains("custom pre-auth capacity reached"));
 
-            // Verifier startup dispatches `verify_binding` directly on `config.nullifier_store`.
+            // Verifier startup dispatches `verify_binding` directly on `config.async_nullifier_store`.
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
             let _client = TcpStream::connect(addr).await?;

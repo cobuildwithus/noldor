@@ -2029,6 +2029,44 @@ pub fn derive_nullifier_epoch_key(verifier_secret_seed: &[u8], epoch: &str) -> [
     out
 }
 
+pub const NULLIFIER_DOMAIN_ID_HMAC_TAG: &[u8] = b"noldor/nullifier-domain-id/v1\0";
+
+/// Public identifier for verifiers sharing the same epoch key.
+pub fn compute_nullifier_domain_id_sha384_hex(k_epoch: &[u8; 32], epoch: &str) -> String {
+    let mut mac = HmacSha384::new_from_slice(k_epoch).expect("valid HMAC key");
+    mac.update(NULLIFIER_DOMAIN_ID_HMAC_TAG);
+    mac.update(&(epoch.len() as u64).to_be_bytes());
+    mac.update(epoch.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreBinding {
+    LegacySigningKey {
+        signing_key_fingerprint_sha384: String,
+        epoch: String,
+    },
+    ClusterDomain {
+        domain_id_sha384: String,
+        epoch: String,
+    },
+}
+
+impl StoreBinding {
+    pub fn file_binding(&self) -> (String, &str) {
+        match self {
+            Self::LegacySigningKey {
+                signing_key_fingerprint_sha384,
+                epoch,
+            } => (signing_key_fingerprint_sha384.clone(), epoch),
+            Self::ClusterDomain {
+                domain_id_sha384,
+                epoch,
+            } => (format!("domain:{domain_id_sha384}"), epoch),
+        }
+    }
+}
+
 /// Derives the 32-byte per-task QS-2 nullifier salt:
 /// `BLAKE3("noldor/nullifier-salt/v1" || k_epoch || host.to_ascii_lowercase() || "\0" || task_id)`.
 pub fn derive_nullifier_salt(k_epoch: &[u8; 32], host: &str, task_id: &str) -> [u8; 32] {
@@ -2165,6 +2203,97 @@ pub trait NullifierStore: Send + Sync {
         _epoch: &str,
     ) -> Result<()> {
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+pub trait AsyncNullifierStore: Send + Sync {
+    async fn check_and_record(
+        &self,
+        task_id: &str,
+        account_nullifier_sha384: &str,
+        account_quota_key: Option<&str>,
+    ) -> Result<bool>;
+    async fn contains(&self, task_id: &str, account_nullifier_sha384: &str) -> Result<bool>;
+    async fn check_capacity_for_new_entry(
+        &self,
+        _task_id: &str,
+        _account_nullifier_sha384: &str,
+        _account_quota_key: Option<&str>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn check_capacity_pre_auth(&self, _task_id: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn verify_binding(&self, _binding: &StoreBinding) -> Result<()> {
+        Ok(())
+    }
+    async fn health_check(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub struct SyncNullifierStoreAdapter(pub Arc<dyn NullifierStore>);
+
+#[async_trait::async_trait]
+impl AsyncNullifierStore for SyncNullifierStoreAdapter {
+    async fn check_and_record(
+        &self,
+        task_id: &str,
+        nullifier: &str,
+        quota: Option<&str>,
+    ) -> Result<bool> {
+        let inner = Arc::clone(&self.0);
+        let (task, nullifier, quota) = (
+            task_id.to_owned(),
+            nullifier.to_owned(),
+            quota.map(str::to_owned),
+        );
+        tokio::task::spawn_blocking(move || {
+            inner.check_and_record(&task, &nullifier, quota.as_deref())
+        })
+        .await?
+    }
+
+    async fn contains(&self, task_id: &str, nullifier: &str) -> Result<bool> {
+        let inner = Arc::clone(&self.0);
+        let (task, nullifier) = (task_id.to_owned(), nullifier.to_owned());
+        tokio::task::spawn_blocking(move || inner.contains(&task, &nullifier)).await?
+    }
+
+    async fn check_capacity_for_new_entry(
+        &self,
+        task_id: &str,
+        nullifier: &str,
+        quota: Option<&str>,
+    ) -> Result<()> {
+        let inner = Arc::clone(&self.0);
+        let (task, nullifier, quota) = (
+            task_id.to_owned(),
+            nullifier.to_owned(),
+            quota.map(str::to_owned),
+        );
+        tokio::task::spawn_blocking(move || {
+            inner.check_capacity_for_new_entry(&task, &nullifier, quota.as_deref())
+        })
+        .await?
+    }
+
+    async fn check_capacity_pre_auth(&self, task_id: &str) -> Result<()> {
+        let inner = Arc::clone(&self.0);
+        let task = task_id.to_owned();
+        tokio::task::spawn_blocking(move || inner.check_capacity_pre_auth(&task)).await?
+    }
+
+    async fn verify_binding(&self, binding: &StoreBinding) -> Result<()> {
+        let inner = Arc::clone(&self.0);
+        let binding = binding.clone();
+        tokio::task::spawn_blocking(move || {
+            let (id, epoch) = binding.file_binding();
+            inner.verify_binding(&id, epoch)
+        })
+        .await?
     }
 }
 
@@ -4713,6 +4842,113 @@ mod tests {
                 handles.resolve()
             }
         )
+    }
+
+    #[test]
+    fn fleet_domain_id_matches_independent_utf8_vector() {
+        let key = std::array::from_fn(|i| i as u8);
+        assert_eq!(
+            compute_nullifier_domain_id_sha384_hex(&key, "slice-β"),
+            "22f6929a1269ebc05ecf7f10a9315da9e386870b28d598483afa4f5c7c4bed75212ddfd7944d1b81fa60bd90141f2fc8"
+        );
+    }
+
+    #[tokio::test]
+    async fn fleet_sync_adapter_runs_every_sync_method_off_worker() -> Result<()> {
+        struct Spy(std::thread::ThreadId);
+        impl Spy {
+            fn observe(&self) {
+                assert_ne!(self.0, std::thread::current().id());
+            }
+        }
+        impl NullifierStore for Spy {
+            fn check_and_record(&self, t: &str, n: &str, q: Option<&str>) -> Result<bool> {
+                self.observe();
+                assert_eq!((t, n, q), ("task", "hash", Some("quota")));
+                Ok(false)
+            }
+            fn contains(&self, t: &str, n: &str) -> Result<bool> {
+                self.observe();
+                assert_eq!((t, n), ("task", "hash"));
+                Ok(true)
+            }
+            fn check_capacity_for_new_entry(
+                &self,
+                _: &str,
+                _: &str,
+                q: Option<&str>,
+            ) -> Result<()> {
+                self.observe();
+                assert!(q.is_none());
+                bail!("fixture capacity")
+            }
+            fn check_capacity_pre_auth(&self, t: &str) -> Result<()> {
+                self.observe();
+                assert_eq!(t, "task");
+                Ok(())
+            }
+            fn verify_binding(&self, id: &str, epoch: &str) -> Result<()> {
+                self.observe();
+                assert_eq!(id, "domain:abc");
+                assert_eq!(epoch, "sample");
+                Ok(())
+            }
+        }
+        let adapter = SyncNullifierStoreAdapter(Arc::new(Spy(std::thread::current().id())));
+        assert!(
+            !adapter
+                .check_and_record("task", "hash", Some("quota"))
+                .await?
+        );
+        assert!(adapter.contains("task", "hash").await?);
+        assert!(
+            adapter
+                .check_capacity_for_new_entry("task", "hash", None)
+                .await
+                .is_err()
+        );
+        adapter.check_capacity_pre_auth("task").await?;
+        adapter
+            .verify_binding(&StoreBinding::ClusterDomain {
+                domain_id_sha384: "abc".into(),
+                epoch: "sample".into(),
+            })
+            .await?;
+        adapter.health_check().await
+    }
+
+    #[tokio::test]
+    async fn fleet_file_binding_namespaces_cannot_cross_mount() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("noldor-binding-{:016x}", rand::random::<u64>()));
+        create_private_test_dir(&dir)?;
+        let digest = "5a".repeat(48);
+        let legacy = StoreBinding::LegacySigningKey {
+            signing_key_fingerprint_sha384: digest.clone(),
+            epoch: "sample".into(),
+        };
+        let cluster = StoreBinding::ClusterDomain {
+            domain_id_sha384: digest,
+            epoch: "sample".into(),
+        };
+        for (file, correct, wrong) in [
+            ("legacy", &legacy, &cluster),
+            ("cluster", &cluster, &legacy),
+        ] {
+            let (id, epoch) = correct.file_binding();
+            let path = dir.join(file);
+            let reg = TaskNullifierRegistry::open_or_create_bound(&path, Some(&id), Some(epoch))?;
+            let store = SyncNullifierStoreAdapter(Arc::new(reg));
+            store.verify_binding(correct).await?;
+            assert!(store.verify_binding(wrong).await.is_err());
+            drop(store);
+            let (id, epoch) = wrong.file_binding();
+            assert!(
+                TaskNullifierRegistry::open_or_create_bound(&path, Some(&id), Some(epoch)).is_err()
+            );
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]
