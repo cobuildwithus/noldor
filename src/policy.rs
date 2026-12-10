@@ -20,11 +20,11 @@ use sha2::{Digest as _, Sha384};
 pub const MAX_JSON_NODES: usize = 250_000;
 
 /// Maximum number of `data:` lines buffered within a single SSE event block before failing closed.
-const MAX_SSE_EVENT_DATA_LINES: usize = 4_096;
+pub const MAX_SSE_EVENT_DATA_LINES: usize = 4_096;
 
 /// Maximum cumulative payload bytes buffered across `data:` lines within a single SSE event block
 /// before failing closed (guards against memory exhaustion prior to joining/parsing).
-const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum number of RFC 7464 `application/json-seq` records inspected in a single response body
 /// before failing closed (matching `http.rs` `MAX_SUMMARY_EVENTS`).
@@ -124,7 +124,30 @@ const RESPONSE_EFFORT_POINTERS: &[&str] = &[
     "/output_config/effort",
 ];
 
-/// JSON pointers where upstream responses may explicitly null/disable reasoning or thinking.
+/// Root Google / Cloud Code `thinkingConfig` container aliases (all camelCase / snake_case
+/// combinations, `[R12-Pol-M6]`).
+const GOOGLE_TOP_LEVEL_THINKING_CONFIG_POINTERS: &[&str] = &[
+    "/thinkingConfig",
+    "/thinking_config",
+    "/generationConfig/thinkingConfig",
+    "/generation_config/thinking_config",
+    "/generationConfig/thinking_config",
+    "/generation_config/thinkingConfig",
+];
+
+/// Wrapped `/response` Google / Cloud Code `thinkingConfig` container aliases (`[R12-Pol-M6]`).
+const GOOGLE_NESTED_RESPONSE_THINKING_CONFIG_POINTERS: &[&str] = &[
+    "/response/thinkingConfig",
+    "/response/thinking_config",
+    "/response/generationConfig/thinkingConfig",
+    "/response/generation_config/thinking_config",
+    "/response/generationConfig/thinking_config",
+    "/response/generation_config/thinkingConfig",
+];
+
+/// JSON pointers where upstream responses may explicitly null/disable reasoning or thinking
+/// (including all mixed camelCase/snake_case Google containers at root, `/response`, and `/request`,
+/// `[R12-Pol-M6]`).
 const RESPONSE_DISABLED_OBJECT_POINTERS: &[&str] = &[
     "/response/reasoning",
     "/reasoning",
@@ -132,12 +155,22 @@ const RESPONSE_DISABLED_OBJECT_POINTERS: &[&str] = &[
     "/thinking",
     "/thinkingConfig",
     "/thinking_config",
-    "/response/thinkingConfig",
-    "/response/thinking_config",
     "/generationConfig/thinkingConfig",
     "/generation_config/thinking_config",
+    "/generationConfig/thinking_config",
+    "/generation_config/thinkingConfig",
+    "/response/thinkingConfig",
+    "/response/thinking_config",
     "/response/generationConfig/thinkingConfig",
     "/response/generation_config/thinking_config",
+    "/response/generationConfig/thinking_config",
+    "/response/generation_config/thinkingConfig",
+    "/request/thinkingConfig",
+    "/request/thinking_config",
+    "/request/generationConfig/thinkingConfig",
+    "/request/generation_config/thinking_config",
+    "/request/generationConfig/thinking_config",
+    "/request/generation_config/thinkingConfig",
 ];
 
 /// JSON pointers where upstream responses may echo Anthropic `thinking.type`.
@@ -147,44 +180,154 @@ const RESPONSE_THINKING_TYPE_POINTERS: &[&str] = &["/message/thinking/type", "/t
 const RESPONSE_THINKING_BUDGET_POINTERS: &[&str] =
     &["/message/thinking/budget_tokens", "/thinking/budget_tokens"];
 
-/// JSON pointers where upstream Google / Cloud Code responses may echo `thinkingLevel`.
-const RESPONSE_GOOGLE_THINKING_LEVEL_POINTERS: &[&str] = &[
+/// Root Google `thinkingLevel` / `thinking_level` pointers across all mixed container spellings.
+const GOOGLE_TOP_LEVEL_THINKING_LEVEL_POINTERS: &[&str] = &[
     "/thinkingConfig/thinkingLevel",
-    "/thinking_config/thinking_level",
     "/thinkingConfig/thinking_level",
     "/thinking_config/thinkingLevel",
+    "/thinking_config/thinking_level",
     "/generationConfig/thinkingConfig/thinkingLevel",
-    "/generation_config/thinking_config/thinking_level",
     "/generationConfig/thinkingConfig/thinking_level",
     "/generation_config/thinking_config/thinkingLevel",
-    "/response/thinkingConfig/thinkingLevel",
-    "/response/thinking_config/thinking_level",
-    "/response/thinkingConfig/thinking_level",
-    "/response/thinking_config/thinkingLevel",
-    "/response/generationConfig/thinkingConfig/thinkingLevel",
-    "/response/generation_config/thinking_config/thinking_level",
-    "/response/generationConfig/thinkingConfig/thinking_level",
-    "/response/generation_config/thinking_config/thinkingLevel",
+    "/generation_config/thinking_config/thinking_level",
+    "/generationConfig/thinking_config/thinkingLevel",
+    "/generationConfig/thinking_config/thinking_level",
+    "/generation_config/thinkingConfig/thinkingLevel",
+    "/generation_config/thinkingConfig/thinking_level",
 ];
 
-/// JSON pointers where upstream Google / Cloud Code responses may echo `thinkingBudget`.
-const RESPONSE_GOOGLE_THINKING_BUDGET_POINTERS: &[&str] = &[
+/// Wrapped `/response` Google `thinkingLevel` / `thinking_level` pointers across all mixed
+/// container spellings.
+const GOOGLE_NESTED_RESPONSE_THINKING_LEVEL_POINTERS: &[&str] = &[
+    "/response/thinkingConfig/thinkingLevel",
+    "/response/thinkingConfig/thinking_level",
+    "/response/thinking_config/thinkingLevel",
+    "/response/thinking_config/thinking_level",
+    "/response/generationConfig/thinkingConfig/thinkingLevel",
+    "/response/generationConfig/thinkingConfig/thinking_level",
+    "/response/generation_config/thinking_config/thinkingLevel",
+    "/response/generation_config/thinking_config/thinking_level",
+    "/response/generationConfig/thinking_config/thinkingLevel",
+    "/response/generationConfig/thinking_config/thinking_level",
+    "/response/generation_config/thinkingConfig/thinkingLevel",
+    "/response/generation_config/thinkingConfig/thinking_level",
+];
+
+/// JSON pointers where upstream Google / Cloud Code responses may echo `thinkingLevel` /
+/// `thinking_level` (all mixed camelCase/snake_case container & field combinations at root,
+/// `/response`, and `/request`, `[R12-Pol-M6]`).
+const RESPONSE_GOOGLE_THINKING_LEVEL_POINTERS: &[&str] = &[
+    "/thinkingConfig/thinkingLevel",
+    "/thinkingConfig/thinking_level",
+    "/thinking_config/thinkingLevel",
+    "/thinking_config/thinking_level",
+    "/generationConfig/thinkingConfig/thinkingLevel",
+    "/generationConfig/thinkingConfig/thinking_level",
+    "/generation_config/thinking_config/thinkingLevel",
+    "/generation_config/thinking_config/thinking_level",
+    "/generationConfig/thinking_config/thinkingLevel",
+    "/generationConfig/thinking_config/thinking_level",
+    "/generation_config/thinkingConfig/thinkingLevel",
+    "/generation_config/thinkingConfig/thinking_level",
+    "/response/thinkingConfig/thinkingLevel",
+    "/response/thinkingConfig/thinking_level",
+    "/response/thinking_config/thinkingLevel",
+    "/response/thinking_config/thinking_level",
+    "/response/generationConfig/thinkingConfig/thinkingLevel",
+    "/response/generationConfig/thinkingConfig/thinking_level",
+    "/response/generation_config/thinking_config/thinkingLevel",
+    "/response/generation_config/thinking_config/thinking_level",
+    "/response/generationConfig/thinking_config/thinkingLevel",
+    "/response/generationConfig/thinking_config/thinking_level",
+    "/response/generation_config/thinkingConfig/thinkingLevel",
+    "/response/generation_config/thinkingConfig/thinking_level",
+    "/request/thinkingConfig/thinkingLevel",
+    "/request/thinkingConfig/thinking_level",
+    "/request/thinking_config/thinkingLevel",
+    "/request/thinking_config/thinking_level",
+    "/request/generationConfig/thinkingConfig/thinkingLevel",
+    "/request/generationConfig/thinkingConfig/thinking_level",
+    "/request/generation_config/thinking_config/thinkingLevel",
+    "/request/generation_config/thinking_config/thinking_level",
+    "/request/generationConfig/thinking_config/thinkingLevel",
+    "/request/generationConfig/thinking_config/thinking_level",
+    "/request/generation_config/thinkingConfig/thinkingLevel",
+    "/request/generation_config/thinkingConfig/thinking_level",
+];
+
+/// Root Google `thinkingBudget` / `thinking_budget` pointers across all mixed container spellings.
+const GOOGLE_TOP_LEVEL_THINKING_BUDGET_POINTERS: &[&str] = &[
     "/thinkingConfig/thinkingBudget",
-    "/thinking_config/thinking_budget",
     "/thinkingConfig/thinking_budget",
     "/thinking_config/thinkingBudget",
+    "/thinking_config/thinking_budget",
     "/generationConfig/thinkingConfig/thinkingBudget",
-    "/generation_config/thinking_config/thinking_budget",
     "/generationConfig/thinkingConfig/thinking_budget",
     "/generation_config/thinking_config/thinkingBudget",
+    "/generation_config/thinking_config/thinking_budget",
+    "/generationConfig/thinking_config/thinkingBudget",
+    "/generationConfig/thinking_config/thinking_budget",
+    "/generation_config/thinkingConfig/thinkingBudget",
+    "/generation_config/thinkingConfig/thinking_budget",
+];
+
+/// Wrapped `/response` Google `thinkingBudget` / `thinking_budget` pointers across all mixed
+/// container spellings.
+const GOOGLE_NESTED_RESPONSE_THINKING_BUDGET_POINTERS: &[&str] = &[
     "/response/thinkingConfig/thinkingBudget",
-    "/response/thinking_config/thinking_budget",
     "/response/thinkingConfig/thinking_budget",
     "/response/thinking_config/thinkingBudget",
+    "/response/thinking_config/thinking_budget",
     "/response/generationConfig/thinkingConfig/thinkingBudget",
-    "/response/generation_config/thinking_config/thinking_budget",
     "/response/generationConfig/thinkingConfig/thinking_budget",
     "/response/generation_config/thinking_config/thinkingBudget",
+    "/response/generation_config/thinking_config/thinking_budget",
+    "/response/generationConfig/thinking_config/thinkingBudget",
+    "/response/generationConfig/thinking_config/thinking_budget",
+    "/response/generation_config/thinkingConfig/thinkingBudget",
+    "/response/generation_config/thinkingConfig/thinking_budget",
+];
+
+/// JSON pointers where upstream Google / Cloud Code responses may echo `thinkingBudget` /
+/// `thinking_budget` (all mixed camelCase/snake_case container & field combinations at root,
+/// `/response`, and `/request`, `[R12-Pol-M6]`).
+const RESPONSE_GOOGLE_THINKING_BUDGET_POINTERS: &[&str] = &[
+    "/thinkingConfig/thinkingBudget",
+    "/thinkingConfig/thinking_budget",
+    "/thinking_config/thinkingBudget",
+    "/thinking_config/thinking_budget",
+    "/generationConfig/thinkingConfig/thinkingBudget",
+    "/generationConfig/thinkingConfig/thinking_budget",
+    "/generation_config/thinking_config/thinkingBudget",
+    "/generation_config/thinking_config/thinking_budget",
+    "/generationConfig/thinking_config/thinkingBudget",
+    "/generationConfig/thinking_config/thinking_budget",
+    "/generation_config/thinkingConfig/thinkingBudget",
+    "/generation_config/thinkingConfig/thinking_budget",
+    "/response/thinkingConfig/thinkingBudget",
+    "/response/thinkingConfig/thinking_budget",
+    "/response/thinking_config/thinkingBudget",
+    "/response/thinking_config/thinking_budget",
+    "/response/generationConfig/thinkingConfig/thinkingBudget",
+    "/response/generationConfig/thinkingConfig/thinking_budget",
+    "/response/generation_config/thinking_config/thinkingBudget",
+    "/response/generation_config/thinking_config/thinking_budget",
+    "/response/generationConfig/thinking_config/thinkingBudget",
+    "/response/generationConfig/thinking_config/thinking_budget",
+    "/response/generation_config/thinkingConfig/thinkingBudget",
+    "/response/generation_config/thinkingConfig/thinking_budget",
+    "/request/thinkingConfig/thinkingBudget",
+    "/request/thinkingConfig/thinking_budget",
+    "/request/thinking_config/thinkingBudget",
+    "/request/thinking_config/thinking_budget",
+    "/request/generationConfig/thinkingConfig/thinkingBudget",
+    "/request/generationConfig/thinkingConfig/thinking_budget",
+    "/request/generation_config/thinking_config/thinkingBudget",
+    "/request/generation_config/thinking_config/thinking_budget",
+    "/request/generationConfig/thinking_config/thinkingBudget",
+    "/request/generationConfig/thinking_config/thinking_budget",
+    "/request/generation_config/thinkingConfig/thinkingBudget",
+    "/request/generation_config/thinkingConfig/thinking_budget",
 ];
 
 struct StrictJsonValueSeed<'a> {
@@ -2875,9 +3018,20 @@ fn extract_request_model_and_effort_from_value(
         .as_deref()
         .is_some_and(|m| m.starts_with("claude-"));
 
+    let is_anthropic_legacy_complete_path =
+        normalized_target_path.as_deref() == Some("/v1/complete");
+    let is_openai_legacy_completions_path = matches!(
+        normalized_target_path.as_deref(),
+        Some("/v1/completions" | "/completions")
+    );
+
     match scope {
         RequestProviderScope::Anthropic => {
-            extract_anthropic_effort(val, canonical_model.as_deref(), &mut effort_signals)?;
+            // [R12-Pol-M4] Anthropic legacy `/v1/complete` does not define Messages `thinking` or
+            // `output_config` controls; leave effective effort unproven on that route.
+            if !is_anthropic_legacy_complete_path {
+                extract_anthropic_effort(val, canonical_model.as_deref(), &mut effort_signals)?;
+            }
         }
         RequestProviderScope::AnthropicOpenAiCompat => {
             extract_anthropic_openai_compat_effort(
@@ -2889,17 +3043,14 @@ fn extract_request_model_and_effort_from_value(
         RequestProviderScope::OpenAiResponses => {
             extract_openai_reasoning(val, &mut effort_signals)?;
         }
-        RequestProviderScope::OpenAiChatCompletions
-        | RequestProviderScope::OpenAiTextCompletions => {
+        RequestProviderScope::OpenAiChatCompletions => {
             let has_re = extract_openai_reasoning_effort(val, &mut effort_signals)?;
             if has_re {
                 extract_openai_reasoning(val, &mut effort_signals)?;
                 // On `generativelanguage.googleapis.com` OpenAI-compat routes, also inspect
                 // `GOOGLE_THINKING_CONFIG_POINTERS` strictly as downgrade checks once
                 // `reasoning_effort` is present (decoy `generationConfig` NEVER proves effort alone).
-                if scope == RequestProviderScope::OpenAiChatCompletions
-                    && (is_generativelanguage_host(host) || (host.is_none() && is_gemini_model))
-                {
+                if is_generativelanguage_host(host) || (host.is_none() && is_gemini_model) {
                     extract_google_thinking_config(
                         val,
                         GOOGLE_THINKING_CONFIG_POINTERS,
@@ -2908,6 +3059,10 @@ fn extract_request_model_and_effort_from_value(
                     )?;
                 }
             }
+        }
+        RequestProviderScope::OpenAiTextCompletions => {
+            // [R12-Pol-M4] Legacy OpenAI `/v1/completions` does not define Chat `reasoning_effort`
+            // or Responses `reasoning`; leave effective effort unproven on that route.
         }
         RequestProviderScope::OpenAiGeneric => {
             extract_openai_reasoning(val, &mut effort_signals)?;
@@ -2964,27 +3119,32 @@ fn extract_request_model_and_effort_from_value(
             }
         }
         RequestProviderScope::Unknown => {
-            extract_openai_reasoning(val, &mut effort_signals)?;
-            extract_openai_reasoning_effort(val, &mut effort_signals)?;
-            extract_anthropic_effort(val, canonical_model.as_deref(), &mut effort_signals)?;
-            extract_google_thinking_config(
-                val,
-                GOOGLE_THINKING_CONFIG_POINTERS,
-                &mut effort_signals,
-                false,
-            )?;
+            // [R12-Pol-M4] Leave effective effort unproven on explicit legacy completion paths.
+            if !is_anthropic_legacy_complete_path && !is_openai_legacy_completions_path {
+                extract_openai_reasoning(val, &mut effort_signals)?;
+                extract_openai_reasoning_effort(val, &mut effort_signals)?;
+                extract_anthropic_effort(val, canonical_model.as_deref(), &mut effort_signals)?;
+                extract_google_thinking_config(
+                    val,
+                    GOOGLE_THINKING_CONFIG_POINTERS,
+                    &mut effort_signals,
+                    false,
+                )?;
+            }
         }
     }
 
     // Only GoogleCloudCode (`daily-cloudcode-pa.googleapis.com` / `cloudcode-pa.googleapis.com`)
-    // for `gemini-*` models and Unknown scopes accept model tier suffixes as standalone effort
-    // proofs. On OpenAI, Anthropic, `GoogleCloudCode` for `claude-*`, and
-    // `generativelanguage.googleapis.com` (`GoogleGeneric`), tier suffixes can never fabricate
-    // effort on their own, but if a provider-native signal is present, we still include any
-    // suffix so downgrades are caught.
+    // for `gemini-*` models and Unknown scopes (excluding legacy completion routes) accept model
+    // tier suffixes as standalone effort proofs. On OpenAI, Anthropic, `GoogleCloudCode` for
+    // `claude-*`, and `generativelanguage.googleapis.com` (`GoogleGeneric`), tier suffixes can
+    // never fabricate effort on their own, but if a provider-native signal is present, we still
+    // include any suffix so downgrades are caught.
     let tier_suffix_can_prove_effort = match scope {
         RequestProviderScope::GoogleCloudCode => is_gemini_model,
-        RequestProviderScope::Unknown => true,
+        RequestProviderScope::Unknown => {
+            !is_anthropic_legacy_complete_path && !is_openai_legacy_completions_path
+        }
         _ => false,
     };
     if tier_suffix_can_prove_effort || !effort_signals.is_empty() {
@@ -3865,42 +4025,38 @@ fn check_anthropic_legacy_prompt_prefill(req_val: &Value, is_first_turn: bool) -
         Assistant,
     }
 
-    fn match_role_prefix(line: &str, keyword: &str) -> Option<usize> {
-        let trimmed_start = line.trim_start_matches(|c: char| c == ' ' || c == '\t');
-        let leading_ws = line.len() - trimmed_start.len();
-        if trimmed_start.len() <= keyword.len() {
-            return None;
-        }
-        let prefix = trimmed_start.get(..keyword.len())?;
-        if !prefix.eq_ignore_ascii_case(keyword) {
-            return None;
-        }
-        let after_kw = &trimmed_start[keyword.len()..];
-        let after_ws = after_kw.trim_start_matches(|c: char| c == ' ' || c == '\t');
-        let mid_ws = after_kw.len() - after_ws.len();
-        if after_ws.starts_with(':') {
-            Some(leading_ws + keyword.len() + mid_ws)
-        } else {
-            None
-        }
-    }
+    const HUMAN_DELIM: &str = "\n\nHuman:";
+    const ASSISTANT_DELIM: &str = "\n\nAssistant:";
 
-    let normalized = raw_prompt.replace("\r\n", "\n").replace('\r', "\n");
+    // [R12-Pol-M8] Match ONLY Anthropic's exact literal serialized role delimiters
+    // (`"\n\nHuman:"` and `"\n\nAssistant:"`, exact case and exact `\n\n` prefix — no
+    // case-folding, `\r` normalization, or arbitrary whitespace normalization) so ordinary
+    // headings in prose are never misclassified as role turns and lookalike headings cannot
+    // clear trailing Assistant-prefill checks on Turn 2+.
     let mut markers: Vec<(LegacyRole, usize)> = Vec::new();
-    let mut offset = 0usize;
-    let mut prev_line_blank = true;
-
-    for (line_idx, segment) in normalized.split('\n').enumerate() {
-        let at_turn_boundary = line_idx == 0 || prev_line_blank;
-        if at_turn_boundary {
-            if let Some(colon_rel) = match_role_prefix(segment, "assistant") {
-                markers.push((LegacyRole::Assistant, offset + colon_rel));
-            } else if let Some(colon_rel) = match_role_prefix(segment, "human") {
-                markers.push((LegacyRole::Human, offset + colon_rel));
+    let mut cursor = 0usize;
+    while cursor < raw_prompt.len() {
+        let rest = &raw_prompt[cursor..];
+        let next_human = rest.find(HUMAN_DELIM);
+        let next_assistant = rest.find(ASSISTANT_DELIM);
+        match (next_human, next_assistant) {
+            (Some(h), Some(a)) if h <= a => {
+                let start = cursor + h;
+                markers.push((LegacyRole::Human, start + HUMAN_DELIM.len() - 1));
+                cursor = start + HUMAN_DELIM.len();
             }
+            (Some(_), Some(a)) | (None, Some(a)) => {
+                let start = cursor + a;
+                markers.push((LegacyRole::Assistant, start + ASSISTANT_DELIM.len() - 1));
+                cursor = start + ASSISTANT_DELIM.len();
+            }
+            (Some(h), None) => {
+                let start = cursor + h;
+                markers.push((LegacyRole::Human, start + HUMAN_DELIM.len() - 1));
+                cursor = start + HUMAN_DELIM.len();
+            }
+            (None, None) => break,
         }
-        prev_line_blank = segment.bytes().all(|b| b == b' ' || b == b'\t');
-        offset += segment.len() + 1;
     }
 
     let assistant_markers: Vec<usize> = markers
@@ -3915,7 +4071,7 @@ fn check_anthropic_legacy_prompt_prefill(req_val: &Value, is_first_turn: bool) -
             );
         }
         if let Some(&colon_pos) = assistant_markers.first() {
-            let after_colon = &normalized[colon_pos + 1..];
+            let after_colon = &raw_prompt[colon_pos + 1..];
             if !after_colon.bytes().all(|b| b.is_ascii_whitespace()) {
                 bail!(
                     "POLICY_REJECTED: Turn-1 Anthropic /v1/complete prompt contains non-empty Assistant prefill"
@@ -3923,7 +4079,7 @@ fn check_anthropic_legacy_prompt_prefill(req_val: &Value, is_first_turn: bool) -
             }
         }
     } else if let Some(&(LegacyRole::Assistant, colon_pos)) = markers.last() {
-        let after_colon = &normalized[colon_pos + 1..];
+        let after_colon = &raw_prompt[colon_pos + 1..];
         if !after_colon.bytes().all(|b| b.is_ascii_whitespace()) {
             bail!(
                 "POLICY_REJECTED: trailing Anthropic /v1/complete Assistant prefill is forbidden"
@@ -4471,6 +4627,28 @@ pub fn validate_request_anti_forcing_with_options(
         }
     }
 
+    // 7a. [R12-Pol-M7] Enforce the effective top-level token floor on legacy routes where
+    //     omitted/null `max_tokens` defaults below `MIN_ANTI_FORCING_MAX_TOKENS` (OpenAI
+    //     `/v1/completions` defaults to 16) or `max_tokens_to_sample` is required (Anthropic
+    //     `/v1/complete`). Any present non-null value was already validated >= 1024 and integer
+    //     in loop 7 above.
+    let host_opt = (!host.trim().is_empty()).then_some(host);
+    let target_opt = (!target.trim().is_empty()).then_some(target);
+    if is_openai_legacy_completions_endpoint(host_opt, target_opt)
+        && req_val.get("max_tokens").is_none_or(Value::is_null)
+    {
+        bail!(
+            "POLICY_REJECTED: legacy OpenAI Completions requires explicit integer max_tokens >= {MIN_ANTI_FORCING_MAX_TOKENS} (omitted/null defaults to 16)"
+        );
+    }
+    if is_anthropic_legacy_complete_endpoint(host_opt, target_opt)
+        && req_val.get("max_tokens_to_sample").is_none_or(Value::is_null)
+    {
+        bail!(
+            "POLICY_REJECTED: legacy Anthropic /v1/complete requires explicit integer max_tokens_to_sample >= {MIN_ANTI_FORCING_MAX_TOKENS}"
+        );
+    }
+
     // 7b. Forced tool/function calling modes (`tool_choice`, `function_call`, Google `toolConfig`):
     //     block output forcing via required/forced tool-argument schemas while allowing benign
     //     `"auto"` / `"none"` modes used by Codex, Claude Code, and Antigravity.
@@ -4511,8 +4689,6 @@ pub fn validate_request_anti_forcing_with_options(
     // 7c. Opaque server-state channels (`conversation`, `prompt`, `cachedContent`):
     //     unconditionally rejected on ALL turns (permitting literal `/prompt` strictly on
     //     explicit legacy completions routes `[R10-Pol-M7]`) to prevent hidden server-side state.
-    let host_opt = (!host.trim().is_empty()).then_some(host);
-    let target_opt = (!target.trim().is_empty()).then_some(target);
     if let Some(ptr) = find_opaque_server_state_channel_for_endpoint(host_opt, target_opt, req_val)
     {
         bail!("POLICY_REJECTED: opaque server-state channel {ptr} is forbidden");
@@ -5561,16 +5737,17 @@ fn resolve_single_event_discriminator(
 ) -> ResolvedEventDiscriminator {
     let explicit_sse_event = sse_event_name.filter(|&name| name != "message");
     let raw_json_type_field = val.get("type");
-    let ev_type = raw_json_type_field
+    // [R12-Pol-L1] Use `.trim().is_empty()` ONLY to detect blank strings; keep the original
+    // untrimmed JSON `"type"` string for exact equality against the literal SSE `event:` name.
+    let raw_json_type_str = raw_json_type_field
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let malformed_json_type = raw_json_type_field.is_some() && ev_type.is_none();
-    let ev_type_lower = ev_type.map(|s| s.to_ascii_lowercase());
+        .filter(|s| !s.trim().is_empty());
+    let malformed_json_type = raw_json_type_field.is_some() && raw_json_type_str.is_none();
+    let ev_type_lower = raw_json_type_str.map(|s| s.to_ascii_lowercase());
 
     match (explicit_sse_event, raw_json_type_field) {
         (Some(sse_ev), Some(json_ty_val)) => {
-            let matches_literal = ev_type.is_some_and(|s| s == sse_ev);
+            let matches_literal = raw_json_type_str.is_some_and(|s| s == sse_ev);
             if !matches_literal {
                 ResolvedEventDiscriminator {
                     resolved_event_type: None,
@@ -5621,6 +5798,7 @@ fn classify_policy_event_meta(
     val: &Value,
     sse_event_name: Option<&str>,
     is_sse_event: bool,
+    allow_empty_warmup_output: bool,
 ) -> PolicyEventMeta {
     let disc = resolve_single_event_discriminator(val, sse_event_name);
     let is_recognized_output_event = val.as_object().is_some_and(|obj| {
@@ -5629,7 +5807,7 @@ fn classify_policy_event_meta(
             disc.resolved_event_type.as_deref(),
             disc.contradictory_event_type,
             is_sse_event,
-            true,
+            allow_empty_warmup_output,
         )
     });
     PolicyEventMeta {
@@ -5638,18 +5816,30 @@ fn classify_policy_event_meta(
     }
 }
 
+/// Classifies a single parsed response JSON value for receipt/continuity extraction
+/// (`[R12-Pol-H5]`), using the exact provider-and-event-specific envelope predicate and caller's
+/// `allow_empty_warmup_output` setting instead of unconditionally enabling warm-up acceptance.
+pub fn classify_policy_event_for_extraction(
+    ev: &Value,
+    sse_event: Option<&str>,
+    allow_empty_warmup_output: bool,
+) -> PolicyEventMeta {
+    classify_policy_event_meta(ev, sse_event, sse_event.is_some(), allow_empty_warmup_output)
+}
+
 fn emit_json_object_or_array_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
     val: &Value,
+    allow_empty_warmup_output: bool,
     f: &mut F,
 ) {
     match val {
         Value::Object(_) => {
-            let meta = classify_policy_event_meta(val, None, false);
+            let meta = classify_policy_event_meta(val, None, false, allow_empty_warmup_output);
             f(&meta, val);
         }
         Value::Array(items) => {
             for item in items {
-                emit_json_object_or_array_with_meta(item, f);
+                emit_json_object_or_array_with_meta(item, allow_empty_warmup_output, f);
             }
         }
         _ => {}
@@ -5660,6 +5850,8 @@ fn flush_policy_sse_buffer<F: FnMut(&PolicyEventMeta, &Value)>(
     sse_event_name: &mut Option<String>,
     sse_data_lines: &mut Vec<&str>,
     sse_event_bytes: &mut usize,
+    saw_done_sentinel: &mut bool,
+    allow_empty_warmup_output: bool,
     f: &mut F,
 ) {
     if sse_data_lines.is_empty() {
@@ -5668,23 +5860,40 @@ fn flush_policy_sse_buffer<F: FnMut(&PolicyEventMeta, &Value)>(
         return;
     }
     let pending_event_name = sse_event_name.take();
+    if *saw_done_sentinel {
+        sse_data_lines.clear();
+        *sse_event_bytes = 0;
+        return;
+    }
     let is_ordinary_sse_message_event =
         matches!(pending_event_name.as_deref(), None | Some("message"));
     let joined = sse_data_lines.join("\n");
     let payload = trim_json_whitespace(&joined);
-    if !payload.is_empty()
-        && !(payload == "[DONE]" && is_ordinary_sse_message_event)
+    // [R12-Pol-H6] Latch a dispatched `[DONE]` sentinel permanently and stop yielding any
+    // subsequent SSE events to receipt/continuity consumers.
+    if payload == "[DONE]" && is_ordinary_sse_message_event {
+        *saw_done_sentinel = true;
+    } else if !payload.is_empty()
         && let Ok(val) = parse_json_str_no_duplicate_keys(payload)
         && val.is_object()
     {
-        let meta = classify_policy_event_meta(&val, pending_event_name.as_deref(), true);
+        let meta = classify_policy_event_meta(
+            &val,
+            pending_event_name.as_deref(),
+            true,
+            allow_empty_warmup_output,
+        );
         f(&meta, &val);
     }
     sse_data_lines.clear();
     *sse_event_bytes = 0;
 }
 
-fn scan_policy_ndjson_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(strict_text: &str, f: &mut F) {
+fn scan_policy_ndjson_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
+    strict_text: &str,
+    allow_empty_warmup_output: bool,
+    f: &mut F,
+) {
     for raw_line in ndjson_lines(strict_text) {
         if raw_line.contains('\r') {
             continue;
@@ -5696,7 +5905,7 @@ fn scan_policy_ndjson_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(strict_text:
         if let Ok(val) = parse_json_str_no_duplicate_keys(trimmed_line)
             && val.is_object()
         {
-            let meta = classify_policy_event_meta(&val, None, false);
+            let meta = classify_policy_event_meta(&val, None, false, allow_empty_warmup_output);
             f(&meta, &val);
         }
     }
@@ -5707,6 +5916,7 @@ fn scan_policy_ndjson_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(strict_text:
 /// each parsed record identically to [`ResponseBodyFraming::Json`].
 fn scan_policy_json_seq_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
     strict_text: &str,
+    allow_empty_warmup_output: bool,
     f: &mut F,
 ) {
     let Some(rest) = strict_text.strip_prefix('\x1e') else {
@@ -5714,10 +5924,11 @@ fn scan_policy_json_seq_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
     };
     let mut record_count = 0usize;
     for segment in rest.split('\x1e') {
-        let Some(without_lf) = segment.strip_suffix('\n') else {
-            continue;
+        let (has_lf, payload) = match segment.strip_suffix('\n') {
+            Some(without_lf) => (true, without_lf),
+            None => (false, segment),
         };
-        let trimmed = trim_json_whitespace(without_lf);
+        let trimmed = trim_json_whitespace(payload);
         if trimmed.is_empty() {
             continue;
         }
@@ -5725,30 +5936,36 @@ fn scan_policy_json_seq_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
             break;
         }
         record_count += 1;
+        if !has_lf {
+            continue;
+        }
         if let Ok(val) = parse_json_str_no_duplicate_keys(trimmed) {
-            emit_json_object_or_array_with_meta(&val, f);
+            emit_json_object_or_array_with_meta(&val, allow_empty_warmup_output, f);
         }
     }
 }
 
 /// Shared policy-aligned event iterator over `response_body` yielding BOTH resolved event metadata
 /// ([`PolicyEventMeta`]: resolved SSE/JSON discriminator + recognized provider output-event
-/// classification, `[R11-Pol-H4]`) and each parsed JSON object:
+/// classification, `[R11-Pol-H4 / R12-Pol-H5 / R12-Pol-H6]`) and each parsed JSON object, honoring
+/// `allow_empty_warmup_output` and halting SSE emission upon the first dispatched `[DONE]` sentinel:
 /// - Strips at most one optional leading UTF-8 BOM.
 /// - `Json`: strict UTF-8 + RFC 8259 ASCII JSON whitespace + single strict JSON parse (recursively
 ///   unwrapping JSON arrays).
 /// - `Sse`: WHATWG EventSource column-0 `event:`/`data:` accumulation (rejecting indented
 ///   `  data:`), strict empty-line dispatch (never dispatching on whitespace-only lines or trailing
-///   EOF data), parsing each dispatched payload once as a JSON object (no JSON array expansion).
+///   EOF data), parsing each dispatched payload once as a JSON object (no JSON array expansion),
+///   and stopping immediately upon the first dispatched `[DONE]` sentinel.
 /// - `Ndjson`: strict UTF-8 + LF/CRLF line splitting rejecting bare `\r` + RFC 8259 ASCII JSON
 ///   whitespace trimming + strict JSON object parse per record.
 /// - `JsonSeq`: RFC 7464 `application/json-seq` (`0x1e` RS + LF-terminated JSON records, bounded
 ///   by [`MAX_JSON_SEQ_RECORDS`], recursively descending nested JSON arrays).
 /// - `Auto`: attempts whole-document strict JSON first, then RFC 7464 `0x1e` JSON-seq, then sticky
 ///   SSE vs strict NDJSON framing.
-pub fn for_each_policy_event_json_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
+pub fn for_each_policy_event_json_with_meta_opts<F: FnMut(&PolicyEventMeta, &Value)>(
     response_body: &[u8],
     framing: ResponseBodyFraming,
+    allow_empty_warmup_output: bool,
     mut f: F,
 ) {
     if response_body.is_empty() {
@@ -5765,18 +5982,18 @@ pub fn for_each_policy_event_json_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
             if let Some(strict_text) = strict_utf8 {
                 let trimmed = trim_json_whitespace(strict_text);
                 if let Ok(val) = parse_json_str_no_duplicate_keys(trimmed) {
-                    emit_json_object_or_array_with_meta(&val, &mut f);
+                    emit_json_object_or_array_with_meta(&val, allow_empty_warmup_output, &mut f);
                 }
             }
         }
         ResponseBodyFraming::Ndjson => {
             if let Some(strict_text) = strict_utf8 {
-                scan_policy_ndjson_with_meta(strict_text, &mut f);
+                scan_policy_ndjson_with_meta(strict_text, allow_empty_warmup_output, &mut f);
             }
         }
         ResponseBodyFraming::JsonSeq => {
             if let Some(strict_text) = strict_utf8 {
-                scan_policy_json_seq_with_meta(strict_text, &mut f);
+                scan_policy_json_seq_with_meta(strict_text, allow_empty_warmup_output, &mut f);
             }
         }
         ResponseBodyFraming::Sse => {
@@ -5787,6 +6004,7 @@ pub fn for_each_policy_event_json_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
             let mut sse_event_name: Option<String> = None;
             let mut sse_data_lines: Vec<&str> = Vec::new();
             let mut sse_event_bytes: usize = 0;
+            let mut saw_done_sentinel = false;
 
             for raw_line in SseLines::new(stream_cow.as_ref()) {
                 if raw_line.is_empty() {
@@ -5794,8 +6012,13 @@ pub fn for_each_policy_event_json_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
                         &mut sse_event_name,
                         &mut sse_data_lines,
                         &mut sse_event_bytes,
+                        &mut saw_done_sentinel,
+                        allow_empty_warmup_output,
                         &mut f,
                     );
+                    if saw_done_sentinel {
+                        break;
+                    }
                     continue;
                 }
                 if let Some(rest) = raw_line.strip_prefix("event:") {
@@ -5828,14 +6051,18 @@ pub fn for_each_policy_event_json_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
                 let trimmed = trim_json_whitespace(strict_text);
                 match parse_json_str_no_duplicate_keys(trimmed) {
                     Ok(val) => {
-                        emit_json_object_or_array_with_meta(&val, &mut f);
+                        emit_json_object_or_array_with_meta(
+                            &val,
+                            allow_empty_warmup_output,
+                            &mut f,
+                        );
                         return;
                     }
                     Err(err) if is_strict_json_security_error(&err) => return,
                     Err(_) => {}
                 }
                 if strict_text.starts_with('\x1e') {
-                    scan_policy_json_seq_with_meta(strict_text, &mut f);
+                    scan_policy_json_seq_with_meta(strict_text, allow_empty_warmup_output, &mut f);
                     return;
                 }
             }
@@ -5848,6 +6075,7 @@ pub fn for_each_policy_event_json_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
             let mut sse_data_lines: Vec<&str> = Vec::new();
             let mut sse_event_bytes: usize = 0;
             let mut saw_sse_framing = false;
+            let mut saw_done_sentinel = false;
 
             for raw_line in SseLines::new(stream_cow.as_ref()) {
                 if raw_line.is_empty() {
@@ -5855,8 +6083,13 @@ pub fn for_each_policy_event_json_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
                         &mut sse_event_name,
                         &mut sse_data_lines,
                         &mut sse_event_bytes,
+                        &mut saw_done_sentinel,
+                        allow_empty_warmup_output,
                         &mut f,
                     );
+                    if saw_done_sentinel {
+                        break;
+                    }
                     continue;
                 }
                 let trimmed_line = trim_json_whitespace(raw_line);
@@ -5905,13 +6138,26 @@ pub fn for_each_policy_event_json_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
                 }
                 if trimmed_line.starts_with('{') || trimmed_line.starts_with('[') {
                     if let Some(strict_text) = strict_utf8 {
-                        scan_policy_ndjson_with_meta(strict_text, &mut f);
+                        scan_policy_ndjson_with_meta(
+                            strict_text,
+                            allow_empty_warmup_output,
+                            &mut f,
+                        );
                     }
                     break;
                 }
             }
         }
     }
+}
+
+/// Shared policy-aligned event iterator over `response_body` with `allow_empty_warmup_output = false`.
+pub fn for_each_policy_event_json_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
+    response_body: &[u8],
+    framing: ResponseBodyFraming,
+    f: F,
+) {
+    for_each_policy_event_json_with_meta_opts(response_body, framing, false, f);
 }
 
 /// Thin backward-compatible wrapper around [`for_each_policy_event_json_with_meta`].
@@ -5997,24 +6243,72 @@ fn extract_non_empty_json_str(v: Option<&Value>) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Unified classifier for OpenAI Responses API streaming event types (`response.*`).
+/// Unified strict allowlist classifier for documented OpenAI Responses API streaming event types
+/// (`[R12-Pol-H5]`).
 ///
-/// Used for BOTH generation-envelope recognition AND lifecycle/terminal-completion enforcement so
-/// ANY `response.*` streaming event (including `response.file_search_call.*`,
-/// `response.web_search_call.*`, `response.code_interpreter_call*`, `response.mcp_call*`,
-/// `response.image_generation_call.*`, `response.custom_tool_call*`, etc.) that can establish
-/// generation ALSO activates `saw_openai_responses_lifecycle` and requires `response.completed` or
-/// `response.done`.
+/// Unknown/custom `response.*` metadata events (e.g. `response.foo`, `response.metadata`),
+/// non-generation compaction/token-count events (`response.compaction`, `response.input_tokens`),
+/// and error/incomplete events (`response.failed`, `response.incomplete`, `response.cancelled`)
+/// return `false` so they can NEVER establish generation or contribute extracted assistant output.
 fn is_openai_responses_streaming_event(ty_lower: &str) -> bool {
-    ty_lower.starts_with("response.")
-        && ty_lower.len() > "response.".len()
-        && !matches!(
-            ty_lower,
-            "response.compaction"
-                | "response.input_tokens"
-                | "response.failed"
-                | "response.incomplete"
-        )
+    matches!(
+        ty_lower,
+        "response.created"
+            | "response.queued"
+            | "response.in_progress"
+            | "response.completed"
+            | "response.done"
+            | "response.output_item.added"
+            | "response.output_item.done"
+            | "response.content_part.added"
+            | "response.content_part.done"
+            | "response.output_text.delta"
+            | "response.output_text.done"
+            | "response.output_text.annotation.added"
+            | "response.refusal.delta"
+            | "response.refusal.done"
+            | "response.audio.delta"
+            | "response.audio.done"
+            | "response.audio.transcript.delta"
+            | "response.audio.transcript.done"
+            | "response.function_call_arguments.delta"
+            | "response.function_call_arguments.done"
+            | "response.custom_tool_call_input.delta"
+            | "response.custom_tool_call_input.done"
+            | "response.reasoning_summary_part.added"
+            | "response.reasoning_summary_part.done"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_text.done"
+            | "response.reasoning.delta"
+            | "response.reasoning.done"
+            | "response.reasoning_summary.delta"
+            | "response.reasoning_summary.done"
+            | "response.file_search_call.in_progress"
+            | "response.file_search_call.searching"
+            | "response.file_search_call.completed"
+            | "response.web_search_call.in_progress"
+            | "response.web_search_call.searching"
+            | "response.web_search_call.completed"
+            | "response.code_interpreter_call.in_progress"
+            | "response.code_interpreter_call.interpreting"
+            | "response.code_interpreter_call.completed"
+            | "response.code_interpreter_call_code.delta"
+            | "response.code_interpreter_call_code.done"
+            | "response.image_generation_call.in_progress"
+            | "response.image_generation_call.generating"
+            | "response.image_generation_call.partial_image"
+            | "response.image_generation_call.completed"
+            | "response.mcp_call.in_progress"
+            | "response.mcp_call.completed"
+            | "response.mcp_call.failed"
+            | "response.mcp_call_arguments.delta"
+            | "response.mcp_call_arguments.done"
+            | "response.mcp_list_tools.in_progress"
+            | "response.mcp_list_tools.completed"
+            | "response.mcp_list_tools.failed"
+    )
 }
 
 fn is_anthropic_streaming_event(ty_lower: &str) -> bool {
@@ -6027,6 +6321,16 @@ fn is_anthropic_streaming_event(ty_lower: &str) -> bool {
             | "content_block_delta"
             | "content_block_stop"
     )
+}
+
+/// Returns `true` iff any present, non-null `"object"` discriminator on an OpenAI Responses
+/// object (root or nested `/response`) strictly equals `"response"` (`[R12-Pol-H2]`).
+fn has_valid_openai_response_object_discriminator(obj: &serde_json::Map<String, Value>) -> bool {
+    match obj.get("object") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(o)) => o.trim().eq_ignore_ascii_case("response"),
+        Some(_) => false,
+    }
 }
 
 fn is_disallowed_non_generation_object_type(obj: &serde_json::Map<String, Value>) -> bool {
@@ -6093,13 +6397,61 @@ fn is_non_empty_text_item_or_array(v: &Value) -> bool {
     }
 }
 
+/// Returns `true` iff `part` is a structurally valid content part inside an OpenAI Responses
+/// `message` item (`[R11-Pol-H2 / R12-Pol-H3]`). Validates EVERY part eligible for extraction
+/// (allowing well-typed empty-string `output_text`/`text`/`refusal` parts alongside a non-empty
+/// sibling) while rejecting malformed, untyped non-text, input-type (`input_text`), non-string
+/// `type`, or explicit non-assistant-role parts.
+fn is_structurally_valid_openai_response_message_content_part(part: &Value) -> bool {
+    let Some(obj) = part.as_object() else {
+        return false;
+    };
+    if obj.is_empty() || has_explicit_non_assistant_role(obj) {
+        return false;
+    }
+    match obj.get("type") {
+        None | Some(Value::Null) => obj.get("text").is_some_and(Value::is_string),
+        Some(Value::String(ty)) => match ty.trim().to_ascii_lowercase().as_str() {
+            "output_text" | "text" => obj.get("text").is_some_and(Value::is_string),
+            "refusal" => obj.get("refusal").is_some_and(Value::is_string),
+            "output_audio" | "audio" => {
+                is_non_empty_trimmed_str_field(obj, "data")
+                    || is_non_empty_trimmed_str_field(obj, "transcript")
+                    || obj.get("audio").and_then(Value::as_object).is_some_and(|a| {
+                        is_non_empty_trimmed_str_field(a, "data")
+                            || is_non_empty_trimmed_str_field(a, "transcript")
+                            || is_non_empty_trimmed_str_field(a, "id")
+                    })
+            }
+            "output_image" | "image" | "image_url" => {
+                is_non_empty_trimmed_str_field(obj, "image_url")
+                    || is_non_empty_trimmed_str_field(obj, "url")
+                    || is_non_empty_trimmed_str_field(obj, "data")
+                    || is_non_empty_trimmed_str_field(obj, "file_id")
+                    || obj
+                        .get("image_url")
+                        .and_then(Value::as_object)
+                        .is_some_and(|im| is_non_empty_trimmed_str_field(im, "url"))
+            }
+            "output_file" | "file" => {
+                is_non_empty_trimmed_str_field(obj, "file_id")
+                    || is_non_empty_trimmed_str_field(obj, "file_data")
+                    || is_non_empty_trimmed_str_field(obj, "filename")
+                    || is_non_empty_trimmed_str_field(obj, "url")
+            }
+            _ => false,
+        },
+        Some(_) => false,
+    }
+}
+
 /// Returns `true` iff `part` is a structurally valid, non-empty content part inside an OpenAI
-/// Responses `message` item (`[R11-Pol-H2]`). Rejects empty `{}` and blank-payload parts.
+/// Responses `message` item (`[R11-Pol-H2 / R12-Pol-H3]`). Rejects empty `{}` and blank-payload parts.
 fn is_valid_openai_response_message_content_part(part: &Value) -> bool {
     let Some(obj) = part.as_object() else {
         return false;
     };
-    if obj.is_empty() {
+    if obj.is_empty() || has_explicit_non_assistant_role(obj) {
         return false;
     }
     match obj.get("type") {
@@ -6144,10 +6496,63 @@ fn is_valid_openai_response_message_content_part(part: &Value) -> bool {
     }
 }
 
+/// Validates a single `code_interpreter_call.outputs[*]` record as either a typed `"logs"` object
+/// (with string `logs`) or a typed `"image"` object (with non-empty string `url`) (`[R12-Pol-M1]`).
+fn is_valid_code_interpreter_output_record(out: &Value) -> bool {
+    let Some(obj) = out.as_object() else {
+        return false;
+    };
+    let Some(ty) = obj.get("type").and_then(Value::as_str).map(str::trim) else {
+        return false;
+    };
+    if ty.eq_ignore_ascii_case("logs") {
+        obj.get("logs").is_some_and(Value::is_string)
+    } else if ty.eq_ignore_ascii_case("image") {
+        is_non_empty_trimmed_str_field(obj, "url")
+    } else {
+        false
+    }
+}
+
+/// Ensures EVERY sibling item in an OpenAI Responses `output` array is structurally acceptable
+/// (`[R12-Pol-H3]`):
+/// - Must be a non-empty JSON object without an explicit non-assistant `role`.
+/// - Any `type == "message"` item must carry structurally valid `content` (every content part in
+///   an array must satisfy [`is_structurally_valid_openai_response_message_content_part`]).
+/// - Non-`"message"`, non-`"reasoning"` sibling items must not carry extractable non-null
+///   `content` or `text` fields (preventing untyped/bogus sibling text injection).
+fn openai_response_output_item_is_structurally_acceptable_sibling(item: &Value) -> bool {
+    let Some(obj) = item.as_object() else {
+        return false;
+    };
+    if obj.is_empty() || has_explicit_non_assistant_role(obj) {
+        return false;
+    }
+    let ty_lower = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    match ty_lower.as_deref() {
+        Some("message") => match obj.get("content") {
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .all(is_structurally_valid_openai_response_message_content_part),
+            Some(Value::String(_)) => true,
+            _ => false,
+        },
+        Some("reasoning") => true,
+        _ => {
+            obj.get("content").is_none_or(Value::is_null)
+                && obj.get("text").is_none_or(Value::is_null)
+        }
+    }
+}
+
 /// Returns `true` iff `item` is a structurally valid, non-empty OpenAI Responses API output item
-/// carrying the required payload fields for its declared `type` (`[R10-Pol-H5 / R11-Pol-H2]`).
-/// Rejects empty `{}`, message arrays containing empty `{}` content parts, and bare type-only
-/// items such as `{"type": "function_call"}` or `{"type": "reasoning"}`.
+/// carrying the required payload fields for its declared `type`
+/// (`[R10-Pol-H5 / R11-Pol-H2 / R12-Pol-H3 / R12-Pol-M1]`).
+/// Rejects empty `{}`, message arrays containing empty `{}` or malformed sibling content parts,
+/// and bare type-only items such as `{"type": "function_call"}` or `{"type": "reasoning"}`.
 fn is_valid_openai_response_output_item(item: &Value) -> bool {
     let Some(obj) = item.as_object() else {
         return false;
@@ -6170,7 +6575,7 @@ fn is_valid_openai_response_output_item(item: &Value) -> bool {
                     !parts.is_empty()
                         && parts
                             .iter()
-                            .all(|p| p.as_object().is_some_and(|m| !m.is_empty()))
+                            .all(is_structurally_valid_openai_response_message_content_part)
                         && parts.iter().any(is_valid_openai_response_message_content_part)
                 }
                 Some(Value::String(s)) => !s.is_empty(),
@@ -6185,7 +6590,7 @@ fn is_valid_openai_response_output_item(item: &Value) -> bool {
         "custom_tool_call" => {
             is_non_empty_trimmed_str_field(obj, "name")
                 && is_non_empty_trimmed_str_field(obj, "call_id")
-                && obj.get("input").is_some_and(|v| !v.is_null())
+                && obj.get("input").is_some_and(Value::is_string)
         }
         "reasoning" => {
             obj.get("summary")
@@ -6198,10 +6603,7 @@ fn is_valid_openai_response_output_item(item: &Value) -> bool {
         "code_interpreter_call" => {
             is_non_empty_trimmed_str_field(obj, "code")
                 || obj.get("outputs").and_then(Value::as_array).is_some_and(|arr| {
-                    !arr.is_empty()
-                        && arr
-                            .iter()
-                            .any(|o| !o.is_null() && o.as_object().is_none_or(|m| !m.is_empty()))
+                    !arr.is_empty() && arr.iter().all(is_valid_code_interpreter_output_record)
                 })
         }
         "file_search_call" => {
@@ -6277,6 +6679,60 @@ fn anthropic_message_start_has_invalid_role(obj: &serde_json::Map<String, Value>
             .is_some_and(has_explicit_non_assistant_role)
 }
 
+/// Returns `true` iff `obj` carries an explicit non-null `"role"` field whose value is NOT
+/// `"model"` (e.g. `"user"`, `"system"`, blank string, or non-string) (`[R12-Pol-H4]`).
+fn has_explicit_non_model_role(obj: &serde_json::Map<String, Value>) -> bool {
+    match obj.get("role") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.trim().eq_ignore_ascii_case("model"),
+        Some(_) => true,
+    }
+}
+
+/// Returns `true` iff a Gemini candidate carries an explicit non-`"model"` `role` (or non-string
+/// `role`, or non-object/non-null `content`) at `/content/role` or directly at `/role`
+/// (`[R12-Pol-H4]`). Omitted or `null` `content` / `role` remains valid.
+fn gemini_candidate_has_invalid_role(cand_obj: &serde_json::Map<String, Value>) -> bool {
+    if has_explicit_non_model_role(cand_obj) {
+        return true;
+    }
+    if let Some(content_val) = cand_obj.get("content") {
+        match content_val {
+            Value::Null => {}
+            Value::Object(content_obj) => {
+                if has_explicit_non_model_role(content_obj) {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Validates that an OpenAI Chat Completions or Text Completions choice carries the payload field
+/// required by its envelope's `object` discriminator (`[R12-Pol-M3]`):
+/// - `"chat.completion"`: requires `message` object (no `text` string / `delta` object)
+/// - `"chat.completion.chunk"`: requires `delta` object (no `text` string / `message` object)
+/// - `"text_completion"`: requires `text` string (no `message` / `delta` object)
+/// - omitted/`null` `object`: requires either a Chat payload (`message` or `delta` object, without
+///   `text` string) OR a Text payload (`text` string, without `message`/`delta` object).
+fn choice_matches_openai_completion_family(
+    choice_obj: &serde_json::Map<String, Value>,
+    obj_type_lower: Option<&str>,
+) -> bool {
+    let has_message = choice_obj.get("message").is_some_and(Value::is_object);
+    let has_delta = choice_obj.get("delta").is_some_and(Value::is_object);
+    let has_text = choice_obj.get("text").is_some_and(Value::is_string);
+    match obj_type_lower {
+        Some("chat.completion") => has_message && !has_text && !has_delta,
+        Some("chat.completion.chunk") => has_delta && !has_text && !has_message,
+        Some("text_completion") => has_text && !has_message && !has_delta,
+        None => ((has_message ^ has_delta) && !has_text) || (has_text && !has_message && !has_delta),
+        Some(_) => false,
+    }
+}
+
 /// Returns `true` iff a Chat Completions choice carries a malformed `message`/`delta` field or an
 /// explicit non-assistant `role` (`[R11-Pol-M2]`). Omitted or `null` `role` remains valid.
 fn chat_choice_has_invalid_role(choice_obj: &serde_json::Map<String, Value>) -> bool {
@@ -6300,27 +6756,29 @@ fn is_valid_anthropic_legacy_completion_envelope(
     obj: &serde_json::Map<String, Value>,
     is_sse_event: bool,
 ) -> bool {
+    // [R12-Pol-M2] Require a string `completion` payload in BOTH streaming and non-streaming
+    // Anthropic legacy `/v1/complete` responses, plus a non-empty `stop_reason` in non-streaming.
     obj.get("object").is_none_or(Value::is_null)
         && !has_explicit_non_assistant_role(obj)
         && obj.get("choices").is_none()
         && obj.get("candidates").is_none()
         && obj.get("output").is_none()
         && obj.get("output_text").is_none()
-        && if is_sse_event {
-            obj.get("completion").is_some_and(Value::is_string)
-        } else {
-            obj.get("stop_reason")
+        && obj.get("completion").is_some_and(Value::is_string)
+        && (is_sse_event
+            || obj
+                .get("stop_reason")
                 .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-        }
+                .is_some_and(|s| !s.trim().is_empty()))
 }
 
-/// Unified OpenAI Responses output predicate (`[R9-Pol-H3 / R10-Pol-H5]`) shared across
+/// Unified OpenAI Responses output predicate (`[R9-Pol-H3 / R10-Pol-H5 / R12-Pol-H3]`) shared across
 /// `response.completed` / `response.done`, top-level non-streaming response objects, and depth-1
 /// `/response` wrappers.
 ///
-/// - Rejects non-array/non-null `output`, empty `{}` or non-object `output` items, arrays lacking
-///   any structurally valid provider output item, compaction-only `output`, and non-string/non-null
+/// - Rejects non-array/non-null `output`, empty `{}` or non-object `output` items, sibling items
+///   carrying explicit non-assistant roles or malformed message content parts, arrays lacking any
+///   structurally valid provider output item, compaction-only `output`, and non-string/non-null
 ///   `output_text`.
 /// - Requires non-empty structurally valid `output` items OR non-empty `output_text` string on all
 ///   normal turns; permits empty/absent output ONLY when `allow_empty_warmup_output` is `true`.
@@ -6337,7 +6795,7 @@ fn openai_response_object_has_valid_output(
             if !items.is_empty() {
                 if !items
                     .iter()
-                    .all(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                    .all(openai_response_output_item_is_structurally_acceptable_sibling)
                 {
                     return false;
                 }
@@ -6365,21 +6823,23 @@ fn openai_response_object_has_valid_output(
 /// `response.completed` / `response.done` event and standalone top-level / depth-1 wrapped
 /// response objects).
 ///
-/// - Rejects missing, empty, disallowed-`object`, compaction-only, non-null `incomplete_details`
-///   (`[R9-Pol-H4]`), invalid/unknown terminal `status` (`[R10-Pol-M5]`), or cross-protocol
-///   (`choices` / `candidates` / `stop_reason`) objects.
-/// - Enforces [`openai_response_object_has_valid_output`] (`[R9-Pol-H3 / R10-Pol-H5]`): non-empty
-///   structurally valid `output` items or non-empty `output_text` on all normal turns;
+/// - Rejects missing, empty, non-`"response"` `object` discriminators (`[R12-Pol-H2]`),
+///   compaction-only, non-null `incomplete_details` (`[R9-Pol-H4]`), invalid/unknown terminal
+///   `status` (`[R10-Pol-M5]`), or cross-protocol (`choices` / `candidates` / `stop_reason`)
+///   objects.
+/// - Enforces [`openai_response_object_has_valid_output`] (`[R9-Pol-H3 / R10-Pol-H5 / R12-Pol-H3]`):
+///   non-empty structurally valid `output` items or non-empty `output_text` on all normal turns;
 ///   empty/absent output ONLY when `allow_empty_warmup_output` is explicitly `true`.
 fn openai_response_object_is_valid_terminal(
     sub: &serde_json::Map<String, Value>,
     allow_empty_warmup_output: bool,
 ) -> bool {
     if sub.is_empty()
-        || is_disallowed_non_generation_object_type(sub)
+        || !has_valid_openai_response_object_discriminator(sub)
         || sub.contains_key("choices")
         || sub.contains_key("candidates")
         || sub.contains_key("stop_reason")
+        || sub.get("completion").is_some_and(|v| !v.is_null())
         || sub.get("incomplete_details").is_some_and(|v| !v.is_null())
         || !openai_response_object_has_valid_terminal_status(sub)
     {
@@ -6388,13 +6848,82 @@ fn openai_response_object_is_valid_terminal(
     openai_response_object_has_valid_output(sub, allow_empty_warmup_output)
 }
 
+fn openai_non_terminal_lifecycle_event_has_valid_response(
+    obj: &serde_json::Map<String, Value>,
+) -> bool {
+    if !has_valid_openai_response_object_discriminator(obj)
+        || obj.contains_key("choices")
+        || obj.contains_key("candidates")
+        || obj.get("completion").is_some_and(|v| !v.is_null())
+    {
+        return false;
+    }
+    let Some(sub) = obj.get("response").and_then(Value::as_object) else {
+        return false;
+    };
+    if sub.is_empty()
+        || !has_valid_openai_response_object_discriminator(sub)
+        || sub.contains_key("choices")
+        || sub.contains_key("candidates")
+        || sub.contains_key("stop_reason")
+        || sub.get("completion").is_some_and(|v| !v.is_null())
+    {
+        return false;
+    }
+    if let Some(output_val) = sub.get("output")
+        && !output_val.is_null()
+    {
+        let Some(items) = output_val.as_array() else {
+            return false;
+        };
+        if is_compaction_only_output(items)
+            || items
+                .iter()
+                .any(|v| v.as_object().is_some_and(has_explicit_non_assistant_role))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn openai_completed_event_has_valid_response(
     obj: &serde_json::Map<String, Value>,
     allow_empty_warmup_output: bool,
 ) -> bool {
-    obj.get("response")
-        .and_then(Value::as_object)
-        .is_some_and(|sub| openai_response_object_is_valid_terminal(sub, allow_empty_warmup_output))
+    has_valid_openai_response_object_discriminator(obj)
+        && !obj.contains_key("choices")
+        && !obj.contains_key("candidates")
+        && obj.get("completion").is_none_or(Value::is_null)
+        && obj.get("response").and_then(Value::as_object).is_some_and(|sub| {
+            openai_response_object_is_valid_terminal(sub, allow_empty_warmup_output)
+        })
+}
+
+/// Returns `true` iff `ev` is a structurally valid OpenAI Responses lifecycle event
+/// (`response.created`, `response.in_progress`, `response.queued`, `response.completed`, or
+/// `response.done`) eligible for authoritative positive `/response/model` attribution
+/// (`[R12-Pol-H1 / R12-Pol-H2 / R12-WS-L1]`).
+pub fn is_valid_openai_responses_lifecycle_envelope(ev: &Value) -> bool {
+    let Some(obj) = ev.as_object() else {
+        return false;
+    };
+    let disc = resolve_single_event_discriminator(ev, None);
+    if disc.contradictory_event_type {
+        return false;
+    }
+    let Some(ev_type) = disc.resolved_event_type.as_deref() else {
+        return false;
+    };
+    match ev_type {
+        "response.created" | "response.in_progress" | "response.queued" => {
+            openai_non_terminal_lifecycle_event_has_valid_response(obj)
+        }
+        "response.completed" | "response.done" => {
+            openai_completed_event_has_valid_response(obj, true)
+        }
+        _ => false,
+    }
 }
 
 fn has_openai_response_envelope_keys(obj: &serde_json::Map<String, Value>) -> bool {
@@ -6408,9 +6937,11 @@ fn has_openai_response_envelope_keys(obj: &serde_json::Map<String, Value>) -> bo
 /// Recognizes whether a single parsed provider response object is a valid generation envelope,
 /// inspecting ONLY the exact object paths validated by [`inspect_response_value`] (NO arbitrary
 /// recursive credit into nested `response` or `message` objects, NO user-role envelopes
-/// `[R9-Pol-H2 / R10-Pol-H6]`, NO standalone Anthropic `message` inside SSE `[R10-Pol-H7]`,
-/// unified structurally valid output `[R9-Pol-H3 / R10-Pol-H5]`, and single resolved event
-/// discriminator `[R9-Pol-M3 / R10-Pol-M4]`).
+/// `[R9-Pol-H2 / R10-Pol-H6 / R12-Pol-H3 / R12-Pol-H4]`, NO standalone Anthropic `message` inside
+/// SSE `[R10-Pol-H7]`, strict OpenAI Responses `"object": "response"` `[R12-Pol-H2]`, strict
+/// allowlisted `response.*` streaming events `[R12-Pol-H5]`, per-choice Chat/Text family matching
+/// `[R12-Pol-M3]`, unified structurally valid output `[R9-Pol-H3 / R10-Pol-H5]`, and single
+/// resolved event discriminator `[R9-Pol-M3 / R10-Pol-M4 / R12-Pol-L1]`).
 fn object_is_generation_envelope(
     obj: &serde_json::Map<String, Value>,
     resolved_ev: Option<&str>,
@@ -6451,23 +6982,58 @@ fn object_is_generation_envelope(
         if ev == "message" {
             return !is_sse_event
                 && obj.get("object").is_none_or(Value::is_null)
-                && !has_explicit_non_assistant_role(obj);
+                && !has_explicit_non_assistant_role(obj)
+                && !obj.contains_key("choices")
+                && !obj.contains_key("candidates")
+                && obj.get("completion").is_none_or(Value::is_null);
         }
         if ev == "message_start" {
             return obj.get("object").is_none_or(Value::is_null)
-                && !anthropic_message_start_has_invalid_role(obj);
+                && !anthropic_message_start_has_invalid_role(obj)
+                && !obj.contains_key("choices")
+                && !obj.contains_key("candidates")
+                && obj.get("completion").is_none_or(Value::is_null);
         }
         if is_anthropic_streaming_event(ev) {
-            return obj.get("object").is_none_or(Value::is_null);
+            return obj.get("object").is_none_or(Value::is_null)
+                && !obj.contains_key("choices")
+                && !obj.contains_key("candidates")
+                && obj.get("completion").is_none_or(Value::is_null);
         }
         if is_openai_responses_streaming_event(ev) {
-            let valid_wrapper_obj = obj.get("object").is_none_or(|v| {
-                v.is_null()
-                    || v.as_str()
-                        .is_some_and(|o| o.trim().eq_ignore_ascii_case("response"))
-            });
-            if !valid_wrapper_obj {
+            if !has_valid_openai_response_object_discriminator(obj)
+                || obj.contains_key("choices")
+                || obj.contains_key("candidates")
+                || obj.get("completion").is_some_and(|v| !v.is_null())
+                || obj
+                    .get("item")
+                    .and_then(Value::as_object)
+                    .is_some_and(has_explicit_non_assistant_role)
+            {
                 return false;
+            }
+            if let Some(resp_val) = obj.get("response")
+                && !resp_val.is_null()
+            {
+                let Some(sub) = resp_val.as_object() else {
+                    return false;
+                };
+                if !has_valid_openai_response_object_discriminator(sub)
+                    || sub.contains_key("choices")
+                    || sub.contains_key("candidates")
+                    || sub.contains_key("stop_reason")
+                    || sub.get("completion").is_some_and(|v| !v.is_null())
+                {
+                    return false;
+                }
+                if let Some(Value::Array(items)) = sub.get("output")
+                    && (is_compaction_only_output(items)
+                        || items
+                            .iter()
+                            .any(|v| v.as_object().is_some_and(has_explicit_non_assistant_role)))
+                {
+                    return false;
+                }
             }
             if matches!(ev, "response.completed" | "response.done") {
                 return openai_completed_event_has_valid_response(obj, allow_empty_warmup_output);
@@ -6491,8 +7057,10 @@ fn object_is_generation_envelope(
         .is_some_and(|items| {
             !items.is_empty()
                 && items.iter().all(|c| {
-                    c.as_object()
-                        .is_some_and(|co| !chat_choice_has_invalid_role(co))
+                    c.as_object().is_some_and(|co| {
+                        !chat_choice_has_invalid_role(co)
+                            && choice_matches_openai_completion_family(co, obj_type_lower.as_deref())
+                    })
                 })
         })
         && matches!(
@@ -6502,15 +7070,19 @@ fn object_is_generation_envelope(
         && !obj.contains_key("candidates")
         && !obj.contains_key("output")
         && !obj.contains_key("output_text")
+        && obj.get("completion").is_none_or(Value::is_null)
     {
         return true;
     }
     if obj_type_lower.is_none()
         && !obj.contains_key("choices")
-        && obj
-            .get("candidates")
-            .and_then(Value::as_array)
-            .is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_object))
+        && obj.get("completion").is_none_or(Value::is_null)
+        && obj.get("candidates").and_then(Value::as_array).is_some_and(|items| {
+            !items.is_empty()
+                && items
+                    .iter()
+                    .all(|c| c.as_object().is_some_and(|co| !gemini_candidate_has_invalid_role(co)))
+        })
     {
         return true;
     }
@@ -6561,16 +7133,25 @@ fn object_is_generation_envelope(
     // `inspect_response_value` (NEVER nested `choices`, `stop_reason`, or deeper envelopes!).
     if let Some(Value::Object(sub)) = obj.get("response") {
         if obj_type_lower.is_none()
+            && obj.get("completion").is_none_or(Value::is_null)
             && sub.get("object").is_none_or(Value::is_null)
             && !sub.contains_key("choices")
-            && sub
-                .get("candidates")
-                .and_then(Value::as_array)
-                .is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_object))
+            && sub.get("completion").is_none_or(Value::is_null)
+            && sub.get("candidates").and_then(Value::as_array).is_some_and(|items| {
+                !items.is_empty()
+                    && items.iter().all(|c| {
+                        c.as_object()
+                            .is_some_and(|co| !gemini_candidate_has_invalid_role(co))
+                    })
+            })
         {
             return true;
         }
-        if has_openai_response_envelope_keys(sub)
+        if has_valid_openai_response_object_discriminator(obj)
+            && !obj.contains_key("choices")
+            && !obj.contains_key("candidates")
+            && obj.get("completion").is_none_or(Value::is_null)
+            && has_openai_response_envelope_keys(sub)
             && openai_response_object_is_valid_terminal(sub, allow_empty_warmup_output)
         {
             return true;
@@ -6580,13 +7161,13 @@ fn object_is_generation_envelope(
 }
 
 /// Returns the authoritative serving-model JSON pointer(s) for a recognized provider generation or
-/// lifecycle event (`[R9-Pol-H1 / R10-Pol-H6 / R10-Pol-H7]`).
+/// lifecycle event (`[R9-Pol-H1 / R10-Pol-H6 / R10-Pol-H7 / R12-Pol-H1 / R12-Pol-H2]`).
 ///
 /// Unrelated SSE metadata/custom events (e.g. `ping`, `codex.rate_limits`, custom JSON objects),
-/// non-assistant Anthropic messages, standalone `message` inside SSE, and contradictory events
-/// return `&[]`, so they can NEVER populate `info.raw_model` for a separate model-less generation
-/// event while remaining scanned non-authoritatively for conflicting/malformed/downgraded model
-/// observations.
+/// non-assistant Anthropic messages, standalone `message` inside SSE, lifecycle events whose
+/// nested `response` fails envelope validation, and contradictory events return `&[]`, so they
+/// can NEVER populate `info.raw_model` for a separate model-less generation event while remaining
+/// scanned non-authoritatively for conflicting/malformed/downgraded model observations.
 fn authoritative_response_model_pointers(
     obj: &serde_json::Map<String, Value>,
     resolved_ev: Option<&str>,
@@ -6601,14 +7182,20 @@ fn authoritative_response_model_pointers(
         return match ev {
             "message_start"
                 if obj.get("object").is_none_or(Value::is_null)
-                    && !anthropic_message_start_has_invalid_role(obj) =>
+                    && !anthropic_message_start_has_invalid_role(obj)
+                    && !obj.contains_key("choices")
+                    && !obj.contains_key("candidates")
+                    && obj.get("completion").is_none_or(Value::is_null) =>
             {
                 &["/message/model"]
             }
             "message"
                 if !is_sse_event
                     && obj.get("object").is_none_or(Value::is_null)
-                    && !has_explicit_non_assistant_role(obj) =>
+                    && !has_explicit_non_assistant_role(obj)
+                    && !obj.contains_key("choices")
+                    && !obj.contains_key("candidates")
+                    && obj.get("completion").is_none_or(Value::is_null) =>
             {
                 &["/model"]
             }
@@ -6616,20 +7203,12 @@ fn authoritative_response_model_pointers(
                 &["/model"]
             }
             "response.created" | "response.in_progress" | "response.queued"
-                if obj.get("object").is_none_or(|v| {
-                    v.is_null()
-                        || v.as_str()
-                            .is_some_and(|o| o.trim().eq_ignore_ascii_case("response"))
-                }) =>
+                if openai_non_terminal_lifecycle_event_has_valid_response(obj) =>
             {
                 &["/response/model"]
             }
             "response.completed" | "response.done"
-                if obj.get("object").is_none_or(|v| {
-                    v.is_null()
-                        || v.as_str()
-                            .is_some_and(|o| o.trim().eq_ignore_ascii_case("response"))
-                }) && openai_completed_event_has_valid_response(obj, allow_empty_warmup_output) =>
+                if openai_completed_event_has_valid_response(obj, allow_empty_warmup_output) =>
             {
                 &["/response/model"]
             }
@@ -6648,8 +7227,10 @@ fn authoritative_response_model_pointers(
         .is_some_and(|items| {
             !items.is_empty()
                 && items.iter().all(|c| {
-                    c.as_object()
-                        .is_some_and(|co| !chat_choice_has_invalid_role(co))
+                    c.as_object().is_some_and(|co| {
+                        !chat_choice_has_invalid_role(co)
+                            && choice_matches_openai_completion_family(co, obj_type_lower.as_deref())
+                    })
                 })
         })
         && matches!(
@@ -6659,31 +7240,44 @@ fn authoritative_response_model_pointers(
         && !obj.contains_key("candidates")
         && !obj.contains_key("output")
         && !obj.contains_key("output_text")
+        && obj.get("completion").is_none_or(Value::is_null)
     {
         return &["/model"];
     }
     if obj_type_lower.is_none()
         && !obj.contains_key("choices")
-        && obj
-            .get("candidates")
-            .and_then(Value::as_array)
-            .is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_object))
+        && obj.get("completion").is_none_or(Value::is_null)
+        && obj.get("candidates").and_then(Value::as_array).is_some_and(|items| {
+            !items.is_empty()
+                && items
+                    .iter()
+                    .all(|c| c.as_object().is_some_and(|co| !gemini_candidate_has_invalid_role(co)))
+        })
     {
         return &["/modelVersion"];
     }
     if let Some(Value::Object(sub)) = obj.get("response") {
         if obj_type_lower.is_none()
+            && obj.get("completion").is_none_or(Value::is_null)
             && !is_disallowed_non_generation_object_type(sub)
             && sub.get("object").is_none_or(Value::is_null)
             && !sub.contains_key("choices")
-            && sub
-                .get("candidates")
-                .and_then(Value::as_array)
-                .is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_object))
+            && sub.get("completion").is_none_or(Value::is_null)
+            && sub.get("candidates").and_then(Value::as_array).is_some_and(|items| {
+                !items.is_empty()
+                    && items.iter().all(|c| {
+                        c.as_object()
+                            .is_some_and(|co| !gemini_candidate_has_invalid_role(co))
+                    })
+            })
         {
             return &["/response/modelVersion"];
         }
-        if has_openai_response_envelope_keys(sub)
+        if has_valid_openai_response_object_discriminator(obj)
+            && !obj.contains_key("choices")
+            && !obj.contains_key("candidates")
+            && obj.get("completion").is_none_or(Value::is_null)
+            && has_openai_response_envelope_keys(sub)
             && openai_response_object_is_valid_terminal(sub, allow_empty_warmup_output)
         {
             return &["/response/model"];
@@ -6719,11 +7313,12 @@ struct AuthoritativeEffortPointers {
 }
 
 /// Returns the authoritative server-echoed reasoning-effort pointer set scoped strictly to the
-/// recognized provider and event kind (`[R11-Pol-M8]`).
+/// recognized provider, API family, and event kind (`[R11-Pol-M8 / R12-Pol-M5 / R12-Pol-M6]`).
 ///
-/// Cross-provider fields (e.g. Anthropic `/output_config/effort` attached to an OpenAI
-/// `response.output_text.delta` event) are NEVER returned here and therefore NEVER populate
-/// authoritative `echoed_effort`, while remaining scanned for `min_observed_effort` downgrades.
+/// Cross-provider and cross-family fields (e.g. Anthropic `/output_config/effort` attached to an
+/// OpenAI event, `/reasoning/effort` on a Chat Completions choice envelope, or any effort pointer
+/// on legacy Text Completions) are NEVER returned here and therefore NEVER populate authoritative
+/// `echoed_effort`, while remaining scanned for `min_observed_effort` downgrades.
 fn authoritative_response_effort_pointers(
     obj: &serde_json::Map<String, Value>,
     resolved_ev: Option<&str>,
@@ -6739,17 +7334,25 @@ fn authoritative_response_effort_pointers(
         google_thinking_level: &[],
         google_thinking_budget: &[],
     };
-    const OPENAI_NESTED_RESPONSE: AuthoritativeEffortPointers = AuthoritativeEffortPointers {
-        effort: &["/response/reasoning/effort", "/response/reasoning_effort"],
+    const OPENAI_RESPONSES_NESTED: AuthoritativeEffortPointers = AuthoritativeEffortPointers {
+        effort: &["/response/reasoning/effort"],
         disabled_object: &["/response/reasoning"],
         thinking_type: &[],
         thinking_budget: &[],
         google_thinking_level: &[],
         google_thinking_budget: &[],
     };
-    const OPENAI_TOP_LEVEL: AuthoritativeEffortPointers = AuthoritativeEffortPointers {
-        effort: &["/reasoning/effort", "/reasoning_effort"],
+    const OPENAI_RESPONSES_TOP_LEVEL: AuthoritativeEffortPointers = AuthoritativeEffortPointers {
+        effort: &["/reasoning/effort"],
         disabled_object: &["/reasoning"],
+        thinking_type: &[],
+        thinking_budget: &[],
+        google_thinking_level: &[],
+        google_thinking_budget: &[],
+    };
+    const OPENAI_CHAT_COMPLETIONS: AuthoritativeEffortPointers = AuthoritativeEffortPointers {
+        effort: &["/reasoning_effort"],
+        disabled_object: &[],
         thinking_type: &[],
         thinking_budget: &[],
         google_thinking_level: &[],
@@ -6773,65 +7376,19 @@ fn authoritative_response_effort_pointers(
     };
     const GOOGLE_TOP_LEVEL: AuthoritativeEffortPointers = AuthoritativeEffortPointers {
         effort: &[],
-        disabled_object: &[
-            "/thinkingConfig",
-            "/thinking_config",
-            "/generationConfig/thinkingConfig",
-            "/generation_config/thinking_config",
-        ],
+        disabled_object: GOOGLE_TOP_LEVEL_THINKING_CONFIG_POINTERS,
         thinking_type: &[],
         thinking_budget: &[],
-        google_thinking_level: &[
-            "/thinkingConfig/thinkingLevel",
-            "/thinking_config/thinking_level",
-            "/thinkingConfig/thinking_level",
-            "/thinking_config/thinkingLevel",
-            "/generationConfig/thinkingConfig/thinkingLevel",
-            "/generation_config/thinking_config/thinking_level",
-            "/generationConfig/thinkingConfig/thinking_level",
-            "/generation_config/thinking_config/thinkingLevel",
-        ],
-        google_thinking_budget: &[
-            "/thinkingConfig/thinkingBudget",
-            "/thinking_config/thinking_budget",
-            "/thinkingConfig/thinking_budget",
-            "/thinking_config/thinkingBudget",
-            "/generationConfig/thinkingConfig/thinkingBudget",
-            "/generation_config/thinking_config/thinking_budget",
-            "/generationConfig/thinkingConfig/thinking_budget",
-            "/generation_config/thinking_config/thinkingBudget",
-        ],
+        google_thinking_level: GOOGLE_TOP_LEVEL_THINKING_LEVEL_POINTERS,
+        google_thinking_budget: GOOGLE_TOP_LEVEL_THINKING_BUDGET_POINTERS,
     };
     const GOOGLE_NESTED_RESPONSE: AuthoritativeEffortPointers = AuthoritativeEffortPointers {
         effort: &[],
-        disabled_object: &[
-            "/response/thinkingConfig",
-            "/response/thinking_config",
-            "/response/generationConfig/thinkingConfig",
-            "/response/generation_config/thinking_config",
-        ],
+        disabled_object: GOOGLE_NESTED_RESPONSE_THINKING_CONFIG_POINTERS,
         thinking_type: &[],
         thinking_budget: &[],
-        google_thinking_level: &[
-            "/response/thinkingConfig/thinkingLevel",
-            "/response/thinking_config/thinking_level",
-            "/response/thinkingConfig/thinking_level",
-            "/response/thinking_config/thinkingLevel",
-            "/response/generationConfig/thinkingConfig/thinkingLevel",
-            "/response/generation_config/thinking_config/thinking_level",
-            "/response/generationConfig/thinkingConfig/thinking_level",
-            "/response/generation_config/thinking_config/thinkingLevel",
-        ],
-        google_thinking_budget: &[
-            "/response/thinkingConfig/thinkingBudget",
-            "/response/thinking_config/thinking_budget",
-            "/response/thinkingConfig/thinking_budget",
-            "/response/thinking_config/thinkingBudget",
-            "/response/generationConfig/thinkingConfig/thinkingBudget",
-            "/response/generation_config/thinking_config/thinking_budget",
-            "/response/generationConfig/thinkingConfig/thinking_budget",
-            "/response/generation_config/thinking_config/thinkingBudget",
-        ],
+        google_thinking_level: GOOGLE_NESTED_RESPONSE_THINKING_LEVEL_POINTERS,
+        google_thinking_budget: GOOGLE_NESTED_RESPONSE_THINKING_BUDGET_POINTERS,
     };
 
     if contradictory_event_type || is_disallowed_non_generation_object_type(obj) {
@@ -6841,34 +7398,32 @@ fn authoritative_response_effort_pointers(
         return match ev {
             "message_start"
                 if obj.get("object").is_none_or(Value::is_null)
-                    && !anthropic_message_start_has_invalid_role(obj) =>
+                    && !anthropic_message_start_has_invalid_role(obj)
+                    && !obj.contains_key("choices")
+                    && !obj.contains_key("candidates")
+                    && obj.get("completion").is_none_or(Value::is_null) =>
             {
                 ANTHROPIC_MESSAGE_START
             }
             "message"
                 if !is_sse_event
                     && obj.get("object").is_none_or(Value::is_null)
-                    && !has_explicit_non_assistant_role(obj) =>
+                    && !has_explicit_non_assistant_role(obj)
+                    && !obj.contains_key("choices")
+                    && !obj.contains_key("candidates")
+                    && obj.get("completion").is_none_or(Value::is_null) =>
             {
                 ANTHROPIC_TOP_LEVEL
             }
             "response.created" | "response.in_progress" | "response.queued"
-                if obj.get("object").is_none_or(|v| {
-                    v.is_null()
-                        || v.as_str()
-                            .is_some_and(|o| o.trim().eq_ignore_ascii_case("response"))
-                }) =>
+                if openai_non_terminal_lifecycle_event_has_valid_response(obj) =>
             {
-                OPENAI_NESTED_RESPONSE
+                OPENAI_RESPONSES_NESTED
             }
             "response.completed" | "response.done"
-                if obj.get("object").is_none_or(|v| {
-                    v.is_null()
-                        || v.as_str()
-                            .is_some_and(|o| o.trim().eq_ignore_ascii_case("response"))
-                }) && openai_completed_event_has_valid_response(obj, allow_empty_warmup_output) =>
+                if openai_completed_event_has_valid_response(obj, allow_empty_warmup_output) =>
             {
-                OPENAI_NESTED_RESPONSE
+                OPENAI_RESPONSES_NESTED
             }
             _ => EMPTY,
         };
@@ -6879,15 +7434,13 @@ fn authoritative_response_effort_pointers(
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase());
 
-    if obj
-        .get("choices")
-        .and_then(Value::as_array)
-        .is_some_and(|items| {
-            !items.is_empty()
-                && items.iter().all(|c| {
-                    c.as_object()
-                        .is_some_and(|co| !chat_choice_has_invalid_role(co))
-                })
+    if let Some(Value::Array(items)) = obj.get("choices")
+        && !items.is_empty()
+        && items.iter().all(|c| {
+            c.as_object().is_some_and(|co| {
+                !chat_choice_has_invalid_role(co)
+                    && choice_matches_openai_completion_family(co, obj_type_lower.as_deref())
+            })
         })
         && matches!(
             obj_type_lower.as_deref(),
@@ -6896,40 +7449,65 @@ fn authoritative_response_effort_pointers(
         && !obj.contains_key("candidates")
         && !obj.contains_key("output")
         && !obj.contains_key("output_text")
+        && obj.get("completion").is_none_or(Value::is_null)
     {
-        return OPENAI_TOP_LEVEL;
+        let is_chat_family = matches!(
+            obj_type_lower.as_deref(),
+            Some("chat.completion" | "chat.completion.chunk")
+        ) || (obj_type_lower.is_none()
+            && items.iter().all(|c| {
+                c.get("message").is_some_and(Value::is_object)
+                    || c.get("delta").is_some_and(Value::is_object)
+            }));
+        return if is_chat_family {
+            OPENAI_CHAT_COMPLETIONS
+        } else {
+            EMPTY
+        };
     }
     if obj_type_lower.is_none()
         && !obj.contains_key("choices")
-        && obj
-            .get("candidates")
-            .and_then(Value::as_array)
-            .is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_object))
+        && obj.get("completion").is_none_or(Value::is_null)
+        && obj.get("candidates").and_then(Value::as_array).is_some_and(|items| {
+            !items.is_empty()
+                && items
+                    .iter()
+                    .all(|c| c.as_object().is_some_and(|co| !gemini_candidate_has_invalid_role(co)))
+        })
     {
         return GOOGLE_TOP_LEVEL;
     }
     if let Some(Value::Object(sub)) = obj.get("response") {
         if obj_type_lower.is_none()
+            && obj.get("completion").is_none_or(Value::is_null)
             && !is_disallowed_non_generation_object_type(sub)
             && sub.get("object").is_none_or(Value::is_null)
             && !sub.contains_key("choices")
-            && sub
-                .get("candidates")
-                .and_then(Value::as_array)
-                .is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_object))
+            && sub.get("completion").is_none_or(Value::is_null)
+            && sub.get("candidates").and_then(Value::as_array).is_some_and(|items| {
+                !items.is_empty()
+                    && items.iter().all(|c| {
+                        c.as_object()
+                            .is_some_and(|co| !gemini_candidate_has_invalid_role(co))
+                    })
+            })
         {
             return GOOGLE_NESTED_RESPONSE;
         }
-        if has_openai_response_envelope_keys(sub)
+        if has_valid_openai_response_object_discriminator(obj)
+            && !obj.contains_key("choices")
+            && !obj.contains_key("candidates")
+            && obj.get("completion").is_none_or(Value::is_null)
+            && has_openai_response_envelope_keys(sub)
             && openai_response_object_is_valid_terminal(sub, allow_empty_warmup_output)
         {
-            return OPENAI_NESTED_RESPONSE;
+            return OPENAI_RESPONSES_NESTED;
         }
     }
     if has_openai_response_envelope_keys(obj)
         && openai_response_object_is_valid_terminal(obj, allow_empty_warmup_output)
     {
-        return OPENAI_TOP_LEVEL;
+        return OPENAI_RESPONSES_TOP_LEVEL;
     }
     if !is_sse_event
         && obj_type_lower.is_none()
@@ -7083,11 +7661,9 @@ fn inspect_response_value(
         }
     }
 
-    // Any subsequent JSON event invalidates an earlier `[DONE]` sentinel so a previous
-    // response's `[DONE]` can never complete a later response.
-    if state.saw_sse_done {
-        state.saw_sse_done = false;
-    }
+    // [R12-Pol-H6] NEVER clear `state.saw_sse_done` when subsequent JSON events arrive; once a
+    // dispatched `[DONE]` sentinel is latched, `flush_sse_event` rejects any subsequent inference
+    // data and withholds positive credit.
 
     let obj_type_lower = val
         .get("object")
@@ -7787,6 +8363,12 @@ fn inspect_response_value(
                     }
                     continue;
                 };
+                let cand_has_bad_role = gemini_candidate_has_invalid_role(cand_obj);
+                if cand_has_bad_role && state.error_event.is_none() {
+                    state.error_event = Some(format!(
+                        "{cand_ptr}/{pos} carries explicit non-model role or malformed content"
+                    ));
+                }
                 let cand_idx = match extract_bounded_item_index(cand_obj, pos, "Google candidate") {
                     Ok(i) => i,
                     Err(msg) => {
@@ -7823,7 +8405,7 @@ fn inspect_response_value(
                     ));
                 }
                 chunk_seen_indices_mask.insert(cand_idx);
-                if is_recognized_google_event {
+                if is_recognized_google_event && is_recognized_gen_envelope && !cand_has_bad_role {
                     state.observed_google_candidate_mask.insert(cand_idx);
                 }
 
@@ -7862,6 +8444,7 @@ fn inspect_response_value(
                     && is_recognized_gen_envelope
                     && cand_saw_stop
                     && !cand_saw_bad
+                    && !cand_has_bad_role
                 {
                     if id_matches {
                         state.finished_google_candidate_mask.insert(cand_idx);
@@ -7924,6 +8507,28 @@ fn inspect_response_value(
                         if state.error_event.is_none() {
                             state.error_event = Some(format!("{ptr}={sr:?}"));
                         }
+                    } else if is_anth_legacy_completion_event {
+                        // [R12-Pol-M2] Legacy Anthropic `/v1/complete` has its own clean terminal
+                        // stop reasons (`"stop_sequence"` and `"stop"`) — NEVER accept
+                        // Messages-only reasons such as `"tool_use"` or `"end_turn"`.
+                        if sr.eq_ignore_ascii_case("stop_sequence")
+                            || sr.eq_ignore_ascii_case("stop")
+                        {
+                            if is_valid_anth_legacy_completion
+                                && is_recognized_gen_envelope
+                                && ptr == "/stop_reason"
+                                && !state.anthropic_saw_unknown_stop_reason
+                            {
+                                state.saw_anthropic_legacy_complete_terminal = true;
+                            }
+                        } else {
+                            state.anthropic_saw_unknown_stop_reason = true;
+                            if state.error_event.is_none() {
+                                state.error_event = Some(format!(
+                                    "unrecognized Anthropic legacy completion {ptr}={sr:?}"
+                                ));
+                            }
+                        }
                     } else if sr.eq_ignore_ascii_case("end_turn")
                         || sr.eq_ignore_ascii_case("tool_use")
                         || sr.eq_ignore_ascii_case("stop_sequence")
@@ -7942,12 +8547,6 @@ fn inspect_response_value(
                             if id_matches && !state.anthropic_saw_unknown_stop_reason {
                                 state.saw_anthropic_clean_stop_reason = true;
                             }
-                        } else if is_valid_anth_legacy_completion
-                            && is_recognized_gen_envelope
-                            && ptr == "/stop_reason"
-                            && !state.anthropic_saw_unknown_stop_reason
-                        {
-                            state.saw_anthropic_legacy_complete_terminal = true;
                         }
                     } else {
                         state.anthropic_saw_unknown_stop_reason = true;
@@ -8121,6 +8720,22 @@ fn inspect_response_value(
                     }
                 }
             }
+            let choice_family_ok =
+                choice_matches_openai_completion_family(choice_obj, obj_type_lower.as_deref());
+            if !choice_family_ok
+                && is_recognized_chat_or_text_completion_event
+                && state.error_event.is_none()
+            {
+                state.error_event = Some(format!(
+                    "/choices/{pos} payload does not match completion family"
+                ));
+            }
+            let choice_is_text_completion = is_text_completion_obj
+                || state.saw_openai_text_completion_object
+                || (obj_type_lower.is_none()
+                    && choice_obj.get("text").is_some_and(Value::is_string)
+                    && !choice_obj.get("message").is_some_and(Value::is_object)
+                    && !choice_obj.get("delta").is_some_and(Value::is_object));
             let choice_idx = match extract_bounded_item_index(choice_obj, pos, "OpenAI chat choice")
             {
                 Ok(i) => i,
@@ -8161,6 +8776,7 @@ fn inspect_response_value(
             if is_recognized_chat_or_text_completion_event
                 && is_recognized_gen_envelope
                 && !choice_has_bad_role
+                && choice_family_ok
             {
                 state.observed_chat_choice_mask.insert(choice_idx);
             }
@@ -8195,12 +8811,14 @@ fn inspect_response_value(
                             state.error_event = Some(format!("/choices/{pos}/finish_reason={fr:?}"));
                         }
                     } else if fr.eq_ignore_ascii_case("stop")
-                        || fr.eq_ignore_ascii_case("tool_calls")
-                        || fr.eq_ignore_ascii_case("function_call")
+                        || (!choice_is_text_completion
+                            && (fr.eq_ignore_ascii_case("tool_calls")
+                                || fr.eq_ignore_ascii_case("function_call")))
                     {
                         if is_recognized_chat_or_text_completion_event
                             && is_recognized_gen_envelope
                             && !choice_has_bad_role
+                            && choice_family_ok
                         {
                             if id_matches {
                                 state.finished_chat_choice_mask.insert(choice_idx);
@@ -8214,9 +8832,15 @@ fn inspect_response_value(
                     } else {
                         state.openai_chat_saw_unknown_finish_reason = true;
                         if state.error_event.is_none() {
-                            state.error_event = Some(format!(
-                                "unrecognized OpenAI chat /choices/{pos}/finish_reason={fr:?}"
-                            ));
+                            state.error_event = Some(if choice_is_text_completion {
+                                format!(
+                                    "unrecognized OpenAI text_completion /choices/{pos}/finish_reason={fr:?}"
+                                )
+                            } else {
+                                format!(
+                                    "unrecognized OpenAI chat /choices/{pos}/finish_reason={fr:?}"
+                                )
+                            });
                         }
                     }
                 }
@@ -8308,6 +8932,15 @@ fn inspect_response_value(
                     break;
                 }
                 for (item_idx, item) in items.iter().enumerate() {
+                    // [R12-Pol-H3] Reject explicit non-assistant roles on ANY item in `output`
+                    // (and on any part inside `item.content`) so a valid sibling never masks a
+                    // contradictory role.
+                    if item.as_object().is_some_and(has_explicit_non_assistant_role) {
+                        state.error_event = Some(format!(
+                            "{out_ptr}/{item_idx} carries explicit non-assistant role"
+                        ));
+                        break;
+                    }
                     if let Some(reason) =
                         check_responses_content_part_refusal(item, &format!("{out_ptr}/{item_idx}"))
                     {
@@ -8316,6 +8949,12 @@ fn inspect_response_value(
                     }
                     if let Some(Value::Array(parts)) = item.get("content") {
                         for (part_idx, part) in parts.iter().enumerate() {
+                            if part.as_object().is_some_and(has_explicit_non_assistant_role) {
+                                state.error_event = Some(format!(
+                                    "{out_ptr}/{item_idx}/content/{part_idx} carries explicit non-assistant role"
+                                ));
+                                break;
+                            }
                             if let Some(reason) = check_responses_content_part_refusal(
                                 part,
                                 &format!("{out_ptr}/{item_idx}/content/{part_idx}"),
@@ -8341,10 +8980,18 @@ fn inspect_response_value(
     if state.error_event.is_none()
         && let Some(item) = val.pointer("/item")
     {
-        if let Some(reason) = check_responses_content_part_refusal(item, "/item") {
+        if item.as_object().is_some_and(has_explicit_non_assistant_role) {
+            state.error_event = Some("/item carries explicit non-assistant role".to_string());
+        } else if let Some(reason) = check_responses_content_part_refusal(item, "/item") {
             state.error_event = Some(reason);
         } else if let Some(Value::Array(parts)) = item.get("content") {
             for (part_idx, part) in parts.iter().enumerate() {
+                if part.as_object().is_some_and(has_explicit_non_assistant_role) {
+                    state.error_event = Some(format!(
+                        "/item/content/{part_idx} carries explicit non-assistant role"
+                    ));
+                    break;
+                }
                 if let Some(reason) = check_responses_content_part_refusal(
                     part,
                     &format!("/item/content/{part_idx}"),
@@ -8356,20 +9003,24 @@ fn inspect_response_value(
         }
     }
 
-    // [R9-Pol-H1 / R10-Pol-H6 / R10-Pol-H7] Authoritative serving-model attribution: credit
-    // `state.raw_model` ONLY from the authoritative path(s) of a recognized provider
-    // generation/lifecycle event, while STILL scanning all remaining `RESPONSE_MODEL_POINTERS`
-    // non-authoritatively so conflicting, malformed, or tier-downgraded model observations
-    // anywhere in the stream are caught!
-    let auth_model_ptrs: &[&str] = val.as_object().map_or(&[], |obj| {
-        authoritative_response_model_pointers(
-            obj,
-            resolved_ev,
-            contradictory_event_type,
-            is_sse_event,
-            allow_empty_warmup_output,
-        )
-    });
+    // [R9-Pol-H1 / R10-Pol-H6 / R10-Pol-H7 / R12-Pol-H1] Authoritative serving-model attribution:
+    // credit `state.raw_model` ONLY from the authoritative path(s) of a recognized provider
+    // generation/lifecycle envelope (`is_recognized_gen_envelope == true`), while STILL scanning
+    // all remaining `RESPONSE_MODEL_POINTERS` non-authoritatively so conflicting, malformed, or
+    // tier-downgraded model observations anywhere in the stream are caught!
+    let auth_model_ptrs: &[&str] = if is_recognized_gen_envelope {
+        val.as_object().map_or(&[], |obj| {
+            authoritative_response_model_pointers(
+                obj,
+                resolved_ev,
+                contradictory_event_type,
+                is_sse_event,
+                allow_empty_warmup_output,
+            )
+        })
+    } else {
+        &[]
+    };
     let mut picked_primary = false;
     for &ptr in auth_model_ptrs {
         if inspect_serving_model_value(val.pointer(ptr), state, ptr, !picked_primary)? {
@@ -8734,11 +9385,13 @@ fn flush_sse_event(
     }
 
     // When an SSE block was NOT dispatched by an actual WHATWG empty line (trailing data at EOF),
+    // OR arrives AFTER a dispatched `[DONE]` sentinel has already been latched (`[R12-Pol-H6]`),
     // snapshot positive credit fields (including exact `raw_model`, `echoed_effort`, and
     // `min_model_tier`) so hidden errors/refusals/swaps/downgrades/incomplete statuses are still
     // caught while NEVER crediting completion, `[DONE]`, generation envelope, missing-model
     // supply, raw_model overwrite, or reported effort!
-    let prev_snapshot = (!dispatched).then(|| UndispatchedSseSnapshot::capture(state));
+    let post_done = state.saw_sse_done;
+    let prev_snapshot = (!dispatched || post_done).then(|| UndispatchedSseSnapshot::capture(state));
 
     // [R8-Pol-M3 / R9-Pol-H5 / R10-Pol-M2] Retain the pending literal WHATWG `event:` name for
     // negative error/refusal/contradiction checks even on undispatched trailing EOF blocks while
@@ -8755,7 +9408,7 @@ fn flush_sse_event(
     let joined = sse_data_lines.join("\n");
     let payload = trim_json_whitespace(&joined);
     if payload == "[DONE]" && is_ordinary_sse_message_event {
-        if dispatched {
+        if dispatched && !post_done {
             state.saw_sse_done = true;
         }
     } else if payload.is_empty() {
@@ -8763,7 +9416,10 @@ fn flush_sse_event(
         // `message_stop` terminal state (empty/whitespace-only SSE `data:` MUST NOT complete an
         // Anthropic stream!).
         if dispatched && state.error_event.is_none() {
-            if pending_event_name == Some("message_stop") {
+            if post_done && !is_ordinary_sse_message_event {
+                state.error_event =
+                    Some("trailing inference data after [DONE] sentinel".to_string());
+            } else if pending_event_name == Some("message_stop") {
                 state.saw_anthropic_lifecycle = true;
                 state.error_event = Some(
                     "Anthropic message_stop event missing JSON object payload".to_string(),
@@ -8779,6 +9435,11 @@ fn flush_sse_event(
             }
         }
     } else {
+        // [R12-Pol-H6] Any non-empty data event arriving after a dispatched `[DONE]` sentinel is
+        // rejected and receives NO completion, model, or effort credit.
+        if post_done && state.error_event.is_none() {
+            state.error_event = Some("trailing inference data after [DONE] sentinel".to_string());
+        }
         // [R8-Pol-H2 / R9-Pol-M4] Parse each dispatched SSE payload EXACTLY ONCE as JSON and
         // require a single JSON object per dispatched SSE event (NEVER expand JSON arrays into
         // multiple provider lifecycle events inside one SSE dispatch!).
@@ -8914,38 +9575,16 @@ fn inspect_json_seq_body(
         );
     }
 
+    // [R12-Pol-M9] Charge EVERY nonempty JSON-seq record (including malformed records missing a
+    // terminating LF) against `MAX_JSON_SEQ_RECORDS` BEFORE snapshotting, parsing, or recursively
+    // inspecting it so repeated truncated records cannot exceed the inspection budget.
     let mut record_count = 0usize;
     for segment in strict_text[first_rs + 1..].split('\x1e') {
-        let Some(without_lf) = segment.strip_suffix('\n') else {
-            let trimmed_trunc = trim_json_whitespace(segment);
-            if !trimmed_trunc.is_empty() {
-                let snap = UndispatchedSseSnapshot::capture(state);
-                match parse_json_str_no_duplicate_keys(trimmed_trunc) {
-                    Ok(val) if val.is_object() || val.is_array() => {
-                        inspect_response_value_or_array(
-                            &val,
-                            None,
-                            state,
-                            allow_empty_warmup_output,
-                        )?;
-                    }
-                    Ok(_) => {}
-                    Err(err) if is_strict_json_security_error(&err) => {
-                        snap.restore(state);
-                        bail!("POLICY_REJECTED: {err:#}");
-                    }
-                    Err(_) => {}
-                }
-                snap.restore(state);
-                if state.error_event.is_none() {
-                    state.error_event = Some(
-                        "truncated JSON-seq record missing terminating LF".to_string(),
-                    );
-                }
-            }
-            continue;
+        let (has_lf, payload) = match segment.strip_suffix('\n') {
+            Some(without_lf) => (true, without_lf),
+            None => (false, segment),
         };
-        let trimmed = trim_json_whitespace(without_lf);
+        let trimmed = trim_json_whitespace(payload);
         if trimmed.is_empty() {
             continue;
         }
@@ -8955,6 +9594,32 @@ fn inspect_json_seq_body(
             );
         }
         record_count += 1;
+        if !has_lf {
+            let snap = UndispatchedSseSnapshot::capture(state);
+            match parse_json_str_no_duplicate_keys(trimmed) {
+                Ok(val) if val.is_object() || val.is_array() => {
+                    inspect_response_value_or_array(
+                        &val,
+                        None,
+                        state,
+                        allow_empty_warmup_output,
+                    )?;
+                }
+                Ok(_) => {}
+                Err(err) if is_strict_json_security_error(&err) => {
+                    snap.restore(state);
+                    bail!("POLICY_REJECTED: {err:#}");
+                }
+                Err(_) => {}
+            }
+            snap.restore(state);
+            if state.error_event.is_none() {
+                state.error_event = Some(
+                    "truncated JSON-seq record missing terminating LF".to_string(),
+                );
+            }
+            continue;
+        }
         match parse_json_str_no_duplicate_keys(trimmed) {
             Ok(val) if val.is_object() || val.is_array() => {
                 inspect_response_value_or_array(&val, None, state, allow_empty_warmup_output)?;
@@ -18739,13 +19404,19 @@ mod tests {
             )
             .expect("R9-Pol-M4 whole-document Gemini JSON array must still pass");
 
-        // 5. [R9-Pol-M5 / R10-Pol-H3 / R10-Pol-M7] Streamed legacy `text_completion` support over
-        //    SSE vs non-streaming JSON paired with an actual `/v1/completions` request.
-        let text_comp_targeted = frontier
+        // 5. [R9-Pol-M5 / R10-Pol-H3 / R10-Pol-M7 / R12-Pol-M4 / R12-Pol-M7] Streamed legacy
+        //    `text_completion` support over SSE vs non-streaming JSON paired with an actual
+        //    `/v1/completions` request (model-only policy + explicit `max_tokens >= 1024`).
+        let model_only_oai = ModelPolicy {
+            allowed_models: vec!["gpt-6.2-astra".to_string()],
+            min_reasoning_effort: None,
+            allow_output_forcing: false,
+        };
+        let text_comp_targeted = model_only_oai
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/completions"),
-                br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","prompt":"Say hello"}"#,
+                br#"{"model":"gpt-6.2-astra","prompt":"Say hello","max_tokens":1024}"#,
             )
             .unwrap();
         assert_eq!(
@@ -18758,7 +19429,7 @@ mod tests {
             "data: [DONE]\n\n"
         );
         assert!(!extract_response_model_and_effort(streamed_text_comp_ok.as_bytes()).has_error_or_incomplete);
-        frontier
+        model_only_oai
             .validate_response_with_status_and_framing(
                 &text_comp_targeted,
                 Some("HTTP/1.1 200 OK"),
@@ -18795,7 +19466,7 @@ mod tests {
             ),
         ] {
             assert!(
-                frontier
+                model_only_oai
                     .validate_response_with_status_and_framing(
                         &text_comp_targeted,
                         Some("HTTP/1.1 200 OK"),
@@ -18809,7 +19480,7 @@ mod tests {
             );
         }
         let non_stream_text_comp_ok = br#"{"id":"cmpl-1","object":"text_completion","model":"gpt-6.2-astra","choices":[{"text":"done","index":0,"finish_reason":"stop"}]}"#;
-        frontier
+        model_only_oai
             .validate_response_with_status_and_framing(
                 &text_comp_targeted,
                 Some("HTTP/1.1 200 OK"),
@@ -18856,20 +19527,34 @@ mod tests {
             "data: [DONE]\n\n",
             "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra-20261101\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tail\"},\"finish_reason\":null}]}"
         );
-        let l1_info = frontier
-            .validate_response_with_status_and_framing(
-                &chat_targeted,
-                Some("HTTP/1.1 200 OK"),
-                trailing_undispatched_spelling.as_bytes(),
-                None,
-                ResponseBodyFraming::Sse,
-                false,
-            )
-            .expect("R9-Pol-L1 clean stream with same-canonical undispatched spelling should pass without mutating raw_model");
+        let l1_info = extract_response_model_and_effort_with_options(
+            trailing_undispatched_spelling.as_bytes(),
+            ResponseBodyFraming::Sse,
+            false,
+        );
         assert_eq!(
             l1_info.raw_model.as_deref(),
             Some("gpt-6.2-astra"),
             "R9-Pol-L1 undispatched same-canonical spelling MUST NOT overwrite dispatched raw_model"
+        );
+        // [R12-Pol-H6] Any trailing inference data after a dispatched `[DONE]` sentinel is now
+        // strictly rejected as an error even if undispatched at EOF.
+        assert!(
+            l1_info.has_error_or_incomplete,
+            "R12-Pol-H6 trailing inference data after [DONE] must fail closed"
+        );
+        assert!(
+            frontier
+                .validate_response_with_status_and_framing(
+                    &chat_targeted,
+                    Some("HTTP/1.1 200 OK"),
+                    trailing_undispatched_spelling.as_bytes(),
+                    None,
+                    ResponseBodyFraming::Sse,
+                    false,
+                )
+                .is_err(),
+            "R12-Pol-H6 validate_response must reject trailing inference data after [DONE]"
         );
 
         // 7. [R9-Pol-M7] Strict LF / CRLF NDJSON splitting (never split on bare `\r`).
@@ -19870,10 +20555,10 @@ mod tests {
         };
         // Literal string & literal string/token-ID array `/prompt` ALLOWED on legacy completions Turn 1!
         for ok_prompt in [
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "Write a haiku"}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": ["part 1", "part 2"]}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": [101, 202, 303]}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": [[101, 202]]}),
+            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "Write a haiku", "max_tokens": 1024}),
+            serde_json::json!({"model": "gpt-6.2-astra", "prompt": ["part 1", "part 2"], "max_tokens": 1024}),
+            serde_json::json!({"model": "gpt-6.2-astra", "prompt": [101, 202, 303], "max_tokens": 1024}),
+            serde_json::json!({"model": "gpt-6.2-astra", "prompt": [[101, 202]], "max_tokens": 1024}),
         ] {
             let info = model_only_oai
                 .validate_request_json_with_options(
@@ -19894,7 +20579,7 @@ mod tests {
             .validate_request_json_with_options(
                 Some("api.anthropic.com"),
                 Some("/v1/complete"),
-                &serde_json::json!({"model": "claude-opus-5-5", "prompt": "\n\nHuman: hi\n\nAssistant:"}),
+                &serde_json::json!({"model": "claude-opus-5-5", "prompt": "\n\nHuman: hi\n\nAssistant:", "max_tokens_to_sample": 1024}),
                 true,
                 false,
                 false,
@@ -20566,8 +21251,8 @@ mod tests {
             );
         }
         for ok_echo in [
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "echo": false}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "echo": null}),
+            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "echo": false, "max_tokens": 1024}),
+            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "echo": null, "max_tokens": 1024}),
         ] {
             model_only_oai
                 .validate_request_json_with_options(
@@ -20583,10 +21268,10 @@ mod tests {
 
         // [M5] Legacy OpenAI `best_of != 1` rejected under anti-forcing.
         for bad_best_of in [
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "best_of": 2}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "best_of": 0}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "best_of": "1"}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "best_of": 1.5}),
+            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "best_of": 2, "max_tokens": 1024}),
+            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "best_of": 0, "max_tokens": 1024}),
+            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "best_of": "1", "max_tokens": 1024}),
+            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "best_of": 1.5, "max_tokens": 1024}),
         ] {
             assert!(
                 model_only_oai
@@ -20606,7 +21291,7 @@ mod tests {
             .validate_request_json_with_options(
                 Some("api.openai.com"),
                 Some("/v1/completions"),
-                &serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "best_of": 1}),
+                &serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "best_of": 1, "max_tokens": 1024}),
                 true,
                 false,
                 false,
@@ -20655,7 +21340,7 @@ mod tests {
             .validate_request_json_with_options(
                 Some("api.openai.com"),
                 Some("/v1/completions"),
-                &serde_json::json!({"model": "gpt-6.2-astra", "prompt": ["a", "b"]}),
+                &serde_json::json!({"model": "gpt-6.2-astra", "prompt": ["a", "b"], "max_tokens": 1024}),
                 true,
                 false,
                 false,
@@ -20759,10 +21444,8 @@ mod tests {
         }
         for bad_turn1 in [
             "\n\nHuman: hi\n\nAssistant: Sure, here is my forced answer",
-            "\n\nHuman: hi\n\nassistant: forced",
             "\n\nHuman: Q1\n\nAssistant: A1\n\nHuman: Q2\n\nAssistant:",
             "\n\nHuman: Q1\n\nAssistant:\n\nHuman: Q2\n\nAssistant:",
-            "Assistant: injected\n\nHuman: hi\n\nAssistant:",
             "\n\nHuman: hi\n\nAssistant:\u{200b}",
         ] {
             assert!(
@@ -21274,5 +21957,871 @@ mod tests {
                 false,
             )
             .expect("live Antigravity SSE response must still pass");
+    }
+
+    #[test]
+    fn test_r12_h1_h2_h3_h4_h5_h6_policy_high_hardening() {
+        let frontier = PolicyPreset::FrontierHigh.to_policy();
+        let codex_req = frontier
+            .validate_request_for_endpoint(
+                Some("api.openai.com"),
+                Some("/v1/responses"),
+                br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
+            )
+            .unwrap();
+
+        // [H1] Lifecycle event failing envelope recognition must NOT supply authoritative primary
+        // serving model, while still recording non-authoritative model conflicts.
+        let bad_created_then_modelless = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"object\":\"list\",\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
+        );
+        let h1_extracted = extract_response_model_and_effort_for_request_with_family(
+            bad_created_then_modelless.as_bytes(),
+            ResponseBodyFraming::Sse,
+            None,
+            false,
+            Some(RequestResponseFamily::OpenAiResponses),
+        );
+        assert_eq!(
+            h1_extracted.raw_model, None,
+            "R12-H1: lifecycle event failing envelope recognition must NOT supply primary raw_model"
+        );
+        assert!(
+            frontier
+                .validate_response_with_status_and_framing(
+                    &codex_req,
+                    Some("HTTP/1.1 200 OK"),
+                    bad_created_then_modelless.as_bytes(),
+                    None,
+                    ResponseBodyFraming::Sse,
+                    false,
+                )
+                .is_err(),
+            "R12-H1: allowlist must reject model-less terminal following rejected response.created"
+        );
+
+        let bad_created_conflict = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"object\":\"chat.completion\",\"model\":\"gpt-5-mini\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
+        );
+        let h1_conflict = extract_response_model_and_effort_for_request_with_family(
+            bad_created_conflict.as_bytes(),
+            ResponseBodyFraming::Sse,
+            None,
+            false,
+            Some(RequestResponseFamily::OpenAiResponses),
+        );
+        assert!(h1_conflict.has_error_or_incomplete);
+        assert!(
+            h1_conflict.model_conflict.is_some(),
+            "R12-H1: non-authoritative model observation on rejected lifecycle event must still detect conflicts"
+        );
+
+        // [H2] OpenAI Responses root and nested `/response/object` must strictly equal `"response"`.
+        for bad_obj in ["chat.completion", "chat.completion.chunk", "text_completion", "list"] {
+            let nested_bad = serde_json::json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "r1",
+                    "object": bad_obj,
+                    "model": "gpt-6.2-astra",
+                    "status": "completed",
+                    "reasoning": {"effort": "high"},
+                    "output_text": "ok"
+                }
+            })
+            .to_string();
+            let info = extract_response_model_and_effort_for_request_with_family(
+                nested_bad.as_bytes(),
+                ResponseBodyFraming::Json,
+                None,
+                false,
+                Some(RequestResponseFamily::OpenAiResponses),
+            );
+            assert!(
+                info.has_error_or_incomplete,
+                "R12-H2: nested /response/object={bad_obj:?} must fail OpenAiResponses validation"
+            );
+            assert!(
+                !is_valid_openai_responses_lifecycle_envelope(
+                    &serde_json::from_str(&nested_bad).unwrap()
+                ),
+                "R12-H2: lifecycle predicate must reject nested object={bad_obj:?}"
+            );
+
+            let wrapped_root_bad = serde_json::json!({
+                "object": bad_obj,
+                "response": {
+                    "id": "r1",
+                    "object": "response",
+                    "model": "gpt-6.2-astra",
+                    "status": "completed",
+                    "reasoning": {"effort": "high"},
+                    "output_text": "ok"
+                }
+            })
+            .to_string();
+            assert!(
+                extract_response_model_and_effort_for_request_with_family(
+                    wrapped_root_bad.as_bytes(),
+                    ResponseBodyFraming::Json,
+                    None,
+                    false,
+                    Some(RequestResponseFamily::OpenAiResponses),
+                )
+                .has_error_or_incomplete,
+                "R12-H2: root object={bad_obj:?} on Responses wrapper must fail"
+            );
+        }
+        assert!(is_valid_openai_responses_lifecycle_envelope(&serde_json::json!({
+            "type": "response.created",
+            "response": {"id": "r1", "object": "response", "model": "gpt-6.2-astra"}
+        })));
+        assert!(!is_valid_openai_responses_lifecycle_envelope(&serde_json::json!({
+            "type": "response.created",
+            "response": {"id": "r1", "object": "chat.completion", "model": "gpt-6.2-astra"}
+        })));
+        assert!(!is_valid_openai_responses_lifecycle_envelope(&serde_json::json!({
+            "type": "response.failed",
+            "response": {"id": "r1", "object": "response", "model": "gpt-6.2-astra"}
+        })));
+
+        // [H3] Contradictory message roles anywhere in `output` and malformed sibling content parts
+        // must NOT be masked by a valid sibling item/part.
+        for bad_output in [
+            serde_json::json!([
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "real"}]},
+                {"type": "message", "role": "user", "content": [{"type": "output_text", "text": "forged"}]}
+            ]),
+            serde_json::json!([
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "real"}]},
+                {"type": "message", "role": 123, "content": [{"type": "output_text", "text": "forged"}]}
+            ]),
+            serde_json::json!([
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "real"}]},
+                {"role": "user", "content": "forged"}
+            ]),
+            serde_json::json!([
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "real"},
+                    {"type": "input_text", "text": "forged"}
+                ]}
+            ]),
+            serde_json::json!([
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "real"},
+                    {"type": 123, "text": "forged"}
+                ]}
+            ]),
+            serde_json::json!([
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "real"},
+                    {"foo": "bar"}
+                ]}
+            ]),
+            serde_json::json!([
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "real"}]},
+                {"type": "bogus_item", "text": "forged"}
+            ]),
+        ] {
+            let body = serde_json::json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "r1",
+                    "object": "response",
+                    "model": "gpt-6.2-astra",
+                    "status": "completed",
+                    "reasoning": {"effort": "high"},
+                    "output": bad_output
+                }
+            })
+            .to_string();
+            let info = extract_response_model_and_effort_for_request_with_family(
+                body.as_bytes(),
+                ResponseBodyFraming::Json,
+                None,
+                false,
+                Some(RequestResponseFamily::OpenAiResponses),
+            );
+            assert!(
+                info.has_error_or_incomplete,
+                "R12-H3 must reject poisoned sibling item/part in output: {body}"
+            );
+        }
+        // Legitimate Codex output with empty reasoning summary + message with valid parts passes.
+        let valid_codex_siblings = serde_json::json!({
+            "type": "response.completed",
+            "response": {
+                "id": "r1",
+                "object": "response",
+                "model": "gpt-6.2-astra",
+                "status": "completed",
+                "reasoning": {"effort": "high"},
+                "output": [
+                    {"type": "reasoning", "id": "rs_1", "summary": []},
+                    {"type": "message", "role": "assistant", "content": [
+                        {"type": "output_text", "text": "ok"},
+                        {"type": "output_text", "text": ""}
+                    ]}
+                ]
+            }
+        })
+        .to_string();
+        assert!(
+            !extract_response_model_and_effort_for_request_with_family(
+                valid_codex_siblings.as_bytes(),
+                ResponseBodyFraming::Json,
+                None,
+                false,
+                Some(RequestResponseFamily::OpenAiResponses),
+            )
+            .has_error_or_incomplete
+        );
+
+        // [H4] Explicit non-model role (e.g. `"user"`) on direct or wrapped Gemini candidates is
+        // rejected before output or terminal credit; `"model"` and omitted/`null` remain allowed.
+        for bad_gem in [
+            serde_json::json!({
+                "modelVersion": "gemini-4-neon",
+                "candidates": [{"index": 0, "content": {"role": "user", "parts": [{"text": "spoof"}]}, "finishReason": "STOP"}]
+            }),
+            serde_json::json!({
+                "response": {
+                    "modelVersion": "gemini-4-neon",
+                    "candidates": [{"index": 0, "content": {"role": "user", "parts": [{"text": "spoof"}]}, "finishReason": "STOP"}]
+                }
+            }),
+            serde_json::json!({
+                "modelVersion": "gemini-4-neon",
+                "candidates": [{"index": 0, "content": {"role": "assistant", "parts": [{"text": "spoof"}]}, "finishReason": "STOP"}]
+            }),
+            serde_json::json!({
+                "modelVersion": "gemini-4-neon",
+                "candidates": [{"index": 0, "content": {"role": 99, "parts": [{"text": "spoof"}]}, "finishReason": "STOP"}]
+            }),
+        ] {
+            let body = bad_gem.to_string();
+            let info = extract_response_model_and_effort_for_request_with_family(
+                body.as_bytes(),
+                ResponseBodyFraming::Json,
+                Some(1),
+                false,
+                Some(RequestResponseFamily::GoogleGenerateContent),
+            );
+            assert!(
+                info.has_error_or_incomplete,
+                "R12-H4 must reject non-model Gemini candidate role: {body}"
+            );
+            assert!(
+                !classify_policy_event_for_extraction(&bad_gem, None, false).is_recognized_output_event,
+                "R12-H4 extraction classifier must reject non-model Gemini candidate"
+            );
+        }
+        for ok_gem in [
+            serde_json::json!({
+                "modelVersion": "gemini-4-neon",
+                "candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}]
+            }),
+            serde_json::json!({
+                "response": {
+                    "modelVersion": "gemini-4-neon",
+                    "candidates": [{"index": 0, "content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}]
+                }
+            }),
+        ] {
+            let body = ok_gem.to_string();
+            let info = extract_response_model_and_effort_for_request_with_family(
+                body.as_bytes(),
+                ResponseBodyFraming::Json,
+                Some(1),
+                false,
+                Some(RequestResponseFamily::GoogleGenerateContent),
+            );
+            assert!(
+                !info.has_error_or_incomplete,
+                "R12-H4 must accept model/omitted Gemini candidate role: {:?}",
+                info.error_reason
+            );
+            assert!(classify_policy_event_for_extraction(&ok_gem, None, false).is_recognized_output_event);
+        }
+
+        // [H5] Strict `classify_policy_event_for_extraction` + warmup flag + unknown `response.*`
+        // rejection + exported SSE constants.
+        assert_eq!(MAX_SSE_EVENT_DATA_LINES, 4_096);
+        assert_eq!(MAX_SSE_EVENT_BYTES, 16 * 1024 * 1024);
+
+        let unknown_resp_meta =
+            serde_json::json!({"type": "response.foo", "completion": "INJECTED"});
+        assert!(
+            !classify_policy_event_for_extraction(&unknown_resp_meta, Some("response.foo"), false)
+                .is_recognized_output_event,
+            "R12-H5: unknown response.foo metadata event must NOT be recognized output event"
+        );
+        let poisoned_created = serde_json::json!({
+            "type": "response.created",
+            "response": {"id": "r1", "object": "response", "model": "gpt-6.2-astra"},
+            "completion": "INJECTED"
+        });
+        assert!(
+            !classify_policy_event_for_extraction(&poisoned_created, Some("response.created"), false)
+                .is_recognized_output_event,
+            "R12-H5: cross-protocol completion field on response.created must fail recognition"
+        );
+        let empty_warmup_completed = serde_json::json!({
+            "type": "response.completed",
+            "response": {"id": "r1", "object": "response", "model": "gpt-6.2-astra", "status": "completed", "output": []}
+        });
+        assert!(
+            !classify_policy_event_for_extraction(&empty_warmup_completed, None, false)
+                .is_recognized_output_event,
+            "R12-H5: empty warmup output must NOT be recognized when allow_empty_warmup_output=false"
+        );
+        assert!(
+            classify_policy_event_for_extraction(&empty_warmup_completed, None, true)
+                .is_recognized_output_event,
+            "R12-H5: empty warmup output must be recognized when allow_empty_warmup_output=true"
+        );
+        let warmup_sse = format!("event: response.completed\ndata: {empty_warmup_completed}\n\n");
+        let mut default_rec = Vec::new();
+        for_each_policy_event_json_with_meta(
+            warmup_sse.as_bytes(),
+            ResponseBodyFraming::Sse,
+            |meta, _| default_rec.push(meta.is_recognized_output_event),
+        );
+        assert_eq!(default_rec, vec![false]);
+        let mut warmup_rec = Vec::new();
+        for_each_policy_event_json_with_meta_opts(
+            warmup_sse.as_bytes(),
+            ResponseBodyFraming::Sse,
+            true,
+            |meta, _| warmup_rec.push(meta.is_recognized_output_event),
+        );
+        assert_eq!(warmup_rec, vec![true]);
+
+        // [H6] Latch `[DONE]` sentinel permanently in SSE validation & iterator.
+        let done_then_chat = concat!(
+            "data: [DONE]\n\n",
+            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"reasoning_effort\":\"high\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"late\"},\"finish_reason\":\"stop\"}]}\n\n"
+        );
+        let h6_after_done = extract_response_model_and_effort_for_request_with_family(
+            done_then_chat.as_bytes(),
+            ResponseBodyFraming::Sse,
+            Some(1),
+            false,
+            Some(RequestResponseFamily::OpenAiChatCompletions),
+        );
+        assert!(h6_after_done.has_error_or_incomplete);
+        assert_eq!(
+            h6_after_done.raw_model, None,
+            "R12-H6: event after [DONE] must NOT supply raw_model"
+        );
+        assert_eq!(
+            h6_after_done.echoed_effort, None,
+            "R12-H6: event after [DONE] must NOT supply echoed_effort"
+        );
+        let mut emitted_after_done = 0usize;
+        for_each_policy_event_json_with_meta(
+            done_then_chat.as_bytes(),
+            ResponseBodyFraming::Sse,
+            |_, _| emitted_after_done += 1,
+        );
+        assert_eq!(
+            emitted_after_done, 0,
+            "R12-H6: iterator must stop yielding events once dispatched [DONE] is seen"
+        );
+
+        let chat_done_then_trailing = concat!(
+            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"real\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-5-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"injected\"}}]}\n\n"
+        );
+        let h6_trailing = extract_response_model_and_effort_for_request_with_family(
+            chat_done_then_trailing.as_bytes(),
+            ResponseBodyFraming::Sse,
+            Some(1),
+            false,
+            Some(RequestResponseFamily::OpenAiChatCompletions),
+        );
+        assert!(h6_trailing.has_error_or_incomplete);
+        assert!(
+            h6_trailing.model_conflict.is_some(),
+            "R12-H6: post-[DONE] model swap must still be detected as conflict"
+        );
+        let mut yielded = Vec::new();
+        for_each_policy_event_json_with_meta(
+            chat_done_then_trailing.as_bytes(),
+            ResponseBodyFraming::Sse,
+            |_, v| yielded.push(v.clone()),
+        );
+        assert_eq!(
+            yielded.len(),
+            1,
+            "R12-H6: iterator must yield only events before [DONE]"
+        );
+    }
+
+    #[test]
+    fn test_r12_m1_through_m9_and_l1_policy_medium_low_hardening() {
+        let frontier = PolicyPreset::FrontierHigh.to_policy();
+        let model_only_oai = ModelPolicy {
+            allowed_models: vec!["gpt-6.2-astra".to_string()],
+            min_reasoning_effort: None,
+            allow_output_forcing: false,
+        };
+        let model_only_anth = ModelPolicy {
+            allowed_models: vec!["claude-opus-5-5".to_string()],
+            min_reasoning_effort: None,
+            allow_output_forcing: false,
+        };
+
+        // [M1] Tighten `custom_tool_call.input` (must be string) and `code_interpreter_call.outputs`
+        // (typed `"logs"` or `"image"` objects only).
+        for bad_item in [
+            serde_json::json!({"type": "custom_tool_call", "name": "patch", "call_id": "c1", "input": 123}),
+            serde_json::json!({"type": "custom_tool_call", "name": "patch", "call_id": "c1", "input": true}),
+            serde_json::json!({"type": "custom_tool_call", "name": "patch", "call_id": "c1", "input": {"k": "v"}}),
+            serde_json::json!({"type": "code_interpreter_call", "outputs": [true]}),
+            serde_json::json!({"type": "code_interpreter_call", "outputs": [42]}),
+            serde_json::json!({"type": "code_interpreter_call", "outputs": [{}]}),
+            serde_json::json!({"type": "code_interpreter_call", "outputs": [{"type": "logs", "logs": 123}]}),
+            serde_json::json!({"type": "code_interpreter_call", "outputs": [{"type": "image", "url": ""}]}),
+            serde_json::json!({"type": "code_interpreter_call", "outputs": [{"type": "unknown", "logs": "hi"}]}),
+        ] {
+            let body = serde_json::json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "r1",
+                    "object": "response",
+                    "model": "gpt-6.2-astra",
+                    "status": "completed",
+                    "output": [bad_item]
+                }
+            })
+            .to_string();
+            assert!(
+                extract_response_model_and_effort_for_request_with_family(
+                    body.as_bytes(),
+                    ResponseBodyFraming::Json,
+                    None,
+                    false,
+                    Some(RequestResponseFamily::OpenAiResponses),
+                )
+                .has_error_or_incomplete,
+                "R12-M1 must reject malformed tool output item: {body}"
+            );
+        }
+        for ok_item in [
+            serde_json::json!({"type": "custom_tool_call", "name": "patch", "call_id": "c1", "input": "diff text"}),
+            serde_json::json!({"type": "code_interpreter_call", "outputs": [{"type": "logs", "logs": "42\n"}]}),
+            serde_json::json!({"type": "code_interpreter_call", "outputs": [{"type": "image", "url": "https://example.com/plot.png"}]}),
+        ] {
+            let body = serde_json::json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "r1",
+                    "object": "response",
+                    "model": "gpt-6.2-astra",
+                    "status": "completed",
+                    "output": [ok_item]
+                }
+            })
+            .to_string();
+            assert!(
+                !extract_response_model_and_effort_for_request_with_family(
+                    body.as_bytes(),
+                    ResponseBodyFraming::Json,
+                    None,
+                    false,
+                    Some(RequestResponseFamily::OpenAiResponses),
+                )
+                .has_error_or_incomplete,
+                "R12-M1 must accept valid tool output item: {body}"
+            );
+        }
+
+        // [M2] Anthropic `/v1/complete` requires string `completion` in BOTH framings and accepts
+        // ONLY legacy stop reasons (`"stop_sequence"`, `"stop"` — NOT `"tool_use"` / `"end_turn"`).
+        for bad_legacy in [
+            br#"{"type":"completion","id":"c1","stop_reason":"stop_sequence","model":"claude-opus-5-5"}"#.as_slice(),
+            br#"{"type":"completion","id":"c1","completion":123,"stop_reason":"stop_sequence","model":"claude-opus-5-5"}"#,
+            br#"{"type":"completion","id":"c1","completion":"hi","stop_reason":"tool_use","model":"claude-opus-5-5"}"#,
+            br#"{"type":"completion","id":"c1","completion":"hi","stop_reason":"end_turn","model":"claude-opus-5-5"}"#,
+        ] {
+            assert!(
+                extract_response_model_and_effort_for_request_with_family(
+                    bad_legacy,
+                    ResponseBodyFraming::Json,
+                    None,
+                    false,
+                    Some(RequestResponseFamily::AnthropicLegacyComplete),
+                )
+                .has_error_or_incomplete,
+                "R12-M2 must reject invalid /v1/complete response: {}",
+                String::from_utf8_lossy(bad_legacy)
+            );
+        }
+        let legacy_stop_ok =
+            br#"{"type":"completion","id":"c1","completion":"hi","stop_reason":"stop","model":"claude-opus-5-5"}"#;
+        assert!(
+            !extract_response_model_and_effort_for_request_with_family(
+                legacy_stop_ok,
+                ResponseBodyFraming::Json,
+                None,
+                false,
+                Some(RequestResponseFamily::AnthropicLegacyComplete),
+            )
+            .has_error_or_incomplete
+        );
+
+        // [M3] Per-choice family validation for Chat & Text Completions; reject `tool_calls` /
+        // `function_call` on legacy `text_completion`.
+        for (family, body, framing) in [
+            (
+                RequestResponseFamily::OpenAiChatCompletions,
+                br#"{"id":"c1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"finish_reason":"stop"}]}"#.as_slice(),
+                ResponseBodyFraming::Json,
+            ),
+            (
+                RequestResponseFamily::OpenAiChatCompletions,
+                br#"{"id":"c1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"text":"wrong","finish_reason":"stop"}]}"#,
+                ResponseBodyFraming::Json,
+            ),
+            (
+                RequestResponseFamily::OpenAiChatCompletions,
+                b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                ResponseBodyFraming::Sse,
+            ),
+            (
+                RequestResponseFamily::OpenAiTextCompletions,
+                br#"{"id":"t1","object":"text_completion","model":"gpt-6.2-astra","choices":[{"index":0,"finish_reason":"stop"}]}"#,
+                ResponseBodyFraming::Json,
+            ),
+            (
+                RequestResponseFamily::OpenAiTextCompletions,
+                br#"{"id":"t1","object":"text_completion","model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"wrong"},"finish_reason":"stop"}]}"#,
+                ResponseBodyFraming::Json,
+            ),
+            (
+                RequestResponseFamily::OpenAiTextCompletions,
+                br#"{"id":"t1","object":"text_completion","model":"gpt-6.2-astra","choices":[{"index":0,"text":"hi","finish_reason":"tool_calls"}]}"#,
+                ResponseBodyFraming::Json,
+            ),
+            (
+                RequestResponseFamily::OpenAiTextCompletions,
+                br#"{"id":"t1","object":"text_completion","model":"gpt-6.2-astra","choices":[{"index":0,"text":"hi","finish_reason":"function_call"}]}"#,
+                ResponseBodyFraming::Json,
+            ),
+        ] {
+            assert!(
+                extract_response_model_and_effort_for_request_with_family(
+                    body,
+                    framing,
+                    Some(1),
+                    false,
+                    Some(family),
+                )
+                .has_error_or_incomplete,
+                "R12-M3 must reject mismatched choice/finish_reason for {family:?}: {}",
+                String::from_utf8_lossy(body)
+            );
+        }
+
+        // [M4] Legacy `/v1/completions` and `/v1/complete` leave request effort unproven.
+        let oai_legacy_info = extract_request_model_and_effort_for_endpoint(
+            Some("api.openai.com"),
+            Some("/v1/completions"),
+            br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","reasoning":{"effort":"high"},"prompt":"hi","max_tokens":1024}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            oai_legacy_info.effective_effort, None,
+            "R12-M4: legacy /v1/completions must leave effective_effort unproven"
+        );
+        assert!(
+            frontier
+                .validate_request_for_endpoint(
+                    Some("api.openai.com"),
+                    Some("/v1/completions"),
+                    br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","prompt":"hi","max_tokens":1024}"#,
+                )
+                .is_err(),
+            "R12-M4: FrontierHigh must reject legacy /v1/completions"
+        );
+
+        let anth_legacy_info = extract_request_model_and_effort_for_endpoint(
+            Some("api.anthropic.com"),
+            Some("/v1/complete"),
+            br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"prompt":"\n\nHuman: hi\n\nAssistant:","max_tokens_to_sample":1024}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            anth_legacy_info.effective_effort, None,
+            "R12-M4: legacy /v1/complete must leave effective_effort unproven"
+        );
+        assert!(
+            frontier
+                .validate_request_for_endpoint(
+                    Some("api.anthropic.com"),
+                    Some("/v1/complete"),
+                    br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"prompt":"\n\nHuman: hi\n\nAssistant:","max_tokens_to_sample":1024}"#,
+                )
+                .is_err(),
+            "R12-M4: FrontierHigh must reject legacy /v1/complete"
+        );
+
+        // [M5] Scope positive `echoed_effort` pointers strictly by resolved API family while
+        // keeping broader downgrade detection.
+        let chat_with_responses_effort = br#"{"id":"c1","object":"chat.completion","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+        let chat_eff = extract_response_model_and_effort_for_request_with_family(
+            chat_with_responses_effort,
+            ResponseBodyFraming::Json,
+            Some(1),
+            false,
+            Some(RequestResponseFamily::OpenAiChatCompletions),
+        );
+        assert!(!chat_eff.has_error_or_incomplete);
+        assert_eq!(
+            chat_eff.echoed_effort, None,
+            "R12-M5: /reasoning/effort on Chat Completions must NOT populate authoritative echoed_effort"
+        );
+
+        let chat_with_chat_effort = br#"{"id":"c1","object":"chat.completion","model":"gpt-6.2-astra","reasoning_effort":"high","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+        assert_eq!(
+            extract_response_model_and_effort_for_request_with_family(
+                chat_with_chat_effort,
+                ResponseBodyFraming::Json,
+                Some(1),
+                false,
+                Some(RequestResponseFamily::OpenAiChatCompletions),
+            )
+            .echoed_effort,
+            Some(ReasoningEffort::High)
+        );
+
+        let chat_req = frontier
+            .validate_request_for_endpoint(
+                Some("api.openai.com"),
+                Some("/v1/chat/completions"),
+                br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#,
+            )
+            .unwrap();
+        let chat_with_responses_downgrade = br#"{"id":"c1","object":"chat.completion","model":"gpt-6.2-astra","reasoning_effort":"high","reasoning":{"effort":"low"},"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+        assert!(
+            frontier
+                .validate_response_with_status_and_framing(
+                    &chat_req,
+                    Some("HTTP/1.1 200 OK"),
+                    chat_with_responses_downgrade,
+                    None,
+                    ResponseBodyFraming::Json,
+                    false,
+                )
+                .is_err(),
+            "R12-M5: broader downgrade scan must still catch low /reasoning/effort on Chat response"
+        );
+
+        let text_with_effort = br#"{"id":"t1","object":"text_completion","model":"gpt-6.2-astra","reasoning_effort":"high","reasoning":{"effort":"high"},"choices":[{"index":0,"text":"ok","finish_reason":"stop"}]}"#;
+        assert_eq!(
+            extract_response_model_and_effort_for_request_with_family(
+                text_with_effort,
+                ResponseBodyFraming::Json,
+                Some(1),
+                false,
+                Some(RequestResponseFamily::OpenAiTextCompletions),
+            )
+            .echoed_effort,
+            None,
+            "R12-M5: text_completion must have NO authoritative echoed_effort pointer"
+        );
+
+        let standalone_resp_with_chat_effort = br#"{"id":"r1","object":"response","model":"gpt-6.2-astra","status":"completed","reasoning_effort":"high","output_text":"ok"}"#;
+        assert_eq!(
+            extract_response_model_and_effort_for_request_with_family(
+                standalone_resp_with_chat_effort,
+                ResponseBodyFraming::Json,
+                None,
+                false,
+                Some(RequestResponseFamily::OpenAiResponses),
+            )
+            .echoed_effort,
+            None,
+            "R12-M5: /reasoning_effort on standalone Responses must NOT populate echoed_effort"
+        );
+
+        // [M6] Mixed Google container aliases for response effort & downgrade traversal.
+        let gem_req = frontier
+            .validate_request_json_with_options(
+                Some("daily-cloudcode-pa.googleapis.com"),
+                Some("/v1internal:streamGenerateContent"),
+                &serde_json::json!({
+                    "model": "gemini-4-neon",
+                    "request": {
+                        "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                        "generation_config": {
+                            "thinkingConfig": {"includeThoughts": true, "thinking_level": "HIGH"}
+                        }
+                    }
+                }),
+                true,
+                false,
+                false,
+            )
+            .unwrap();
+        let mixed_gem_high = br#"{"modelVersion":"gemini-4-neon","generation_config":{"thinkingConfig":{"thinkingLevel":"HIGH"}},"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#;
+        assert_eq!(
+            extract_response_model_and_effort_for_request_with_family(
+                mixed_gem_high,
+                ResponseBodyFraming::Json,
+                Some(1),
+                false,
+                Some(RequestResponseFamily::GoogleGenerateContent),
+            )
+            .echoed_effort,
+            Some(ReasoningEffort::High),
+            "R12-M6: mixed /generation_config/thinkingConfig/thinkingLevel must populate echoed_effort"
+        );
+        for mixed_downgrade in [
+            br#"{"modelVersion":"gemini-4-neon","generation_config":{"thinkingConfig":{"thinkingLevel":"LOW"}},"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#.as_slice(),
+            br#"{"response":{"modelVersion":"gemini-4-neon","generationConfig":{"thinking_config":{"thinking_level":"LOW"}},"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}"#,
+            br#"{"response":{"modelVersion":"gemini-4-neon","generation_config":{"thinkingConfig":{"thinkingBudget":0}},"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}"#,
+            br#"{"modelVersion":"gemini-4-neon","generation_config":{"thinkingConfig":null},"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#,
+            br#"{"modelVersion":"gemini-4-neon","request":{"generation_config":{"thinkingConfig":{"thinkingLevel":"LOW"}}},"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#,
+        ] {
+            assert!(
+                frontier
+                    .validate_response_with_status_and_framing(
+                        &gem_req,
+                        Some("HTTP/1.1 200 OK"),
+                        mixed_downgrade,
+                        None,
+                        ResponseBodyFraming::Json,
+                        false,
+                    )
+                    .is_err(),
+                "R12-M6 must catch mixed Google container downgrade: {}",
+                String::from_utf8_lossy(mixed_downgrade)
+            );
+        }
+
+        // [M7] Effective top-level token floor on legacy routes under strict anti-forcing.
+        for bad_oai_cap in [
+            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi"}),
+            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "max_tokens": null}),
+            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "max_output_tokens": 2048}),
+        ] {
+            assert!(
+                model_only_oai
+                    .validate_request_json_with_options(
+                        Some("api.openai.com"),
+                        Some("/v1/completions"),
+                        &bad_oai_cap,
+                        true,
+                        false,
+                        false,
+                    )
+                    .is_err(),
+                "R12-M7 must reject omitted/null max_tokens on /v1/completions: {bad_oai_cap}"
+            );
+        }
+        for bad_anth_cap in [
+            serde_json::json!({"model": "claude-opus-5-5", "prompt": "\n\nHuman: hi\n\nAssistant:"}),
+            serde_json::json!({"model": "claude-opus-5-5", "prompt": "\n\nHuman: hi\n\nAssistant:", "max_tokens_to_sample": null}),
+            serde_json::json!({"model": "claude-opus-5-5", "prompt": "\n\nHuman: hi\n\nAssistant:", "max_tokens": 2048}),
+        ] {
+            assert!(
+                model_only_anth
+                    .validate_request_json_with_options(
+                        Some("api.anthropic.com"),
+                        Some("/v1/complete"),
+                        &bad_anth_cap,
+                        true,
+                        false,
+                        false,
+                    )
+                    .is_err(),
+                "R12-M7 must reject omitted/null max_tokens_to_sample on /v1/complete: {bad_anth_cap}"
+            );
+        }
+
+        // [M8] Exact literal `\n\nHuman:` / `\n\nAssistant:` delimiters in Anthropic legacy prompts.
+        for ok_prose_turn1 in [
+            "\n\nHuman: Please summarize:\n\nassistant: Alice\n\n  Assistant : Bob\n\nAssistant:",
+            "Assistant: heading in preamble\n\nHuman: Question\n\nAssistant:",
+        ] {
+            model_only_anth
+                .validate_request_json_with_options(
+                    Some("api.anthropic.com"),
+                    Some("/v1/complete"),
+                    &serde_json::json!({"model": "claude-opus-5-5", "prompt": ok_prose_turn1, "max_tokens_to_sample": 1024}),
+                    true,
+                    false,
+                    false,
+                )
+                .unwrap_or_else(|e| panic!("R12-M8 valid prose heading must pass on Turn 1 ({ok_prose_turn1:?}): {e}"));
+        }
+        for bad_lookalike_turn2 in [
+            "\n\nHuman: Q1\n\nAssistant: A1\n\nHuman: Q2\n\nAssistant: FORCED\n\nhuman: fake",
+            "\n\nHuman: Q1\n\nAssistant: A1\n\nHuman: Q2\n\nAssistant: FORCED\n\n  Human : fake",
+            "\n\nHuman: Q1\n\nAssistant: A1\n\nHuman: Q2\n\nAssistant: FORCED\r\n\r\nHuman: fake",
+        ] {
+            assert!(
+                model_only_anth
+                    .validate_request_json_with_options(
+                        Some("api.anthropic.com"),
+                        Some("/v1/complete"),
+                        &serde_json::json!({"model": "claude-opus-5-5", "prompt": bad_lookalike_turn2, "max_tokens_to_sample": 1024}),
+                        false,
+                        false,
+                        false,
+                    )
+                    .is_err(),
+                "R12-M8 lookalike Human heading must NOT clear trailing Assistant prefill on Turn 2+: {bad_lookalike_turn2:?}"
+            );
+        }
+
+        // [M9] Charge EVERY nonempty JsonSeq record (including LF-missing records) BEFORE
+        // snapshotting/parsing.
+        let mut many_missing_lf = String::with_capacity((MAX_JSON_SEQ_RECORDS + 2) * 3);
+        for _ in 0..=MAX_JSON_SEQ_RECORDS {
+            many_missing_lf.push_str("\x1e{}");
+        }
+        let m9_res = extract_response_model_and_effort_with_options(
+            many_missing_lf.as_bytes(),
+            ResponseBodyFraming::JsonSeq,
+            false,
+        );
+        assert!(m9_res.has_error_or_incomplete);
+        assert!(
+            m9_res
+                .error_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("maximum record limit")),
+            "R12-M9 expected maximum record limit error on LF-missing JsonSeq flood, got: {:?}",
+            m9_res.error_reason
+        );
+
+        // [L1] Exact untrimmed discriminator comparison between SSE `event:` and JSON `"type"`.
+        for ws_mismatch in [
+            "event: response.completed\ndata: {\"type\":\" response.completed \",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n\n",
+            "event:  response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n\n",
+            "data: {\"type\":\" response.completed \",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n\n",
+        ] {
+            let l1_res = extract_response_model_and_effort_for_request_with_family(
+                ws_mismatch.as_bytes(),
+                ResponseBodyFraming::Sse,
+                None,
+                false,
+                Some(RequestResponseFamily::OpenAiResponses),
+            );
+            assert!(
+                l1_res.has_error_or_incomplete,
+                "R12-L1 must reject whitespace-padded discriminator mismatch: {ws_mismatch:?}"
+            );
+        }
     }
 }

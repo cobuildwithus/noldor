@@ -2339,14 +2339,17 @@ async fn read_http_head_with_timeout<R: AsyncRead + Unpin>(
                 "EOF before HTTP header terminator"
             )));
         }
+        raw_head.push(byte[0]);
+        if raw_head.len() >= 4 && &raw_head[raw_head.len() - 4..] == b"\r\n\r\n" {
+            return Ok(Some(raw_head));
+        }
+        // [R12-HTTP-L5] Once the cap is reached without a complete `\r\n\r\n` terminator, a valid
+        // head can no longer fit; reject immediately instead of issuing another read that could
+        // wait for the idle timeout or consume an extra byte.
         if raw_head.len() >= MAX_HEADER_BYTES {
             return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
                 "HTTP request headers exceed {MAX_HEADER_BYTES} bytes"
             )));
-        }
-        raw_head.push(byte[0]);
-        if raw_head.len() >= 4 && &raw_head[raw_head.len() - 4..] == b"\r\n\r\n" {
-            return Ok(Some(raw_head));
         }
     }
 }
@@ -4353,6 +4356,7 @@ struct SecretCandidateSet {
     #[cfg(test)]
     total_bytes: usize,
     budget_exceeded: bool,
+    incomplete_inspection: bool,
 }
 
 impl Drop for SecretCandidateSet {
@@ -4814,14 +4818,14 @@ fn collect_jwt_claim_strings(
     out: &mut SecretCandidateSet,
     agg: &mut AggregateCandidateBudget,
 ) {
-    if out.budget_exceeded || agg.exceeded {
+    if out.budget_exceeded || out.incomplete_inspection || agg.exceeded {
         return;
     }
     let Some(map) = val.as_object() else {
         return;
     };
     for (k, v) in map {
-        if out.budget_exceeded || agg.exceeded {
+        if out.budget_exceeded || out.incomplete_inspection || agg.exceeded {
             return;
         }
         if matches!(
@@ -4835,9 +4839,25 @@ fn collect_jwt_claim_strings(
                 {
                     return;
                 }
+            } else if let Some(child_map) = v.as_object() {
+                if depth < 4 {
+                    collect_jwt_claim_strings(v, depth + 1, out, agg);
+                } else if !child_map.is_empty() {
+                    // [R12-HTTP-M1] Fail closed rather than silently skipping nested JWT claims
+                    // past the traversal depth cap.
+                    out.incomplete_inspection = true;
+                    return;
+                }
             }
-        } else if depth < 4 && v.is_object() {
-            collect_jwt_claim_strings(v, depth + 1, out, agg);
+        } else if let Some(child_map) = v.as_object() {
+            if depth < 4 {
+                collect_jwt_claim_strings(v, depth + 1, out, agg);
+            } else if !child_map.is_empty() {
+                // [R12-HTTP-M1] Fail closed rather than silently skipping nested JWT claims past
+                // the traversal depth cap.
+                out.incomplete_inspection = true;
+                return;
+            }
         }
     }
 }
@@ -4847,15 +4867,35 @@ fn extract_jwt_claim_needles(
     out: &mut SecretCandidateSet,
     agg: &mut AggregateCandidateBudget,
 ) {
-    if out.budget_exceeded || agg.exceeded {
+    if out.budget_exceeded || out.incomplete_inspection || agg.exceeded {
         return;
     }
     let Some(raw) = base64_decode_flexible(payload_b64) else {
         return;
     };
     let decoded = Zeroizing::new(raw);
-    let Ok(val) = serde_json::from_slice::<Value>(&decoded) else {
-        return;
+    let json_bytes = decoded
+        .strip_prefix(&[0xef, 0xbb, 0xbf])
+        .unwrap_or(decoded.as_slice());
+    let val = match serde_json::from_slice::<Value>(json_bytes) {
+        Ok(val) => val,
+        Err(err) => {
+            // [R12-HTTP-M1] Fail closed when a decoded JWT payload object exhausts `serde_json`'s
+            // recursion limit rather than silently skipping all payload claims (including
+            // top-level identity claims like `email`, `sub`, or `chatgpt_user_id`).
+            let starts_with_object = json_bytes
+                .iter()
+                .copied()
+                .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                == Some(b'{');
+            if starts_with_object
+                && err.is_syntax()
+                && err.to_string().contains("recursion limit")
+            {
+                out.incomplete_inspection = true;
+            }
+            return;
+        }
     };
     collect_jwt_claim_strings(&val, 0, out, agg);
 }
@@ -5151,7 +5191,7 @@ fn extract_typed_secret_candidates_with_budget(
     //    `name`, `preferred_username`), plus high-entropy API key 12-byte prefixes.
     let base_count = candidates.items.len();
     for idx in 0..base_count {
-        if candidates.budget_exceeded || agg.exceeded {
+        if candidates.budget_exceeded || candidates.incomplete_inspection || agg.exceeded {
             return candidates;
         }
         let cand = Zeroizing::new(candidates.items[idx].clone());
@@ -5163,7 +5203,7 @@ fn extract_typed_secret_candidates_with_budget(
                 return candidates;
             }
             extract_jwt_claim_needles(p, &mut candidates, agg);
-            if candidates.budget_exceeded || agg.exceeded {
+            if candidates.budget_exceeded || candidates.incomplete_inspection || agg.exceeded {
                 return candidates;
             }
         }
@@ -5180,14 +5220,14 @@ fn extract_typed_secret_candidates_with_budget(
         secret
     };
     extract_embedded_api_key_needles(embedded_key_source, &mut candidates, agg);
-    if candidates.budget_exceeded || agg.exceeded {
+    if candidates.budget_exceeded || candidates.incomplete_inspection || agg.exceeded {
         return candidates;
     }
 
     // 3. Add 16-byte slices for long candidates (>= 24 bytes).
     let expanded_count = candidates.items.len();
     for idx in 0..expanded_count {
-        if candidates.budget_exceeded || agg.exceeded {
+        if candidates.budget_exceeded || candidates.incomplete_inspection || agg.exceeded {
             return candidates;
         }
         let cand_len = candidates.items[idx].len();
@@ -5451,10 +5491,14 @@ pub fn scan_for_typed_secret_leaks(
         let hdr_ctx = (!typed.header_name.is_empty()).then_some(typed.header_name);
         let candidates =
             extract_typed_secret_candidates_with_budget(hdr_ctx, secret, &mut agg_raw_budget);
-        if candidates.budget_exceeded || agg_raw_budget.exceeded {
-            leaks.push(format!(
-                "secret #{secret_idx}: secret scan candidate budget exceeded (fail-closed)"
-            ));
+        if candidates.budget_exceeded || candidates.incomplete_inspection || agg_raw_budget.exceeded
+        {
+            let reason = if candidates.incomplete_inspection {
+                "secret scan incomplete JWT claim inspection (fail-closed)"
+            } else {
+                "secret scan candidate budget exceeded (fail-closed)"
+            };
+            leaks.push(format!("secret #{secret_idx}: {reason}"));
             return leaks;
         }
 
@@ -6118,9 +6162,37 @@ fn summary_framing_from_content_type(content_type: &str) -> SummaryFraming {
     }
 }
 
-/// Extracts bounded SSE preview text and reports whether event-cap or data-line-cap truncation
-/// occurred (`truncation_conflict`), while model attribution & model-conflict detection come
-/// authoritatively from `crate::policy::extract_response_model_and_effort_with_options`.
+/// Appends one SSE `data:` line to the preview event buffer using the exact same per-event line
+/// and byte caps as `crate::policy` (`MAX_SSE_EVENT_DATA_LINES` and `MAX_SSE_EVENT_BYTES`,
+/// `[R12-HTTP-M3]`). Returns `false` if either limit would be exceeded, clearing the buffered
+/// event so a policy-rejected event is never joined, parsed, or displayed.
+fn push_preview_sse_data_line<'a>(
+    data_lines: &mut Vec<&'a str>,
+    event_bytes: &mut usize,
+    data_val: &'a str,
+) -> bool {
+    if data_lines.len() >= crate::policy::MAX_SSE_EVENT_DATA_LINES {
+        data_lines.clear();
+        *event_bytes = 0;
+        return false;
+    }
+    let sep = usize::from(!data_lines.is_empty());
+    let next_bytes = event_bytes
+        .saturating_add(data_val.len())
+        .saturating_add(sep);
+    if next_bytes > crate::policy::MAX_SSE_EVENT_BYTES {
+        data_lines.clear();
+        *event_bytes = 0;
+        return false;
+    }
+    *event_bytes = next_bytes;
+    data_lines.push(data_val);
+    true
+}
+
+/// Extracts bounded SSE preview text and reports whether event-cap or per-event policy line/byte
+/// cap truncation occurred (`truncation_conflict`), while model attribution & model-conflict
+/// detection come authoritatively from `crate::policy::extract_response_model_and_effort_with_options`.
 fn parse_sse_preview(body_no_bom: &[u8]) -> (String, bool) {
     let mut text = String::new();
     let mut text_chars = 0usize;
@@ -6128,34 +6200,32 @@ fn parse_sse_preview(body_no_bom: &[u8]) -> (String, bool) {
     let raw_text = String::from_utf8_lossy(body_no_bom);
     let mut sse_event_name: Option<&str> = None;
     let mut data_lines: Vec<&str> = Vec::new();
-    let mut data_lines_truncated = false;
+    let mut event_bytes = 0usize;
     let mut truncation_conflict = false;
     let mut event_count = 0usize;
 
     let flush_event = |event_name: Option<&str>,
                        data_lines: &mut Vec<&str>,
-                       data_lines_truncated: &mut bool,
+                       event_bytes: &mut usize,
                        truncation_conflict: &mut bool,
                        event_count: &mut usize,
                        text: &mut String,
                        text_chars: &mut usize,
                        err_msg: &mut Option<String>|
      -> bool {
-        let was_truncated = *data_lines_truncated;
-        *data_lines_truncated = false;
-        if data_lines.is_empty() && !was_truncated {
+        if data_lines.is_empty() {
+            *event_bytes = 0;
             return false;
         }
-        if was_truncated {
-            // [R9-HTTP-M5] Excess `data:` lines were dropped inside a dispatched SSE event;
-            // invalidate model attribution so hidden conflicts inside dropped data cannot slip by.
+        if data_lines.len() > crate::policy::MAX_SSE_EVENT_DATA_LINES
+            || *event_bytes > crate::policy::MAX_SSE_EVENT_BYTES
+        {
+            // [R12-HTTP-M3] Defense-in-depth guard: never join, parse, or display an event that
+            // violates policy's per-event line or byte limits.
             *truncation_conflict = true;
             data_lines.clear();
-            if *event_count >= MAX_SUMMARY_EVENTS {
-                return true;
-            }
-            *event_count += 1;
-            return false;
+            *event_bytes = 0;
+            return true;
         }
         let is_ordinary_sse_message_event = matches!(event_name, None | Some("") | Some("message"));
         if *event_count >= MAX_SUMMARY_EVENTS {
@@ -6178,6 +6248,7 @@ fn parse_sse_preview(body_no_bom: &[u8]) -> (String, bool) {
                 non_ws_lines > 0 && !is_done_only
             };
             data_lines.clear();
+            *event_bytes = 0;
             if has_unexamined_payload {
                 // [R9-HTTP-M5] At least one dispatched SSE event fell past MAX_SUMMARY_EVENTS;
                 // invalidate model attribution and stop scanning while keeping bounded preview.
@@ -6206,6 +6277,7 @@ fn parse_sse_preview(body_no_bom: &[u8]) -> (String, bool) {
             }
         }
         data_lines.clear();
+        *event_bytes = 0;
         false
     };
 
@@ -6215,7 +6287,7 @@ fn parse_sse_preview(body_no_bom: &[u8]) -> (String, bool) {
             if flush_event(
                 dispatched_event,
                 &mut data_lines,
-                &mut data_lines_truncated,
+                &mut event_bytes,
                 &mut truncation_conflict,
                 &mut event_count,
                 &mut text,
@@ -6229,16 +6301,17 @@ fn parse_sse_preview(body_no_bom: &[u8]) -> (String, bool) {
         } else if line == "event" {
             sse_event_name = None;
         } else if let Some(rest) = line.strip_prefix("data:") {
-            if data_lines.len() < MAX_SUMMARY_EVENTS {
-                data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
-            } else {
-                data_lines_truncated = true;
+            let data_val = rest.strip_prefix(' ').unwrap_or(rest);
+            if !push_preview_sse_data_line(&mut data_lines, &mut event_bytes, data_val) {
+                // [R12-HTTP-M3] Match `policy.rs`: reject immediately once an event exceeds
+                // `MAX_SSE_EVENT_DATA_LINES` or `MAX_SSE_EVENT_BYTES` before joining or parsing.
+                truncation_conflict = true;
+                break;
             }
         } else if line == "data" {
-            if data_lines.len() < MAX_SUMMARY_EVENTS {
-                data_lines.push("");
-            } else {
-                data_lines_truncated = true;
+            if !push_preview_sse_data_line(&mut data_lines, &mut event_bytes, "") {
+                truncation_conflict = true;
+                break;
             }
         }
     }
@@ -6419,6 +6492,18 @@ fn summarize_response_body(content_type: &str, body: &[u8]) -> ResponseSummary {
         }
     };
 
+    // [R12-HTTP-M2] Once bounded preview extraction latches truncation/conflict (e.g. >16,384
+    // SSE/NDJSON/JSON-seq records or an SSE event exceeding policy's line/byte limits), summary
+    // model attribution is already disqualified; return immediately instead of re-parsing the
+    // entire body through `policy::extract_response_model_and_effort_with_options`.
+    if truncation_conflict {
+        return ResponseSummary {
+            model: None,
+            model_conflict: true,
+            text,
+        };
+    }
+
     // [R10-HTTP-H1 / M3 / R11-HTTP-M2 / M3] Derive `response_model` and `response_model_conflict`
     // strictly from the authoritative policy parser (including shared `ResponseBodyFraming::JsonSeq`
     // with recursive nested-array inspection) combined with the bounded summary truncation flag.
@@ -6431,7 +6516,7 @@ fn summarize_response_body(content_type: &str, body: &[u8]) -> ResponseSummary {
     };
     let policy_info =
         crate::policy::extract_response_model_and_effort_with_options(body, policy_framing, false);
-    let model_conflict = truncation_conflict || policy_info.model_conflict.is_some();
+    let model_conflict = policy_info.model_conflict.is_some();
     let model = if model_conflict || !all_valid {
         None
     } else {
@@ -11487,5 +11572,275 @@ mod tests {
             MAX_HEADER_BYTES,
             "R11-HTTP-L9: >2 KiB header must fit in initial MAX_HEADER_BYTES allocation without reallocating"
         );
+    }
+
+    #[tokio::test]
+    async fn test_r12_http_m1_m2_m3_l5_jwt_incomplete_sse_limits_ndjson_short_circuit_and_head_cap()
+    {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        let b64url = |raw: &[u8]| -> String {
+            let std_b64 = base64_encode_standard(raw);
+            std_b64
+                .into_iter()
+                .filter(|&b| b != b'=')
+                .map(|b| match b {
+                    b'+' => b'-',
+                    b'/' => b'_',
+                    other => other,
+                })
+                .map(char::from)
+                .collect()
+        };
+
+        // 1. [R12-HTTP-M1] JWT payload hitting serde_json recursion limit OR traversal depth limit
+        //    MUST set `incomplete_inspection` and propagate to the scanner's fail-closed path.
+        let hdr_b64 = b64url(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let sig_b64 = b64url(b"signature-bytes-0123456789");
+
+        // 1a. Recursion exhaustion inside payload hides top-level `email` from serde_json -> fail closed!
+        let mut deep_arr_payload = String::from(r#"{"email":"top.secret@example.com","pad":"#);
+        for _ in 0..140 {
+            deep_arr_payload.push('[');
+        }
+        deep_arr_payload.push('0');
+        for _ in 0..140 {
+            deep_arr_payload.push(']');
+        }
+        deep_arr_payload.push('}');
+        let rec_jwt = format!("Bearer {hdr_b64}.{}.{sig_b64}", b64url(deep_arr_payload.as_bytes()));
+        let rec_cands = extract_secret_candidates(rec_jwt.as_bytes());
+        assert!(
+            rec_cands.incomplete_inspection,
+            "R12-HTTP-M1: recursion-exhausted JWT payload must set incomplete_inspection"
+        );
+        let rec_leaks = scan_for_typed_secret_leaks(
+            &[("body", b"clean public output")],
+            &[TypedSecretSlice {
+                header_name: "Authorization",
+                value: rec_jwt.as_bytes(),
+            }],
+        );
+        assert!(
+            rec_leaks
+                .iter()
+                .any(|m| m.contains("incomplete JWT claim inspection (fail-closed)")),
+            "R12-HTTP-M1: recursion-exhausted JWT must fail closed in scanner, got {rec_leaks:?}"
+        );
+
+        // 1b. Unsecured 3-segment JWT (`hdr.payload.`) with deeply nested payload objects -> fail closed!
+        let unsec_hdr = b64url(br#"{"alg":"none","typ":"JWT"}"#);
+        let deep_depth5_payload =
+            br#"{"a":{"b":{"c":{"d":{"e":{"email":"depth5.hidden@example.com"}}}}}}"#;
+        let depth5_unsec_jwt = format!("{unsec_hdr}.{}.", b64url(deep_depth5_payload));
+        let depth5_cands = extract_secret_candidates(depth5_unsec_jwt.as_bytes());
+        assert!(
+            depth5_cands.incomplete_inspection,
+            "R12-HTTP-M1: JWT payload exceeding depth cap must set incomplete_inspection"
+        );
+        let depth5_leaks = scan_for_typed_secret_leaks(
+            &[("body", b"clean public output")],
+            &[TypedSecretSlice {
+                header_name: "Authorization",
+                value: depth5_unsec_jwt.as_bytes(),
+            }],
+        );
+        assert!(
+            depth5_leaks
+                .iter()
+                .any(|m| m.contains("incomplete JWT claim inspection (fail-closed)")),
+            "R12-HTTP-M1: depth-exceeded JWT must fail closed in scanner, got {depth5_leaks:?}"
+        );
+
+        // 1c. Claim at depth 4 (within traversal limit) + empty depth-5 object + opaque dotted token
+        //     must NOT false-positive as incomplete_inspection, while still catching actual leaks.
+        let depth4_ok_payload =
+            br#"{"a":{"b":{"c":{"d":{"email":"depth4.caught@example.com","empty":{}}}}}}"#;
+        let depth4_jwt = format!("Bearer {hdr_b64}.{}.{sig_b64}", b64url(depth4_ok_payload));
+        let depth4_cands = extract_secret_candidates(depth4_jwt.as_bytes());
+        assert!(
+            !depth4_cands.incomplete_inspection && !depth4_cands.budget_exceeded,
+            "R12-HTTP-M1: fully inspected depth-4 JWT must not false-positive"
+        );
+        assert!(
+            scan_for_typed_secret_leaks(
+                &[("body", b"clean public output")],
+                &[TypedSecretSlice {
+                    header_name: "Authorization",
+                    value: depth4_jwt.as_bytes(),
+                }],
+            )
+            .is_empty()
+        );
+        assert!(
+            !scan_for_typed_secret_leaks(
+                &[("body", b"leaked depth4.caught@example.com")],
+                &[TypedSecretSlice {
+                    header_name: "Authorization",
+                    value: depth4_jwt.as_bytes(),
+                }],
+            )
+            .is_empty()
+        );
+        let opaque_dotted = b"Bearer tokpart1.notvalidjsonpayload.tokpart3";
+        let opaque_cands = extract_secret_candidates(opaque_dotted);
+        assert!(!opaque_cands.incomplete_inspection);
+
+        // 2. [R12-HTTP-M2] `summarize_response_body` short-circuits immediately when NDJSON /
+        //    JsonSeq / SSE preview truncation is latched (returns model=None, model_conflict=true,
+        //    bounded preview without re-parsing trailing records through policy).
+        let mut huge_ndjson = String::with_capacity((MAX_SUMMARY_EVENTS + 4_000) * 4);
+        huge_ndjson
+            .push_str("{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\n");
+        huge_ndjson.push_str("{\"type\":\"response.output_text.delta\",\"delta\":\"first-ok\"}\n");
+        for _ in 2..MAX_SUMMARY_EVENTS {
+            huge_ndjson.push_str("{}\n");
+        }
+        // Record 16,385 triggers truncation_conflict; thousands of trailing records follow.
+        for _ in 0..4_000 {
+            huge_ndjson.push_str("{\"type\":\"response.output_text.delta\",\"delta\":\"tail\"}\n");
+        }
+        let nd_sum = summarize_response_body("application/x-ndjson", huge_ndjson.as_bytes());
+        assert_eq!(nd_sum.model, None);
+        assert!(
+            nd_sum.model_conflict,
+            "R12-HTTP-M2: truncated NDJSON must short-circuit with model_conflict=true"
+        );
+        assert_eq!(nd_sum.text, "first-ok");
+
+        // 3. [R12-HTTP-M3] `parse_sse_preview` enforces `policy::MAX_SSE_EVENT_DATA_LINES` (4,096)
+        //    and `policy::MAX_SSE_EVENT_BYTES` (16 MiB) BEFORE joining/parsing/displaying.
+        // 3a. Exactly MAX_SSE_EVENT_DATA_LINES (4,096) data lines -> accepted & displayed.
+        let mut exact_lines_sse =
+            String::with_capacity(crate::policy::MAX_SSE_EVENT_DATA_LINES * 8 + 128);
+        exact_lines_sse.push_str("data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"at-line-limit\"}}\n");
+        for _ in 1..crate::policy::MAX_SSE_EVENT_DATA_LINES {
+            exact_lines_sse.push_str("data:\n");
+        }
+        exact_lines_sse.push('\n');
+        let (exact_preview, exact_trunc) = parse_sse_preview(exact_lines_sse.as_bytes());
+        assert!(!exact_trunc, "R12-HTTP-M3: exactly 4,096 data lines must be accepted");
+        assert_eq!(exact_preview, "at-line-limit");
+
+        // 3b. MAX_SSE_EVENT_DATA_LINES + 1 (4,097) data lines -> rejected before join/parse/display.
+        let mut over_lines_sse =
+            String::with_capacity(crate::policy::MAX_SSE_EVENT_DATA_LINES * 8 + 256);
+        over_lines_sse.push_str(
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"prior-ok\"}}\n\n",
+        );
+        over_lines_sse.push_str("data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"must-not-appear\"}}\n");
+        for _ in 1..=crate::policy::MAX_SSE_EVENT_DATA_LINES {
+            over_lines_sse.push_str("data:\n");
+        }
+        over_lines_sse.push('\n');
+        let over_lines_sum =
+            summarize_response_body("text/event-stream", over_lines_sse.as_bytes());
+        assert_eq!(over_lines_sum.model, None);
+        assert!(over_lines_sum.model_conflict);
+        assert_eq!(
+            over_lines_sum.text, "prior-ok",
+            "R12-HTTP-M3: >4,096-line SSE event must never be joined/parsed/displayed"
+        );
+
+        // 3c. Single SSE event exceeding MAX_SSE_EVENT_BYTES (16 MiB) -> rejected before parse/display.
+        let prefix_evt =
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"before-big\"}}\n\n";
+        let big_head =
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"oversized-hidden\"},\"pad\":\"";
+        let big_tail = "\"}\n\n";
+        let pad_len = crate::policy::MAX_SSE_EVENT_BYTES + 64;
+        let mut over_bytes_sse =
+            Vec::with_capacity(prefix_evt.len() + big_head.len() + pad_len + big_tail.len());
+        over_bytes_sse.extend_from_slice(prefix_evt.as_bytes());
+        over_bytes_sse.extend_from_slice(big_head.as_bytes());
+        over_bytes_sse.resize(over_bytes_sse.len() + pad_len, b'a');
+        over_bytes_sse.extend_from_slice(big_tail.as_bytes());
+        let over_bytes_sum = summarize_response_body("text/event-stream", &over_bytes_sse);
+        assert_eq!(over_bytes_sum.model, None);
+        assert!(over_bytes_sum.model_conflict);
+        assert_eq!(
+            over_bytes_sum.text, "before-big",
+            "R12-HTTP-M3: >16 MiB SSE event must never be joined/parsed/displayed"
+        );
+
+        // 4. [R12-HTTP-L5] `read_http_head_with_timeout` rejects an unterminated head immediately
+        //    at `MAX_HEADER_BYTES` without waiting for idle timeout or reading an extra byte.
+        struct StallAtLimitReader {
+            data: Vec<u8>,
+            pos: usize,
+            stall_after_data: bool,
+        }
+        impl AsyncRead for StallAtLimitReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.pos < self.data.len() {
+                    let take = (self.data.len() - self.pos).min(buf.remaining());
+                    buf.put_slice(&self.data[self.pos..self.pos + take]);
+                    self.pos += take;
+                    Poll::Ready(Ok(()))
+                } else if self.stall_after_data {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok(()))
+                }
+            }
+        }
+
+        // 4a. Unterminated exact MAX_HEADER_BYTES followed by stall -> immediate Malformed (NOT IdleTimeout).
+        let mut stalled = StallAtLimitReader {
+            data: vec![b'A'; MAX_HEADER_BYTES],
+            pos: 0,
+            stall_after_data: true,
+        };
+        let err = read_http_head_with_timeout(&mut stalled, Some(Duration::from_secs(5)))
+            .await
+            .expect_err("unterminated exact MAX_HEADER_BYTES head must reject immediately");
+        assert!(
+            matches!(err, HttpRequestReadError::Malformed(_)),
+            "R12-HTTP-L5: expected immediate Malformed, got {err:?}"
+        );
+        assert_eq!(
+            stalled.pos, MAX_HEADER_BYTES,
+            "R12-HTTP-L5: reader must stop at exact MAX_HEADER_BYTES"
+        );
+
+        // 4b. Unterminated > MAX_HEADER_BYTES -> rejects at exact MAX_HEADER_BYTES without reading byte 16,385.
+        let mut extra = StallAtLimitReader {
+            data: vec![b'B'; MAX_HEADER_BYTES + 32],
+            pos: 0,
+            stall_after_data: false,
+        };
+        let err2 = read_http_head_with_timeout(&mut extra, None)
+            .await
+            .expect_err("unterminated >MAX_HEADER_BYTES head must fail");
+        assert!(matches!(err2, HttpRequestReadError::Malformed(_)));
+        assert_eq!(
+            extra.pos, MAX_HEADER_BYTES,
+            "R12-HTTP-L5: must not consume byte MAX_HEADER_BYTES + 1"
+        );
+
+        // 4c. Valid head of EXACTLY MAX_HEADER_BYTES ending with `\r\n\r\n` -> accepted!
+        let prefix = b"GET / HTTP/1.1\r\nHost: api.openai.com\r\nX-Pad: ";
+        let suffix = b"\r\n\r\n";
+        let mut exact_valid = Vec::with_capacity(MAX_HEADER_BYTES);
+        exact_valid.extend_from_slice(prefix);
+        exact_valid.resize(MAX_HEADER_BYTES - suffix.len(), b'x');
+        exact_valid.extend_from_slice(suffix);
+        assert_eq!(exact_valid.len(), MAX_HEADER_BYTES);
+        let mut exact_reader = StallAtLimitReader {
+            data: exact_valid.clone(),
+            pos: 0,
+            stall_after_data: true,
+        };
+        let ok_head = read_http_head_with_timeout(&mut exact_reader, Some(Duration::from_secs(5)))
+            .await
+            .expect("exact MAX_HEADER_BYTES terminated head must succeed")
+            .expect("Some head");
+        assert_eq!(ok_head.as_slice(), exact_valid.as_slice());
+        assert_eq!(exact_reader.pos, MAX_HEADER_BYTES);
     }
 }

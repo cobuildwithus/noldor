@@ -1039,47 +1039,98 @@ fn stage_minimal_agy_auth(
     Ok(())
 }
 
-/// Lexically normalizes `.` and `..` components without touching the filesystem.
-fn normalize_lexical_path(path: &Path) -> PathBuf {
+/// Strips redundant `.` (`Component::CurDir`) components without lexically collapsing `..`
+/// (`Component::ParentDir`), preserving filesystem traversal semantics (`[R12-SC-M5]`).
+fn strip_cur_dir_components(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
             Component::CurDir => {}
-            Component::ParentDir => {
-                let _ = out.pop();
-            }
-            Component::Normal(part) => out.push(part),
+            other => out.push(other.as_os_str()),
         }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
     }
     out
 }
 
-fn resolve_claude_profile_path_from(path: &Path, base_cwd: &Path) -> PathBuf {
+fn path_has_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// Canonicalizes `path` ONLY after verifying the OS kernel resolves `path` via `fs::metadata`
+/// (`stat(2)`), preventing Darwin `realpath(3)` from collapsing `<non-dir>/..` in userspace
+/// when kernel traversal returns `ENOTDIR` (`[R12-SC-M5]`).
+fn canonicalize_kernel_verified(path: &Path, require_dir: bool) -> Option<PathBuf> {
+    let meta = fs::metadata(path).ok()?;
+    if require_dir && !meta.is_dir() {
+        return None;
+    }
+    fs::canonicalize(path).ok()
+}
+
+fn resolve_claude_profile_path_from(path: &Path, base_cwd: &Path) -> Result<PathBuf> {
     if path.is_absolute() {
-        return path.to_path_buf();
+        if !path_has_parent_dir(path) {
+            return Ok(path.to_path_buf());
+        }
+        if let Some(canon) = canonicalize_kernel_verified(path, false) {
+            return Ok(canon);
+        }
+        if let (Some(parent), Some(std::path::Component::Normal(leaf))) =
+            (path.parent(), path.components().next_back())
+            && let Some(canon_parent) = canonicalize_kernel_verified(parent, true)
+        {
+            let candidate = canon_parent.join(leaf);
+            if fs::symlink_metadata(&candidate).is_err() {
+                return Ok(candidate);
+            }
+        }
+        bail!(
+            "cannot resolve Claude profile path containing '..' across non-existent or non-directory component: {}",
+            path.display()
+        );
     }
+
     let joined = base_cwd.join(path);
-    if let Ok(canon) = fs::canonicalize(&joined) {
-        return canon;
+    if let Some(canon) = canonicalize_kernel_verified(&joined, false) {
+        return Ok(canon);
     }
-    let normalized = normalize_lexical_path(&joined);
-    fs::canonicalize(&normalized).unwrap_or(normalized)
+    // If only the final normal component does not exist yet (e.g. `./profiles/existing/../fresh`),
+    // resolve its parent via the real filesystem so symlinks and missing/non-dir components obey
+    // OS semantics instead of unsafe lexical `..` collapse (`[R12-SC-M5]`).
+    if let (Some(parent), Some(std::path::Component::Normal(leaf))) =
+        (joined.parent(), joined.components().next_back())
+        && let Some(canon_parent) = canonicalize_kernel_verified(parent, true)
+    {
+        let candidate = canon_parent.join(leaf);
+        if fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    if path_has_parent_dir(&joined) {
+        bail!(
+            "cannot resolve relative Claude profile path containing '..' across non-existent or non-directory component: {}",
+            path.display()
+        );
+    }
+    Ok(strip_cur_dir_components(&joined))
 }
 
 fn resolve_claude_profile_path(path: &Path) -> Result<PathBuf> {
-    if path.is_absolute() {
+    if path.is_absolute() && !path_has_parent_dir(path) {
         return Ok(path.to_path_buf());
     }
     let cwd = std::env::current_dir().with_context(|| {
         format!(
-            "resolve current working directory for relative Claude profile path {}",
+            "resolve current working directory for Claude profile path {}",
             path.display()
         )
     })?;
-    Ok(resolve_claude_profile_path_from(path, &cwd))
+    resolve_claude_profile_path_from(path, &cwd)
 }
 
 /// Supported OAuth credential token field names inside Claude Code's `claudeAiOauth` object
@@ -2047,62 +2098,71 @@ fn best_effort_wipe_dir_files_iterative(root_dir: &Path) {
     }
 }
 
+/// Non-Unix cleanup helper (`[R12-SC-H5]`): unlinks a regular workspace file WITHOUT opening or
+/// overwriting its contents, because without verifying opened-handle link count (`nlink == 1`)
+/// via `O_NOFOLLOW` + `fstat`, an NTFS hard link could otherwise cause cleanup to zero-fill an
+/// externally linked file outside the workspace.
 #[cfg(any(test, not(unix)))]
-fn best_effort_wipe_file(path: &Path) {
+fn best_effort_unlink_only_non_unix(path: &Path) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
     if !meta.file_type().is_file() {
         return;
     }
-    // Never zero-fill hardlinks (`nlink > 1`) so an isolated sandbox can never overwrite host files.
-    #[cfg(unix)]
-    let safe_to_overwrite = meta.nlink() == 1
-        && meta.len() <= MAX_CREDENTIAL_FILE_BYTES as u64
-        && !is_sparse_regular_file_stat(meta.len(), meta.blocks());
-    #[cfg(not(unix))]
-    let safe_to_overwrite = meta.len() <= MAX_CREDENTIAL_FILE_BYTES as u64;
+    let _ = fs::remove_file(path);
+}
 
-    let len = meta.len();
-    if safe_to_overwrite && len > 0 {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true);
-        #[cfg(unix)]
-        {
-            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+#[cfg(any(test, not(unix)))]
+fn best_effort_wipe_file(path: &Path) {
+    #[cfg(unix)]
+    {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if !meta.file_type().is_file() {
+            return;
         }
-        if let Ok(mut file) = opts.open(path) {
-            let verified = match file.metadata() {
-                Ok(fmeta) => {
-                    #[cfg(unix)]
-                    {
+        // Never zero-fill hardlinks (`nlink > 1`) so an isolated sandbox can never overwrite host files.
+        let safe_to_overwrite = meta.nlink() == 1
+            && meta.len() <= MAX_CREDENTIAL_FILE_BYTES as u64
+            && !is_sparse_regular_file_stat(meta.len(), meta.blocks());
+
+        let len = meta.len();
+        if safe_to_overwrite && len > 0 {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true);
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+            if let Ok(mut file) = opts.open(path) {
+                let verified = match file.metadata() {
+                    Ok(fmeta) => {
                         fmeta.file_type().is_file()
                             && fmeta.dev() == meta.dev()
                             && fmeta.ino() == meta.ino()
                             && fmeta.nlink() == 1
                     }
-                    #[cfg(not(unix))]
-                    {
-                        fmeta.file_type().is_file()
+                    Err(_) => false,
+                };
+                if verified {
+                    let zeros = vec![0u8; (len.min(64 * 1024)) as usize];
+                    let mut remaining = len;
+                    while remaining > 0 {
+                        let n = (remaining.min(zeros.len() as u64)) as usize;
+                        if file.write_all(&zeros[..n]).is_err() {
+                            break;
+                        }
+                        remaining -= n as u64;
                     }
+                    let _ = file.sync_all();
                 }
-                Err(_) => false,
-            };
-            if verified {
-                let zeros = vec![0u8; (len.min(64 * 1024)) as usize];
-                let mut remaining = len;
-                while remaining > 0 {
-                    let n = (remaining.min(zeros.len() as u64)) as usize;
-                    if file.write_all(&zeros[..n]).is_err() {
-                        break;
-                    }
-                    remaining -= n as u64;
-                }
-                let _ = file.sync_all();
             }
         }
+        let _ = fs::remove_file(path);
     }
-    let _ = fs::remove_file(path);
+    #[cfg(not(unix))]
+    {
+        best_effort_unlink_only_non_unix(path);
+    }
 }
 
 fn env_var_non_empty(name: &str) -> bool {
@@ -5535,7 +5595,11 @@ pub fn collect_local_pii_hints(source_profile: Option<&Path>) -> Vec<String> {
     let mut codex_auth_paths = Vec::new();
     let mut gemini_paths = Vec::new();
     if let Some(dir) = source_profile {
-        claude_json_paths.push(dir.join(".claude.json"));
+        // [R12-SC-M5] Resolve Claude profile path identically to `prepare_claude_inner` so
+        // PII hints always inspect the exact same profile directory as credential staging/fallback.
+        if let Ok(resolved_claude_dir) = resolve_claude_profile_path(dir) {
+            claude_json_paths.push(resolved_claude_dir.join(".claude.json"));
+        }
         codex_auth_paths.push(dir.join("auth.json"));
         gemini_paths.push(dir.join("google_accounts.json"));
         gemini_paths.push(dir.join("oauth_creds.json"));
@@ -5543,7 +5607,9 @@ pub fn collect_local_pii_hints(source_profile: Option<&Path>) -> Vec<String> {
         gemini_paths.push(dir.join(".gemini").join("oauth_creds.json"));
     } else {
         if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
-            claude_json_paths.push(PathBuf::from(dir).join(".claude.json"));
+            if let Ok(resolved_claude_dir) = resolve_claude_profile_path(&PathBuf::from(dir)) {
+                claude_json_paths.push(resolved_claude_dir.join(".claude.json"));
+            }
         }
         if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
             let h = PathBuf::from(home);
@@ -6267,18 +6333,28 @@ pub fn build_agy_command_with_run_options(
     if !options.allow_unsafe_extra_args {
         validate_extra_args("agy", extra_args)?;
     }
-    // [R11-SC-L13] Pass AGY's independent `--effort=<level>` flag whenever `reasoning_effort`
-    // is requested and `model` is left at default, without duplicating `--effort` when `model`
-    // already carries or receives the effort suffix.
+    if let Some(m) = model {
+        validate_cli_model_arg(m)
+            .context("invalid CLI model argument passed to build_agy_command")?;
+    }
+    // [R11-SC-L13 / R12-SC-L4] Pass AGY's independent `--effort=<level>` flag whenever
+    // `reasoning_effort` is requested and `model` is left at default. When `model` is also
+    // provided, suffix it if it has no effort tier; if it already carries an effort tier suffix,
+    // reject any conflicting `reasoning_effort` instead of silently ignoring it, and omit
+    // duplicate `--effort` when both agree.
     let (effective_model, effort_flag): (Option<String>, Option<crate::policy::ReasoningEffort>) =
         match (model, options.reasoning_effort) {
-            (Some(m), Some(effort)) => {
-                if crate::policy::canonicalize_model_id(m).1.is_none() {
-                    (Some(format!("{m}-{}", effort.as_str())), None)
-                } else {
-                    (Some(m.to_string()), None)
+            (Some(m), Some(req_effort)) => match crate::policy::canonicalize_model_id(m).1 {
+                None => (Some(format!("{m}-{}", req_effort.as_str())), None),
+                Some(model_effort) if model_effort == req_effort => (Some(m.to_string()), None),
+                Some(model_effort) => {
+                    bail!(
+                        "conflicting AGY reasoning effort: model {m:?} specifies {:?} while reasoning_effort requests {:?}",
+                        model_effort.as_str(),
+                        req_effort.as_str()
+                    );
                 }
-            }
+            },
             (Some(m), None) => (Some(m.to_string()), None),
             (None, Some(effort)) => (None, Some(effort)),
             (None, None) => (None, None),
@@ -6321,10 +6397,45 @@ pub fn build_agy_command_with_run_options(
     Ok(cmd)
 }
 
-fn find_executable_in_path(name: &str) -> Option<PathBuf> {
-    let path_os = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_os) {
-        let candidate = dir.join(name);
+/// Locates executable `name` across `path_os`, resolving any relative `PATH` directory entries
+/// (including `.`, `./bin`, `../bin`, or POSIX empty `""`) against `base_cwd` (or
+/// `std::env::current_dir()`) so the returned path is always absolute and safe to install as a
+/// symlink target inside `<sandbox>/bin` (`[R12-SC-L2]`).
+#[cfg(any(unix, test))]
+fn find_executable_in_path_from(
+    name: &str,
+    path_os: &std::ffi::OsStr,
+    base_cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut cached_cwd: Option<PathBuf> = base_cwd.map(Path::to_path_buf);
+    for dir in std::env::split_paths(path_os) {
+        let effective_dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir.as_path()
+        };
+        let abs_dir = if effective_dir.is_absolute() {
+            effective_dir.to_path_buf()
+        } else {
+            let cwd = match cached_cwd.as_ref() {
+                Some(cwd) => cwd,
+                None => {
+                    let cur = std::env::current_dir().ok()?;
+                    cached_cwd.insert(cur)
+                }
+            };
+            let joined = cwd.join(effective_dir);
+            if !fs::metadata(&joined).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            // Canonicalize the verified directory (not the executable symlink itself) so relative
+            // segments resolve against caller cwd while preserving shim/multi-call basenames.
+            fs::canonicalize(&joined).unwrap_or(joined)
+        };
+        if !abs_dir.is_absolute() {
+            continue;
+        }
+        let candidate = abs_dir.join(name);
         if let Ok(meta) = fs::metadata(&candidate) {
             if meta.is_file() {
                 #[cfg(unix)]
@@ -6341,6 +6452,33 @@ fn find_executable_in_path(name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(any(unix, test))]
+fn find_executable_in_path(name: &str) -> Option<PathBuf> {
+    let path_os = std::env::var_os("PATH")?;
+    find_executable_in_path_from(name, &path_os, None)
+}
+
+#[cfg(unix)]
+fn install_sandbox_bin_symlinks_from(
+    bin_dir: &Path,
+    tool_binary: &str,
+    path_os: Option<&std::ffi::OsStr>,
+    base_cwd: Option<&Path>,
+) {
+    for helper in [tool_binary, "node", "env", "security", "sh"] {
+        let found = match path_os {
+            Some(p) => find_executable_in_path_from(helper, p, base_cwd),
+            None => find_executable_in_path(helper),
+        };
+        if let Some(target) = found.filter(|p| p.is_absolute()) {
+            let link = bin_dir.join(helper);
+            if fs::symlink_metadata(&link).is_err() {
+                let _ = std::os::unix::fs::symlink(&target, &link);
+            }
+        }
+    }
 }
 
 fn configure_allowlisted_sandbox_env(
@@ -6366,17 +6504,11 @@ fn configure_allowlisted_sandbox_env(
     ensure_private_dir_if_missing(&fake_home);
 
     // Resolve `tool_binary` and essential helpers from parent PATH BEFORE clearing env,
-    // symlinking them into `<root>/bin` so child `PATH` never contains `/Users/<username>`.
+    // symlinking them into `<root>/bin` with absolute targets so child `PATH` never contains
+    // `/Users/<username>` and relative `PATH` entries never produce dangling links (`[R12-SC-L2]`).
     #[cfg(unix)]
     {
-        for helper in [tool_binary, "node", "env", "security", "sh"] {
-            if let Some(target) = find_executable_in_path(helper) {
-                let link = bin_dir.join(helper);
-                if !link.exists() {
-                    let _ = std::os::unix::fs::symlink(&target, &link);
-                }
-            }
-        }
+        install_sandbox_bin_symlinks_from(&bin_dir, tool_binary, None, None);
     }
 
     let preserved_home = if preserve_real_home {
@@ -10370,9 +10502,103 @@ pub fn detect_embedded_secrets(text: &str) -> Vec<&'static str> {
     hits
 }
 
+/// Returns `true` for non-ASCII Unicode enclosing or sentence-level prose delimiters
+/// (typographic quotes, guillemets, CJK/fullwidth brackets/commas/periods/semicolons/colons,
+/// dashes, ellipses) so free-text email scanning (e.g. `“alice@example.com”`,
+/// `联系：alice@example.com。`) does not swallow surrounding prose punctuation into the email
+/// span (`[R10-SC-M6 / R12-SC-M4]`).
+fn is_non_ascii_email_prose_delimiter(c: char) -> bool {
+    matches!(
+        c,
+        // Typographic quotes & guillemets
+        '\u{00AB}' // «
+            | '\u{00BB}' // »
+            | '\u{2018}'..='\u{201F}' // ‘ ’ ‚ ‛ “ ” „ ‟
+            | '\u{2039}'..='\u{203A}' // ‹ ›
+            | '\u{2E42}' // ⹂
+            | '\u{301D}'..='\u{301F}' // 〝 〞 〟
+            // Non-ASCII sentence/clause punctuation & dashes
+            | '\u{00A1}' // ¡
+            | '\u{00BF}' // ¿
+            | '\u{037E}' // ;
+            | '\u{0387}' // ·
+            | '\u{0589}' // ։
+            | '\u{060C}' // ،
+            | '\u{061B}' // ؛
+            | '\u{061F}' // ؟
+            | '\u{06D4}' // ۔
+            | '\u{0964}'..='\u{0965}' // । ॥
+            | '\u{2013}'..='\u{2015}' // – — ―
+            | '\u{2022}' // •
+            | '\u{2026}' // …
+            | '\u{2045}'..='\u{2046}' // ⁅ ⁆
+            | '\u{27E6}'..='\u{27EF}' // ⟦..⟯
+            | '\u{2983}'..='\u{2998}' // ⦃..⦘
+            | '\u{2E22}'..='\u{2E29}' // editorial half/double brackets
+            // CJK Symbols & Punctuation (commas, full stop, brackets)
+            | '\u{3001}'..='\u{3002}' // 、 。
+            | '\u{3008}'..='\u{3011}' // 〈 〉 《 》 「 」 『 』 【 】
+            | '\u{3014}'..='\u{301B}' // 〔 〕 〖 〗 〘 〙 〚 〛
+            // CJK Vertical / Small Form punctuation & brackets
+            | '\u{FE10}'..='\u{FE19}'
+            | '\u{FE35}'..='\u{FE44}'
+            | '\u{FE47}'..='\u{FE48}'
+            | '\u{FE50}'..='\u{FE5E}'
+            // Fullwidth & halfwidth punctuation/brackets/delimiters
+            | '\u{FF01}' // ！
+            | '\u{FF02}' // ＂
+            | '\u{FF07}' // ＇
+            | '\u{FF08}'..='\u{FF09}' // （ ）
+            | '\u{FF0C}' // ，
+            | '\u{FF0E}' // ．
+            | '\u{FF1A}'..='\u{FF1B}' // ： ；
+            | '\u{FF1C}' // ＜
+            | '\u{FF1E}'..='\u{FF20}' // ＞ ？ ＠
+            | '\u{FF3B}'..='\u{FF3D}' // ［ ＼ ］
+            | '\u{FF5B}' // ｛
+            | '\u{FF5D}' // ｝
+            | '\u{FF5F}'..='\u{FF64}' // ｟ ｠ ｡ ｢ ｣ ､
+    )
+}
+
+/// Returns `true` for invisible Unicode format (`Cf`) characters (excluding `U+200C` ZWNJ and
+/// `U+200D` ZWJ, which occur legitimately inside Indic/Arabic scripts and emoji ZWJ sequences)
+/// and permanent Unicode noncharacters (`[R12-SC-M4]`).
+fn is_non_ascii_format_or_noncharacter(c: char) -> bool {
+    let cp = c as u32;
+    if (0xFDD0..=0xFDEF).contains(&cp) || (cp & 0xFFFF) >= 0xFFFE {
+        return true;
+    }
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
 /// RFC 5321 §4.1.2 / RFC 5322 §3.2.3 `atext` plus RFC 6531 §3.3 `UTF8-non-ascii`
-/// (accepting non-ASCII Unicode letters, digits, and combining marks while excluding Unicode
-/// control characters, whitespace, and BOM, `[R9-SC-M2]`).
+/// (accepting non-ASCII Unicode letters, digits, combining marks, emoji, and symbols while
+/// excluding Unicode whitespace, control/format/noncharacter code points, and enclosing/sentence
+/// prose punctuation, `[R9-SC-M2 / R12-SC-M4]`).
 fn is_email_atext_char(c: char) -> bool {
     if c.is_ascii() {
         c.is_ascii_alphanumeric()
@@ -10382,7 +10608,10 @@ fn is_email_atext_char(c: char) -> bool {
                     | '=' | '?' | '^' | '_' | '`' | '{' | '|' | '}' | '~'
             )
     } else {
-        is_idna_non_ascii_label_char(c)
+        !c.is_whitespace()
+            && !c.is_control()
+            && !is_non_ascii_format_or_noncharacter(c)
+            && !is_non_ascii_email_prose_delimiter(c)
     }
 }
 
@@ -10700,14 +10929,42 @@ fn scan_quoted_email_local_start(text: &str, at_idx: usize) -> Option<usize> {
     None
 }
 
+/// RFC 5321 §4.1.3 `IPv4-address-literal = Snum 3("." Snum)` where `Snum = 1*3DIGIT`
+/// representing a decimal integer in `0..=255` (allowing zero-padded 1-to-3 ASCII-digit
+/// decimal octets such as `127.000.000.001` and `010.000.000.001`, while rejecting 4+ digit
+/// octets like `0001.2.3.4`, out-of-range values like `256.0.0.1`, non-ASCII digits, or
+/// wrong octet counts, `[R12-SC-M4]`).
+fn is_valid_rfc5321_ipv4_literal(inner: &str) -> bool {
+    let mut count = 0usize;
+    for part in inner.split('.') {
+        count += 1;
+        if count > 4 {
+            return false;
+        }
+        let bytes = part.as_bytes();
+        if !(1..=3).contains(&bytes.len()) || !bytes.iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        let mut val: u16 = 0;
+        for &b in bytes {
+            val = val * 10 + u16::from(b - b'0');
+        }
+        if val > 255 {
+            return false;
+        }
+    }
+    count == 4
+}
+
 /// RFC 5321 §4.1.3 / §4.5.3.1.2 bounded bracketed mailbox address literal scanner:
-/// accepts `[a.b.c.d]` (strict `Ipv4Addr`) and `[IPv6:<addr>]` (ASCII case-insensitive `ipv6:`
-/// prefix + strict `Ipv6Addr`) up to the 255-octet domain-literal wire limit (`[R11-SC-M8]`).
+/// accepts `[a.b.c.d]` (RFC 5321 decimal octets `1*3DIGIT` in `0..=255`) and `[IPv6:<addr>]`
+/// (ASCII case-insensitive `ipv6:` prefix + strict `Ipv6Addr`) up to the 255-octet
+/// domain-literal wire limit (`[R11-SC-M8 / R12-SC-M4]`).
 fn is_valid_email_address_literal_inner(inner: &str) -> bool {
     if inner.len() >= 5 && inner.as_bytes()[..5].eq_ignore_ascii_case(b"ipv6:") {
         std::net::Ipv6Addr::from_str(&inner[5..]).is_ok()
     } else {
-        std::net::Ipv4Addr::from_str(inner).is_ok()
+        is_valid_rfc5321_ipv4_literal(inner)
     }
 }
 
@@ -16798,9 +17055,12 @@ mod tests {
 
     #[test]
     fn test_r11_m8_bracketed_ipv4_and_ipv6_mailbox_address_literals() {
-        // Valid RFC 5321 §4.1.3 bracketed IPv4 and IPv6 address literals MUST be detected and redacted.
+        // Valid RFC 5321 §4.1.3 bracketed IPv4 (including zero-padded 1..=3 digit decimal octets,
+        // `[R12-SC-M4]`) and IPv6 address literals MUST be detected and redacted.
         for valid in [
             "user@[127.0.0.1]",
+            "user@[01.2.3.4]",
+            "user@[127.000.000.001]",
             "alice.smith@[192.0.2.1]",
             "\"quoted user\"@[127.0.0.1]",
             "user@[IPv6:2001:db8::1]",
@@ -16875,7 +17135,9 @@ mod tests {
         for invalid in [
             "user@[foo]",
             "user@[999.999.999.999]",
-            "user@[01.2.3.4]",
+            "user@[256.0.0.1]",
+            "user@[0001.2.3.4]",
+            "user@[1.2.3]",
             "user@[]",
             "user@[127.0.0.1",
             "user@[2001:db8::1]",
@@ -17103,28 +17365,34 @@ mod tests {
 
     #[test]
     fn test_r11_l11_relative_claude_profile_resolved_against_caller_cwd() {
-        // 1. Direct helper tests (existing dir canonicalized, non-existing dir normalized,
-        //    absolute path preserved verbatim).
+        // 1. Direct helper tests (existing dir canonicalized, non-existing leaf resolved via
+        //    existing OS parent without lexical `..` collapse, absolute path preserved verbatim).
         let base_dir = make_mock_dir("r11-l11-cwd");
         let sub_dir = base_dir.join("profiles").join("work");
+        let dummy_dir = base_dir.join("profiles").join("dummy");
         fs::create_dir_all(&sub_dir).unwrap();
+        fs::create_dir_all(&dummy_dir).unwrap();
 
         let resolved_existing =
-            resolve_claude_profile_path_from(Path::new("./profiles/dummy/../work"), &base_dir);
+            resolve_claude_profile_path_from(Path::new("./profiles/dummy/../work"), &base_dir)
+                .expect("existing dir traversal should resolve");
         assert!(resolved_existing.is_absolute());
         assert_eq!(resolved_existing, fs::canonicalize(&sub_dir).unwrap());
 
         let resolved_missing =
-            resolve_claude_profile_path_from(Path::new("./profiles/dummy/../fresh"), &base_dir);
+            resolve_claude_profile_path_from(Path::new("./profiles/dummy/../fresh"), &base_dir)
+                .expect("missing leaf under existing parent should resolve");
         assert!(resolved_missing.is_absolute());
         assert_eq!(
             resolved_missing,
-            normalize_lexical_path(&base_dir.join("profiles").join("fresh"))
+            fs::canonicalize(base_dir.join("profiles"))
+                .unwrap()
+                .join("fresh")
         );
 
         let abs_input = PathBuf::from("/var/folders/aa/bb/claude-profile");
         assert_eq!(
-            resolve_claude_profile_path_from(&abs_input, &base_dir),
+            resolve_claude_profile_path_from(&abs_input, &base_dir).unwrap(),
             abs_input
         );
 
@@ -17265,7 +17533,8 @@ mod tests {
             ]
         );
 
-        // 4. `model` already carries an effort tier suffix -> preserves model and emits NO duplicate `--effort`.
+        // 4. `model` already carries a matching effort tier suffix -> preserves model and emits NO
+        //    duplicate `--effort`; a conflicting effort tier is rejected (`[R12-SC-L4]`).
         let cmd_suffixed = build_agy_command_with_run_options(
             &agy_ws,
             proxy_url,
@@ -17275,11 +17544,11 @@ mod tests {
             &[],
             CommandRunOptions {
                 allow_tools: false,
-                reasoning_effort: Some(crate::policy::ReasoningEffort::High),
+                reasoning_effort: Some(crate::policy::ReasoningEffort::XHigh),
                 allow_unsafe_extra_args: false,
             },
         )
-        .expect("build_agy_command already-suffixed model + effort");
+        .expect("build_agy_command already-suffixed model + matching effort");
         let args_suffixed: Vec<String> = cmd_suffixed
             .as_std()
             .get_args()
@@ -17293,6 +17562,531 @@ mod tests {
                 "--model=gemini-3.1-pro-xhigh".to_string(),
                 "-p=hello".to_string(),
             ]
+        );
+        let conflict_err = build_agy_command_with_run_options(
+            &agy_ws,
+            proxy_url,
+            &ca_bundle,
+            Some("gemini-3.1-pro-xhigh"),
+            Some("hello"),
+            &[],
+            CommandRunOptions {
+                allow_tools: false,
+                reasoning_effort: Some(crate::policy::ReasoningEffort::High),
+                allow_unsafe_extra_args: false,
+            },
+        )
+        .expect_err("conflicting model effort suffix and reasoning_effort MUST fail");
+        assert!(
+            conflict_err.to_string().contains("conflicting AGY reasoning effort"),
+            "unexpected conflict error: {conflict_err}"
+        );
+    }
+
+    #[test]
+    fn test_r12_h5_non_unix_unlink_only_preserves_hardlink_target() {
+        let dir = make_mock_dir("r12-h5-non-unix-unlink");
+        let external_file = dir.join("external_host_file.txt");
+        let hard_link = dir.join("workspace_hardlink.txt");
+        let standalone_file = dir.join("workspace_regular.txt");
+
+        fs::write(&external_file, b"EXTERNAL_HOST_CONTENTS_MUST_SURVIVE").unwrap();
+        fs::hard_link(&external_file, &hard_link).unwrap();
+        fs::write(&standalone_file, b"TEMP_FILE").unwrap();
+
+        // Non-Unix cleanup path MUST only unlink the workspace entry without ever opening or
+        // zero-filling its contents, leaving externally hard-linked files completely untouched.
+        best_effort_unlink_only_non_unix(&hard_link);
+        assert!(
+            fs::symlink_metadata(&hard_link).is_err(),
+            "hard link entry inside workspace must be unlinked"
+        );
+        assert_eq!(
+            fs::read(&external_file).unwrap(),
+            b"EXTERNAL_HOST_CONTENTS_MUST_SURVIVE",
+            "externally hard-linked file must NEVER be overwritten or zero-filled"
+        );
+
+        // Standalone regular file is cleanly unlinked.
+        best_effort_unlink_only_non_unix(&standalone_file);
+        assert!(fs::symlink_metadata(&standalone_file).is_err());
+
+        // Symlink targets must never be modified or followed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym = dir.join("workspace_symlink.txt");
+            symlink(&external_file, &sym).unwrap();
+            best_effort_unlink_only_non_unix(&sym);
+            assert_eq!(
+                fs::read(&external_file).unwrap(),
+                b"EXTERNAL_HOST_CONTENTS_MUST_SURVIVE"
+            );
+            assert!(
+                fs::symlink_metadata(&sym).is_ok(),
+                "non-regular symlink entry must be skipped by file-only unlink helper"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r12_m4_rfc5321_ipv4_octets_and_rfc6531_smtputf8_local_parts() {
+        // 1. RFC 5321 §4.1.3 decimal IPv4 address literals (1..=3 ASCII digits in 0..=255,
+        //    including zero-padded decimal octets).
+        for valid_ipv4 in [
+            "user@[127.000.000.001]",
+            "user@[010.000.000.001]",
+            "user@[01.2.3.4]",
+            "user@[000.000.000.000]",
+            "user@[255.255.255.255]",
+            "user@[001.002.003.004]",
+            "alice😀@[127.000.000.001]",
+        ] {
+            assert!(
+                contains_email_address(valid_ipv4),
+                "RFC 5321 IPv4 literal {valid_ipv4:?} MUST be detected"
+            );
+            let (red, changed) = redact_emails(valid_ipv4);
+            assert_eq!(
+                (changed, red.as_str()),
+                (true, "[redacted-email]"),
+                "RFC 5321 IPv4 literal {valid_ipv4:?} MUST redact cleanly"
+            );
+        }
+
+        for invalid_ipv4 in [
+            "user@[256.0.0.1]",
+            "user@[127.000.000.256]",
+            "user@[1.2.3]",
+            "user@[1.2.3.4.5]",
+            "user@[0001.2.3.4]",
+            "user@[127..0.1]",
+            "user@[.1.2.3]",
+            "user@[1.2.3.]",
+            "user@[+1.2.3.4]",
+            "user@[\u{0661}27.0.0.1]",
+        ] {
+            assert!(
+                !contains_email_address(invalid_ipv4),
+                "invalid IPv4 literal {invalid_ipv4:?} MUST NOT match"
+            );
+        }
+
+        // 2. RFC 6531 §3.3 SMTPUTF8 local-parts containing/ending in emoji & Unicode symbols.
+        for valid_utf8_email in [
+            "alice😀@example.com",
+            "bob🚀@example.com",
+            "😀@example.com",
+            "alice❤️@example.com",
+            "alice👍🏽@example.com",
+            "alice👩\u{200D}💻@example.com",
+            "user★@example.com",
+            "user€@example.com",
+            "user✓@example.com",
+        ] {
+            assert!(
+                contains_email_address(valid_utf8_email),
+                "RFC 6531 SMTPUTF8 email {valid_utf8_email:?} MUST be detected"
+            );
+            let (red, changed) = redact_emails(valid_utf8_email);
+            assert_eq!(
+                (changed, red.as_str()),
+                (true, "[redacted-email]"),
+                "RFC 6531 SMTPUTF8 email {valid_utf8_email:?} MUST redact cleanly"
+            );
+        }
+
+        // Percent-encoded UTF-8 emoji local-part must also be caught.
+        assert!(contains_email_address_or_percent_decoded(
+            "alice%F0%9F%98%80@example.com"
+        ));
+
+        // 64-octet UTF-8 wire limit still enforced for 4-byte emoji local-parts.
+        let emoji_exact_64 = format!("{}@example.com", "😀".repeat(16)); // 16 * 4 = 64 octets
+        assert!(contains_email_address(&emoji_exact_64));
+        let emoji_over_64 = format!("{}@example.com", "😀".repeat(17)); // 17 * 4 = 68 octets
+        assert!(!contains_email_address(&emoji_over_64));
+
+        // 3. Enclosing & sentence prose punctuation, non-ASCII whitespace, and BOM MUST NOT be
+        //    swallowed into the redacted span (and MUST NOT act as a standalone local-part).
+        for (input, expected) in [
+            ("“alice@example.com”", "“[redacted-email]”"),
+            ("‘alice@example.com’", "‘[redacted-email]’"),
+            ("«alice@example.com»", "«[redacted-email]»"),
+            ("联系：alice@example.com。", "联系：[redacted-email]。"),
+            ("邮箱（alice@example.com）", "邮箱（[redacted-email]）"),
+            ("「alice@example.com」", "「[redacted-email]」"),
+            ("\u{00A0}alice@example.com", "\u{00A0}[redacted-email]"),
+            ("\u{FEFF}alice@example.com", "\u{FEFF}[redacted-email]"),
+            ("Reach alice😀@example.com today!", "Reach [redacted-email] today!"),
+        ] {
+            let (red, changed) = redact_emails(input);
+            assert!(changed, "expected redaction for {input:?}");
+            assert_eq!(red, expected, "unexpected redaction for {input:?}");
+        }
+
+        for non_email in [
+            "“@example.com”",
+            "«@example.com»",
+            "联系：@example.com",
+            "\u{FEFF}@example.com",
+            "\u{00A0}@example.com",
+        ] {
+            assert!(
+                !contains_email_address(non_email),
+                "delimiter-only string {non_email:?} MUST NOT match as email"
+            );
+        }
+
+        // 4. End-to-end PiiGuard Block & Scrub enforcement.
+        let guard_block = PiiGuard::new(PiiMode::Block);
+        let guard_scrub = PiiGuard::new(PiiMode::Scrub);
+        for addr in ["user@[127.000.000.001]", "alice😀@example.com"] {
+            assert!(
+                guard_block
+                    .audit_request_head(
+                        "POST /v1/messages HTTP/1.1",
+                        &[("X-Contact".to_string(), addr.to_string())],
+                    )
+                    .is_err(),
+                "Block mode must reject {addr:?} in headers"
+            );
+            let body = serde_json::to_vec(&serde_json::json!({
+                "model": "claude-opus-4-6",
+                "metadata": { "user_id": format!("acct {addr}") },
+                "messages": [{
+                    "role": "user",
+                    "content": format!("<system-reminder>Contact {addr}</system-reminder>\nhello")
+                }]
+            }))
+            .unwrap();
+            assert!(guard_block.sanitize_request_body(&body, None).is_err());
+            let (scrubbed, _, report) = guard_scrub
+                .sanitize_request_body(&body, None)
+                .expect("Scrub mode must redact cleanly");
+            assert!(report.remaining_warnings.is_empty());
+            assert!(!String::from_utf8(scrubbed).unwrap().contains(addr));
+        }
+    }
+
+    #[test]
+    fn test_r12_m5_claude_profile_no_lexical_parent_collapse_and_pii_parity() {
+        let base_dir = make_mock_dir("r12-m5-claude-profile");
+        let profiles_dir = base_dir.join("profiles");
+        let real_profile = profiles_dir.join("real-profile");
+        let existing_sibling = profiles_dir.join("existing-sibling");
+        fs::create_dir_all(&real_profile).unwrap();
+        fs::create_dir_all(&existing_sibling).unwrap();
+
+        let not_a_dir = profiles_dir.join("not-a-dir");
+        fs::write(&not_a_dir, b"regular file, not a directory").unwrap();
+
+        let real_email = "real.profile.r12m5@example.com";
+        fs::write(
+            real_profile.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"r12-m5-oauth-access-token"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            real_profile.join(".claude.json"),
+            format!(r#"{{"oauthAccount":{{"emailAddress":"{real_email}"}}}}"#),
+        )
+        .unwrap();
+
+        // 1. Traversing `..` across a missing or non-directory component MUST fail closed
+        //    instead of lexically collapsing to `real-profile`.
+        assert!(
+            resolve_claude_profile_path_from(Path::new("./profiles/missing/../real-profile"), &base_dir)
+                .is_err(),
+            "missing/../real-profile must NOT lexically collapse to real-profile"
+        );
+        assert!(
+            resolve_claude_profile_path_from(
+                Path::new("./profiles/not-a-dir/../real-profile"),
+                &base_dir
+            )
+            .is_err(),
+            "not-a-dir/../real-profile must NOT lexically collapse to real-profile"
+        );
+
+        let broken_abs_missing = base_dir
+            .join("profiles")
+            .join("missing")
+            .join("..")
+            .join("real-profile");
+        let broken_abs_nondir = base_dir
+            .join("profiles")
+            .join("not-a-dir")
+            .join("..")
+            .join("real-profile");
+        for broken in [&broken_abs_missing, &broken_abs_nondir] {
+            assert!(
+                CleanWorkspace::prepare_claude_inner(Some(broken), true).is_err(),
+                "prepare_claude_inner must reject broken '..' path {}",
+                broken.display()
+            );
+            let hints = collect_local_pii_hints(Some(broken));
+            assert!(
+                !hints.iter().any(|h| h == real_email),
+                "collect_local_pii_hints must not read redirected profile for {}: {hints:?}",
+                broken.display()
+            );
+        }
+
+        // 2. Valid traversal through an existing directory resolves identically for BOTH
+        //    credential staging and PII hint collection.
+        let valid_abs_via_sibling = base_dir
+            .join("profiles")
+            .join("existing-sibling")
+            .join("..")
+            .join("real-profile");
+        let resolved_valid = resolve_claude_profile_path_from(
+            Path::new("./profiles/existing-sibling/../real-profile"),
+            &base_dir,
+        )
+        .expect("valid traversal through existing dir must succeed");
+        assert_eq!(resolved_valid, fs::canonicalize(&real_profile).unwrap());
+
+        let ws = CleanWorkspace::prepare_claude_inner(Some(&valid_abs_via_sibling), true)
+            .expect("prepare_claude_inner with valid '..' traversal");
+        assert!(ws.is_claude_isolated());
+        let staged = fs::read_to_string(ws.claude_home().unwrap().join(".credentials.json"))
+            .expect("staged credentials");
+        assert!(staged.contains("r12-m5-oauth-access-token"));
+        let valid_hints = collect_local_pii_hints(Some(&valid_abs_via_sibling));
+        assert!(
+            valid_hints.iter().any(|h| h == real_email),
+            "collect_local_pii_hints must match resolved profile: {valid_hints:?}"
+        );
+        drop(ws);
+
+        // 3. Symlink traversal before `..` obeys real OS filesystem semantics, not lexical pop.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let other_root = base_dir.join("other-root");
+            let other_sub = other_root.join("sub");
+            let other_profile = other_root.join("real-profile");
+            fs::create_dir_all(&other_sub).unwrap();
+            fs::create_dir_all(&other_profile).unwrap();
+            let other_email = "other.symlink.r12m5@example.com";
+            fs::write(
+                other_profile.join(".claude.json"),
+                format!(r#"{{"oauthAccount":{{"emailAddress":"{other_email}"}}}}"#),
+            )
+            .unwrap();
+            let link_path = profiles_dir.join("link-to-other");
+            symlink(&other_sub, &link_path).unwrap();
+
+            let resolved_via_link = resolve_claude_profile_path_from(
+                Path::new("./profiles/link-to-other/../real-profile"),
+                &base_dir,
+            )
+            .expect("symlink traversal should resolve via OS semantics");
+            assert_eq!(resolved_via_link, fs::canonicalize(&other_profile).unwrap());
+            assert_ne!(resolved_via_link, fs::canonicalize(&real_profile).unwrap());
+
+            let symlink_abs = base_dir
+                .join("profiles")
+                .join("link-to-other")
+                .join("..")
+                .join("real-profile");
+            let sym_hints = collect_local_pii_hints(Some(&symlink_abs));
+            assert!(sym_hints.iter().any(|h| h == other_email));
+            assert!(!sym_hints.iter().any(|h| h == real_email));
+        }
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_r12_l2_relative_path_entries_produce_absolute_sandbox_symlinks() {
+        let base_dir = make_mock_dir("r12-l2-rel-path");
+        let rel_bin = base_dir.join("rel-bin");
+        let sub_dir = base_dir.join("sub");
+        let sibling_bin = base_dir.join("sibling-bin");
+        fs::create_dir_all(&rel_bin).unwrap();
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::create_dir_all(&sibling_bin).unwrap();
+
+        let tool_a = rel_bin.join("r12-rel-tool");
+        let tool_b = sibling_bin.join("r12-sib-tool");
+        let tool_c = base_dir.join("r12-cwd-tool");
+        fs::write(&tool_a, b"#!/bin/sh\necho rel-tool\n").unwrap();
+        fs::write(&tool_b, b"#!/bin/sh\necho sib-tool\n").unwrap();
+        fs::write(&tool_c, b"#!/bin/sh\necho cwd-tool\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            for p in [&tool_a, &tool_b, &tool_c] {
+                fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        // 1. Direct `find_executable_in_path_from` checks across relative PATH entry forms:
+        //    `./rel-bin`, `sub/../sibling-bin`, and empty `""` (POSIX cwd `.`).
+        let path_rel = std::ffi::OsStr::new("./rel-bin");
+        let found_a = find_executable_in_path_from("r12-rel-tool", path_rel, Some(&base_dir))
+            .expect("should locate executable in ./rel-bin");
+        assert!(
+            found_a.is_absolute(),
+            "resolved executable path MUST be absolute, got {}",
+            found_a.display()
+        );
+        assert_eq!(found_a, fs::canonicalize(&rel_bin).unwrap().join("r12-rel-tool"));
+
+        let path_parent = std::ffi::OsStr::new("sub/../sibling-bin");
+        let found_b = find_executable_in_path_from("r12-sib-tool", path_parent, Some(&base_dir))
+            .expect("should locate executable in sub/../sibling-bin");
+        assert!(found_b.is_absolute());
+        assert_eq!(
+            found_b,
+            fs::canonicalize(&sibling_bin).unwrap().join("r12-sib-tool")
+        );
+
+        let path_empty_entry = std::env::join_paths([Path::new(""), Path::new("rel-bin")]).unwrap();
+        let found_c =
+            find_executable_in_path_from("r12-cwd-tool", &path_empty_entry, Some(&base_dir))
+                .expect("should locate executable in empty POSIX PATH entry");
+        assert!(found_c.is_absolute());
+        assert_eq!(
+            found_c,
+            fs::canonicalize(&base_dir).unwrap().join("r12-cwd-tool")
+        );
+
+        // 2. Sandbox `bin/` symlink installation MUST create a working absolute symlink target
+        //    (never a dangling target relative to `<sandbox>/bin`).
+        #[cfg(unix)]
+        {
+            let ws = CleanWorkspace::prepare_empty().expect("prepare_empty");
+            let bin_dir = ws.root().join("bin");
+            create_private_dir(&bin_dir).unwrap();
+            install_sandbox_bin_symlinks_from(&bin_dir, "r12-rel-tool", Some(path_rel), Some(&base_dir));
+
+            let link = bin_dir.join("r12-rel-tool");
+            let link_target = fs::read_link(&link).expect("sandbox bin symlink must exist");
+            assert!(
+                link_target.is_absolute(),
+                "sandbox bin symlink target MUST be absolute, got {}",
+                link_target.display()
+            );
+            assert!(
+                fs::metadata(&link).is_ok_and(|m| m.is_file()),
+                "sandbox bin symlink must resolve to target file, not dangle"
+            );
+            assert_eq!(fs::read(&link).unwrap(), b"#!/bin/sh\necho rel-tool\n");
+            drop(ws);
+        }
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_r12_l4_build_agy_command_rejects_conflicting_reasoning_effort() {
+        use crate::policy::ReasoningEffort;
+
+        let agy_ws = CleanWorkspace::prepare_agy().expect("prepare_agy");
+        let proxy_url = "http://127.0.0.1:18999";
+        let ca_bundle = agy_ws.cert_dir().expect("cert_dir").join("ca-bundle.pem");
+
+        // 1. Conflicting model effort suffix vs `options.reasoning_effort` MUST fail closed.
+        for (model, req_effort) in [
+            ("gemini-3.1-pro-xhigh", ReasoningEffort::High),
+            ("gemini-3.1-pro-high", ReasoningEffort::Low),
+            ("gemini-3.1-pro-medium", ReasoningEffort::Max),
+            ("gemini-3.1-pro-low", ReasoningEffort::Medium),
+            ("gemini-3.1-pro-max", ReasoningEffort::None),
+            ("gemini-3.1-pro-none", ReasoningEffort::High),
+            ("gemini-3.1-pro-high[1m]", ReasoningEffort::Low),
+            ("gemini-3.1-pro-HIGH", ReasoningEffort::Low),
+        ] {
+            let err = build_agy_command_with_run_options(
+                &agy_ws,
+                proxy_url,
+                &ca_bundle,
+                Some(model),
+                Some("hello"),
+                &[],
+                CommandRunOptions {
+                    allow_tools: false,
+                    reasoning_effort: Some(req_effort),
+                    allow_unsafe_extra_args: false,
+                },
+            )
+            .expect_err(&format!(
+                "conflicting model {model:?} vs effort {req_effort:?} MUST fail"
+            ));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("conflicting AGY reasoning effort"),
+                "expected clear conflict error for ({model:?}, {req_effort:?}), got: {msg}"
+            );
+        }
+
+        // 2. Agreeing model effort suffix & `options.reasoning_effort` MUST succeed without
+        //    emitting a duplicate `--effort` flag.
+        for (model, req_effort) in [
+            ("gemini-3.1-pro-xhigh", ReasoningEffort::XHigh),
+            ("gemini-3.1-pro-high", ReasoningEffort::High),
+            ("gemini-3.1-pro-medium", ReasoningEffort::Medium),
+            ("gemini-3.1-pro-low", ReasoningEffort::Low),
+            ("gemini-3.1-pro-high[1m]", ReasoningEffort::High),
+            ("gemini-3.1-pro-HIGH", ReasoningEffort::High),
+        ] {
+            let cmd = build_agy_command_with_run_options(
+                &agy_ws,
+                proxy_url,
+                &ca_bundle,
+                Some(model),
+                Some("hello"),
+                &[],
+                CommandRunOptions {
+                    allow_tools: false,
+                    reasoning_effort: Some(req_effort),
+                    allow_unsafe_extra_args: false,
+                },
+            )
+            .expect(&format!(
+                "matching model {model:?} and effort {req_effort:?} should succeed"
+            ));
+            let args: Vec<String> = cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.contains(&format!("--model={model}")),
+                "expected --model={model}, got: {args:?}"
+            );
+            assert!(
+                !args.iter().any(|a| a.starts_with("--effort")),
+                "must NOT duplicate --effort when model already carries matching suffix: {args:?}"
+            );
+        }
+
+        // 3. Flag-like model carrying an effort suffix is rejected by `validate_cli_model_arg`
+        //    first and MUST NOT leak its inline value in the error message.
+        let canary = "r12-l4-inline-secret-canary";
+        let flag_err = build_agy_command_with_run_options(
+            &agy_ws,
+            proxy_url,
+            &ca_bundle,
+            Some(&format!("--mcp-config={canary}-high")),
+            Some("hello"),
+            &[],
+            CommandRunOptions {
+                allow_tools: false,
+                reasoning_effort: Some(ReasoningEffort::Low),
+                allow_unsafe_extra_args: false,
+            },
+        )
+        .expect_err("flag-like model must be rejected");
+        let flag_msg = format!("{flag_err:#}");
+        assert!(
+            !flag_msg.contains(canary),
+            "flag-like model error must not leak inline value: {flag_msg}"
         );
     }
 }

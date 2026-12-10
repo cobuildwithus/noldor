@@ -2484,12 +2484,459 @@ fn exact_candidate_serialized_byte_delta(
     delta
 }
 
+/// [R12-NS-M2] Validates that `db_path` names a regular file path (rejecting empty paths, NUL
+/// bytes, trailing path separators, `.`, `..`, and any directory-form path such as `dir/db/`) and
+/// returns its final filename segment.
+fn validate_registry_db_path(db_path: &Path) -> Result<&std::ffi::OsStr> {
+    if db_path.as_os_str().is_empty() {
+        bail!("TaskNullifierRegistry: refusing to open empty database path");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let raw = db_path.as_os_str().as_bytes();
+        if raw.contains(&0) {
+            bail!(
+                "TaskNullifierRegistry: database path contains NUL byte: {}",
+                db_path.display()
+            );
+        }
+        if raw.ends_with(b"/")
+            || raw == b"."
+            || raw == b".."
+            || raw.ends_with(b"/.")
+            || raw.ends_with(b"/..")
+        {
+            bail!(
+                "TaskNullifierRegistry: refusing directory-form database path: {}",
+                db_path.display()
+            );
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let s = db_path.to_string_lossy();
+        if s.contains('\0') {
+            bail!(
+                "TaskNullifierRegistry: database path contains NUL byte: {}",
+                db_path.display()
+            );
+        }
+        if s.ends_with('/')
+            || s.ends_with('\\')
+            || s == "."
+            || s == ".."
+            || s.ends_with("/.")
+            || s.ends_with("\\.")
+            || s.ends_with("/..")
+            || s.ends_with("\\..")
+        {
+            bail!(
+                "TaskNullifierRegistry: refusing directory-form database path: {}",
+                db_path.display()
+            );
+        }
+    }
+
+    let Some(file_name) = db_path.file_name() else {
+        bail!(
+            "TaskNullifierRegistry: refusing to open path without a regular file name: {}",
+            db_path.display()
+        );
+    };
+    if file_name.is_empty() || file_name == "." || file_name == ".." {
+        bail!(
+            "TaskNullifierRegistry: refusing directory-form database path: {}",
+            db_path.display()
+        );
+    }
+    Ok(file_name)
+}
+
+/// [R12-NS-M2] Computes the canonical sidecar lock file path (`<parent>/<db_file_name>.lock`)
+/// paired with a persistent [`TaskNullifierRegistry`] database file, rejecting directory-form
+/// paths (e.g. trailing `/`, `.`, or `..`) so the CLI and registry ALWAYS agree on the exact
+/// sidecar path.
+pub fn registry_sidecar_lock_path(db_path: &Path) -> Result<PathBuf> {
+    let file_name = validate_registry_db_path(db_path)?;
+    let mut lock_name = file_name.to_os_string();
+    lock_name.push(".lock");
+    Ok(db_path.with_file_name(lock_name))
+}
+
 /// Computes the sidecar lock file path (`<db>.lock`) paired with a persistent registry file.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(test)]
 fn sidecar_lock_path(db_path: &Path) -> PathBuf {
-    let mut os = db_path.as_os_str().to_os_string();
-    os.push(".lock");
-    PathBuf::from(os)
+    registry_sidecar_lock_path(db_path).expect("valid test TaskNullifierRegistry db_path")
+}
+
+/// [R12-NS-H1] On macOS, inspects `ACL_TYPE_EXTENDED` (`0x100`) on an open file/directory
+/// descriptor via `acl_get_fd_np`.
+/// - When `allow_deny_only` is `false` (used for the final registry parent directory, DB file,
+///   and lock file), returns `Ok(true)` if ANY extended ACL entry is present.
+/// - When `allow_deny_only` is `true` (used for strict ancestor directories such as macOS
+///   `/Users/<user>`, which carry a system `group:everyone deny delete` entry), returns `Ok(true)`
+///   if ANY non-DENY (`ACL_EXTENDED_ALLOW` or unrecognized tag) entry is present.
+#[cfg(target_os = "macos")]
+fn fd_has_unsafe_extended_acl(
+    fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+    allow_deny_only: bool,
+) -> Result<bool> {
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+    const ACL_NEXT_ENTRY: libc::c_int = -1;
+    const ACL_EXTENDED_DENY: libc::c_uint = 2;
+
+    type AclT = *mut libc::c_void;
+    type AclEntryT = *mut libc::c_void;
+
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> AclT;
+        fn acl_free(obj_p: *mut libc::c_void) -> libc::c_int;
+        fn acl_get_entry(
+            acl: AclT,
+            entry_id: libc::c_int,
+            entry_p: *mut AclEntryT,
+        ) -> libc::c_int;
+        fn acl_get_tag_type(entry_d: AclEntryT, tag_type_p: *mut libc::c_uint) -> libc::c_int;
+    }
+
+    // SAFETY: `fd` is a valid open file descriptor.
+    let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP)
+        ) {
+            return Ok(false);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "TaskNullifierRegistry: failed to inspect extended ACL on {label} at {}",
+                display_path.display()
+            )
+        });
+    }
+
+    let mut entry: AclEntryT = std::ptr::null_mut();
+    let mut entry_id = ACL_FIRST_ENTRY;
+    let mut unsafe_found = false;
+    loop {
+        // SAFETY: `acl` is a valid non-null `acl_t` returned by `acl_get_fd_np`; freed below.
+        let rc = unsafe { acl_get_entry(acl, entry_id, &mut entry) };
+        if rc != 0 {
+            break;
+        }
+        if !allow_deny_only {
+            unsafe_found = true;
+            break;
+        }
+        let mut tag: libc::c_uint = 0;
+        // SAFETY: `entry` was returned by `acl_get_entry` and `tag` is valid writable memory.
+        if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 || tag != ACL_EXTENDED_DENY {
+            unsafe_found = true;
+            break;
+        }
+        entry_id = ACL_NEXT_ENTRY;
+    }
+    // SAFETY: `acl` was returned by `acl_get_fd_np`.
+    unsafe {
+        acl_free(acl);
+    }
+    Ok(unsafe_found)
+}
+
+/// [R12-NS-H1] Rejects any unsafe extended ACL on an open macOS descriptor.
+#[cfg(target_os = "macos")]
+fn verify_no_unsafe_acl_on_fd(
+    fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+    _is_dir: bool,
+    allow_deny_only: bool,
+) -> Result<()> {
+    if fd_has_unsafe_extended_acl(fd, display_path, label, allow_deny_only)? {
+        bail!(
+            "TaskNullifierRegistry: {label} at {} has an unsafe extended ACL (refusing extended ACLs)",
+            display_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// [R12-NS-H1] Clears any inherited extended ACL (`ACL_TYPE_EXTENDED`) on a newly created macOS
+/// file/directory descriptor and verifies none remain.
+#[cfg(target_os = "macos")]
+fn clear_and_verify_no_unsafe_acl_on_fd(
+    fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+    _is_dir: bool,
+) -> Result<()> {
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    type AclT = *mut libc::c_void;
+
+    unsafe extern "C" {
+        fn acl_set_fd_np(fd: libc::c_int, acl: AclT, acl_type: libc::c_int) -> libc::c_int;
+        fn acl_init(count: libc::c_int) -> AclT;
+        fn acl_free(obj_p: *mut libc::c_void) -> libc::c_int;
+    }
+
+    if !fd_has_unsafe_extended_acl(fd, display_path, label, false)? {
+        return Ok(());
+    }
+
+    // SAFETY: `acl_init(0)` allocates an empty ACL freed unconditionally below.
+    let empty_acl = unsafe { acl_init(0) };
+    if empty_acl.is_null() {
+        let err = std::io::Error::last_os_error();
+        return Err(err).with_context(|| {
+            format!(
+                "TaskNullifierRegistry: failed to allocate empty extended ACL for {label} at {}",
+                display_path.display()
+            )
+        });
+    }
+    // SAFETY: `fd` is a valid open fd and `empty_acl` is a valid `acl_t`.
+    let set_rc = unsafe { acl_set_fd_np(fd, empty_acl, ACL_TYPE_EXTENDED) };
+    let set_err = if set_rc != 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
+    // SAFETY: `empty_acl` was returned by `acl_init(0)`.
+    unsafe {
+        acl_free(empty_acl);
+    }
+    if let Some(err) = set_err {
+        return Err(err).with_context(|| {
+            format!(
+                "TaskNullifierRegistry: failed to clear extended ACL on {label} at {}",
+                display_path.display()
+            )
+        });
+    }
+    if fd_has_unsafe_extended_acl(fd, display_path, label, false)? {
+        bail!(
+            "TaskNullifierRegistry: refusing to use {label} at {}: extended ACL could not be cleared",
+            display_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// [R12-NS-H1] On Linux, inspects POSIX ACL extended attributes (`system.posix_acl_access` and, on
+/// directories, `system.posix_acl_default`) via `fgetxattr`.
+#[cfg(target_os = "linux")]
+fn linux_read_posix_acl_xattr(
+    fd: std::os::fd::RawFd,
+    xattr_name: &std::ffi::CStr,
+    display_path: &Path,
+    label: &str,
+) -> Result<Option<Vec<u8>>> {
+    // SAFETY: `fd` is a valid open fd, `xattr_name` is NUL-terminated, NULL/0 queries size.
+    let size = unsafe { libc::fgetxattr(fd, xattr_name.as_ptr(), std::ptr::null_mut(), 0) };
+    if size < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+        ) {
+            return Ok(None);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "TaskNullifierRegistry: failed to inspect POSIX ACL xattr {:?} on {label} at {}",
+                xattr_name,
+                display_path.display()
+            )
+        });
+    }
+    let size = size as usize;
+    if size == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    if size > 65_536 {
+        bail!(
+            "TaskNullifierRegistry: POSIX ACL xattr on {label} at {} exceeds 64 KiB",
+            display_path.display()
+        );
+    }
+    let mut buf = vec![0u8; size];
+    // SAFETY: `buf` has `size` writable bytes and `fd`/`xattr_name` are valid.
+    let n = unsafe {
+        libc::fgetxattr(
+            fd,
+            xattr_name.as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len(),
+        )
+    };
+    if n < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+        ) {
+            return Ok(None);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "TaskNullifierRegistry: failed to read POSIX ACL xattr {:?} on {label} at {}",
+                xattr_name,
+                display_path.display()
+            )
+        });
+    }
+    buf.truncate(n as usize);
+    Ok(Some(buf))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_posix_acl_grants_non_owner_write(raw: &[u8]) -> bool {
+    // Linux `posix_acl_xattr_header { u32 a_version }` (version 2) followed by
+    // `posix_acl_xattr_entry { u16 e_tag, u16 e_perm, u32 e_id }` (native endian).
+    const POSIX_ACL_XATTR_VERSION: u32 = 0x0002;
+    const ACL_USER_OBJ: u16 = 0x01;
+    const ACL_USER: u16 = 0x02;
+    const ACL_GROUP_OBJ: u16 = 0x04;
+    const ACL_GROUP: u16 = 0x08;
+    const ACL_MASK: u16 = 0x10;
+    const ACL_OTHER: u16 = 0x20;
+    const ACL_WRITE: u16 = 0x02;
+
+    if raw.len() < 4 || !(raw.len() - 4).is_multiple_of(8) {
+        return true; // fail closed on unexpected/malformed xattr
+    }
+    let version = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if version != POSIX_ACL_XATTR_VERSION {
+        return true;
+    }
+    let mut mask: Option<u16> = None;
+    let mut entries = Vec::new();
+    for chunk in raw[4..].chunks_exact(8) {
+        let tag = u16::from_ne_bytes([chunk[0], chunk[1]]);
+        let perm = u16::from_ne_bytes([chunk[2], chunk[3]]);
+        if tag == ACL_MASK {
+            mask = Some(perm);
+        }
+        entries.push((tag, perm));
+    }
+    for (tag, perm) in entries {
+        match tag {
+            ACL_USER_OBJ | ACL_MASK => {}
+            ACL_OTHER => {
+                if (perm & ACL_WRITE) != 0 {
+                    return true;
+                }
+            }
+            ACL_USER | ACL_GROUP_OBJ | ACL_GROUP => {
+                let effective = match mask {
+                    Some(m) => perm & m,
+                    None => perm,
+                };
+                if (effective & ACL_WRITE) != 0 {
+                    return true;
+                }
+            }
+            _ => return true, // fail closed on unknown ACL tag
+        }
+    }
+    false
+}
+
+/// [R12-NS-H1] Rejects unsafe POSIX ACLs on Linux (`system.posix_acl_access` and, on directories,
+/// `system.posix_acl_default`).
+#[cfg(target_os = "linux")]
+fn verify_no_unsafe_acl_on_fd(
+    fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+    is_dir: bool,
+    allow_ancestor_read_only: bool,
+) -> Result<()> {
+    if let Some(raw) =
+        linux_read_posix_acl_xattr(fd, c"system.posix_acl_access", display_path, label)?
+    {
+        if !allow_ancestor_read_only || linux_posix_acl_grants_non_owner_write(&raw) {
+            bail!(
+                "TaskNullifierRegistry: {label} at {} has an unsafe POSIX access ACL (refusing extended ACLs)",
+                display_path.display()
+            );
+        }
+    }
+    if is_dir
+        && !allow_ancestor_read_only
+        && linux_read_posix_acl_xattr(fd, c"system.posix_acl_default", display_path, label)?
+            .is_some()
+    {
+        bail!(
+            "TaskNullifierRegistry: {label} at {} has an unsafe POSIX default ACL (refusing extended ACLs)",
+            display_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// [R12-NS-H1] Removes any inherited POSIX ACL xattrs on a newly created Linux descriptor and
+/// verifies none remain.
+#[cfg(target_os = "linux")]
+fn clear_and_verify_no_unsafe_acl_on_fd(
+    fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+    is_dir: bool,
+) -> Result<()> {
+    let mut xattrs: Vec<&std::ffi::CStr> = vec![c"system.posix_acl_access"];
+    if is_dir {
+        xattrs.push(c"system.posix_acl_default");
+    }
+    for xattr in xattrs {
+        // SAFETY: `fd` is a valid open fd and `xattr` is NUL-terminated.
+        let rc = unsafe { libc::fremovexattr(fd, xattr.as_ptr()) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if !matches!(
+                err.raw_os_error(),
+                Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+            ) {
+                return Err(err).with_context(|| {
+                    format!(
+                        "TaskNullifierRegistry: failed to clear POSIX ACL xattr {:?} on {label} at {}",
+                        xattr,
+                        display_path.display()
+                    )
+                });
+            }
+        }
+    }
+    verify_no_unsafe_acl_on_fd(fd, display_path, label, is_dir, false)
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn verify_no_unsafe_acl_on_fd(
+    _fd: std::os::fd::RawFd,
+    _display_path: &Path,
+    _label: &str,
+    _is_dir: bool,
+    _allow_deny_only: bool,
+) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn clear_and_verify_no_unsafe_acl_on_fd(
+    _fd: std::os::fd::RawFd,
+    _display_path: &Path,
+    _label: &str,
+    _is_dir: bool,
+) -> Result<()> {
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2524,6 +2971,7 @@ fn verify_dir_fd_metadata(
     euid: libc::uid_t,
     is_final: bool,
 ) -> Result<()> {
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::MetadataExt as _;
 
     let meta = dir_file.metadata().with_context(|| {
@@ -2554,25 +3002,55 @@ fn verify_dir_fd_metadata(
     }
     let mode = meta.mode() & 0o7777;
     if is_final {
-        // [R6-N-H2] Immediate parent directory of the DB MUST strictly satisfy `mode & 0o022 == 0`
-        // (even sticky `/tmp` is rejected directly so no other user can pre-create `<db>.lock`).
+        // [R6-N-H2 + R12-NS-M1] Immediate parent directory of the DB MUST strictly be owner-only
+        // (`mode & 0o077 == 0`, e.g. `0o700`) so no other local user can pre-create `<db>.lock`,
+        // inspect temporary files, or open the parent directory to hold a conflicting `flock`.
         if (mode & 0o022) != 0 {
             bail!(
                 "TaskNullifierRegistry: parent directory {} has group/world-writable mode {:04o} \
-                 (must satisfy mode & 0o022 == 0 to protect the exclusive flock sidecar; use a private 0o700 directory)",
+                 (must satisfy mode & 0o077 == 0 to protect the exclusive flock sidecar and parent lock; use a private 0o700 directory)",
                 display_path.display(),
                 mode
             );
         }
-    } else if (mode & 0o022) != 0 && (mode & 0o1000) == 0 {
-        // [R7-N-M3] Any strict ancestor above `parent` that is group/world-writable WITHOUT the
-        // sticky bit (`0o1000`) allows another user to rename/replace `parent` and split the lock.
-        bail!(
-            "TaskNullifierRegistry: ancestor directory {} has group/world-writable non-sticky mode {:04o} \
-             (must satisfy mode & 0o022 == 0 or have sticky bit 0o1000 set to prevent parent directory replacement)",
-            display_path.display(),
-            mode
-        );
+        if (mode & 0o077) != 0 {
+            bail!(
+                "TaskNullifierRegistry: parent directory {} has group/world-accessible mode {:04o} \
+                 (must satisfy mode & 0o077 == 0 so other users cannot hold a conflicting flock or access staging files; use a private 0o700 directory)",
+                display_path.display(),
+                mode
+            );
+        }
+        // [R12-NS-H1] Reject ANY extended/POSIX ACL on the registry parent directory fd BEFORE
+        // creating any lock or replacement DB file.
+        verify_no_unsafe_acl_on_fd(
+            dir_file.as_raw_fd(),
+            display_path,
+            "parent directory",
+            true,
+            false,
+        )?;
+    } else {
+        if (mode & 0o022) != 0 && (mode & 0o1000) == 0 {
+            // [R7-N-M3] Any strict ancestor above `parent` that is group/world-writable WITHOUT the
+            // sticky bit (`0o1000`) allows another user to rename/replace `parent` and split the lock.
+            bail!(
+                "TaskNullifierRegistry: ancestor directory {} has group/world-writable non-sticky mode {:04o} \
+                 (must satisfy mode & 0o022 == 0 or have sticky bit 0o1000 set to prevent parent directory replacement)",
+                display_path.display(),
+                mode
+            );
+        }
+        // [R12-NS-H1] Reject unsafe extended ALLOW / non-owner-writable POSIX ACLs on strict
+        // ancestor directories while tolerating standard non-granting macOS DENY entries (e.g.
+        // `/Users/<user>`'s `group:everyone deny delete`).
+        verify_no_unsafe_acl_on_fd(
+            dir_file.as_raw_fd(),
+            display_path,
+            "ancestor directory",
+            true,
+            true,
+        )?;
     }
     Ok(())
 }
@@ -2890,7 +3368,8 @@ fn open_or_create_verified_dir_fd(parent: &Path, create_missing: bool) -> Result
                                 meta.uid()
                             );
                         }
-                        // Enforce strict `0o700` on the open fd (clears any inherited setgid bit).
+                        // Enforce strict `0o700` on the open fd (clears any inherited setgid bit)
+                        // and strip/verify no inherited extended ACLs (`[R12-NS-H1]`).
                         next_file
                             .set_permissions(fs::Permissions::from_mode(0o700))
                             .with_context(|| {
@@ -2899,6 +3378,12 @@ fn open_or_create_verified_dir_fd(parent: &Path, create_missing: bool) -> Result
                                     next_path.display()
                                 )
                             })?;
+                        clear_and_verify_no_unsafe_acl_on_fd(
+                            next_file.as_raw_fd(),
+                            &next_path,
+                            "newly created directory",
+                            true,
+                        )?;
                         fsync_dir_fd(
                             next_file.as_raw_fd(),
                             &next_path,
@@ -3070,9 +3555,10 @@ fn verify_held_registry_flock_at_dirfd(
     expected_dev_ino: Option<(u64, u64)>,
     db_path: &Path,
 ) -> Result<(u64, u64)> {
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::MetadataExt as _;
 
-    let lock_path = sidecar_lock_path(db_path);
+    let lock_path = registry_sidecar_lock_path(db_path)?;
     let fd_meta = lock_file.metadata().with_context(|| {
         format!(
             "fstat held TaskNullifierRegistry lock file at {}",
@@ -3109,6 +3595,14 @@ fn verify_held_registry_flock_at_dirfd(
             fd_mode
         );
     }
+    // [R12-NS-H1] Verify the held lock descriptor carries no extended/POSIX ACL.
+    verify_no_unsafe_acl_on_fd(
+        lock_file.as_raw_fd(),
+        &lock_path,
+        "held lock file",
+        false,
+        false,
+    )?;
 
     let fd_dev = fd_meta.dev();
     let fd_ino = fd_meta.ino();
@@ -3161,7 +3655,7 @@ fn acquire_registry_flock_at_dirfd(
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-    let lock_path = sidecar_lock_path(db_path);
+    let lock_path = registry_sidecar_lock_path(db_path)?;
 
     if let Some(st) = fstatat_nofollow(dir_fd, lock_name).with_context(|| {
         format!(
@@ -3230,6 +3724,14 @@ fn acquire_registry_flock_at_dirfd(
             mode
         );
     }
+    // [R12-NS-H1] Reject any extended/POSIX ACL on existing or newly opened sidecar lock files.
+    verify_no_unsafe_acl_on_fd(
+        lock_file.as_raw_fd(),
+        &lock_path,
+        "lock file",
+        false,
+        false,
+    )?;
     lock_file
         .set_permissions(fs::Permissions::from_mode(0o600))
         .with_context(|| {
@@ -3438,7 +3940,7 @@ fn read_bounded_registry_file_at_dirfd(
     display_path: &Path,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>> {
-    use std::os::fd::FromRawFd as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
     use std::os::unix::fs::MetadataExt as _;
 
     // SAFETY: `dir_fd` is a verified open directory fd and `target_name` is NUL-terminated.
@@ -3500,6 +4002,14 @@ fn read_bounded_registry_file_at_dirfd(
             mode
         );
     }
+    // [R12-NS-H1] Reject existing registry DB files carrying any extended/POSIX ACL.
+    verify_no_unsafe_acl_on_fd(
+        file.as_raw_fd(),
+        display_path,
+        "existing DB",
+        false,
+        false,
+    )?;
     if meta.len() > max_bytes as u64 {
         bail!(
             "TaskNullifierRegistry at {} exceeds maximum allowed size ({} > {max_bytes} bytes)",
@@ -3747,12 +4257,10 @@ impl TaskNullifierRegistry {
         if epoch.is_some_and(|s| s.trim().is_empty()) {
             bail!("TaskNullifierRegistry: epoch must not be empty");
         }
-        let Some(file_name) = path.file_name() else {
-            bail!(
-                "TaskNullifierRegistry: refusing to open path without a regular file name: {}",
-                path.display()
-            );
-        };
+        // [R12-NS-M2] Reject directory-form paths (trailing `/`, `.`, `..`, empty, NUL) BEFORE
+        // touching the filesystem or deriving the sidecar lockfile.
+        let file_name = validate_registry_db_path(path)?;
+        let _validated_lock_path = registry_sidecar_lock_path(path)?;
 
         // Pre-validate target path BEFORE creating parent directories or opening `<path>.lock`.
         match fs::symlink_metadata(path) {
@@ -4418,6 +4926,49 @@ impl NullifierStore for TaskNullifierRegistry {
     }
 }
 
+#[cfg(unix)]
+fn verify_retained_parent_dir_fd_for_write(
+    dir_fd: std::os::fd::RawFd,
+    display_path: &Path,
+) -> Result<()> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is a valid open directory fd and `st` is writable memory.
+    if unsafe { libc::fstat(dir_fd, &mut st) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(err).with_context(|| {
+            format!(
+                "fstat retained parent directory for TaskNullifierRegistry at {}",
+                display_path.display()
+            )
+        });
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        bail!(
+            "TaskNullifierRegistry: retained parent fd for {} is not a directory",
+            display_path.display()
+        );
+    }
+    // SAFETY: `geteuid()` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    if st.st_uid != euid && st.st_uid != 0 {
+        bail!(
+            "TaskNullifierRegistry: parent directory for {} is owned by uid {} (expected euid {euid} or root)",
+            display_path.display(),
+            st.st_uid
+        );
+    }
+    let mode = st.st_mode & 0o7777;
+    if (mode & 0o077) != 0 {
+        bail!(
+            "TaskNullifierRegistry: parent directory for {} has group/world-accessible mode {:04o} (must satisfy mode & 0o077 == 0)",
+            display_path.display(),
+            mode
+        );
+    }
+    verify_no_unsafe_acl_on_fd(dir_fd, display_path, "parent directory", true, false)?;
+    Ok(())
+}
+
 /// Atomically writes `bytes` into `target_name` relative to the locked parent `dir_fd`,
 /// re-verifying the held sidecar lock inode identity before staging and immediately before
 /// `renameat`, and distinguishing pre-rename errors from post-rename `fsync(dir_fd)` indeterminate
@@ -4431,8 +4982,14 @@ fn write_registry_atomic_at_dirfd(
     bytes: &[u8],
     force_post_rename_fail: bool,
 ) -> PersistOutcome {
-    use std::os::fd::FromRawFd as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
     use std::os::unix::fs::PermissionsExt as _;
+
+    // [R12-NS-H1 + R12-NS-M1] Re-verify the retained parent directory fd is still owner-only
+    // (`mode & 0o077 == 0`) with NO extended/POSIX ACL BEFORE creating any replacement temp file.
+    if let Err(err) = verify_retained_parent_dir_fd_for_write(dir_fd, display_path) {
+        return PersistOutcome::PreRenameFailure(err);
+    }
 
     // [R10-NS-M1] Fail fast before staging if the held lock pathname was unlinked, hard-linked,
     // or replaced while open.
@@ -4509,19 +5066,30 @@ fn write_registry_atomic_at_dirfd(
         }
     };
 
-    if let Err(err) = tmp_file.write_all(bytes) {
-        drop(tmp_file);
-        unlink_tmp();
-        return PersistOutcome::PreRenameFailure(anyhow!(err).context(format!(
-            "write temporary TaskNullifierRegistry file for {}",
-            display_path.display()
-        )));
-    }
+    // [R12-NS-H1] Enforce 0o600 via fchmod and verify/clear any extended ACL BEFORE writing bytes.
     if let Err(err) = tmp_file.set_permissions(fs::Permissions::from_mode(0o600)) {
         drop(tmp_file);
         unlink_tmp();
         return PersistOutcome::PreRenameFailure(anyhow!(err).context(format!(
             "fchmod 0600 temporary TaskNullifierRegistry file for {}",
+            display_path.display()
+        )));
+    }
+    if let Err(err) = clear_and_verify_no_unsafe_acl_on_fd(
+        tmp_file.as_raw_fd(),
+        display_path,
+        "temporary registry file",
+        false,
+    ) {
+        drop(tmp_file);
+        unlink_tmp();
+        return PersistOutcome::PreRenameFailure(err);
+    }
+    if let Err(err) = tmp_file.write_all(bytes) {
+        drop(tmp_file);
+        unlink_tmp();
+        return PersistOutcome::PreRenameFailure(anyhow!(err).context(format!(
+            "write temporary TaskNullifierRegistry file for {}",
             display_path.display()
         )));
     }
@@ -4547,8 +5115,12 @@ fn write_registry_atomic_at_dirfd(
         }
     };
 
-    // Re-validate target AND held lock inode identity immediately before atomic renameat inside
-    // the same dirfd under the parent-directory flock.
+    // Re-verify parent directory security invariants + target + held lock inode identity
+    // immediately before atomic renameat inside the same dirfd under the parent-directory flock.
+    if let Err(err) = verify_retained_parent_dir_fd_for_write(dir_fd, display_path) {
+        unlink_tmp();
+        return PersistOutcome::PreRenameFailure(err);
+    }
     match fstatat_nofollow(dir_fd, target_name) {
         Ok(Some(st)) => {
             if let Err(err) = validate_existing_file_stat(&st, "registry file", display_path) {
@@ -8067,6 +8639,217 @@ mod tests {
             let _ = fs::remove_dir_all(&root);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_r12_h1_m1_m2_acl_rejection_owner_only_parent_and_directory_form_paths() -> Result<()> {
+        // 1. [R12-NS-M2] Directory-form database paths MUST be rejected by BOTH
+        //    `registry_sidecar_lock_path` AND `TaskNullifierRegistry::open_or_create` BEFORE
+        //    creating any directory or sidecar lock file!
+        let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "noldor-r12-nullifier-test-{}-{seq}",
+            std::process::id()
+        ));
+        create_private_test_dir(&root)?;
+
+        let bad_paths = [
+            PathBuf::from(""),
+            PathBuf::from("."),
+            PathBuf::from(".."),
+            PathBuf::from("/"),
+            root.join("trailing-slash/"),
+            root.join("double-slash//"),
+            root.join("cur-dot/."),
+            root.join("parent-dot/.."),
+            PathBuf::from(format!("{}/absent-dir/", root.display())),
+        ];
+        for bad in &bad_paths {
+            assert!(
+                registry_sidecar_lock_path(bad).is_err(),
+                "registry_sidecar_lock_path MUST reject directory-form path {}",
+                bad.display()
+            );
+            assert!(
+                TaskNullifierRegistry::open_or_create(bad).is_err(),
+                "open_or_create MUST reject directory-form path {}",
+                bad.display()
+            );
+        }
+        assert!(
+            !root.join("absent-dir").exists()
+                && !root.join("absent-dir.lock").exists()
+                && !root.join("trailing-slash.lock").exists(),
+            "rejected directory-form paths MUST NOT create directories or sidecar locks"
+        );
+
+        let good_db = root.join("clean.json");
+        assert_eq!(
+            registry_sidecar_lock_path(&good_db)?,
+            root.join("clean.json.lock")
+        );
+
+        // 2. [R12-NS-M1] Non-owner-accessible parent directories (`0o755`, `0o750`, `0o711`, `0o705`)
+        //    MUST be rejected BEFORE creating `<db>.lock` so other local users cannot open the
+        //    parent directory to hold a conflicting `flock` indefinitely.
+        #[cfg(unix)]
+        {
+            for (label, mode) in [
+                ("dir-755", 0o755u32),
+                ("dir-750", 0o750u32),
+                ("dir-711", 0o711u32),
+                ("dir-705", 0o705u32),
+            ] {
+                let d = root.join(label);
+                fs::create_dir_all(&d)?;
+                fs::set_permissions(&d, fs::Permissions::from_mode(mode))?;
+                let db = d.join("nullifiers.json");
+                let err = TaskNullifierRegistry::open_or_create(&db)
+                    .expect_err(&format!("{label} (mode {mode:04o}) MUST be rejected"));
+                assert!(
+                    format!("{err:#}").contains("group/world-accessible"),
+                    "unexpected error for {label}: {err:#}"
+                );
+                assert!(
+                    !registry_sidecar_lock_path(&db)?.exists(),
+                    "sidecar lock MUST NOT be created inside rejected {label}"
+                );
+                let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        // 3. [R12-NS-H1] On macOS, extended ACLs on the registry parent dir, existing DB file,
+        //    existing lock file, post-open parent dir, and ALLOW-granting ancestors MUST fail
+        //    closed, while non-granting DENY-only ancestors (like macOS `/Users/<user>`'s
+        //    `group:everyone deny delete`) remain accepted.
+        #[cfg(target_os = "macos")]
+        {
+            let acl_dir = root.join("acl-parent");
+            create_private_test_dir(&acl_dir)?;
+            let attach_ok = std::process::Command::new("chmod")
+                .args(["+a", "everyone allow read,write,file_inherit,directory_inherit"])
+                .arg(&acl_dir)
+                .status()
+                .is_ok_and(|s| s.success());
+            if attach_ok {
+                let acl_db = acl_dir.join("nullifiers.json");
+                let err = TaskNullifierRegistry::open_or_create(&acl_db)
+                    .expect_err("parent directory with extended ACL MUST be rejected");
+                assert!(
+                    format!("{err:#}").contains("extended ACL"),
+                    "unexpected parent ACL error: {err:#}"
+                );
+                assert!(
+                    !registry_sidecar_lock_path(&acl_db)?.exists(),
+                    "lock file MUST NOT be created in ACL-bearing parent dir"
+                );
+                let _ = std::process::Command::new("chmod")
+                    .args(["-N"])
+                    .arg(&acl_dir)
+                    .status();
+
+                // Existing DB with extended ACL in clean 0o700 dir MUST be rejected.
+                let db_acl_dir = root.join("db-acl");
+                create_private_test_dir(&db_acl_dir)?;
+                let existing_db = db_acl_dir.join("existing.json");
+                fs::write(&existing_db, b"{}\n")?;
+                fs::set_permissions(&existing_db, fs::Permissions::from_mode(0o600))?;
+                let _ = std::process::Command::new("chmod")
+                    .args(["+a", "everyone allow write"])
+                    .arg(&existing_db)
+                    .status();
+                let err_db = TaskNullifierRegistry::open_or_create(&existing_db)
+                    .expect_err("existing DB with extended ACL MUST be rejected");
+                assert!(
+                    format!("{err_db:#}").contains("extended ACL"),
+                    "unexpected existing-DB ACL error: {err_db:#}"
+                );
+                let _ = std::process::Command::new("chmod")
+                    .args(["-N"])
+                    .arg(&existing_db)
+                    .status();
+
+                // Existing lock file with extended ACL in clean 0o700 dir MUST be rejected.
+                let lock_acl_dir = root.join("lock-acl");
+                create_private_test_dir(&lock_acl_dir)?;
+                let lock_db = lock_acl_dir.join("locked.json");
+                let lock_p = registry_sidecar_lock_path(&lock_db)?;
+                fs::write(&lock_p, b"")?;
+                fs::set_permissions(&lock_p, fs::Permissions::from_mode(0o600))?;
+                let _ = std::process::Command::new("chmod")
+                    .args(["+a", "everyone allow read"])
+                    .arg(&lock_p)
+                    .status();
+                let err_lock = TaskNullifierRegistry::open_or_create(&lock_db)
+                    .expect_err("existing lock file with extended ACL MUST be rejected");
+                assert!(
+                    format!("{err_lock:#}").contains("extended ACL"),
+                    "unexpected lock ACL error: {err_lock:#}"
+                );
+                let _ = std::process::Command::new("chmod")
+                    .args(["-N"])
+                    .arg(&lock_p)
+                    .status();
+
+                // Post-open ACL added to parent directory before commit MUST fail pre-rename and
+                // roll back RAM cleanly!
+                let live_dir = root.join("post-open-acl");
+                create_private_test_dir(&live_dir)?;
+                let live_db = live_dir.join("live.json");
+                let reg = TaskNullifierRegistry::open_or_create(&live_db)?;
+                let nul1 = "a".repeat(96);
+                let nul2 = "b".repeat(96);
+                assert!(reg.check_and_record("t1", &nul1, None)?);
+                let _ = std::process::Command::new("chmod")
+                    .args(["+a", "everyone allow write,file_inherit"])
+                    .arg(&live_dir)
+                    .status();
+                let err_commit = reg
+                    .check_and_record("t2", &nul2, None)
+                    .expect_err("commit MUST fail closed if extended ACL added to parent dir");
+                assert!(format!("{err_commit:#}").contains("extended ACL"));
+                assert!(
+                    !reg.contains("t2", &nul2),
+                    "pre-rename parent-ACL rejection MUST roll back RAM state"
+                );
+                let _ = std::process::Command::new("chmod")
+                    .args(["-N"])
+                    .arg(&live_dir)
+                    .status();
+                drop(reg);
+
+                // Ancestor with non-granting DENY-only ACE (`everyone deny delete`, matching macOS
+                // `/Users/<user>`) MUST allow opening a clean 0o700 child directory, while an
+                // ALLOW-granting ancestor MUST fail closed!
+                let deny_anc = root.join("deny-ancestor");
+                create_private_test_dir(&deny_anc)?;
+                let deny_child = deny_anc.join("child-700");
+                create_private_test_dir(&deny_child)?;
+                let _ = std::process::Command::new("chmod")
+                    .args(["+a", "everyone deny delete"])
+                    .arg(&deny_anc)
+                    .status();
+                {
+                    let reg_ok = TaskNullifierRegistry::open_or_create(&deny_child.join("ok.json"))?;
+                    assert!(reg_ok.check_and_record("t-anc", &nul1, None)?);
+                }
+                let _ = std::process::Command::new("chmod")
+                    .args(["+a", "everyone allow add_file"])
+                    .arg(&deny_anc)
+                    .status();
+                assert!(
+                    TaskNullifierRegistry::open_or_create(&deny_child.join("ok.json")).is_err(),
+                    "ALLOW-granting ancestor ACL MUST be rejected"
+                );
+                let _ = std::process::Command::new("chmod")
+                    .args(["-N"])
+                    .arg(&deny_anc)
+                    .status();
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }
