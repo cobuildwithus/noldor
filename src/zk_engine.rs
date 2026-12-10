@@ -66,7 +66,8 @@ use mpz_common::{
 use mpz_core::{Block, bitvec::BitVec};
 use mpz_hash::sha256::Sha256 as MpcSha256;
 use mpz_memory_core::{
-    Array, DecodeFutureTyped, FromRaw, MemoryExt, Slice, ToRaw, Vector, ViewExt,
+    Array, DecodeError, DecodeFuture, DecodeFutureTyped, FromRaw, MemoryExt, Slice, ToRaw, Vector,
+    ViewExt,
     binary::{Binary, U8, U32},
     correlated::{Delta, Mac},
 };
@@ -363,16 +364,73 @@ fn derive_mascot_ole_sid(h_ch_sf: &[u8], sid: &[u8; 32], record_seq: u64) -> [u8
     *hasher.finalize().as_bytes()
 }
 
+/// Outcome of polling an abandoned RCOT output receiver retained for late-delivery scrubbing.
+enum AbandonedPoll {
+    Pending,
+    Drained,
+}
+
+/// Type-erased abandoned RCOT output receiver held inside [`RcotPoisonState`] so a later
+/// `flush()` delivering correlation blocks into an abandoned/canceled channel cannot drop
+/// unwiped vectors on the sender side.
+trait AbandonedRcotEntry: Send {
+    fn poll_and_scrub(&mut self) -> AbandonedPoll;
+}
+
+struct PendingAbandonedRcot<F, O>
+where
+    F: MpzOutput<O> + Unpin,
+{
+    inner: Option<F>,
+    scrub: fn(&mut O),
+    _marker: PhantomData<fn() -> O>,
+}
+
+impl<F, O> AbandonedRcotEntry for PendingAbandonedRcot<F, O>
+where
+    F: MpzOutput<O> + Unpin,
+{
+    fn poll_and_scrub(&mut self) -> AbandonedPoll {
+        let Some(inner) = self.inner.as_mut() else {
+            return AbandonedPoll::Drained;
+        };
+        let mut noop_cx = TaskContext::from_waker(Waker::noop());
+        match Pin::new(inner).poll(&mut noop_cx) {
+            Poll::Ready(Ok(mut output)) => {
+                self.inner = None;
+                (self.scrub)(&mut output);
+                AbandonedPoll::Drained
+            }
+            Poll::Ready(Err(_canceled)) => {
+                self.inner = None;
+                AbandonedPoll::Drained
+            }
+            Poll::Pending => AbandonedPoll::Pending,
+        }
+    }
+}
+
+impl<F, O> Drop for PendingAbandonedRcot<F, O>
+where
+    F: MpzOutput<O> + Unpin,
+{
+    fn drop(&mut self) {
+        let _ = self.poll_and_scrub();
+    }
+}
+
 /// Shared poison state for a persistent `DualFerret` RCOT pool and all handles/queued output
 /// futures derived from it.
 ///
-/// Tracks both the atomic `poisoned` flag and a registry of pending [`PoisonAwareRcotFuture`]
-/// wakers so poisoning immediately wakes and cancels every pending consumer without leaking
-/// wakers across completed futures.
+/// Tracks the atomic `poisoned` flag, a registry of pending [`PoisonAwareRcotFuture`] wakers
+/// (so poisoning immediately wakes and cancels every pending consumer without leaking wakers),
+/// and a registry of still-pending abandoned RCOT output receivers so late `flush()` deliveries
+/// after cancellation/poisoning are explicitly drained and zeroized before heap release.
 struct RcotPoisonState {
     poisoned: AtomicBool,
     next_waiter_id: AtomicU64,
     wakers: StdMutex<HashMap<u64, Waker>>,
+    abandoned: StdMutex<Vec<Box<dyn AbandonedRcotEntry>>>,
 }
 
 impl RcotPoisonState {
@@ -381,6 +439,7 @@ impl RcotPoisonState {
             poisoned: AtomicBool::new(false),
             next_waiter_id: AtomicU64::new(1),
             wakers: StdMutex::new(HashMap::new()),
+            abandoned: StdMutex::new(Vec::new()),
         })
     }
 
@@ -389,7 +448,8 @@ impl RcotPoisonState {
         self.poisoned.load(Ordering::Acquire)
     }
 
-    /// Permanently transitions the pool to poisoned and wakes all registered pending consumers.
+    /// Permanently transitions the pool to poisoned, wakes all registered pending consumers,
+    /// and drains/scrubs any ready abandoned RCOT outputs.
     fn poison(&self) {
         let drained = {
             let mut guard = self.wakers.lock().unwrap_or_else(|e| e.into_inner());
@@ -399,6 +459,37 @@ impl RcotPoisonState {
         for (_, waker) in drained {
             waker.wake();
         }
+        self.drain_abandoned_outputs();
+    }
+
+    /// Retains a still-pending abandoned RCOT output receiver so a late `flush()` delivery
+    /// lands in a live channel and is explicitly scrubbed rather than dropped unwiped by
+    /// `oneshot::Sender::send`.
+    ///
+    /// Performs O(1) work per registration by polling ONLY `entry` (re-checking under the
+    /// `abandoned` mutex to linearize with any concurrent `flush()` + `drain_abandoned_outputs()`),
+    /// reserving full registry sweeps for delivery, poison, or teardown.
+    fn park_abandoned_output(&self, mut entry: Box<dyn AbandonedRcotEntry>) {
+        // Fast path outside lock: already ready or sender already dropped.
+        if matches!(entry.poll_and_scrub(), AbandonedPoll::Drained) {
+            return;
+        }
+        let mut guard = self.abandoned.lock().unwrap_or_else(|e| e.into_inner());
+        // Synchronize with any concurrent `flush()` that delivered and called
+        // `drain_abandoned_outputs()` just before we acquired the lock by polling ONLY this
+        // single entry under the mutex (never rescanning previously parked entries).
+        if matches!(entry.poll_and_scrub(), AbandonedPoll::Drained) {
+            return;
+        }
+        guard.push(entry);
+    }
+
+    /// Serializes the full poll-and-scrub sweep across concurrent callers under the `abandoned`
+    /// mutex so a concurrent `flush()` drain can never observe an empty registry while still-
+    /// pending entries are temporarily removed.
+    fn drain_abandoned_outputs(&self) {
+        let mut guard = self.abandoned.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain_mut(|entry| matches!(entry.poll_and_scrub(), AbandonedPoll::Pending));
     }
 }
 
@@ -490,24 +581,31 @@ fn scrub_rcot_receiver_output(out: &mut RCOTReceiverOutput<bool, Block>) {
     out.msgs.clear();
 }
 
-pin_project_lite::pin_project! {
-    /// Poison-aware wrapper around a queued RCOT output future (`RCOTSender::Future` or
-    /// `RCOTReceiver::Future`).
-    ///
-    /// Gates BOTH [`Future::poll`] and [`mpz_common::future::Output::try_recv`] against the
-    /// parent RCOT pool's shared poison state so an in-flight flush completing after a sibling
-    /// poisons the pool can never deliver RCOT correlations, and wakes pending consumers
-    /// immediately upon pool poisoning.
-    pub struct PoisonAwareRcotFuture<F, O> {
-        #[pin]
-        inner: Option<F>,
-        waiter: PoisonWaiter,
-        scrub: fn(&mut O),
-        _marker: PhantomData<fn() -> O>,
-    }
+/// Poison-aware wrapper around a queued RCOT output future (`RCOTSender::Future` or
+/// `RCOTReceiver::Future`).
+///
+/// Gates BOTH [`Future::poll`] and [`mpz_common::future::Output::try_recv`] against the
+/// parent RCOT pool's shared poison state so an in-flight flush completing after a sibling
+/// poisons the pool can never deliver RCOT correlations, drains and scrubs any ready output
+/// before clearing or dropping the inner future, parks still-pending abandoned receivers inside
+/// [`RcotPoisonState`] so late `flush()` deliveries are zeroized before heap release, and wakes
+/// pending consumers immediately upon pool poisoning.
+pub struct PoisonAwareRcotFuture<F, O>
+where
+    F: MpzOutput<O> + Unpin + 'static,
+    O: 'static,
+{
+    inner: Option<F>,
+    waiter: PoisonWaiter,
+    scrub: fn(&mut O),
+    _marker: PhantomData<fn() -> O>,
 }
 
-impl<F, O> PoisonAwareRcotFuture<F, O> {
+impl<F, O> PoisonAwareRcotFuture<F, O>
+where
+    F: MpzOutput<O> + Unpin + 'static,
+    O: 'static,
+{
     fn new(inner: F, poison: Arc<RcotPoisonState>, scrub: fn(&mut O)) -> Self {
         Self {
             inner: Some(inner),
@@ -516,9 +614,49 @@ impl<F, O> PoisonAwareRcotFuture<F, O> {
             _marker: PhantomData,
         }
     }
+
+    /// Drains and scrubs `self.inner` if an output is already ready; if the inner future is still
+    /// pending (its sender inside Ferret is still alive), parks it inside [`RcotPoisonState`] so
+    /// any late `flush()` delivery is zeroized instead of dropped unwiped in a closed channel.
+    fn drain_or_park_inner(&mut self) {
+        let Some(mut inner) = self.inner.take() else {
+            return;
+        };
+        let mut noop_cx = TaskContext::from_waker(Waker::noop());
+        match Pin::new(&mut inner).poll(&mut noop_cx) {
+            Poll::Ready(Ok(mut output)) => {
+                (self.scrub)(&mut output);
+            }
+            Poll::Ready(Err(_canceled)) => {}
+            Poll::Pending => {
+                self.waiter
+                    .state
+                    .park_abandoned_output(Box::new(PendingAbandonedRcot {
+                        inner: Some(inner),
+                        scrub: self.scrub,
+                        _marker: PhantomData,
+                    }));
+            }
+        }
+    }
 }
 
-impl<F, O> std::fmt::Debug for PoisonAwareRcotFuture<F, O> {
+impl<F, O> Drop for PoisonAwareRcotFuture<F, O>
+where
+    F: MpzOutput<O> + Unpin + 'static,
+    O: 'static,
+{
+    fn drop(&mut self) {
+        self.drain_or_park_inner();
+        self.waiter.clear();
+    }
+}
+
+impl<F, O> std::fmt::Debug for PoisonAwareRcotFuture<F, O>
+where
+    F: MpzOutput<O> + Unpin + 'static,
+    O: 'static,
+{
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PoisonAwareRcotFuture")
             .field("active", &self.inner.is_some())
@@ -529,19 +667,20 @@ impl<F, O> std::fmt::Debug for PoisonAwareRcotFuture<F, O> {
 
 impl<F, O> Future for PoisonAwareRcotFuture<F, O>
 where
-    F: MpzOutput<O>,
+    F: MpzOutput<O> + Unpin + 'static,
+    O: 'static,
 {
     type Output = std::result::Result<O, OutputCanceled>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        let mut this = self.project();
+        let this = self.get_mut();
         if this.waiter.is_poisoned() {
-            this.inner.set(None);
+            this.drain_or_park_inner();
             this.waiter.clear();
             return Poll::Ready(Err(canceled_rcot_output()));
         }
-        let poll_res = match this.inner.as_mut().as_pin_mut() {
-            Some(inner) => inner.poll(cx),
+        let poll_res = match this.inner.as_mut() {
+            Some(inner) => Pin::new(inner).poll(cx),
             None => {
                 this.waiter.clear();
                 return Poll::Ready(Err(canceled_rcot_output()));
@@ -549,22 +688,23 @@ where
         };
         match poll_res {
             Poll::Ready(Ok(mut output)) => {
-                this.inner.set(None);
+                this.inner = None;
                 this.waiter.clear();
                 if this.waiter.is_poisoned() {
-                    (*this.scrub)(&mut output);
+                    (this.scrub)(&mut output);
                     return Poll::Ready(Err(canceled_rcot_output()));
                 }
                 Poll::Ready(Ok(output))
             }
             Poll::Ready(Err(canceled)) => {
-                this.inner.set(None);
+                this.inner = None;
                 this.waiter.clear();
                 Poll::Ready(Err(canceled))
             }
             Poll::Pending => {
                 if this.waiter.register(cx.waker()) {
-                    this.inner.set(None);
+                    this.drain_or_park_inner();
+                    this.waiter.clear();
                     return Poll::Ready(Err(canceled_rcot_output()));
                 }
                 Poll::Pending
@@ -575,15 +715,12 @@ where
 
 impl<F, O> MpzOutput<O> for PoisonAwareRcotFuture<F, O>
 where
-    F: MpzOutput<O>,
+    F: MpzOutput<O> + Unpin + 'static,
+    O: 'static,
 {
     fn try_recv(&mut self) -> std::result::Result<Option<O>, OutputCanceled> {
         if self.waiter.is_poisoned() {
-            if let Some(mut inner) = self.inner.take()
-                && let Ok(Some(mut output)) = inner.try_recv()
-            {
-                (self.scrub)(&mut output);
-            }
+            self.drain_or_park_inner();
             self.waiter.clear();
             return Err(canceled_rcot_output());
         }
@@ -603,11 +740,7 @@ where
             }
             Ok(None) => {
                 if self.waiter.is_poisoned() {
-                    if let Some(mut inner) = self.inner.take()
-                        && let Ok(Some(mut output)) = inner.try_recv()
-                    {
-                        (self.scrub)(&mut output);
-                    }
+                    self.drain_or_park_inner();
                     self.waiter.clear();
                     return Err(canceled_rcot_output());
                 }
@@ -623,7 +756,9 @@ where
 }
 
 /// RAII guard that permanently poisons a `DualFerret` pool if an OT/ZK phase returns an error
-/// or is cancelled mid-flight, unless explicitly disarmed upon clean completion.
+/// or is cancelled mid-flight, unless explicitly disarmed upon clean completion, and drains/scrubs
+/// any abandoned RCOT outputs delivered during the guarded flush/phase on both normal and error
+/// exits.
 struct PoisonGuard {
     poisoned: Arc<RcotPoisonState>,
     armed: bool,
@@ -646,6 +781,8 @@ impl Drop for PoisonGuard {
     fn drop(&mut self) {
         if self.armed {
             self.poisoned.poison();
+        } else {
+            self.poisoned.drain_abandoned_outputs();
         }
     }
 }
@@ -799,6 +936,7 @@ impl<T> BorrowedRcotSender<T> {
 impl<T> Drop for BorrowedRcotSender<T> {
     fn drop(&mut self) {
         zeroize_block(&mut self.cached_delta);
+        self.poisoned.drain_abandoned_outputs();
     }
 }
 
@@ -821,7 +959,10 @@ impl<T> Clone for BorrowedRcotSender<T> {
     }
 }
 
-impl<T: RCOTSender<Block>> RCOTSender<Block> for BorrowedRcotSender<T> {
+impl<T: RCOTSender<Block>> RCOTSender<Block> for BorrowedRcotSender<T>
+where
+    T::Future: Unpin + 'static,
+{
     type Error = BorrowedRcotError<T::Error>;
     type Future = PoisonAwareRcotFuture<T::Future, RCOTSenderOutput<Block>>;
 
@@ -901,6 +1042,7 @@ impl<T: Flush + Send> Flush for BorrowedRcotSender<T> {
             .try_lock()
             .map_err(|_| BorrowedRcotError::Contended)?;
         if self.poisoned.is_poisoned() {
+            self.poisoned.drain_abandoned_outputs();
             return Err(BorrowedRcotError::Poisoned);
         }
         let poison_guard = PoisonGuard::new(&self.poisoned);
@@ -963,6 +1105,12 @@ impl<T> BorrowedRcotReceiver<T> {
     }
 }
 
+impl<T> Drop for BorrowedRcotReceiver<T> {
+    fn drop(&mut self) {
+        self.poisoned.drain_abandoned_outputs();
+    }
+}
+
 impl<T> std::fmt::Debug for BorrowedRcotReceiver<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BorrowedRcotReceiver")
@@ -981,7 +1129,10 @@ impl<T> Clone for BorrowedRcotReceiver<T> {
     }
 }
 
-impl<T: RCOTReceiver<bool, Block>> RCOTReceiver<bool, Block> for BorrowedRcotReceiver<T> {
+impl<T: RCOTReceiver<bool, Block>> RCOTReceiver<bool, Block> for BorrowedRcotReceiver<T>
+where
+    T::Future: Unpin + 'static,
+{
     type Error = BorrowedRcotError<T::Error>;
     type Future = PoisonAwareRcotFuture<T::Future, RCOTReceiverOutput<bool, Block>>;
 
@@ -1057,6 +1208,7 @@ impl<T: Flush + Send> Flush for BorrowedRcotReceiver<T> {
             .try_lock()
             .map_err(|_| BorrowedRcotError::Contended)?;
         if self.poisoned.is_poisoned() {
+            self.poisoned.drain_abandoned_outputs();
             return Err(BorrowedRcotError::Poisoned);
         }
         let poison_guard = PoisonGuard::new(&self.poisoned);
@@ -1096,6 +1248,7 @@ impl std::fmt::Debug for DualFerretClient {
 impl Drop for DualFerretClient {
     fn drop(&mut self) {
         zeroize_delta(&mut self.delta_p);
+        self.poisoned.drain_abandoned_outputs();
     }
 }
 
@@ -1341,6 +1494,7 @@ impl std::fmt::Debug for DualFerretServer {
 impl Drop for DualFerretServer {
     fn drop(&mut self) {
         zeroize_delta(&mut self.delta_v);
+        self.poisoned.drain_abandoned_outputs();
     }
 }
 
@@ -1658,6 +1812,47 @@ impl ZeroizingBitVec {
     fn into_inner(mut self) -> BitVec {
         std::mem::take(&mut self.0)
     }
+
+    /// Converts an exact `N`-byte LSB0-packed `BitVec` directly into a `Zeroizing<[u8; N]>`
+    /// without allocating an intermediate `Vec<u8>`.
+    fn to_zeroizing_array<const N: usize>(&self, label: &str) -> Result<Zeroizing<[u8; N]>> {
+        let expected_bits = N * 8;
+        if self.0.len() != expected_bits {
+            bail!(
+                "{label} decoded {} bits, expected {expected_bits}",
+                self.0.len()
+            );
+        }
+        let mut out = Zeroizing::new([0u8; N]);
+        for (i, bit) in self.0.iter().by_vals().enumerate() {
+            out[i / 8] |= u8::from(bit) << (i % 8);
+        }
+        Ok(out)
+    }
+
+    /// Converts a `take`-byte (`<= 16`) LSB0-packed `BitVec` directly into a zero-padded
+    /// `Zeroizing<[u8; 16]>` without allocating an intermediate `Vec<u8>`.
+    fn to_zeroizing_padded_block(&self, take: usize, label: &str) -> Result<Zeroizing<[u8; 16]>> {
+        if take > 16 {
+            bail!("{label} requested {take} bytes (> 16)");
+        }
+        if !self.0.len().is_multiple_of(8) {
+            bail!(
+                "{label} decoded non-byte-aligned {} bits (expected {} bits)",
+                self.0.len(),
+                take * 8
+            );
+        }
+        let byte_len = self.0.len() / 8;
+        if byte_len != take {
+            bail!("{label} decoded {byte_len} bytes, expected {take}");
+        }
+        let mut out = Zeroizing::new([0u8; 16]);
+        for (i, bit) in self.0.iter().by_vals().enumerate() {
+            out[i / 8] |= u8::from(bit) << (i % 8);
+        }
+        Ok(out)
+    }
 }
 
 impl Zeroize for ZeroizingBitVec {
@@ -1670,6 +1865,62 @@ impl Zeroize for ZeroizingBitVec {
 impl Drop for ZeroizingBitVec {
     fn drop(&mut self) {
         self.zeroize();
+    }
+}
+
+/// Drop-zeroizing owner around a raw [`DecodeFuture<BitVec>`] for decoded TLS secrets
+/// (`s_hs_traffic` and secret-block AES-CTR keystreams).
+///
+/// Wraps received `BitVec` words in [`ZeroizingBitVec`] so packed backing words are always wiped
+/// after byte conversion (or on validation failure), and drains/scrubs any already-delivered
+/// `BitVec` inside [`Drop`] if the future is canceled or abandoned before consumption.
+struct ZeroizeDecodeFuture {
+    inner: Option<DecodeFuture<BitVec>>,
+}
+
+impl ZeroizeDecodeFuture {
+    #[inline]
+    fn new(inner: DecodeFuture<BitVec>) -> Self {
+        Self { inner: Some(inner) }
+    }
+
+    fn try_recv_raw(&mut self) -> std::result::Result<Option<ZeroizingBitVec>, DecodeError> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Err(DecodeError);
+        };
+        match inner.try_recv()? {
+            Some(bits) => {
+                self.inner = None;
+                Ok(Some(ZeroizingBitVec(bits)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn try_recv_array<const N: usize>(&mut self, label: &str) -> Result<Zeroizing<[u8; N]>> {
+        let bits = self
+            .try_recv_raw()
+            .map_err(|e| anyhow!("{label}: {e}"))?
+            .ok_or_else(|| anyhow!("{label} was not decoded"))?;
+        bits.to_zeroizing_array::<N>(label)
+    }
+
+    fn try_recv_padded_block(&mut self, take: usize, label: &str) -> Result<Zeroizing<[u8; 16]>> {
+        let bits = self
+            .try_recv_raw()
+            .map_err(|e| anyhow!("{label}: {e}"))?
+            .ok_or_else(|| anyhow!("{label} was not decoded"))?;
+        bits.to_zeroizing_padded_block(take, label)
+    }
+}
+
+impl Drop for ZeroizeDecodeFuture {
+    fn drop(&mut self) {
+        if let Some(mut inner) = self.inner.take()
+            && let Ok(Some(bits)) = inner.try_recv()
+        {
+            let _scrub = ZeroizingBitVec(bits);
+        }
     }
 }
 
@@ -1686,7 +1937,7 @@ impl Drop for ZeroizingBitVec {
 /// drop) until the VM itself is dropped.
 fn assign_secret_raw<M>(vm: &mut M, raw: Slice, secret: &[u8]) -> Result<()>
 where
-    M: mpz_memory_core::Memory<Binary>,
+    M: mpz_memory_core::Memory<Binary> + ?Sized,
     M::Error: std::error::Error + Send + Sync + 'static,
 {
     let expected_bits = secret
@@ -1725,7 +1976,7 @@ where
 /// Assigns a secret byte witness into a `Vector<U8>` via [`assign_secret_raw`].
 fn assign_secret_bytes<M>(vm: &mut M, target: Vector<U8>, secret: &[u8]) -> Result<()>
 where
-    M: mpz_memory_core::Memory<Binary>,
+    M: mpz_memory_core::Memory<Binary> + ?Sized,
     M::Error: std::error::Error + Send + Sync + 'static,
 {
     if secret.len() != target.len() {
@@ -1739,14 +1990,15 @@ where
 }
 
 /// Assigns a fixed-size secret array witness into an `Array<U8, N>` via [`assign_secret_raw`],
-/// avoiding multi-bit packed `BitVec` witness buffers for GHASH powers and QuickSilver masks.
+/// avoiding multi-bit packed `BitVec` witness buffers for GHASH powers, keystreams, and QuickSilver
+/// masks.
 fn assign_secret_array<const N: usize, M>(
     vm: &mut M,
     target: Array<U8, N>,
     secret: &[u8; N],
 ) -> Result<()>
 where
-    M: mpz_memory_core::Memory<Binary>,
+    M: mpz_memory_core::Memory<Binary> + ?Sized,
     M::Error: std::error::Error + Send + Sync + 'static,
 {
     assign_secret_raw(vm, target.to_raw(), secret)
@@ -1807,6 +2059,20 @@ fn alloc_pub_array<const N: usize>(vm: &mut dyn Vm<Binary>, data: [u8; N]) -> Re
     let a: Array<U8, N> = vm.alloc()?;
     vm.mark_public(a)?;
     vm.assign(a, data)?;
+    vm.commit(a)?;
+    Ok(a)
+}
+
+/// Allocates a public `Array<U8, N>` circuit input in `vm` and assigns its bytes by reference
+/// through [`assign_secret_array`] (one zeroized single-bit `BitVec` at a time), avoiding both a
+/// by-value stack copy and an unwiped packed `BitVec` heap allocation.
+fn alloc_pub_secret_array<const N: usize>(
+    vm: &mut dyn Vm<Binary>,
+    data: &[u8; N],
+) -> Result<Array<U8, N>> {
+    let a: Array<U8, N> = vm.alloc()?;
+    vm.mark_public(a)?;
+    assign_secret_array(vm, a, data)?;
     vm.commit(a)?;
     Ok(a)
 }
@@ -1997,6 +2263,14 @@ fn macs_to_bytes_16(macs: &[Mac]) -> [u8; 16] {
     out
 }
 
+/// Constant-time equality check between the 128 pointer bits of `macs` and an expected 16-byte
+/// secret value, zeroizing the temporary unpacked buffer on drop so debug assertions never format
+/// secret authentication bytes in panic diagnostics.
+fn secret_macs_eq_16(macs: &[Mac], expected: &[u8; 16]) -> bool {
+    let observed = Zeroizing::new(macs_to_bytes_16(macs));
+    bool::from(observed.as_slice().ct_eq(expected.as_slice()))
+}
+
 /// Wire message for opening `t_pub` directly when `k == 0` (no secret blocks) or in `--strict-body-zk`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct TpubOpenMsg {
@@ -2015,8 +2289,8 @@ enum AesRoundKeys {
 }
 
 enum DecodedServerHsTraffic {
-    Sha384(DecodeFutureTyped<BitVec, [u8; 48]>),
-    Sha256(DecodeFutureTyped<BitVec, [u8; 32]>),
+    Sha384(ZeroizeDecodeFuture),
+    Sha256(ZeroizeDecodeFuture),
 }
 
 struct Qs1InitHandles {
@@ -2056,7 +2330,9 @@ fn build_qs1_key_schedule_sha384(
     let hs_inner = hmac_sha384_partial_secret(vm, handshake_secret, 0x36)?;
     let hs_outer = hmac_sha384_partial_secret(vm, handshake_secret, 0x5c)?;
     let s_hs = hkdf_sha384_expand_label_pub(vm, hs_inner, hs_outer, 48, b"s hs traffic", h_ch_sh)?;
-    let s_hs_fut = DecodedServerHsTraffic::Sha384(vm.decode(s_hs)?);
+    let s_hs_fut = DecodedServerHsTraffic::Sha384(ZeroizeDecodeFuture::new(
+        vm.decode_raw(s_hs.to_raw())?,
+    ));
 
     // 3. derived_hs (2 compressions reusing hs_inner / hs_outer)
     let derived_hs =
@@ -2134,7 +2410,9 @@ fn build_qs1_key_schedule_sha256(
     let hs_inner = hmac_partial_secret(vm, handshake_secret, IPAD)?;
     let hs_outer = hmac_partial_secret(vm, handshake_secret, OPAD)?;
     let s_hs = hkdf_expand_label_pub(vm, &hs_inner, &hs_outer, 32, b"s hs traffic", h_ch_sh)?;
-    let s_hs_fut = DecodedServerHsTraffic::Sha256(vm.decode(s_hs)?);
+    let s_hs_fut = DecodedServerHsTraffic::Sha256(ZeroizeDecodeFuture::new(
+        vm.decode_raw(s_hs.to_raw())?,
+    ));
 
     // 3. derived_hs (2 compressions reusing hs_inner / hs_outer)
     let derived_hs =
@@ -2212,8 +2490,8 @@ struct Qs1RecordHandles {
     e_k_j0_ref: Array<U8, 16>,
     /// Decoded public ciphertext slices `(block_idx, byte_len, future)`.
     pub_ct_futs: Vec<(usize, usize, DecodeFutureTyped<BitVec, Vec<u8>>)>,
-    /// Decoded secret keystream slices `(block_idx, byte_len, future)`.
-    sec_ks_futs: Vec<(usize, usize, DecodeFutureTyped<BitVec, Vec<u8>>)>,
+    /// Decoded secret keystream slices `(block_idx, byte_len, raw drop-zeroized future)`.
+    sec_ks_futs: Vec<(usize, usize, ZeroizeDecodeFuture)>,
 }
 
 /// Queues `nonce = client_iv_0 ^ seq_be12` (0 AND gates), `E_K(J_0)` (private), and all `m`
@@ -2273,8 +2551,7 @@ fn queue_qs1_record_aes(
         let ks_slice = ks_ref.to_raw().split_at(take * 8).0;
 
         if is_secret_blk[blk] {
-            let ks_vec = <Vector<U8> as FromRaw<Binary>>::from_raw(ks_slice);
-            let fut = vm.decode(ks_vec)?;
+            let fut = ZeroizeDecodeFuture::new(vm.decode_raw(ks_slice)?);
             sec_ks_futs.push((blk, take, fut));
         } else {
             let m_pub_ref = alloc_pub_bytes(vm, &masked_inner_plaintext[start..end])?;
@@ -2321,27 +2598,16 @@ fn collect_padded_blocks(
     Ok(out)
 }
 
-/// Decodes secret AES-CTR keystream blocks into a drop-zeroized [`ZeroizeIndexedBlocks`],
-/// guarding both decoded `Vec<u8>` temporaries and the accumulated secret block vector so
-/// secret keystream bytes are wiped on drop across both success and partial-error paths.
+/// Decodes secret AES-CTR keystream blocks from raw drop-zeroized [`ZeroizeDecodeFuture`]s
+/// into a drop-zeroized [`ZeroizeIndexedBlocks`], guarding packed `BitVec` words, converted
+/// blocks, and any unconsumed remaining futures on partial error.
 fn collect_secret_padded_blocks(
-    futs: Vec<(usize, usize, DecodeFutureTyped<BitVec, Vec<u8>>)>,
+    futs: Vec<(usize, usize, ZeroizeDecodeFuture)>,
     label: &str,
 ) -> Result<ZeroizeIndexedBlocks> {
     let mut out = ZeroizeIndexedBlocks::with_capacity(futs.len());
     for (blk, take, mut fut) in futs {
-        let bytes = Zeroizing::new(
-            fut.try_recv()?
-                .ok_or_else(|| anyhow!("{label} block {blk} was not decoded"))?,
-        );
-        if take > 16 {
-            bail!("{label} block {blk} requested {take} bytes (> 16)");
-        }
-        if bytes.len() != take {
-            bail!("{label} block {blk} decoded {} bytes, expected {take}", bytes.len());
-        }
-        let mut padded = Zeroizing::new([0u8; 16]);
-        padded[..take].copy_from_slice(&bytes);
+        let padded = fut.try_recv_padded_block(take, &format!("{label} block {blk}"))?;
         out.0.push((blk, *padded));
     }
     Ok(out)
@@ -2453,7 +2719,7 @@ fn build_qs2_circuit(
             }
         }
 
-        let ks_pub_ref = alloc_pub_array(vm, *ks_padded)?;
+        let ks_pub_ref = alloc_pub_secret_array(vm, ks_padded)?;
         let mut cb = Call::builder(xor_128.clone());
         for s in m_slices {
             cb = cb.arg(s);
@@ -2499,7 +2765,7 @@ pub struct Qs1ServerState {
     round_keys: AesRoundKeys,
     client_iv_0_ref: Array<U8, 12>,
     h_auth: AuthElemProver,
-    client_key: Vec<u8>,
+    client_key: Zeroizing<Vec<u8>>,
     client_iv_0: [u8; 12],
     h_bytes: [u8; 16],
     delta_v: Delta,
@@ -2575,19 +2841,18 @@ impl Qs1ServerState {
                     },
                     DecodedServerHsTraffic::Sha384(mut fut),
                 ) => {
-                    let decoded_s_hs = Zeroizing::new(fut.try_recv()?.ok_or_else(|| {
-                        anyhow!("QS-1 server (SHA-384): s_hs_traffic was not decoded")
-                    })?);
+                    let decoded_s_hs =
+                        fut.try_recv_array::<48>("QS-1 server (SHA-384): s_hs_traffic")?;
                     if !bool::from(decoded_s_hs.ct_eq(expected_s_hs_traffic)) {
                         bail!("QS-1 server (SHA-384): derived s_hs_traffic mismatch");
                     }
                     let native = derive_all_native_secrets_384(z, h_ch_sh, h_ch_sf);
-                    let h_bytes = aes256_ecb_block(&native.client_key_0, &[0u8; 16]);
+                    let h_bytes = Zeroizing::new(aes256_ecb_block(&native.client_key_0, &[0u8; 16]));
                     (
                         CipherSuiteMode::Aes256GcmSha384,
                         h_ch_sf.to_vec(),
-                        native.client_key_0.to_vec(),
-                        native.client_iv_0,
+                        Zeroizing::new(native.client_key_0.to_vec()),
+                        Zeroizing::new(native.client_iv_0),
                         h_bytes,
                     )
                 }
@@ -2599,19 +2864,18 @@ impl Qs1ServerState {
                     },
                     DecodedServerHsTraffic::Sha256(mut fut),
                 ) => {
-                    let decoded_s_hs = Zeroizing::new(fut.try_recv()?.ok_or_else(|| {
-                        anyhow!("QS-1 server (SHA-256): s_hs_traffic was not decoded")
-                    })?);
+                    let decoded_s_hs =
+                        fut.try_recv_array::<32>("QS-1 server (SHA-256): s_hs_traffic")?;
                     if !bool::from(decoded_s_hs.ct_eq(expected_s_hs_traffic)) {
                         bail!("QS-1 server (SHA-256): derived s_hs_traffic mismatch");
                     }
                     let native = derive_all_native_secrets_z(z, h_ch_sh, h_ch_sf);
-                    let h_bytes = aes128_ecb_block(&native.client_key_0, &[0u8; 16]);
+                    let h_bytes = Zeroizing::new(aes128_ecb_block(&native.client_key_0, &[0u8; 16]));
                     (
                         CipherSuiteMode::Aes128GcmSha256,
                         h_ch_sf.to_vec(),
-                        native.client_key_0.to_vec(),
-                        native.client_iv_0,
+                        Zeroizing::new(native.client_key_0.to_vec()),
+                        Zeroizing::new(native.client_iv_0),
                         h_bytes,
                     )
                 }
@@ -2621,17 +2885,23 @@ impl Qs1ServerState {
         let h_macs = vm
             .get_macs(handles.h_ref)
             .map_err(|e| anyhow!("QS-1 server get_macs(H): {e}"))?;
-        debug_assert_eq!(macs_to_bytes_16(h_macs), h_bytes);
-        let h_auth = AuthElemProver {
+        debug_assert!(
+            secret_macs_eq_16(h_macs, &h_bytes),
+            "QS-1 server MAC pointer bits mismatch (H)"
+        );
+        let h_auth = ZeroizeAuthProver(AuthElemProver {
             val: bytes_to_ghash_block(&h_bytes),
             mac: macs_to_ghash_vole(h_macs),
-        };
+        });
 
         let init_vm_bits = handles.h_ref.to_raw().to_range().end;
         let expected_init_blocks = qs1_init_vm_block_units(cipher_suite, z_len);
         debug_assert_eq!(init_vm_bits, expected_init_blocks * 128);
         let init_blocks = init_vm_bits.div_ceil(128).max(expected_init_blocks);
 
+        if dual.is_poisoned() {
+            bail!("QS-1 server: DualFerretServer pool is poisoned and cannot be reused");
+        }
         guard.disarm();
         Ok(Self {
             vm,
@@ -2639,10 +2909,10 @@ impl Qs1ServerState {
             h_ch_sf: h_ch_sf_bytes,
             round_keys: handles.round_keys,
             client_iv_0_ref: handles.client_iv_0_ref,
-            h_auth,
+            h_auth: h_auth.0,
             client_key,
-            client_iv_0,
-            h_bytes,
+            client_iv_0: *client_iv_0,
+            h_bytes: *h_bytes,
             delta_v: dual.delta_v,
             qs2_sender: dual.qs2_sender.clone(),
             min_next_seq: 0,
@@ -2653,25 +2923,25 @@ impl Qs1ServerState {
 
     /// Runs Connection Init for `TLS_AES_128_GCM_SHA256` with a 32-byte `z`
     /// (delegates to [`Qs1ServerState::init_connection_with_suite`]).
-    pub async fn init_connection(
+    ///
+    /// Wraps `z` in [`Zeroizing`] (and `expected_s_hs_traffic` in [`HandshakeParams`], which is
+    /// `ZeroizeOnDrop`) synchronously BEFORE constructing the returned future so even dropping
+    /// the future before its first poll or while suspended across `.await` wipes `z`.
+    pub fn init_connection(
         ferret: &DualFerretServer,
         ctx: &mut Context,
         z: [u8; 32],
         h_ch_sh: [u8; 32],
         h_ch_sf: [u8; 32],
         expected_s_hs_traffic: [u8; 32],
-    ) -> Result<Self> {
-        Self::init_connection_with_suite(
-            ctx,
-            ferret,
-            &z,
-            &HandshakeParams::Sha256 {
-                h_ch_sh,
-                h_ch_sf,
-                expected_s_hs_traffic,
-            },
-        )
-        .await
+    ) -> impl Future<Output = Result<Self>> {
+        let z = Zeroizing::new(z);
+        let params = HandshakeParams::Sha256 {
+            h_ch_sh,
+            h_ch_sf,
+            expected_s_hs_traffic,
+        };
+        async move { Self::init_connection_with_suite(ctx, ferret, z.as_slice(), &params).await }
     }
 
     /// Negotiated TLS 1.3 cipher suite mode for this connection.
@@ -2722,19 +2992,17 @@ impl Qs1ServerState {
     fn native_aes_ecb_block(&self, input: &[u8; 16]) -> [u8; 16] {
         match self.cipher_suite {
             CipherSuiteMode::Aes256GcmSha384 => {
-                let key: [u8; 32] = self
-                    .client_key
-                    .as_slice()
-                    .try_into()
-                    .expect("32-byte AES-256 key");
+                let key = Zeroizing::new(
+                    <[u8; 32]>::try_from(self.client_key.as_slice())
+                        .expect("32-byte AES-256 key"),
+                );
                 aes256_ecb_block(&key, input)
             }
             CipherSuiteMode::Aes128GcmSha256 => {
-                let key: [u8; 16] = self
-                    .client_key
-                    .as_slice()
-                    .try_into()
-                    .expect("16-byte AES-128 key");
+                let key = Zeroizing::new(
+                    <[u8; 16]>::try_from(self.client_key.as_slice())
+                        .expect("16-byte AES-128 key"),
+                );
                 aes128_ecb_block(&key, input)
             }
         }
@@ -2825,6 +3093,9 @@ impl Qs1ServerState {
                 jwt_nullifier,
             )
             .await?;
+        if self.is_poisoned() {
+            bail!("QS-1 server: DualFerretServer pool is poisoned and cannot be reused");
+        }
         guard.disarm();
         Ok(out)
     }
@@ -2918,7 +3189,10 @@ impl Qs1ServerState {
             .vm
             .get_macs(rec_handles.e_k_j0_ref)
             .map_err(|e| anyhow!("QS-1 server get_macs(E_K(J_0)): {e}"))?;
-        debug_assert_eq!(macs_to_bytes_16(e_k_j0_macs), *e_k_j0_bytes);
+        debug_assert!(
+            secret_macs_eq_16(e_k_j0_macs, &e_k_j0_bytes),
+            "QS-1 server MAC pointer bits mismatch (E_K(J_0))"
+        );
         let e_k_j0_auth = ZeroizeAuthProver(AuthElemProver {
             val: bytes_to_ghash_block(&e_k_j0_bytes),
             mac: macs_to_ghash_vole(e_k_j0_macs),
@@ -2927,14 +3201,17 @@ impl Qs1ServerState {
 
         let mut h_powers = ZeroizeAuthProverVec(Vec::with_capacity(m + 2));
         h_powers.0.push(self.h_auth);
-        for (&hp_ref, &hp_bytes) in h_pow_refs.iter().zip(h_pow_bytes[1..].iter()) {
+        for (&hp_ref, hp_bytes) in h_pow_refs.iter().zip(h_pow_bytes[1..].iter()) {
             let macs = self
                 .vm
                 .get_macs(hp_ref)
                 .map_err(|e| anyhow!("QS-1 server get_macs(H^j): {e}"))?;
-            debug_assert_eq!(macs_to_bytes_16(macs), hp_bytes);
+            debug_assert!(
+                secret_macs_eq_16(macs, hp_bytes),
+                "QS-1 server MAC pointer bits mismatch (H^j)"
+            );
             h_powers.0.push(AuthElemProver {
-                val: bytes_to_ghash_block(&hp_bytes),
+                val: bytes_to_ghash_block(hp_bytes),
                 mac: macs_to_ghash_vole(macs),
             });
         }
@@ -2944,7 +3221,10 @@ impl Qs1ServerState {
             .vm
             .get_macs(r_mask_ref)
             .map_err(|e| anyhow!("QS-1 server get_macs(r_mask): {e}"))?;
-        debug_assert_eq!(macs_to_bytes_16(r_mask_macs), *r_mask_bytes);
+        debug_assert!(
+            secret_macs_eq_16(r_mask_macs, &r_mask_bytes),
+            "QS-1 server MAC pointer bits mismatch (r_mask)"
+        );
         let r_mask_auth = ZeroizeAuthProver(AuthElemProver {
             val: bytes_to_ghash_block(&r_mask_bytes),
             mac: macs_to_ghash_vole(r_mask_macs),
@@ -2957,7 +3237,10 @@ impl Qs1ServerState {
                     .vm
                     .get_macs(r_ref)
                     .map_err(|e| anyhow!("QS-1 server get_macs(ole_chk_mask): {e}"))?;
-                debug_assert_eq!(macs_to_bytes_16(macs), *bytes);
+                debug_assert!(
+                    secret_macs_eq_16(macs, &bytes),
+                    "QS-1 server MAC pointer bits mismatch (ole_chk_mask)"
+                );
                 Some(ZeroizeAuthProver(AuthElemProver {
                     val: bytes_to_ghash_block(&bytes),
                     mac: macs_to_ghash_vole(macs),
@@ -3202,6 +3485,9 @@ impl Qs1ServerState {
         let rec = self
             .prove_plaintext_record_inner(ctx, record_seq, inner_plaintext, sid, inner_len, m)
             .await?;
+        if self.is_poisoned() {
+            bail!("QS-1 server: DualFerretServer pool is poisoned and cannot be reused");
+        }
         guard.disarm();
         Ok(rec)
     }
@@ -3271,7 +3557,10 @@ impl Qs1ServerState {
             .vm
             .get_macs(rec_handles.e_k_j0_ref)
             .map_err(|e| anyhow!("QS-1 server body get_macs(E_K(J_0)): {e}"))?;
-        debug_assert_eq!(macs_to_bytes_16(e_k_j0_macs), *e_k_j0_bytes);
+        debug_assert!(
+            secret_macs_eq_16(e_k_j0_macs, &e_k_j0_bytes),
+            "QS-1 server MAC pointer bits mismatch (body E_K(J_0))"
+        );
         let e_k_j0_auth = ZeroizeAuthProver(AuthElemProver {
             val: bytes_to_ghash_block(&e_k_j0_bytes),
             mac: macs_to_ghash_vole(e_k_j0_macs),
@@ -3280,14 +3569,17 @@ impl Qs1ServerState {
 
         let mut h_powers = ZeroizeAuthProverVec(Vec::with_capacity(m + 2));
         h_powers.0.push(self.h_auth);
-        for (&hp_ref, &hp_bytes) in h_pow_refs.iter().zip(h_pow_bytes[1..].iter()) {
+        for (&hp_ref, hp_bytes) in h_pow_refs.iter().zip(h_pow_bytes[1..].iter()) {
             let macs = self
                 .vm
                 .get_macs(hp_ref)
                 .map_err(|e| anyhow!("QS-1 server body get_macs(H^j): {e}"))?;
-            debug_assert_eq!(macs_to_bytes_16(macs), hp_bytes);
+            debug_assert!(
+                secret_macs_eq_16(macs, hp_bytes),
+                "QS-1 server MAC pointer bits mismatch (body H^j)"
+            );
             h_powers.0.push(AuthElemProver {
-                val: bytes_to_ghash_block(&hp_bytes),
+                val: bytes_to_ghash_block(hp_bytes),
                 mac: macs_to_ghash_vole(macs),
             });
         }
@@ -3297,6 +3589,10 @@ impl Qs1ServerState {
             .vm
             .get_macs(r_mask_ref)
             .map_err(|e| anyhow!("QS-1 server body get_macs(r_mask): {e}"))?;
+        debug_assert!(
+            secret_macs_eq_16(r_mask_macs, &r_mask_bytes),
+            "QS-1 server MAC pointer bits mismatch (body r_mask)"
+        );
         let r_mask_auth = ZeroizeAuthProver(AuthElemProver {
             val: bytes_to_ghash_block(&r_mask_bytes),
             mac: macs_to_ghash_vole(r_mask_macs),
@@ -3420,11 +3716,8 @@ impl Qs1ClientState {
                 },
                 DecodedServerHsTraffic::Sha384(mut fut),
             ) => {
-                let decoded_s_hs = Zeroizing::new(
-                    fut.try_recv()?.ok_or_else(|| {
-                        anyhow!("QS-1 client (SHA-384): s_hs_traffic was not decoded")
-                    })?,
-                );
+                let decoded_s_hs =
+                    fut.try_recv_array::<48>("QS-1 client (SHA-384): s_hs_traffic")?;
                 if !bool::from(decoded_s_hs.ct_eq(expected_s_hs_traffic)) {
                     bail!("QS-1 client (SHA-384) rejected Z: derived s_hs_traffic mismatch");
                 }
@@ -3438,11 +3731,8 @@ impl Qs1ClientState {
                 },
                 DecodedServerHsTraffic::Sha256(mut fut),
             ) => {
-                let decoded_s_hs = Zeroizing::new(
-                    fut.try_recv()?.ok_or_else(|| {
-                        anyhow!("QS-1 client (SHA-256): s_hs_traffic was not decoded")
-                    })?,
-                );
+                let decoded_s_hs =
+                    fut.try_recv_array::<32>("QS-1 client (SHA-256): s_hs_traffic")?;
                 if !bool::from(decoded_s_hs.ct_eq(expected_s_hs_traffic)) {
                     bail!("QS-1 client (SHA-256) rejected Z: derived s_hs_traffic mismatch");
                 }
@@ -3463,6 +3753,9 @@ impl Qs1ClientState {
         debug_assert_eq!(init_vm_bits, expected_init_blocks * 128);
         let init_blocks = init_vm_bits.div_ceil(128).max(expected_init_blocks);
 
+        if dual.is_poisoned() {
+            bail!("QS-1 client: DualFerretClient pool is poisoned and cannot be reused");
+        }
         guard.disarm();
         Ok(Self {
             vm,
@@ -3481,24 +3774,19 @@ impl Qs1ClientState {
 
     /// Runs Connection Init for `TLS_AES_128_GCM_SHA256` with a 32-byte `z`
     /// (delegates to [`Qs1ClientState::init_connection_with_suite`]).
-    pub async fn init_connection(
+    pub fn init_connection(
         ferret: &DualFerretClient,
         ctx: &mut Context,
         h_ch_sh: [u8; 32],
         h_ch_sf: [u8; 32],
         expected_s_hs_traffic: [u8; 32],
-    ) -> Result<Self> {
-        Self::init_connection_with_suite(
-            ctx,
-            ferret,
-            32,
-            &HandshakeParams::Sha256 {
-                h_ch_sh,
-                h_ch_sf,
-                expected_s_hs_traffic,
-            },
-        )
-        .await
+    ) -> impl Future<Output = Result<Self>> {
+        let params = HandshakeParams::Sha256 {
+            h_ch_sh,
+            h_ch_sf,
+            expected_s_hs_traffic,
+        };
+        async move { Self::init_connection_with_suite(ctx, ferret, 32, &params).await }
     }
 
     /// Negotiated TLS 1.3 cipher suite mode for this connection.
@@ -3615,6 +3903,9 @@ impl Qs1ClientState {
                 jwt_nullifier,
             )
             .await?;
+        if self.is_poisoned() {
+            bail!("QS-1 client: DualFerretClient pool is poisoned and cannot be reused");
+        }
         guard.disarm();
         Ok(out)
     }
@@ -4009,6 +4300,9 @@ impl Qs1ClientState {
         let rec = self
             .verify_plaintext_record_inner(ctx, record_seq, inner_plaintext, sid, inner_len, m)
             .await?;
+        if self.is_poisoned() {
+            bail!("QS-1 client: DualFerretClient pool is poisoned and cannot be reused");
+        }
         guard.disarm();
         Ok(rec)
     }
@@ -4290,6 +4584,7 @@ mod tests {
             inner: S,
             bytes_written: Arc<AtomicUsize>,
             bytes_read: Arc<AtomicUsize>,
+            poison_trigger: Arc<StdMutex<Option<(usize, Arc<RcotPoisonState>)>>>,
         }
     }
 
@@ -4319,7 +4614,14 @@ mod tests {
             let this = self.project();
             let res = this.inner.poll_write(cx, buf);
             if let Poll::Ready(Ok(n)) = &res {
-                this.bytes_written.fetch_add(*n, Ordering::Relaxed);
+                let total = this.bytes_written.fetch_add(*n, Ordering::Relaxed) + *n;
+                if let Ok(mut guard) = this.poison_trigger.lock()
+                    && let Some((threshold, _)) = guard.as_ref()
+                    && total >= *threshold
+                    && let Some((_, poison)) = guard.take()
+                {
+                    poison.poison();
+                }
             }
             res
         }
@@ -4358,6 +4660,8 @@ mod tests {
         v_session: MpzSession,
         p_tx: Arc<AtomicUsize>,
         v_tx: Arc<AtomicUsize>,
+        p_poison_trigger: Arc<StdMutex<Option<(usize, Arc<RcotPoisonState>)>>>,
+        v_poison_trigger: Arc<StdMutex<Option<(usize, Arc<RcotPoisonState>)>>>,
         close_p: Arc<AtomicBool>,
         waker_p: Arc<Mutex<Option<Waker>>>,
         close_v: Arc<AtomicBool>,
@@ -4380,16 +4684,20 @@ mod tests {
             let p_rx = Arc::new(AtomicUsize::new(0));
             let v_tx = Arc::new(AtomicUsize::new(0));
             let v_rx = Arc::new(AtomicUsize::new(0));
+            let p_poison_trigger = Arc::new(StdMutex::new(None));
+            let v_poison_trigger = Arc::new(StdMutex::new(None));
 
             let ca = CountingStream {
                 inner: a,
                 bytes_written: p_tx.clone(),
                 bytes_read: p_rx,
+                poison_trigger: p_poison_trigger.clone(),
             };
             let cb = CountingStream {
                 inner: b,
                 bytes_written: v_tx.clone(),
                 bytes_read: v_rx,
+                poison_trigger: v_poison_trigger.clone(),
             };
 
             fn spawn_mux<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
@@ -4433,6 +4741,8 @@ mod tests {
                 v_session,
                 p_tx,
                 v_tx,
+                p_poison_trigger,
+                v_poison_trigger,
                 close_p: cp,
                 waker_p: wp,
                 close_v: cv,
@@ -6221,7 +6531,7 @@ mod tests {
 
     #[test]
     fn collect_secret_padded_blocks_zeroizes_and_handles_partial_errors() {
-        let make_ready_fut = |data: &[u8]| -> DecodeFutureTyped<BitVec, Vec<u8>> {
+        let make_ready_fut = |data: &[u8]| -> ZeroizeDecodeFuture {
             let mut bv = BitVec::with_capacity(data.len() * 8);
             for &byte in data {
                 for bit_idx in 0..8 {
@@ -6232,15 +6542,7 @@ mod tests {
                 Slice::from_range_unchecked(0..bv.len()),
             );
             op.send(bv).unwrap();
-            DecodeFutureTyped::new(raw_fut, |bits: BitVec| {
-                let mut out = vec![0u8; bits.len() / 8];
-                for (i, bit) in bits.iter().enumerate() {
-                    if *bit {
-                        out[i / 8] |= 1u8 << (i % 8);
-                    }
-                }
-                out
-            })
+            ZeroizeDecodeFuture::new(raw_fut)
         };
 
         // 1. Valid multi-block decode zero-pads short trailing block and wipes cleanly on zeroize.
@@ -6264,12 +6566,17 @@ mod tests {
         assert_eq!(blocks[0], (0, [0u8; 16]));
         assert_eq!(blocks[1], (0, [0u8; 16]));
 
-        // 2. Partial error (second block unready) fails cleanly and drops accumulated blocks.
+        // 2. Partial error (second block unready, third block already ready) fails cleanly and
+        //    drops both accumulated blocks and unconsumed ready `ZeroizeDecodeFuture`s.
         let (pending_raw, _pending_op) =
             mpz_memory_core::DecodeFuture::<BitVec>::new(Slice::from_range_unchecked(0..8));
-        let pending_fut = DecodeFutureTyped::new(pending_raw, |_bits: BitVec| Vec::new());
+        let pending_fut = ZeroizeDecodeFuture::new(pending_raw);
         let err_unready = collect_secret_padded_blocks(
-            vec![(1, 16, make_ready_fut(&ks0)), (2, 16, pending_fut)],
+            vec![
+                (1, 16, make_ready_fut(&ks0)),
+                (2, 16, pending_fut),
+                (3, 16, make_ready_fut(&ks0)),
+            ],
             "test KS_sec",
         )
         .err()
@@ -7530,5 +7837,1103 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn poison_aware_rcot_future_poll_drains_and_scrubs_ready_output_on_both_poison_exits() {
+        struct TrackedSecret {
+            sender_out: RCOTSenderOutput<Block>,
+            scrubbed: Arc<AtomicUsize>,
+        }
+
+        fn scrub_tracked(val: &mut TrackedSecret) {
+            scrub_rcot_sender_output(&mut val.sender_out);
+            assert!(val.sender_out.keys.is_empty());
+            val.scrubbed.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let noop_waker = Waker::noop();
+        let mut cx = TaskContext::from_waker(noop_waker);
+
+        // 1. Poison exit BEFORE polling inner: output is already queued in `MaybeDone`, pool is
+        //    poisoned before `poll`, and `poll` MUST drain & scrub the ready output before
+        //    clearing `inner` and returning `Poll::Ready(Err(Canceled))`.
+        {
+            let poison = RcotPoisonState::new();
+            let scrubbed = Arc::new(AtomicUsize::new(0));
+            let (tx, rx) = new_output::<TrackedSecret>();
+            tx.send(TrackedSecret {
+                sender_out: RCOTSenderOutput {
+                    id: Default::default(),
+                    keys: vec![Block::new([0xA5u8; 16])],
+                },
+                scrubbed: scrubbed.clone(),
+            });
+            poison.poison();
+
+            let mut fut = PoisonAwareRcotFuture::new(rx, poison, scrub_tracked);
+            let res = Pin::new(&mut fut).poll(&mut cx);
+            assert!(
+                matches!(res, Poll::Ready(Err(_))),
+                "poisoned poll must return Poll::Ready(Err(Canceled))"
+            );
+            assert_eq!(
+                scrubbed.load(Ordering::SeqCst),
+                1,
+                "pre-poll poison exit MUST drain and scrub ready RCOT output before clearing inner"
+            );
+            assert!(fut.inner.is_none(), "inner future must be cleared");
+        }
+
+        // 2. Poison exit AFTER inner returns `Poll::Pending` (caught by `waiter.register`):
+        //    mock inner poisons the shared pool and queues a ready output during its first poll,
+        //    returning `Poll::Pending`. `PoisonAwareRcotFuture::poll` hits the post-pending
+        //    poison branch and MUST drain & scrub that ready output before clearing `inner`!
+        {
+            struct PendingThenPoisonAndReady {
+                poison: Arc<RcotPoisonState>,
+                ready: Option<TrackedSecret>,
+                armed: bool,
+                polls: Arc<AtomicUsize>,
+            }
+
+            impl Future for PendingThenPoisonAndReady {
+                type Output = std::result::Result<TrackedSecret, OutputCanceled>;
+
+                fn poll(
+                    mut self: Pin<&mut Self>,
+                    _cx: &mut TaskContext<'_>,
+                ) -> Poll<Self::Output> {
+                    self.polls.fetch_add(1, Ordering::SeqCst);
+                    if !self.armed {
+                        self.armed = true;
+                        self.poison.poison();
+                        Poll::Pending
+                    } else if let Some(out) = self.ready.take() {
+                        Poll::Ready(Ok(out))
+                    } else {
+                        Poll::Ready(Err(canceled_rcot_output()))
+                    }
+                }
+            }
+
+            impl MpzOutput<TrackedSecret> for PendingThenPoisonAndReady {
+                fn try_recv(&mut self) -> std::result::Result<Option<TrackedSecret>, OutputCanceled> {
+                    if self.armed {
+                        Ok(self.ready.take())
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+
+            let poison = RcotPoisonState::new();
+            let scrubbed = Arc::new(AtomicUsize::new(0));
+            let polls = Arc::new(AtomicUsize::new(0));
+            let inner = PendingThenPoisonAndReady {
+                poison: poison.clone(),
+                ready: Some(TrackedSecret {
+                    sender_out: RCOTSenderOutput {
+                        id: Default::default(),
+                        keys: vec![Block::new([0x5Au8; 16])],
+                    },
+                    scrubbed: scrubbed.clone(),
+                }),
+                armed: false,
+                polls: polls.clone(),
+            };
+
+            let mut fut = PoisonAwareRcotFuture::new(inner, poison, scrub_tracked);
+            let res = Pin::new(&mut fut).poll(&mut cx);
+            assert!(
+                matches!(res, Poll::Ready(Err(_))),
+                "post-pending poison exit must return Poll::Ready(Err(Canceled))"
+            );
+            assert_eq!(
+                polls.load(Ordering::SeqCst),
+                2,
+                "inner must be polled once normally and once to drain ready output on poison exit"
+            );
+            assert_eq!(
+                scrubbed.load(Ordering::SeqCst),
+                1,
+                "post-pending poison exit MUST drain and scrub ready RCOT output before clearing inner"
+            );
+            assert!(fut.inner.is_none(), "inner future must be cleared");
+        }
+
+        // 3. Defense-in-depth `PinnedDrop`: dropping an unpolled `PoisonAwareRcotFuture` that
+        //    already holds a ready output STILL drains and scrubs it before heap drop.
+        {
+            let poison = RcotPoisonState::new();
+            let scrubbed = Arc::new(AtomicUsize::new(0));
+            let (tx, rx) = new_output::<TrackedSecret>();
+            tx.send(TrackedSecret {
+                sender_out: RCOTSenderOutput {
+                    id: Default::default(),
+                    keys: vec![Block::new([0xCCu8; 16])],
+                },
+                scrubbed: scrubbed.clone(),
+            });
+            let fut = PoisonAwareRcotFuture::new(rx, poison, scrub_tracked);
+            drop(fut);
+            assert_eq!(
+                scrubbed.load(Ordering::SeqCst),
+                1,
+                "dropping PoisonAwareRcotFuture with a ready output must scrub it"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn qs1_record_proof_methods_recheck_poison_before_disarming_guard() -> Result<()> {
+        async fn setup_pair() -> Result<(WirePair, Context, Context, Qs1ClientState, Qs1ServerState)>
+        {
+            let wire = WirePair::new()?;
+            let mut ctx_p = wire.p_session.new_context()?;
+            let mut ctx_v = wire.v_session.new_context()?;
+
+            let mut ferret_p = DualFerretClient::new();
+            let mut ferret_v = DualFerretServer::new();
+            tokio::try_join!(
+                ferret_p.prewarm_sequential(&mut ctx_p, 500_000, 50_000),
+                ferret_v.prewarm_sequential(&mut ctx_v, 500_000, 50_000),
+            )?;
+
+            let z = [0x42u8; 32];
+            let h_ch_sh = [0x11u8; 32];
+            let h_ch_sf = [0x22u8; 32];
+            let secrets = derive_all_native_secrets(&z, &h_ch_sh, &h_ch_sf);
+
+            let (qs1_p, qs1_v) = tokio::try_join!(
+                Qs1ClientState::init_connection(
+                    &ferret_p,
+                    &mut ctx_p,
+                    h_ch_sh,
+                    h_ch_sf,
+                    secrets.s_hs_traffic,
+                ),
+                Qs1ServerState::init_connection(
+                    &ferret_v,
+                    &mut ctx_v,
+                    z,
+                    h_ch_sh,
+                    h_ch_sf,
+                    secrets.s_hs_traffic,
+                ),
+            )?;
+            Ok((wire, ctx_p, ctx_v, qs1_p, qs1_v))
+        }
+
+        let body_inner = b"{\"body\":\"ok\"}\x17";
+        let (layout, secret_bytes, _) = make_http_record0(
+            b"POST /v1/chat HTTP/1.1\r\nHost: api.openai.com\r\n",
+            &[("authorization", b"Authorization: Bearer ", b"sk-test-secret-0123")],
+            b"Content-Length: 2\r\n\r\n",
+        );
+
+        // 1. `Qs1ServerState::prove_plaintext_record`: poison server pool during client's final
+        //    `quad_challenge` send (after `execute_all` has completed). Inner proof completes and
+        //    client returns `Ok`, while server MUST recheck poison before disarming and fail!
+        {
+            let (wire, mut ctx_p, mut ctx_v, mut qs1_p, mut qs1_v) = setup_pair().await?;
+            let (p0, _) = wire.snapshot();
+            let (r_p0, r_v0) = tokio::join!(
+                qs1_p.verify_plaintext_record(&mut ctx_p, 0, body_inner, [0xA0u8; 32]),
+                qs1_v.prove_plaintext_record(&mut ctx_v, 0, body_inner, [0xA0u8; 32]),
+            );
+            r_p0?;
+            r_v0?;
+            let (p1, _) = wire.snapshot();
+            let p_delta = p1 - p0;
+
+            *wire.p_poison_trigger.lock().unwrap() =
+                Some((p1 + p_delta - 24, qs1_v.poisoned.clone()));
+            let (r_p1, r_v1) = tokio::join!(
+                qs1_p.verify_plaintext_record(&mut ctx_p, 1, body_inner, [0xA1u8; 32]),
+                qs1_v.prove_plaintext_record(&mut ctx_v, 1, body_inner, [0xA1u8; 32]),
+            );
+            assert!(
+                wire.p_poison_trigger.lock().unwrap().is_none(),
+                "poison trigger must fire during final plaintext exchange"
+            );
+            r_p1.expect("unpoisoned client verify_plaintext_record proves inner exchange succeeded");
+            let err_v = r_v1.expect_err(
+                "prove_plaintext_record MUST recheck poison flag before disarming guard",
+            );
+            assert!(err_v.to_string().contains("poisoned"), "got: {err_v}");
+            assert!(qs1_v.is_poisoned());
+            wire.close().await;
+        }
+
+        // 2. `Qs1ClientState::verify_plaintext_record`: poison client pool during server's final
+        //    `TpubOpenMsg` send (after `execute_all`). Server returns `Ok`; client MUST fail!
+        {
+            let (wire, mut ctx_p, mut ctx_v, mut qs1_p, mut qs1_v) = setup_pair().await?;
+            let (_, v0) = wire.snapshot();
+            let (r_p0, r_v0) = tokio::join!(
+                qs1_p.verify_plaintext_record(&mut ctx_p, 0, body_inner, [0xB0u8; 32]),
+                qs1_v.prove_plaintext_record(&mut ctx_v, 0, body_inner, [0xB0u8; 32]),
+            );
+            r_p0?;
+            r_v0?;
+            let (_, v1) = wire.snapshot();
+            let v_delta = v1 - v0;
+
+            *wire.v_poison_trigger.lock().unwrap() =
+                Some((v1 + v_delta - 24, qs1_p.poisoned.clone()));
+            let (r_p1, r_v1) = tokio::join!(
+                qs1_p.verify_plaintext_record(&mut ctx_p, 1, body_inner, [0xB1u8; 32]),
+                qs1_v.prove_plaintext_record(&mut ctx_v, 1, body_inner, [0xB1u8; 32]),
+            );
+            assert!(
+                wire.v_poison_trigger.lock().unwrap().is_none(),
+                "poison trigger must fire during final TpubOpenMsg send"
+            );
+            r_v1.expect("unpoisoned server prove_plaintext_record proves inner exchange succeeded");
+            let err_p = r_p1.expect_err(
+                "verify_plaintext_record MUST recheck poison flag before disarming guard",
+            );
+            assert!(err_p.to_string().contains("poisoned"), "got: {err_p}");
+            assert!(qs1_p.is_poisoned());
+            wire.close().await;
+        }
+
+        // 3. `Qs1ServerState::prove_record0_with_nullifier`: poison server pool during client's
+        //    final `MascotOleP1Msg` send (after all QS-1, QS-2, and MASCOT OLE RCOT draws).
+        //    Client returns `Ok`; server MUST recheck poison before disarming and fail!
+        {
+            let (wire, mut ctx_p, mut ctx_v, mut qs1_p, mut qs1_v) = setup_pair().await?;
+            let (p0, _) = wire.snapshot();
+            let (r_p0, r_v0) = tokio::join!(
+                qs1_p.verify_record0_with_nullifier(
+                    &mut ctx_p,
+                    0,
+                    &layout,
+                    &secret_bytes,
+                    [0xC0u8; 32],
+                    None,
+                ),
+                qs1_v.prove_record0_with_nullifier(&mut ctx_v, 0, &layout, [0xC0u8; 32], None),
+            );
+            r_p0?;
+            r_v0?;
+            let (p1, _) = wire.snapshot();
+            let p_delta = p1 - p0;
+
+            *wire.p_poison_trigger.lock().unwrap() =
+                Some((p1 + p_delta - 24, qs1_v.poisoned.clone()));
+            let (r_p1, r_v1) = tokio::join!(
+                qs1_p.verify_record0_with_nullifier(
+                    &mut ctx_p,
+                    1,
+                    &layout,
+                    &secret_bytes,
+                    [0xC1u8; 32],
+                    None,
+                ),
+                qs1_v.prove_record0_with_nullifier(&mut ctx_v, 1, &layout, [0xC1u8; 32], None),
+            );
+            assert!(
+                wire.p_poison_trigger.lock().unwrap().is_none(),
+                "poison trigger must fire during final MascotOleP1Msg send"
+            );
+            r_p1.expect(
+                "unpoisoned client verify_record0_with_nullifier proves inner exchange succeeded",
+            );
+            let err_v = r_v1.expect_err(
+                "prove_record0_with_nullifier MUST recheck poison flag before disarming guard",
+            );
+            assert!(err_v.to_string().contains("poisoned"), "got: {err_v}");
+            assert!(qs1_v.is_poisoned());
+            wire.close().await;
+        }
+
+        // 4. `Qs1ClientState::verify_record0_with_nullifier`: poison client pool during server's
+        //    final `MascotOleV2Msg` send (after all RCOT draws). Server returns `Ok`; client MUST fail!
+        {
+            let (wire, mut ctx_p, mut ctx_v, mut qs1_p, mut qs1_v) = setup_pair().await?;
+            let (_, v0) = wire.snapshot();
+            let (r_p0, r_v0) = tokio::join!(
+                qs1_p.verify_record0_with_nullifier(
+                    &mut ctx_p,
+                    0,
+                    &layout,
+                    &secret_bytes,
+                    [0xD0u8; 32],
+                    None,
+                ),
+                qs1_v.prove_record0_with_nullifier(&mut ctx_v, 0, &layout, [0xD0u8; 32], None),
+            );
+            r_p0?;
+            r_v0?;
+            let (_, v1) = wire.snapshot();
+            let v_delta = v1 - v0;
+
+            *wire.v_poison_trigger.lock().unwrap() =
+                Some((v1 + v_delta - 24, qs1_p.poisoned.clone()));
+            let (r_p1, r_v1) = tokio::join!(
+                qs1_p.verify_record0_with_nullifier(
+                    &mut ctx_p,
+                    1,
+                    &layout,
+                    &secret_bytes,
+                    [0xD1u8; 32],
+                    None,
+                ),
+                qs1_v.prove_record0_with_nullifier(&mut ctx_v, 1, &layout, [0xD1u8; 32], None),
+            );
+            assert!(
+                wire.v_poison_trigger.lock().unwrap().is_none(),
+                "poison trigger must fire during final MascotOleV2Msg send"
+            );
+            r_v1.expect(
+                "unpoisoned server prove_record0_with_nullifier proves inner exchange succeeded",
+            );
+            let err_p = r_p1.expect_err(
+                "verify_record0_with_nullifier MUST recheck poison flag before disarming guard",
+            );
+            assert!(err_p.to_string().contains("poisoned"), "got: {err_p}");
+            assert!(qs1_p.is_poisoned());
+            wire.close().await;
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn poison_aware_rcot_future_parks_and_scrubs_late_delivered_outputs_after_cancellation()
+    -> Result<()> {
+        struct TrackedSenderOut {
+            out: RCOTSenderOutput<Block>,
+            scrubbed: Arc<AtomicUsize>,
+        }
+
+        fn scrub_tracked_sender(val: &mut TrackedSenderOut) {
+            scrub_rcot_sender_output(&mut val.out);
+            assert!(val.out.keys.is_empty());
+            val.scrubbed.fetch_add(1, Ordering::SeqCst);
+        }
+
+        struct TrackedReceiverOut {
+            out: RCOTReceiverOutput<bool, Block>,
+            scrubbed: Arc<AtomicUsize>,
+        }
+
+        fn scrub_tracked_receiver(val: &mut TrackedReceiverOut) {
+            scrub_rcot_receiver_output(&mut val.out);
+            assert!(val.out.choices.is_empty());
+            assert!(val.out.msgs.is_empty());
+            val.scrubbed.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let noop_waker = Waker::noop();
+        let mut cx = TaskContext::from_waker(noop_waker);
+
+        // 1. Cancellation (`Drop`) while STILL PENDING (even before poisoning):
+        //    dropping `PoisonAwareRcotFuture` parks the receiver inside `RcotPoisonState` so a
+        //    late `flush()` delivery (`tx.send(...)` + `PoisonGuard::disarm()`) scrubs it rather
+        //    than dropping unwiped vectors in a closed channel.
+        {
+            let poison = RcotPoisonState::new();
+            let scrubbed_s = Arc::new(AtomicUsize::new(0));
+            let scrubbed_r = Arc::new(AtomicUsize::new(0));
+            let (tx_s, rx_s) = new_output::<TrackedSenderOut>();
+            let (tx_r, rx_r) = new_output::<TrackedReceiverOut>();
+
+            let fut_s = PoisonAwareRcotFuture::new(rx_s, poison.clone(), scrub_tracked_sender);
+            let fut_r = PoisonAwareRcotFuture::new(rx_r, poison.clone(), scrub_tracked_receiver);
+            drop(fut_s);
+            drop(fut_r);
+            assert_eq!(
+                poison.abandoned.lock().unwrap().len(),
+                2,
+                "dropped pending RCOT futures must be parked for late-delivery scrubbing"
+            );
+
+            // Simulate a later flush delivering correlation blocks into both abandoned channels.
+            let flush_guard = PoisonGuard::new(&poison);
+            tx_s.send(TrackedSenderOut {
+                out: RCOTSenderOutput {
+                    id: Default::default(),
+                    keys: vec![Block::new([0xA5u8; 16]); 4],
+                },
+                scrubbed: scrubbed_s.clone(),
+            });
+            tx_r.send(TrackedReceiverOut {
+                out: RCOTReceiverOutput {
+                    id: Default::default(),
+                    choices: vec![true, false, true, true],
+                    msgs: vec![Block::new([0x5Au8; 16]); 4],
+                },
+                scrubbed: scrubbed_r.clone(),
+            });
+            flush_guard.disarm();
+
+            assert_eq!(scrubbed_s.load(Ordering::SeqCst), 1);
+            assert_eq!(scrubbed_r.load(Ordering::SeqCst), 1);
+            assert!(
+                poison.abandoned.lock().unwrap().is_empty(),
+                "abandoned registry must be empty after late outputs are drained and scrubbed"
+            );
+        }
+
+        // 2. Poison exit in `Future::poll` while STILL PENDING: late delivery on an in-flight
+        //    flush that finishes (and drops `PoisonGuard`) MUST still be scrubbed.
+        {
+            let poison = RcotPoisonState::new();
+            let scrubbed = Arc::new(AtomicUsize::new(0));
+            let (tx, rx) = new_output::<TrackedSenderOut>();
+            let mut fut = PoisonAwareRcotFuture::new(rx, poison.clone(), scrub_tracked_sender);
+
+            let in_flight_guard = PoisonGuard::new(&poison);
+            poison.poison();
+            assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(Err(_))));
+            assert!(fut.inner.is_none());
+            assert_eq!(poison.abandoned.lock().unwrap().len(), 1);
+            assert_eq!(scrubbed.load(Ordering::SeqCst), 0);
+
+            tx.send(TrackedSenderOut {
+                out: RCOTSenderOutput {
+                    id: Default::default(),
+                    keys: vec![Block::new([0xCCu8; 16]); 2],
+                },
+                scrubbed: scrubbed.clone(),
+            });
+            drop(in_flight_guard);
+
+            assert_eq!(
+                scrubbed.load(Ordering::SeqCst),
+                1,
+                "in-flight flush completing after poisoned poll must scrub late-delivered output"
+            );
+            assert!(poison.abandoned.lock().unwrap().is_empty());
+        }
+
+        // 3. Poison exits in `MpzOutput::try_recv` (pre-recv and post-`Ok(None)`) while STILL
+        //    PENDING MUST park the receiver so late delivery is scrubbed.
+        {
+            let poison = RcotPoisonState::new();
+            let scrubbed = Arc::new(AtomicUsize::new(0));
+            let (tx, rx) = new_output::<TrackedSenderOut>();
+            let mut fut = PoisonAwareRcotFuture::new(rx, poison.clone(), scrub_tracked_sender);
+            poison.poison();
+            assert!(fut.try_recv().is_err());
+            assert_eq!(poison.abandoned.lock().unwrap().len(), 1);
+
+            tx.send(TrackedSenderOut {
+                out: RCOTSenderOutput {
+                    id: Default::default(),
+                    keys: vec![Block::new([0x77u8; 16])],
+                },
+                scrubbed: scrubbed.clone(),
+            });
+            poison.drain_abandoned_outputs();
+            assert_eq!(scrubbed.load(Ordering::SeqCst), 1);
+            assert!(poison.abandoned.lock().unwrap().is_empty());
+        }
+
+        // 4. Late delivery with no subsequent flush before `RcotPoisonState` drops:
+        //    `PendingAbandonedRcot::drop` performs a final drain & scrub before heap release.
+        {
+            let poison = RcotPoisonState::new();
+            let scrubbed = Arc::new(AtomicUsize::new(0));
+            let (tx, rx) = new_output::<TrackedSenderOut>();
+            let fut = PoisonAwareRcotFuture::new(rx, poison.clone(), scrub_tracked_sender);
+            drop(fut);
+            tx.send(TrackedSenderOut {
+                out: RCOTSenderOutput {
+                    id: Default::default(),
+                    keys: vec![Block::new([0xEEu8; 16])],
+                },
+                scrubbed: scrubbed.clone(),
+            });
+            assert_eq!(scrubbed.load(Ordering::SeqCst), 0);
+            drop(poison);
+            assert_eq!(
+                scrubbed.load(Ordering::SeqCst),
+                1,
+                "dropping RcotPoisonState must perform a final drain-and-scrub on parked receivers"
+            );
+        }
+
+        // 5. End-to-end through `BorrowedRcotSender::flush` and `BorrowedRcotReceiver::flush`:
+        //    queued futures canceled while pending are parked, delivered during `flush()`, and
+        //    immediately drained & scrubbed when `flush()` finishes.
+        {
+            #[derive(Debug)]
+            struct LateMockErr;
+
+            impl std::fmt::Display for LateMockErr {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("late mock error")
+                }
+            }
+
+            impl std::error::Error for LateMockErr {}
+
+            struct LateDeliveryMock {
+                delta: Block,
+                pending_senders: Vec<mpz_common::future::Sender<RCOTSenderOutput<Block>>>,
+                pending_receivers:
+                    Vec<mpz_common::future::Sender<RCOTReceiverOutput<bool, Block>>>,
+            }
+
+            impl RCOTSender<Block> for LateDeliveryMock {
+                type Error = LateMockErr;
+                type Future = mpz_common::future::MaybeDone<RCOTSenderOutput<Block>>;
+                fn alloc(&mut self, _count: usize) -> std::result::Result<(), Self::Error> {
+                    Ok(())
+                }
+                fn available(&self) -> usize {
+                    0
+                }
+                fn delta(&self) -> Block {
+                    self.delta
+                }
+                fn try_send_rcot(
+                    &mut self,
+                    _count: usize,
+                ) -> std::result::Result<RCOTSenderOutput<Block>, Self::Error> {
+                    Err(LateMockErr)
+                }
+                fn queue_send_rcot(
+                    &mut self,
+                    _count: usize,
+                ) -> std::result::Result<Self::Future, Self::Error> {
+                    let (tx, rx) = new_output();
+                    self.pending_senders.push(tx);
+                    Ok(rx)
+                }
+            }
+
+            impl RCOTReceiver<bool, Block> for LateDeliveryMock {
+                type Error = LateMockErr;
+                type Future = mpz_common::future::MaybeDone<RCOTReceiverOutput<bool, Block>>;
+                fn alloc(&mut self, _count: usize) -> std::result::Result<(), Self::Error> {
+                    Ok(())
+                }
+                fn available(&self) -> usize {
+                    0
+                }
+                fn try_recv_rcot(
+                    &mut self,
+                    _count: usize,
+                ) -> std::result::Result<RCOTReceiverOutput<bool, Block>, Self::Error> {
+                    Err(LateMockErr)
+                }
+                fn queue_recv_rcot(
+                    &mut self,
+                    _count: usize,
+                ) -> std::result::Result<Self::Future, Self::Error> {
+                    let (tx, rx) = new_output();
+                    self.pending_receivers.push(tx);
+                    Ok(rx)
+                }
+            }
+
+            #[async_trait]
+            impl Flush for LateDeliveryMock {
+                type Error = LateMockErr;
+                fn wants_flush(&self) -> bool {
+                    !self.pending_senders.is_empty() || !self.pending_receivers.is_empty()
+                }
+                async fn flush(&mut self, _ctx: &mut Context) -> std::result::Result<(), Self::Error> {
+                    for tx in self.pending_senders.drain(..) {
+                        tx.send(RCOTSenderOutput {
+                            id: Default::default(),
+                            keys: vec![Block::new([0x33u8; 16]); 3],
+                        });
+                    }
+                    for tx in self.pending_receivers.drain(..) {
+                        tx.send(RCOTReceiverOutput {
+                            id: Default::default(),
+                            choices: vec![true, false, true],
+                            msgs: vec![Block::new([0x44u8; 16]); 3],
+                        });
+                    }
+                    Ok(())
+                }
+            }
+
+            let wire = WirePair::new()?;
+            let mut ctx_s = wire.p_session.new_context()?;
+            let mut ctx_r = wire.v_session.new_context()?;
+
+            let shared_poison = RcotPoisonState::new();
+            let mut sender = BorrowedRcotSender::new_with_poison(
+                LateDeliveryMock {
+                    delta: Block::new([0x11u8; 16]),
+                    pending_senders: Vec::new(),
+                    pending_receivers: Vec::new(),
+                },
+                shared_poison.clone(),
+            );
+            let mut receiver = BorrowedRcotReceiver::new_with_poison(
+                LateDeliveryMock {
+                    delta: Block::new([0x22u8; 16]),
+                    pending_senders: Vec::new(),
+                    pending_receivers: Vec::new(),
+                },
+                shared_poison.clone(),
+            );
+
+            let fut_s = sender.queue_send_rcot(3)?;
+            let fut_r = receiver.queue_recv_rcot(3)?;
+            drop(fut_s);
+            drop(fut_r);
+            assert_eq!(shared_poison.abandoned.lock().unwrap().len(), 2);
+
+            sender.flush(&mut ctx_s).await?;
+            assert_eq!(shared_poison.abandoned.lock().unwrap().len(), 1);
+            receiver.flush(&mut ctx_r).await?;
+            assert!(
+                shared_poison.abandoned.lock().unwrap().is_empty(),
+                "BorrowedRcotSender/Receiver::flush must drain and scrub late-delivered RCOT blocks"
+            );
+            wire.close().await;
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn qs1_server_state_client_key_is_zeroizing_from_allocation() -> Result<()> {
+        // [L5] Compile-time proof that `Qs1ServerState::client_key` is held directly in
+        // `Zeroizing<Vec<u8>>` (satisfying `ZeroizeOnDrop`) from allocation through state
+        // construction, plus runtime verification across both TLS 1.3 cipher suites.
+        fn assert_zeroizing_client_key(_key: &Zeroizing<Vec<u8>>) {}
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<Zeroizing<Vec<u8>>>();
+
+        // 1. AES-256-GCM-SHA384 (64-byte hybrid PQ Z)
+        {
+            let wire = WirePair::new()?;
+            let mut ctx_p = wire.p_session.new_context()?;
+            let mut ctx_v = wire.v_session.new_context()?;
+            let mut ferret_p = DualFerretClient::new();
+            let mut ferret_v = DualFerretServer::new();
+            tokio::try_join!(
+                ferret_p.prewarm_sequential(&mut ctx_p, 1_500_000, 10_000),
+                ferret_v.prewarm_sequential(&mut ctx_v, 1_500_000, 10_000),
+            )?;
+
+            let z = [0x73u8; 64];
+            let h_ch_sh = [0x21u8; 48];
+            let h_ch_sf = [0x43u8; 48];
+            let secrets = derive_all_native_secrets_384(&z, &h_ch_sh, &h_ch_sf);
+            let params = HandshakeParams::Sha384 {
+                h_ch_sh,
+                h_ch_sf,
+                expected_s_hs_traffic: secrets.s_hs_traffic,
+            };
+            let (qs1_p, qs1_v) = tokio::try_join!(
+                Qs1ClientState::init_connection_with_suite(&mut ctx_p, &ferret_p, 64, &params),
+                Qs1ServerState::init_connection_with_suite(&mut ctx_v, &ferret_v, &z, &params),
+            )?;
+            assert_zeroizing_client_key(&qs1_v.client_key);
+            assert_eq!(qs1_v.client_key(), &secrets.client_key_0);
+            assert_eq!(qs1_v.client_key_256(), Some(secrets.client_key_0));
+            drop(qs1_p);
+            drop(qs1_v);
+            wire.close().await;
+        }
+
+        // 2. AES-128-GCM-SHA256 (32-byte Z) + early failure on mismatched `s_hs_traffic`
+        {
+            let wire = WirePair::new()?;
+            let mut ctx_p = wire.p_session.new_context()?;
+            let mut ctx_v = wire.v_session.new_context()?;
+            let mut ferret_p = DualFerretClient::new();
+            let mut ferret_v = DualFerretServer::new();
+            tokio::try_join!(
+                ferret_p.prewarm_sequential(&mut ctx_p, 1_000_000, 10_000),
+                ferret_v.prewarm_sequential(&mut ctx_v, 1_000_000, 10_000),
+            )?;
+
+            let z = [0x51u8; 32];
+            let h_ch_sh = [0x12u8; 32];
+            let h_ch_sf = [0x34u8; 32];
+            let secrets = derive_all_native_secrets(&z, &h_ch_sh, &h_ch_sf);
+            let params = HandshakeParams::Sha256 {
+                h_ch_sh,
+                h_ch_sf,
+                expected_s_hs_traffic: secrets.s_hs_traffic,
+            };
+
+            let mut ctx_p0 = wire.p_session.new_context()?;
+            let mut ctx_v0 = wire.v_session.new_context()?;
+            let (qs1_p0, qs1_v0) = tokio::try_join!(
+                Qs1ClientState::init_connection_with_suite(&mut ctx_p0, &ferret_p, 32, &params),
+                Qs1ServerState::init_connection_with_suite(&mut ctx_v0, &ferret_v, &z, &params),
+            )?;
+            assert_zeroizing_client_key(&qs1_v0.client_key);
+            assert_eq!(qs1_v0.client_key(), &secrets.client_key_0);
+            assert_eq!(qs1_v0.client_key_0(), secrets.client_key_0);
+            drop(qs1_p0);
+            drop(qs1_v0);
+
+            // Poisoning `ferret_v` mid-exchange MUST abort `init_connection_with_suite` cleanly
+            // without leaving an unwiped key or hanging the peer.
+            let mut ctx_p1 = wire.p_session.new_context()?;
+            let mut ctx_v1 = wire.v_session.new_context()?;
+            let (_, v1) = wire.snapshot();
+            *wire.v_poison_trigger.lock().unwrap() = Some((v1 + 64, ferret_v.poisoned.clone()));
+            let res = tokio::try_join!(
+                Qs1ClientState::init_connection_with_suite(&mut ctx_p1, &ferret_p, 32, &params),
+                Qs1ServerState::init_connection_with_suite(&mut ctx_v1, &ferret_v, &z, &params),
+            );
+            assert!(res.is_err(), "mid-init poisoned server pool must fail closed");
+            assert!(ferret_v.is_poisoned());
+            wire.close().await;
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn rcot_poison_state_concurrent_drain_is_serialized_and_never_misses_ready_output() {
+        use std::sync::atomic::AtomicUsize;
+
+        // [M2] Reproduce the exact concurrent drain race:
+        // Entry 0 is a pending RCOT output; Entry 1 pauses Thread 1 inside `drain_abandoned_outputs`
+        // AFTER Thread 1 already polled Entry 0 as Pending. While Thread 1 is paused, Thread 2
+        // delivers Entry 0's RCOT blocks and calls `drain_abandoned_outputs()`.
+        // Because `drain_abandoned_outputs()` serializes the entire sweep under the `abandoned`
+        // mutex, Thread 2 waits for Thread 1 to finish and immediately scrubs Entry 0 instead of
+        // observing a transiently empty registry.
+        struct TrackedOut {
+            out: RCOTSenderOutput<Block>,
+            scrubbed: Arc<AtomicUsize>,
+        }
+        fn scrub_tracked(t: &mut TrackedOut) {
+            scrub_rcot_sender_output(&mut t.out);
+            t.scrubbed.fetch_add(1, Ordering::SeqCst);
+        }
+
+        struct PauseOnFirstPollEntry {
+            entered_tx: Option<std::sync::mpsc::Sender<()>>,
+            pause_ms: u64,
+        }
+        impl AbandonedRcotEntry for PauseOnFirstPollEntry {
+            fn poll_and_scrub(&mut self) -> AbandonedPoll {
+                if let Some(tx) = self.entered_tx.take() {
+                    let _ = tx.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(self.pause_ms));
+                }
+                AbandonedPoll::Pending
+            }
+        }
+
+        let poison = RcotPoisonState::new();
+        let scrubbed = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = new_output::<TrackedOut>();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+
+        // Park Entry 0 (target RCOT receiver) followed by Entry 1 (synchronization barrier).
+        poison.park_abandoned_output(Box::new(PendingAbandonedRcot {
+            inner: Some(rx),
+            scrub: scrub_tracked,
+            _marker: PhantomData,
+        }));
+        poison.park_abandoned_output(Box::new(PauseOnFirstPollEntry {
+            entered_tx: Some(entered_tx),
+            pause_ms: 40,
+        }));
+        assert_eq!(poison.abandoned.lock().unwrap().len(), 2);
+
+        let poison_t1 = poison.clone();
+        let t1 = std::thread::spawn(move || {
+            poison_t1.drain_abandoned_outputs();
+        });
+
+        // Wait until Thread 1 has already polled Entry 0 as `Pending` and entered Entry 1.
+        entered_rx.recv().unwrap();
+
+        // Thread 2 delivers Entry 0's payload and immediately calls `drain_abandoned_outputs()`.
+        tx.send(TrackedOut {
+            out: RCOTSenderOutput {
+                id: Default::default(),
+                keys: vec![Block::new([0xABu8; 16]); 4],
+            },
+            scrubbed: scrubbed.clone(),
+        });
+        poison.drain_abandoned_outputs();
+        t1.join().unwrap();
+
+        assert_eq!(
+            scrubbed.load(Ordering::SeqCst),
+            1,
+            "concurrent flush drain MUST NOT miss Entry 0 that became ready during another drain"
+        );
+        assert_eq!(
+            poison.abandoned.lock().unwrap().len(),
+            1,
+            "only the permanently pending barrier entry should remain"
+        );
+    }
+
+    #[test]
+    fn rcot_poison_state_park_abandoned_output_is_o1_per_registration() {
+        use std::sync::atomic::AtomicUsize;
+
+        // [L2] Parking N pending receivers must NOT rescan previously parked entries (O(1) per
+        // drop instead of O(N^2) across batch cancellation).
+        struct CountingEntry {
+            polls: Arc<AtomicUsize>,
+            ready_at_poll: Option<usize>,
+        }
+        impl AbandonedRcotEntry for CountingEntry {
+            fn poll_and_scrub(&mut self) -> AbandonedPoll {
+                let n = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.ready_at_poll == Some(n) {
+                    AbandonedPoll::Drained
+                } else {
+                    AbandonedPoll::Pending
+                }
+            }
+        }
+
+        const N: usize = 64;
+        let poison = RcotPoisonState::new();
+        let mut counters = Vec::with_capacity(N);
+        for _ in 0..N {
+            let polls = Arc::new(AtomicUsize::new(0));
+            counters.push(polls.clone());
+            poison.park_abandoned_output(Box::new(CountingEntry {
+                polls,
+                ready_at_poll: None,
+            }));
+        }
+
+        assert_eq!(poison.abandoned.lock().unwrap().len(), N);
+        // Each parked entry was polled ONLY during its own registration (fast path + lock
+        // re-check = 2 polls), NEVER rescanned when subsequent entries were parked.
+        for (idx, c) in counters.iter().enumerate() {
+            assert_eq!(
+                c.load(Ordering::SeqCst),
+                2,
+                "entry {idx} must be polled only for its own park (O(1)), not rescanned"
+            );
+        }
+
+        // An entry that becomes ready between the unlocked fast path and the locked re-check is
+        // scrubbed immediately and NOT pushed into the registry.
+        let racing_polls = Arc::new(AtomicUsize::new(0));
+        poison.park_abandoned_output(Box::new(CountingEntry {
+            polls: racing_polls.clone(),
+            ready_at_poll: Some(2),
+        }));
+        assert_eq!(racing_polls.load(Ordering::SeqCst), 2);
+        assert_eq!(poison.abandoned.lock().unwrap().len(), N);
+
+        // Full sweep via `drain_abandoned_outputs()` polls every parked entry once.
+        poison.drain_abandoned_outputs();
+        for (idx, c) in counters.iter().enumerate() {
+            assert_eq!(
+                c.load(Ordering::SeqCst),
+                3,
+                "drain_abandoned_outputs must poll entry {idx} exactly once"
+            );
+        }
+    }
+
+    #[test]
+    fn zeroize_decode_future_wipes_packed_bitvec_on_conversion_and_cancellation() {
+        // [M4] Verify `ZeroizingBitVec` bit-to-byte conversion matches LSB0 order, wipes its
+        // backing `u32` words cleanly, rejects bit/byte mismatches, and `ZeroizeDecodeFuture`
+        // handles both exact-array decoding (`s_hs_traffic` 32B/48B) and drop-on-cancellation.
+        fn bytes_to_lsb0_bitvec(data: &[u8]) -> BitVec {
+            let mut bv = BitVec::with_capacity(data.len() * 8);
+            for &byte in data {
+                for bit_idx in 0..8 {
+                    bv.push(((byte >> bit_idx) & 1) != 0);
+                }
+            }
+            bv
+        }
+
+        // 1. 48-byte SHA-384 and 32-byte SHA-256 `s_hs_traffic` raw decode round-trips.
+        let s_hs_48: [u8; 48] = std::array::from_fn(|i| (i as u8).wrapping_mul(7) ^ 0x5A);
+        let (raw48, mut op48) =
+            DecodeFuture::<BitVec>::new(Slice::from_range_unchecked(0..48 * 8));
+        op48.send(bytes_to_lsb0_bitvec(&s_hs_48)).unwrap();
+        let mut fut48 = ZeroizeDecodeFuture::new(raw48);
+        let decoded48 = fut48.try_recv_array::<48>("test s_hs_48").unwrap();
+        assert_eq!(*decoded48, s_hs_48);
+
+        let s_hs_32: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(13) ^ 0xC3);
+        let (raw32, mut op32) =
+            DecodeFuture::<BitVec>::new(Slice::from_range_unchecked(0..32 * 8));
+        op32.send(bytes_to_lsb0_bitvec(&s_hs_32)).unwrap();
+        let mut fut32 = ZeroizeDecodeFuture::new(raw32);
+        let decoded32 = fut32.try_recv_array::<32>("test s_hs_32").unwrap();
+        assert_eq!(*decoded32, s_hs_32);
+
+        // 2. Non-byte-aligned and wrong-length raw `BitVec`s fail closed cleanly.
+        let mut odd_bits = BitVec::new();
+        odd_bits.push(true);
+        odd_bits.push(false);
+        odd_bits.push(true);
+        let odd_zbv = ZeroizingBitVec(odd_bits);
+        assert!(odd_zbv.to_zeroizing_padded_block(1, "odd").is_err());
+        assert!(odd_zbv.to_zeroizing_array::<1>("odd").is_err());
+
+        // 3. `ZeroizingBitVec::zeroize()` overwrites every backing `u32` word in place.
+        let mut zbv = ZeroizingBitVec(bytes_to_lsb0_bitvec(&s_hs_48));
+        assert!(zbv.0.as_raw_slice().iter().any(|&w| w != 0));
+        zbv.0.as_raw_mut_slice().zeroize();
+        assert!(zbv.0.as_raw_slice().iter().all(|&w| w == 0));
+        drop(zbv);
+
+        // 4. Dropping a ready `ZeroizeDecodeFuture` without consuming drains and scrubs the
+        //    buffered `BitVec` inside `Drop` (`needs_drop` is true).
+        assert!(std::mem::needs_drop::<ZeroizeDecodeFuture>());
+        let (raw_cancel, mut op_cancel) =
+            DecodeFuture::<BitVec>::new(Slice::from_range_unchecked(0..32 * 8));
+        op_cancel.send(bytes_to_lsb0_bitvec(&s_hs_32)).unwrap();
+        let fut_cancel = ZeroizeDecodeFuture::new(raw_cancel);
+        drop(fut_cancel);
+    }
+
+    #[tokio::test]
+    async fn qs1_server_init_connection_future_guards_z_before_first_poll() -> Result<()> {
+        // [L3] `Qs1ServerState::init_connection` wraps `z` in `Zeroizing<[u8; 32]>` synchronously
+        // BEFORE constructing the returned `Send` future so even dropping the future before its
+        // first poll runs `Zeroizing`'s destructor.
+        fn assert_send_and_needs_drop<F: Future + Send>(_: &F) {
+            assert!(
+                std::mem::needs_drop::<F>(),
+                "init_connection future must run Zeroizing drop even when dropped unpolled"
+            );
+        }
+
+        let wire = WirePair::new()?;
+        let mut ctx_p = wire.p_session.new_context()?;
+        let mut ctx_v = wire.v_session.new_context()?;
+        let mut ferret_p = DualFerretClient::new();
+        let mut ferret_v = DualFerretServer::new();
+        tokio::try_join!(
+            ferret_p.prewarm_sequential(&mut ctx_p, 1_000_000, 10_000),
+            ferret_v.prewarm_sequential(&mut ctx_v, 1_000_000, 10_000),
+        )?;
+
+        let z = [0x6Bu8; 32];
+        let h_ch_sh = [0x11u8; 32];
+        let h_ch_sf = [0x22u8; 32];
+        let secrets = derive_all_native_secrets(&z, &h_ch_sh, &h_ch_sf);
+
+        // 1. Construct the compatibility `init_connection` future and drop it BEFORE first poll.
+        //    Open a matching unused client context so `tlsn-mux` stream IDs remain in lockstep.
+        {
+            let _ctx_p_unused = wire.p_session.new_context()?;
+            let mut ctx_unpolled = wire.v_session.new_context()?;
+            let unpolled_fut = Qs1ServerState::init_connection(
+                &ferret_v,
+                &mut ctx_unpolled,
+                z,
+                h_ch_sh,
+                h_ch_sf,
+                secrets.s_hs_traffic,
+            );
+            assert_send_and_needs_drop(&unpolled_fut);
+            drop(unpolled_fut);
+        }
+
+        // 2. Pool remains healthy and normal `init_connection` succeeds end-to-end.
+        let mut ctx_p0 = wire.p_session.new_context()?;
+        let mut ctx_v0 = wire.v_session.new_context()?;
+        let (qs1_p, qs1_v) = tokio::try_join!(
+            Qs1ClientState::init_connection(
+                &ferret_p,
+                &mut ctx_p0,
+                h_ch_sh,
+                h_ch_sf,
+                secrets.s_hs_traffic,
+            ),
+            Qs1ServerState::init_connection(
+                &ferret_v,
+                &mut ctx_v0,
+                z,
+                h_ch_sh,
+                h_ch_sf,
+                secrets.s_hs_traffic,
+            ),
+        )?;
+        assert_eq!(qs1_v.client_key_0(), secrets.client_key_0);
+        assert_eq!(qs1_v.client_iv_0(), secrets.client_iv_0);
+        drop(qs1_p);
+        drop(qs1_v);
+        wire.close().await;
+        Ok(())
+    }
+
+    #[test]
+    fn alloc_pub_secret_array_assigns_public_inputs_by_ref_on_prover_and_verifier() {
+        let keystream = Zeroizing::new([
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ]);
+
+        // 1. ZkProver (QS-2 client role) via `&mut dyn Vm<Binary>`.
+        let ferret_p = DualFerretClient::new();
+        let mut prover_vm = ZkProver::new(Default::default(), ferret_p.qs2_receiver.clone());
+        let prover_ref = alloc_pub_secret_array(&mut prover_vm, &keystream).unwrap();
+        assert_eq!(prover_vm.get(prover_ref).unwrap(), Some(*keystream));
+
+        // 2. ZkVerifier (QS-2 server role) via `&mut dyn Vm<Binary>`.
+        let ferret_v = DualFerretServer::new();
+        let mut verifier_vm = ZkVerifier::new(
+            Default::default(),
+            ferret_v.delta_v,
+            ferret_v.qs2_sender.clone(),
+        );
+        let verifier_ref = alloc_pub_secret_array(&mut verifier_vm, &keystream).unwrap();
+        assert_eq!(verifier_vm.get(verifier_ref).unwrap(), Some(*keystream));
+    }
+
+    #[test]
+    fn secret_macs_eq_16_verifies_constant_time_without_leaking_secret_bytes_on_panic() {
+        let expected: [u8; 16] = [
+            0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE, 0x13, 0x37, 0x42, 0x99, 0x71, 0x82,
+            0x93, 0xA4,
+        ];
+        let mut wrong = expected;
+        wrong[7] ^= 0x01;
+
+        let make_macs = |bytes: &[u8; 16]| -> Vec<Mac> {
+            let mut macs = Vec::with_capacity(128);
+            for &b in bytes {
+                for bit in 0..8 {
+                    let ptr = ((b >> bit) & 1) != 0;
+                    let mut blk = Block::ZERO;
+                    blk.set_lsb(ptr);
+                    macs.push(Mac::from(blk));
+                }
+            }
+            macs
+        };
+
+        let matching_macs = make_macs(&expected);
+        assert!(secret_macs_eq_16(&matching_macs, &expected));
+
+        let mismatched_macs = make_macs(&wrong);
+        assert!(!secret_macs_eq_16(&mismatched_macs, &expected));
+
+        // Verify a panic using the fixed-message pattern never includes any secret byte values.
+        let fixed_msg = "QS-1 server MAC pointer bits mismatch (H)";
+        let panic_res = std::panic::catch_unwind(|| {
+            assert!(secret_macs_eq_16(&mismatched_macs, &expected), "{fixed_msg}");
+        });
+        let payload = panic_res.expect_err("mismatched secret MACs must trigger assertion");
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .expect("string panic payload");
+        assert_eq!(msg, fixed_msg);
+        assert!(!msg.contains("222")); // 0xDE decimal
+        assert!(!msg.contains("173")); // 0xAD decimal
+        assert!(!msg.contains("de"));
     }
 }

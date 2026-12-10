@@ -9,17 +9,23 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fmt, fs,
-    io::{Read as _, Write as _},
+    io::Read as _,
     path::{Path, PathBuf},
     str::FromStr,
     sync::OnceLock,
 };
 
+#[cfg(any(unix, test))]
+use std::io::Write as _;
+
 #[cfg(unix)]
-use std::ffi::{CStr, CString};
+use std::collections::VecDeque;
+#[cfg(unix)]
+use std::ffi::{CStr, CString, OsString};
 #[cfg(unix)]
 use std::os::unix::{
-    fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+    ffi::{OsStrExt as _, OsStringExt as _},
+    fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     io::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd, RawFd},
 };
 
@@ -82,6 +88,31 @@ const MINIMAL_CLAUDE_JSON: &str = "{\"hasCompletedOnboarding\":true}\n";
 // 1. Ephemeral Clean Workspace (`CleanWorkspace`)
 // ============================================================================
 
+/// A sensitive credential literal extracted directly from the exact bytes staged into a
+/// [`CleanWorkspace`] (`codex_home/auth.json`, `claude_home/.credentials.json`,
+/// `fake_home/.gemini/oauth_creds.json`, `fake_home/.gemini/google_accounts.json`) so callers
+/// (e.g. `noldor run`) can seed credential leak tracking BEFORE launching the child process
+/// (`[R15-SC-H3]`).
+///
+/// Implements redacted [`fmt::Debug`] (never prints `bytes`) and stores `bytes` in
+/// [`Zeroizing<Vec<u8>>`] so staged secret values are wiped from memory on [`Drop`].
+pub struct StagedCredentialSecret {
+    pub kind: &'static str,
+    pub bytes: Zeroizing<Vec<u8>>,
+}
+
+impl fmt::Debug for StagedCredentialSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StagedCredentialSecret")
+            .field("kind", &self.kind)
+            .field(
+                "bytes",
+                &format_args!("<redacted {} bytes>", self.bytes.len()),
+            )
+            .finish()
+    }
+}
+
 /// Ephemeral isolated workspace for launching `claude`, `codex`, or `agy` under `noldor run`.
 ///
 /// Creates a private `0o700` temporary root directory containing an empty `0o700` `workdir/`
@@ -89,12 +120,11 @@ const MINIMAL_CLAUDE_JSON: &str = "{\"hasCompletedOnboarding\":true}\n";
 ///
 /// On [`Drop`], any copied credential files strictly inside `root` are best-effort wiped
 /// with zeros before unlinking, and `root` is recursively removed unless `keep_on_drop` is set.
-#[derive(Debug)]
 pub struct CleanWorkspace {
     root: PathBuf,
     workdir: PathBuf,
     #[cfg(unix)]
-    root_dir_fd: Option<OwnedFd>,
+    root_dir_file: Option<fs::File>,
     #[cfg(unix)]
     root_dev_ino: Option<(u64, u64)>,
     #[cfg(target_os = "linux")]
@@ -102,9 +132,54 @@ pub struct CleanWorkspace {
     #[cfg(target_os = "linux")]
     linux_open_strategy: LinuxOpenStrategy,
     codex_home: Option<PathBuf>,
+    staged_codex_auth_json: Option<Zeroizing<Vec<u8>>>,
+    staged_agy_auth_hints: Option<Vec<String>>,
+    staged_credential_secrets: Vec<StagedCredentialSecret>,
+    prepared_for_claude_profile: bool,
     claude_home: Option<PathBuf>,
     cert_dir: Option<PathBuf>,
     keep_on_drop: bool,
+}
+
+impl fmt::Debug for CleanWorkspace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("CleanWorkspace");
+        s.field("root", &self.root).field("workdir", &self.workdir);
+        #[cfg(unix)]
+        {
+            s.field("root_dir_file", &self.root_dir_file.is_some())
+                .field("root_dev_ino", &self.root_dev_ino);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            s.field("root_mnt_id", &self.root_mnt_id)
+                .field("linux_open_strategy", &self.linux_open_strategy);
+        }
+        let redacted_auth = self
+            .staged_codex_auth_json
+            .as_ref()
+            .map(|b| format!("<redacted {} bytes>", b.len()));
+        let redacted_agy_hints = self
+            .staged_agy_auth_hints
+            .as_ref()
+            .map(|h| format!("<redacted {} hint(s)>", h.len()));
+        let redacted_secrets = format!(
+            "<redacted {} secret(s)>",
+            self.staged_credential_secrets.len()
+        );
+        s.field("codex_home", &self.codex_home)
+            .field("staged_codex_auth_json", &redacted_auth)
+            .field("staged_agy_auth_hints", &redacted_agy_hints)
+            .field("staged_credential_secrets", &redacted_secrets)
+            .field(
+                "prepared_for_claude_profile",
+                &self.prepared_for_claude_profile,
+            )
+            .field("claude_home", &self.claude_home)
+            .field("cert_dir", &self.cert_dir)
+            .field("keep_on_drop", &self.keep_on_drop)
+            .finish()
+    }
 }
 
 impl CleanWorkspace {
@@ -116,7 +191,7 @@ impl CleanWorkspace {
             root: isolated.root,
             workdir: isolated.workdir,
             #[cfg(unix)]
-            root_dir_fd: isolated.root_dir_fd,
+            root_dir_file: isolated.root_dir_file,
             #[cfg(unix)]
             root_dev_ino: isolated.root_dev_ino,
             #[cfg(target_os = "linux")]
@@ -124,10 +199,215 @@ impl CleanWorkspace {
             #[cfg(target_os = "linux")]
             linux_open_strategy: isolated.linux_open_strategy,
             codex_home: None,
+            staged_codex_auth_json: None,
+            staged_agy_auth_hints: None,
+            staged_credential_secrets: Vec::new(),
+            prepared_for_claude_profile: false,
             claude_home: None,
             cert_dir: None,
             keep_on_drop: false,
         })
+    }
+
+    #[cfg(unix)]
+    fn root_fd(&self) -> Result<RawFd> {
+        self.root_dir_file
+            .as_ref()
+            .map(|f| f.as_raw_fd())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "CleanWorkspace at {} is missing retained root directory descriptor",
+                    self.root.display()
+                )
+            })
+    }
+
+    #[cfg(unix)]
+    fn create_root_subdir_fd(&self, name: &CStr, display_path: &Path) -> Result<fs::File> {
+        let root_fd = self.root_fd()?;
+        create_private_dir_at_fd(root_fd, name, display_path)
+            .with_context(|| format!("create private directory {}", display_path.display()))
+    }
+
+    #[cfg(unix)]
+    fn open_or_create_root_subdir_fd(&self, name: &CStr, display_path: &Path) -> Result<fs::File> {
+        let root_fd = self.root_fd()?;
+        open_or_create_private_dir_at_fd(root_fd, name, display_path)
+            .with_context(|| format!("open or create private directory {}", display_path.display()))
+    }
+
+    #[cfg(unix)]
+    fn remove_root_subdir_if_empty(&self, name: &CStr) {
+        if let Some(ref root_file) = self.root_dir_file {
+            // SAFETY: `root_file` is an open directory fd and `name` is NUL-terminated.
+            let _ = unsafe {
+                libc::unlinkat(root_file.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR)
+            };
+        }
+    }
+
+    #[cfg(unix)]
+    fn has_root_rel_regular_file(&self, rel_components: &[&str]) -> bool {
+        let Some((leaf, parents)) = rel_components.split_last() else {
+            return false;
+        };
+        let Some(ref root_file) = self.root_dir_file else {
+            return false;
+        };
+        let Some((expected_dev, _)) = self.root_dev_ino else {
+            return false;
+        };
+        let mut current: Option<fs::File> = None;
+        for comp in parents {
+            let Ok(c_comp) = CString::new(comp.as_bytes()) else {
+                return false;
+            };
+            let base_fd = current
+                .as_ref()
+                .map_or_else(|| root_file.as_raw_fd(), |f| f.as_raw_fd());
+            // SAFETY: `base_fd` is an open directory fd and `c_comp` is NUL-terminated.
+            let fd = unsafe {
+                libc::openat(
+                    base_fd,
+                    c_comp.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return false;
+            }
+            // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
+            let dir_file = unsafe { fs::File::from_raw_fd(fd) };
+            let Ok(meta) = dir_file.metadata() else {
+                return false;
+            };
+            if !meta.file_type().is_dir() || meta.dev() != expected_dev {
+                return false;
+            }
+            current = Some(dir_file);
+        }
+        let Ok(c_leaf) = CString::new(leaf.as_bytes()) else {
+            return false;
+        };
+        let dir_fd = current
+            .as_ref()
+            .map_or_else(|| root_file.as_raw_fd(), |f| f.as_raw_fd());
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir_fd` is an open directory fd and `c_leaf` is NUL-terminated.
+        let rc = unsafe {
+            libc::fstatat(dir_fd, c_leaf.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+        };
+        rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFREG && (st.st_dev as u64) == expected_dev
+    }
+
+    /// Re-verifies before child launch that `self.root` STILL resolves through trusted,
+    /// non-replaceable ancestors to the exact retained `root_dir_file` `(dev, ino)` with
+    /// owner-only `0o700` permissions, `nlink >= 1`, trusted local POSIX mount, and no unsafe
+    /// extended/POSIX/NFSv4 ACLs (`[R14-SC-H3]`).
+    pub fn verify_root_integrity(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let root_file = self.root_dir_file.as_ref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "CleanWorkspace at {} is missing retained root directory descriptor",
+                    self.root.display()
+                )
+            })?;
+            let (expected_dev, expected_ino) = self.root_dev_ino.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "CleanWorkspace at {} is missing expected root (dev, ino)",
+                    self.root.display()
+                )
+            })?;
+            // SAFETY: `geteuid()` has no preconditions and always succeeds.
+            let euid = unsafe { libc::geteuid() };
+            let fd_meta = root_file.metadata().with_context(|| {
+                format!(
+                    "fstat retained isolated sandbox root at {}",
+                    self.root.display()
+                )
+            })?;
+            if !fd_meta.file_type().is_dir()
+                || fd_meta.dev() != expected_dev
+                || fd_meta.ino() != expected_ino
+                || fd_meta.uid() != euid
+                || (fd_meta.mode() & 0o7777) != 0o700
+                || fd_meta.nlink() < 1
+            {
+                bail!(
+                    "retained isolated sandbox root {} failed integrity verification (uid={}, euid={euid}, mode={:04o}, nlink={})",
+                    self.root.display(),
+                    fd_meta.uid(),
+                    fd_meta.mode() & 0o7777,
+                    fd_meta.nlink()
+                );
+            }
+            verify_no_unsafe_acl_on_fd(
+                root_file.as_raw_fd(),
+                &self.root,
+                "isolated sandbox root",
+                true,
+            )
+            .with_context(|| {
+                format!(
+                    "verify isolated sandbox root ACL/mount at {}",
+                    self.root.display()
+                )
+            })?;
+
+            let (parent, root_c) =
+                split_parent_and_child_cstr(&self.root, "isolated sandbox root")
+                    .with_context(|| format!("resolve isolated sandbox root {}", self.root.display()))?;
+            let parent_dir = open_verified_parent_dir_no_acl(&parent, "isolated sandbox root")
+                .with_context(|| {
+                    format!(
+                        "re-verify isolated sandbox root ancestors for {}",
+                        self.root.display()
+                    )
+                })?;
+            // SAFETY: `parent_dir` is a verified open directory fd and `root_c` is NUL-terminated.
+            let reopened_fd = unsafe {
+                libc::openat(
+                    parent_dir.as_raw_fd(),
+                    root_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if reopened_fd < 0 {
+                return Err(std::io::Error::last_os_error()).with_context(|| {
+                    format!(
+                        "re-open isolated sandbox root {} before child launch",
+                        self.root.display()
+                    )
+                });
+            }
+            // SAFETY: `reopened_fd` was just returned by `openat` and is exclusively owned here.
+            let reopened_file = unsafe { fs::File::from_raw_fd(reopened_fd) };
+            let reopened_meta = reopened_file.metadata().with_context(|| {
+                format!(
+                    "fstat re-opened isolated sandbox root {}",
+                    self.root.display()
+                )
+            })?;
+            if !reopened_meta.file_type().is_dir()
+                || reopened_meta.dev() != expected_dev
+                || reopened_meta.ino() != expected_ino
+            {
+                bail!(
+                    "isolated sandbox root {} was substituted before child launch (expected dev/ino ({expected_dev}, {expected_ino}), got ({}, {}))",
+                    self.root.display(),
+                    reopened_meta.dev(),
+                    reopened_meta.ino()
+                );
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            Err(anyhow::Error::new(
+                unsupported_non_unix_private_staging_error(),
+            ))
+        }
     }
 
     /// Prepares an isolated workspace for Codex CLI (`codex exec`).
@@ -135,12 +415,25 @@ impl CleanWorkspace {
     /// - Creates `codex_home/` (`0o700`) inside the ephemeral sandbox root.
     /// - Copies **only** `auth.json` (`0o600`) from `source_codex_home` (defaulting to
     ///   `$CODEX_HOME` or `$HOME/.codex`) — **never** copies `AGENTS.md`, `instructions.md`,
-    ///   `history.jsonl`, `sessions/`, `skills/`, or user `config.toml`.
+    ///   `history.jsonl`, `sessions/`, `skills/`, or user `config.toml` — and retains the exact
+    ///   staged bytes in a zeroizing buffer exposed via [`Self::staged_codex_auth_json`].
     /// - Writes a clean minimal `config.toml` (`0o600`) pointing Codex to `relay_base_url`
     ///   with analytics, history persistence, feedback, and update checks disabled.
     pub fn prepare_codex(
         source_codex_home: Option<&Path>,
         relay_base_url: &str,
+    ) -> Result<Self> {
+        Self::prepare_codex_inner(
+            source_codex_home,
+            relay_base_url,
+            env_var_non_empty("OPENAI_API_KEY"),
+        )
+    }
+
+    fn prepare_codex_inner(
+        source_codex_home: Option<&Path>,
+        relay_base_url: &str,
+        has_openai_api_key: bool,
     ) -> Result<Self> {
         validate_relay_base_url(relay_base_url)?;
 
@@ -148,19 +441,44 @@ impl CleanWorkspace {
         let mut ws = Self::prepare_empty()?;
 
         let codex_home = ws.root.join("codex_home");
+        #[cfg(unix)]
+        let codex_home_dir = ws
+            .create_root_subdir_fd(c"codex_home", &codex_home)
+            .with_context(|| format!("create isolated codex_home at {}", codex_home.display()))?;
+        #[cfg(not(unix))]
         create_private_dir(&codex_home)
             .with_context(|| format!("create isolated codex_home at {}", codex_home.display()))?;
         ws.codex_home = Some(codex_home.clone());
 
         let src_auth = src_dir.join("auth.json");
         if src_auth.is_file() {
-            copy_private_file(&src_auth, &codex_home.join("auth.json")).with_context(|| {
+            #[cfg(unix)]
+            let staged_auth = copy_private_file_at_fd(
+                &src_auth,
+                codex_home_dir.as_raw_fd(),
+                c"auth.json",
+                &codex_home.join("auth.json"),
+            )
+            .with_context(|| {
                 format!(
                     "copy Codex auth.json from {} into isolated sandbox",
                     src_auth.display()
                 )
             })?;
-        } else if !env_var_non_empty("OPENAI_API_KEY") {
+            #[cfg(not(unix))]
+            let staged_auth =
+                copy_private_file(&src_auth, &codex_home.join("auth.json")).with_context(|| {
+                    format!(
+                        "copy Codex auth.json from {} into isolated sandbox",
+                        src_auth.display()
+                    )
+                })?;
+            extract_staged_credential_secrets_from_json_bytes(
+                staged_auth.as_slice(),
+                &mut ws.staged_credential_secrets,
+            );
+            ws.staged_codex_auth_json = Some(staged_auth);
+        } else if !has_openai_api_key {
             bail!(
                 "Codex auth.json not found at {} (and OPENAI_API_KEY is not set)",
                 src_auth.display()
@@ -183,6 +501,15 @@ impl CleanWorkspace {
              [feedback]\n\
              enabled = false\n"
         );
+        #[cfg(unix)]
+        write_private_file_at_fd(
+            codex_home_dir.as_raw_fd(),
+            c"config.toml",
+            &codex_home.join("config.toml"),
+            config_toml.as_bytes(),
+        )
+        .context("write minimal Codex config.toml")?;
+        #[cfg(not(unix))]
         write_private_file(&codex_home.join("config.toml"), config_toml.as_bytes())
             .context("write minimal Codex config.toml")?;
 
@@ -241,33 +568,82 @@ impl CleanWorkspace {
 
         let mut staged_oauth = false;
         let mut created_claude_home = false;
+        #[cfg(unix)]
+        let mut claude_home_dir: Option<fs::File> = None;
         if let Some(src_creds) = candidate_dir
             .as_ref()
             .map(|d| d.join(".credentials.json"))
             .filter(|p| p.is_file())
         {
             let claude_home = ws.root.join("claude_home");
-            create_private_dir(&claude_home).with_context(|| {
-                format!("create isolated claude_home at {}", claude_home.display())
-            })?;
-            created_claude_home = true;
-            staged_oauth = copy_minimized_claude_credentials(
-                &src_creds,
-                &claude_home.join(".credentials.json"),
-            )
-            .with_context(|| {
-                format!(
-                    "copy minimized Claude .credentials.json from {} into isolated sandbox",
-                    src_creds.display()
+            #[cfg(unix)]
+            {
+                let dir_file = ws
+                    .create_root_subdir_fd(c"claude_home", &claude_home)
+                    .with_context(|| {
+                        format!("create isolated claude_home at {}", claude_home.display())
+                    })?;
+                created_claude_home = true;
+                if let Some(staged_claude_creds) = copy_minimized_claude_credentials_at_fd(
+                    &src_creds,
+                    dir_file.as_raw_fd(),
+                    c".credentials.json",
+                    &claude_home.join(".credentials.json"),
                 )
-            })?;
-            if staged_oauth {
-                write_private_file(
-                    &claude_home.join(".claude.json"),
-                    MINIMAL_CLAUDE_JSON.as_bytes(),
+                .with_context(|| {
+                    format!(
+                        "copy minimized Claude .credentials.json from {} into isolated sandbox",
+                        src_creds.display()
+                    )
+                })? {
+                    extract_staged_credential_secrets_from_json_bytes(
+                        staged_claude_creds.as_slice(),
+                        &mut ws.staged_credential_secrets,
+                    );
+                    staged_oauth = true;
+                }
+                if staged_oauth {
+                    write_private_file_at_fd(
+                        dir_file.as_raw_fd(),
+                        c".claude.json",
+                        &claude_home.join(".claude.json"),
+                        MINIMAL_CLAUDE_JSON.as_bytes(),
+                    )
+                    .context("write minimal isolated .claude.json")?;
+                    ws.claude_home = Some(claude_home);
+                }
+                claude_home_dir = Some(dir_file);
+            }
+            #[cfg(not(unix))]
+            {
+                create_private_dir(&claude_home).with_context(|| {
+                    format!("create isolated claude_home at {}", claude_home.display())
+                })?;
+                created_claude_home = true;
+                if let Some(staged_claude_creds) = copy_minimized_claude_credentials(
+                    &src_creds,
+                    &claude_home.join(".credentials.json"),
                 )
-                .context("write minimal isolated .claude.json")?;
-                ws.claude_home = Some(claude_home);
+                .with_context(|| {
+                    format!(
+                        "copy minimized Claude .credentials.json from {} into isolated sandbox",
+                        src_creds.display()
+                    )
+                })? {
+                    extract_staged_credential_secrets_from_json_bytes(
+                        staged_claude_creds.as_slice(),
+                        &mut ws.staged_credential_secrets,
+                    );
+                    staged_oauth = true;
+                }
+                if staged_oauth {
+                    write_private_file(
+                        &claude_home.join(".claude.json"),
+                        MINIMAL_CLAUDE_JSON.as_bytes(),
+                    )
+                    .context("write minimal isolated .claude.json")?;
+                    ws.claude_home = Some(claude_home);
+                }
             }
         }
 
@@ -279,25 +655,57 @@ impl CleanWorkspace {
                 // active `CLAUDE_CONFIG_DIR`) so Claude Code resolves the matching Keychain
                 // service entry (`[R10-SC-M5]`).
                 if created_claude_home {
-                    let _ = fs::remove_dir(ws.root.join("claude_home"));
+                    #[cfg(unix)]
+                    {
+                        drop(claude_home_dir);
+                        ws.remove_root_subdir_if_empty(c"claude_home");
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = fs::remove_dir(ws.root.join("claude_home"));
+                    }
                 }
                 ws.claude_home = explicit_dir.or(env_dir);
+                ws.prepared_for_claude_profile = true;
             } else {
                 // Non-macOS (no Keychain fallback) OR explicit `ANTHROPIC_API_KEY` mode:
                 // isolate `claude_home` inside `ws.root` so real `HOME` / host `~/.claude` are never exposed.
                 let claude_home = ws.root.join("claude_home");
-                if !created_claude_home {
-                    create_private_dir(&claude_home).with_context(|| {
-                        format!("create isolated claude_home at {}", claude_home.display())
-                    })?;
+                #[cfg(unix)]
+                {
+                    let dir_file = match claude_home_dir {
+                        Some(f) => f,
+                        None => ws
+                            .create_root_subdir_fd(c"claude_home", &claude_home)
+                            .with_context(|| {
+                                format!("create isolated claude_home at {}", claude_home.display())
+                            })?,
+                    };
+                    write_private_file_at_fd(
+                        dir_file.as_raw_fd(),
+                        c".claude.json",
+                        &claude_home.join(".claude.json"),
+                        MINIMAL_CLAUDE_JSON.as_bytes(),
+                    )
+                    .context("write minimal isolated .claude.json")?;
                 }
-                write_private_file(
-                    &claude_home.join(".claude.json"),
-                    MINIMAL_CLAUDE_JSON.as_bytes(),
-                )
-                .context("write minimal isolated .claude.json")?;
+                #[cfg(not(unix))]
+                {
+                    if !created_claude_home {
+                        create_private_dir(&claude_home).with_context(|| {
+                            format!("create isolated claude_home at {}", claude_home.display())
+                        })?;
+                    }
+                    write_private_file(
+                        &claude_home.join(".claude.json"),
+                        MINIMAL_CLAUDE_JSON.as_bytes(),
+                    )
+                    .context("write minimal isolated .claude.json")?;
+                }
                 ws.claude_home = Some(claude_home);
             }
+        } else {
+            ws.prepared_for_claude_profile = true;
         }
 
         Ok(ws)
@@ -316,32 +724,68 @@ impl CleanWorkspace {
     ///   `credential-user-scope` on Linux) — never copying personal `~/.gemini/GEMINI.md`,
     ///   `mcp_config.json`, `config.json`, skills, hooks, or conversation history.
     pub fn prepare_agy() -> Result<Self> {
-        let mut ws = Self::prepare_empty()?;
-
-        let certs_dir = ws.root.join("certs");
-        create_private_dir(&certs_dir)
-            .with_context(|| format!("create isolated certs dir at {}", certs_dir.display()))?;
-        ws.cert_dir = Some(certs_dir);
-
-        let fake_home = ws.root.join("fake_home");
-        create_private_dir(&fake_home)
-            .with_context(|| format!("create isolated agy fake_home at {}", fake_home.display()))?;
-        let xdg_config = ws.root.join("xdg_config");
-        create_private_dir(&xdg_config)
-            .with_context(|| format!("create isolated agy xdg_config at {}", xdg_config.display()))?;
-
         let real_home = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
         let real_xdg_config = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        stage_minimal_agy_auth(
-            real_home.as_deref(),
-            real_xdg_config.as_deref(),
+        Self::prepare_agy_from_home(real_home.as_deref(), real_xdg_config.as_deref())
+    }
+
+    fn prepare_agy_from_home(
+        real_home: Option<&Path>,
+        real_xdg_config: Option<&Path>,
+    ) -> Result<Self> {
+        let mut ws = Self::prepare_empty()?;
+
+        let certs_dir = ws.root.join("certs");
+        let fake_home = ws.root.join("fake_home");
+        let xdg_config = ws.root.join("xdg_config");
+
+        #[cfg(unix)]
+        let (fake_home_dir, xdg_config_dir) = {
+            let _certs_dir = ws
+                .create_root_subdir_fd(c"certs", &certs_dir)
+                .with_context(|| format!("create isolated certs dir at {}", certs_dir.display()))?;
+            let fake_home_dir = ws
+                .create_root_subdir_fd(c"fake_home", &fake_home)
+                .with_context(|| {
+                    format!("create isolated agy fake_home at {}", fake_home.display())
+                })?;
+            let xdg_config_dir = ws
+                .create_root_subdir_fd(c"xdg_config", &xdg_config)
+                .with_context(|| {
+                    format!("create isolated agy xdg_config at {}", xdg_config.display())
+                })?;
+            (fake_home_dir, xdg_config_dir)
+        };
+        #[cfg(not(unix))]
+        {
+            create_private_dir(&certs_dir)
+                .with_context(|| format!("create isolated certs dir at {}", certs_dir.display()))?;
+            create_private_dir(&fake_home).with_context(|| {
+                format!("create isolated agy fake_home at {}", fake_home.display())
+            })?;
+            create_private_dir(&xdg_config).with_context(|| {
+                format!("create isolated agy xdg_config at {}", xdg_config.display())
+            })?;
+        }
+        ws.cert_dir = Some(certs_dir);
+
+        #[cfg(unix)]
+        let staged = stage_minimal_agy_auth_at_fds(
+            real_home,
+            real_xdg_config,
+            fake_home_dir.as_raw_fd(),
             &fake_home,
+            xdg_config_dir.as_raw_fd(),
             &xdg_config,
         )?;
+        #[cfg(not(unix))]
+        let staged = stage_minimal_agy_auth(real_home, real_xdg_config, &fake_home, &xdg_config)?;
+        ws.staged_agy_auth_hints = Some(staged.pii_hints);
+        ws.staged_credential_secrets = staged.secrets;
 
         Ok(ws)
     }
@@ -361,6 +805,144 @@ impl CleanWorkspace {
         self.codex_home.as_deref()
     }
 
+    /// Exact bytes read from the source Codex `auth.json` and staged into the isolated
+    /// `codex_home/auth.json` (`None` when running in pure `OPENAI_API_KEY` mode without an
+    /// `auth.json` file). Stored in a `Zeroizing<Vec<u8>>` so `cmd_run` can inspect the exact
+    /// staged bytes for endpoint routing without a second filesystem read (`[R13-SC-M6]`).
+    pub fn staged_codex_auth_json(&self) -> Option<&[u8]> {
+        self.staged_codex_auth_json.as_deref().map(Vec::as_slice)
+    }
+
+    /// PII hints (emails, Google/opaque account IDs, JWT `sub` claims) extracted directly from
+    /// the exact Gemini credential bytes (`oauth_creds.json` / `google_accounts.json`) staged
+    /// into this AGY workspace (`Some(&[])` if prepared for AGY with no file-based Gemini
+    /// credentials present, `None` for non-AGY workspaces) so `noldor run` never reopens host
+    /// Gemini files after staging (`[R15-SC-M3]`).
+    pub fn staged_agy_auth_hints(&self) -> Option<&[String]> {
+        self.staged_agy_auth_hints.as_deref()
+    }
+
+    /// All sensitive credential literals (`refresh_token`, `access_token`, `id_token`, API keys,
+    /// client secrets, etc.) extracted directly from the exact credential bytes staged into this
+    /// workspace (`codex_home/auth.json`, `claude_home/.credentials.json`,
+    /// `fake_home/.gemini/{oauth_creds,google_accounts}.json`), retained in [`Zeroizing<Vec<u8>>`]
+    /// so `noldor run` can seed `RunCredentialTracker` BEFORE launching the child process
+    /// (`[R15-SC-H3]`).
+    pub fn staged_credential_secrets(&self) -> &[StagedCredentialSecret] {
+        &self.staged_credential_secrets
+    }
+
+    /// Returns the typed [`StagedAuthProfile`] describing the exact credentials/hints staged into
+    /// this workspace so [`collect_local_pii_hints_for_staged_profile`] never rediscovers
+    /// unrelated host auth profiles on API-key-only Codex or AGY runs (`[R15-SC-M3 / R15-SC-L1]`).
+    pub fn staged_auth_profile(&self) -> StagedAuthProfile<'_> {
+        StagedAuthProfile::Staged {
+            codex_auth_json: self.staged_codex_auth_json(),
+            agy_hints: self.staged_agy_auth_hints(),
+            include_claude_profile: self.prepared_for_claude_profile,
+        }
+    }
+
+    /// Atomically writes `config.toml` (`0o600`) inside the isolated `codex_home/` strictly via
+    /// the retained workspace root directory descriptor (`root_dir_file` -> `openat("codex_home",
+    /// O_DIRECTORY | O_NOFOLLOW)` -> temp file `openat(O_CREAT | O_EXCL | O_NOFOLLOW)` + `0o600` +
+    /// ACL clear/verify -> `renameat`), after re-verifying [`Self::verify_root_integrity`] so a
+    /// substituted workspace pathname can never redirect the config rewrite (`[R15-SC-L2]`).
+    pub fn write_codex_config_toml(&self, contents: &str) -> Result<()> {
+        let codex_home = self.codex_home.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("CleanWorkspace was not prepared for Codex (codex_home is unset)")
+        })?;
+        self.verify_root_integrity()?;
+        #[cfg(unix)]
+        {
+            let root_fd = self.root_fd()?;
+            let (expected_dev, _) = self.root_dev_ino.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "CleanWorkspace at {} is missing expected root (dev, ino)",
+                    self.root.display()
+                )
+            })?;
+            // SAFETY: `root_fd` is a verified open directory fd and `c"codex_home"` is NUL-terminated.
+            let dir_fd = unsafe {
+                libc::openat(
+                    root_fd,
+                    c"codex_home".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if dir_fd < 0 {
+                return Err(std::io::Error::last_os_error()).with_context(|| {
+                    format!(
+                        "open isolated codex_home via retained root fd at {}",
+                        codex_home.display()
+                    )
+                });
+            }
+            // SAFETY: `dir_fd` was just returned by `openat` and is exclusively owned here.
+            let dir_file = unsafe { fs::File::from_raw_fd(dir_fd) };
+            // SAFETY: `geteuid()` has no preconditions and always succeeds.
+            let euid = unsafe { libc::geteuid() };
+            let meta = dir_file.metadata().with_context(|| {
+                format!("fstat isolated codex_home at {}", codex_home.display())
+            })?;
+            if !meta.file_type().is_dir()
+                || meta.dev() != expected_dev
+                || meta.uid() != euid
+                || (meta.mode() & 0o7777) != 0o700
+                || meta.nlink() < 1
+            {
+                bail!(
+                    "isolated codex_home at {} failed integrity verification (uid={}, euid={euid}, mode={:04o}, nlink={})",
+                    codex_home.display(),
+                    meta.uid(),
+                    meta.mode() & 0o7777,
+                    meta.nlink()
+                );
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(expected_mnt_id) = self.root_mnt_id {
+                let actual_mnt_id = linux_fd_mnt_id(dir_file.as_raw_fd()).with_context(|| {
+                    format!(
+                        "inspect Linux mount ID for isolated codex_home at {}",
+                        codex_home.display()
+                    )
+                })?;
+                if actual_mnt_id != Some(expected_mnt_id) {
+                    bail!(
+                        "isolated codex_home at {} crossed mount boundary (expected mnt_id={expected_mnt_id}, got {actual_mnt_id:?})",
+                        codex_home.display()
+                    );
+                }
+            }
+            verify_no_unsafe_acl_on_fd(
+                dir_file.as_raw_fd(),
+                codex_home,
+                "isolated codex_home",
+                true,
+            )
+            .with_context(|| {
+                format!(
+                    "verify isolated codex_home ACL/mount at {}",
+                    codex_home.display()
+                )
+            })?;
+            write_private_file_atomic_at_fd(
+                dir_file.as_raw_fd(),
+                c"config.toml",
+                &codex_home.join("config.toml"),
+                contents.as_bytes(),
+            )
+            .context("atomically update minimal Codex config.toml via retained workspace fd")
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (codex_home, contents);
+            Err(anyhow::Error::new(
+                unsupported_non_unix_private_staging_error(),
+            ))
+        }
+    }
+
     /// `CLAUDE_CONFIG_DIR` to pass to Claude Code (either isolated inside `root` for
     /// file-based OAuth, or the recorded source dir for macOS Keychain mode).
     pub fn claude_home(&self) -> Option<&Path> {
@@ -375,6 +957,12 @@ impl CleanWorkspace {
     /// Private temporary directory (`<root>/tmp`, `0o700`) for child process `TMPDIR`.
     pub fn workspace_temp_dir(&self) -> PathBuf {
         let dir = self.root.join("tmp");
+        #[cfg(unix)]
+        if let Some(ref root_file) = self.root_dir_file {
+            let _ = open_or_create_private_dir_at_fd(root_file.as_raw_fd(), c"tmp", &dir);
+            return dir;
+        }
+        #[cfg(not(unix))]
         ensure_private_dir_if_missing(&dir);
         dir
     }
@@ -399,25 +987,24 @@ impl CleanWorkspace {
     }
 }
 
-#[cfg(not(unix))]
-fn is_real_non_symlink_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| {
-        let ft = meta.file_type();
-        !ft.is_symlink() && ft.is_dir()
-    })
-}
-
 impl Drop for CleanWorkspace {
     fn drop(&mut self) {
+        if let Some(ref mut hints) = self.staged_agy_auth_hints {
+            for hint in hints.iter_mut() {
+                hint.zeroize();
+            }
+            hints.clear();
+        }
         if self.keep_on_drop {
             return;
         }
         #[cfg(unix)]
         {
-            if let Some(root_fd) = self.root_dir_fd.as_ref() {
+            if let Some(root_file) = self.root_dir_file.as_ref() {
+                let root_fd = root_file.as_raw_fd();
                 let expected_root_dev = self.root_dev_ino.map(|(dev, _)| dev).or_else(|| {
                     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                    let rc = unsafe { libc::fstat(root_fd.as_raw_fd(), &mut st) };
+                    let rc = unsafe { libc::fstat(root_fd, &mut st) };
                     (rc == 0).then_some(st.st_dev as u64)
                 });
                 if let Some(root_dev) = expected_root_dev {
@@ -426,19 +1013,17 @@ impl Drop for CleanWorkspace {
                         #[cfg(target_os = "linux")]
                         root_mnt_id: self
                             .root_mnt_id
-                            .or_else(|| linux_fd_mnt_id(root_fd.as_raw_fd()).ok().flatten()),
+                            .or_else(|| linux_fd_mnt_id(root_fd).ok().flatten()),
                         #[cfg(target_os = "linux")]
                         open_strategy: self.linux_open_strategy,
                     };
-                    // Descriptor-relative cleanup anchored at the original `root_dir_fd` with strict
+                    // Descriptor-relative cleanup anchored at the original `root_dir_file` with strict
                     // mount-boundary enforcement:
                     // 1. Unlink `fake_home/Library/Keychains` symlink first strictly via `openat`/`unlinkat`.
-                    unlink_keychains_symlink_at(root_fd.as_raw_fd(), anchor);
+                    unlink_keychains_symlink_at(root_fd, anchor);
                     // 2. Iteratively wipe bounded non-sparse staged credential files and unlink ALL
-                    //    entries strictly under `root_dir_fd` on the same mount at arbitrary depth.
-                    if let Err(err) =
-                        best_effort_wipe_and_unlink_tree_at(root_fd.as_raw_fd(), anchor)
-                    {
+                    //    entries strictly under `root_dir_file` on the same mount at arbitrary depth.
+                    if let Err(err) = best_effort_wipe_and_unlink_tree_at(root_fd, anchor) {
                         tracing::warn!(
                             root = %self.root.display(),
                             error = %err,
@@ -448,11 +1033,11 @@ impl Drop for CleanWorkspace {
                 } else {
                     tracing::warn!(
                         root = %self.root.display(),
-                        "CleanWorkspace cleanup skipped: failed to determine root_dir_fd st_dev"
+                        "CleanWorkspace cleanup skipped: failed to determine root_dir_file st_dev"
                     );
                 }
                 // 3. Remove `self.root` ONLY IF `lstat(&self.root)` STILL matches the original
-                //    `(root_dev, root_ino)` while `root_dir_fd` remains open (preventing inode reuse).
+                //    `(root_dev, root_ino)` while `root_dir_file` remains open (preventing inode reuse).
                 if let Some((expected_dev, expected_ino)) = self.root_dev_ino
                     && let Ok(lmeta) = fs::symlink_metadata(&self.root)
                     && !lmeta.file_type().is_symlink()
@@ -473,18 +1058,7 @@ impl Drop for CleanWorkspace {
         }
         #[cfg(not(unix))]
         {
-            let fake_home = self.root.join("fake_home");
-            let fake_library = fake_home.join("Library");
-            if is_real_non_symlink_dir(&fake_home) && is_real_non_symlink_dir(&fake_library) {
-                let keychains_link = fake_library.join("Keychains");
-                if fs::symlink_metadata(&keychains_link)
-                    .is_ok_and(|meta| meta.file_type().is_symlink())
-                {
-                    let _ = fs::remove_file(&keychains_link);
-                }
-            }
-            best_effort_wipe_dir_files_iterative(&self.root);
-            let _ = fs::remove_dir_all(&self.root);
+            cleanup_workspace_root_non_unix(&self.root);
         }
     }
 }
@@ -564,11 +1138,22 @@ fn select_isolated_temp_bases() -> Vec<PathBuf> {
     select_isolated_temp_bases_from(&candidates, home.as_deref())
 }
 
+/// [R14-SC-M5] Fails closed with [`std::io::ErrorKind::Unsupported`] on non-Unix platforms
+/// where owner-only POSIX permissions and descriptor ACL verification cannot be established
+/// without inheriting default OS security descriptors.
+#[cfg(any(not(unix), test))]
+fn unsupported_non_unix_private_staging_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "private sandbox directory and credential staging require Unix owner-only permissions and ACL verification",
+    )
+}
+
 struct IsolatedRoot {
     root: PathBuf,
     workdir: PathBuf,
     #[cfg(unix)]
-    root_dir_fd: Option<OwnedFd>,
+    root_dir_file: Option<fs::File>,
     #[cfg(unix)]
     root_dev_ino: Option<(u64, u64)>,
     #[cfg(target_os = "linux")]
@@ -583,50 +1168,66 @@ fn create_isolated_root() -> Result<IsolatedRoot> {
 }
 
 fn create_isolated_root_from_bases(bases: &[PathBuf]) -> Result<IsolatedRoot> {
-    if bases.is_empty() {
-        bail!(
-            "no isolated temporary base directory outside $HOME is available for CleanWorkspace (refusing to create sandbox inside personal home directory)"
-        );
+    #[cfg(not(unix))]
+    {
+        let _ = bases;
+        Err(anyhow::Error::new(
+            unsupported_non_unix_private_staging_error(),
+        ))
     }
-    let mut last_err: Option<anyhow::Error> = None;
+    #[cfg(unix)]
+    {
+        if bases.is_empty() {
+            bail!(
+                "no isolated temporary base directory outside $HOME is available for CleanWorkspace (refusing to create sandbox inside personal home directory)"
+            );
+        }
+        let mut last_err: Option<anyhow::Error> = None;
 
-    for base_tmp in bases {
-        for _ in 0..16 {
-            let suffix = random_hex(8);
-            let root = base_tmp.join(format!("w-{suffix}"));
-            match create_private_dir_raw(&root) {
-                Ok(()) => {
-                    #[cfg(unix)]
-                    let root_dir_fd_tuple = {
-                        let dir_file = match fs::OpenOptions::new()
-                            .read(true)
-                            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                            .open(&root)
-                        {
-                            Ok(f) => f,
-                            Err(err) => {
-                                let _ = fs::remove_dir(&root);
-                                return Err(err).with_context(|| {
-                                    format!(
-                                        "open isolated sandbox root dir fd at {}",
-                                        root.display()
-                                    )
-                                });
-                            }
-                        };
-                        let meta = match dir_file.metadata() {
+        for base_tmp in bases {
+            let parent_dir = match open_verified_parent_dir_no_acl(base_tmp, "isolated sandbox root")
+            {
+                Ok(dir) => dir,
+                Err(err) => {
+                    last_err = Some(anyhow::Error::new(err).context(format!(
+                        "verify isolated sandbox temp base at {}",
+                        base_tmp.display()
+                    )));
+                    continue;
+                }
+            };
+            for _ in 0..16 {
+                let suffix = random_hex(8);
+                let root_name = format!("w-{suffix}");
+                let root_c = CString::new(root_name.as_bytes()).expect("hex suffix has no NUL");
+                let root = base_tmp.join(&root_name);
+                match create_private_dir_at_fd(parent_dir.as_raw_fd(), &root_c, &root) {
+                    Ok(root_dir_file) => {
+                        let meta = match root_dir_file.metadata() {
                             Ok(m) if m.file_type().is_dir() => m,
                             Ok(_) => {
-                                drop(dir_file);
-                                let _ = fs::remove_dir(&root);
+                                drop(root_dir_file);
+                                unsafe {
+                                    libc::unlinkat(
+                                        parent_dir.as_raw_fd(),
+                                        root_c.as_ptr(),
+                                        libc::AT_REMOVEDIR,
+                                    );
+                                }
                                 bail!(
                                     "isolated sandbox root {} is not a directory",
                                     root.display()
                                 );
                             }
                             Err(err) => {
-                                drop(dir_file);
-                                let _ = fs::remove_dir(&root);
+                                drop(root_dir_file);
+                                unsafe {
+                                    libc::unlinkat(
+                                        parent_dir.as_raw_fd(),
+                                        root_c.as_ptr(),
+                                        libc::AT_REMOVEDIR,
+                                    );
+                                }
                                 return Err(err).with_context(|| {
                                     format!("fstat isolated sandbox root at {}", root.display())
                                 });
@@ -634,88 +1235,96 @@ fn create_isolated_root_from_bases(bases: &[PathBuf]) -> Result<IsolatedRoot> {
                         };
                         let dev_ino = (meta.dev(), meta.ino());
                         #[cfg(target_os = "linux")]
-                        let mnt_id = linux_fd_mnt_id(dir_file.as_raw_fd()).ok().flatten();
-                        #[cfg(target_os = "linux")]
-                        {
-                            (Some(OwnedFd::from(dir_file)), Some(dev_ino), mnt_id)
-                        }
-                        #[cfg(not(target_os = "linux"))]
-                        {
-                            (Some(OwnedFd::from(dir_file)), Some(dev_ino))
-                        }
-                    };
-                    #[cfg(target_os = "linux")]
-                    let (root_dir_fd, root_dev_ino, root_mnt_id) = root_dir_fd_tuple;
-                    #[cfg(all(unix, not(target_os = "linux")))]
-                    let (root_dir_fd, root_dev_ino) = root_dir_fd_tuple;
+                        let root_mnt_id = linux_fd_mnt_id(root_dir_file.as_raw_fd()).ok().flatten();
 
-                    let workdir = root.join("workdir");
-                    if let Err(err) = create_private_dir(&workdir) {
-                        #[cfg(unix)]
-                        {
-                            if let (Some(fd), Some((expected_dev, expected_ino))) =
-                                (root_dir_fd.as_ref(), root_dev_ino)
+                        // Create `workdir` directly relative to the retained `root_dir_file` fd
+                        // (zero pathname reopens between root creation and staging, `[R14-SC-H3]`).
+                        let workdir = root.join("workdir");
+                        if let Err(err) = create_private_dir_at_fd(
+                            root_dir_file.as_raw_fd(),
+                            c"workdir",
+                            &workdir,
+                        ) {
+                            let (expected_dev, expected_ino) = dev_ino;
+                            let anchor = UnixMountAnchor {
+                                root_dev: expected_dev,
+                                #[cfg(target_os = "linux")]
+                                root_mnt_id,
+                                #[cfg(target_os = "linux")]
+                                open_strategy: LinuxOpenStrategy::Openat2,
+                            };
+                            let _ = best_effort_wipe_and_unlink_tree_at(
+                                root_dir_file.as_raw_fd(),
+                                anchor,
+                            );
+                            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                            if unsafe {
+                                libc::fstatat(
+                                    parent_dir.as_raw_fd(),
+                                    root_c.as_ptr(),
+                                    &mut st,
+                                    libc::AT_SYMLINK_NOFOLLOW,
+                                )
+                            } == 0
+                                && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                                && st.st_dev as u64 == expected_dev
+                                && st.st_ino as u64 == expected_ino
                             {
-                                let anchor = UnixMountAnchor {
-                                    root_dev: expected_dev,
-                                    #[cfg(target_os = "linux")]
-                                    root_mnt_id,
-                                    #[cfg(target_os = "linux")]
-                                    open_strategy: LinuxOpenStrategy::Openat2,
-                                };
-                                let _ = best_effort_wipe_and_unlink_tree_at(
-                                    fd.as_raw_fd(),
-                                    anchor,
-                                );
-                                if let Ok(lmeta) = fs::symlink_metadata(&root)
-                                    && !lmeta.file_type().is_symlink()
-                                    && lmeta.file_type().is_dir()
-                                    && lmeta.dev() == expected_dev
-                                    && lmeta.ino() == expected_ino
-                                {
-                                    let _ = fs::remove_dir(&root);
+                                unsafe {
+                                    libc::unlinkat(
+                                        parent_dir.as_raw_fd(),
+                                        root_c.as_ptr(),
+                                        libc::AT_REMOVEDIR,
+                                    );
                                 }
                             }
+                            return Err(err).with_context(|| {
+                                format!("create clean workdir at {}", workdir.display())
+                            });
                         }
-                        #[cfg(not(unix))]
-                        {
-                            let _ = fs::remove_dir_all(&root);
-                        }
-                        return Err(err).with_context(|| {
-                            format!("create clean workdir at {}", workdir.display())
-                        });
-                    }
-                    // [R8-SC-M8 / R9-SC-L1] On Linux, probe the mount-safe cleanup mechanism
-                    // (`openat2`, or mount-ID-verified `openat`/`statx(STATX_MNT_ID)` when a
-                    // kernel/seccomp filter returns `ENOSYS` or `EPERM` for `openat2`) on the
-                    // empty workspace BEFORE returning so callers (`prepare_codex`,
-                    // `prepare_claude`, `prepare_agy`) NEVER stage credentials into a directory
-                    // that `Drop` would refuse to descend into and remove.
-                    #[cfg(target_os = "linux")]
-                    let linux_open_strategy = if let (Some(fd), Some((expected_dev, expected_ino))) =
-                        (root_dir_fd.as_ref(), root_dev_ino)
-                    {
-                        match probe_linux_cleanup_viability(
-                            fd.as_raw_fd(),
-                            expected_dev,
+
+                        // [R8-SC-M8 / R9-SC-L1] On Linux, probe the mount-safe cleanup mechanism
+                        // (`openat2`, or mount-ID-verified `openat`/`statx(STATX_MNT_ID)` when a
+                        // kernel/seccomp filter returns `ENOSYS` or `EPERM` for `openat2`) on the
+                        // empty workspace BEFORE returning so callers (`prepare_codex`,
+                        // `prepare_claude`, `prepare_agy`) NEVER stage credentials into a directory
+                        // that `Drop` would refuse to descend into and remove.
+                        #[cfg(target_os = "linux")]
+                        let linux_open_strategy = match probe_linux_cleanup_viability(
+                            root_dir_file.as_raw_fd(),
+                            dev_ino.0,
                             root_mnt_id,
                         ) {
                             Ok(strategy) => strategy,
                             Err(err) => {
+                                let (expected_dev, expected_ino) = dev_ino;
                                 let _ = unsafe {
                                     libc::unlinkat(
-                                        fd.as_raw_fd(),
+                                        root_dir_file.as_raw_fd(),
                                         c"workdir".as_ptr(),
                                         libc::AT_REMOVEDIR,
                                     )
                                 };
-                                if let Ok(lmeta) = fs::symlink_metadata(&root)
-                                    && !lmeta.file_type().is_symlink()
-                                    && lmeta.file_type().is_dir()
-                                    && lmeta.dev() == expected_dev
-                                    && lmeta.ino() == expected_ino
+                                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                                if unsafe {
+                                    libc::fstatat(
+                                        parent_dir.as_raw_fd(),
+                                        root_c.as_ptr(),
+                                        &mut st,
+                                        libc::AT_SYMLINK_NOFOLLOW,
+                                    )
+                                } == 0
+                                    && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                                    && st.st_dev as u64 == expected_dev
+                                    && st.st_ino as u64 == expected_ino
                                 {
-                                    let _ = fs::remove_dir(&root);
+                                    unsafe {
+                                        libc::unlinkat(
+                                            parent_dir.as_raw_fd(),
+                                            root_c.as_ptr(),
+                                            libc::AT_REMOVEDIR,
+                                        );
+                                    }
                                 }
                                 last_err = Some(anyhow::Error::new(err).context(format!(
                                     "Linux mount-safe workspace cleanup probe failed on {} (refusing to stage credentials without working openat2 or statx STATX_MNT_ID)",
@@ -723,100 +1332,1550 @@ fn create_isolated_root_from_bases(bases: &[PathBuf]) -> Result<IsolatedRoot> {
                                 )));
                                 break;
                             }
-                        }
+                        };
+
+                        return Ok(IsolatedRoot {
+                            root,
+                            workdir,
+                            root_dir_file: Some(root_dir_file),
+                            root_dev_ino: Some(dev_ino),
+                            #[cfg(target_os = "linux")]
+                            root_mnt_id,
+                            #[cfg(target_os = "linux")]
+                            linux_open_strategy,
+                        });
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => {
+                        last_err = Some(anyhow::Error::new(err).context(format!(
+                            "create isolated sandbox root at {}",
+                            root.display()
+                        )));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+        bail!("failed to allocate unique sandbox temp directory after 16 attempts")
+    }
+}
+
+/// Normalizes 32-bit sign-extended Linux `statfs::f_type` values to an unsigned 64-bit magic
+/// constant (`[R14-SC-M4]`).
+#[cfg(any(target_os = "linux", test))]
+fn normalize_linux_statfs_magic(f_type: i64) -> u64 {
+    let raw = f_type as u64;
+    if (raw >> 32) == 0xFFFF_FFFF {
+        raw & 0xFFFF_FFFF
+    } else {
+        raw
+    }
+}
+
+/// [R14-SC-M4] Strict positive allowlist of local POSIX-enforcing Linux filesystems safe for
+/// isolated workspace and credential staging. Rejects network, FUSE, and non-POSIX filesystems
+/// (CIFS/SMB/SMB2, NFS, FUSE/SSHFS, VFAT/MSDOS, NTFS, EXFAT, 9P, etc.) fail-closed.
+#[cfg(any(target_os = "linux", test))]
+fn is_linux_trusted_local_posix_fs(f_type: i64) -> bool {
+    const EXT2_3_4_SUPER_MAGIC: u64 = 0x0000_EF53;
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
+    const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
+    const OVERLAYFS_SUPER_MAGIC: u64 = 0x794C_7630;
+    const ZFS_SUPER_MAGIC: u64 = 0x2FC1_2FC1;
+    const F2FS_SUPER_MAGIC: u64 = 0xF2F5_2010;
+    const RAMFS_MAGIC: u64 = 0x8584_58F6;
+    const BCACHEFS_SUPER_MAGIC: u64 = 0xCA45_1A4E;
+    const ECRYPTFS_SUPER_MAGIC: u64 = 0x0000_F15F;
+    const JFS_SUPER_MAGIC: u64 = 0x3153_464A;
+    const REISERFS_SUPER_MAGIC: u64 = 0x5265_4973;
+
+    matches!(
+        normalize_linux_statfs_magic(f_type),
+        EXT2_3_4_SUPER_MAGIC
+            | TMPFS_MAGIC
+            | XFS_SUPER_MAGIC
+            | BTRFS_SUPER_MAGIC
+            | OVERLAYFS_SUPER_MAGIC
+            | ZFS_SUPER_MAGIC
+            | F2FS_SUPER_MAGIC
+            | RAMFS_MAGIC
+            | BCACHEFS_SUPER_MAGIC
+            | ECRYPTFS_SUPER_MAGIC
+            | JFS_SUPER_MAGIC
+            | REISERFS_SUPER_MAGIC
+    )
+}
+
+/// macOS `<sys/mount.h>` `MNT_LOCAL` (`0x0000_1000`).
+#[cfg(any(target_os = "macos", test))]
+const MACOS_MNT_LOCAL: u32 = 0x0000_1000;
+/// macOS `<sys/mount.h>` `MNT_IGNORE_OWNERSHIP` / `MNT_UNKNOWNPERMISSIONS` (`0x0020_0000`).
+#[cfg(any(target_os = "macos", test))]
+const MACOS_MNT_IGNORE_OWNERSHIP: u32 = 0x0020_0000;
+
+/// [R14-SC-M4] Verifies a macOS mount enforces local POSIX ownership and permissions:
+/// `MNT_LOCAL` must be set, `MNT_IGNORE_OWNERSHIP` must be clear, and non-POSIX / network /
+/// FUSE filesystem types (`msdos`, `exfat`, `ntfs`, `smbfs`, `nfs`, `afpfs`, `macfuse`,
+/// `osxfuse`, `fusefs`, etc.) are rejected fail-closed.
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_trusted_local_posix_mount(f_flags: u32, fstypename: &str) -> bool {
+    if (f_flags & MACOS_MNT_LOCAL) == 0 || (f_flags & MACOS_MNT_IGNORE_OWNERSHIP) != 0 {
+        return false;
+    }
+    let lower = fstypename.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    !matches!(
+        lower.as_str(),
+        "msdos"
+            | "exfat"
+            | "ntfs"
+            | "smbfs"
+            | "nfs"
+            | "afpfs"
+            | "macfuse"
+            | "osxfuse"
+            | "fusefs"
+            | "webdav"
+            | "ftp"
+            | "cifs"
+            | "udf"
+            | "cd9660"
+    )
+}
+
+/// [R14-SC-H3] Ownership and write-protection policy for traversed strict ancestor directories:
+/// must be owned by `euid` or `root` AND either non-group/world-writable (`mode & 0o022 == 0`)
+/// or sticky (`mode & 0o1000 != 0`).
+#[cfg(any(unix, test))]
+fn is_trusted_ancestor_dir_owner_and_mode(uid: u32, euid: u32, mode: u32) -> bool {
+    let perms = mode & 0o7777;
+    let trusted_owner = uid == euid || uid == 0;
+    let protected_write = (perms & 0o022 == 0) || (perms & 0o1000 != 0);
+    trusted_owner && protected_write
+}
+
+/// [R14-SC-H3] Ownership and write-protection policy for the final parent directory hosting a
+/// private workspace root or private file/subdir: must be EITHER owner-only writable
+/// (`uid == euid && mode & 0o022 == 0`) OR sticky and owned by `euid` or `root`
+/// (`mode & 0o1000 != 0 && (uid == euid || uid == 0)`).
+#[cfg(any(unix, test))]
+fn is_trusted_parent_dir_owner_and_mode(uid: u32, euid: u32, mode: u32) -> bool {
+    let perms = mode & 0o7777;
+    let owner_only_writable = uid == euid && (perms & 0o022 == 0);
+    let sticky_trusted_owner = (perms & 0o1000 != 0) && (uid == euid || uid == 0);
+    owner_only_writable || sticky_trusted_owner
+}
+
+/// [R14-SC-H3] Parses a raw Linux `system.posix_acl_access` extended attribute and returns `true`
+/// if any non-owner entry (`ACL_USER`, `ACL_GROUP_OBJ`, `ACL_GROUP`, `ACL_OTHER`) has effective
+/// write permission (`ACL_WRITE = 0x02`), or if the xattr payload is malformed/unrecognized.
+#[cfg(any(target_os = "linux", test))]
+fn linux_posix_acl_grants_non_owner_write(raw: &[u8]) -> bool {
+    const POSIX_ACL_XATTR_VERSION: u32 = 0x0002;
+    const ACL_USER_OBJ: u16 = 0x01;
+    const ACL_USER: u16 = 0x02;
+    const ACL_GROUP_OBJ: u16 = 0x04;
+    const ACL_GROUP: u16 = 0x08;
+    const ACL_MASK: u16 = 0x10;
+    const ACL_OTHER: u16 = 0x20;
+    const ACL_WRITE: u16 = 0x02;
+
+    if raw.len() < 4 || !(raw.len() - 4).is_multiple_of(8) {
+        return true;
+    }
+    let version = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if version != POSIX_ACL_XATTR_VERSION {
+        return true;
+    }
+    let mut mask: Option<u16> = None;
+    let mut entries = Vec::new();
+    for chunk in raw[4..].chunks_exact(8) {
+        let tag = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let perm = u16::from_le_bytes([chunk[2], chunk[3]]);
+        if tag == ACL_MASK {
+            mask = Some(perm);
+        }
+        entries.push((tag, perm));
+    }
+    for (tag, perm) in entries {
+        match tag {
+            ACL_USER_OBJ | ACL_MASK => {}
+            ACL_OTHER => {
+                if (perm & ACL_WRITE) != 0 {
+                    return true;
+                }
+            }
+            ACL_USER | ACL_GROUP_OBJ | ACL_GROUP => {
+                let effective = match mask {
+                    Some(m) => perm & m,
+                    None => perm,
+                };
+                if (effective & ACL_WRITE) != 0 {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// [R14-SC-M4] Verifies that `fd` resides on a trusted local POSIX-enforcing macOS mount
+/// (`MNT_LOCAL` set, `MNT_IGNORE_OWNERSHIP` clear, non-POSIX/network/FUSE fstypes rejected).
+#[cfg(target_os = "macos")]
+fn verify_trusted_local_posix_fs_on_fd(
+    fd: RawFd,
+    display_path: &Path,
+    label: &str,
+) -> std::io::Result<()> {
+    let mut stfs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is a valid open descriptor and `stfs` points to valid writable storage.
+    if unsafe { libc::fstatfs(fd, &mut stfs) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to inspect macOS mount flags/type for {label} at {}: {err}",
+                display_path.display()
+            ),
+        ));
+    }
+    // SAFETY: `stfs.f_fstypename` is a fixed-size initialized C char array.
+    let raw_bytes: &[u8] = unsafe {
+        std::slice::from_raw_parts(
+            stfs.f_fstypename.as_ptr().cast::<u8>(),
+            stfs.f_fstypename.len(),
+        )
+    };
+    let nul_pos = raw_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(raw_bytes.len());
+    let fstype = std::str::from_utf8(&raw_bytes[..nul_pos]).unwrap_or("");
+    if !is_macos_trusted_local_posix_mount(stfs.f_flags, fstype) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing {label} on untrusted or non-POSIX macOS mount (fstype={fstype:?}, f_flags=0x{:x}) at {}",
+                stfs.f_flags,
+                display_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// [R14-SC-M4] Verifies that `fd` resides on a strictly allowlisted local POSIX-enforcing Linux
+/// filesystem (`EXT2/3/4`, `TMPFS`, `XFS`, `BTRFS`, `OVERLAYFS`, `ZFS`, `F2FS`, `RAMFS`,
+/// `BCACHEFS`, `ECRYPTFS`, `JFS`, `REISERFS`).
+#[cfg(target_os = "linux")]
+fn verify_trusted_local_posix_fs_on_fd(
+    fd: RawFd,
+    display_path: &Path,
+    label: &str,
+) -> std::io::Result<()> {
+    let mut stfs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is a valid open descriptor and `stfs` points to valid writable storage.
+    if unsafe { libc::fstatfs(fd, &mut stfs) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to inspect filesystem type for {label} at {}: {err}",
+                display_path.display()
+            ),
+        ));
+    }
+    if !is_linux_trusted_local_posix_fs(stfs.f_type as i64) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing {label} on untrusted or non-local POSIX filesystem (f_type=0x{:x}) at {}",
+                normalize_linux_statfs_magic(stfs.f_type as i64),
+                display_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn verify_trusted_local_posix_fs_on_fd(
+    _fd: RawFd,
+    display_path: &Path,
+    label: &str,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "local POSIX mount trust verification is unsupported on this Unix target for {label} at {}",
+            display_path.display()
+        ),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+struct MacosAclGuard(*mut libc::c_void);
+
+#[cfg(target_os = "macos")]
+impl Drop for MacosAclGuard {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn acl_free(obj_p: *mut libc::c_void) -> libc::c_int;
+        }
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was returned non-null by `acl_get_fd_np` or `acl_init`.
+            unsafe {
+                let _ = acl_free(self.0);
+            }
+        }
+    }
+}
+
+/// [R13-SC-M1] On macOS, inspects `ACL_TYPE_EXTENDED` (`0x100`) on an open file/directory
+/// descriptor via `acl_get_fd_np`.
+#[cfg(target_os = "macos")]
+fn fd_has_extended_acl_macos(
+    fd: RawFd,
+    display_path: &Path,
+    label: &str,
+) -> std::io::Result<bool> {
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+
+    type AclT = *mut libc::c_void;
+    type AclEntryT = *mut libc::c_void;
+
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> AclT;
+        fn acl_get_entry(
+            acl: AclT,
+            entry_id: libc::c_int,
+            entry_p: *mut AclEntryT,
+        ) -> libc::c_int;
+    }
+
+    // SAFETY: `fd` is a valid open file descriptor.
+    let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP)
+        ) {
+            return Ok(false);
+        }
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to inspect extended ACL on {label} at {}: {err}",
+                display_path.display()
+            ),
+        ));
+    }
+    let _guard = MacosAclGuard(acl);
+    let mut entry: AclEntryT = std::ptr::null_mut();
+    // SAFETY: `acl` is a non-null `acl_t` returned by `acl_get_fd_np`; freed by `_guard`.
+    let rc = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) };
+    if rc == 0 {
+        Ok(true)
+    } else if rc == -1 {
+        Ok(false)
+    } else {
+        Err(std::io::Error::other(format!(
+            "unexpected macOS acl_get_entry return value {rc} on {label} at {}",
+            display_path.display()
+        )))
+    }
+}
+
+/// [R14-SC-H3] Inspects an ancestor directory's extended macOS ACL: tolerates pure DENY ACEs
+/// (such as macOS `/Users/<user>`'s standard `group:everyone deny delete`) and read-only ALLOW
+/// ACEs, while failing closed on ANY ALLOW ACE granting write/mutation/admin rights or any
+/// unrecognized ACE tag.
+#[cfg(target_os = "macos")]
+fn verify_no_unsafe_ancestor_acl_on_fd(
+    fd: RawFd,
+    display_path: &Path,
+    label: &str,
+) -> std::io::Result<()> {
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+    const ACL_NEXT_ENTRY: libc::c_int = -1;
+    const ACL_EXTENDED_ALLOW: libc::c_uint = 1;
+    const ACL_EXTENDED_DENY: libc::c_uint = 2;
+    // macOS `<sys/acl.h>`: `ACL_READ_DATA`, `ACL_EXECUTE`, `ACL_READ_ATTRIBUTES`,
+    // `ACL_READ_EXTATTRIBUTES`, `ACL_READ_SECURITY`, `ACL_SYNCHRONIZE`.
+    const ACL_READ_ONLY_PERMS_MASK: u64 =
+        (1 << 1) | (1 << 3) | (1 << 7) | (1 << 9) | (1 << 11) | (1 << 20);
+
+    type AclT = *mut libc::c_void;
+    type AclEntryT = *mut libc::c_void;
+
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> AclT;
+        fn acl_get_entry(
+            acl: AclT,
+            entry_id: libc::c_int,
+            entry_p: *mut AclEntryT,
+        ) -> libc::c_int;
+        fn acl_get_tag_type(entry_d: AclEntryT, tag_type_p: *mut libc::c_uint) -> libc::c_int;
+        fn acl_get_permset_mask_np(entry_d: AclEntryT, mask_p: *mut u64) -> libc::c_int;
+    }
+
+    verify_trusted_local_posix_fs_on_fd(fd, display_path, label)?;
+
+    // SAFETY: `fd` is a valid open file descriptor.
+    let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP)
+        ) {
+            return Ok(());
+        }
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to inspect extended ACL on {label} at {}: {err}",
+                display_path.display()
+            ),
+        ));
+    }
+    let _guard = MacosAclGuard(acl);
+    let mut entry: AclEntryT = std::ptr::null_mut();
+    let mut entry_id = ACL_FIRST_ENTRY;
+    loop {
+        // SAFETY: `acl` is a valid non-null `acl_t` and `entry` is a valid out-pointer.
+        let rc = unsafe { acl_get_entry(acl, entry_id, &mut entry) };
+        if rc == -1 {
+            return Ok(());
+        }
+        if rc != 0 {
+            return Err(std::io::Error::other(format!(
+                "unexpected macOS acl_get_entry return value {rc} on {label} at {}",
+                display_path.display()
+            )));
+        }
+        let mut tag: libc::c_uint = 0;
+        // SAFETY: `entry` was returned by `acl_get_entry` and `tag` is valid writable memory.
+        if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to inspect macOS ACL entry tag on {label} at {}: {err}",
+                    display_path.display()
+                ),
+            ));
+        }
+        if tag == ACL_EXTENDED_DENY {
+            entry_id = ACL_NEXT_ENTRY;
+            continue;
+        }
+        if tag == ACL_EXTENDED_ALLOW {
+            let mut perm_mask: u64 = 0;
+            // SAFETY: `entry` was returned by `acl_get_entry` and `perm_mask` is writable.
+            if unsafe { acl_get_permset_mask_np(entry, &mut perm_mask) } != 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to inspect macOS ACL permission mask on {label} at {}: {err}",
+                        display_path.display()
+                    ),
+                ));
+            }
+            if (perm_mask & !ACL_READ_ONLY_PERMS_MASK) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing unsafe write-granting extended ACL on {label} at {}",
+                        display_path.display()
+                    ),
+                ));
+            }
+            entry_id = ACL_NEXT_ENTRY;
+            continue;
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing unrecognized extended ACL tag ({tag}) on {label} at {}",
+                display_path.display()
+            ),
+        ));
+    }
+}
+
+/// [R13-SC-M1 / R14-SC-M4] Rejects untrusted mounts and any unsafe extended ACL on an open macOS
+/// descriptor.
+#[cfg(target_os = "macos")]
+fn verify_no_unsafe_acl_on_fd(
+    fd: RawFd,
+    display_path: &Path,
+    label: &str,
+    _is_dir: bool,
+) -> std::io::Result<()> {
+    verify_trusted_local_posix_fs_on_fd(fd, display_path, label)?;
+    if fd_has_extended_acl_macos(fd, display_path, label)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing unsafe extended ACL on {label} at {}",
+                display_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// [R13-SC-M1 / R14-SC-M4] On macOS, verifies mount trust, strips any inherited extended ACL
+/// (`ACL_TYPE_EXTENDED`) from a newly created private directory/file descriptor BEFORE secret
+/// material is written, and re-verifies no extended ACL entries remain.
+#[cfg(target_os = "macos")]
+fn clear_and_verify_no_unsafe_acl_on_fd(
+    fd: RawFd,
+    display_path: &Path,
+    label: &str,
+    is_dir: bool,
+) -> std::io::Result<()> {
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    type AclT = *mut libc::c_void;
+
+    unsafe extern "C" {
+        fn acl_set_fd_np(fd: libc::c_int, acl: AclT, acl_type: libc::c_int) -> libc::c_int;
+        fn acl_init(count: libc::c_int) -> AclT;
+    }
+
+    verify_trusted_local_posix_fs_on_fd(fd, display_path, label)?;
+
+    if !fd_has_extended_acl_macos(fd, display_path, label)? {
+        return Ok(());
+    }
+
+    // SAFETY: `acl_init(0)` allocates an empty ACL object freed unconditionally by `_guard`.
+    let empty_acl = unsafe { acl_init(0) };
+    if empty_acl.is_null() {
+        let err = std::io::Error::last_os_error();
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to allocate empty extended ACL for {label} at {}: {err}",
+                display_path.display()
+            ),
+        ));
+    }
+    let _guard = MacosAclGuard(empty_acl);
+    // SAFETY: `fd` is a valid open file descriptor and `empty_acl` is a valid `acl_t`.
+    if unsafe { acl_set_fd_np(fd, empty_acl, ACL_TYPE_EXTENDED) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to clear inherited extended ACL on {label} at {}: {err}",
+                display_path.display()
+            ),
+        ));
+    }
+
+    verify_no_unsafe_acl_on_fd(fd, display_path, label, is_dir)
+}
+
+/// [R14-SC-H3 / R14-SC-M4] On Linux, verifies the traversed strict ancestor resides on an
+/// allowlisted local POSIX filesystem and carries no NFSv4 ACL or write-granting POSIX access ACL.
+#[cfg(target_os = "linux")]
+fn verify_no_unsafe_ancestor_acl_on_fd(
+    fd: RawFd,
+    display_path: &Path,
+    label: &str,
+) -> std::io::Result<()> {
+    verify_trusted_local_posix_fs_on_fd(fd, display_path, label)?;
+
+    // Reject any NFSv4 ACL xattr unconditionally.
+    // SAFETY: `fd` is a valid open fd, xattr name is NUL-terminated, NULL/0 queries size.
+    let nfs4_rc =
+        unsafe { libc::fgetxattr(fd, c"system.nfs4_acl".as_ptr(), std::ptr::null_mut(), 0) };
+    if nfs4_rc >= 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing unsafe NFSv4 ACL on {label} at {}",
+                display_path.display()
+            ),
+        ));
+    }
+    let nfs4_err = std::io::Error::last_os_error();
+    if !matches!(
+        nfs4_err.raw_os_error(),
+        Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+    ) {
+        return Err(std::io::Error::new(
+            nfs4_err.kind(),
+            format!(
+                "failed to inspect NFSv4 ACL on {label} at {}: {nfs4_err}",
+                display_path.display()
+            ),
+        ));
+    }
+
+    // Inspect `system.posix_acl_access` and fail closed if any non-owner write bit is granted
+    // or if the xattr cannot be read/parsed.
+    let size = unsafe {
+        libc::fgetxattr(
+            fd,
+            c"system.posix_acl_access".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if size < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+        ) {
+            return Ok(());
+        }
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to inspect POSIX access ACL on {label} at {}: {err}",
+                display_path.display()
+            ),
+        ));
+    }
+    let size = size as usize;
+    if size == 0 {
+        return Ok(());
+    }
+    if size > 65_536 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing oversized POSIX access ACL ({size} bytes) on {label} at {}",
+                display_path.display()
+            ),
+        ));
+    }
+    let mut buf = vec![0u8; size];
+    let n = unsafe {
+        libc::fgetxattr(
+            fd,
+            c"system.posix_acl_access".as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len(),
+        )
+    };
+    if n < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+        ) {
+            return Ok(());
+        }
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to read POSIX access ACL on {label} at {}: {err}",
+                display_path.display()
+            ),
+        ));
+    }
+    buf.truncate(n as usize);
+    if linux_posix_acl_grants_non_owner_write(&buf) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing write-granting POSIX access ACL on {label} at {}",
+                display_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// [R13-SC-M1 / R14-SC-M4] On Linux, enforces the strict local POSIX filesystem allowlist
+/// (rejecting CIFS/SMB/SMB2, NFS, FUSE, VFAT, NTFS, 9P, etc.) and rejects NFSv4 ACL xattrs
+/// (`system.nfs4_acl`) and POSIX ACL xattrs (`system.posix_acl_access` and, on directories,
+/// `system.posix_acl_default`) on an open descriptor.
+#[cfg(target_os = "linux")]
+fn verify_no_unsafe_acl_on_fd(
+    fd: RawFd,
+    display_path: &Path,
+    label: &str,
+    is_dir: bool,
+) -> std::io::Result<()> {
+    verify_trusted_local_posix_fs_on_fd(fd, display_path, label)?;
+
+    let check_xattr = |xattr: &CStr, kind: &str| -> std::io::Result<()> {
+        // SAFETY: `fd` is a valid open fd, `xattr` is NUL-terminated, NULL/0 queries size.
+        let rc = unsafe { libc::fgetxattr(fd, xattr.as_ptr(), std::ptr::null_mut(), 0) };
+        if rc >= 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing unsafe {kind} ACL on {label} at {}",
+                    display_path.display()
+                ),
+            ));
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+        ) {
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to inspect {kind} ACL on {label} at {}: {err}",
+                display_path.display()
+            ),
+        ))
+    };
+    check_xattr(c"system.posix_acl_access", "POSIX access")?;
+    if is_dir {
+        check_xattr(c"system.posix_acl_default", "POSIX default")?;
+    }
+    check_xattr(c"system.nfs4_acl", "NFSv4")?;
+    Ok(())
+}
+
+/// [R13-SC-M1 / R14-SC-M4] On Linux, verifies local POSIX filesystem trust, removes any inherited
+/// POSIX ACL xattrs on a newly created descriptor, and re-verifies no POSIX/NFSv4 ACLs remain.
+#[cfg(target_os = "linux")]
+fn clear_and_verify_no_unsafe_acl_on_fd(
+    fd: RawFd,
+    display_path: &Path,
+    label: &str,
+    is_dir: bool,
+) -> std::io::Result<()> {
+    verify_trusted_local_posix_fs_on_fd(fd, display_path, label)?;
+
+    let remove_xattr = |xattr: &CStr, kind: &str| -> std::io::Result<()> {
+        // SAFETY: `fd` is a valid open fd and `xattr` is NUL-terminated.
+        let rc = unsafe { libc::fremovexattr(fd, xattr.as_ptr()) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if !matches!(
+                err.raw_os_error(),
+                Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+            ) {
+                return Err(std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to clear {kind} ACL on {label} at {}: {err}",
+                        display_path.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    };
+    remove_xattr(c"system.posix_acl_access", "POSIX access")?;
+    if is_dir {
+        remove_xattr(c"system.posix_acl_default", "POSIX default")?;
+    }
+    verify_no_unsafe_acl_on_fd(fd, display_path, label, is_dir)
+}
+
+/// [R13-SC-M1] Fail closed with `ErrorKind::Unsupported` on Unix targets without explicit ACL
+/// inspection/clearing support.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn verify_no_unsafe_ancestor_acl_on_fd(
+    _fd: RawFd,
+    display_path: &Path,
+    label: &str,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "ancestor extended ACL inspection is unsupported on this Unix target for {label} at {}",
+            display_path.display()
+        ),
+    ))
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn verify_no_unsafe_acl_on_fd(
+    _fd: RawFd,
+    display_path: &Path,
+    label: &str,
+    _is_dir: bool,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "extended ACL inspection is unsupported on this Unix target for {label} at {}",
+            display_path.display()
+        ),
+    ))
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn clear_and_verify_no_unsafe_acl_on_fd(
+    _fd: RawFd,
+    display_path: &Path,
+    label: &str,
+    _is_dir: bool,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "extended ACL clearing/verification is unsupported on this Unix target for {label} at {}",
+            display_path.display()
+        ),
+    ))
+}
+
+#[cfg(unix)]
+fn split_parent_and_child_cstr(
+    path: &Path,
+    label: &str,
+) -> std::io::Result<(PathBuf, CString)> {
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{label} path {} has no final component", path.display()),
+        )
+    })?;
+    let child_c = CString::new(file_name.as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{label} filename contains NUL byte: {}", path.display()),
+        )
+    })?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    Ok((parent, child_c))
+}
+
+#[cfg(unix)]
+const MAX_SANDBOX_ANCESTOR_SYMLINKS: usize = 16;
+
+#[cfg(unix)]
+enum SandboxPathWalkComp {
+    Parent,
+    Normal(OsString),
+}
+
+#[cfg(unix)]
+fn push_sandbox_walk_comps_back(path: &Path, queue: &mut VecDeque<SandboxPathWalkComp>) {
+    use std::path::Component;
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            Component::ParentDir => queue.push_back(SandboxPathWalkComp::Parent),
+            Component::Normal(seg) => queue.push_back(SandboxPathWalkComp::Normal(seg.to_os_string())),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn push_sandbox_walk_comps_front(path: &Path, queue: &mut VecDeque<SandboxPathWalkComp>) {
+    use std::path::Component;
+    let mut comps = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            Component::ParentDir => comps.push(SandboxPathWalkComp::Parent),
+            Component::Normal(seg) => comps.push(SandboxPathWalkComp::Normal(seg.to_os_string())),
+        }
+    }
+    for comp in comps.into_iter().rev() {
+        queue.push_front(comp);
+    }
+}
+
+#[cfg(unix)]
+fn readlinkat_os_string_sandbox(
+    dirfd: RawFd,
+    name: &CStr,
+    display_path: &Path,
+) -> std::io::Result<OsString> {
+    let mut cap = 256usize;
+    loop {
+        let mut buf = vec![0u8; cap];
+        // SAFETY: `dirfd` is open, `name` is NUL-terminated, and `buf` has `cap` writable bytes.
+        let n = unsafe {
+            libc::readlinkat(
+                dirfd,
+                name.as_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let n = n as usize;
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(OsString::from_vec(buf));
+        }
+        if cap >= 65_536 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "ancestor symlink target at {} exceeds 64 KiB",
+                    display_path.display()
+                ),
+            ));
+        }
+        cap *= 2;
+    }
+}
+
+#[cfg(unix)]
+fn verify_ancestor_dir_safe(
+    dir_file: &fs::File,
+    ancestor: &Path,
+    euid: libc::uid_t,
+    label: &str,
+) -> std::io::Result<()> {
+    let meta = dir_file.metadata()?;
+    if !meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "ancestor path {} for {label} is not a directory",
+                ancestor.display()
+            ),
+        ));
+    }
+    let uid = meta.uid();
+    let mode = meta.mode() & 0o7777;
+    if !is_trusted_ancestor_dir_owner_and_mode(uid, euid, mode) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing {label} under replaceable or untrusted ancestor directory {} (uid={uid}, euid={euid}, mode={mode:04o}; requires owned by current user or root and non-group/world-writable or sticky)",
+                ancestor.display()
+            ),
+        ));
+    }
+    verify_no_unsafe_ancestor_acl_on_fd(
+        dir_file.as_raw_fd(),
+        ancestor,
+        &format!("ancestor directory of {label}"),
+    )
+}
+
+#[cfg(unix)]
+fn verify_final_parent_dir_safe(
+    dir_file: &fs::File,
+    parent: &Path,
+    euid: libc::uid_t,
+    label: &str,
+) -> std::io::Result<()> {
+    let meta = dir_file.metadata()?;
+    if !meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "parent path {} for {label} is not a directory",
+                parent.display()
+            ),
+        ));
+    }
+    let uid = meta.uid();
+    let mode = meta.mode() & 0o7777;
+    if !is_trusted_parent_dir_owner_and_mode(uid, euid, mode) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing {label} in replaceable or untrusted parent directory {} (uid={uid}, euid={euid}, mode={mode:04o}; requires owner-only writable or sticky directory owned by current user or root)",
+                parent.display()
+            ),
+        ));
+    }
+    verify_no_unsafe_acl_on_fd(
+        dir_file.as_raw_fd(),
+        parent,
+        &format!("parent directory of {label}"),
+        true,
+    )
+}
+
+#[cfg(unix)]
+fn open_root_verified_dir_fd_sandbox(
+    euid: libc::uid_t,
+    is_final: bool,
+    label: &str,
+) -> std::io::Result<fs::File> {
+    // SAFETY: static NUL-terminated path `"/"`.
+    let fd = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just returned by `libc::open` and is exclusively owned here.
+    let root_file = unsafe { fs::File::from_raw_fd(fd) };
+    if is_final {
+        verify_final_parent_dir_safe(&root_file, Path::new("/"), euid, label)?;
+    } else {
+        verify_ancestor_dir_safe(&root_file, Path::new("/"), euid, label)?;
+    }
+    Ok(root_file)
+}
+
+/// [R13-SC-M1 / R14-SC-H3 / R14-SC-M4] Walks `parent` component-by-component from `/` using
+/// `openat(cur_fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` and verifies EVERY
+/// traversed ancestor and the final parent directory for:
+/// - trusted ownership (`uid == euid || uid == 0`),
+/// - non-replaceable write protection (strict ancestors: `mode & 0o022 == 0 || sticky`; final
+///   parent: owner-only writable or sticky owned by `euid`/`root`),
+/// - trusted local POSIX mount (`MNT_LOCAL && !MNT_IGNORE_OWNERSHIP` + non-POSIX fstype rejection
+///   on macOS; strict local POSIX filesystem allowlist on Linux), and
+/// - absence of write-granting ancestor ACLs and ANY extended/POSIX/NFSv4 ACL on the final parent.
+///
+/// Follows trusted intermediate symlinks (owned by `root` or `euid` inside a protected directory)
+/// and root-owned OS final symlinks inside root-owned non-group/world-writable directories (such
+/// as macOS `/tmp -> private/tmp` and `/var -> private/var`), walking every symlink target
+/// component through the exact same checks.
+#[cfg(unix)]
+fn open_verified_parent_dir_no_acl(parent: &Path, label: &str) -> std::io::Result<fs::File> {
+    // SAFETY: `geteuid()` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+
+    let effective = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let abs_parent = if effective.is_absolute() {
+        effective.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(effective)
+    };
+
+    let mut queue = VecDeque::new();
+    push_sandbox_walk_comps_back(&abs_parent, &mut queue);
+
+    let mut cur_file = open_root_verified_dir_fd_sandbox(euid, queue.is_empty(), label)?;
+    let mut cur_path = PathBuf::from("/");
+    let mut symlinks_followed = 0usize;
+
+    while let Some(comp) = queue.pop_front() {
+        let is_final = queue.is_empty();
+        match comp {
+            SandboxPathWalkComp::Parent => {
+                let next_path = cur_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                // SAFETY: `cur_file` is an open directory fd and `".."` is NUL-terminated.
+                let fd = unsafe {
+                    libc::openat(
+                        cur_file.as_raw_fd(),
+                        c"..".as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    )
+                };
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
+                let next_file = unsafe { fs::File::from_raw_fd(fd) };
+                if is_final {
+                    verify_final_parent_dir_safe(&next_file, &next_path, euid, label)?;
+                } else {
+                    verify_ancestor_dir_safe(&next_file, &next_path, euid, label)?;
+                }
+                cur_file = next_file;
+                cur_path = next_path;
+            }
+            SandboxPathWalkComp::Normal(seg) => {
+                let c_name = CString::new(seg.as_bytes()).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "parent directory path for {label} contains NUL byte: {}",
+                            effective.display()
+                        ),
+                    )
+                })?;
+                let next_path = cur_path.join(&seg);
+                // SAFETY: `cur_file` is a verified open directory fd and `c_name` is NUL-terminated.
+                let fd = unsafe {
+                    libc::openat(
+                        cur_file.as_raw_fd(),
+                        c_name.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if fd >= 0 {
+                    // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
+                    let next_file = unsafe { fs::File::from_raw_fd(fd) };
+                    if is_final {
+                        verify_final_parent_dir_safe(&next_file, &next_path, euid, label)?;
                     } else {
-                        LinuxOpenStrategy::Openat2
+                        verify_ancestor_dir_safe(&next_file, &next_path, euid, label)?;
+                    }
+                    cur_file = next_file;
+                    cur_path = next_path;
+                    continue;
+                }
+
+                let open_err = std::io::Error::last_os_error();
+                if matches!(open_err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    let st_rc = unsafe {
+                        libc::fstatat(
+                            cur_file.as_raw_fd(),
+                            c_name.as_ptr(),
+                            &mut st,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
                     };
-                    return Ok(IsolatedRoot {
-                        root,
-                        workdir,
-                        #[cfg(unix)]
-                        root_dir_fd,
-                        #[cfg(unix)]
-                        root_dev_ino,
-                        #[cfg(target_os = "linux")]
-                        root_mnt_id,
-                        #[cfg(target_os = "linux")]
-                        linux_open_strategy,
-                    });
+                    if st_rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                        let cur_meta = cur_file.metadata()?;
+                        let cur_uid = cur_meta.uid();
+                        let cur_mode = cur_meta.mode() & 0o7777;
+                        if is_final {
+                            // Allow ONLY root-owned OS symlinks inside a root-owned non-writable
+                            // directory (e.g. macOS `/tmp -> private/tmp`), rejecting user-level
+                            // symlinked parent directories.
+                            let root_os_symlink =
+                                cur_uid == 0 && (cur_mode & 0o022) == 0 && st.st_uid == 0;
+                            if !root_os_symlink {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    format!(
+                                        "refusing symlinked parent directory {} for {label}",
+                                        next_path.display()
+                                    ),
+                                ));
+                            }
+                        } else {
+                            if !is_trusted_ancestor_dir_owner_and_mode(cur_uid, euid, cur_mode) {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    format!(
+                                        "refusing ancestor symlink {} inside unprotected directory {} (uid={cur_uid}, euid={euid}, mode={cur_mode:04o}) for {label}",
+                                        next_path.display(),
+                                        cur_path.display()
+                                    ),
+                                ));
+                            }
+                            if st.st_uid != 0 && st.st_uid != euid {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    format!(
+                                        "refusing untrusted ancestor symlink {} owned by uid {} (expected euid {euid} or root) for {label}",
+                                        next_path.display(),
+                                        st.st_uid
+                                    ),
+                                ));
+                            }
+                        }
+                        symlinks_followed += 1;
+                        if symlinks_followed > MAX_SANDBOX_ANCESTOR_SYMLINKS {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "too many ancestor symlinks (> {MAX_SANDBOX_ANCESTOR_SYMLINKS}) while resolving parent directory {} for {label}",
+                                    effective.display()
+                                ),
+                            ));
+                        }
+                        let link_target = readlinkat_os_string_sandbox(
+                            cur_file.as_raw_fd(),
+                            &c_name,
+                            &next_path,
+                        )?;
+                        let target_bytes = link_target.as_bytes();
+                        if target_bytes.is_empty() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!(
+                                    "ancestor symlink {} has empty target for {label}",
+                                    next_path.display()
+                                ),
+                            ));
+                        }
+                        push_sandbox_walk_comps_front(Path::new(&link_target), &mut queue);
+                        if target_bytes[0] == b'/' {
+                            cur_file =
+                                open_root_verified_dir_fd_sandbox(euid, queue.is_empty(), label)?;
+                            cur_path = PathBuf::from("/");
+                        } else if queue.is_empty() {
+                            verify_final_parent_dir_safe(&cur_file, &cur_path, euid, label)?;
+                        }
+                        continue;
+                    }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    last_err = Some(anyhow::Error::new(err).context(format!(
-                        "create isolated sandbox root at {}",
-                        root.display()
-                    )));
-                    break;
-                }
+                return Err(open_err);
             }
         }
     }
 
-    if let Some(err) = last_err {
-        return Err(err);
-    }
-    bail!("failed to allocate unique sandbox temp directory after 16 attempts")
+    Ok(cur_file)
 }
 
+/// [R13-SC-M1 / R14-SC-H3] Creates a `0o700` child directory relative to an already-verified open
+/// parent directory descriptor (`mkdirat` + `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` +
+/// `fchmod(0o700)` + `clear_and_verify_no_unsafe_acl_on_fd`) and RETURNS the retained directory
+/// `File` descriptor so callers never need to reopen by pathname.
+#[cfg(unix)]
+fn create_private_dir_at_fd(
+    parent_fd: RawFd,
+    child_c: &CStr,
+    display_path: &Path,
+) -> std::io::Result<fs::File> {
+    // SAFETY: `parent_fd` is a valid open directory fd and `child_c` is NUL-terminated.
+    if unsafe { libc::mkdirat(parent_fd, child_c.as_ptr(), 0o700) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    // SAFETY: `parent_fd` is a valid open directory fd and `child_c` is NUL-terminated.
+    let child_fd = unsafe {
+        libc::openat(
+            parent_fd,
+            child_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if child_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: Best-effort removal of the empty directory we just created.
+        unsafe {
+            libc::unlinkat(parent_fd, child_c.as_ptr(), libc::AT_REMOVEDIR);
+        }
+        return Err(err);
+    }
+    // SAFETY: `child_fd` was just returned by `libc::openat` and is exclusively owned here.
+    let dir_file = unsafe { fs::File::from_raw_fd(child_fd) };
+    let euid = unsafe { libc::geteuid() };
+    let harden_res: std::io::Result<()> = (|| {
+        let meta = dir_file.metadata()?;
+        if !meta.file_type().is_dir() {
+            return Err(std::io::Error::other(format!(
+                "created path {} is not a directory",
+                display_path.display()
+            )));
+        }
+        if meta.uid() != euid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "created private directory {} has unexpected owner uid {} (expected {euid})",
+                    display_path.display(),
+                    meta.uid()
+                ),
+            ));
+        }
+        dir_file.set_permissions(fs::Permissions::from_mode(0o700))?;
+        let post_meta = dir_file.metadata()?;
+        if (post_meta.mode() & 0o7777) != 0o700 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "failed to enforce 0700 mode on private directory {} (got {:04o})",
+                    display_path.display(),
+                    post_meta.mode() & 0o7777
+                ),
+            ));
+        }
+        clear_and_verify_no_unsafe_acl_on_fd(
+            dir_file.as_raw_fd(),
+            display_path,
+            "private directory",
+            true,
+        )?;
+        Ok(())
+    })();
+    if let Err(err) = harden_res {
+        drop(dir_file);
+        // SAFETY: Best-effort removal of the newly created directory on hardening failure.
+        unsafe {
+            libc::unlinkat(parent_fd, child_c.as_ptr(), libc::AT_REMOVEDIR);
+        }
+        return Err(err);
+    }
+    Ok(dir_file)
+}
+
+/// Opens an existing `0o700` owner-only ACL-free same-device directory relative to `parent_fd`
+/// via `openat(O_NOFOLLOW)`, or creates it via [`create_private_dir_at_fd`] if absent.
+#[cfg(unix)]
+fn open_or_create_private_dir_at_fd(
+    parent_fd: RawFd,
+    child_c: &CStr,
+    display_path: &Path,
+) -> std::io::Result<fs::File> {
+    match create_private_dir_at_fd(parent_fd, child_c, display_path) {
+        Ok(dir_file) => Ok(dir_file),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            // SAFETY: `parent_fd` is a valid open directory fd and `child_c` is NUL-terminated.
+            let fd = unsafe {
+                libc::openat(
+                    parent_fd,
+                    child_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
+            let dir_file = unsafe { fs::File::from_raw_fd(fd) };
+            let mut parent_st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(parent_fd, &mut parent_st) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let meta = dir_file.metadata()?;
+            let euid = unsafe { libc::geteuid() };
+            if !meta.file_type().is_dir()
+                || meta.dev() != parent_st.st_dev as u64
+                || meta.uid() != euid
+                || (meta.mode() & 0o7777) != 0o700
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "existing private directory {} failed ownership/mode/mount check (uid={}, euid={euid}, mode={:04o})",
+                        display_path.display(),
+                        meta.uid(),
+                        meta.mode() & 0o7777
+                    ),
+                ));
+            }
+            verify_no_unsafe_acl_on_fd(
+                dir_file.as_raw_fd(),
+                display_path,
+                "private directory",
+                true,
+            )?;
+            Ok(dir_file)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// [R13-SC-M1 / R14-SC-H3] Atomically creates a `0o600` private regular file relative to an
+/// already-verified open directory descriptor (`openat(O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)`),
+/// enforces `fchmod(0o600)` and `clear_and_verify_no_unsafe_acl_on_fd` BEFORE writing `bytes`,
+/// and unlinks on any failure.
+#[cfg(unix)]
+fn write_private_file_at_fd(
+    parent_fd: RawFd,
+    child_c: &CStr,
+    display_path: &Path,
+    bytes: &[u8],
+) -> Result<()> {
+    // SAFETY: `parent_fd` is a verified ACL-free open directory fd, `child_c` is
+    // NUL-terminated, and variadic `mode` is promoted to `libc::c_uint`.
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            child_c.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(err)
+            .with_context(|| format!("create private file {}", display_path.display()));
+    }
+    // SAFETY: `fd` was just returned by `libc::openat` and is exclusively owned here.
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    let write_res: Result<()> = (|| {
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("fchmod 0600 {}", display_path.display()))?;
+        clear_and_verify_no_unsafe_acl_on_fd(
+            file.as_raw_fd(),
+            display_path,
+            "private file",
+            false,
+        )
+        .with_context(|| format!("verify/clear ACL on private file {}", display_path.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("write private file {}", display_path.display()))?;
+        file.flush()
+            .with_context(|| format!("flush private file {}", display_path.display()))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        // SAFETY: Best-effort cleanup of newly created private file on hardening/write error.
+        unsafe {
+            libc::unlinkat(parent_fd, child_c.as_ptr(), 0);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// [R15-SC-L2] Atomically replaces `child_c` inside an already-verified open directory descriptor
+/// `parent_fd` by writing a unique `0o600` ACL-free temporary file via [`write_private_file_at_fd`]
+/// (`openat(O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)`) and renaming it into place with
+/// `renameat(2)`, unlinking the temp file on any error.
+#[cfg(unix)]
+fn write_private_file_atomic_at_fd(
+    parent_fd: RawFd,
+    child_c: &CStr,
+    display_path: &Path,
+    bytes: &[u8],
+) -> Result<()> {
+    let parent_display = display_path.parent().unwrap_or_else(|| Path::new("."));
+    let leaf_name = child_c.to_string_lossy();
+    let mut last_exists_err: Option<anyhow::Error> = None;
+    for _ in 0..8 {
+        let tmp_name = format!(".{leaf_name}.tmp.{}", random_hex(12));
+        let tmp_c = CString::new(tmp_name.as_bytes())
+            .map_err(|_| anyhow::anyhow!("atomic temp filename contains NUL byte"))?;
+        let tmp_display = parent_display.join(&tmp_name);
+        match write_private_file_at_fd(parent_fd, &tmp_c, &tmp_display, bytes) {
+            Ok(()) => {
+                // SAFETY: `parent_fd` is an open verified directory fd and `tmp_c`/`child_c` are
+                // NUL-terminated single-component filenames.
+                let rc = unsafe {
+                    libc::renameat(parent_fd, tmp_c.as_ptr(), parent_fd, child_c.as_ptr())
+                };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    // SAFETY: Best-effort cleanup of temp file after failed `renameat`.
+                    unsafe {
+                        libc::unlinkat(parent_fd, tmp_c.as_ptr(), 0);
+                    }
+                    return Err(err).with_context(|| {
+                        format!(
+                            "atomically rename temp private file into {}",
+                            display_path.display()
+                        )
+                    });
+                }
+                return Ok(());
+            }
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) =>
+            {
+                last_exists_err = Some(err);
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_exists_err.unwrap_or_else(|| {
+        anyhow::anyhow!(
+            "failed to allocate unique temp filename for {}",
+            display_path.display()
+        )
+    }))
+}
+
+#[cfg(unix)]
+fn symlink_at_dir_fd_if_missing(
+    dir_fd: RawFd,
+    link_name: &CStr,
+    target: &Path,
+) -> std::io::Result<()> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is a valid open directory fd and `link_name` is NUL-terminated.
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd,
+            link_name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let stat_err = std::io::Error::last_os_error();
+    if stat_err.raw_os_error() != Some(libc::ENOENT) {
+        return Err(stat_err);
+    }
+    let target_c = CString::new(target.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("symlink target contains NUL byte: {}", target.display()),
+        )
+    })?;
+    // SAFETY: `target_c` and `link_name` are NUL-terminated and `dir_fd` is a valid directory fd.
+    if unsafe { libc::symlinkat(target_c.as_ptr(), dir_fd, link_name.as_ptr()) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(not(unix), test))]
 fn create_private_dir(path: &Path) -> Result<()> {
     create_private_dir_raw(path)
         .with_context(|| format!("create private directory {}", path.display()))
 }
 
+#[cfg(any(not(unix), test))]
 fn create_private_dir_raw(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        fs::DirBuilder::new().mode(0o700).create(path)?;
-        // Apply permissions strictly via an `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` descriptor
-        // (never re-resolving `path` through `chmod(2)`).
-        let dir_file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)?;
-        let meta = dir_file.metadata()?;
-        if !meta.file_type().is_dir() {
-            return Err(std::io::Error::other(format!(
-                "created path {} is not a directory",
-                path.display()
-            )));
-        }
-        dir_file.set_permissions(fs::Permissions::from_mode(0o700))?;
+        // [R13-SC-M1 / R14-SC-H3] Verify parent directory and ancestors are non-replaceable,
+        // on a trusted local POSIX mount, and ACL-free BEFORE creating the child directory via
+        // `mkdirat`, then enforce `fchmod(0o700)` and strip/re-verify ACLs on the child fd.
+        let (parent, child_c) = split_parent_and_child_cstr(path, "private directory")?;
+        let parent_dir = open_verified_parent_dir_no_acl(&parent, "private directory")?;
+        let _dir_file = create_private_dir_at_fd(parent_dir.as_raw_fd(), &child_c, path)?;
+        Ok(())
     }
     #[cfg(not(unix))]
     {
-        fs::create_dir(path)?;
+        let _ = path;
+        Err(unsupported_non_unix_private_staging_error())
     }
-    Ok(())
 }
 
+#[cfg(not(unix))]
 fn ensure_private_dir_if_missing(path: &Path) {
     if !path.exists() {
         let _ = create_private_dir_raw(path);
     }
 }
 
+#[cfg(any(not(unix), test))]
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        opts.mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        // [R13-SC-M1 / R14-SC-H3] Verify parent directory and ancestors are non-replaceable,
+        // on a trusted local POSIX mount, and ACL-free BEFORE creating the file via `openat`,
+        // then apply `fchmod(0o600)` + `clear_and_verify_no_unsafe_acl_on_fd` BEFORE writing bytes.
+        let (parent, child_c) = split_parent_and_child_cstr(path, "private file")
+            .with_context(|| format!("resolve private file path {}", path.display()))?;
+        let parent_dir = open_verified_parent_dir_no_acl(&parent, "private file")
+            .with_context(|| format!("verify parent directory ACL for {}", path.display()))?;
+        write_private_file_at_fd(parent_dir.as_raw_fd(), &child_c, path, bytes)
     }
-    let mut file = opts
-        .open(path)
-        .with_context(|| format!("create private file {}", path.display()))?;
-    file.write_all(bytes)
-        .with_context(|| format!("write private file {}", path.display()))?;
-    file.flush()
-        .with_context(|| format!("flush private file {}", path.display()))?;
-    #[cfg(unix)]
+    #[cfg(not(unix))]
     {
-        // Descriptor-bound `fchmod(2)` on the already-open `File` (never re-resolving `path`).
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("fchmod 0600 {}", path.display()))?;
+        let _ = (path, bytes);
+        Err(anyhow::Error::new(
+            unsupported_non_unix_private_staging_error(),
+        ))
     }
-    Ok(())
 }
 
 /// Safely reads a regular file (never following symlinks or blocking on FIFOs/devices)
@@ -907,12 +2966,55 @@ impl Drop for ZeroizingJsonValue {
     }
 }
 
-fn copy_private_file(src: &Path, dst: &Path) -> Result<()> {
+#[cfg(unix)]
+fn copy_private_file_at_fd(
+    src: &Path,
+    dst_parent_fd: RawFd,
+    dst_name: &CStr,
+    dst_display: &Path,
+) -> Result<Zeroizing<Vec<u8>>> {
     let data = read_bounded_regular_file_nofollow_zeroizing(src, MAX_CREDENTIAL_FILE_BYTES)
         .with_context(|| format!("read credential file {}", src.display()))?;
-    write_private_file(dst, &data)
+    write_private_file_at_fd(dst_parent_fd, dst_name, dst_display, &data)?;
+    Ok(data)
 }
 
+#[cfg(not(unix))]
+fn copy_private_file(src: &Path, dst: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    let data = read_bounded_regular_file_nofollow_zeroizing(src, MAX_CREDENTIAL_FILE_BYTES)
+        .with_context(|| format!("read credential file {}", src.display()))?;
+    write_private_file(dst, &data)?;
+    Ok(data)
+}
+
+#[cfg(unix)]
+fn ensure_private_dir_chain_at_fd(
+    base_fd: RawFd,
+    base_display: &Path,
+    rel_components: &[&str],
+) -> Result<(fs::File, PathBuf)> {
+    let mut cur_file: Option<fs::File> = None;
+    let mut cur_path = base_display.to_path_buf();
+    for comp in rel_components {
+        if comp.is_empty() || comp.contains('/') || *comp == "." || *comp == ".." {
+            bail!("invalid relative private directory component {comp:?}");
+        }
+        let c_comp = CString::new(comp.as_bytes())
+            .map_err(|_| anyhow::anyhow!("private directory component contains NUL byte"))?;
+        cur_path.push(comp);
+        let parent_fd = cur_file.as_ref().map_or(base_fd, |f| f.as_raw_fd());
+        let next = open_or_create_private_dir_at_fd(parent_fd, &c_comp, &cur_path)
+            .with_context(|| format!("create private directory {}", cur_path.display()))?;
+        cur_file = Some(next);
+    }
+    let dir_file = match cur_file {
+        Some(f) => f,
+        None => fs::File::from(dup_fd_cloexec(base_fd)?),
+    };
+    Ok((dir_file, cur_path))
+}
+
+#[cfg(not(unix))]
 fn ensure_private_dir_chain(base: &Path, rel_components: &[&str]) -> Result<PathBuf> {
     let mut cur = base.to_path_buf();
     for comp in rel_components {
@@ -924,78 +3026,321 @@ fn ensure_private_dir_chain(base: &Path, rel_components: &[&str]) -> Result<Path
     Ok(cur)
 }
 
-fn copy_optional_private_regular_file_bounded(
+#[derive(Default)]
+struct StagedAgyAuthArtifacts {
+    pii_hints: Vec<String>,
+    secrets: Vec<StagedCredentialSecret>,
+}
+
+fn classify_staged_credential_secret_key(key: &str) -> Option<&'static str> {
+    let mut norm = String::with_capacity(key.len());
+    for c in key.chars() {
+        if c != '_' && c != '-' {
+            for lc in c.to_lowercase() {
+                norm.push(lc);
+            }
+        }
+    }
+    match norm.as_str() {
+        "accesstoken" => Some("oauth-access-token"),
+        "idtoken" => Some("oauth-id-token"),
+        "refreshtoken" => Some("oauth-refresh-token"),
+        "apikey" | "openaiapikey" | "anthropicapikey" | "geminiapikey" | "googleapikey" => {
+            Some("oauth-api-key")
+        }
+        "clientsecret" => Some("oauth-client-secret"),
+        "token" | "oauthtoken" | "sessiontoken" | "bearertoken" => Some("oauth-generic-token"),
+        _ => None,
+    }
+}
+
+fn push_unique_staged_secret(
+    out: &mut Vec<StagedCredentialSecret>,
+    kind: &'static str,
+    raw: &str,
+) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let bytes = trimmed.as_bytes();
+    if out
+        .iter()
+        .any(|existing| existing.kind == kind && existing.bytes.as_slice() == bytes)
+    {
+        return;
+    }
+    out.push(StagedCredentialSecret {
+        kind,
+        bytes: Zeroizing::new(bytes.to_vec()),
+    });
+}
+
+fn extract_staged_credential_secrets_from_value(
+    val: &Value,
+    depth: usize,
+    out: &mut Vec<StagedCredentialSecret>,
+) {
+    if depth > 6 {
+        return;
+    }
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                extract_staged_credential_secrets_from_value(item, depth + 1, out);
+            }
+        }
+        Value::Object(map) => {
+            for (key, value) in map {
+                if let Some(kind) = classify_staged_credential_secret_key(key) {
+                    if let Some(s) = value.as_str() {
+                        push_unique_staged_secret(out, kind, s);
+                    } else {
+                        extract_staged_credential_secrets_from_value(value, depth + 1, out);
+                    }
+                } else {
+                    extract_staged_credential_secrets_from_value(value, depth + 1, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extracts sensitive credential literals (`refresh_token`, `access_token`, `id_token`, API keys,
+/// client secrets, OAuth/session tokens) strictly from an already-loaded JSON credential byte
+/// slice staged into [`CleanWorkspace`], recursively zeroizing the parsed JSON AST on drop
+/// (`[R15-SC-H3]`).
+fn extract_staged_credential_secrets_from_json_bytes(
+    bytes: &[u8],
+    out: &mut Vec<StagedCredentialSecret>,
+) {
+    if bytes.len() > MAX_CREDENTIAL_FILE_BYTES {
+        return;
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(bytes).map(ZeroizingJsonValue) else {
+        return;
+    };
+    extract_staged_credential_secrets_from_value(&val.0, 0, out);
+}
+
+#[cfg(unix)]
+fn copy_optional_private_regular_file_bounded_at_fd(
     src: &Path,
-    dst: &Path,
+    dst_parent_fd: RawFd,
+    dst_name: &CStr,
+    dst_display: &Path,
     max_bytes: usize,
-) -> Result<bool> {
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let meta = match fs::symlink_metadata(src) {
         Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(err).with_context(|| format!("stat auth file {}", src.display()));
         }
     };
     if !meta.file_type().is_file() {
-        return Ok(false);
+        return Ok(None);
+    }
+    let buf = read_bounded_regular_file_nofollow_zeroizing(src, max_bytes)
+        .with_context(|| format!("read auth file {}", src.display()))?;
+    write_private_file_at_fd(dst_parent_fd, dst_name, dst_display, &buf)?;
+    Ok(Some(buf))
+}
+
+#[cfg(not(unix))]
+fn copy_optional_private_regular_file_bounded(
+    src: &Path,
+    dst: &Path,
+    max_bytes: usize,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let meta = match fs::symlink_metadata(src) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("stat auth file {}", src.display()));
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Ok(None);
     }
     let buf = read_bounded_regular_file_nofollow_zeroizing(src, max_bytes)
         .with_context(|| format!("read auth file {}", src.display()))?;
     write_private_file(dst, &buf)?;
-    Ok(true)
+    Ok(Some(buf))
 }
 
 /// Stages ONLY the minimal credential bootstrap artifacts required for `agy` to authenticate
-/// inside an isolated `fake_home` / `xdg_config` sandbox — never copying `GEMINI.md`,
-/// `mcp_config.json`, `settings.json`, skills, hooks, or conversation history.
-fn stage_minimal_agy_auth(
+/// inside an isolated `fake_home` / `xdg_config` sandbox strictly via retained directory file
+/// descriptors (`mkdirat`/`openat`/`symlinkat`) — never copying `GEMINI.md`, `mcp_config.json`,
+/// `settings.json`, skills, hooks, or conversation history (`[R14-SC-H3]`).
+///
+/// Extracts and returns Gemini PII hints (`[R15-SC-M3]`) and staged credential secrets
+/// (`[R15-SC-H3]`) directly from the exact bytes read and written into the sandbox.
+#[cfg(unix)]
+fn stage_minimal_agy_auth_at_fds(
     real_home: Option<&Path>,
     real_xdg_config: Option<&Path>,
-    fake_home: &Path,
-    xdg_config: &Path,
-) -> Result<()> {
+    fake_home_fd: RawFd,
+    fake_home_display: &Path,
+    xdg_config_fd: RawFd,
+    xdg_config_display: &Path,
+) -> Result<StagedAgyAuthArtifacts> {
+    let mut artifacts = StagedAgyAuthArtifacts::default();
     let Some(home) = real_home else {
-        return Ok(());
+        return Ok(artifacts);
     };
 
     #[cfg(target_os = "macos")]
     {
-        let _ = real_xdg_config;
-        let _ = xdg_config;
+        let _ = (real_xdg_config, xdg_config_fd, xdg_config_display);
         let src_scope = home
             .join("Library")
             .join("Application Support")
             .join("Antigravity")
             .join("credential-user-scope");
         if fs::symlink_metadata(&src_scope).is_ok_and(|m| m.file_type().is_file()) {
-            let dst_dir = ensure_private_dir_chain(
-                fake_home,
+            let (dst_dir_file, dst_dir_path) = ensure_private_dir_chain_at_fd(
+                fake_home_fd,
+                fake_home_display,
                 &["Library", "Application Support", "Antigravity"],
             )?;
-            let _ = copy_optional_private_regular_file_bounded(
+            let _ = copy_optional_private_regular_file_bounded_at_fd(
                 &src_scope,
-                &dst_dir.join("credential-user-scope"),
+                dst_dir_file.as_raw_fd(),
+                c"credential-user-scope",
+                &dst_dir_path.join("credential-user-scope"),
                 64 * 1024,
             )?;
         }
 
         let src_keychains = home.join("Library").join("Keychains");
         if fs::metadata(&src_keychains).is_ok_and(|m| m.is_dir()) {
-            let lib_dir = ensure_private_dir_chain(fake_home, &["Library"])?;
-            let link_path = lib_dir.join("Keychains");
-            if fs::symlink_metadata(&link_path).is_err() {
-                std::os::unix::fs::symlink(&src_keychains, &link_path).with_context(|| {
+            let (lib_dir_file, lib_dir_path) =
+                ensure_private_dir_chain_at_fd(fake_home_fd, fake_home_display, &["Library"])?;
+            let link_path = lib_dir_path.join("Keychains");
+            symlink_at_dir_fd_if_missing(lib_dir_file.as_raw_fd(), c"Keychains", &src_keychains)
+                .with_context(|| {
                     format!(
                         "symlink macOS Keychains dir into isolated agy fake_home at {}",
                         link_path.display()
                     )
                 })?;
-            }
         }
     }
 
     #[cfg(not(target_os = "macos"))]
     {
+        let scope_candidates = [
+            real_xdg_config.map(|p| p.join("Antigravity").join("credential-user-scope")),
+            Some(
+                home.join(".config")
+                    .join("Antigravity")
+                    .join("credential-user-scope"),
+            ),
+        ];
+        for src_scope in scope_candidates.into_iter().flatten() {
+            if fs::symlink_metadata(&src_scope).is_ok_and(|m| m.file_type().is_file()) {
+                let (dst_xdg_file, dst_xdg_path) = ensure_private_dir_chain_at_fd(
+                    xdg_config_fd,
+                    xdg_config_display,
+                    &["Antigravity"],
+                )?;
+                let _ = copy_optional_private_regular_file_bounded_at_fd(
+                    &src_scope,
+                    dst_xdg_file.as_raw_fd(),
+                    c"credential-user-scope",
+                    &dst_xdg_path.join("credential-user-scope"),
+                    64 * 1024,
+                )?;
+                let (dst_cfg_file, dst_cfg_path) = ensure_private_dir_chain_at_fd(
+                    fake_home_fd,
+                    fake_home_display,
+                    &[".config", "Antigravity"],
+                )?;
+                let _ = copy_optional_private_regular_file_bounded_at_fd(
+                    &src_scope,
+                    dst_cfg_file.as_raw_fd(),
+                    c"credential-user-scope",
+                    &dst_cfg_path.join("credential-user-scope"),
+                    64 * 1024,
+                )?;
+                break;
+            }
+        }
+    }
+
+    // Also support file-based Gemini OAuth credentials when present, copying strictly the
+    // credential files and never `GEMINI.md`, `config/`, `antigravity/`, or `antigravity-cli/`.
+    // Extract PII hints (`[R15-SC-M3]`) and staged credential secrets (`[R15-SC-H3]`) strictly
+    // from the exact bytes staged into the workspace.
+    for (name, c_name, limit) in [
+        ("oauth_creds.json", c"oauth_creds.json", 1024 * 1024usize),
+        (
+            "google_accounts.json",
+            c"google_accounts.json",
+            256 * 1024usize,
+        ),
+    ] {
+        let src = home.join(".gemini").join(name);
+        if fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_file()) {
+            let (dst_dir_file, dst_dir_path) =
+                ensure_private_dir_chain_at_fd(fake_home_fd, fake_home_display, &[".gemini"])?;
+            if let Some(staged_bytes) = copy_optional_private_regular_file_bounded_at_fd(
+                &src,
+                dst_dir_file.as_raw_fd(),
+                c_name,
+                &dst_dir_path.join(name),
+                limit,
+            )? {
+                extract_gemini_pii_hints_from_bytes(
+                    staged_bytes.as_slice(),
+                    &mut artifacts.pii_hints,
+                );
+                extract_staged_credential_secrets_from_json_bytes(
+                    staged_bytes.as_slice(),
+                    &mut artifacts.secrets,
+                );
+            }
+        }
+    }
+
+    Ok(artifacts)
+}
+
+/// Stages ONLY the minimal credential bootstrap artifacts required for `agy` to authenticate
+/// inside an isolated `fake_home` / `xdg_config` sandbox — never copying `GEMINI.md`,
+/// `mcp_config.json`, `settings.json`, skills, hooks, or conversation history.
+#[cfg(any(not(unix), test))]
+fn stage_minimal_agy_auth(
+    real_home: Option<&Path>,
+    real_xdg_config: Option<&Path>,
+    fake_home: &Path,
+    xdg_config: &Path,
+) -> Result<StagedAgyAuthArtifacts> {
+    #[cfg(unix)]
+    {
+        let fake_home_file = open_verified_parent_dir_no_acl(fake_home, "isolated agy fake_home")
+            .with_context(|| format!("verify isolated agy fake_home at {}", fake_home.display()))?;
+        let xdg_config_file =
+            open_verified_parent_dir_no_acl(xdg_config, "isolated agy xdg_config").with_context(
+                || format!("verify isolated agy xdg_config at {}", xdg_config.display()),
+            )?;
+        stage_minimal_agy_auth_at_fds(
+            real_home,
+            real_xdg_config,
+            fake_home_file.as_raw_fd(),
+            fake_home,
+            xdg_config_file.as_raw_fd(),
+            xdg_config,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let mut artifacts = StagedAgyAuthArtifacts::default();
+        let Some(home) = real_home else {
+            return Ok(artifacts);
+        };
         let scope_candidates = [
             real_xdg_config.map(|p| p.join("Antigravity").join("credential-user-scope")),
             Some(
@@ -1021,65 +3366,123 @@ fn stage_minimal_agy_auth(
                 break;
             }
         }
-    }
-
-    // Also support file-based Gemini OAuth credentials when present, copying strictly the
-    // credential files and never `GEMINI.md`, `config/`, `antigravity/`, or `antigravity-cli/`.
-    for (name, limit) in [
-        ("oauth_creds.json", 1024 * 1024usize),
-        ("google_accounts.json", 256 * 1024usize),
-    ] {
-        let src = home.join(".gemini").join(name);
-        if fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_file()) {
-            let dst_dir = ensure_private_dir_chain(fake_home, &[".gemini"])?;
-            let _ = copy_optional_private_regular_file_bounded(&src, &dst_dir.join(name), limit)?;
+        for (name, limit) in [
+            ("oauth_creds.json", 1024 * 1024usize),
+            ("google_accounts.json", 256 * 1024usize),
+        ] {
+            let src = home.join(".gemini").join(name);
+            if fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_file()) {
+                let dst_dir = ensure_private_dir_chain(fake_home, &[".gemini"])?;
+                if let Some(staged_bytes) =
+                    copy_optional_private_regular_file_bounded(&src, &dst_dir.join(name), limit)?
+                {
+                    extract_gemini_pii_hints_from_bytes(
+                        staged_bytes.as_slice(),
+                        &mut artifacts.pii_hints,
+                    );
+                    extract_staged_credential_secrets_from_json_bytes(
+                        staged_bytes.as_slice(),
+                        &mut artifacts.secrets,
+                    );
+                }
+            }
         }
+        Ok(artifacts)
     }
-
-    Ok(())
 }
 
-/// Lexically normalizes `.` and `..` components without touching the filesystem.
-fn normalize_lexical_path(path: &Path) -> PathBuf {
+/// Strips redundant `.` (`Component::CurDir`) components without lexically collapsing `..`
+/// (`Component::ParentDir`), preserving filesystem traversal semantics (`[R12-SC-M5]`).
+fn strip_cur_dir_components(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
             Component::CurDir => {}
-            Component::ParentDir => {
-                let _ = out.pop();
-            }
-            Component::Normal(part) => out.push(part),
+            other => out.push(other.as_os_str()),
         }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
     }
     out
 }
 
-fn resolve_claude_profile_path_from(path: &Path, base_cwd: &Path) -> PathBuf {
+fn path_has_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// Canonicalizes `path` ONLY after verifying the OS kernel resolves `path` via `fs::metadata`
+/// (`stat(2)`), preventing Darwin `realpath(3)` from collapsing `<non-dir>/..` in userspace
+/// when kernel traversal returns `ENOTDIR` (`[R12-SC-M5]`).
+fn canonicalize_kernel_verified(path: &Path, require_dir: bool) -> Option<PathBuf> {
+    let meta = fs::metadata(path).ok()?;
+    if require_dir && !meta.is_dir() {
+        return None;
+    }
+    fs::canonicalize(path).ok()
+}
+
+fn resolve_claude_profile_path_from(path: &Path, base_cwd: &Path) -> Result<PathBuf> {
     if path.is_absolute() {
-        return path.to_path_buf();
+        if !path_has_parent_dir(path) {
+            return Ok(path.to_path_buf());
+        }
+        if let Some(canon) = canonicalize_kernel_verified(path, false) {
+            return Ok(canon);
+        }
+        if let (Some(parent), Some(std::path::Component::Normal(leaf))) =
+            (path.parent(), path.components().next_back())
+            && let Some(canon_parent) = canonicalize_kernel_verified(parent, true)
+        {
+            let candidate = canon_parent.join(leaf);
+            if fs::symlink_metadata(&candidate).is_err() {
+                return Ok(candidate);
+            }
+        }
+        bail!(
+            "cannot resolve Claude profile path containing '..' across non-existent or non-directory component: {}",
+            path.display()
+        );
     }
+
     let joined = base_cwd.join(path);
-    if let Ok(canon) = fs::canonicalize(&joined) {
-        return canon;
+    if let Some(canon) = canonicalize_kernel_verified(&joined, false) {
+        return Ok(canon);
     }
-    let normalized = normalize_lexical_path(&joined);
-    fs::canonicalize(&normalized).unwrap_or(normalized)
+    // If only the final normal component does not exist yet (e.g. `./profiles/existing/../fresh`),
+    // resolve its parent via the real filesystem so symlinks and missing/non-dir components obey
+    // OS semantics instead of unsafe lexical `..` collapse (`[R12-SC-M5]`).
+    if let (Some(parent), Some(std::path::Component::Normal(leaf))) =
+        (joined.parent(), joined.components().next_back())
+        && let Some(canon_parent) = canonicalize_kernel_verified(parent, true)
+    {
+        let candidate = canon_parent.join(leaf);
+        if fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    if path_has_parent_dir(&joined) {
+        bail!(
+            "cannot resolve relative Claude profile path containing '..' across non-existent or non-directory component: {}",
+            path.display()
+        );
+    }
+    Ok(strip_cur_dir_components(&joined))
 }
 
 fn resolve_claude_profile_path(path: &Path) -> Result<PathBuf> {
-    if path.is_absolute() {
+    if path.is_absolute() && !path_has_parent_dir(path) {
         return Ok(path.to_path_buf());
     }
     let cwd = std::env::current_dir().with_context(|| {
         format!(
-            "resolve current working directory for relative Claude profile path {}",
+            "resolve current working directory for Claude profile path {}",
             path.display()
         )
     })?;
-    Ok(resolve_claude_profile_path_from(path, &cwd))
+    resolve_claude_profile_path_from(path, &cwd)
 }
 
 /// Supported OAuth credential token field names inside Claude Code's `claudeAiOauth` object
@@ -1118,7 +3521,7 @@ fn claude_oauth_value_has_usable_auth(val: &Value) -> bool {
 /// `claudeAiOauth` authentication (so `ANTHROPIC_API_KEY` remains usable, `[R9-SC-M8]`).
 /// Fails closed if the source file is not a bounded regular JSON object; recursively zeroizes
 /// all parsed/minimized JSON strings and keys on drop.
-fn copy_minimized_claude_credentials(src: &Path, dst: &Path) -> Result<bool> {
+fn encode_minimized_claude_credentials(src: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let raw = read_bounded_regular_file_nofollow_zeroizing(src, MAX_CREDENTIAL_FILE_BYTES)
         .with_context(|| format!("read Claude credentials at {}", src.display()))?;
     let mut parsed = ZeroizingJsonValue(
@@ -1132,11 +3535,11 @@ fn copy_minimized_claude_credentials(src: &Path, dst: &Path) -> Result<bool> {
         );
     };
     let Some(oauth) = obj.remove("claudeAiOauth") else {
-        return Ok(false);
+        return Ok(None);
     };
     if !claude_oauth_value_has_usable_auth(&oauth) {
         let _zeroize_on_drop = ZeroizingJsonValue(oauth);
-        return Ok(false);
+        return Ok(None);
     }
     let mut minimized_map = serde_json::Map::new();
     minimized_map.insert("claudeAiOauth".to_string(), oauth);
@@ -1145,8 +3548,33 @@ fn copy_minimized_claude_credentials(src: &Path, dst: &Path) -> Result<bool> {
         serde_json::to_vec(&minimized.0)
             .context("serialize minimized Claude credentials JSON")?,
     );
+    Ok(Some(encoded))
+}
+
+#[cfg(unix)]
+fn copy_minimized_claude_credentials_at_fd(
+    src: &Path,
+    dst_parent_fd: RawFd,
+    dst_name: &CStr,
+    dst_display: &Path,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let Some(encoded) = encode_minimized_claude_credentials(src)? else {
+        return Ok(None);
+    };
+    write_private_file_at_fd(dst_parent_fd, dst_name, dst_display, &encoded)?;
+    Ok(Some(encoded))
+}
+
+#[cfg(not(unix))]
+fn copy_minimized_claude_credentials(
+    src: &Path,
+    dst: &Path,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let Some(encoded) = encode_minimized_claude_credentials(src)? else {
+        return Ok(None);
+    };
     write_private_file(dst, &encoded)?;
-    Ok(true)
+    Ok(Some(encoded))
 }
 
 #[cfg(unix)]
@@ -1600,6 +4028,84 @@ fn unlink_keychains_symlink_at(root_fd: RawFd, anchor: UnixMountAnchor) {
     }
 }
 
+/// Sets the thread-local C `errno` on Unix targets so POSIX `readdir(3)` EOF vs error can be
+/// distinguished reliably (`[R14-SC-L1 / R15-SC-L3]`).
+#[cfg(unix)]
+fn set_unix_errno(val: libc::c_int) {
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    // SAFETY: `__error()` returns valid thread-local writable storage for `errno`.
+    unsafe {
+        *libc::__error() = val;
+    }
+    #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
+    // SAFETY: `__errno_location()` returns valid thread-local writable storage for `errno`.
+    unsafe {
+        *libc::__errno_location() = val;
+    }
+    #[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
+    // SAFETY: `__errno()` returns valid thread-local writable storage for `errno`.
+    unsafe {
+        *libc::__errno() = val;
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    {
+        let _ = val;
+    }
+}
+
+/// Core batch directory reader using an injectable `next_entry` / `close_stream` pair so unit
+/// tests can verify `errno = 0` clearing before every `readdir` call and nonzero `errno`
+/// capture BEFORE `closedir` (`[R14-SC-L1]`).
+#[cfg(unix)]
+fn read_dir_entries_batch_with<FNext, FClose>(
+    skip_names: &HashSet<CString>,
+    max_entries: usize,
+    mut next_entry: FNext,
+    close_stream: FClose,
+) -> std::io::Result<(Vec<CString>, bool)>
+where
+    FNext: FnMut() -> Option<CString>,
+    FClose: FnOnce(),
+{
+    let cap = max_entries.max(1);
+    let mut names = Vec::with_capacity(cap.min(CLEANUP_DIR_BATCH_SIZE));
+    let mut has_more = false;
+    let mut readdir_err: Option<std::io::Error> = None;
+    loop {
+        set_unix_errno(0);
+        let Some(c_name) = next_entry() else {
+            let err_no = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err_no != 0 {
+                readdir_err = Some(std::io::Error::from_raw_os_error(err_no));
+            }
+            break;
+        };
+        let bytes = c_name.as_bytes();
+        if bytes == b"." || bytes == b".." || skip_names.contains(&c_name) {
+            continue;
+        }
+        if names.len() >= cap {
+            has_more = true;
+            break;
+        }
+        names.push(c_name);
+    }
+    close_stream();
+    if let Some(err) = readdir_err {
+        return Err(err);
+    }
+    Ok((names, has_more))
+}
+
 #[cfg(unix)]
 fn list_dir_entries_batch_at(
     dir_fd: RawFd,
@@ -1619,29 +4125,29 @@ fn list_dir_entries_batch_at(
     unsafe {
         libc::rewinddir(dirp);
     }
-    let cap = max_entries.max(1);
-    let mut names = Vec::with_capacity(cap.min(CLEANUP_DIR_BATCH_SIZE));
-    let mut has_more = false;
-    loop {
-        let entry = unsafe { libc::readdir(dirp) };
-        if entry.is_null() {
-            break;
-        }
-        let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-        let bytes = c_name.to_bytes();
-        if bytes == b"." || bytes == b".." || skip_names.contains(c_name) {
-            continue;
-        }
-        if names.len() >= cap {
-            has_more = true;
-            break;
-        }
-        names.push(c_name.to_owned());
-    }
-    unsafe {
-        libc::closedir(dirp);
-    }
-    Ok((names, has_more))
+    read_dir_entries_batch_with(
+        skip_names,
+        max_entries,
+        || {
+            // SAFETY: `dirp` is a valid open `DIR*` stream; `errno` was cleared immediately
+            // before invoking this closure.
+            let entry = unsafe { libc::readdir(dirp) };
+            if entry.is_null() {
+                None
+            } else {
+                // SAFETY: `entry` is non-null and `d_name` is NUL-terminated.
+                let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+                Some(c_name.to_owned())
+            }
+        },
+        || {
+            // SAFETY: `dirp` is closed exactly once after any nonzero `readdir` `errno` has
+            // already been captured.
+            unsafe {
+                libc::closedir(dirp);
+            }
+        },
+    )
 }
 
 #[cfg(unix)]
@@ -2020,34 +4526,23 @@ fn best_effort_wipe_and_unlink_tree_at(root_fd: RawFd, anchor: UnixMountAnchor) 
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn best_effort_wipe_dir_files_iterative(root_dir: &Path) {
-    let mut stack = vec![root_dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(meta) = fs::symlink_metadata(&dir) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(entry_meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if entry_meta.file_type().is_file() {
-                best_effort_wipe_file(&path);
-            } else if !entry_meta.file_type().is_symlink() && entry_meta.file_type().is_dir() {
-                stack.push(path);
-            }
-        }
+/// [R13-SC-H4] Non-Unix/Windows cleanup delegates directly to Rust's race-protected
+/// `std::fs::remove_dir_all` (which traverses via directory handles and refuses to follow NTFS
+/// junctions/symlinks or overwrite externally hard-linked files), avoiding any pathname pre-walk.
+#[cfg(any(test, not(unix)))]
+fn cleanup_workspace_root_non_unix(root: &Path) {
+    if let Err(err) = fs::remove_dir_all(root)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            root = %root.display(),
+            error = %err,
+            "CleanWorkspace failed to remove workspace root directory"
+        );
     }
 }
 
-#[cfg(any(test, not(unix)))]
+#[cfg(all(test, unix))]
 fn best_effort_wipe_file(path: &Path) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
@@ -2056,35 +4551,22 @@ fn best_effort_wipe_file(path: &Path) {
         return;
     }
     // Never zero-fill hardlinks (`nlink > 1`) so an isolated sandbox can never overwrite host files.
-    #[cfg(unix)]
     let safe_to_overwrite = meta.nlink() == 1
         && meta.len() <= MAX_CREDENTIAL_FILE_BYTES as u64
         && !is_sparse_regular_file_stat(meta.len(), meta.blocks());
-    #[cfg(not(unix))]
-    let safe_to_overwrite = meta.len() <= MAX_CREDENTIAL_FILE_BYTES as u64;
 
     let len = meta.len();
     if safe_to_overwrite && len > 0 {
         let mut opts = fs::OpenOptions::new();
         opts.write(true);
-        #[cfg(unix)]
-        {
-            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-        }
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
         if let Ok(mut file) = opts.open(path) {
             let verified = match file.metadata() {
                 Ok(fmeta) => {
-                    #[cfg(unix)]
-                    {
-                        fmeta.file_type().is_file()
-                            && fmeta.dev() == meta.dev()
-                            && fmeta.ino() == meta.ino()
-                            && fmeta.nlink() == 1
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        fmeta.file_type().is_file()
-                    }
+                    fmeta.file_type().is_file()
+                        && fmeta.dev() == meta.dev()
+                        && fmeta.ino() == meta.ino()
+                        && fmeta.nlink() == 1
                 }
                 Err(_) => false,
             };
@@ -2447,12 +4929,20 @@ impl PiiGuard {
         self.literal_sources.push(source);
     }
 
-    pub fn with_local_hints(mut self, profile: Option<&Path>) -> Self {
+    pub fn with_local_hints(self, profile: Option<&Path>) -> Self {
+        self.with_local_hints_for_staged_profile(profile, StagedAuthProfile::DiscoverHost)
+    }
+
+    pub fn with_local_hints_for_staged_profile(
+        mut self,
+        source_profile: Option<&Path>,
+        profile: StagedAuthProfile<'_>,
+    ) -> Self {
         if self.mode != PiiMode::Off {
             for host in local_host_hints() {
                 self.add_literal(host, "hostname");
             }
-            for lit in profile_hints(profile) {
+            for lit in profile_hints_for_staged_profile(source_profile, profile) {
                 let source = if lit.contains('@') {
                     "email"
                 } else {
@@ -4290,7 +6780,7 @@ impl PiiGuard {
                     && b.as_object().is_some_and(|m| m.len() == 2)
                     && b["text"]
                         .as_str()
-                        .and_then(crate::policy::billing_checksum)
+                        .and_then(crate::policy::parse_claude_billing_header)
                         .is_some()
             })
         {
@@ -5744,6 +8234,28 @@ pub fn validate_extra_args(provider: &str, extra_args: &[String]) -> Result<()> 
     Ok(())
 }
 
+/// Controls whether [`collect_local_pii_hints_for_staged_profile`] discovers host credential
+/// profiles on disk or restricts Codex/AGY/Claude PII hint collection strictly to the staged
+/// workspace snapshot (`[R15-SC-M3 / R15-SC-L1]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedAuthProfile<'a> {
+    /// Explicitly discover profile/host auth files (`.claude.json`, `auth.json`,
+    /// `~/.gemini/{google_accounts,oauth_creds}.json`) from `source_profile` or default host
+    /// directories (e.g., `noldor relay`).
+    DiscoverHost,
+    /// Derive PII hints strictly from the credentials/hints staged into a [`CleanWorkspace`]:
+    /// - When `codex_auth_json` is `Some(bytes)`, Codex hints come exclusively from `bytes`;
+    ///   when `None` (e.g. API-key-only Codex run), host `auth.json` is NEVER reopened.
+    /// - When `agy_hints` is `Some(hints)`, AGY/Gemini hints come exclusively from `hints`
+    ///   extracted from the exact staged bytes; host `~/.gemini/*` is NEVER reopened.
+    /// - Claude `.claude.json` metadata is inspected ONLY when `include_claude_profile` is `true`.
+    Staged {
+        codex_auth_json: Option<&'a [u8]>,
+        agy_hints: Option<&'a [String]>,
+        include_claude_profile: bool,
+    },
+}
+
 /// Collects local machine and profile PII hints (non-generic hostname, plus any email /
 /// `accountUuid` / `chatgpt_account_id` / `userID` / Google account ID found in
 /// `source_profile/.claude.json`, `source_profile/auth.json`, or `~/.gemini/google_accounts.json`
@@ -5751,73 +8263,169 @@ pub fn validate_extra_args(provider: &str, extra_args: &[String]) -> Result<()> 
 ///
 /// Best-effort and never fails if files or fields are absent.
 pub fn collect_local_pii_hints(source_profile: Option<&Path>) -> Vec<String> {
+    collect_local_pii_hints_for_staged_profile(source_profile, StagedAuthProfile::DiscoverHost)
+}
+
+/// Extracts Codex PII hints (emails, `account_id`/`accountUuid`, and JWT profile/account claims)
+/// strictly from an already-loaded `auth.json` byte slice (such as
+/// [`CleanWorkspace::staged_codex_auth_json`]) without reopening the host filesystem (`[R14-SC-M2]`).
+pub fn collect_codex_pii_hints_from_auth_bytes(bytes: &[u8]) -> Vec<String> {
+    let mut hints = Vec::new();
+    extract_codex_auth_pii_hints_from_bytes(bytes, &mut hints);
+    hints
+}
+
+/// Collects local machine and profile PII hints according to a typed [`StagedAuthProfile`],
+/// cleanly distinguishing an empty staged profile (e.g. API-key-only Codex run where no host auth
+/// file was staged) from an explicit request for host discovery (`[R15-SC-M3 / R15-SC-L1]`).
+pub fn collect_local_pii_hints_for_staged_profile(
+    source_profile: Option<&Path>,
+    profile: StagedAuthProfile<'_>,
+) -> Vec<String> {
     let mut hints = local_host_hints();
-    for hint in profile_hints(source_profile) {
-        push_unique(&mut hints, hint);
+    collect_profile_pii_hints_into(source_profile, profile, &mut hints);
+    hints
+}
+
+/// Collects local machine and profile PII hints just like [`collect_local_pii_hints`], except
+/// when `staged_codex_auth_json` is `Some(bytes)`, Codex account/email/JWT hints are derived
+/// EXCLUSIVELY from those exact staged bytes instead of reopening host `auth.json` (`[R14-SC-M2]`).
+///
+/// Retained for backwards compatibility; callers with a prepared [`CleanWorkspace`] should prefer
+/// [`collect_local_pii_hints_for_staged_profile`] with [`CleanWorkspace::staged_auth_profile`].
+pub fn collect_local_pii_hints_with_staged_auth(
+    source_profile: Option<&Path>,
+    staged_codex_auth_json: Option<&[u8]>,
+) -> Vec<String> {
+    let mut hints = local_host_hints();
+    collect_claude_profile_pii_hints(source_profile, &mut hints);
+    if let Some(staged_bytes) = staged_codex_auth_json {
+        extract_codex_auth_pii_hints_from_bytes(staged_bytes, &mut hints);
+    } else {
+        collect_host_codex_pii_hints(source_profile, &mut hints);
     }
+    collect_host_gemini_pii_hints(source_profile, &mut hints);
     hints
 }
 
 fn local_host_hints() -> Vec<String> {
     let mut hints = Vec::new();
+    collect_machine_hostname_pii_hints(&mut hints);
+    hints
+}
 
+fn profile_hints_for_staged_profile(
+    source_profile: Option<&Path>,
+    profile: StagedAuthProfile<'_>,
+) -> Vec<String> {
+    let mut hints = Vec::new();
+    collect_profile_pii_hints_into(source_profile, profile, &mut hints);
+    hints
+}
+
+fn collect_profile_pii_hints_into(
+    source_profile: Option<&Path>,
+    profile: StagedAuthProfile<'_>,
+    hints: &mut Vec<String>,
+) {
+    match profile {
+        StagedAuthProfile::DiscoverHost => {
+            collect_claude_profile_pii_hints(source_profile, hints);
+            collect_host_codex_pii_hints(source_profile, hints);
+            collect_host_gemini_pii_hints(source_profile, hints);
+        }
+        StagedAuthProfile::Staged {
+            codex_auth_json,
+            agy_hints,
+            include_claude_profile,
+        } => {
+            if include_claude_profile {
+                collect_claude_profile_pii_hints(source_profile, hints);
+            }
+            if let Some(staged_bytes) = codex_auth_json {
+                extract_codex_auth_pii_hints_from_bytes(staged_bytes, hints);
+            }
+            if let Some(staged_agy) = agy_hints {
+                for hint in staged_agy {
+                    push_unique(hints, hint);
+                }
+            }
+        }
+    }
+}
+
+fn collect_machine_hostname_pii_hints(hints: &mut Vec<String>) {
     // 1. Non-generic machine hostname (plus short host without `.local`/`.lan`/`.home`).
     if let Some(hostname) = get_machine_hostname() {
-        push_pii_hint_if_non_generic_host(&mut hints, &hostname);
+        push_pii_hint_if_non_generic_host(hints, &hostname);
         if let Some((short, suffix)) = hostname.split_once('.') {
             if matches!(
                 suffix.to_ascii_lowercase().as_str(),
                 "local" | "lan" | "home" | "localdomain"
             ) {
-                push_pii_hint_if_non_generic_host(&mut hints, short);
+                push_pii_hint_if_non_generic_host(hints, short);
             }
         }
     }
-
-    hints
 }
 
-fn profile_hints(source_profile: Option<&Path>) -> Vec<String> {
-    let mut hints = Vec::new();
-    // 2. Candidate `.claude.json`, `auth.json`, and `~/.gemini/{google_accounts,oauth_creds}.json` paths.
+fn collect_claude_profile_pii_hints(source_profile: Option<&Path>, hints: &mut Vec<String>) {
     let mut claude_json_paths = Vec::new();
-    let mut codex_auth_paths = Vec::new();
-    let mut gemini_paths = Vec::new();
     if let Some(dir) = source_profile {
-        claude_json_paths.push(dir.join(".claude.json"));
-        codex_auth_paths.push(dir.join("auth.json"));
-        gemini_paths.push(dir.join("google_accounts.json"));
-        gemini_paths.push(dir.join("oauth_creds.json"));
-        gemini_paths.push(dir.join(".gemini").join("google_accounts.json"));
-        gemini_paths.push(dir.join(".gemini").join("oauth_creds.json"));
+        // [R12-SC-M5] Resolve Claude profile path identically to `prepare_claude_inner` so
+        // PII hints always inspect the exact same profile directory as credential staging/fallback.
+        if let Ok(resolved_claude_dir) = resolve_claude_profile_path(dir) {
+            claude_json_paths.push(resolved_claude_dir.join(".claude.json"));
+        }
     } else {
         if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
-            claude_json_paths.push(PathBuf::from(dir).join(".claude.json"));
+            if let Ok(resolved_claude_dir) = resolve_claude_profile_path(&PathBuf::from(dir)) {
+                claude_json_paths.push(resolved_claude_dir.join(".claude.json"));
+            }
         }
         if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
             let h = PathBuf::from(home);
             claude_json_paths.push(h.join(".claude.json"));
             claude_json_paths.push(h.join(".claude").join(".claude.json"));
-            codex_auth_paths.push(h.join(".codex").join("auth.json"));
-            gemini_paths.push(h.join(".gemini").join("google_accounts.json"));
-            gemini_paths.push(h.join(".gemini").join("oauth_creds.json"));
+        }
+    }
+    for path in claude_json_paths {
+        extract_claude_json_pii_hints(&path, hints);
+    }
+}
+
+fn collect_host_codex_pii_hints(source_profile: Option<&Path>, hints: &mut Vec<String>) {
+    let mut codex_auth_paths = Vec::new();
+    if let Some(dir) = source_profile {
+        codex_auth_paths.push(dir.join("auth.json"));
+    } else {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            codex_auth_paths.push(PathBuf::from(home).join(".codex").join("auth.json"));
         }
         if let Some(dir) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
             codex_auth_paths.push(PathBuf::from(dir).join("auth.json"));
         }
     }
-
-    for path in claude_json_paths {
-        extract_claude_json_pii_hints(&path, &mut hints);
-    }
     for path in codex_auth_paths {
-        extract_codex_auth_pii_hints(&path, &mut hints);
+        extract_codex_auth_pii_hints(&path, hints);
+    }
+}
+
+fn collect_host_gemini_pii_hints(source_profile: Option<&Path>, hints: &mut Vec<String>) {
+    let mut gemini_paths = Vec::new();
+    if let Some(dir) = source_profile {
+        gemini_paths.push(dir.join("google_accounts.json"));
+        gemini_paths.push(dir.join("oauth_creds.json"));
+        gemini_paths.push(dir.join(".gemini").join("google_accounts.json"));
+        gemini_paths.push(dir.join(".gemini").join("oauth_creds.json"));
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let h = PathBuf::from(home);
+        gemini_paths.push(h.join(".gemini").join("google_accounts.json"));
+        gemini_paths.push(h.join(".gemini").join("oauth_creds.json"));
     }
     for path in gemini_paths {
-        extract_gemini_pii_hints(&path, &mut hints);
+        extract_gemini_pii_hints(&path, hints);
     }
-
-    hints
 }
 
 fn get_machine_hostname() -> Option<String> {
@@ -5952,7 +8560,14 @@ fn extract_codex_auth_pii_hints(path: &Path, hints: &mut Vec<String>) {
     else {
         return;
     };
-    let Ok(val) = serde_json::from_slice::<Value>(&bytes).map(ZeroizingJsonValue) else {
+    extract_codex_auth_pii_hints_from_bytes(&bytes, hints);
+}
+
+fn extract_codex_auth_pii_hints_from_bytes(bytes: &[u8], hints: &mut Vec<String>) {
+    if bytes.len() > MAX_CREDENTIAL_FILE_BYTES {
+        return;
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(bytes).map(ZeroizingJsonValue) else {
         return;
     };
     let Some(obj) = val.0.as_object() else {
@@ -6015,7 +8630,14 @@ fn extract_gemini_pii_hints(path: &Path, hints: &mut Vec<String>) {
     else {
         return;
     };
-    let Ok(val) = serde_json::from_slice::<Value>(&bytes).map(ZeroizingJsonValue) else {
+    extract_gemini_pii_hints_from_bytes(&bytes, hints);
+}
+
+fn extract_gemini_pii_hints_from_bytes(bytes: &[u8], hints: &mut Vec<String>) {
+    if bytes.len() > MAX_CREDENTIAL_FILE_BYTES {
+        return;
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(bytes).map(ZeroizingJsonValue) else {
         return;
     };
     extract_gemini_json_value_pii_hints(&val.0, 0, hints);
@@ -6307,10 +8929,15 @@ fn build_claude_command_with_options_inner(
         validate_cli_model_arg(m)
             .context("invalid CLI model argument passed to build_claude_command")?;
     }
+    workspace.verify_root_integrity()?;
 
     let mut cmd = tokio::process::Command::new("claude");
     cmd.current_dir(workspace.workdir());
 
+    #[cfg(unix)]
+    let has_isolated_creds = workspace.is_claude_isolated()
+        && workspace.has_root_rel_regular_file(&["claude_home", ".credentials.json"]);
+    #[cfg(not(unix))]
     let has_isolated_creds = workspace
         .claude_home()
         .is_some_and(|dir| workspace.is_claude_isolated() && dir.join(".credentials.json").is_file());
@@ -6333,7 +8960,7 @@ fn build_claude_command_with_options_inner(
         "claude",
         preserve_real_home,
         extra_env_keys,
-    );
+    )?;
 
     cmd.env("ANTHROPIC_BASE_URL", relay_base_url);
     cmd.env("NO_PROXY", "127.0.0.1,localhost");
@@ -6441,10 +9068,16 @@ pub fn build_codex_command_with_run_options(
         validate_cli_model_arg(m)
             .context("invalid CLI model argument passed to build_codex_command")?;
     }
+    workspace.verify_root_integrity()?;
 
     let mut cmd = tokio::process::Command::new("codex");
     cmd.current_dir(workspace.workdir());
 
+    #[cfg(unix)]
+    let has_isolated_auth = workspace.codex_home().is_some()
+        && (workspace.staged_codex_auth_json().is_some()
+            || workspace.has_root_rel_regular_file(&["codex_home", "auth.json"]));
+    #[cfg(not(unix))]
     let has_isolated_auth = workspace
         .codex_home()
         .is_some_and(|dir| dir.join("auth.json").is_file());
@@ -6453,7 +9086,7 @@ pub fn build_codex_command_with_run_options(
     } else {
         &["OPENAI_API_KEY"]
     };
-    configure_allowlisted_sandbox_env(&mut cmd, workspace, "codex", false, extra_env_keys);
+    configure_allowlisted_sandbox_env(&mut cmd, workspace, "codex", false, extra_env_keys)?;
 
     cmd.env("OPENAI_BASE_URL", relay_base_url);
     cmd.env("NO_PROXY", "127.0.0.1,localhost");
@@ -6571,18 +9204,132 @@ pub fn build_agy_command_with_run_options(
     if !options.allow_unsafe_extra_args {
         validate_extra_args("agy", extra_args)?;
     }
-    let (effective_model, effort_flag): (Option<String>, Option<crate::policy::ReasoningEffort>) =
-        match (model, options.reasoning_effort) {
-            (Some(m), Some(effort)) if m.starts_with("claude-") => {
-                (Some(m.to_owned()), Some(effort))
+    if let Some(m) = model {
+        validate_cli_model_arg(m)
+            .context("invalid CLI model argument passed to build_agy_command")?;
+    }
+
+    // [R13-SC-L1] Normalize and inspect ALL `--model` / `-model` and `--effort` / `-effort`
+    // flags inside `extra_args` together with structured `model` and `options.reasoning_effort`
+    // BEFORE launching the child so extra arguments can never smuggle conflicting models or
+    // reasoning efforts (or silently override structured effort settings via Go's last-flag-wins).
+    let mut extra_models: Vec<&str> = Vec::new();
+    let mut extra_efforts: Vec<crate::policy::ReasoningEffort> = Vec::new();
+    {
+        let mut idx = 0usize;
+        while idx < extra_args.len() {
+            let arg = extra_args[idx].as_str();
+            if arg == "--" {
+                break;
             }
-            (Some(m), Some(effort)) => {
-                if crate::policy::canonicalize_model_id(m).1.is_none() {
-                    (Some(format!("{m}-{}", effort.as_str())), None)
-                } else {
-                    (Some(m.to_string()), None)
+            if arg != "-"
+                && let Some(raw_rest) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))
+                && !raw_rest.is_empty()
+                && !raw_rest.starts_with('-')
+            {
+                let (raw_flag_name, inline_val) = match arg.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (arg, None),
+                };
+                let norm_name = raw_flag_name
+                    .strip_prefix("--")
+                    .or_else(|| raw_flag_name.strip_prefix('-'))
+                    .unwrap_or("");
+                match norm_name {
+                    "model" => {
+                        let val = match inline_val {
+                            Some(v) => v,
+                            None => {
+                                idx += 1;
+                                extra_args.get(idx).map(String::as_str).ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "missing value for AGY extra CLI option {raw_flag_name:?}"
+                                    )
+                                })?
+                            }
+                        };
+                        validate_cli_model_arg(val).context(
+                            "invalid CLI model argument in extra_args passed to build_agy_command",
+                        )?;
+                        extra_models.push(val);
+                    }
+                    "effort" => {
+                        let val = match inline_val {
+                            Some(v) => v,
+                            None => {
+                                idx += 1;
+                                extra_args.get(idx).map(String::as_str).ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "missing value for AGY extra CLI option {raw_flag_name:?}"
+                                    )
+                                })?
+                            }
+                        };
+                        let eff = crate::policy::ReasoningEffort::from_str(val).map_err(|_| {
+                            anyhow::anyhow!(
+                                "invalid AGY reasoning effort for extra CLI option {raw_flag_name:?}; expected one of: none, minimal, low, medium, high, xhigh, max, ultra"
+                            )
+                        })?;
+                        extra_efforts.push(eff);
+                    }
+                    "output-format" | "input-format" | "print-timeout" if inline_val.is_none() => {
+                        idx += 1;
+                    }
+                    _ => {}
                 }
             }
+            idx += 1;
+        }
+    }
+
+    let mut reconciled_effort: Option<(crate::policy::ReasoningEffort, String)> = None;
+    let mut check_effort =
+        |effort: crate::policy::ReasoningEffort, source: String| -> Result<()> {
+            if let Some((prev_effort, ref prev_source)) = reconciled_effort {
+                if prev_effort != effort {
+                    bail!(
+                        "conflicting AGY reasoning effort: {prev_source} specifies {:?} while {source} requests {:?}",
+                        prev_effort.as_str(),
+                        effort.as_str()
+                    );
+                }
+            } else {
+                reconciled_effort = Some((effort, source));
+            }
+            Ok(())
+        };
+
+    if let Some(m) = model
+        && let Some(model_effort) = crate::policy::canonicalize_model_id(m).1
+    {
+        check_effort(model_effort, format!("model {m:?}"))?;
+    }
+    if let Some(req_effort) = options.reasoning_effort {
+        check_effort(req_effort, "reasoning_effort".to_string())?;
+    }
+    for &extra_m in &extra_models {
+        if let Some(extra_model_effort) = crate::policy::canonicalize_model_id(extra_m).1 {
+            check_effort(extra_model_effort, format!("extra_args model {extra_m:?}"))?;
+        }
+    }
+    for &extra_eff in &extra_efforts {
+        check_effort(extra_eff, "extra_args --effort".to_string())?;
+    }
+
+    // [R11-SC-L13 / R12-SC-L4 / R13-SC-L1] Pass AGY's independent `--effort=<level>` flag whenever
+    // `reasoning_effort` is requested for Claude models or when `model` is left at default. For
+    // other models, suffix the model if it has no effort tier; if it already carries an effort
+    // tier suffix, any conflict across structured options and `extra_args` was already rejected
+    // above, and duplicate `--effort` is omitted when both agree.
+    let (effective_model, effort_flag): (Option<String>, Option<crate::policy::ReasoningEffort>) =
+        match (model, options.reasoning_effort) {
+            (Some(m), Some(req_effort)) if m.starts_with("claude-") => {
+                (Some(m.to_owned()), Some(req_effort))
+            }
+            (Some(m), Some(req_effort)) => match crate::policy::canonicalize_model_id(m).1 {
+                None => (Some(format!("{m}-{}", req_effort.as_str())), None),
+                Some(_) => (Some(m.to_string()), None),
+            },
             (Some(m), None) => (Some(m.to_string()), None),
             (None, Some(effort)) => (None, Some(effort)),
             (None, None) => (None, None),
@@ -6592,10 +9339,30 @@ pub fn build_agy_command_with_run_options(
             .context("invalid CLI model argument passed to build_agy_command")?;
     }
 
+    // Reject any conflicting effective model across structured options and `extra_args` (including
+    // duplicate conflicting `--model` flags inside `extra_args` or an unsuffixed `--model` in
+    // `extra_args` that would override a suffixed structured `effective_model`).
+    let mut reconciled_model: Option<(&str, &str)> = effective_model
+        .as_deref()
+        .map(|m| (m, "effective model"));
+    for &extra_m in &extra_models {
+        if let Some((prev_m, prev_src)) = reconciled_model {
+            if !prev_m.trim().eq_ignore_ascii_case(extra_m.trim()) {
+                bail!(
+                    "conflicting AGY model: {prev_src} specifies {prev_m:?} while extra_args specifies {extra_m:?}"
+                );
+            }
+        } else {
+            reconciled_model = Some((extra_m, "extra_args --model"));
+        }
+    }
+
+    workspace.verify_root_integrity()?;
+
     let mut cmd = tokio::process::Command::new("agy");
     cmd.current_dir(workspace.workdir());
 
-    configure_allowlisted_sandbox_env(&mut cmd, workspace, "agy", false, &[]);
+    configure_allowlisted_sandbox_env(&mut cmd, workspace, "agy", false, &[])?;
 
     cmd.env("HTTPS_PROXY", proxy_url);
     cmd.env("HTTP_PROXY", proxy_url);
@@ -6625,10 +9392,45 @@ pub fn build_agy_command_with_run_options(
     Ok(cmd)
 }
 
-fn find_executable_in_path(name: &str) -> Option<PathBuf> {
-    let path_os = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_os) {
-        let candidate = dir.join(name);
+/// Locates executable `name` across `path_os`, resolving any relative `PATH` directory entries
+/// (including `.`, `./bin`, `../bin`, or POSIX empty `""`) against `base_cwd` (or
+/// `std::env::current_dir()`) so the returned path is always absolute and safe to install as a
+/// symlink target inside `<sandbox>/bin` (`[R12-SC-L2]`).
+#[cfg(any(unix, test))]
+fn find_executable_in_path_from(
+    name: &str,
+    path_os: &std::ffi::OsStr,
+    base_cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut cached_cwd: Option<PathBuf> = base_cwd.map(Path::to_path_buf);
+    for dir in std::env::split_paths(path_os) {
+        let effective_dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir.as_path()
+        };
+        let abs_dir = if effective_dir.is_absolute() {
+            effective_dir.to_path_buf()
+        } else {
+            let cwd = match cached_cwd.as_ref() {
+                Some(cwd) => cwd,
+                None => {
+                    let cur = std::env::current_dir().ok()?;
+                    cached_cwd.insert(cur)
+                }
+            };
+            let joined = cwd.join(effective_dir);
+            if !fs::metadata(&joined).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            // Canonicalize the verified directory (not the executable symlink itself) so relative
+            // segments resolve against caller cwd while preserving shim/multi-call basenames.
+            fs::canonicalize(&joined).unwrap_or(joined)
+        };
+        if !abs_dir.is_absolute() {
+            continue;
+        }
+        let candidate = abs_dir.join(name);
         if let Ok(meta) = fs::metadata(&candidate) {
             if meta.is_file() {
                 #[cfg(unix)]
@@ -6647,40 +9449,86 @@ fn find_executable_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(any(unix, test))]
+fn find_executable_in_path(name: &str) -> Option<PathBuf> {
+    let path_os = std::env::var_os("PATH")?;
+    find_executable_in_path_from(name, &path_os, None)
+}
+
+#[cfg(unix)]
+fn install_sandbox_bin_symlinks_at_fd(
+    bin_dir_fd: RawFd,
+    tool_binary: &str,
+    path_os: Option<&std::ffi::OsStr>,
+    base_cwd: Option<&Path>,
+) {
+    for helper in [tool_binary, "node", "env", "security", "sh"] {
+        let Ok(helper_c) = CString::new(helper.as_bytes()) else {
+            continue;
+        };
+        let found = match path_os {
+            Some(p) => find_executable_in_path_from(helper, p, base_cwd),
+            None => find_executable_in_path(helper),
+        };
+        if let Some(target) = found.filter(|p| p.is_absolute()) {
+            let _ = symlink_at_dir_fd_if_missing(bin_dir_fd, &helper_c, &target);
+        }
+    }
+}
+
+#[cfg(all(unix, test))]
+fn install_sandbox_bin_symlinks_from(
+    bin_dir: &Path,
+    tool_binary: &str,
+    path_os: Option<&std::ffi::OsStr>,
+    base_cwd: Option<&Path>,
+) {
+    if let Ok(bin_dir_file) = open_verified_parent_dir_no_acl(bin_dir, "sandbox bin dir") {
+        install_sandbox_bin_symlinks_at_fd(bin_dir_file.as_raw_fd(), tool_binary, path_os, base_cwd);
+    }
+}
+
 fn configure_allowlisted_sandbox_env(
     cmd: &mut tokio::process::Command,
     workspace: &CleanWorkspace,
     tool_binary: &str,
     preserve_real_home: bool,
     extra_env_keys: &[&str],
-) {
+) -> Result<()> {
     let bin_dir = workspace.root().join("bin");
-    let tmp_dir = workspace.workspace_temp_dir();
+    let tmp_dir = workspace.root().join("tmp");
     let xdg_config = workspace.root().join("xdg_config");
     let xdg_data = workspace.root().join("xdg_data");
     let xdg_cache = workspace.root().join("xdg_cache");
     let xdg_state = workspace.root().join("xdg_state");
     let fake_home = workspace.root().join("fake_home");
 
-    ensure_private_dir_if_missing(&bin_dir);
-    ensure_private_dir_if_missing(&xdg_config);
-    ensure_private_dir_if_missing(&xdg_data);
-    ensure_private_dir_if_missing(&xdg_cache);
-    ensure_private_dir_if_missing(&xdg_state);
-    ensure_private_dir_if_missing(&fake_home);
-
-    // Resolve `tool_binary` and essential helpers from parent PATH BEFORE clearing env,
-    // symlinking them into `<root>/bin` so child `PATH` never contains `/Users/<username>`.
     #[cfg(unix)]
     {
-        for helper in [tool_binary, "node", "env", "security", "sh"] {
-            if let Some(target) = find_executable_in_path(helper) {
-                let link = bin_dir.join(helper);
-                if !link.exists() {
-                    let _ = std::os::unix::fs::symlink(&target, &link);
-                }
-            }
-        }
+        let bin_dir_file = workspace.open_or_create_root_subdir_fd(c"bin", &bin_dir)?;
+        let _ = workspace.open_or_create_root_subdir_fd(c"tmp", &tmp_dir)?;
+        let _ = workspace.open_or_create_root_subdir_fd(c"xdg_config", &xdg_config)?;
+        let _ = workspace.open_or_create_root_subdir_fd(c"xdg_data", &xdg_data)?;
+        let _ = workspace.open_or_create_root_subdir_fd(c"xdg_cache", &xdg_cache)?;
+        let _ = workspace.open_or_create_root_subdir_fd(c"xdg_state", &xdg_state)?;
+        let _ = workspace.open_or_create_root_subdir_fd(c"fake_home", &fake_home)?;
+
+        // Resolve `tool_binary` and essential helpers from parent PATH BEFORE clearing env,
+        // symlinking them strictly via `symlinkat` on the retained `<root>/bin` descriptor so
+        // child `PATH` never contains `/Users/<username>` and relative `PATH` entries never
+        // produce dangling links (`[R12-SC-L2 / R14-SC-H3]`).
+        install_sandbox_bin_symlinks_at_fd(bin_dir_file.as_raw_fd(), tool_binary, None, None);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tool_binary;
+        let _ = workspace.workspace_temp_dir();
+        ensure_private_dir_if_missing(&bin_dir);
+        ensure_private_dir_if_missing(&xdg_config);
+        ensure_private_dir_if_missing(&xdg_data);
+        ensure_private_dir_if_missing(&xdg_cache);
+        ensure_private_dir_if_missing(&xdg_state);
+        ensure_private_dir_if_missing(&fake_home);
     }
 
     let preserved_home = if preserve_real_home {
@@ -6755,6 +9603,8 @@ fn configure_allowlisted_sandbox_env(
     for (k, v) in preserved_extra {
         cmd.env(k, v);
     }
+
+    Ok(())
 }
 
 // ============================================================================
@@ -10647,9 +13497,210 @@ pub fn detect_embedded_secrets(text: &str) -> Vec<&'static str> {
     hits
 }
 
+/// Returns `true` for non-ASCII opening typographic/fullwidth quotes and guillemets that commonly
+/// wrap free-text email addresses (`“alice@example.com”`, `‘alice@example.com’`,
+/// `«alice@example.com»`, `＂alice@example.com＂`, `＇alice@example.com＇`) and should be stripped
+/// only at the outer span boundary rather than rejected inside RFC 6531 §3.3 SMTPUTF8 local parts
+/// (`[R13-SC-M2 / R15-SC-M2]`).
+fn is_non_ascii_email_quote_opener(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AB}' // «
+            | '\u{2018}' // ‘
+            | '\u{201A}' // ‚
+            | '\u{201B}' // ‛
+            | '\u{201C}' // “
+            | '\u{201E}' // „
+            | '\u{201F}' // ‟
+            | '\u{2039}' // ‹
+            | '\u{2E42}' // ⹂
+            | '\u{301D}' // 〝
+            | '\u{FF02}' // ＂
+            | '\u{FF07}' // ＇
+    )
+}
+
+/// Returns `true` for non-ASCII leading prose punctuation (quotes, fullwidth quotes/apostrophes,
+/// en/em/horizontal dashes, bullets, ellipsis, inverted exclamation/question marks) that may
+/// validly appear INSIDE an RFC 6531 §3.3 SMTPUTF8 local part (e.g. `alice＇bob@example.com`,
+/// `alice–bob@example.com`, `alice—bob@example.com`) yet should be stripped ONLY at the outer
+/// left boundary of a candidate email span when remaining non-dot local-part characters exist
+/// (`[R14-SC-M6 / R15-SC-M2]`).
+fn is_non_ascii_email_outer_leading_punct(c: char) -> bool {
+    is_non_ascii_email_quote_opener(c)
+        || matches!(
+            c,
+            '\u{00A1}' // ¡
+                | '\u{00BF}' // ¿
+                | '\u{2013}'..='\u{2015}' // – — ―
+                | '\u{2022}' // •
+                | '\u{2026}' // …
+                | '\u{FE19}' // ︙
+                | '\u{FE58}' // ﹘
+        )
+}
+
+/// Returns `true` when `(open, close)` form a balanced non-ASCII prose quote, bracket, symmetric
+/// dash, or inverted punctuation pair around a candidate email span (`“...”`, `‘...’`, `«...»`,
+/// `＂...＂`, `＇...＇`, `（...）`, `「...」`, symmetric `’...’`/`”...”`/`—...—`/`–...–`,
+/// `¡...!`, `¿...?`, etc.), allowing outer enclosing wrappers (including empty wrapped `@domain`
+/// text) to be stripped cleanly without rejecting interior or trailing punctuation inside RFC 6531
+/// §3.3 local parts like `o’@example.com`, `o＇@example.com`, or `alice—@example.com`
+/// (`[R13-SC-M2 / R14-SC-M6 / R15-SC-M2]`).
+fn is_matching_non_ascii_email_quote_pair(open: char, close: char) -> bool {
+    matches!(
+        (open, close),
+        ('\u{00A1}', '!')
+            | ('\u{00BF}', '?')
+            | ('\u{00AB}', '\u{00BB}')
+            | ('\u{00BB}', '\u{00AB}' | '\u{00BB}')
+            | ('\u{2013}', '\u{2013}')
+            | ('\u{2014}', '\u{2014}')
+            | ('\u{2015}', '\u{2015}')
+            | ('\u{2018}', '\u{2019}')
+            | ('\u{2019}', '\u{2019}')
+            | ('\u{201A}', '\u{2018}' | '\u{2019}')
+            | ('\u{201B}', '\u{2019}')
+            | ('\u{201C}', '\u{201D}')
+            | ('\u{201D}', '\u{201D}')
+            | ('\u{201E}', '\u{201C}' | '\u{201D}')
+            | ('\u{201F}', '\u{201D}')
+            | ('\u{2039}', '\u{203A}')
+            | ('\u{203A}', '\u{2039}' | '\u{203A}')
+            | ('\u{2045}', '\u{2046}')
+            | ('\u{27E6}', '\u{27E7}')
+            | ('\u{27E8}', '\u{27E9}')
+            | ('\u{27EA}', '\u{27EB}')
+            | ('\u{27EC}', '\u{27ED}')
+            | ('\u{27EE}', '\u{27EF}')
+            | ('\u{2983}', '\u{2984}')
+            | ('\u{2985}', '\u{2986}')
+            | ('\u{2E42}', '\u{201C}' | '\u{201D}')
+            | ('\u{3008}', '\u{3009}')
+            | ('\u{300A}', '\u{300B}')
+            | ('\u{300C}', '\u{300D}')
+            | ('\u{300E}', '\u{300F}')
+            | ('\u{3010}', '\u{3011}')
+            | ('\u{3014}', '\u{3015}')
+            | ('\u{3016}', '\u{3017}')
+            | ('\u{3018}', '\u{3019}')
+            | ('\u{301A}', '\u{301B}')
+            | ('\u{301D}', '\u{301E}' | '\u{301F}')
+            | ('\u{FE17}', '\u{FE18}')
+            | ('\u{FE35}', '\u{FE36}')
+            | ('\u{FE37}', '\u{FE38}')
+            | ('\u{FE39}', '\u{FE3A}')
+            | ('\u{FE3B}', '\u{FE3C}')
+            | ('\u{FE3D}', '\u{FE3E}')
+            | ('\u{FE3F}', '\u{FE40}')
+            | ('\u{FE41}', '\u{FE42}')
+            | ('\u{FE43}', '\u{FE44}')
+            | ('\u{FE47}', '\u{FE48}')
+            | ('\u{FE59}', '\u{FE5A}')
+            | ('\u{FE5B}', '\u{FE5C}')
+            | ('\u{FE5D}', '\u{FE5E}')
+            | ('\u{FF02}', '\u{FF02}')
+            | ('\u{FF07}', '\u{FF07}')
+            | ('\u{FF08}', '\u{FF09}')
+            | ('\u{FF1C}', '\u{FF1E}')
+            | ('\u{FF3B}', '\u{FF3D}')
+            | ('\u{FF5B}', '\u{FF5D}')
+            | ('\u{FF5F}', '\u{FF60}')
+            | ('\u{FF62}', '\u{FF63}')
+    )
+}
+
+/// Returns `true` for non-ASCII Unicode clause/sentence prose delimiters and CJK/fullwidth
+/// brackets/commas/periods/semicolons/colons stripped ONLY at the outer left boundary (and used
+/// as >64-octet overflow recovery separators) in [`find_email_spans`] (`[R10-SC-M6 / R12-SC-M4 /
+/// R13-SC-M2 / R15-SC-M2]`).
+///
+/// Per RFC 6531 §3.3 (`atext =/ UTF8-non-ascii`), [`is_email_atext_char`] NEVER excludes these
+/// characters during backward local-part scanning, so interior SMTPUTF8 punctuation (such as
+/// fullwidth apostrophe `＇` `U+FF07`, fullwidth comma `，`, fullwidth colon `：`, or CJK
+/// punctuation) never terminates scanning prematurely and never leaves an identifying prefix
+/// unredacted.
+fn is_non_ascii_email_prose_delimiter(c: char) -> bool {
+    matches!(
+        c,
+        // Non-ASCII sentence/clause punctuation (brackets, CJK/Arabic/Indic commas & colons)
+        '\u{037E}' // ;
+            | '\u{0589}' // ։
+            | '\u{060C}' // ،
+            | '\u{061B}' // ؛
+            | '\u{061F}' // ؟
+            | '\u{06D4}' // ۔
+            | '\u{0964}'..='\u{0965}' // । ॥
+            | '\u{2045}'..='\u{2046}' // ⁅ ⁆
+            | '\u{27E6}'..='\u{27EF}' // ⟦..⟯
+            | '\u{2983}'..='\u{2998}' // ⦃..⦘
+            | '\u{2E22}'..='\u{2E29}' // editorial half/double brackets
+            // CJK Symbols & Punctuation (commas, full stop, brackets)
+            | '\u{3001}'..='\u{3002}' // 、 。
+            | '\u{3008}'..='\u{3011}' // 〈 〉 《 》 「 」 『 』 【 】
+            | '\u{3014}'..='\u{301B}' // 〔 〕 〖 〗 〘 〙 〚 〛
+            // CJK Vertical / Small Form punctuation & brackets
+            | '\u{FE10}'..='\u{FE18}'
+            | '\u{FE35}'..='\u{FE44}'
+            | '\u{FE47}'..='\u{FE48}'
+            | '\u{FE50}'..='\u{FE57}'
+            | '\u{FE59}'..='\u{FE5E}'
+            // Fullwidth & halfwidth clause/sentence punctuation & brackets (quotes `＂`/`＇`
+            // are handled via `is_non_ascii_email_quote_opener`)
+            | '\u{FF01}' // ！
+            | '\u{FF08}'..='\u{FF09}' // （ ）
+            | '\u{FF0C}' // ，
+            | '\u{FF0E}' // ．
+            | '\u{FF1A}'..='\u{FF1B}' // ： ；
+            | '\u{FF1C}' // ＜
+            | '\u{FF1E}'..='\u{FF20}' // ＞ ？ ＠
+            | '\u{FF3B}'..='\u{FF3D}' // ［ ＼ ］
+            | '\u{FF5B}' // ｛
+            | '\u{FF5D}' // ｝
+            | '\u{FF5F}'..='\u{FF64}' // ｟ ｠ ｡ ｢ ｣ ､
+    )
+}
+
+/// Returns `true` for invisible Unicode format (`Cf`) characters (excluding `U+200C` ZWNJ and
+/// `U+200D` ZWJ, which occur legitimately inside Indic/Arabic scripts and emoji ZWJ sequences)
+/// and permanent Unicode noncharacters (`[R12-SC-M4]`).
+fn is_non_ascii_format_or_noncharacter(c: char) -> bool {
+    let cp = c as u32;
+    if (0xFDD0..=0xFDEF).contains(&cp) || (cp & 0xFFFF) >= 0xFFFE {
+        return true;
+    }
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
 /// RFC 5321 §4.1.2 / RFC 5322 §3.2.3 `atext` plus RFC 6531 §3.3 `UTF8-non-ascii`
-/// (accepting non-ASCII Unicode letters, digits, and combining marks while excluding Unicode
-/// control characters, whitespace, and BOM, `[R9-SC-M2]`).
+/// (accepting all non-ASCII Unicode scalar values except whitespace, control, and invisible
+/// format/noncharacter code points so interior SMTPUTF8 punctuation — including fullwidth
+/// apostrophes `＇`, quotes, dashes, commas, colons, and brackets — never terminates backward
+/// local-part scanning prematurely; outer prose delimiters and balanced wrappers are trimmed
+/// strictly at the outer span boundary in [`find_email_spans`], `[R9-SC-M2 / R12-SC-M4 / R15-SC-M2]`).
 fn is_email_atext_char(c: char) -> bool {
     if c.is_ascii() {
         c.is_ascii_alphanumeric()
@@ -10659,7 +13710,7 @@ fn is_email_atext_char(c: char) -> bool {
                     | '=' | '?' | '^' | '_' | '`' | '{' | '|' | '}' | '~'
             )
     } else {
-        is_idna_non_ascii_label_char(c)
+        !c.is_whitespace() && !c.is_control() && !is_non_ascii_format_or_noncharacter(c)
     }
 }
 
@@ -10977,14 +14028,42 @@ fn scan_quoted_email_local_start(text: &str, at_idx: usize) -> Option<usize> {
     None
 }
 
+/// RFC 5321 §4.1.3 `IPv4-address-literal = Snum 3("." Snum)` where `Snum = 1*3DIGIT`
+/// representing a decimal integer in `0..=255` (allowing zero-padded 1-to-3 ASCII-digit
+/// decimal octets such as `127.000.000.001` and `010.000.000.001`, while rejecting 4+ digit
+/// octets like `0001.2.3.4`, out-of-range values like `256.0.0.1`, non-ASCII digits, or
+/// wrong octet counts, `[R12-SC-M4]`).
+fn is_valid_rfc5321_ipv4_literal(inner: &str) -> bool {
+    let mut count = 0usize;
+    for part in inner.split('.') {
+        count += 1;
+        if count > 4 {
+            return false;
+        }
+        let bytes = part.as_bytes();
+        if !(1..=3).contains(&bytes.len()) || !bytes.iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        let mut val: u16 = 0;
+        for &b in bytes {
+            val = val * 10 + u16::from(b - b'0');
+        }
+        if val > 255 {
+            return false;
+        }
+    }
+    count == 4
+}
+
 /// RFC 5321 §4.1.3 / §4.5.3.1.2 bounded bracketed mailbox address literal scanner:
-/// accepts `[a.b.c.d]` (strict `Ipv4Addr`) and `[IPv6:<addr>]` (ASCII case-insensitive `ipv6:`
-/// prefix + strict `Ipv6Addr`) up to the 255-octet domain-literal wire limit (`[R11-SC-M8]`).
+/// accepts `[a.b.c.d]` (RFC 5321 decimal octets `1*3DIGIT` in `0..=255`) and `[IPv6:<addr>]`
+/// (ASCII case-insensitive `ipv6:` prefix + strict `Ipv6Addr`) up to the 255-octet
+/// domain-literal wire limit (`[R11-SC-M8 / R12-SC-M4]`).
 fn is_valid_email_address_literal_inner(inner: &str) -> bool {
     if inner.len() >= 5 && inner.as_bytes()[..5].eq_ignore_ascii_case(b"ipv6:") {
         std::net::Ipv6Addr::from_str(&inner[5..]).is_ok()
     } else {
-        std::net::Ipv4Addr::from_str(inner).is_ok()
+        is_valid_rfc5321_ipv4_literal(inner)
     }
 }
 
@@ -11023,10 +14102,41 @@ fn find_email_spans(text: &str) -> Vec<(usize, usize)> {
             continue;
         }
 
+        let trim_leading_local_boundary = |mut pos: usize, limit: usize| -> usize {
+            loop {
+                while pos < limit && bytes[pos] == b'.' {
+                    pos += 1;
+                }
+                let Some(ch) = text[pos..limit].chars().next() else {
+                    break;
+                };
+                if is_non_ascii_email_prose_delimiter(ch) {
+                    // Trim non-ASCII clause/sentence/bracket delimiters strictly at the outer left
+                    // boundary (including delimiter-only prefixes like `：@example.com`), while
+                    // preserving any interior occurrences inside RFC 6531 §3.3 local parts
+                    // (`[R15-SC-M2]`).
+                    pos += ch.len_utf8();
+                    continue;
+                }
+                if is_non_ascii_email_outer_leading_punct(ch) {
+                    let mut after_open = pos + ch.len_utf8();
+                    while after_open < limit && bytes[after_open] == b'.' {
+                        after_open += 1;
+                    }
+                    if after_open < limit {
+                        pos = after_open;
+                        continue;
+                    }
+                }
+                break;
+            }
+            pos
+        };
+
         // Scan left for either RFC 5321 §4.1.2 quoted local-part (`"..."@`) or unquoted
         // `Dot-string` (`Atom *("." Atom)` where `Atom = 1*atext`).
-        let start = if let Some(quoted_start) = scan_quoted_email_local_start(text, i) {
-            quoted_start
+        let (start, is_quoted_local) = if let Some(quoted_start) = scan_quoted_email_local_start(text, i) {
+            (quoted_start, true)
         } else {
             let mut unquoted_start = i;
             let mut prev_was_dot = false;
@@ -11044,32 +14154,37 @@ fn find_email_spans(text: &str) -> Vec<(usize, usize)> {
                     break;
                 }
             }
-            // Trim leading dots.
-            while unquoted_start < i && bytes[unquoted_start] == b'.' {
-                unquoted_start += 1;
-            }
+            // Trim leading dots, leading outer prose delimiters (`：`, `（`, `「`, etc.), and
+            // leading outer prose quotes/dashes (`‘`, `“`, `«`, `＇`, `＂`, `–`, `—`, `―`, `•`,
+            // `…`, `¡`, `¿`, etc.) ONLY at the outer span boundary, preserving interior/trailing
+            // UTF-8 punctuation inside RFC 6531 §3.3 SMTPUTF8 local parts
+            // (`[R13-SC-M2 / R14-SC-M6 / R15-SC-M2]`).
+            unquoted_start = trim_leading_local_boundary(unquoted_start, i);
             let mut local = &text[unquoted_start..i];
             let mut local_octets = local.len();
             // Enforce the RFC 5321 §4.5.3.1.1 / RFC 6531 §3.3 64-octet local-part limit.
             // If an `atext` or prose delimiter pulled in a long URL/query/sentence prefix
-            // exceeding 64 octets, recover the rightmost valid Dot-string after a separator so
-            // long request targets or CJK prose carrying an email still match (`[R9-SC-M2]`).
+            // exceeding 64 octets, recover the leftmost valid `<= 64`-octet Dot-string after a
+            // separator so long request targets or prose carrying an email still match WITHOUT
+            // splitting an interior SMTPUTF8 punctuation local part (`[R9-SC-M2 / R14-SC-M6 / R15-SC-M2]`).
             if local_octets > 64 {
-                if let Some(rel_sep) = local.rfind(['/', '?', '=', '&', '：', '、', '。', '（', '「', '“']) {
-                    let sep_len = local[rel_sep..]
-                        .chars()
-                        .next()
-                        .map_or(1, char::len_utf8);
-                    let mut clamped_start = unquoted_start + rel_sep + sep_len;
-                    while clamped_start < i && bytes[clamped_start] == b'.' {
-                        clamped_start += 1;
-                    }
-                    let clamped = &text[clamped_start..i];
-                    let clamped_octets = clamped.len();
-                    if clamped_octets > 0 && clamped_octets <= 64 && !clamped.ends_with('.') {
-                        unquoted_start = clamped_start;
-                        local = clamped;
-                        local_octets = clamped_octets;
+                for (rel_sep, ch) in local.char_indices() {
+                    if matches!(ch, '/' | '?' | '=' | '&')
+                        || is_non_ascii_email_prose_delimiter(ch)
+                        || is_non_ascii_email_outer_leading_punct(ch)
+                    {
+                        let clamped_start = trim_leading_local_boundary(
+                            unquoted_start + rel_sep + ch.len_utf8(),
+                            i,
+                        );
+                        let clamped = &text[clamped_start..i];
+                        let clamped_octets = clamped.len();
+                        if clamped_octets > 0 && clamped_octets <= 64 && !clamped.ends_with('.') {
+                            unquoted_start = clamped_start;
+                            local = clamped;
+                            local_octets = clamped_octets;
+                            break;
+                        }
                     }
                 }
             }
@@ -11077,7 +14192,7 @@ fn find_email_spans(text: &str) -> Vec<(usize, usize)> {
                 i += 1;
                 continue;
             }
-            unquoted_start
+            (unquoted_start, false)
         };
 
         // Scan right for either a bounded RFC 5321 §4.1.3 bracketed IPv4/IPv6 address literal
@@ -11104,14 +14219,41 @@ fn find_email_spans(text: &str) -> Vec<(usize, usize)> {
         };
 
         if let Some(end) = domain_end {
+            let mut final_start = start;
+            if !is_quoted_local {
+                // Strip balanced outer prose quote pairs at the span boundary (e.g. `“@example.com”`,
+                // `‘@example.com’`, `«@example.com»`, or symmetric quotes `’alice@example.com’` /
+                // `”alice@example.com”`) while preserving standalone/trailing apostrophes like
+                // `o’@example.com` and `’@example.com` (`[R13-SC-M2]`).
+                let mut trailing_pos = end;
+                loop {
+                    let Some(open_ch) = text[final_start..i].chars().next() else {
+                        break;
+                    };
+                    let Some(close_ch) = text[trailing_pos..].chars().next() else {
+                        break;
+                    };
+                    if is_matching_non_ascii_email_quote_pair(open_ch, close_ch) {
+                        final_start += open_ch.len_utf8();
+                        trailing_pos += close_ch.len_utf8();
+                        final_start = trim_leading_local_boundary(final_start, i);
+                    } else {
+                        break;
+                    }
+                }
+                if final_start >= i || text[final_start..i].ends_with('.') {
+                    i += 1;
+                    continue;
+                }
+            }
             if let Some(last) = spans.last_mut() {
-                if start <= last.1 {
+                if final_start <= last.1 {
                     last.1 = last.1.max(end);
                 } else {
-                    spans.push((start, end));
+                    spans.push((final_start, end));
                 }
             } else {
-                spans.push((start, end));
+                spans.push((final_start, end));
             }
             i = end;
             continue;
@@ -13013,6 +16155,39 @@ mod tests {
         }
         assert!(s.contains("Base prompt"));
         assert!(s.contains("End."));
+
+        // 1b. Live `claude -p` (`cc_entrypoint=sdk-cli;` without `cch=`) billing header is stripped,
+        //     while billing blocks with unknown fields remain committed.
+        let sdk_cli_body = serde_json::json!({
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.341.b8e; cc_entrypoint=sdk-cli;"},
+                {"type": "text", "text": "System prompt"}
+            ],
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let (sdk_scrubbed, _, _) = guard
+            .sanitize_request_body(&serde_json::to_vec(&sdk_cli_body).unwrap(), None)
+            .expect("sdk-cli billing header should scrub cleanly");
+        let sdk_s = String::from_utf8(sdk_scrubbed).unwrap();
+        assert!(!sdk_s.contains("x-anthropic-billing-header"), "{sdk_s}");
+        assert!(sdk_s.contains("System prompt"), "{sdk_s}");
+
+        let bad_billing_body = serde_json::json!({
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.341.b8e; cc_entrypoint=sdk-cli; evil=1;"},
+                {"type": "text", "text": "System prompt"}
+            ],
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let (bad_scrubbed, _, _) = guard
+            .sanitize_request_body(&serde_json::to_vec(&bad_billing_body).unwrap(), None)
+            .expect("unknown-field billing block should remain committed");
+        assert!(
+            String::from_utf8(bad_scrubbed)
+                .unwrap()
+                .contains("evil=1"),
+            "unknown fields in billing header must stay committed"
+        );
 
         // 2. `/Users/alice` boundary check: `/Users/alice.backup` must NOT be treated as `/Users/alice`
         //    personal home prefix (boundary requires `/`, `\`, whitespace, quote, or end), though
@@ -17267,9 +20442,12 @@ mod tests {
 
     #[test]
     fn test_r11_m8_bracketed_ipv4_and_ipv6_mailbox_address_literals() {
-        // Valid RFC 5321 §4.1.3 bracketed IPv4 and IPv6 address literals MUST be detected and redacted.
+        // Valid RFC 5321 §4.1.3 bracketed IPv4 (including zero-padded 1..=3 digit decimal octets,
+        // `[R12-SC-M4]`) and IPv6 address literals MUST be detected and redacted.
         for valid in [
             "user@[127.0.0.1]",
+            "user@[01.2.3.4]",
+            "user@[127.000.000.001]",
             "alice.smith@[192.0.2.1]",
             "\"quoted user\"@[127.0.0.1]",
             "user@[IPv6:2001:db8::1]",
@@ -17341,7 +20519,9 @@ mod tests {
         for invalid in [
             "user@[foo]",
             "user@[999.999.999.999]",
-            "user@[01.2.3.4]",
+            "user@[256.0.0.1]",
+            "user@[0001.2.3.4]",
+            "user@[1.2.3]",
             "user@[]",
             "user@[127.0.0.1",
             "user@[2001:db8::1]",
@@ -17572,28 +20752,34 @@ mod tests {
 
     #[test]
     fn test_r11_l11_relative_claude_profile_resolved_against_caller_cwd() {
-        // 1. Direct helper tests (existing dir canonicalized, non-existing dir normalized,
-        //    absolute path preserved verbatim).
+        // 1. Direct helper tests (existing dir canonicalized, non-existing leaf resolved via
+        //    existing OS parent without lexical `..` collapse, absolute path preserved verbatim).
         let base_dir = make_mock_dir("r11-l11-cwd");
         let sub_dir = base_dir.join("profiles").join("work");
+        let dummy_dir = base_dir.join("profiles").join("dummy");
         fs::create_dir_all(&sub_dir).unwrap();
+        fs::create_dir_all(&dummy_dir).unwrap();
 
         let resolved_existing =
-            resolve_claude_profile_path_from(Path::new("./profiles/dummy/../work"), &base_dir);
+            resolve_claude_profile_path_from(Path::new("./profiles/dummy/../work"), &base_dir)
+                .expect("existing dir traversal should resolve");
         assert!(resolved_existing.is_absolute());
         assert_eq!(resolved_existing, fs::canonicalize(&sub_dir).unwrap());
 
         let resolved_missing =
-            resolve_claude_profile_path_from(Path::new("./profiles/dummy/../fresh"), &base_dir);
+            resolve_claude_profile_path_from(Path::new("./profiles/dummy/../fresh"), &base_dir)
+                .expect("missing leaf under existing parent should resolve");
         assert!(resolved_missing.is_absolute());
         assert_eq!(
             resolved_missing,
-            normalize_lexical_path(&base_dir.join("profiles").join("fresh"))
+            fs::canonicalize(base_dir.join("profiles"))
+                .unwrap()
+                .join("fresh")
         );
 
         let abs_input = PathBuf::from("/var/folders/aa/bb/claude-profile");
         assert_eq!(
-            resolve_claude_profile_path_from(&abs_input, &base_dir),
+            resolve_claude_profile_path_from(&abs_input, &base_dir).unwrap(),
             abs_input
         );
 
@@ -17734,7 +20920,8 @@ mod tests {
             ]
         );
 
-        // 4. `model` already carries an effort tier suffix -> preserves model and emits NO duplicate `--effort`.
+        // 4. `model` already carries a matching effort tier suffix -> preserves model and emits NO
+        //    duplicate `--effort`; a conflicting effort tier is rejected (`[R12-SC-L4]`).
         let cmd_suffixed = build_agy_command_with_run_options(
             &agy_ws,
             proxy_url,
@@ -17744,11 +20931,11 @@ mod tests {
             &[],
             CommandRunOptions {
                 allow_tools: false,
-                reasoning_effort: Some(crate::policy::ReasoningEffort::High),
+                reasoning_effort: Some(crate::policy::ReasoningEffort::XHigh),
                 allow_unsafe_extra_args: false,
             },
         )
-        .expect("build_agy_command already-suffixed model + effort");
+        .expect("build_agy_command already-suffixed model + matching effort");
         let args_suffixed: Vec<String> = cmd_suffixed
             .as_std()
             .get_args()
@@ -17762,6 +20949,2283 @@ mod tests {
                 "--model=gemini-3.1-pro-xhigh".to_string(),
                 "-p=hello".to_string(),
             ]
+        );
+        let conflict_err = build_agy_command_with_run_options(
+            &agy_ws,
+            proxy_url,
+            &ca_bundle,
+            Some("gemini-3.1-pro-xhigh"),
+            Some("hello"),
+            &[],
+            CommandRunOptions {
+                allow_tools: false,
+                reasoning_effort: Some(crate::policy::ReasoningEffort::High),
+                allow_unsafe_extra_args: false,
+            },
+        )
+        .expect_err("conflicting model effort suffix and reasoning_effort MUST fail");
+        assert!(
+            conflict_err.to_string().contains("conflicting AGY reasoning effort"),
+            "unexpected conflict error: {conflict_err}"
+        );
+    }
+
+    #[test]
+    fn test_r12_h5_and_r13_h4_non_unix_cleanup_delegates_to_remove_dir_all_without_clobbering_external_targets() {
+        let dir = make_mock_dir("r13-h4-non-unix-cleanup");
+        let external_dir = dir.join("external_dir");
+        let external_file = external_dir.join("external_host_file.txt");
+        fs::create_dir_all(&external_dir).unwrap();
+        fs::write(&external_file, b"EXTERNAL_HOST_CONTENTS_MUST_SURVIVE").unwrap();
+
+        let ws_root = dir.join("ws_root");
+        let nested = ws_root.join("codex_home");
+        fs::create_dir_all(&nested).unwrap();
+        let hard_link = nested.join("workspace_hardlink.txt");
+        let standalone_file = nested.join("workspace_regular.txt");
+        fs::hard_link(&external_file, &hard_link).unwrap();
+        fs::write(&standalone_file, b"TEMP_FILE").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_file = nested.join("workspace_symlink.txt");
+            let sym_dir = ws_root.join("linked_external_dir");
+            symlink(&external_file, &sym_file).unwrap();
+            symlink(&external_dir, &sym_dir).unwrap();
+        }
+
+        // [R12-SC-H5 + R13-SC-H4] Non-Unix cleanup delegates directly to `std::fs::remove_dir_all`
+        // (no pathname pre-walk, no file-content overwrite): removes the workspace tree while
+        // leaving externally hard-linked files and symlinked directories/files completely untouched.
+        cleanup_workspace_root_non_unix(&ws_root);
+        assert!(
+            !ws_root.exists(),
+            "workspace root must be recursively removed"
+        );
+        assert_eq!(
+            fs::read(&external_file).unwrap(),
+            b"EXTERNAL_HOST_CONTENTS_MUST_SURVIVE",
+            "externally hard-linked and symlinked host files must NEVER be deleted or modified"
+        );
+        assert!(
+            external_dir.is_dir(),
+            "external directory referenced by workspace symlink must survive intact"
+        );
+
+        // Missing path is a clean no-op.
+        cleanup_workspace_root_non_unix(&ws_root);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r12_m4_rfc5321_ipv4_octets_and_rfc6531_smtputf8_local_parts() {
+        // 1. RFC 5321 §4.1.3 decimal IPv4 address literals (1..=3 ASCII digits in 0..=255,
+        //    including zero-padded decimal octets).
+        for valid_ipv4 in [
+            "user@[127.000.000.001]",
+            "user@[010.000.000.001]",
+            "user@[01.2.3.4]",
+            "user@[000.000.000.000]",
+            "user@[255.255.255.255]",
+            "user@[001.002.003.004]",
+            "alice😀@[127.000.000.001]",
+        ] {
+            assert!(
+                contains_email_address(valid_ipv4),
+                "RFC 5321 IPv4 literal {valid_ipv4:?} MUST be detected"
+            );
+            let (red, changed) = redact_emails(valid_ipv4);
+            assert_eq!(
+                (changed, red.as_str()),
+                (true, "[redacted-email]"),
+                "RFC 5321 IPv4 literal {valid_ipv4:?} MUST redact cleanly"
+            );
+        }
+
+        for invalid_ipv4 in [
+            "user@[256.0.0.1]",
+            "user@[127.000.000.256]",
+            "user@[1.2.3]",
+            "user@[1.2.3.4.5]",
+            "user@[0001.2.3.4]",
+            "user@[127..0.1]",
+            "user@[.1.2.3]",
+            "user@[1.2.3.]",
+            "user@[+1.2.3.4]",
+            "user@[\u{0661}27.0.0.1]",
+        ] {
+            assert!(
+                !contains_email_address(invalid_ipv4),
+                "invalid IPv4 literal {invalid_ipv4:?} MUST NOT match"
+            );
+        }
+
+        // 2. RFC 6531 §3.3 SMTPUTF8 local-parts containing/ending in emoji & Unicode symbols.
+        for valid_utf8_email in [
+            "alice😀@example.com",
+            "bob🚀@example.com",
+            "😀@example.com",
+            "alice❤️@example.com",
+            "alice👍🏽@example.com",
+            "alice👩\u{200D}💻@example.com",
+            "user★@example.com",
+            "user€@example.com",
+            "user✓@example.com",
+        ] {
+            assert!(
+                contains_email_address(valid_utf8_email),
+                "RFC 6531 SMTPUTF8 email {valid_utf8_email:?} MUST be detected"
+            );
+            let (red, changed) = redact_emails(valid_utf8_email);
+            assert_eq!(
+                (changed, red.as_str()),
+                (true, "[redacted-email]"),
+                "RFC 6531 SMTPUTF8 email {valid_utf8_email:?} MUST redact cleanly"
+            );
+        }
+
+        // Percent-encoded UTF-8 emoji local-part must also be caught.
+        assert!(contains_email_address_or_percent_decoded(
+            "alice%F0%9F%98%80@example.com"
+        ));
+
+        // 64-octet UTF-8 wire limit still enforced for 4-byte emoji local-parts.
+        let emoji_exact_64 = format!("{}@example.com", "😀".repeat(16)); // 16 * 4 = 64 octets
+        assert!(contains_email_address(&emoji_exact_64));
+        let emoji_over_64 = format!("{}@example.com", "😀".repeat(17)); // 17 * 4 = 68 octets
+        assert!(!contains_email_address(&emoji_over_64));
+
+        // 3. Outer enclosing prose punctuation, non-ASCII whitespace, and BOM MUST NOT be
+        //    swallowed into the redacted span (and MUST NOT act as a standalone local-part),
+        //    while interior non-ASCII punctuation per RFC 6531 §3.3 (e.g. unspaced `联系：alice`
+        //    or `邮箱（alice`) is fail-safe redacted in full so identifying prefixes never leak
+        //    (`[R12-SC-M4 / R15-SC-M2]`).
+        for (input, expected) in [
+            ("“alice@example.com”", "“[redacted-email]”"),
+            ("‘alice@example.com’", "‘[redacted-email]’"),
+            ("«alice@example.com»", "«[redacted-email]»"),
+            ("：alice@example.com。", "：[redacted-email]。"),
+            ("联系： alice@example.com。", "联系： [redacted-email]。"),
+            ("联系：alice@example.com。", "[redacted-email]。"),
+            ("（alice@example.com）", "（[redacted-email]）"),
+            ("邮箱（alice@example.com）", "[redacted-email]）"),
+            ("「alice@example.com」", "「[redacted-email]」"),
+            ("\u{00A0}alice@example.com", "\u{00A0}[redacted-email]"),
+            ("\u{FEFF}alice@example.com", "\u{FEFF}[redacted-email]"),
+            ("Reach alice😀@example.com today!", "Reach [redacted-email] today!"),
+        ] {
+            let (red, changed) = redact_emails(input);
+            assert!(changed, "expected redaction for {input:?}");
+            assert_eq!(red, expected, "unexpected redaction for {input:?}");
+        }
+
+        for non_email in [
+            "“@example.com”",
+            "«@example.com»",
+            "（@example.com）",
+            "「@example.com」",
+            "：@example.com",
+            "\u{FEFF}@example.com",
+            "\u{00A0}@example.com",
+        ] {
+            assert!(
+                !contains_email_address(non_email),
+                "delimiter-only string {non_email:?} MUST NOT match as email"
+            );
+        }
+
+        // 4. End-to-end PiiGuard Block & Scrub enforcement.
+        let guard_block = PiiGuard::new(PiiMode::Block);
+        let guard_scrub = PiiGuard::new(PiiMode::Scrub);
+        for addr in ["user@[127.000.000.001]", "alice😀@example.com"] {
+            assert!(
+                guard_block
+                    .audit_request_head(
+                        "POST /v1/messages HTTP/1.1",
+                        &[("X-Contact".to_string(), addr.to_string())],
+                    )
+                    .is_err(),
+                "Block mode must reject {addr:?} in headers"
+            );
+            let body = serde_json::to_vec(&serde_json::json!({
+                "model": "claude-opus-4-6",
+                "metadata": { "user_id": format!("acct {addr}") },
+                "messages": [{
+                    "role": "user",
+                    "content": format!("<system-reminder>Contact {addr}</system-reminder>\nhello")
+                }]
+            }))
+            .unwrap();
+            assert!(guard_block.sanitize_request_body(&body, None).is_err());
+            let (scrubbed, _, report) = guard_scrub
+                .sanitize_request_body(&body, None)
+                .expect("Scrub mode must redact cleanly");
+            assert!(report.remaining_warnings.is_empty());
+            assert!(!String::from_utf8(scrubbed).unwrap().contains(addr));
+        }
+    }
+
+    #[test]
+    fn test_r12_m5_claude_profile_no_lexical_parent_collapse_and_pii_parity() {
+        let base_dir = make_mock_dir("r12-m5-claude-profile");
+        let profiles_dir = base_dir.join("profiles");
+        let real_profile = profiles_dir.join("real-profile");
+        let existing_sibling = profiles_dir.join("existing-sibling");
+        fs::create_dir_all(&real_profile).unwrap();
+        fs::create_dir_all(&existing_sibling).unwrap();
+
+        let not_a_dir = profiles_dir.join("not-a-dir");
+        fs::write(&not_a_dir, b"regular file, not a directory").unwrap();
+
+        let real_email = "real.profile.r12m5@example.com";
+        fs::write(
+            real_profile.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"r12-m5-oauth-access-token"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            real_profile.join(".claude.json"),
+            format!(r#"{{"oauthAccount":{{"emailAddress":"{real_email}"}}}}"#),
+        )
+        .unwrap();
+
+        // 1. Traversing `..` across a missing or non-directory component MUST fail closed
+        //    instead of lexically collapsing to `real-profile`.
+        assert!(
+            resolve_claude_profile_path_from(Path::new("./profiles/missing/../real-profile"), &base_dir)
+                .is_err(),
+            "missing/../real-profile must NOT lexically collapse to real-profile"
+        );
+        assert!(
+            resolve_claude_profile_path_from(
+                Path::new("./profiles/not-a-dir/../real-profile"),
+                &base_dir
+            )
+            .is_err(),
+            "not-a-dir/../real-profile must NOT lexically collapse to real-profile"
+        );
+
+        let broken_abs_missing = base_dir
+            .join("profiles")
+            .join("missing")
+            .join("..")
+            .join("real-profile");
+        let broken_abs_nondir = base_dir
+            .join("profiles")
+            .join("not-a-dir")
+            .join("..")
+            .join("real-profile");
+        for broken in [&broken_abs_missing, &broken_abs_nondir] {
+            assert!(
+                CleanWorkspace::prepare_claude_inner(Some(broken), true).is_err(),
+                "prepare_claude_inner must reject broken '..' path {}",
+                broken.display()
+            );
+            let hints = collect_local_pii_hints(Some(broken));
+            assert!(
+                !hints.iter().any(|h| h == real_email),
+                "collect_local_pii_hints must not read redirected profile for {}: {hints:?}",
+                broken.display()
+            );
+        }
+
+        // 2. Valid traversal through an existing directory resolves identically for BOTH
+        //    credential staging and PII hint collection.
+        let valid_abs_via_sibling = base_dir
+            .join("profiles")
+            .join("existing-sibling")
+            .join("..")
+            .join("real-profile");
+        let resolved_valid = resolve_claude_profile_path_from(
+            Path::new("./profiles/existing-sibling/../real-profile"),
+            &base_dir,
+        )
+        .expect("valid traversal through existing dir must succeed");
+        assert_eq!(resolved_valid, fs::canonicalize(&real_profile).unwrap());
+
+        let ws = CleanWorkspace::prepare_claude_inner(Some(&valid_abs_via_sibling), true)
+            .expect("prepare_claude_inner with valid '..' traversal");
+        assert!(ws.is_claude_isolated());
+        let staged = fs::read_to_string(ws.claude_home().unwrap().join(".credentials.json"))
+            .expect("staged credentials");
+        assert!(staged.contains("r12-m5-oauth-access-token"));
+        let valid_hints = collect_local_pii_hints(Some(&valid_abs_via_sibling));
+        assert!(
+            valid_hints.iter().any(|h| h == real_email),
+            "collect_local_pii_hints must match resolved profile: {valid_hints:?}"
+        );
+        drop(ws);
+
+        // 3. Symlink traversal before `..` obeys real OS filesystem semantics, not lexical pop.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let other_root = base_dir.join("other-root");
+            let other_sub = other_root.join("sub");
+            let other_profile = other_root.join("real-profile");
+            fs::create_dir_all(&other_sub).unwrap();
+            fs::create_dir_all(&other_profile).unwrap();
+            let other_email = "other.symlink.r12m5@example.com";
+            fs::write(
+                other_profile.join(".claude.json"),
+                format!(r#"{{"oauthAccount":{{"emailAddress":"{other_email}"}}}}"#),
+            )
+            .unwrap();
+            let link_path = profiles_dir.join("link-to-other");
+            symlink(&other_sub, &link_path).unwrap();
+
+            let resolved_via_link = resolve_claude_profile_path_from(
+                Path::new("./profiles/link-to-other/../real-profile"),
+                &base_dir,
+            )
+            .expect("symlink traversal should resolve via OS semantics");
+            assert_eq!(resolved_via_link, fs::canonicalize(&other_profile).unwrap());
+            assert_ne!(resolved_via_link, fs::canonicalize(&real_profile).unwrap());
+
+            let symlink_abs = base_dir
+                .join("profiles")
+                .join("link-to-other")
+                .join("..")
+                .join("real-profile");
+            let sym_hints = collect_local_pii_hints(Some(&symlink_abs));
+            assert!(sym_hints.iter().any(|h| h == other_email));
+            assert!(!sym_hints.iter().any(|h| h == real_email));
+        }
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_r12_l2_relative_path_entries_produce_absolute_sandbox_symlinks() {
+        let base_dir = make_mock_dir("r12-l2-rel-path");
+        let rel_bin = base_dir.join("rel-bin");
+        let sub_dir = base_dir.join("sub");
+        let sibling_bin = base_dir.join("sibling-bin");
+        fs::create_dir_all(&rel_bin).unwrap();
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::create_dir_all(&sibling_bin).unwrap();
+
+        let tool_a = rel_bin.join("r12-rel-tool");
+        let tool_b = sibling_bin.join("r12-sib-tool");
+        let tool_c = base_dir.join("r12-cwd-tool");
+        fs::write(&tool_a, b"#!/bin/sh\necho rel-tool\n").unwrap();
+        fs::write(&tool_b, b"#!/bin/sh\necho sib-tool\n").unwrap();
+        fs::write(&tool_c, b"#!/bin/sh\necho cwd-tool\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            for p in [&tool_a, &tool_b, &tool_c] {
+                fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        // 1. Direct `find_executable_in_path_from` checks across relative PATH entry forms:
+        //    `./rel-bin`, `sub/../sibling-bin`, and empty `""` (POSIX cwd `.`).
+        let path_rel = std::ffi::OsStr::new("./rel-bin");
+        let found_a = find_executable_in_path_from("r12-rel-tool", path_rel, Some(&base_dir))
+            .expect("should locate executable in ./rel-bin");
+        assert!(
+            found_a.is_absolute(),
+            "resolved executable path MUST be absolute, got {}",
+            found_a.display()
+        );
+        assert_eq!(found_a, fs::canonicalize(&rel_bin).unwrap().join("r12-rel-tool"));
+
+        let path_parent = std::ffi::OsStr::new("sub/../sibling-bin");
+        let found_b = find_executable_in_path_from("r12-sib-tool", path_parent, Some(&base_dir))
+            .expect("should locate executable in sub/../sibling-bin");
+        assert!(found_b.is_absolute());
+        assert_eq!(
+            found_b,
+            fs::canonicalize(&sibling_bin).unwrap().join("r12-sib-tool")
+        );
+
+        let path_empty_entry = std::env::join_paths([Path::new(""), Path::new("rel-bin")]).unwrap();
+        let found_c =
+            find_executable_in_path_from("r12-cwd-tool", &path_empty_entry, Some(&base_dir))
+                .expect("should locate executable in empty POSIX PATH entry");
+        assert!(found_c.is_absolute());
+        assert_eq!(
+            found_c,
+            fs::canonicalize(&base_dir).unwrap().join("r12-cwd-tool")
+        );
+
+        // 2. Sandbox `bin/` symlink installation MUST create a working absolute symlink target
+        //    (never a dangling target relative to `<sandbox>/bin`).
+        #[cfg(unix)]
+        {
+            let ws = CleanWorkspace::prepare_empty().expect("prepare_empty");
+            let bin_dir = ws.root().join("bin");
+            create_private_dir(&bin_dir).unwrap();
+            install_sandbox_bin_symlinks_from(&bin_dir, "r12-rel-tool", Some(path_rel), Some(&base_dir));
+
+            let link = bin_dir.join("r12-rel-tool");
+            let link_target = fs::read_link(&link).expect("sandbox bin symlink must exist");
+            assert!(
+                link_target.is_absolute(),
+                "sandbox bin symlink target MUST be absolute, got {}",
+                link_target.display()
+            );
+            assert!(
+                fs::metadata(&link).is_ok_and(|m| m.is_file()),
+                "sandbox bin symlink must resolve to target file, not dangle"
+            );
+            assert_eq!(fs::read(&link).unwrap(), b"#!/bin/sh\necho rel-tool\n");
+            drop(ws);
+        }
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_r12_l4_build_agy_command_rejects_conflicting_reasoning_effort() {
+        use crate::policy::ReasoningEffort;
+
+        let agy_ws = CleanWorkspace::prepare_agy().expect("prepare_agy");
+        let proxy_url = "http://127.0.0.1:18999";
+        let ca_bundle = agy_ws.cert_dir().expect("cert_dir").join("ca-bundle.pem");
+
+        // 1. Conflicting model effort suffix vs `options.reasoning_effort` MUST fail closed.
+        for (model, req_effort) in [
+            ("gemini-3.1-pro-xhigh", ReasoningEffort::High),
+            ("gemini-3.1-pro-high", ReasoningEffort::Low),
+            ("gemini-3.1-pro-medium", ReasoningEffort::Max),
+            ("gemini-3.1-pro-low", ReasoningEffort::Medium),
+            ("gemini-3.1-pro-max", ReasoningEffort::None),
+            ("gemini-3.1-pro-none", ReasoningEffort::High),
+            ("gemini-3.1-pro-high[1m]", ReasoningEffort::Low),
+            ("gemini-3.1-pro-HIGH", ReasoningEffort::Low),
+        ] {
+            let err = build_agy_command_with_run_options(
+                &agy_ws,
+                proxy_url,
+                &ca_bundle,
+                Some(model),
+                Some("hello"),
+                &[],
+                CommandRunOptions {
+                    allow_tools: false,
+                    reasoning_effort: Some(req_effort),
+                    allow_unsafe_extra_args: false,
+                },
+            )
+            .expect_err(&format!(
+                "conflicting model {model:?} vs effort {req_effort:?} MUST fail"
+            ));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("conflicting AGY reasoning effort"),
+                "expected clear conflict error for ({model:?}, {req_effort:?}), got: {msg}"
+            );
+        }
+
+        // 2. Agreeing model effort suffix & `options.reasoning_effort` MUST succeed without
+        //    emitting a duplicate `--effort` flag.
+        for (model, req_effort) in [
+            ("gemini-3.1-pro-xhigh", ReasoningEffort::XHigh),
+            ("gemini-3.1-pro-high", ReasoningEffort::High),
+            ("gemini-3.1-pro-medium", ReasoningEffort::Medium),
+            ("gemini-3.1-pro-low", ReasoningEffort::Low),
+            ("gemini-3.1-pro-high[1m]", ReasoningEffort::High),
+            ("gemini-3.1-pro-HIGH", ReasoningEffort::High),
+        ] {
+            let cmd = build_agy_command_with_run_options(
+                &agy_ws,
+                proxy_url,
+                &ca_bundle,
+                Some(model),
+                Some("hello"),
+                &[],
+                CommandRunOptions {
+                    allow_tools: false,
+                    reasoning_effort: Some(req_effort),
+                    allow_unsafe_extra_args: false,
+                },
+            )
+            .expect(&format!(
+                "matching model {model:?} and effort {req_effort:?} should succeed"
+            ));
+            let args: Vec<String> = cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.contains(&format!("--model={model}")),
+                "expected --model={model}, got: {args:?}"
+            );
+            assert!(
+                !args.iter().any(|a| a.starts_with("--effort")),
+                "must NOT duplicate --effort when model already carries matching suffix: {args:?}"
+            );
+        }
+
+        // 3. Flag-like model carrying an effort suffix is rejected by `validate_cli_model_arg`
+        //    first and MUST NOT leak its inline value in the error message.
+        let canary = "r12-l4-inline-secret-canary";
+        let flag_err = build_agy_command_with_run_options(
+            &agy_ws,
+            proxy_url,
+            &ca_bundle,
+            Some(&format!("--mcp-config={canary}-high")),
+            Some("hello"),
+            &[],
+            CommandRunOptions {
+                allow_tools: false,
+                reasoning_effort: Some(ReasoningEffort::Low),
+                allow_unsafe_extra_args: false,
+            },
+        )
+        .expect_err("flag-like model must be rejected");
+        let flag_msg = format!("{flag_err:#}");
+        assert!(
+            !flag_msg.contains(canary),
+            "flag-like model error must not leak inline value: {flag_msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r13_m1_unix_private_dir_and_file_reject_and_clear_extended_acls() {
+        let base_dir = make_mock_dir("r13-m1-acl");
+
+        // 1. Clean parent directory succeeds for both `create_private_dir_raw` (0o700) and
+        //    `write_private_file` (0o600), and resulting descriptors are verified ACL-free.
+        let clean_sub = base_dir.join("clean_sub");
+        create_private_dir_raw(&clean_sub).expect("clean parent must allow create_private_dir_raw");
+        let sub_mode = fs::metadata(&clean_sub).unwrap().permissions().mode() & 0o777;
+        assert_eq!(sub_mode, 0o700);
+
+        let clean_file = clean_sub.join("cred.json");
+        write_private_file(&clean_file, b"{\"token\":\"r13-m1-clean\"}")
+            .expect("clean parent must allow write_private_file");
+        let file_mode = fs::metadata(&clean_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        assert_eq!(fs::read(&clean_file).unwrap(), b"{\"token\":\"r13-m1-clean\"}");
+
+        // 2. On macOS, verify inherited extended ACLs (`chmod +a`) are REJECTED on parent dirs
+        //    BEFORE creating child dirs/files, and directly attached extended ACLs are stripped by
+        //    `clear_and_verify_no_unsafe_acl_on_fd`.
+        #[cfg(target_os = "macos")]
+        {
+            let acl_parent = base_dir.join("acl_parent");
+            fs::create_dir(&acl_parent).unwrap();
+            let status = std::process::Command::new("/bin/chmod")
+                .args([
+                    "+a",
+                    "everyone allow read,file_inherit,directory_inherit",
+                ])
+                .arg(&acl_parent)
+                .status()
+                .expect("spawn /bin/chmod +a");
+            assert!(
+                status.success(),
+                "chmod +a on macOS temp directory must succeed for ACL enforcement test"
+            );
+
+            // `create_private_dir_raw` MUST fail closed BEFORE creating the child directory.
+            let rejected_subdir = acl_parent.join("should_not_exist_dir");
+            let dir_err = create_private_dir_raw(&rejected_subdir)
+                .expect_err("create_private_dir_raw MUST reject parent with inherited extended ACL");
+            assert_eq!(
+                dir_err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "expected PermissionDenied for ACL parent dir, got: {dir_err}"
+            );
+            assert!(
+                !rejected_subdir.exists(),
+                "child directory must NOT be created under ACL-bearing parent"
+            );
+
+            // `write_private_file` MUST fail closed BEFORE creating the file or writing secrets.
+            let rejected_file = acl_parent.join("should_not_exist_secret.json");
+            let file_err = write_private_file(&rejected_file, b"top-secret-never-written")
+                .expect_err("write_private_file MUST reject parent with inherited extended ACL");
+            assert!(
+                format!("{file_err:#}").contains("extended ACL"),
+                "expected extended ACL rejection message, got: {file_err:#}"
+            );
+            assert!(
+                !rejected_file.exists(),
+                "private file must NOT be created under ACL-bearing parent"
+            );
+
+            // `create_isolated_root_from_bases` MUST refuse an ACL-bearing temp base.
+            assert!(
+                create_isolated_root_from_bases(&[acl_parent.clone()]).is_err(),
+                "create_isolated_root_from_bases MUST reject ACL-bearing base dir"
+            );
+
+            // Direct descriptor clearing test: attach an extended ACL directly to a file & dir,
+            // verify `verify_no_unsafe_acl_on_fd` rejects both, then verify
+            // `clear_and_verify_no_unsafe_acl_on_fd` strips the ACL and passes verification.
+            let target_dir = clean_sub.join("direct_acl_dir");
+            let target_file = clean_sub.join("direct_acl_file.json");
+            fs::create_dir(&target_dir).unwrap();
+            fs::write(&target_file, b"dummy").unwrap();
+            for p in [&target_dir, &target_file] {
+                let st = std::process::Command::new("/bin/chmod")
+                    .args(["+a", "everyone allow read"])
+                    .arg(p)
+                    .status()
+                    .expect("spawn /bin/chmod +a");
+                assert!(st.success(), "chmod +a failed on {}", p.display());
+            }
+
+            let d_fd = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&target_dir)
+                .unwrap();
+            assert!(verify_no_unsafe_acl_on_fd(d_fd.as_raw_fd(), &target_dir, "test dir", true).is_err());
+            clear_and_verify_no_unsafe_acl_on_fd(d_fd.as_raw_fd(), &target_dir, "test dir", true)
+                .expect("clear_and_verify_no_unsafe_acl_on_fd must strip dir ACL");
+            verify_no_unsafe_acl_on_fd(d_fd.as_raw_fd(), &target_dir, "test dir", true)
+                .expect("dir must be ACL-free after clearing");
+
+            let f_fd = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&target_file)
+                .unwrap();
+            assert!(verify_no_unsafe_acl_on_fd(f_fd.as_raw_fd(), &target_file, "test file", false).is_err());
+            clear_and_verify_no_unsafe_acl_on_fd(f_fd.as_raw_fd(), &target_file, "test file", false)
+                .expect("clear_and_verify_no_unsafe_acl_on_fd must strip file ACL");
+            verify_no_unsafe_acl_on_fd(f_fd.as_raw_fd(), &target_file, "test file", false)
+                .expect("file must be ACL-free after clearing");
+
+            let _ = std::process::Command::new("/bin/chmod")
+                .args(["-N"])
+                .arg(&acl_parent)
+                .status();
+        }
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_r13_m2_smtputf8_typographic_apostrophe_and_enclosing_quotes() {
+        // 1. Valid RFC 6531 §3.3 SMTPUTF8 addresses with typographic apostrophes (`’` / `‘`)
+        //    interior or immediately before `@` MUST be detected and fully redacted.
+        for addr in [
+            "o\u{2019}@example.com",
+            "d\u{2019}artagnan\u{2019}@example.com",
+            "o\u{2019}connor@example.com",
+            "hawai\u{2018}i@example.com",
+            "o\u{2018}@example.com",
+            "\u{2019}@example.com",
+            "\u{2018}@example.com",
+            "o\u{201D}@example.com",
+            "o\u{00BB}@example.com",
+        ] {
+            assert!(
+                contains_email_address(addr),
+                "RFC 6531 SMTPUTF8 address {addr:?} MUST be detected"
+            );
+            let (red, changed) = redact_emails(addr);
+            assert_eq!(
+                (changed, red.as_str()),
+                (true, "[redacted-email]"),
+                "RFC 6531 SMTPUTF8 address {addr:?} MUST redact completely"
+            );
+        }
+
+        // 2. Outer enclosing prose quotes MUST be stripped cleanly at the span boundary without
+        //    swallowing the quotes OR dropping interior/trailing apostrophes inside the local part.
+        for (input, expected) in [
+            ("\u{201C}alice@example.com\u{201D}", "\u{201C}[redacted-email]\u{201D}"),
+            ("\u{2018}alice@example.com\u{2019}", "\u{2018}[redacted-email]\u{2019}"),
+            ("\u{00AB}alice@example.com\u{00BB}", "\u{00AB}[redacted-email]\u{00BB}"),
+            (
+                "\u{2018}o\u{2019}@example.com\u{2019}",
+                "\u{2018}[redacted-email]\u{2019}",
+            ),
+            (
+                "\u{201C}d\u{2019}artagnan\u{2019}@example.com\u{201D}",
+                "\u{201C}[redacted-email]\u{201D}",
+            ),
+            (
+                "\u{00AB}o\u{2019}@example.com\u{00BB}",
+                "\u{00AB}[redacted-email]\u{00BB}",
+            ),
+            (
+                "\u{2019}alice@example.com\u{2019}",
+                "\u{2019}[redacted-email]\u{2019}",
+            ),
+            (
+                "\u{2019}o\u{2019}@example.com\u{2019}",
+                "\u{2019}[redacted-email]\u{2019}",
+            ),
+            ("：o\u{2019}@example.com。", "：[redacted-email]。"),
+            ("联系： o\u{2019}@example.com。", "联系： [redacted-email]。"),
+            ("联系：o\u{2019}@example.com。", "[redacted-email]。"),
+            (
+                "（d\u{2019}artagnan\u{2019}@example.com）",
+                "（[redacted-email]）",
+            ),
+            (
+                "邮箱（d\u{2019}artagnan\u{2019}@example.com）",
+                "[redacted-email]）",
+            ),
+            ("「o\u{2019}@example.com」", "「[redacted-email]」"),
+            (
+                "Send to o\u{2019}@example.com or d\u{2019}artagnan\u{2019}@example.com now.",
+                "Send to [redacted-email] or [redacted-email] now.",
+            ),
+        ] {
+            let (red, changed) = redact_emails(input);
+            assert!(changed, "expected redaction for {input:?}");
+            assert_eq!(red, expected, "unexpected redaction for {input:?}");
+        }
+
+        // 3. Balanced empty prose quotes/brackets and outer delimiter-only prefixes around
+        //    `@domain` MUST NOT false-positive as emails.
+        for non_email in [
+            "\u{201C}@example.com\u{201D}",
+            "\u{2018}@example.com\u{2019}",
+            "\u{00AB}@example.com\u{00BB}",
+            "\u{2019}@example.com\u{2019}",
+            "（@example.com）",
+            "「@example.com」",
+            "：@example.com",
+        ] {
+            assert!(
+                !contains_email_address(non_email),
+                "empty quoted non-email {non_email:?} MUST NOT match"
+            );
+        }
+
+        // 4. End-to-end PiiGuard Block & Scrub enforcement on `o’@example.com` and
+        //    `d’artagnan’@example.com`.
+        let guard_block = PiiGuard::new(PiiMode::Block);
+        let guard_scrub = PiiGuard::new(PiiMode::Scrub);
+        for addr in ["o\u{2019}@example.com", "d\u{2019}artagnan\u{2019}@example.com"] {
+            assert!(
+                guard_block
+                    .audit_request_head(
+                        "POST /v1/messages HTTP/1.1",
+                        &[("X-User".to_string(), addr.to_string())],
+                    )
+                    .is_err(),
+                "PiiGuard Block mode must reject {addr:?}"
+            );
+            let body = serde_json::to_vec(&serde_json::json!({
+                "model": "claude-opus-4-6",
+                "metadata": { "user_id": format!("acct {addr}") },
+                "messages": [{
+                    "role": "user",
+                    "content": format!("<system-reminder>Owner: {addr}</system-reminder>\nhello")
+                }]
+            }))
+            .unwrap();
+            assert!(guard_block.sanitize_request_body(&body, None).is_err());
+            let (scrubbed, _, report) = guard_scrub
+                .sanitize_request_body(&body, None)
+                .expect("Scrub mode must redact SMTPUTF8 apostrophe email");
+            assert!(report.remaining_warnings.is_empty());
+            assert!(!String::from_utf8(scrubbed).unwrap().contains(addr));
+        }
+    }
+
+    #[test]
+    fn test_r13_m6_prepare_codex_exposes_exact_staged_auth_json_bytes() {
+        let mock_codex = make_mock_dir("r13-m6-codex-single-read");
+        let original_token = concat!("codex-oauth-tok-", "r13m6-original-canary");
+        let original_bytes = format!(
+            "{{\"tokens\":{{\"access_token\":\"{original_token}\"}}}}\n"
+        );
+        let src_auth = mock_codex.join("auth.json");
+        fs::write(&src_auth, original_bytes.as_bytes()).unwrap();
+
+        let ws = CleanWorkspace::prepare_codex(
+            Some(&mock_codex),
+            "http://127.0.0.1:18080/backend-api/codex",
+        )
+        .expect("prepare_codex");
+
+        // Simulate a concurrent login / profile swap on the host immediately after staging.
+        fs::write(
+            &src_auth,
+            b"{\"OPENAI_API_KEY\":\"swapped-after-prepare\"}\n",
+        )
+        .unwrap();
+
+        // `staged_codex_auth_json()` MUST return the exact bytes read and written into the
+        // isolated sandbox — completely immune to concurrent mutations of the host file.
+        let staged_mem = ws
+            .staged_codex_auth_json()
+            .expect("staged_codex_auth_json must be Some when auth.json was staged");
+        assert_eq!(staged_mem, original_bytes.as_bytes());
+
+        let staged_disk = fs::read(ws.codex_home().unwrap().join("auth.json"))
+            .expect("staged auth.json on disk");
+        assert_eq!(staged_mem, staged_disk.as_slice());
+
+        // Custom `Debug` implementation MUST redact raw credential bytes.
+        let debug_str = format!("{ws:?}");
+        assert!(
+            !debug_str.contains(original_token),
+            "CleanWorkspace Debug output MUST NOT leak staged_codex_auth_json secret bytes: {debug_str}"
+        );
+        assert!(
+            debug_str.contains("<redacted"),
+            "expected redacted placeholder in Debug output: {debug_str}"
+        );
+
+        let empty_ws = CleanWorkspace::prepare_empty().expect("prepare_empty");
+        assert!(empty_ws.staged_codex_auth_json().is_none());
+
+        drop(empty_ws);
+        drop(ws);
+        let _ = fs::remove_dir_all(&mock_codex);
+    }
+
+    #[test]
+    fn test_r13_l1_build_agy_command_validates_extra_args_model_and_effort_conflicts() {
+        use crate::policy::ReasoningEffort;
+
+        let agy_ws = CleanWorkspace::prepare_agy().expect("prepare_agy");
+        let proxy_url = "http://127.0.0.1:18999";
+        let ca_bundle = agy_ws.cert_dir().expect("cert_dir").join("ca-bundle.pem");
+
+        // 1. Conflicting reasoning effort via `extra_args` (both `--flag=val`, `-flag=val`,
+        //    two-token `--flag val` / `-flag val`, and `--model=<suffixed>`) MUST fail closed.
+        let effort_conflict_cases: Vec<(Option<&str>, Option<ReasoningEffort>, Vec<&str>)> = vec![
+            (Some("gemini-3.1-pro-xhigh"), None, vec!["--effort=low"]),
+            (Some("gemini-3.1-pro-xhigh"), None, vec!["-effort", "low"]),
+            (None, Some(ReasoningEffort::High), vec!["--effort=low"]),
+            (None, Some(ReasoningEffort::High), vec!["-effort=low"]),
+            (None, Some(ReasoningEffort::High), vec!["--effort", "low"]),
+            (
+                None,
+                Some(ReasoningEffort::High),
+                vec!["--model=gemini-3.1-pro-low"],
+            ),
+            (
+                None,
+                Some(ReasoningEffort::High),
+                vec!["-model", "gemini-3.1-pro-low"],
+            ),
+            (
+                Some("gemini-3.1-pro"),
+                Some(ReasoningEffort::High),
+                vec!["--effort=low"],
+            ),
+            (
+                None,
+                None,
+                vec!["--model=gemini-3.1-pro-high", "--effort=low"],
+            ),
+            (
+                None,
+                None,
+                vec!["-model", "gemini-3.1-pro-high", "-effort", "medium"],
+            ),
+            (None, None, vec!["--effort=high", "--effort=low"]),
+            (None, None, vec!["--effort=high", "-effort", "low"]),
+            (
+                None,
+                None,
+                vec!["--model=gemini-3.1-pro-high", "--model=gemini-3.1-pro-low"],
+            ),
+        ];
+        for (model, effort, extra) in effort_conflict_cases {
+            let extra_vec: Vec<String> = extra.iter().map(|s| (*s).to_string()).collect();
+            let err = build_agy_command_with_run_options(
+                &agy_ws,
+                proxy_url,
+                &ca_bundle,
+                model,
+                Some("hello"),
+                &extra_vec,
+                CommandRunOptions {
+                    allow_tools: false,
+                    reasoning_effort: effort,
+                    allow_unsafe_extra_args: false,
+                },
+            )
+            .expect_err(&format!(
+                "conflicting AGY effort ({model:?}, {effort:?}, {extra:?}) MUST fail"
+            ));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("conflicting AGY reasoning effort"),
+                "expected effort conflict error for ({model:?}, {effort:?}, {extra:?}), got: {msg}"
+            );
+        }
+
+        // 2. Conflicting effective model between structured options and `extra_args` (including
+        //    duplicate conflicting `--model` flags or an unsuffixed `--model` that would clobber
+        //    a suffixed structured model via Go's last-flag-wins semantics) MUST fail closed.
+        let model_conflict_cases: Vec<(Option<&str>, Option<ReasoningEffort>, Vec<&str>)> = vec![
+            (
+                Some("gemini-3.1-pro"),
+                None,
+                vec!["--model=claude-opus-4-6"],
+            ),
+            (
+                Some("gemini-3.1-pro"),
+                Some(ReasoningEffort::High),
+                vec!["--model=gemini-3.1-pro"],
+            ),
+            (
+                Some("gemini-3.1-pro-high"),
+                None,
+                vec!["--model=gemini-3.1-pro"],
+            ),
+            (
+                None,
+                None,
+                vec!["--model=gemini-3.1-pro", "-model", "claude-opus-4-6"],
+            ),
+            (
+                None,
+                None,
+                vec!["--model=gemini-3.1-pro", "--model=gemini-3.1-pro-high"],
+            ),
+        ];
+        for (model, effort, extra) in model_conflict_cases {
+            let extra_vec: Vec<String> = extra.iter().map(|s| (*s).to_string()).collect();
+            let err = build_agy_command_with_run_options(
+                &agy_ws,
+                proxy_url,
+                &ca_bundle,
+                model,
+                Some("hello"),
+                &extra_vec,
+                CommandRunOptions {
+                    allow_tools: false,
+                    reasoning_effort: effort,
+                    allow_unsafe_extra_args: false,
+                },
+            )
+            .expect_err(&format!(
+                "conflicting AGY model ({model:?}, {effort:?}, {extra:?}) MUST fail"
+            ));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("conflicting AGY model"),
+                "expected model conflict error for ({model:?}, {effort:?}, {extra:?}), got: {msg}"
+            );
+        }
+
+        // 3. Invalid `--effort` value in `extra_args` is rejected cleanly without echoing raw value.
+        let bogus_canary = "r13-l1-bogus-effort-canary";
+        let invalid_eff_err = build_agy_command_with_run_options(
+            &agy_ws,
+            proxy_url,
+            &ca_bundle,
+            None,
+            Some("hello"),
+            &[format!("--effort={bogus_canary}")],
+            CommandRunOptions::default(),
+        )
+        .expect_err("unknown --effort tier in extra_args must fail closed");
+        let invalid_msg = format!("{invalid_eff_err:#}");
+        assert!(
+            invalid_msg.contains("invalid AGY reasoning effort")
+                && !invalid_msg.contains(bogus_canary),
+            "unexpected invalid effort error: {invalid_msg}"
+        );
+
+        // 4. Agreeing / non-conflicting combinations across structured options and `extra_args`
+        //    continue to succeed cleanly.
+        let ok_cases: Vec<(Option<&str>, Option<ReasoningEffort>, Vec<&str>)> = vec![
+            (Some("gemini-3.1-pro-high"), None, vec!["--effort=high"]),
+            (
+                Some("gemini-3.1-pro"),
+                None,
+                vec!["--effort=high", "--output-format=json"],
+            ),
+            (
+                None,
+                Some(ReasoningEffort::High),
+                vec!["--model=gemini-3.1-pro"],
+            ),
+            (
+                None,
+                Some(ReasoningEffort::High),
+                vec!["--model=gemini-3.1-pro-high"],
+            ),
+            (
+                Some("gemini-3.1-pro"),
+                Some(ReasoningEffort::High),
+                vec!["--model=gemini-3.1-pro-high", "--effort=high"],
+            ),
+            (
+                None,
+                None,
+                vec!["--model=gemini-3.1-pro-xhigh", "-effort", "extra-high"],
+            ),
+        ];
+        for (model, effort, extra) in ok_cases {
+            let extra_vec: Vec<String> = extra.iter().map(|s| (*s).to_string()).collect();
+            build_agy_command_with_run_options(
+                &agy_ws,
+                proxy_url,
+                &ca_bundle,
+                model,
+                Some("hello"),
+                &extra_vec,
+                CommandRunOptions {
+                    allow_tools: false,
+                    reasoning_effort: effort,
+                    allow_unsafe_extra_args: false,
+                },
+            )
+            .expect(&format!(
+                "non-conflicting AGY combination ({model:?}, {effort:?}, {extra:?}) should succeed"
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r14_h3_unix_trusted_temp_dir_and_retained_root_fd_staging() {
+        // 1. Pure ownership/mode policy checks (including untrusted uid != euid && uid != 0).
+        let euid = 1000u32;
+        assert!(is_trusted_ancestor_dir_owner_and_mode(0, euid, 0o755));
+        assert!(is_trusted_ancestor_dir_owner_and_mode(0, euid, 0o1777));
+        assert!(is_trusted_ancestor_dir_owner_and_mode(euid, euid, 0o700));
+        assert!(is_trusted_ancestor_dir_owner_and_mode(euid, euid, 0o755));
+        assert!(is_trusted_ancestor_dir_owner_and_mode(euid, euid, 0o1777));
+        assert!(!is_trusted_ancestor_dir_owner_and_mode(euid, euid, 0o775));
+        assert!(!is_trusted_ancestor_dir_owner_and_mode(euid, euid, 0o770));
+        assert!(!is_trusted_ancestor_dir_owner_and_mode(euid, euid, 0o777));
+        assert!(!is_trusted_ancestor_dir_owner_and_mode(0, euid, 0o777));
+        assert!(!is_trusted_ancestor_dir_owner_and_mode(2000, euid, 0o700));
+        assert!(!is_trusted_ancestor_dir_owner_and_mode(2000, euid, 0o1777));
+
+        assert!(is_trusted_parent_dir_owner_and_mode(euid, euid, 0o700));
+        assert!(is_trusted_parent_dir_owner_and_mode(euid, euid, 0o755));
+        assert!(is_trusted_parent_dir_owner_and_mode(0, euid, 0o1777));
+        assert!(is_trusted_parent_dir_owner_and_mode(euid, euid, 0o1777));
+        assert!(!is_trusted_parent_dir_owner_and_mode(euid, euid, 0o775));
+        assert!(!is_trusted_parent_dir_owner_and_mode(euid, euid, 0o770));
+        assert!(!is_trusted_parent_dir_owner_and_mode(euid, euid, 0o777));
+        assert!(!is_trusted_parent_dir_owner_and_mode(2000, euid, 0o700));
+        assert!(!is_trusted_parent_dir_owner_and_mode(2000, euid, 0o1777));
+
+        // 2. Real filesystem non-sticky group/world-writable temp base & strict ancestor rejection.
+        let base_dir = make_mock_dir("r14-h3-temp-trust");
+        fs::set_permissions(&base_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        for (label, bad_mode) in [
+            ("group-writable-770", 0o770u32),
+            ("group-writable-775", 0o775u32),
+            ("world-writable-777", 0o777u32),
+        ] {
+            let bad_parent = base_dir.join(label);
+            fs::create_dir(&bad_parent).unwrap();
+            fs::set_permissions(&bad_parent, fs::Permissions::from_mode(bad_mode)).unwrap();
+
+            assert!(
+                create_isolated_root_from_bases(&[bad_parent.clone()]).is_err(),
+                "create_isolated_root_from_bases MUST reject non-sticky {label} temp base"
+            );
+            let dir_err = create_private_dir_raw(&bad_parent.join("child_dir"))
+                .expect_err("create_private_dir_raw MUST reject non-sticky writable parent");
+            assert_eq!(dir_err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(!bad_parent.join("child_dir").exists());
+
+            assert!(
+                write_private_file(&bad_parent.join("secret.json"), b"never-written").is_err(),
+                "write_private_file MUST reject non-sticky {label} parent"
+            );
+            assert!(!bad_parent.join("secret.json").exists());
+
+            // Even a `0o700` leaf directory nested inside a non-sticky group/world-writable
+            // strict ancestor MUST fail closed!
+            let nested_leaf = bad_parent.join("private_leaf_700");
+            fs::create_dir(&nested_leaf).unwrap();
+            fs::set_permissions(&nested_leaf, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                create_isolated_root_from_bases(&[nested_leaf.clone()]).is_err(),
+                "create_isolated_root_from_bases MUST reject 0o700 leaf beneath non-sticky {label} ancestor"
+            );
+
+            let _ = fs::set_permissions(&bad_parent, fs::Permissions::from_mode(0o700));
+        }
+
+        // 3. Sticky `0o1777` parent owned by current user MUST be accepted.
+        let sticky_parent = base_dir.join("sticky-1777");
+        fs::create_dir(&sticky_parent).unwrap();
+        fs::set_permissions(&sticky_parent, fs::Permissions::from_mode(0o1777)).unwrap();
+        let sticky_root = create_isolated_root_from_bases(&[sticky_parent.clone()])
+            .expect("sticky 0o1777 temp base owned by current user must succeed");
+        assert!(sticky_root.root_dir_file.is_some());
+        assert_eq!(
+            fs::metadata(&sticky_root.root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&sticky_root.workdir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let _ = fs::remove_dir(&sticky_root.workdir);
+        let _ = fs::remove_dir(&sticky_root.root);
+        let _ = fs::set_permissions(&sticky_parent, fs::Permissions::from_mode(0o700));
+
+        // 4. User-owned symlinked final parent MUST be rejected, while OS `/tmp` works.
+        let real_target = base_dir.join("real_target_700");
+        fs::create_dir(&real_target).unwrap();
+        fs::set_permissions(&real_target, fs::Permissions::from_mode(0o700)).unwrap();
+        let user_symlink = base_dir.join("user_symlink_parent");
+        std::os::unix::fs::symlink(&real_target, &user_symlink).unwrap();
+        let sym_err = open_verified_parent_dir_no_acl(&user_symlink, "test")
+            .expect_err("user-owned symlinked final parent MUST be rejected");
+        assert_eq!(sym_err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            open_verified_parent_dir_no_acl(Path::new("/tmp"), "test").is_ok(),
+            "OS /tmp (including macOS root-owned /tmp -> private/tmp) must be accepted"
+        );
+
+        // 5. On macOS, a write-granting ACL on a strict ancestor MUST fail closed even with a
+        //    clean 0o700 leaf, while a DENY-only ancestor ACL (like `/Users/<user>`) is tolerated.
+        #[cfg(target_os = "macos")]
+        {
+            let write_acl_anc = base_dir.join("write_acl_ancestor");
+            let write_acl_leaf = write_acl_anc.join("clean_leaf_700");
+            fs::create_dir_all(&write_acl_leaf).unwrap();
+            fs::set_permissions(&write_acl_anc, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&write_acl_leaf, fs::Permissions::from_mode(0o700)).unwrap();
+            let st = std::process::Command::new("/bin/chmod")
+                .args(["+a", "everyone allow add_subdirectory"])
+                .arg(&write_acl_anc)
+                .status()
+                .expect("spawn /bin/chmod +a");
+            assert!(st.success());
+            let anc_err = create_isolated_root_from_bases(&[write_acl_leaf.clone()])
+                .err()
+                .expect("write-granting ancestor ACL MUST reject child workspace creation");
+            assert!(
+                format!("{anc_err:#}").contains("write-granting extended ACL"),
+                "unexpected ancestor ACL error: {anc_err:#}"
+            );
+            let _ = std::process::Command::new("/bin/chmod")
+                .args(["-N"])
+                .arg(&write_acl_anc)
+                .status();
+
+            let deny_acl_anc = base_dir.join("deny_acl_ancestor");
+            let deny_acl_leaf = deny_acl_anc.join("clean_leaf_700");
+            fs::create_dir_all(&deny_acl_leaf).unwrap();
+            fs::set_permissions(&deny_acl_anc, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&deny_acl_leaf, fs::Permissions::from_mode(0o700)).unwrap();
+            let st = std::process::Command::new("/bin/chmod")
+                .args(["+a", "everyone deny delete"])
+                .arg(&deny_acl_anc)
+                .status()
+                .expect("spawn /bin/chmod +a deny");
+            assert!(st.success());
+            let deny_root = create_isolated_root_from_bases(&[deny_acl_leaf.clone()])
+                .expect("DENY-only ancestor ACL (like macOS /Users/<user>) must be tolerated");
+            let _ = fs::remove_dir(&deny_root.workdir);
+            let _ = fs::remove_dir(&deny_root.root);
+            let _ = std::process::Command::new("/bin/chmod")
+                .args(["-N"])
+                .arg(&deny_acl_anc)
+                .status();
+        }
+
+        // 6. Retained `root_dir_file` staging & root substitution detection before child launch.
+        let ws = CleanWorkspace::prepare_empty().expect("prepare_empty");
+        ws.verify_root_integrity()
+            .expect("fresh CleanWorkspace must pass root integrity check");
+        let orig_root_path = ws.root().to_path_buf();
+        let moved_root_path = orig_root_path.with_extension("r14-moved");
+        fs::rename(&orig_root_path, &moved_root_path).expect("rename root to simulate swap");
+        fs::create_dir(&orig_root_path).expect("plant decoy dir at original root path");
+        fs::set_permissions(&orig_root_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Descriptor-relative staging (`workspace_temp_dir`) MUST write into the ORIGINAL retained
+        // `root_dir_file` inode (`moved_root_path/tmp`) and NEVER into the decoy directory!
+        let _tmp_path = ws.workspace_temp_dir();
+        assert!(
+            moved_root_path.join("tmp").is_dir(),
+            "staging MUST target retained root_dir_file inode"
+        );
+        assert!(
+            !orig_root_path.join("tmp").exists(),
+            "staging MUST NOT touch substituted decoy directory"
+        );
+
+        // `verify_root_integrity` and all child command builders MUST fail closed on substitution!
+        let integrity_err = ws
+            .verify_root_integrity()
+            .expect_err("substituted sandbox root MUST fail verify_root_integrity");
+        assert!(
+            format!("{integrity_err:#}").contains("substituted"),
+            "expected substitution error, got: {integrity_err:#}"
+        );
+        assert!(
+            build_codex_command(&ws, "http://127.0.0.1:18080/v1", None, Some("hi"), &[]).is_err(),
+            "build_codex_command MUST fail closed on substituted sandbox root"
+        );
+        assert!(
+            build_claude_command(&ws, "http://127.0.0.1:18080", None, Some("hi"), &[]).is_err(),
+            "build_claude_command MUST fail closed on substituted sandbox root"
+        );
+        assert!(
+            build_agy_command(
+                &ws,
+                "http://127.0.0.1:18080",
+                &orig_root_path.join("ca.pem"),
+                None,
+                Some("hi"),
+                &[]
+            )
+            .is_err(),
+            "build_agy_command MUST fail closed on substituted sandbox root"
+        );
+
+        drop(ws);
+        let _ = fs::remove_dir_all(&orig_root_path);
+        let _ = fs::remove_dir_all(&moved_root_path);
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_r14_m2_codex_pii_hints_derived_from_staged_auth_json_bytes() {
+        let mock_codex = make_mock_dir("r14-m2-staged-codex-hints");
+        // JWT payload for Account A:
+        // {"email":"staged.alpha@example.org","chatgpt_account_id":"acct-staged-alpha-111111"}
+        let payload_a =
+            "eyJlbWFpbCI6InN0YWdlZC5hbHBoYUBleGFtcGxlLm9yZyIsImNoYXRncHRfYWNjb3VudF9pZCI6ImFjY3Qtc3RhZ2VkLWFscGhhLTExMTExMSJ9";
+        let auth_a = format!(
+            "{{\"tokens\":{{\"id_token\":\"eyJhbGciOiJub25lIn0.{payload_a}.sig\",\"account_id\":\"acct-direct-alpha-222222\"}}}}\n"
+        );
+        // JWT payload for Account B (simulated post-prepare login swap):
+        // {"email":"swapped.beta@example.org","chatgpt_account_id":"acct-swapped-beta-999999"}
+        let payload_b =
+            "eyJlbWFpbCI6InN3YXBwZWQuYmV0YUBleGFtcGxlLm9yZyIsImNoYXRncHRfYWNjb3VudF9pZCI6ImFjY3Qtc3dhcHBlZC1iZXRhLTk5OTk5OSJ9";
+        let auth_b = format!(
+            "{{\"tokens\":{{\"id_token\":\"eyJhbGciOiJub25lIn0.{payload_b}.sig\",\"account_id\":\"acct-direct-beta-888888\"}}}}\n"
+        );
+
+        let src_auth = mock_codex.join("auth.json");
+        fs::write(&src_auth, auth_a.as_bytes()).unwrap();
+
+        let ws = CleanWorkspace::prepare_codex(
+            Some(&mock_codex),
+            "http://127.0.0.1:18080/backend-api/codex",
+        )
+        .expect("prepare_codex");
+
+        // 1. Overwrite host `auth.json` with a completely different login after staging.
+        fs::write(&src_auth, auth_b.as_bytes()).unwrap();
+
+        let staged_bytes = ws
+            .staged_codex_auth_json()
+            .expect("staged_codex_auth_json must be present");
+        let direct_hints = collect_codex_pii_hints_from_auth_bytes(staged_bytes);
+        assert!(direct_hints.contains(&"staged.alpha@example.org".to_string()));
+        assert!(direct_hints.contains(&"acct-staged-alpha-111111".to_string()));
+        assert!(direct_hints.contains(&"acct-direct-alpha-222222".to_string()));
+        assert!(!direct_hints.contains(&"swapped.beta@example.org".to_string()));
+        assert!(!direct_hints.contains(&"acct-swapped-beta-999999".to_string()));
+
+        let combined_swapped =
+            collect_local_pii_hints_with_staged_auth(Some(&mock_codex), Some(staged_bytes));
+        assert!(combined_swapped.contains(&"staged.alpha@example.org".to_string()));
+        assert!(combined_swapped.contains(&"acct-staged-alpha-111111".to_string()));
+        assert!(combined_swapped.contains(&"acct-direct-alpha-222222".to_string()));
+        assert!(
+            !combined_swapped.contains(&"swapped.beta@example.org".to_string()),
+            "staged auth bytes MUST take precedence without reopening swapped host auth.json"
+        );
+        assert!(!combined_swapped.contains(&"acct-swapped-beta-999999".to_string()));
+
+        // 2. Delete host `auth.json` entirely: staged hints MUST STILL protect Account A!
+        fs::remove_file(&src_auth).unwrap();
+        let combined_deleted =
+            collect_local_pii_hints_with_staged_auth(Some(&mock_codex), Some(staged_bytes));
+        assert!(combined_deleted.contains(&"staged.alpha@example.org".to_string()));
+        assert!(combined_deleted.contains(&"acct-staged-alpha-111111".to_string()));
+
+        let guard = PiiGuard::new(PiiMode::Block).with_forbidden_literals(combined_deleted);
+        assert!(
+            guard
+                .audit_request_head(
+                    "POST /backend-api/codex/responses HTTP/1.1",
+                    &[("X-Acct".to_string(), "acct-staged-alpha-111111".to_string())],
+                )
+                .is_err(),
+            "PiiGuard seeded from staged_codex_auth_json MUST block staged opaque account ID"
+        );
+
+        // 3. Passing `None` falls back to reading `source_profile/auth.json` when present.
+        fs::write(&src_auth, auth_b.as_bytes()).unwrap();
+        let fallback_hints = collect_local_pii_hints_with_staged_auth(Some(&mock_codex), None);
+        assert!(fallback_hints.contains(&"swapped.beta@example.org".to_string()));
+        assert!(fallback_hints.contains(&"acct-swapped-beta-999999".to_string()));
+
+        drop(ws);
+        let _ = fs::remove_dir_all(&mock_codex);
+    }
+
+    #[test]
+    fn test_r14_m4_linux_local_posix_allowlist_and_macos_mount_trust_classifiers() {
+        // 1. Linux strict local POSIX filesystem allowlist accepts all 12 allowlisted local FS
+        //    magics (including 32-bit sign-extended forms for magics with bit 31 set).
+        for allowed in [
+            0x0000_EF53i64,                  // EXT2/3/4
+            0x0102_1994i64,                  // TMPFS
+            0x5846_5342i64,                  // XFS
+            0x9123_683Eu32 as i64,           // BTRFS (64-bit)
+            (0x9123_683Eu32 as i32) as i64,  // BTRFS (32-bit sign-extended)
+            0x794C_7630i64,                  // OVERLAYFS
+            0x2FC1_2FC1i64,                  // ZFS
+            0xF2F5_2010u32 as i64,           // F2FS (64-bit)
+            (0xF2F5_2010u32 as i32) as i64,  // F2FS (32-bit sign-extended)
+            0x8584_58F6u32 as i64,           // RAMFS
+            (0x8584_58F6u32 as i32) as i64,  // RAMFS (32-bit sign-extended)
+            0xCA45_1A4Eu32 as i64,           // BCACHEFS
+            (0xCA45_1A4Eu32 as i32) as i64,  // BCACHEFS (32-bit sign-extended)
+            0x0000_F15Fi64,                  // ECRYPTFS
+            0x3153_464Ai64,                  // JFS
+            0x5265_4973i64,                  // REISERFS
+        ] {
+            assert!(
+                is_linux_trusted_local_posix_fs(allowed),
+                "expected Linux local POSIX fs magic 0x{:x} to be allowed",
+                allowed as u64
+            );
+        }
+
+        // 2. Linux allowlist rejects CIFS/SMB/SMB2, NFS, FUSE/SSHFS, VFAT, NTFS, EXFAT, 9P, and
+        //    unknown/non-local magics fail-closed.
+        for rejected in [
+            0xFF53_4D42u32 as i64,           // CIFS (64-bit)
+            (0xFF53_4D42u32 as i32) as i64,  // CIFS (32-bit sign-extended)
+            0xFE53_4D42u32 as i64,           // SMB2 (64-bit)
+            (0xFE53_4D42u32 as i32) as i64,  // SMB2 (32-bit sign-extended)
+            0x0000_517Bi64,                  // SMB
+            0x0000_6969i64,                  // NFS
+            0x6573_5546i64,                  // FUSE / SSHFS
+            0x0000_4D44i64,                  // MSDOS / VFAT
+            0x5346_544Ei64,                  // NTFS
+            0x7366_746Ei64,                  // NTFS3
+            0x2011_BAB0i64,                  // EXFAT
+            0x0102_1997i64,                  // 9P
+            0xDEAD_BEEFu32 as i64,           // unknown
+            0x0001_0000_0000_EF53i64,        // bogus upper-32-bit bits
+        ] {
+            assert!(
+                !is_linux_trusted_local_posix_fs(rejected),
+                "expected Linux non-local/non-POSIX fs magic 0x{:x} to be rejected",
+                rejected as u64
+            );
+        }
+
+        // 3. Linux POSIX ACL non-owner write parser decodes little-endian fields per
+        //    `posix_acl_xattr.h` and rejects write-granting or malformed xattrs.
+        let mut ro_acl = Vec::new();
+        ro_acl.extend_from_slice(&2u32.to_le_bytes()); // version 2 (little-endian)
+        // ACL_USER_OBJ (rwx), ACL_GROUP_OBJ (rx), ACL_OTHER (rx)
+        for (tag, perm, id) in [(0x01u16, 0x07u16, u32::MAX), (0x04, 0x05, u32::MAX), (0x20, 0x05, u32::MAX)] {
+            ro_acl.extend_from_slice(&tag.to_le_bytes());
+            ro_acl.extend_from_slice(&perm.to_le_bytes());
+            ro_acl.extend_from_slice(&id.to_le_bytes());
+        }
+        assert!(!linux_posix_acl_grants_non_owner_write(&ro_acl));
+
+        let mut rw_acl = Vec::new();
+        rw_acl.extend_from_slice(&2u32.to_le_bytes());
+        // ACL_USER (rw) + ACL_MASK (rwx) => non-owner write!
+        for (tag, perm, id) in [(0x01u16, 0x07u16, u32::MAX), (0x02, 0x06, 2000), (0x10, 0x07, u32::MAX)] {
+            rw_acl.extend_from_slice(&tag.to_le_bytes());
+            rw_acl.extend_from_slice(&perm.to_le_bytes());
+            rw_acl.extend_from_slice(&id.to_le_bytes());
+        }
+        assert!(linux_posix_acl_grants_non_owner_write(&rw_acl));
+        assert!(linux_posix_acl_grants_non_owner_write(&[1, 0, 0, 0])); // bad version -> fail closed
+
+        // 4. macOS mount trust classifier requires MNT_LOCAL && !MNT_IGNORE_OWNERSHIP and rejects
+        //    non-POSIX, network, and FUSE filesystem types.
+        assert!(is_macos_trusted_local_posix_mount(MACOS_MNT_LOCAL, "apfs"));
+        assert!(is_macos_trusted_local_posix_mount(MACOS_MNT_LOCAL, "hfs"));
+        assert!(!is_macos_trusted_local_posix_mount(0, "apfs"));
+        assert!(!is_macos_trusted_local_posix_mount(
+            MACOS_MNT_LOCAL | MACOS_MNT_IGNORE_OWNERSHIP,
+            "apfs"
+        ));
+        for bad_fstype in [
+            "msdos", "exfat", "ntfs", "smbfs", "nfs", "afpfs", "macfuse", "osxfuse", "fusefs",
+            "cifs", "",
+        ] {
+            assert!(
+                !is_macos_trusted_local_posix_mount(MACOS_MNT_LOCAL, bad_fstype),
+                "macOS mount classifier MUST reject fstype {bad_fstype:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_r14_m5_non_unix_private_staging_fails_closed_unsupported() {
+        let io_err = unsupported_non_unix_private_staging_error();
+        assert_eq!(io_err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(
+            io_err.to_string().contains("Unix owner-only permissions"),
+            "unexpected non-Unix error message: {io_err}"
+        );
+        let anyhow_err = anyhow::Error::new(io_err);
+        let downcast = anyhow_err
+            .downcast_ref::<std::io::Error>()
+            .expect("must preserve downcastable io::Error");
+        assert_eq!(downcast.kind(), std::io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn test_r14_m6_smtputf8_interior_utf8_dashes_and_outer_boundary_trimming() {
+        // 1. RFC 6531 §3.3 SMTPUTF8 local parts with interior or trailing en/em/horizontal dashes,
+        //    bullets, or ellipsis MUST be detected and redacted in FULL without leaking prefix.
+        for addr in [
+            "alice\u{2013}bob@example.com",
+            "alice\u{2014}bob@example.com",
+            "alice\u{2015}bob@example.com",
+            "alice\u{2022}bob@example.com",
+            "alice\u{2026}bob@example.com",
+            "alice\u{2013}@example.com",
+            "alice\u{2014}@example.com",
+            "alice.\u{2014}.bob@example.com",
+        ] {
+            assert!(
+                contains_email_address(addr),
+                "SMTPUTF8 address {addr:?} MUST be detected"
+            );
+            let (red, changed) = redact_emails(addr);
+            assert_eq!(
+                (changed, red.as_str()),
+                (true, "[redacted-email]"),
+                "SMTPUTF8 address {addr:?} MUST redact completely with no leaked prefix"
+            );
+            assert!(
+                !red.contains("alice"),
+                "identifying prefix 'alice' MUST NOT remain after redacting {addr:?}: {red:?}"
+            );
+        }
+
+        // 2. Outer enclosing prose dashes/quotes/CJK punctuation are trimmed ONLY at outer
+        //    boundaries while protecting interior dashes and free-text prose emails.
+        for (input, expected) in [
+            ("\u{2014}alice@example.com", "\u{2014}[redacted-email]"),
+            ("\u{2013}alice@example.com", "\u{2013}[redacted-email]"),
+            (
+                "\u{2013}alice\u{2013}bob@example.com",
+                "\u{2013}[redacted-email]",
+            ),
+            (
+                "\u{2014}alice\u{2014}bob@example.com\u{2014}",
+                "\u{2014}[redacted-email]\u{2014}",
+            ),
+            (
+                "\u{201C}alice\u{2014}bob@example.com\u{201D}",
+                "\u{201C}[redacted-email]\u{201D}",
+            ),
+            (
+                "\u{201C}alice@example.com\u{201D}",
+                "\u{201C}[redacted-email]\u{201D}",
+            ),
+            ("contact\u{2014}alice@example.com", "[redacted-email]"),
+            (
+                "Send \u{2014} alice\u{2013}bob@example.com \u{2014} now.",
+                "Send \u{2014} [redacted-email] \u{2014} now.",
+            ),
+            (
+                "：alice\u{2014}bob@example.com。",
+                "：[redacted-email]。",
+            ),
+            (
+                "联系： alice\u{2014}bob@example.com。",
+                "联系： [redacted-email]。",
+            ),
+            (
+                "联系：alice\u{2014}bob@example.com。",
+                "[redacted-email]。",
+            ),
+            ("\u{2022}alice@example.com", "\u{2022}[redacted-email]"),
+            ("\u{2026}alice@example.com", "\u{2026}[redacted-email]"),
+            ("\u{00A1}alice@example.com!", "\u{00A1}[redacted-email]!"),
+        ] {
+            let (red, changed) = redact_emails(input);
+            assert!(changed, "expected redaction for {input:?}");
+            assert_eq!(red, expected, "unexpected redaction for {input:?}");
+        }
+
+        // 3. Long (>64-octet) prefix before an em dash recovers the trailing email address.
+        let long_prefix = "x".repeat(70);
+        let long_input = format!("{long_prefix}\u{2014}alice@example.com");
+        let (long_red, long_changed) = redact_emails(&long_input);
+        assert!(long_changed);
+        assert_eq!(long_red, format!("{long_prefix}\u{2014}[redacted-email]"));
+
+        // 4. Balanced empty outer dashes/inverted marks around bare `@domain` do NOT false-positive.
+        for non_email in [
+            "\u{2014}@example.com\u{2014}",
+            "\u{2013}@example.com\u{2013}",
+            "\u{00A1}@example.com!",
+            "\u{00BF}@example.com?",
+        ] {
+            assert!(
+                !contains_email_address(non_email),
+                "balanced empty wrapper {non_email:?} MUST NOT match as email"
+            );
+        }
+
+        // 5. End-to-end PiiGuard Block & Scrub enforcement on en-dash and em-dash local parts.
+        let guard_block = PiiGuard::new(PiiMode::Block);
+        let guard_scrub = PiiGuard::new(PiiMode::Scrub);
+        for addr in ["alice\u{2013}bob@example.com", "alice\u{2014}bob@example.com"] {
+            assert!(
+                guard_block
+                    .audit_request_head(
+                        "POST /v1/messages HTTP/1.1",
+                        &[("X-User".to_string(), addr.to_string())],
+                    )
+                    .is_err(),
+                "PiiGuard Block mode MUST reject {addr:?}"
+            );
+            let body = serde_json::to_vec(&serde_json::json!({
+                "model": "claude-opus-4-6",
+                "metadata": { "user_id": format!("acct {addr}") },
+                "messages": [{
+                    "role": "user",
+                    "content": format!("<system-reminder>Owner: {addr}</system-reminder>\nhello")
+                }]
+            }))
+            .unwrap();
+            assert!(guard_block.sanitize_request_body(&body, None).is_err());
+            let (scrubbed, _, report) = guard_scrub
+                .sanitize_request_body(&body, None)
+                .expect("Scrub mode must redact dash-bearing SMTPUTF8 email");
+            assert!(report.remaining_warnings.is_empty());
+            let scrubbed_str = String::from_utf8(scrubbed).unwrap();
+            assert!(
+                !scrubbed_str.contains("alice") && !scrubbed_str.contains("bob@example.com"),
+                "neither prefix nor suffix may leak after scrubbing {addr:?}: {scrubbed_str}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r14_l1_readdir_clears_errno_and_propagates_nonzero_errors() {
+        // 1. Pre-poisoning thread-local `errno` BEFORE calling `list_dir_entries_batch_at` MUST
+        //    NOT trigger a spurious error on normal EOF (proves `errno = 0` is set before every
+        //    `readdir` call).
+        let dir = make_mock_dir("r14-l1-readdir-errno");
+        fs::write(dir.join("alpha.txt"), b"a").unwrap();
+        fs::write(dir.join("beta.txt"), b"b").unwrap();
+        let dir_file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(&dir)
+            .unwrap();
+        set_unix_errno(libc::EIO);
+        let (entries, has_more) =
+            list_dir_entries_batch_at(dir_file.as_raw_fd(), &HashSet::new(), 16)
+                .expect("pre-poisoned errno must be cleared before readdir");
+        assert!(!has_more);
+        let mut names: Vec<String> = entries
+            .into_iter()
+            .map(|c| c.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["alpha.txt".to_string(), "beta.txt".to_string()]);
+        drop(dir_file);
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. Nonzero `errno` on NULL return MUST be captured BEFORE `closedir` (even if `closedir`
+        //    clobbers `errno` to 0 or another value) and returned as `Err`, not EOF!
+        let mut closed = false;
+        let mut step = 0usize;
+        let err = read_dir_entries_batch_with(
+            &HashSet::new(),
+            16,
+            || {
+                step += 1;
+                if step == 1 {
+                    Some(CString::new("first_entry").unwrap())
+                } else {
+                    set_unix_errno(libc::EIO);
+                    None
+                }
+            },
+            || {
+                closed = true;
+                // Simulate `closedir` clobbering thread-local `errno` to 0!
+                set_unix_errno(0);
+            },
+        )
+        .expect_err("nonzero errno on NULL readdir MUST propagate as Err");
+        assert!(closed, "closedir cleanup must still execute on readdir error");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::EIO),
+            "must propagate exact EIO captured before closedir, got: {err}"
+        );
+
+        // 3. Clean EOF (`errno == 0` on NULL return) returns `Ok((names, false))`.
+        let mut closed_eof = false;
+        let mut eof_step = 0usize;
+        set_unix_errno(libc::EACCES); // stale errno before call
+        let (eof_names, eof_more) = read_dir_entries_batch_with(
+            &HashSet::new(),
+            16,
+            || {
+                eof_step += 1;
+                if eof_step == 1 {
+                    Some(CString::new("only_entry").unwrap())
+                } else {
+                    None
+                }
+            },
+            || {
+                closed_eof = true;
+            },
+        )
+        .expect("clean EOF with errno == 0 must succeed");
+        assert!(closed_eof);
+        assert!(!eof_more);
+        assert_eq!(eof_names, vec![CString::new("only_entry").unwrap()]);
+    }
+
+    #[test]
+    fn test_r15_h3_staged_credential_secrets_extracted_for_codex_agy_and_claude() {
+        // 1. Codex `auth.json`: extracts refresh/access/id/API-key secrets strictly from exact
+        //    staged bytes, omits non-secret metadata, survives host mutation, and redacts Debug.
+        let mock_codex = make_mock_dir("r15-h3-codex-staged-secrets");
+        let codex_refresh = concat!("rt_codex_", "r15h3_opaque_refresh_secret_111");
+        let codex_access = concat!("at_codex_", "r15h3_access_secret_222");
+        let codex_id = concat!("eyJhbGciOiJub25lIn0.", "eyJlbWFpbCI6InIxNUBleGFtcGxlLm9yZyJ9", ".sig333");
+        let codex_api_key = concat!("sk-proj-", "r15h3_codex_apikey_444");
+        let codex_json = serde_json::json!({
+            "auth_mode": "chatgpt",
+            "OPENAI_API_KEY": codex_api_key,
+            "last_refresh": "2026-12-10T00:00:00Z",
+            "tokens": {
+                "refresh_token": codex_refresh,
+                "access_token": codex_access,
+                "id_token": codex_id,
+                "account_id": "acct-not-a-secret-token",
+                "token_type": "Bearer",
+                "scope": "openid profile email"
+            }
+        });
+        fs::write(
+            mock_codex.join("auth.json"),
+            serde_json::to_vec(&codex_json).unwrap(),
+        )
+        .unwrap();
+
+        let codex_ws = CleanWorkspace::prepare_codex_inner(
+            Some(&mock_codex),
+            "http://127.0.0.1:18080/backend-api/codex",
+            false,
+        )
+        .expect("prepare_codex_inner");
+
+        // Mutate host auth.json after staging: retained staged secrets MUST remain original.
+        fs::write(
+            mock_codex.join("auth.json"),
+            br#"{"tokens":{"refresh_token":"rt_swapped_after_stage"}}"#,
+        )
+        .unwrap();
+
+        let has_secret = |ws: &CleanWorkspace, kind: &str, expected: &str| {
+            ws.staged_credential_secrets()
+                .iter()
+                .any(|s| s.kind == kind && s.bytes.as_slice() == expected.as_bytes())
+        };
+        assert!(has_secret(&codex_ws, "oauth-refresh-token", codex_refresh));
+        assert!(has_secret(&codex_ws, "oauth-access-token", codex_access));
+        assert!(has_secret(&codex_ws, "oauth-id-token", codex_id));
+        assert!(has_secret(&codex_ws, "oauth-api-key", codex_api_key));
+        assert!(
+            !codex_ws.staged_credential_secrets().iter().any(|s| {
+                matches!(
+                    s.bytes.as_slice(),
+                    b"chatgpt"
+                        | b"Bearer"
+                        | b"acct-not-a-secret-token"
+                        | b"openid profile email"
+                        | b"rt_swapped_after_stage"
+                )
+            }),
+            "non-secret metadata or post-staging host tokens MUST NOT be extracted"
+        );
+        let codex_dbg = format!("{codex_ws:?} {:?}", codex_ws.staged_credential_secrets());
+        for secret in [codex_refresh, codex_access, codex_id, codex_api_key] {
+            assert!(
+                !codex_dbg.contains(secret),
+                "Debug formatting MUST redact staged secret bytes: {codex_dbg}"
+            );
+        }
+
+        // 2. AGY `.gemini/oauth_creds.json`: extracts refresh/access/id/client_secret strictly
+        //    from exact staged bytes and redacts Debug.
+        let mock_home = make_mock_dir("r15-h3-agy-staged-secrets");
+        fs::create_dir_all(mock_home.join(".gemini")).unwrap();
+        let agy_refresh = concat!("1//0gAgy_", "r15h3_opaque_refresh_secret_555");
+        let agy_access = concat!("ya29.r15h3_", "agy_access_secret_666");
+        let agy_client_secret = concat!("GOCSPX-", "r15h3_client_secret_777");
+        fs::write(
+            mock_home.join(".gemini/oauth_creds.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "refresh_token": agy_refresh,
+                "access_token": agy_access,
+                "client_secret": agy_client_secret,
+                "token_type": "Bearer",
+                "expiry_date": 1893456000000u64
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let agy_ws = CleanWorkspace::prepare_agy_from_home(Some(&mock_home), None)
+            .expect("prepare_agy_from_home");
+        fs::write(
+            mock_home.join(".gemini/oauth_creds.json"),
+            br#"{"refresh_token":"1//0gSwappedAfterStage"}"#,
+        )
+        .unwrap();
+
+        assert!(has_secret(&agy_ws, "oauth-refresh-token", agy_refresh));
+        assert!(has_secret(&agy_ws, "oauth-access-token", agy_access));
+        assert!(has_secret(&agy_ws, "oauth-client-secret", agy_client_secret));
+        assert!(
+            !agy_ws
+                .staged_credential_secrets()
+                .iter()
+                .any(|s| s.bytes.as_slice() == b"1//0gSwappedAfterStage" || s.bytes.as_slice() == b"Bearer")
+        );
+        let agy_dbg = format!("{agy_ws:?} {:?}", agy_ws.staged_credential_secrets());
+        assert!(!agy_dbg.contains(agy_refresh) && !agy_dbg.contains(agy_access));
+
+        // 3. Claude `.credentials.json`: extracts staged `claudeAiOauth` tokens while excluding
+        //    stripped `mcpOAuth` third-party tokens.
+        let mock_claude = make_mock_dir("r15-h3-claude-staged-secrets");
+        let claude_refresh = concat!("rt_claude_", "r15h3_refresh_secret_888");
+        let claude_access = concat!("at_claude_", "r15h3_access_secret_999");
+        let mcp_token = concat!("gho_stripped_", "mcp_token_000");
+        fs::write(
+            mock_claude.join(".credentials.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": claude_access,
+                    "refreshToken": claude_refresh
+                },
+                "mcpOAuth": {
+                    "github": { "accessToken": mcp_token }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let claude_ws = CleanWorkspace::prepare_claude_inner(Some(&mock_claude), false)
+            .expect("prepare_claude_inner");
+        assert!(has_secret(&claude_ws, "oauth-refresh-token", claude_refresh));
+        assert!(has_secret(&claude_ws, "oauth-access-token", claude_access));
+        assert!(
+            !claude_ws
+                .staged_credential_secrets()
+                .iter()
+                .any(|s| s.bytes.as_slice() == mcp_token.as_bytes()),
+            "stripped mcpOAuth tokens MUST NOT appear in staged_credential_secrets"
+        );
+
+        // 4. API-key-only Codex (no staged auth.json) has empty staged_credential_secrets.
+        let empty_codex = make_mock_dir("r15-h3-codex-empty");
+        let api_only_ws = CleanWorkspace::prepare_codex_inner(
+            Some(&empty_codex),
+            "http://127.0.0.1:18080/v1",
+            true,
+        )
+        .expect("prepare_codex_inner api-key-only");
+        assert!(api_only_ws.staged_credential_secrets().is_empty());
+
+        drop(codex_ws);
+        drop(agy_ws);
+        drop(claude_ws);
+        drop(api_only_ws);
+        let _ = fs::remove_dir_all(&mock_codex);
+        let _ = fs::remove_dir_all(&mock_home);
+        let _ = fs::remove_dir_all(&mock_claude);
+        let _ = fs::remove_dir_all(&empty_codex);
+    }
+
+    #[test]
+    fn test_r15_m2_smtputf8_fullwidth_apostrophe_and_interior_punctuation() {
+        // 1. Interior and trailing RFC 6531 §3.3 non-ASCII punctuation (especially fullwidth
+        //    apostrophe `＇` U+FF07, quotes, commas, colons, periods, brackets, Arabic/Indic
+        //    punctuation) MUST NEVER terminate backward scanning prematurely or leak the
+        //    identifying `alice` prefix.
+        for addr in [
+            "alice\u{FF07}bob@example.com",
+            "o\u{FF07}@example.com",
+            "alice.\u{FF07}.bob@example.com",
+            "alice\u{FF02}bob@example.com",
+            "alice\u{FF01}bob@example.com",
+            "alice\u{FF0C}bob@example.com",
+            "alice\u{FF0E}bob@example.com",
+            "alice\u{FF1A}bob@example.com",
+            "alice\u{FF1B}bob@example.com",
+            "alice\u{FF1F}bob@example.com",
+            "alice\u{FF08}bob\u{FF09}@example.com",
+            "alice\u{300C}bob\u{300D}@example.com",
+            "alice\u{3001}bob@example.com",
+            "alice\u{3002}bob@example.com",
+            "alice\u{061B}bob@example.com",
+            "alice\u{0964}bob@example.com",
+            "alice\u{FE58}bob@example.com",
+        ] {
+            assert!(
+                contains_email_address(addr),
+                "RFC 6531 SMTPUTF8 address {addr:?} MUST be detected"
+            );
+            let (red, changed) = redact_emails(addr);
+            assert_eq!(
+                (changed, red.as_str()),
+                (true, "[redacted-email]"),
+                "SMTPUTF8 address {addr:?} MUST redact completely with zero leftover prefix"
+            );
+            assert!(
+                !red.contains("alice"),
+                "identifying prefix 'alice' MUST NOT leak for {addr:?}: {red:?}"
+            );
+        }
+
+        // 2. Outer prose delimiters and enclosing fullwidth quotes/brackets are trimmed strictly
+        //    at the outer span boundary while preserving interior SMTPUTF8 punctuation.
+        for (input, expected) in [
+            ("\u{FF07}alice@example.com\u{FF07}", "\u{FF07}[redacted-email]\u{FF07}"),
+            (
+                "\u{FF07}alice\u{FF07}bob@example.com\u{FF07}",
+                "\u{FF07}[redacted-email]\u{FF07}",
+            ),
+            ("\u{FF02}alice@example.com\u{FF02}", "\u{FF02}[redacted-email]\u{FF02}"),
+            ("（alice@example.com）", "（[redacted-email]）"),
+            ("「alice\u{FF07}bob@example.com」", "「[redacted-email]」"),
+            ("：alice\u{FF07}bob@example.com。", "：[redacted-email]。"),
+            ("联系： alice\u{FF07}bob@example.com。", "联系： [redacted-email]。"),
+        ] {
+            let (red, changed) = redact_emails(input);
+            assert!(changed, "expected redaction for {input:?}");
+            assert_eq!(red, expected, "unexpected outer-boundary redaction for {input:?}");
+        }
+
+        // 3. Balanced empty wrappers and standalone clause/bracket delimiters do NOT false-positive.
+        for non_email in [
+            "\u{FF07}@example.com\u{FF07}",
+            "\u{FF02}@example.com\u{FF02}",
+            "（@example.com）",
+            "「@example.com」",
+            "：@example.com",
+            "。@example.com",
+            "，@example.com",
+        ] {
+            assert!(
+                !contains_email_address(non_email),
+                "empty wrapper / delimiter-only {non_email:?} MUST NOT match as email"
+            );
+        }
+
+        // 4. Long (>64-octet) prefix before a delimiter + fullwidth-apostrophe email recovers the
+        //    ENTIRE email after the delimiter without splitting on the interior `＇`!
+        let long_prefix = "x".repeat(70);
+        let long_input = format!("{long_prefix}：alice\u{FF07}bob@example.com");
+        let (long_red, long_changed) = redact_emails(&long_input);
+        assert!(long_changed);
+        assert_eq!(long_red, format!("{long_prefix}：[redacted-email]"));
+        assert!(!long_red.contains("alice"));
+
+        // 5. End-to-end PiiGuard Block & Scrub enforcement on fullwidth apostrophe local parts.
+        let guard_block = PiiGuard::new(PiiMode::Block);
+        let guard_scrub = PiiGuard::new(PiiMode::Scrub);
+        let addr = "alice\u{FF07}bob@example.com";
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-4-6",
+            "metadata": { "user_id": format!("acct {addr}") },
+            "messages": [{
+                "role": "user",
+                "content": format!("<system-reminder>Owner: {addr}</system-reminder>\nhello")
+            }]
+        }))
+        .unwrap();
+        assert!(guard_block.sanitize_request_body(&body, None).is_err());
+        let (scrubbed, _, report) = guard_scrub
+            .sanitize_request_body(&body, None)
+            .expect("Scrub mode must redact fullwidth-apostrophe SMTPUTF8 email");
+        assert!(report.remaining_warnings.is_empty());
+        let scrubbed_str = String::from_utf8(scrubbed).unwrap();
+        assert!(
+            !scrubbed_str.contains("alice") && !scrubbed_str.contains("bob@example.com"),
+            "neither prefix nor suffix may remain after scrubbing {addr:?}: {scrubbed_str}"
+        );
+    }
+
+    #[test]
+    fn test_r15_m3_agy_pii_hints_retained_from_staged_bytes_without_host_reread() {
+        let mock_home = make_mock_dir("r15-m3-agy-staged-hints");
+        let gemini_dir = mock_home.join(".gemini");
+        fs::create_dir_all(&gemini_dir).unwrap();
+
+        // Account A JWT payload: {"email":"agy.alpha@example.org","sub":"111111111111111111111"}
+        let payload_a = "eyJlbWFpbCI6ImFneS5hbHBoYUBleGFtcGxlLm9yZyIsInN1YiI6IjExMTExMTExMTExMTExMTExMTExMSJ9";
+        fs::write(
+            gemini_dir.join("google_accounts.json"),
+            r#"{"active":"active.alpha@example.org","old":["old.alpha@example.org"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            gemini_dir.join("oauth_creds.json"),
+            format!(r#"{{"id_token":"eyJhbGciOiJub25lIn0.{payload_a}.sig"}}"#),
+        )
+        .unwrap();
+
+        let ws = CleanWorkspace::prepare_agy_from_home(Some(&mock_home), None)
+            .expect("prepare_agy_from_home");
+
+        // 1. Overwrite host Gemini credential files with Account B AFTER staging!
+        // Account B JWT payload: {"email":"agy.beta@example.org","sub":"999999999999999999999"}
+        let payload_b = "eyJlbWFpbCI6ImFneS5iZXRhQGV4YW1wbGUub3JnIiwic3ViIjoiOTk5OTk5OTk5OTk5OTk5OTk5OTk5In0";
+        fs::write(
+            gemini_dir.join("google_accounts.json"),
+            r#"{"active":"active.beta@example.org"}"#,
+        )
+        .unwrap();
+        fs::write(
+            gemini_dir.join("oauth_creds.json"),
+            format!(r#"{{"id_token":"eyJhbGciOiJub25lIn0.{payload_b}.sig"}}"#),
+        )
+        .unwrap();
+
+        let staged_hints = ws
+            .staged_agy_auth_hints()
+            .expect("AGY workspace MUST retain staged_agy_auth_hints");
+        assert!(staged_hints.contains(&"active.alpha@example.org".to_string()));
+        assert!(staged_hints.contains(&"old.alpha@example.org".to_string()));
+        assert!(staged_hints.contains(&"agy.alpha@example.org".to_string()));
+        assert!(staged_hints.contains(&"111111111111111111111".to_string()));
+        assert!(!staged_hints.contains(&"active.beta@example.org".to_string()));
+        assert!(!staged_hints.contains(&"999999999999999999999".to_string()));
+
+        // Debug formatting MUST NOT leak staged AGY PII hints!
+        let ws_dbg = format!("{ws:?}");
+        assert!(
+            !ws_dbg.contains("active.alpha@example.org")
+                && !ws_dbg.contains("111111111111111111111"),
+            "CleanWorkspace Debug output MUST redact staged_agy_auth_hints: {ws_dbg}"
+        );
+
+        let hints_after_swap =
+            collect_local_pii_hints_for_staged_profile(Some(&mock_home), ws.staged_auth_profile());
+        assert!(hints_after_swap.contains(&"active.alpha@example.org".to_string()));
+        assert!(hints_after_swap.contains(&"111111111111111111111".to_string()));
+        assert!(
+            !hints_after_swap.contains(&"active.beta@example.org".to_string())
+                && !hints_after_swap.contains(&"999999999999999999999".to_string()),
+            "staged AGY profile MUST NOT reopen swapped host Gemini files: {hints_after_swap:?}"
+        );
+
+        // 2. Delete host Gemini files completely: staged Account A hints MUST still block leaks!
+        fs::remove_file(gemini_dir.join("google_accounts.json")).unwrap();
+        fs::remove_file(gemini_dir.join("oauth_creds.json")).unwrap();
+        let hints_after_delete =
+            collect_local_pii_hints_for_staged_profile(Some(&mock_home), ws.staged_auth_profile());
+        assert!(hints_after_delete.contains(&"111111111111111111111".to_string()));
+        let guard = PiiGuard::new(PiiMode::Block).with_forbidden_literals(hints_after_delete);
+        assert!(
+            guard
+                .audit_request_head(
+                    "POST /v1/models:generateContent HTTP/1.1",
+                    &[("X-Acct".to_string(), "111111111111111111111".to_string())],
+                )
+                .is_err(),
+            "PiiGuard seeded from staged AGY hints MUST block staged opaque Google sub ID"
+        );
+
+        // 3. AGY workspace prepared when no Gemini files existed has `Some(&[])` and ignores
+        //    files created later on the host.
+        let empty_home = make_mock_dir("r15-m3-agy-empty-home");
+        let empty_agy_ws = CleanWorkspace::prepare_agy_from_home(Some(&empty_home), None)
+            .expect("prepare_agy_from_home empty");
+        assert_eq!(empty_agy_ws.staged_agy_auth_hints(), Some(&[][..]));
+        fs::create_dir_all(empty_home.join(".gemini")).unwrap();
+        fs::write(
+            empty_home.join(".gemini/google_accounts.json"),
+            r#"{"active":"created.later@example.org"}"#,
+        )
+        .unwrap();
+        let empty_hints = collect_local_pii_hints_for_staged_profile(
+            Some(&empty_home),
+            empty_agy_ws.staged_auth_profile(),
+        );
+        assert!(
+            !empty_hints.contains(&"created.later@example.org".to_string()),
+            "empty staged AGY workspace MUST NOT reopen newly created host Gemini files"
+        );
+
+        drop(ws);
+        drop(empty_agy_ws);
+        let _ = fs::remove_dir_all(&mock_home);
+        let _ = fs::remove_dir_all(&empty_home);
+    }
+
+    #[test]
+    fn test_r15_l1_empty_staged_profile_does_not_rediscover_host_auth() {
+        // 1. Prepare an API-key-only Codex workspace (NO `auth.json` staged).
+        let codex_dir = make_mock_dir("r15-l1-codex-api-only");
+        let api_only_ws = CleanWorkspace::prepare_codex_inner(
+            Some(&codex_dir),
+            "http://127.0.0.1:18080/v1",
+            true,
+        )
+        .expect("prepare_codex_inner api-key-only");
+        assert!(api_only_ws.staged_codex_auth_json().is_none());
+        assert_eq!(
+            api_only_ws.staged_auth_profile(),
+            StagedAuthProfile::Staged {
+                codex_auth_json: None,
+                agy_hints: None,
+                include_claude_profile: false,
+            }
+        );
+
+        // Populate Codex `auth.json`, Claude `.claude.json`, and Gemini files in `codex_dir`
+        // AFTER staging to verify empty staged profile NEVER rediscovers any of them!
+        fs::write(
+            codex_dir.join("auth.json"),
+            r#"{"email":"unrelated.codex@example.org","account_id":"acct-unrelated-codex-111"}"#,
+        )
+        .unwrap();
+        fs::write(
+            codex_dir.join(".claude.json"),
+            r#"{"userEmail":"unrelated.claude@example.org","accountUuid":"uuid-unrelated-claude-222"}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(codex_dir.join(".gemini")).unwrap();
+        fs::write(
+            codex_dir.join(".gemini/google_accounts.json"),
+            r#"{"active":"unrelated.gemini@example.org"}"#,
+        )
+        .unwrap();
+
+        let api_only_hints = collect_local_pii_hints_for_staged_profile(
+            Some(&codex_dir),
+            api_only_ws.staged_auth_profile(),
+        );
+        for unrelated in [
+            "unrelated.codex@example.org",
+            "acct-unrelated-codex-111",
+            "unrelated.claude@example.org",
+            "uuid-unrelated-claude-222",
+            "unrelated.gemini@example.org",
+        ] {
+            assert!(
+                !api_only_hints.contains(&unrelated.to_string()),
+                "API-key-only staged Codex profile MUST NOT rediscover host literal {unrelated:?}: {api_only_hints:?}"
+            );
+        }
+
+        // 2. Passing `StagedAuthProfile::DiscoverHost` explicitly DOES discover all host files.
+        let discovered_hints = collect_local_pii_hints_for_staged_profile(
+            Some(&codex_dir),
+            StagedAuthProfile::DiscoverHost,
+        );
+        assert!(discovered_hints.contains(&"unrelated.codex@example.org".to_string()));
+        assert!(discovered_hints.contains(&"acct-unrelated-codex-111".to_string()));
+        assert!(discovered_hints.contains(&"unrelated.claude@example.org".to_string()));
+        assert!(discovered_hints.contains(&"uuid-unrelated-claude-222".to_string()));
+        assert!(discovered_hints.contains(&"unrelated.gemini@example.org".to_string()));
+
+        // 3. Claude OAuth workspace collects ONLY `.claude.json` hints via `staged_auth_profile`,
+        //    never unrelated Codex or Gemini files in the same directory.
+        fs::write(
+            codex_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"r15-l1-claude-access-token"}}"#,
+        )
+        .unwrap();
+        let claude_ws = CleanWorkspace::prepare_claude_inner(Some(&codex_dir), false)
+            .expect("prepare_claude_inner");
+        let claude_hints = collect_local_pii_hints_for_staged_profile(
+            Some(&codex_dir),
+            claude_ws.staged_auth_profile(),
+        );
+        assert!(claude_hints.contains(&"unrelated.claude@example.org".to_string()));
+        assert!(claude_hints.contains(&"uuid-unrelated-claude-222".to_string()));
+        assert!(!claude_hints.contains(&"unrelated.codex@example.org".to_string()));
+        assert!(!claude_hints.contains(&"unrelated.gemini@example.org".to_string()));
+
+        drop(api_only_ws);
+        drop(claude_ws);
+        let _ = fs::remove_dir_all(&codex_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r15_l2_write_codex_config_toml_uses_retained_workspace_dirfd() {
+        // 1. Non-Codex workspace fails closed.
+        let empty_ws = CleanWorkspace::prepare_empty().expect("prepare_empty");
+        assert!(
+            empty_ws
+                .write_codex_config_toml("openai_base_url = \"http://127.0.0.1:1/v1\"\n")
+                .is_err(),
+            "write_codex_config_toml MUST fail on non-Codex workspace"
+        );
+        drop(empty_ws);
+
+        // 2. Normal Codex workspace atomically rewrites `codex_home/config.toml` with 0600 perms
+        //    and leaves zero temp files behind.
+        let mock_codex = make_mock_dir("r15-l2-codex-config-fd");
+        fs::write(
+            mock_codex.join("auth.json"),
+            r#"{"tokens":{"access_token":"tok-r15-l2"}}"#,
+        )
+        .unwrap();
+        let ws = CleanWorkspace::prepare_codex_inner(
+            Some(&mock_codex),
+            "http://127.0.0.1:18080/v1",
+            false,
+        )
+        .expect("prepare_codex_inner");
+
+        let updated_cfg = "# updated via retained dirfd\nopenai_base_url = \"http://127.0.0.1:18080/backend-api/codex\"\n";
+        ws.write_codex_config_toml(updated_cfg)
+            .expect("write_codex_config_toml must succeed on intact workspace");
+
+        let codex_home = ws.codex_home().expect("codex_home set");
+        let cfg_path = codex_home.join("config.toml");
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), updated_cfg);
+        assert_eq!(
+            fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let mut entries: Vec<String> = fs::read_dir(codex_home)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec!["auth.json".to_string(), "config.toml".to_string()],
+            "atomic config write must leave no temporary files behind"
+        );
+
+        // 3. Workspace root substitution MUST fail closed without writing to the decoy directory
+        //    OR mutating the original moved workspace!
+        let orig_root = ws.root().to_path_buf();
+        let moved_root = orig_root.with_extension("r15-l2-moved");
+        fs::rename(&orig_root, &moved_root).expect("move original root");
+        fs::create_dir(&orig_root).expect("create decoy root");
+        fs::set_permissions(&orig_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let decoy_codex_home = orig_root.join("codex_home");
+        fs::create_dir(&decoy_codex_home).expect("create decoy codex_home");
+        fs::set_permissions(&decoy_codex_home, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let sub_err = ws
+            .write_codex_config_toml("openai_base_url = \"http://127.0.0.1:9999/decoy\"\n")
+            .expect_err("substituted root MUST reject write_codex_config_toml");
+        assert!(
+            format!("{sub_err:#}").contains("substituted"),
+            "expected root substitution error, got: {sub_err:#}"
+        );
+        assert!(
+            !decoy_codex_home.join("config.toml").exists(),
+            "decoy directory MUST NOT receive config.toml"
+        );
+        assert_eq!(
+            fs::read_to_string(moved_root.join("codex_home/config.toml")).unwrap(),
+            updated_cfg,
+            "moved original config.toml MUST NOT be mutated after substitution"
+        );
+
+        // 4. Replacing `codex_home` inside the real root with a symlink MUST fail closed via
+        //    `openat(O_DIRECTORY | O_NOFOLLOW)` without touching the symlink target!
+        let _ = fs::remove_dir_all(&orig_root);
+        fs::rename(&moved_root, &orig_root).expect("restore original root");
+        let external_target = make_mock_dir("r15-l2-symlink-target");
+        fs::remove_dir_all(orig_root.join("codex_home")).unwrap();
+        std::os::unix::fs::symlink(&external_target, orig_root.join("codex_home")).unwrap();
+        assert!(
+            ws.write_codex_config_toml("openai_base_url = \"http://127.0.0.1:9999/sym\"\n")
+                .is_err(),
+            "symlinked codex_home MUST fail closed via O_NOFOLLOW"
+        );
+        assert!(
+            !external_target.join("config.toml").exists(),
+            "symlink target MUST NOT receive config.toml"
+        );
+
+        drop(ws);
+        let _ = fs::remove_dir_all(&orig_root);
+        let _ = fs::remove_dir_all(&external_target);
+        let _ = fs::remove_dir_all(&mock_codex);
+    }
+
+    #[test]
+    fn test_r15_l4_linux_posix_acl_strict_little_endian_decoding() {
+        // Explicit wire little-endian bytes per Linux `include/uapi/linux/posix_acl_xattr.h`:
+        // header: a_version = 2 (__le32 => [0x02, 0x00, 0x00, 0x00])
+        // entries: { e_tag (__le16), e_perm (__le16), e_id (__le32) }
+        let ro_le_acl: [u8; 4 + 3 * 8] = [
+            0x02, 0x00, 0x00, 0x00, // version = 2 (LE)
+            0x01, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_USER_OBJ = rwx
+            0x04, 0x00, 0x05, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_GROUP_OBJ = rx
+            0x20, 0x00, 0x05, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_OTHER = rx
+        ];
+        assert!(
+            !linux_posix_acl_grants_non_owner_write(&ro_le_acl),
+            "valid little-endian read-only POSIX ACL must be accepted"
+        );
+
+        // Effective write masked off by ACL_MASK (rx = 0x05): still read-only.
+        let masked_ro_le_acl: [u8; 4 + 3 * 8] = [
+            0x02, 0x00, 0x00, 0x00, // version = 2 (LE)
+            0x01, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_USER_OBJ = rwx
+            0x02, 0x00, 0x06, 0x00, 0xd0, 0x07, 0x00, 0x00, // ACL_USER (uid 2000) = rw
+            0x10, 0x00, 0x05, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_MASK = rx (masks off W)
+        ];
+        assert!(
+            !linux_posix_acl_grants_non_owner_write(&masked_ro_le_acl),
+            "masked-off ACL_USER write must not trigger write rejection"
+        );
+
+        // Non-owner write via ACL_OTHER = rw (0x06).
+        let other_rw_le_acl: [u8; 4 + 2 * 8] = [
+            0x02, 0x00, 0x00, 0x00, // version = 2 (LE)
+            0x01, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_USER_OBJ = rwx
+            0x20, 0x00, 0x06, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_OTHER = rw
+        ];
+        assert!(linux_posix_acl_grants_non_owner_write(&other_rw_le_acl));
+
+        // Big-endian version (0x00000002) MUST fail closed (never accepted as LE version 2).
+        let be_version_acl: [u8; 4 + 8] = [
+            0x00, 0x00, 0x00, 0x02, // version encoded BE -> LE reads 0x02000000 != 2
+            0x01, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff,
+        ];
+        assert!(
+            linux_posix_acl_grants_non_owner_write(&be_version_acl),
+            "big-endian ACL header version MUST fail closed"
+        );
+
+        // Valid LE version with big-endian tag (0x0001 -> LE 0x0100) MUST fail closed.
+        let be_tag_acl: [u8; 4 + 8] = [
+            0x02, 0x00, 0x00, 0x00, // version = 2 (LE)
+            0x00, 0x01, 0x00, 0x07, 0xff, 0xff, 0xff, 0xff, // tag encoded BE
+        ];
+        assert!(
+            linux_posix_acl_grants_non_owner_write(&be_tag_acl),
+            "big-endian ACL tag MUST fail closed"
         );
     }
 }

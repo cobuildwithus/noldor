@@ -2017,6 +2017,35 @@ pub fn queue_qs2_jwt_nullifier(
 // 5. Verifier Keyed Nullifier Helpers & TaskNullifierRegistry
 // ============================================================================
 
+fn is_canonical_sha384_hex(value: &str) -> bool {
+    value.len() == 96 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_canonical_sha384_hex(value: &str, field: &str) -> Result<()> {
+    if !is_canonical_sha384_hex(value) {
+        bail!(
+            "TaskNullifierRegistry: {field} must be a canonical 96-character lowercase hex SHA-384 digest"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn normalize_legacy_sha384_hex(value: &str, field: &str, path: &Path) -> Result<(String, bool)> {
+    if value.len() != 96 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!(
+            "TaskNullifierRegistry at {} contains non-SHA-384 hex {field} entry {:?}",
+            path.display(),
+            value
+        );
+    }
+    if value.bytes().all(|b| !b.is_ascii_uppercase()) {
+        Ok((value.to_owned(), false))
+    } else {
+        Ok((value.to_ascii_lowercase(), true))
+    }
+}
+
 /// Derives a 32-byte per-epoch verifier nullifier key via `HMAC-SHA384` truncated to 32 bytes.
 pub fn derive_nullifier_epoch_key(verifier_secret_seed: &[u8], epoch: &str) -> [u8; 32] {
     let mut mac =
@@ -2323,8 +2352,7 @@ impl Default for RegistryState {
 /// Persisted on-disk schema for [`TaskNullifierRegistry`] supporting optional Verifier-internal
 /// per-account quota counts and optional Verifier key/epoch identity binding while remaining
 /// backward-compatible with legacy flat JSON maps and earlier V2 files.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Serialize)]
 #[cfg_attr(not(unix), allow(dead_code))]
 struct TaskNullifierDbFile {
     entries: BTreeMap<String, BTreeSet<String>>,
@@ -2347,12 +2375,500 @@ struct TaskNullifierDbFileRef<'a> {
     epoch: Option<&'a str>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug)]
 #[cfg_attr(not(unix), allow(dead_code))]
 enum TaskNullifierDbOnDisk {
     V2(TaskNullifierDbFile),
     Legacy(BTreeMap<String, BTreeSet<String>>),
+}
+
+/// [R14-M4 + R15-L1] Deserializes a JSON array into a `BTreeSet<String>` while enforcing an upper
+/// bound on newly inserted unique elements BEFORE inserting past `remaining`.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn deserialize_bounded_string_set_seq<'de, A>(
+    mut seq: A,
+    remaining: usize,
+) -> std::result::Result<BTreeSet<String>, A::Error>
+where
+    A: serde::de::SeqAccess<'de>,
+{
+    let mut set = BTreeSet::new();
+    while let Some(item) = seq.next_element::<String>()? {
+        if !set.contains(&item) {
+            if set.len() >= remaining {
+                return Err(serde::de::Error::custom(format!(
+                    "TaskNullifierRegistry exceeds maximum total entries (>{MAX_NULLIFIER_TOTAL_ENTRIES})"
+                )));
+            }
+            set.insert(item);
+        }
+    }
+    Ok(set)
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+struct BoundedStringSetSeed {
+    remaining: usize,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for BoundedStringSetSeed {
+    type Value = BTreeSet<String>;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V(usize);
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = BTreeSet<String>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON array of nullifier digest strings")
+            }
+
+            fn visit_seq<A>(self, seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                deserialize_bounded_string_set_seq(seq, self.0)
+            }
+        }
+        deserializer.deserialize_seq(V(self.remaining))
+    }
+}
+
+/// [R14-M4 + R15-L1] Deserializes a V2 `entries` JSON object into `BTreeMap<String, BTreeSet<String>>`,
+/// rejecting duplicate JSON keys AND enforcing `MAX_NULLIFIER_TASKS` / `MAX_NULLIFIER_TOTAL_ENTRIES`
+/// inside the Serde visitor BEFORE deserializing values or inserting past the limit.
+#[cfg_attr(not(unix), allow(dead_code))]
+struct BoundedTaskEntriesMapVisitor;
+
+impl<'de> serde::de::Visitor<'de> for BoundedTaskEntriesMapVisitor {
+    type Value = BTreeMap<String, BTreeSet<String>>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON object mapping unique task IDs to nullifier arrays")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut out = BTreeMap::new();
+        let mut total_entries: usize = 0;
+        while let Some(key) = map.next_key::<String>()? {
+            if out.contains_key(&key) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate JSON key {:?}",
+                    key
+                )));
+            }
+            if out.len() >= MAX_NULLIFIER_TASKS {
+                return Err(serde::de::Error::custom(format!(
+                    "TaskNullifierRegistry exceeds maximum task count (>{MAX_NULLIFIER_TASKS})"
+                )));
+            }
+            let remaining = MAX_NULLIFIER_TOTAL_ENTRIES.saturating_sub(total_entries);
+            let value = map.next_value_seed(BoundedStringSetSeed { remaining })?;
+            total_entries = total_entries.saturating_add(value.len());
+            out.insert(key, value);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+struct BoundedTaskEntriesMap(BTreeMap<String, BTreeSet<String>>);
+
+impl<'de> serde::Deserialize<'de> for BoundedTaskEntriesMap {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer
+            .deserialize_map(BoundedTaskEntriesMapVisitor)
+            .map(BoundedTaskEntriesMap)
+    }
+}
+
+/// [R14-M4 + R15-L1] Deserializes a V2 `account_quota_counts` JSON object into
+/// `BTreeMap<String, usize>`, rejecting duplicate keys AND enforcing `MAX_NULLIFIER_TOTAL_ENTRIES`
+/// BEFORE inserting another key.
+#[cfg_attr(not(unix), allow(dead_code))]
+struct BoundedQuotaCountsMapVisitor;
+
+impl<'de> serde::de::Visitor<'de> for BoundedQuotaCountsMapVisitor {
+    type Value = BTreeMap<String, usize>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON object with unique account quota keys")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut out = BTreeMap::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if out.contains_key(&key) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate JSON key {:?}",
+                    key
+                )));
+            }
+            if out.len() >= MAX_NULLIFIER_TOTAL_ENTRIES {
+                return Err(serde::de::Error::custom(format!(
+                    "TaskNullifierRegistry exceeds maximum account quota key count (>{MAX_NULLIFIER_TOTAL_ENTRIES})"
+                )));
+            }
+            let value = map.next_value::<usize>()?;
+            out.insert(key, value);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+struct BoundedQuotaCountsMap(BTreeMap<String, usize>);
+
+impl<'de> serde::Deserialize<'de> for BoundedQuotaCountsMap {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer
+            .deserialize_map(BoundedQuotaCountsMapVisitor)
+            .map(BoundedQuotaCountsMap)
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+enum EntriesFieldOrLegacy {
+    V2(BTreeMap<String, BTreeSet<String>>),
+    Legacy(BTreeSet<String>),
+}
+
+impl<'de> serde::Deserialize<'de> for EntriesFieldOrLegacy {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = EntriesFieldOrLegacy;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a V2 entries object or a legacy nullifier array")
+            }
+
+            fn visit_map<A>(self, map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                BoundedTaskEntriesMapVisitor
+                    .visit_map(map)
+                    .map(EntriesFieldOrLegacy::V2)
+            }
+
+            fn visit_seq<A>(self, seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                deserialize_bounded_string_set_seq(seq, MAX_NULLIFIER_TOTAL_ENTRIES)
+                    .map(EntriesFieldOrLegacy::Legacy)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+enum QuotasFieldOrLegacy {
+    V2(BTreeMap<String, usize>),
+    Legacy(BTreeSet<String>),
+}
+
+impl<'de> serde::Deserialize<'de> for QuotasFieldOrLegacy {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = QuotasFieldOrLegacy;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a V2 account_quota_counts object or a legacy nullifier array")
+            }
+
+            fn visit_map<A>(self, map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                BoundedQuotaCountsMapVisitor
+                    .visit_map(map)
+                    .map(QuotasFieldOrLegacy::V2)
+            }
+
+            fn visit_seq<A>(self, seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                deserialize_bounded_string_set_seq(seq, MAX_NULLIFIER_TOTAL_ENTRIES)
+                    .map(QuotasFieldOrLegacy::Legacy)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+enum OptStringFieldOrLegacy {
+    V2(Option<String>),
+    Legacy(BTreeSet<String>),
+}
+
+impl<'de> serde::Deserialize<'de> for OptStringFieldOrLegacy {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OptStringFieldOrLegacy;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string, null, or a legacy nullifier array")
+            }
+
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(OptStringFieldOrLegacy::V2(None))
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(OptStringFieldOrLegacy::V2(None))
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(OptStringFieldOrLegacy::V2(Some(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(OptStringFieldOrLegacy::V2(Some(v)))
+            }
+
+            fn visit_seq<A>(self, seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                deserialize_bounded_string_set_seq(seq, MAX_NULLIFIER_TOTAL_ENTRIES)
+                    .map(OptStringFieldOrLegacy::Legacy)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// [R14-M4 + R15-L1] Single-pass streaming deserializer for both V2 and legacy flat registry JSON
+/// formats that rejects duplicate JSON object keys at EVERY nesting level AND enforces
+/// `MAX_NULLIFIER_TASKS` / `MAX_NULLIFIER_TOTAL_ENTRIES` inside the Serde visitors BEFORE
+/// allocating or inserting another key (and without duplicating legacy top-level keys).
+impl<'de> serde::Deserialize<'de> for TaskNullifierDbOnDisk {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum FormatMode {
+            V2,
+            Legacy,
+        }
+
+        const V2_FIELDS: &[&str] = &[
+            "entries",
+            "account_quota_counts",
+            "signing_key_fingerprint_sha384",
+            "epoch",
+        ];
+
+        struct DbVisitor;
+        impl<'de> serde::de::Visitor<'de> for DbVisitor {
+            type Value = TaskNullifierDbOnDisk;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a TaskNullifierRegistry JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut mode: Option<FormatMode> = None;
+                let mut seen_v2_entries = false;
+                let mut seen_v2_quotas = false;
+                let mut seen_v2_fp = false;
+                let mut seen_v2_epoch = false;
+                let mut v2_entries: Option<BTreeMap<String, BTreeSet<String>>> = None;
+                let mut v2_quotas: BTreeMap<String, usize> = BTreeMap::new();
+                let mut v2_fp: Option<String> = None;
+                let mut v2_epoch: Option<String> = None;
+                let mut legacy_entries: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                let mut legacy_total_entries: usize = 0;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match mode {
+                        Some(FormatMode::Legacy) => {
+                            if legacy_entries.contains_key(&key) {
+                                return Err(serde::de::Error::custom(format!(
+                                    "duplicate JSON key {:?}",
+                                    key
+                                )));
+                            }
+                            if legacy_entries.len() >= MAX_NULLIFIER_TASKS {
+                                return Err(serde::de::Error::custom(format!(
+                                    "TaskNullifierRegistry exceeds maximum task count (>{MAX_NULLIFIER_TASKS})"
+                                )));
+                            }
+                            let remaining =
+                                MAX_NULLIFIER_TOTAL_ENTRIES.saturating_sub(legacy_total_entries);
+                            let set = map.next_value_seed(BoundedStringSetSeed { remaining })?;
+                            legacy_total_entries = legacy_total_entries.saturating_add(set.len());
+                            legacy_entries.insert(key, set);
+                        }
+                        Some(FormatMode::V2) => match key.as_str() {
+                            "entries" => {
+                                if seen_v2_entries {
+                                    return Err(serde::de::Error::custom(format!(
+                                        "duplicate JSON key {:?}",
+                                        key
+                                    )));
+                                }
+                                seen_v2_entries = true;
+                                v2_entries = Some(map.next_value::<BoundedTaskEntriesMap>()?.0);
+                            }
+                            "account_quota_counts" => {
+                                if seen_v2_quotas {
+                                    return Err(serde::de::Error::custom(format!(
+                                        "duplicate JSON key {:?}",
+                                        key
+                                    )));
+                                }
+                                seen_v2_quotas = true;
+                                v2_quotas = map.next_value::<BoundedQuotaCountsMap>()?.0;
+                            }
+                            "signing_key_fingerprint_sha384" => {
+                                if seen_v2_fp {
+                                    return Err(serde::de::Error::custom(format!(
+                                        "duplicate JSON key {:?}",
+                                        key
+                                    )));
+                                }
+                                seen_v2_fp = true;
+                                v2_fp = map.next_value::<Option<String>>()?;
+                            }
+                            "epoch" => {
+                                if seen_v2_epoch {
+                                    return Err(serde::de::Error::custom(format!(
+                                        "duplicate JSON key {:?}",
+                                        key
+                                    )));
+                                }
+                                seen_v2_epoch = true;
+                                v2_epoch = map.next_value::<Option<String>>()?;
+                            }
+                            _ => {
+                                return Err(serde::de::Error::unknown_field(&key, V2_FIELDS));
+                            }
+                        },
+                        None => match key.as_str() {
+                            "entries" => match map.next_value::<EntriesFieldOrLegacy>()? {
+                                EntriesFieldOrLegacy::V2(m) => {
+                                    mode = Some(FormatMode::V2);
+                                    seen_v2_entries = true;
+                                    v2_entries = Some(m);
+                                }
+                                EntriesFieldOrLegacy::Legacy(s) => {
+                                    mode = Some(FormatMode::Legacy);
+                                    legacy_total_entries =
+                                        legacy_total_entries.saturating_add(s.len());
+                                    legacy_entries.insert(key, s);
+                                }
+                            },
+                            "account_quota_counts" => match map.next_value::<QuotasFieldOrLegacy>()? {
+                                QuotasFieldOrLegacy::V2(m) => {
+                                    mode = Some(FormatMode::V2);
+                                    seen_v2_quotas = true;
+                                    v2_quotas = m;
+                                }
+                                QuotasFieldOrLegacy::Legacy(s) => {
+                                    mode = Some(FormatMode::Legacy);
+                                    legacy_total_entries =
+                                        legacy_total_entries.saturating_add(s.len());
+                                    legacy_entries.insert(key, s);
+                                }
+                            },
+                            "signing_key_fingerprint_sha384" => {
+                                match map.next_value::<OptStringFieldOrLegacy>()? {
+                                    OptStringFieldOrLegacy::V2(v) => {
+                                        mode = Some(FormatMode::V2);
+                                        seen_v2_fp = true;
+                                        v2_fp = v;
+                                    }
+                                    OptStringFieldOrLegacy::Legacy(s) => {
+                                        mode = Some(FormatMode::Legacy);
+                                        legacy_total_entries =
+                                            legacy_total_entries.saturating_add(s.len());
+                                        legacy_entries.insert(key, s);
+                                    }
+                                }
+                            }
+                            "epoch" => match map.next_value::<OptStringFieldOrLegacy>()? {
+                                OptStringFieldOrLegacy::V2(v) => {
+                                    mode = Some(FormatMode::V2);
+                                    seen_v2_epoch = true;
+                                    v2_epoch = v;
+                                }
+                                OptStringFieldOrLegacy::Legacy(s) => {
+                                    mode = Some(FormatMode::Legacy);
+                                    legacy_total_entries =
+                                        legacy_total_entries.saturating_add(s.len());
+                                    legacy_entries.insert(key, s);
+                                }
+                            },
+                            _ => {
+                                mode = Some(FormatMode::Legacy);
+                                let set = map.next_value_seed(BoundedStringSetSeed {
+                                    remaining: MAX_NULLIFIER_TOTAL_ENTRIES,
+                                })?;
+                                legacy_total_entries =
+                                    legacy_total_entries.saturating_add(set.len());
+                                legacy_entries.insert(key, set);
+                            }
+                        },
+                    }
+                }
+
+                match mode {
+                    Some(FormatMode::V2) => {
+                        let Some(entries) = v2_entries else {
+                            return Err(serde::de::Error::missing_field("entries"));
+                        };
+                        Ok(TaskNullifierDbOnDisk::V2(TaskNullifierDbFile {
+                            entries,
+                            account_quota_counts: v2_quotas,
+                            signing_key_fingerprint_sha384: v2_fp,
+                            epoch: v2_epoch,
+                        }))
+                    }
+                    None | Some(FormatMode::Legacy) => {
+                        Ok(TaskNullifierDbOnDisk::Legacy(legacy_entries))
+                    }
+                }
+            }
+        }
+
+        deserializer.deserialize_map(DbVisitor)
+    }
 }
 
 /// Outcome of an atomic registry persistence attempt, distinguishing pre-rename failures (where
@@ -2484,12 +3000,648 @@ fn exact_candidate_serialized_byte_delta(
     delta
 }
 
+/// [R12-NS-M2] Validates that `db_path` names a regular file path (rejecting empty paths, NUL
+/// bytes, trailing path separators, `.`, `..`, and any directory-form path such as `dir/db/`) and
+/// returns its final filename segment.
+fn validate_registry_db_path(db_path: &Path) -> Result<&std::ffi::OsStr> {
+    if db_path.as_os_str().is_empty() {
+        bail!("TaskNullifierRegistry: refusing to open empty database path");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let raw = db_path.as_os_str().as_bytes();
+        if raw.contains(&0) {
+            bail!(
+                "TaskNullifierRegistry: database path contains NUL byte: {}",
+                db_path.display()
+            );
+        }
+        if raw.ends_with(b"/")
+            || raw == b"."
+            || raw == b".."
+            || raw.ends_with(b"/.")
+            || raw.ends_with(b"/..")
+        {
+            bail!(
+                "TaskNullifierRegistry: refusing directory-form database path: {}",
+                db_path.display()
+            );
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let s = db_path.to_string_lossy();
+        if s.contains('\0') {
+            bail!(
+                "TaskNullifierRegistry: database path contains NUL byte: {}",
+                db_path.display()
+            );
+        }
+        if s.ends_with('/')
+            || s.ends_with('\\')
+            || s == "."
+            || s == ".."
+            || s.ends_with("/.")
+            || s.ends_with("\\.")
+            || s.ends_with("/..")
+            || s.ends_with("\\..")
+        {
+            bail!(
+                "TaskNullifierRegistry: refusing directory-form database path: {}",
+                db_path.display()
+            );
+        }
+    }
+
+    let Some(file_name) = db_path.file_name() else {
+        bail!(
+            "TaskNullifierRegistry: refusing to open path without a regular file name: {}",
+            db_path.display()
+        );
+    };
+    if file_name.is_empty() || file_name == "." || file_name == ".." {
+        bail!(
+            "TaskNullifierRegistry: refusing directory-form database path: {}",
+            db_path.display()
+        );
+    }
+    Ok(file_name)
+}
+
+/// [R12-NS-M2] Computes the canonical sidecar lock file path (`<parent>/<db_file_name>.lock`)
+/// paired with a persistent [`TaskNullifierRegistry`] database file, rejecting directory-form
+/// paths (e.g. trailing `/`, `.`, or `..`) so the CLI and registry ALWAYS agree on the exact
+/// sidecar path.
+pub fn registry_sidecar_lock_path(db_path: &Path) -> Result<PathBuf> {
+    let file_name = validate_registry_db_path(db_path)?;
+    let mut lock_name = file_name.to_os_string();
+    lock_name.push(".lock");
+    Ok(db_path.with_file_name(lock_name))
+}
+
 /// Computes the sidecar lock file path (`<db>.lock`) paired with a persistent registry file.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(test)]
 fn sidecar_lock_path(db_path: &Path) -> PathBuf {
-    let mut os = db_path.as_os_str().to_os_string();
-    os.push(".lock");
-    PathBuf::from(os)
+    registry_sidecar_lock_path(db_path).expect("valid test TaskNullifierRegistry db_path")
+}
+
+/// [R12-NS-H1] On macOS, inspects `ACL_TYPE_EXTENDED` (`0x100`) on an open file/directory
+/// descriptor via `acl_get_fd_np`.
+/// - When `allow_deny_only` is `false` (used for the final registry parent directory, DB file,
+///   and lock file), returns `Ok(true)` if ANY extended ACL entry is present.
+/// - When `allow_deny_only` is `true` (used for strict ancestor directories such as macOS
+///   `/Users/<user>`, which carry a system `group:everyone deny delete` entry), returns `Ok(true)`
+///   if ANY non-DENY (`ACL_EXTENDED_ALLOW` or unrecognized tag) entry is present.
+#[cfg(target_os = "macos")]
+fn fd_has_unsafe_extended_acl(
+    fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+    allow_deny_only: bool,
+) -> Result<bool> {
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+    const ACL_NEXT_ENTRY: libc::c_int = -1;
+    const ACL_EXTENDED_DENY: libc::c_uint = 2;
+
+    type AclT = *mut libc::c_void;
+    type AclEntryT = *mut libc::c_void;
+
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> AclT;
+        fn acl_free(obj_p: *mut libc::c_void) -> libc::c_int;
+        fn acl_get_entry(
+            acl: AclT,
+            entry_id: libc::c_int,
+            entry_p: *mut AclEntryT,
+        ) -> libc::c_int;
+        fn acl_get_tag_type(entry_d: AclEntryT, tag_type_p: *mut libc::c_uint) -> libc::c_int;
+    }
+
+    // SAFETY: `fd` is a valid open file descriptor.
+    let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP)
+        ) {
+            return Ok(false);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "TaskNullifierRegistry: failed to inspect extended ACL on {label} at {}",
+                display_path.display()
+            )
+        });
+    }
+
+    let mut entry: AclEntryT = std::ptr::null_mut();
+    let mut entry_id = ACL_FIRST_ENTRY;
+    let mut unsafe_found = false;
+    loop {
+        // SAFETY: `acl` is a valid non-null `acl_t` returned by `acl_get_fd_np`; freed below.
+        let rc = unsafe { acl_get_entry(acl, entry_id, &mut entry) };
+        if rc != 0 {
+            break;
+        }
+        if !allow_deny_only {
+            unsafe_found = true;
+            break;
+        }
+        let mut tag: libc::c_uint = 0;
+        // SAFETY: `entry` was returned by `acl_get_entry` and `tag` is valid writable memory.
+        if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 || tag != ACL_EXTENDED_DENY {
+            unsafe_found = true;
+            break;
+        }
+        entry_id = ACL_NEXT_ENTRY;
+    }
+    // SAFETY: `acl` was returned by `acl_get_fd_np`.
+    unsafe {
+        acl_free(acl);
+    }
+    Ok(unsafe_found)
+}
+
+/// [R14 + R15-H2] Validates macOS `statfs` mount flags and filesystem type: requires `MNT_LOCAL`
+/// (`0x1000`), forbids `MNT_IGNORE_OWNERSHIP` (`0x0020_0000` / `noowners`), and allows only local
+/// POSIX-enforcing macOS filesystems (`apfs`, `hfs`, `ufs`, `zfs`; plus `tmpfs` ONLY for strict
+/// ancestor directories when `allow_volatile == true`). Strictly rejects volatile memory-backed
+/// `tmpfs` on the final persistent registry directory/files so a reboot cannot wipe recorded
+/// nullifiers and allow replay.
+#[cfg(any(target_os = "macos", test))]
+fn macos_mount_enforces_posix_permissions(
+    f_flags: u32,
+    fstype: &str,
+    allow_volatile: bool,
+) -> std::result::Result<(), &'static str> {
+    const MACOS_MNT_LOCAL: u32 = 0x0000_1000;
+    const MACOS_MNT_IGNORE_OWNERSHIP: u32 = 0x0020_0000;
+    if (f_flags & MACOS_MNT_LOCAL) == 0 {
+        return Err("non-local mount (MNT_LOCAL not set)");
+    }
+    if (f_flags & MACOS_MNT_IGNORE_OWNERSHIP) != 0 {
+        return Err("mount ignores ownership/permissions (MNT_IGNORE_OWNERSHIP set)");
+    }
+    let lower = fstype.to_ascii_lowercase();
+    match lower.as_str() {
+        "apfs" | "hfs" | "ufs" | "zfs" => Ok(()),
+        "tmpfs" if allow_volatile => Ok(()),
+        "tmpfs" => Err(
+            "volatile memory-backed macOS filesystem (tmpfs) cannot durably persist nullifiers across reboot",
+        ),
+        _ => Err("non-POSIX or unsupported macOS filesystem type"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_mount_enforces_posix_permissions_on_fd(
+    fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+    allow_volatile: bool,
+) -> Result<()> {
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is a valid open file descriptor and `sfs` is writable memory.
+    if unsafe { libc::fstatfs(fd, &mut sfs) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(err).with_context(|| {
+            format!(
+                "TaskNullifierRegistry: failed to fstatfs {label} at {}",
+                display_path.display()
+            )
+        });
+    }
+    let fstype_bytes: Vec<u8> = sfs
+        .f_fstypename
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    let fstype = std::str::from_utf8(&fstype_bytes).unwrap_or("");
+    if let Err(reason) = macos_mount_enforces_posix_permissions(sfs.f_flags, fstype, allow_volatile)
+    {
+        bail!(
+            "TaskNullifierRegistry: refusing {label} at {} on untrusted macOS mount ({reason}; fstype={fstype:?}, f_flags=0x{:x})",
+            display_path.display(),
+            sfs.f_flags
+        );
+    }
+    Ok(())
+}
+
+/// [R12-NS-H1 + R14 + R15-H2] Rejects untrusted (and, for non-ancestors, volatile `tmpfs`) macOS
+/// mounts and any unsafe extended ACL on an open macOS descriptor.
+#[cfg(target_os = "macos")]
+fn verify_no_unsafe_acl_on_fd(
+    fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+    _is_dir: bool,
+    allow_deny_only: bool,
+) -> Result<()> {
+    verify_macos_mount_enforces_posix_permissions_on_fd(fd, display_path, label, allow_deny_only)?;
+    if fd_has_unsafe_extended_acl(fd, display_path, label, allow_deny_only)? {
+        bail!(
+            "TaskNullifierRegistry: {label} at {} has an unsafe extended ACL (refusing extended ACLs)",
+            display_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// [R12-NS-H1 + R14 + R15-H2] Verifies persistent mount trust and clears any inherited extended ACL
+/// (`ACL_TYPE_EXTENDED`) on a newly created macOS file/directory descriptor, verifying none remain.
+#[cfg(target_os = "macos")]
+fn clear_and_verify_no_unsafe_acl_on_fd(
+    fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+    _is_dir: bool,
+) -> Result<()> {
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    type AclT = *mut libc::c_void;
+
+    unsafe extern "C" {
+        fn acl_set_fd_np(fd: libc::c_int, acl: AclT, acl_type: libc::c_int) -> libc::c_int;
+        fn acl_init(count: libc::c_int) -> AclT;
+        fn acl_free(obj_p: *mut libc::c_void) -> libc::c_int;
+    }
+
+    verify_macos_mount_enforces_posix_permissions_on_fd(fd, display_path, label, false)?;
+    if !fd_has_unsafe_extended_acl(fd, display_path, label, false)? {
+        return Ok(());
+    }
+
+    // SAFETY: `acl_init(0)` allocates an empty ACL freed unconditionally below.
+    let empty_acl = unsafe { acl_init(0) };
+    if empty_acl.is_null() {
+        let err = std::io::Error::last_os_error();
+        return Err(err).with_context(|| {
+            format!(
+                "TaskNullifierRegistry: failed to allocate empty extended ACL for {label} at {}",
+                display_path.display()
+            )
+        });
+    }
+    // SAFETY: `fd` is a valid open fd and `empty_acl` is a valid `acl_t`.
+    let set_rc = unsafe { acl_set_fd_np(fd, empty_acl, ACL_TYPE_EXTENDED) };
+    let set_err = if set_rc != 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
+    // SAFETY: `empty_acl` was returned by `acl_init(0)`.
+    unsafe {
+        acl_free(empty_acl);
+    }
+    if let Some(err) = set_err {
+        return Err(err).with_context(|| {
+            format!(
+                "TaskNullifierRegistry: failed to clear extended ACL on {label} at {}",
+                display_path.display()
+            )
+        });
+    }
+    if fd_has_unsafe_extended_acl(fd, display_path, label, false)? {
+        bail!(
+            "TaskNullifierRegistry: refusing to use {label} at {}: extended ACL could not be cleared",
+            display_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// [R12-NS-H1] On Linux, inspects POSIX ACL extended attributes (`system.posix_acl_access` and, on
+/// directories, `system.posix_acl_default`) via `fgetxattr`.
+#[cfg(target_os = "linux")]
+fn linux_read_posix_acl_xattr(
+    fd: std::os::fd::RawFd,
+    xattr_name: &std::ffi::CStr,
+    display_path: &Path,
+    label: &str,
+) -> Result<Option<Vec<u8>>> {
+    // SAFETY: `fd` is a valid open fd, `xattr_name` is NUL-terminated, NULL/0 queries size.
+    let size = unsafe { libc::fgetxattr(fd, xattr_name.as_ptr(), std::ptr::null_mut(), 0) };
+    if size < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+        ) {
+            return Ok(None);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "TaskNullifierRegistry: failed to inspect POSIX ACL xattr {:?} on {label} at {}",
+                xattr_name,
+                display_path.display()
+            )
+        });
+    }
+    let size = size as usize;
+    if size == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    if size > 65_536 {
+        bail!(
+            "TaskNullifierRegistry: POSIX ACL xattr on {label} at {} exceeds 64 KiB",
+            display_path.display()
+        );
+    }
+    let mut buf = vec![0u8; size];
+    // SAFETY: `buf` has `size` writable bytes and `fd`/`xattr_name` are valid.
+    let n = unsafe {
+        libc::fgetxattr(
+            fd,
+            xattr_name.as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len(),
+        )
+    };
+    if n < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+        ) {
+            return Ok(None);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "TaskNullifierRegistry: failed to read POSIX ACL xattr {:?} on {label} at {}",
+                xattr_name,
+                display_path.display()
+            )
+        });
+    }
+    buf.truncate(n as usize);
+    Ok(Some(buf))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn normalize_linux_fs_magic(f_type: i64) -> u64 {
+    // Normalize 32-bit sign-extended `statfs::f_type` values without masking arbitrary nonzero
+    // upper 32-bit patterns.
+    let raw = f_type as u64;
+    if (raw >> 32) == 0xFFFF_FFFF {
+        raw & 0xFFFF_FFFF
+    } else {
+        raw
+    }
+}
+
+/// [R15-H2] Identifies known volatile memory-backed Linux filesystems (`tmpfs`, `ramfs`) whose
+/// contents disappear on reboot and therefore MUST NOT host the final persistent nullifier
+/// registry directory or files (strict ancestor directories may still reside on `tmpfs` when a
+/// persistent disk is mounted beneath them).
+#[cfg(any(target_os = "linux", test))]
+fn linux_fs_type_is_volatile_memory(f_type: i64) -> bool {
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    const RAMFS_MAGIC: u64 = 0x8584_58F6;
+    matches!(normalize_linux_fs_magic(f_type), TMPFS_MAGIC | RAMFS_MAGIC)
+}
+
+/// [R14] Strict Linux `statfs::f_type` allowlist of local POSIX-enforcing filesystems whose
+/// ownership, mode bits, and POSIX ACL xattrs are reliably enforced by the kernel (used for strict
+/// ancestor directories; final persistent registry storage additionally rejects volatile memory
+/// filesystems via [`linux_fs_type_is_trusted_persistent_local_posix`]). Rejects FUSE/SSHFS, NFS,
+/// CIFS/SMB, VFAT, exFAT, NTFS, 9p, and all unknown filesystems (fail-closed).
+#[cfg(any(target_os = "linux", test))]
+fn linux_fs_type_is_trusted_local_posix(f_type: i64) -> bool {
+    const EXT2_3_4_SUPER_MAGIC: u64 = 0x0000_EF53;
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
+    const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
+    const OVERLAYFS_SUPER_MAGIC: u64 = 0x794C_7630;
+    const ZFS_SUPER_MAGIC: u64 = 0x2FC1_2FC1;
+    const F2FS_SUPER_MAGIC: u64 = 0xF2F5_2010;
+    const RAMFS_MAGIC: u64 = 0x8584_58F6;
+    const BCACHEFS_SUPER_MAGIC: u64 = 0xCA45_1A4E;
+    const ECRYPTFS_SUPER_MAGIC: u64 = 0x0000_F15F;
+    const JFS_SUPER_MAGIC: u64 = 0x3153_464A;
+    const REISERFS_SUPER_MAGIC: u64 = 0x5265_4973;
+
+    matches!(
+        normalize_linux_fs_magic(f_type),
+        EXT2_3_4_SUPER_MAGIC
+            | TMPFS_MAGIC
+            | XFS_SUPER_MAGIC
+            | BTRFS_SUPER_MAGIC
+            | OVERLAYFS_SUPER_MAGIC
+            | ZFS_SUPER_MAGIC
+            | F2FS_SUPER_MAGIC
+            | RAMFS_MAGIC
+            | BCACHEFS_SUPER_MAGIC
+            | ECRYPTFS_SUPER_MAGIC
+            | JFS_SUPER_MAGIC
+            | REISERFS_SUPER_MAGIC
+    )
+}
+
+/// [R15-H2] Strict Linux allowlist for persistent nullifier registry storage: requires a trusted
+/// local POSIX-enforcing filesystem AND rejects volatile memory-backed filesystems (`tmpfs`,
+/// `ramfs`) so a reboot cannot wipe recorded task nullifiers and permit replay.
+#[cfg(any(target_os = "linux", test))]
+fn linux_fs_type_is_trusted_persistent_local_posix(f_type: i64) -> bool {
+    linux_fs_type_is_trusted_local_posix(f_type) && !linux_fs_type_is_volatile_memory(f_type)
+}
+
+#[cfg(test)]
+fn linux_fs_type_uses_uninspected_remote_acls(f_type: i64) -> bool {
+    !linux_fs_type_is_trusted_local_posix(f_type)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_posix_acl_grants_non_owner_write(raw: &[u8]) -> bool {
+    // Linux `posix_acl_xattr_header { __le32 a_version }` (version 2) followed by
+    // `posix_acl_xattr_entry { __le16 e_tag, __le16 e_perm, __le32 e_id }` (little-endian).
+    const POSIX_ACL_XATTR_VERSION: u32 = 0x0002;
+    const ACL_USER_OBJ: u16 = 0x01;
+    const ACL_USER: u16 = 0x02;
+    const ACL_GROUP_OBJ: u16 = 0x04;
+    const ACL_GROUP: u16 = 0x08;
+    const ACL_MASK: u16 = 0x10;
+    const ACL_OTHER: u16 = 0x20;
+    const ACL_WRITE: u16 = 0x02;
+
+    if raw.len() < 4 || !(raw.len() - 4).is_multiple_of(8) {
+        return true; // fail closed on unexpected/malformed xattr
+    }
+    let version = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if version != POSIX_ACL_XATTR_VERSION {
+        return true;
+    }
+    let mut mask: Option<u16> = None;
+    let mut entries = Vec::new();
+    for chunk in raw[4..].chunks_exact(8) {
+        let tag = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let perm = u16::from_le_bytes([chunk[2], chunk[3]]);
+        if tag == ACL_MASK {
+            mask = Some(perm);
+        }
+        entries.push((tag, perm));
+    }
+    for (tag, perm) in entries {
+        match tag {
+            ACL_USER_OBJ | ACL_MASK => {}
+            ACL_OTHER => {
+                if (perm & ACL_WRITE) != 0 {
+                    return true;
+                }
+            }
+            ACL_USER | ACL_GROUP_OBJ | ACL_GROUP => {
+                let effective = match mask {
+                    Some(m) => perm & m,
+                    None => perm,
+                };
+                if (effective & ACL_WRITE) != 0 {
+                    return true;
+                }
+            }
+            _ => return true, // fail closed on unknown ACL tag
+        }
+    }
+    false
+}
+
+/// [R12-NS-H1 + R13-M3] Rejects unsafe POSIX/NFSv4 ACLs and uninspected remote ACL filesystems
+/// (NFS/SMB/CIFS) on Linux (`system.posix_acl_access`, `system.posix_acl_default`, `system.nfs4_acl`).
+#[cfg(target_os = "linux")]
+fn verify_no_unsafe_acl_on_fd(
+    fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+    is_dir: bool,
+    allow_ancestor_read_only: bool,
+) -> Result<()> {
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is a valid open fd and `sfs` is writable memory.
+    if unsafe { libc::fstatfs(fd, &mut sfs) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(err).with_context(|| {
+            format!(
+                "TaskNullifierRegistry: failed to fstatfs {label} at {}",
+                display_path.display()
+            )
+        });
+    }
+    let f_type = sfs.f_type as i64;
+    if !linux_fs_type_is_trusted_local_posix(f_type) {
+        bail!(
+            "TaskNullifierRegistry: refusing {label} at {} on non-local or non-POSIX-allowlisted Linux filesystem (f_type=0x{:x})",
+            display_path.display(),
+            sfs.f_type as u64
+        );
+    }
+    if !allow_ancestor_read_only && !linux_fs_type_is_trusted_persistent_local_posix(f_type) {
+        bail!(
+            "TaskNullifierRegistry: refusing {label} at {} on volatile memory-backed Linux filesystem (tmpfs/ramfs, f_type=0x{:x}); persistent nullifier storage must survive reboot",
+            display_path.display(),
+            sfs.f_type as u64
+        );
+    }
+    if linux_read_posix_acl_xattr(fd, c"system.nfs4_acl", display_path, label)?.is_some() {
+        bail!(
+            "TaskNullifierRegistry: {label} at {} has an unsafe NFSv4 ACL (`system.nfs4_acl`)",
+            display_path.display()
+        );
+    }
+    if let Some(raw) =
+        linux_read_posix_acl_xattr(fd, c"system.posix_acl_access", display_path, label)?
+    {
+        if !allow_ancestor_read_only || linux_posix_acl_grants_non_owner_write(&raw) {
+            bail!(
+                "TaskNullifierRegistry: {label} at {} has an unsafe POSIX access ACL (refusing extended ACLs)",
+                display_path.display()
+            );
+        }
+    }
+    if is_dir
+        && !allow_ancestor_read_only
+        && linux_read_posix_acl_xattr(fd, c"system.posix_acl_default", display_path, label)?
+            .is_some()
+    {
+        bail!(
+            "TaskNullifierRegistry: {label} at {} has an unsafe POSIX default ACL (refusing extended ACLs)",
+            display_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// [R12-NS-H1] Removes any inherited POSIX ACL xattrs on a newly created Linux descriptor and
+/// verifies none remain.
+#[cfg(target_os = "linux")]
+fn clear_and_verify_no_unsafe_acl_on_fd(
+    fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+    is_dir: bool,
+) -> Result<()> {
+    let mut xattrs: Vec<&std::ffi::CStr> = vec![c"system.posix_acl_access"];
+    if is_dir {
+        xattrs.push(c"system.posix_acl_default");
+    }
+    for xattr in xattrs {
+        // SAFETY: `fd` is a valid open fd and `xattr` is NUL-terminated.
+        let rc = unsafe { libc::fremovexattr(fd, xattr.as_ptr()) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if !matches!(
+                err.raw_os_error(),
+                Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+            ) {
+                return Err(err).with_context(|| {
+                    format!(
+                        "TaskNullifierRegistry: failed to clear POSIX ACL xattr {:?} on {label} at {}",
+                        xattr,
+                        display_path.display()
+                    )
+                });
+            }
+        }
+    }
+    verify_no_unsafe_acl_on_fd(fd, display_path, label, is_dir, false)
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn verify_no_unsafe_acl_on_fd(
+    _fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+    _is_dir: bool,
+    _allow_ancestor_read_only: bool,
+) -> Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "TaskNullifierRegistry: descriptor ACL inspection is not implemented on this Unix platform for {label} at {}",
+            display_path.display()
+        ),
+    )
+    .into())
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn clear_and_verify_no_unsafe_acl_on_fd(
+    _fd: std::os::fd::RawFd,
+    display_path: &Path,
+    label: &str,
+    _is_dir: bool,
+) -> Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "TaskNullifierRegistry: descriptor ACL clearing and inspection is not implemented on this Unix platform for {label} at {}",
+            display_path.display()
+        ),
+    )
+    .into())
 }
 
 #[cfg(unix)]
@@ -2524,6 +3676,7 @@ fn verify_dir_fd_metadata(
     euid: libc::uid_t,
     is_final: bool,
 ) -> Result<()> {
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::MetadataExt as _;
 
     let meta = dir_file.metadata().with_context(|| {
@@ -2554,25 +3707,55 @@ fn verify_dir_fd_metadata(
     }
     let mode = meta.mode() & 0o7777;
     if is_final {
-        // [R6-N-H2] Immediate parent directory of the DB MUST strictly satisfy `mode & 0o022 == 0`
-        // (even sticky `/tmp` is rejected directly so no other user can pre-create `<db>.lock`).
+        // [R6-N-H2 + R12-NS-M1] Immediate parent directory of the DB MUST strictly be owner-only
+        // (`mode & 0o077 == 0`, e.g. `0o700`) so no other local user can pre-create `<db>.lock`,
+        // inspect temporary files, or open the parent directory to hold a conflicting `flock`.
         if (mode & 0o022) != 0 {
             bail!(
                 "TaskNullifierRegistry: parent directory {} has group/world-writable mode {:04o} \
-                 (must satisfy mode & 0o022 == 0 to protect the exclusive flock sidecar; use a private 0o700 directory)",
+                 (must satisfy mode & 0o077 == 0 to protect the exclusive flock sidecar and parent lock; use a private 0o700 directory)",
                 display_path.display(),
                 mode
             );
         }
-    } else if (mode & 0o022) != 0 && (mode & 0o1000) == 0 {
-        // [R7-N-M3] Any strict ancestor above `parent` that is group/world-writable WITHOUT the
-        // sticky bit (`0o1000`) allows another user to rename/replace `parent` and split the lock.
-        bail!(
-            "TaskNullifierRegistry: ancestor directory {} has group/world-writable non-sticky mode {:04o} \
-             (must satisfy mode & 0o022 == 0 or have sticky bit 0o1000 set to prevent parent directory replacement)",
-            display_path.display(),
-            mode
-        );
+        if (mode & 0o077) != 0 {
+            bail!(
+                "TaskNullifierRegistry: parent directory {} has group/world-accessible mode {:04o} \
+                 (must satisfy mode & 0o077 == 0 so other users cannot hold a conflicting flock or access staging files; use a private 0o700 directory)",
+                display_path.display(),
+                mode
+            );
+        }
+        // [R12-NS-H1] Reject ANY extended/POSIX ACL on the registry parent directory fd BEFORE
+        // creating any lock or replacement DB file.
+        verify_no_unsafe_acl_on_fd(
+            dir_file.as_raw_fd(),
+            display_path,
+            "parent directory",
+            true,
+            false,
+        )?;
+    } else {
+        if (mode & 0o022) != 0 && (mode & 0o1000) == 0 {
+            // [R7-N-M3] Any strict ancestor above `parent` that is group/world-writable WITHOUT the
+            // sticky bit (`0o1000`) allows another user to rename/replace `parent` and split the lock.
+            bail!(
+                "TaskNullifierRegistry: ancestor directory {} has group/world-writable non-sticky mode {:04o} \
+                 (must satisfy mode & 0o022 == 0 or have sticky bit 0o1000 set to prevent parent directory replacement)",
+                display_path.display(),
+                mode
+            );
+        }
+        // [R12-NS-H1] Reject unsafe extended ALLOW / non-owner-writable POSIX ACLs on strict
+        // ancestor directories while tolerating standard non-granting macOS DENY entries (e.g.
+        // `/Users/<user>`'s `group:everyone deny delete`).
+        verify_no_unsafe_acl_on_fd(
+            dir_file.as_raw_fd(),
+            display_path,
+            "ancestor directory",
+            true,
+            true,
+        )?;
     }
     Ok(())
 }
@@ -2824,6 +4007,35 @@ fn open_or_create_verified_dir_fd(parent: &Path, create_missing: bool) -> Result
                             )
                         });
                     }
+                    // [R15-H2] Before creating any missing directory component, ensure the
+                    // containing directory is NOT on volatile memory-backed storage (`tmpfs`/
+                    // `ramfs`), since newly created descendants inherit that volatile filesystem.
+                    #[cfg(target_os = "macos")]
+                    verify_macos_mount_enforces_posix_permissions_on_fd(
+                        cur_file.as_raw_fd(),
+                        &cur_path,
+                        "containing directory before creating persistent registry directory",
+                        false,
+                    )?;
+                    #[cfg(target_os = "linux")]
+                    {
+                        let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+                        if unsafe { libc::fstatfs(cur_file.as_raw_fd(), &mut sfs) } != 0 {
+                            return Err(std::io::Error::last_os_error()).with_context(|| {
+                                format!(
+                                    "TaskNullifierRegistry: failed to fstatfs containing directory {} before mkdirat",
+                                    cur_path.display()
+                                )
+                            });
+                        }
+                        if !linux_fs_type_is_trusted_persistent_local_posix(sfs.f_type as i64) {
+                            bail!(
+                                "TaskNullifierRegistry: refusing to create persistent registry directory under {} on volatile or non-persistent Linux filesystem (f_type=0x{:x})",
+                                cur_path.display(),
+                                sfs.f_type as u64
+                            );
+                        }
+                    }
                     // Step-by-step durable `0o700` directory creation (`[R7-N-M4]`):
                     // SAFETY: `cur_file` is a verified open directory fd and `c_name` is NUL-terminated.
                     let mk_rc = unsafe { libc::mkdirat(cur_file.as_raw_fd(), c_name.as_ptr(), 0o700) };
@@ -2890,7 +4102,8 @@ fn open_or_create_verified_dir_fd(parent: &Path, create_missing: bool) -> Result
                                 meta.uid()
                             );
                         }
-                        // Enforce strict `0o700` on the open fd (clears any inherited setgid bit).
+                        // Enforce strict `0o700` on the open fd (clears any inherited setgid bit)
+                        // and strip/verify no inherited extended ACLs (`[R12-NS-H1]`).
                         next_file
                             .set_permissions(fs::Permissions::from_mode(0o700))
                             .with_context(|| {
@@ -2899,6 +4112,12 @@ fn open_or_create_verified_dir_fd(parent: &Path, create_missing: bool) -> Result
                                     next_path.display()
                                 )
                             })?;
+                        clear_and_verify_no_unsafe_acl_on_fd(
+                            next_file.as_raw_fd(),
+                            &next_path,
+                            "newly created directory",
+                            true,
+                        )?;
                         fsync_dir_fd(
                             next_file.as_raw_fd(),
                             &next_path,
@@ -3059,6 +4278,26 @@ struct HeldRegistryFlock {
     ino: u64,
 }
 
+#[cfg(unix)]
+impl Drop for HeldRegistryFlock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd as _;
+        // Explicitly unlock the shared open file description before closing `self.file` so a
+        // concurrent thread mid-`fork()` (before `execve()` closes `O_CLOEXEC` descriptors) cannot
+        // momentarily keep the `flock` held across an immediate reopen.
+        loop {
+            // SAFETY: `self.file.as_raw_fd()` is a valid open file descriptor owned by `self`.
+            let rc = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+            if rc == 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+    }
+}
+
 /// [R10-NS-M1] Verifies that the held lock file descriptor is still a single-link (`nlink == 1`),
 /// euid-owned, non-group/world-writable regular file AND matches the live `fstatat(dir_fd,
 /// lock_name, AT_SYMLINK_NOFOLLOW)` entry's `(dev, ino)` (and optional expected `(dev, ino)`).
@@ -3070,9 +4309,10 @@ fn verify_held_registry_flock_at_dirfd(
     expected_dev_ino: Option<(u64, u64)>,
     db_path: &Path,
 ) -> Result<(u64, u64)> {
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::MetadataExt as _;
 
-    let lock_path = sidecar_lock_path(db_path);
+    let lock_path = registry_sidecar_lock_path(db_path)?;
     let fd_meta = lock_file.metadata().with_context(|| {
         format!(
             "fstat held TaskNullifierRegistry lock file at {}",
@@ -3109,6 +4349,14 @@ fn verify_held_registry_flock_at_dirfd(
             fd_mode
         );
     }
+    // [R12-NS-H1] Verify the held lock descriptor carries no extended/POSIX ACL.
+    verify_no_unsafe_acl_on_fd(
+        lock_file.as_raw_fd(),
+        &lock_path,
+        "held lock file",
+        false,
+        false,
+    )?;
 
     let fd_dev = fd_meta.dev();
     let fd_ino = fd_meta.ino();
@@ -3161,7 +4409,7 @@ fn acquire_registry_flock_at_dirfd(
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-    let lock_path = sidecar_lock_path(db_path);
+    let lock_path = registry_sidecar_lock_path(db_path)?;
 
     if let Some(st) = fstatat_nofollow(dir_fd, lock_name).with_context(|| {
         format!(
@@ -3230,6 +4478,14 @@ fn acquire_registry_flock_at_dirfd(
             mode
         );
     }
+    // [R12-NS-H1] Reject any extended/POSIX ACL on existing or newly opened sidecar lock files.
+    verify_no_unsafe_acl_on_fd(
+        lock_file.as_raw_fd(),
+        &lock_path,
+        "lock file",
+        false,
+        false,
+    )?;
     lock_file
         .set_permissions(fs::Permissions::from_mode(0o600))
         .with_context(|| {
@@ -3438,7 +4694,7 @@ fn read_bounded_registry_file_at_dirfd(
     display_path: &Path,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>> {
-    use std::os::fd::FromRawFd as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
     use std::os::unix::fs::MetadataExt as _;
 
     // SAFETY: `dir_fd` is a verified open directory fd and `target_name` is NUL-terminated.
@@ -3500,6 +4756,14 @@ fn read_bounded_registry_file_at_dirfd(
             mode
         );
     }
+    // [R12-NS-H1] Reject existing registry DB files carrying any extended/POSIX ACL.
+    verify_no_unsafe_acl_on_fd(
+        file.as_raw_fd(),
+        display_path,
+        "existing DB",
+        false,
+        false,
+    )?;
     if meta.len() > max_bytes as u64 {
         bail!(
             "TaskNullifierRegistry at {} exceeds maximum allowed size ({} > {max_bytes} bytes)",
@@ -3747,12 +5011,10 @@ impl TaskNullifierRegistry {
         if epoch.is_some_and(|s| s.trim().is_empty()) {
             bail!("TaskNullifierRegistry: epoch must not be empty");
         }
-        let Some(file_name) = path.file_name() else {
-            bail!(
-                "TaskNullifierRegistry: refusing to open path without a regular file name: {}",
-                path.display()
-            );
-        };
+        // [R12-NS-M2] Reject directory-form paths (trailing `/`, `.`, `..`, empty, NUL) BEFORE
+        // touching the filesystem or deriving the sidecar lockfile.
+        let file_name = validate_registry_db_path(path)?;
+        let _validated_lock_path = registry_sidecar_lock_path(path)?;
 
         // Pre-validate target path BEFORE creating parent directories or opening `<path>.lock`.
         match fs::symlink_metadata(path) {
@@ -3846,7 +5108,7 @@ impl TaskNullifierRegistry {
             needs_persist,
         ) = match raw_opt {
             Some(raw) => {
-                let (mut parsed, mut account_quota_counts, stored_fp, stored_epoch) =
+                let (parsed, account_quota_counts, stored_fp, stored_epoch) =
                     match serde_json::from_slice::<TaskNullifierDbOnDisk>(&raw).with_context(
                         || format!("parse TaskNullifierRegistry JSON at {}", path.display()),
                     )? {
@@ -3900,10 +5162,36 @@ impl TaskNullifierRegistry {
                         parsed.len()
                     );
                 }
-                // [R6-N-L2] Normalize/prune empty task arrays BEFORE computing total_entries and
-                // cached `serialized_bytes` so exact byte-delta accounting and pre-rename rollback
-                // remain strictly invariant.
-                parsed.retain(|_, set| !set.is_empty());
+                // [R6-N-L2 + R13-L3] Normalize/prune empty task arrays AND canonicalize/deduplicate
+                // any legacy uppercase SHA-384 hex digests BEFORE computing `total_entries` and
+                // cached `serialized_bytes` so exact byte-delta accounting, pre-rename rollback,
+                // and backend digest identity remain strictly invariant.
+                let mut normalized_legacy_digests = false;
+                let mut normalized_entries: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                for (task_id, seen) in parsed {
+                    if task_id.is_empty() {
+                        bail!(
+                            "TaskNullifierRegistry at {} contains empty task_id",
+                            path.display()
+                        );
+                    }
+                    if seen.is_empty() {
+                        continue;
+                    }
+                    let mut canon_set: BTreeSet<String> = BTreeSet::new();
+                    for raw_digest in seen {
+                        let (canon, changed) =
+                            normalize_legacy_sha384_hex(&raw_digest, "nullifier_sha384", path)?;
+                        let inserted = canon_set.insert(canon);
+                        if changed || !inserted {
+                            normalized_legacy_digests = true;
+                        }
+                    }
+                    if !canon_set.is_empty() {
+                        normalized_entries.insert(task_id, canon_set);
+                    }
+                }
+                let parsed = normalized_entries;
 
                 let total_entries = parsed
                     .values()
@@ -3922,12 +5210,21 @@ impl TaskNullifierRegistry {
                         account_quota_counts.len()
                     );
                 }
-                for (qkey, &cnt) in &account_quota_counts {
+                let mut normalized_quotas: BTreeMap<String, usize> = BTreeMap::new();
+                for (qkey, cnt) in account_quota_counts {
                     if qkey.is_empty() {
                         bail!(
                             "TaskNullifierRegistry at {} contains empty account quota key",
                             path.display()
                         );
+                    }
+                    let (canon_qkey, changed) =
+                        normalize_legacy_sha384_hex(&qkey, "account_quota_key", path)?;
+                    if changed {
+                        normalized_legacy_digests = true;
+                    }
+                    if cnt == 0 {
+                        continue;
                     }
                     if cnt > MAX_NULLIFIER_TASKS_PER_ACCOUNT {
                         bail!(
@@ -3935,8 +5232,23 @@ impl TaskNullifierRegistry {
                             path.display()
                         );
                     }
+                    let merged = normalized_quotas
+                        .get(&canon_qkey)
+                        .copied()
+                        .unwrap_or(0)
+                        .checked_add(cnt)
+                        .ok_or_else(|| anyhow!("TaskNullifierRegistry account quota count overflow"))?;
+                    if merged > MAX_NULLIFIER_TASKS_PER_ACCOUNT {
+                        bail!(
+                            "TaskNullifierRegistry at {} exceeds maximum per-account task cap ({merged} > {MAX_NULLIFIER_TASKS_PER_ACCOUNT})",
+                            path.display()
+                        );
+                    }
+                    if normalized_quotas.insert(canon_qkey, merged).is_some() {
+                        normalized_legacy_digests = true;
+                    }
                 }
-                account_quota_counts.retain(|_, cnt| *cnt > 0);
+                let account_quota_counts = normalized_quotas;
 
                 let effective_fp = stored_fp
                     .clone()
@@ -3969,7 +5281,7 @@ impl TaskNullifierRegistry {
                     account_quota_counts,
                     effective_fp,
                     effective_epoch,
-                    adopted_new_binding,
+                    adopted_new_binding || normalized_legacy_digests,
                 )
             }
             None => {
@@ -4163,11 +5475,9 @@ impl TaskNullifierRegistry {
         if task_id.is_empty() {
             bail!("TaskNullifierRegistry: task_id must not be empty");
         }
-        if account_nullifier_sha384.is_empty() {
-            bail!("TaskNullifierRegistry: nullifier_sha384 must not be empty");
-        }
-        if account_quota_key.is_some_and(str::is_empty) {
-            bail!("TaskNullifierRegistry: account_quota_key must not be empty");
+        validate_canonical_sha384_hex(account_nullifier_sha384, "nullifier_sha384")?;
+        if let Some(qkey) = account_quota_key {
+            validate_canonical_sha384_hex(qkey, "account_quota_key")?;
         }
 
         let guard = self
@@ -4233,11 +5543,9 @@ impl TaskNullifierRegistry {
         if task_id.is_empty() {
             bail!("TaskNullifierRegistry: task_id must not be empty");
         }
-        if nullifier_sha384.is_empty() {
-            bail!("TaskNullifierRegistry: nullifier_sha384 must not be empty");
-        }
-        if account_quota_key.is_some_and(str::is_empty) {
-            bail!("TaskNullifierRegistry: account_quota_key must not be empty");
+        validate_canonical_sha384_hex(nullifier_sha384, "nullifier_sha384")?;
+        if let Some(qkey) = account_quota_key {
+            validate_canonical_sha384_hex(qkey, "account_quota_key")?;
         }
 
         let mut guard = self
@@ -4353,6 +5661,9 @@ impl TaskNullifierRegistry {
 
     /// Returns `true` iff `(task_id, nullifier_sha384)` is currently recorded in the registry.
     pub fn contains(&self, task_id: &str, nullifier_sha384: &str) -> bool {
+        if !is_canonical_sha384_hex(nullifier_sha384) {
+            return false;
+        }
         self.state
             .lock()
             .ok()
@@ -4381,6 +5692,7 @@ impl NullifierStore for TaskNullifierRegistry {
     }
 
     fn contains(&self, task_id: &str, account_nullifier_sha384: &str) -> Result<bool> {
+        validate_canonical_sha384_hex(account_nullifier_sha384, "nullifier_sha384")?;
         let guard = self
             .state
             .lock()
@@ -4418,6 +5730,49 @@ impl NullifierStore for TaskNullifierRegistry {
     }
 }
 
+#[cfg(unix)]
+fn verify_retained_parent_dir_fd_for_write(
+    dir_fd: std::os::fd::RawFd,
+    display_path: &Path,
+) -> Result<()> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is a valid open directory fd and `st` is writable memory.
+    if unsafe { libc::fstat(dir_fd, &mut st) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(err).with_context(|| {
+            format!(
+                "fstat retained parent directory for TaskNullifierRegistry at {}",
+                display_path.display()
+            )
+        });
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        bail!(
+            "TaskNullifierRegistry: retained parent fd for {} is not a directory",
+            display_path.display()
+        );
+    }
+    // SAFETY: `geteuid()` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    if st.st_uid != euid && st.st_uid != 0 {
+        bail!(
+            "TaskNullifierRegistry: parent directory for {} is owned by uid {} (expected euid {euid} or root)",
+            display_path.display(),
+            st.st_uid
+        );
+    }
+    let mode = st.st_mode & 0o7777;
+    if (mode & 0o077) != 0 {
+        bail!(
+            "TaskNullifierRegistry: parent directory for {} has group/world-accessible mode {:04o} (must satisfy mode & 0o077 == 0)",
+            display_path.display(),
+            mode
+        );
+    }
+    verify_no_unsafe_acl_on_fd(dir_fd, display_path, "parent directory", true, false)?;
+    Ok(())
+}
+
 /// Atomically writes `bytes` into `target_name` relative to the locked parent `dir_fd`,
 /// re-verifying the held sidecar lock inode identity before staging and immediately before
 /// `renameat`, and distinguishing pre-rename errors from post-rename `fsync(dir_fd)` indeterminate
@@ -4431,8 +5786,14 @@ fn write_registry_atomic_at_dirfd(
     bytes: &[u8],
     force_post_rename_fail: bool,
 ) -> PersistOutcome {
-    use std::os::fd::FromRawFd as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
     use std::os::unix::fs::PermissionsExt as _;
+
+    // [R12-NS-H1 + R12-NS-M1] Re-verify the retained parent directory fd is still owner-only
+    // (`mode & 0o077 == 0`) with NO extended/POSIX ACL BEFORE creating any replacement temp file.
+    if let Err(err) = verify_retained_parent_dir_fd_for_write(dir_fd, display_path) {
+        return PersistOutcome::PreRenameFailure(err);
+    }
 
     // [R10-NS-M1] Fail fast before staging if the held lock pathname was unlinked, hard-linked,
     // or replaced while open.
@@ -4468,9 +5829,10 @@ fn write_registry_atomic_at_dirfd(
             "OS CSPRNG failed for TaskNullifierRegistry temp file suffix"
         ));
     }
-    let base_name = target_name.to_string_lossy();
+    // [R14-L2] Short fixed-prefix temp basename (independent of destination basename length) so a
+    // valid long registry filename (e.g., 230 bytes) never triggers ENAMETOOLONG on NAME_MAX=255.
     let tmp_str = format!(
-        ".{base_name}.tmp-{}-{}",
+        ".noldor-reg-{}-{}.tmp",
         std::process::id(),
         hex::encode(rand_suffix)
     );
@@ -4509,19 +5871,30 @@ fn write_registry_atomic_at_dirfd(
         }
     };
 
-    if let Err(err) = tmp_file.write_all(bytes) {
-        drop(tmp_file);
-        unlink_tmp();
-        return PersistOutcome::PreRenameFailure(anyhow!(err).context(format!(
-            "write temporary TaskNullifierRegistry file for {}",
-            display_path.display()
-        )));
-    }
+    // [R12-NS-H1] Enforce 0o600 via fchmod and verify/clear any extended ACL BEFORE writing bytes.
     if let Err(err) = tmp_file.set_permissions(fs::Permissions::from_mode(0o600)) {
         drop(tmp_file);
         unlink_tmp();
         return PersistOutcome::PreRenameFailure(anyhow!(err).context(format!(
             "fchmod 0600 temporary TaskNullifierRegistry file for {}",
+            display_path.display()
+        )));
+    }
+    if let Err(err) = clear_and_verify_no_unsafe_acl_on_fd(
+        tmp_file.as_raw_fd(),
+        display_path,
+        "temporary registry file",
+        false,
+    ) {
+        drop(tmp_file);
+        unlink_tmp();
+        return PersistOutcome::PreRenameFailure(err);
+    }
+    if let Err(err) = tmp_file.write_all(bytes) {
+        drop(tmp_file);
+        unlink_tmp();
+        return PersistOutcome::PreRenameFailure(anyhow!(err).context(format!(
+            "write temporary TaskNullifierRegistry file for {}",
             display_path.display()
         )));
     }
@@ -4547,8 +5920,12 @@ fn write_registry_atomic_at_dirfd(
         }
     };
 
-    // Re-validate target AND held lock inode identity immediately before atomic renameat inside
-    // the same dirfd under the parent-directory flock.
+    // Re-verify parent directory security invariants + target + held lock inode identity
+    // immediately before atomic renameat inside the same dirfd under the parent-directory flock.
+    if let Err(err) = verify_retained_parent_dir_fd_for_write(dir_fd, display_path) {
+        unlink_tmp();
+        return PersistOutcome::PreRenameFailure(err);
+    }
     match fstatat_nofollow(dir_fd, target_name) {
         Ok(Some(st)) => {
             if let Err(err) = validate_existing_file_stat(&st, "registry file", display_path) {
@@ -6242,27 +7619,29 @@ mod tests {
         }
 
         // 4. Anti-DoS caps: MAX_NULLIFIER_TASKS & MAX_NULLIFIER_TOTAL_ENTRIES enforced before insert.
+        let null_a = "11".repeat(48);
+        let null_b = "22".repeat(48);
         let capped = TaskNullifierRegistry::new_in_memory().with_limits(2, 3);
-        assert!(capped.check_and_record("task-1", "null-a", None)?);
-        assert!(capped.check_and_record("task-2", "null-a", None)?);
+        assert!(capped.check_and_record("task-1", &null_a, None)?);
+        assert!(capped.check_and_record("task-2", &null_a, None)?);
         // Distinct 3rd task MUST be rejected cleanly without mutating state.
         assert!(
-            capped.check_and_record("task-3", "null-a", None).is_err(),
+            capped.check_and_record("task-3", &null_a, None).is_err(),
             "new task beyond max_tasks MUST fail"
         );
-        assert!(!capped.contains("task-3", "null-a"));
+        assert!(!capped.contains("task-3", &null_a));
         // Existing duplicate still returns Ok(false) even when task cap is reached.
-        assert!(!capped.check_and_record("task-1", "null-a", None)?);
+        assert!(!capped.check_and_record("task-1", &null_a, None)?);
         // Existing task can still accept a new nullifier until max_total_entries is reached.
-        assert!(capped.check_and_record("task-1", "null-b", None)?);
+        assert!(capped.check_and_record("task-1", &null_b, None)?);
         // 4th total entry MUST be rejected cleanly without mutating state.
         assert!(
-            capped.check_and_record("task-2", "null-b", None).is_err(),
+            capped.check_and_record("task-2", &null_b, None).is_err(),
             "new entry beyond max_total_entries MUST fail"
         );
-        assert!(!capped.contains("task-2", "null-b"));
+        assert!(!capped.contains("task-2", &null_b));
         // Existing duplicate still returns Ok(false) even when total entry cap is reached.
-        assert!(!capped.check_and_record("task-1", "null-b", None)?);
+        assert!(!capped.check_and_record("task-1", &null_b, None)?);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -6383,14 +7762,18 @@ mod tests {
 
         // Pre-seed a legacy pretty-printed JSON file on disk (with both a normal task AND a task
         // literally named `"entries"`) and confirm open_or_create reads it unambiguously.
-        let legacy_pretty = "{\n  \"entries\": [\n    \"acct-named-entries\"\n  ],\n  \"legacy-task\": [\n    \"acct-legacy\"\n  ]\n}\n";
+        let acct_named_entries = "aa".repeat(48);
+        let acct_legacy = "bb".repeat(48);
+        let legacy_pretty = format!(
+            "{{\n  \"entries\": [\n    \"{acct_named_entries}\"\n  ],\n  \"legacy-task\": [\n    \"{acct_legacy}\"\n  ]\n}}\n"
+        );
         fs::write(&reg_path, legacy_pretty.as_bytes())?;
         #[cfg(unix)]
         fs::set_permissions(&reg_path, fs::Permissions::from_mode(0o600))?;
         {
             let opened = TaskNullifierRegistry::open_or_create(&reg_path)?;
-            assert!(opened.contains("legacy-task", "acct-legacy"));
-            assert!(opened.contains("entries", "acct-named-entries"));
+            assert!(opened.contains("legacy-task", &acct_legacy));
+            assert!(opened.contains("entries", &acct_named_entries));
             assert!(opened.check_and_record("task-1", &n_sybil_t1, Some(&q_sybil))?);
             assert!(opened.check_and_record("task-2", &n_sybil_t2, Some(&q_sybil))?);
 
@@ -6472,8 +7855,8 @@ mod tests {
         // Once all holders exit, open_or_create succeeds cleanly, sees persisted entries AND
         // persisted `account_quota_counts` so per-account cap survives restarts!
         let reopened = TaskNullifierRegistry::open_or_create(&reg_path)?.with_per_account_limit(2);
-        assert!(reopened.contains("legacy-task", "acct-legacy"));
-        assert!(reopened.contains("entries", "acct-named-entries"));
+        assert!(reopened.contains("legacy-task", &acct_legacy));
+        assert!(reopened.contains("entries", &acct_named_entries));
         assert!(reopened.contains("task-1", &n_sybil_t1));
         assert!(reopened.contains("task-2", &n_sybil_t2));
         assert!(
@@ -6537,6 +7920,11 @@ mod tests {
         let fp2 = "b".repeat(96);
         let epoch1 = "epoch-2026-q1";
         let epoch2 = "epoch-2026-q2";
+        let nul_b1 = "1a".repeat(48);
+        let acct_b1 = "1b".repeat(48);
+        let nul_b2 = "2a".repeat(48);
+        let acct_b2 = "2b".repeat(48);
+        let n_leg = "3c".repeat(48);
         let bound_path = dir.join("bound-nullifiers.json");
         {
             let reg = TaskNullifierRegistry::open_or_create_bound(
@@ -6544,7 +7932,7 @@ mod tests {
                 Some(&fp1),
                 Some(epoch1),
             )?;
-            assert!(reg.check_and_record("task-b1", "nul-b1", Some("acct-b1"))?);
+            assert!(reg.check_and_record("task-b1", &nul_b1, Some(&acct_b1))?);
             let on_disk = fs::read_to_string(&bound_path)?;
             assert!(on_disk.contains(&fp1));
             assert!(on_disk.contains(epoch1));
@@ -6557,7 +7945,7 @@ mod tests {
                 Some(&fp1),
                 Some(epoch1),
             )?;
-            assert!(reg.contains("task-b1", "nul-b1"));
+            assert!(reg.contains("task-b1", &nul_b1));
         }
 
         // Reopen with mismatched fingerprint FAILS CLOSED.
@@ -6587,8 +7975,8 @@ mod tests {
         // Backward-compatible `open_or_create` preserves stored bindings on disk across writes!
         {
             let reg = TaskNullifierRegistry::open_or_create(&bound_path)?;
-            assert!(reg.contains("task-b1", "nul-b1"));
-            assert!(reg.check_and_record("task-b2", "nul-b2", Some("acct-b2"))?);
+            assert!(reg.contains("task-b1", &nul_b1));
+            assert!(reg.check_and_record("task-b2", &nul_b2, Some(&acct_b2))?);
         }
         assert!(
             TaskNullifierRegistry::open_or_create_bound(&bound_path, Some(&fp2), Some(epoch1))
@@ -6599,7 +7987,7 @@ mod tests {
         // [R6-N-H3] Populated legacy unbound DB MUST be rejected by `open_or_create_bound`
         // and require explicit operator migration via `migrate_legacy_binding`.
         let legacy_path = dir.join("legacy-adopt.json");
-        fs::write(&legacy_path, r#"{"t-leg":["n-leg"]}"#)?;
+        fs::write(&legacy_path, format!(r#"{{"t-leg":["{n_leg}"]}}"#))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -6614,7 +8002,7 @@ mod tests {
         assert!(format!("{populated_err:#}").contains("migrate_legacy_binding"));
         {
             let reg = TaskNullifierRegistry::migrate_legacy_binding(&legacy_path, &fp1, epoch1)?;
-            assert!(reg.contains("t-leg", "n-leg"));
+            assert!(reg.contains("t-leg", &n_leg));
             reg.verify_binding(&fp1, epoch1)?;
         }
         assert!(
@@ -6679,25 +8067,27 @@ mod tests {
         // 3. [A3-M9] Post-rename dir-sync failure (`PersistOutcome::IndeterminatePostRename`)
         //    MUST fail closed WITHOUT rolling back the already-renamed entry in memory!
         {
+            let nul_indet = "4a".repeat(48);
+            let acct_indet = "4b".repeat(48);
             let indet_path = dir.join("indeterminate.json");
             let reg = TaskNullifierRegistry::open_or_create(&indet_path)?
                 .with_fail_post_rename_sync(true);
             let err = reg
-                .check_and_record("task-indet", "nul-indet-1", Some("acct-indet"))
+                .check_and_record("task-indet", &nul_indet, Some(&acct_indet))
                 .expect_err("post-rename dir-sync failure MUST return Err (fail closed)");
             assert!(format!("{err:#}").contains("indeterminate"));
             assert!(
-                reg.contains("task-indet", "nul-indet-1"),
+                reg.contains("task-indet", &nul_indet),
                 "already-renamed entry MUST NOT be rolled back in RAM on post-rename sync failure"
             );
             // Retry of same (task, nullifier) MUST return Ok(false) (SYBIL_DUPLICATE), never double-accept!
             assert!(
-                !reg.check_and_record("task-indet", "nul-indet-1", Some("acct-indet"))?,
+                !reg.check_and_record("task-indet", &nul_indet, Some(&acct_indet))?,
                 "subsequent retry after indeterminate post-rename sync MUST detect duplicate"
             );
             let on_disk = fs::read_to_string(&indet_path)?;
             assert!(
-                on_disk.contains("nul-indet-1"),
+                on_disk.contains(&nul_indet),
                 "renamed file on disk already contains the committed nullifier"
             );
         }
@@ -6705,23 +8095,27 @@ mod tests {
         // 4. [A3-L15] `check_capacity_for_new_entry` enforces exact compact JSON serialized byte
         //    delta against `max_db_file_bytes` pre-send!
         {
+            let n_cap_1 = "51".repeat(48);
+            let q_cap_1 = "61".repeat(48);
+            let n_cap_2 = "52".repeat(48);
+            let q_cap_2 = "62".repeat(48);
             let cap_path = dir.join("exact-cap.json");
             let reg_probe = TaskNullifierRegistry::open_or_create_bound(
                 &cap_path,
                 Some(&fp1),
                 Some(epoch1),
             )?;
-            assert!(reg_probe.check_and_record("t-cap-1", "n-cap-1", Some("q-cap-1"))?);
+            assert!(reg_probe.check_and_record("t-cap-1", &n_cap_1, Some(&q_cap_1))?);
             let base_bytes = fs::read(&cap_path)?.len();
 
             // Measure exact serialized size with one additional entry (new task + new quota key).
             let exact_after = {
                 let mut probe_entries: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-                probe_entries.insert("t-cap-1".into(), ["n-cap-1".into()].into_iter().collect());
-                probe_entries.insert("t-cap-2".into(), ["n-cap-2".into()].into_iter().collect());
+                probe_entries.insert("t-cap-1".into(), [n_cap_1.clone()].into_iter().collect());
+                probe_entries.insert("t-cap-2".into(), [n_cap_2.clone()].into_iter().collect());
                 let mut probe_quotas: BTreeMap<String, usize> = BTreeMap::new();
-                probe_quotas.insert("q-cap-1".into(), 1);
-                probe_quotas.insert("q-cap-2".into(), 1);
+                probe_quotas.insert(q_cap_1.clone(), 1);
+                probe_quotas.insert(q_cap_2.clone(), 1);
                 compute_serialized_registry_bytes(
                     &probe_entries,
                     &probe_quotas,
@@ -6740,15 +8134,15 @@ mod tests {
             )?
             .with_max_file_bytes(exact_after - 1);
             let pre_err = reg_tight
-                .check_capacity_for_new_entry("t-cap-2", "n-cap-2", Some("q-cap-2"))
+                .check_capacity_for_new_entry("t-cap-2", &n_cap_2, Some(&q_cap_2))
                 .expect_err("exact_after - 1 MUST fail pre-send capacity check");
             assert!(format!("{pre_err:#}").contains("serialized size"));
             assert!(
                 reg_tight
-                    .check_and_record("t-cap-2", "n-cap-2", Some("q-cap-2"))
+                    .check_and_record("t-cap-2", &n_cap_2, Some(&q_cap_2))
                     .is_err()
             );
-            assert!(!reg_tight.contains("t-cap-2", "n-cap-2"));
+            assert!(!reg_tight.contains("t-cap-2", &n_cap_2));
             drop(reg_tight);
 
             // Set cap to `exact_after`: pre-send check AND check_and_record MUST succeed with exact length!
@@ -6758,8 +8152,8 @@ mod tests {
                 Some(epoch1),
             )?
             .with_max_file_bytes(exact_after);
-            reg_exact.check_capacity_for_new_entry("t-cap-2", "n-cap-2", Some("q-cap-2"))?;
-            assert!(reg_exact.check_and_record("t-cap-2", "n-cap-2", Some("q-cap-2"))?);
+            reg_exact.check_capacity_for_new_entry("t-cap-2", &n_cap_2, Some(&q_cap_2))?;
+            assert!(reg_exact.check_and_record("t-cap-2", &n_cap_2, Some(&q_cap_2))?);
             assert_eq!(fs::read(&cap_path)?.len(), exact_after);
         }
 
@@ -7188,8 +8582,9 @@ mod tests {
         );
 
         // Populated legacy DB rejected by `open_or_create_bound`, migrated by `migrate_legacy_binding`.
+        let nul_hist = "71".repeat(48);
         let pop_legacy = root.join("pop-legacy.json");
-        fs::write(&pop_legacy, r#"{"task-hist":["nul-hist"]}"#)?;
+        fs::write(&pop_legacy, format!(r#"{{"task-hist":["{nul_hist}"]}}"#))?;
         #[cfg(unix)]
         fs::set_permissions(&pop_legacy, fs::Permissions::from_mode(0o600))?;
 
@@ -7208,7 +8603,7 @@ mod tests {
         );
         {
             let migrated = TaskNullifierRegistry::migrate_legacy_binding(&pop_legacy, &fp1, ep1)?;
-            assert!(migrated.contains("task-hist", "nul-hist"));
+            assert!(migrated.contains("task-hist", &nul_hist));
             assert_eq!(migrated.signing_key_fingerprint_sha384(), Some(fp1.as_str()));
             assert_eq!(migrated.epoch(), Some(ep1));
             migrated.verify_binding(&fp1, ep1)?;
@@ -7252,8 +8647,14 @@ mod tests {
         // 4. [R6-N-L2] Empty task arrays on disk MUST be normalized before computing cached
         //    `serialized_bytes` so inserting into that task neither panics in debug builds nor
         //    overcounts bytes, and pre-rename rollback restores cleanly.
+        let n_real = "72".repeat(48);
+        let n_first = "73".repeat(48);
+        let n_only_empty = "74".repeat(48);
         let empty_arr_path = root.join("empty-task-arr.json");
-        fs::write(&empty_arr_path, r#"{"entries":{"t-empty":[],"t-real":["n1"]}}"#)?;
+        fs::write(
+            &empty_arr_path,
+            format!(r#"{{"entries":{{"t-empty":[],"t-real":["{n_real}"]}}}}"#),
+        )?;
         #[cfg(unix)]
         fs::set_permissions(&empty_arr_path, fs::Permissions::from_mode(0o600))?;
         {
@@ -7275,7 +8676,7 @@ mod tests {
                 );
             }
             // First insertion into `"t-empty"` triggers debug_assert_eq! for exact byte delta!
-            assert!(reg.check_and_record("t-empty", "n-first", None)?);
+            assert!(reg.check_and_record("t-empty", &n_first, None)?);
             let on_disk = fs::read(&empty_arr_path)?;
             let guard = reg.state.lock().unwrap();
             assert_eq!(on_disk.len(), guard.serialized_bytes);
@@ -7293,7 +8694,7 @@ mod tests {
                 Some(&fp1),
                 Some(ep1),
             )?;
-            assert!(reg.check_and_record("t-only-empty", "n-1", None)?);
+            assert!(reg.check_and_record("t-only-empty", &n_only_empty, None)?);
         }
 
         let _ = fs::remove_dir_all(&root);
@@ -7378,9 +8779,10 @@ mod tests {
                 "DB directly inside sticky 0o1777 parent MUST still be rejected"
             );
             let nested_under_sticky_db = sticky_ancestor.join("priv-child").join("nullifiers.json");
+            let nul_sticky = "81".repeat(48);
             {
                 let reg = TaskNullifierRegistry::open_or_create(&nested_under_sticky_db)?;
-                assert!(reg.check_and_record("task-sticky", "nul-sticky", None)?);
+                assert!(reg.check_and_record("task-sticky", &nul_sticky, None)?);
             }
             assert_eq!(
                 fs::metadata(sticky_ancestor.join("priv-child"))?
@@ -7399,9 +8801,10 @@ mod tests {
             let lvl2 = lvl1.join("durable-b");
             let lvl3 = lvl2.join("durable-c");
             let deep_db = lvl3.join("nullifiers.json");
+            let nul_deep = "82".repeat(48);
             {
                 let reg = TaskNullifierRegistry::open_or_create(&deep_db)?;
-                assert!(reg.check_and_record("task-deep", "nul-deep", None)?);
+                assert!(reg.check_and_record("task-deep", &nul_deep, None)?);
             }
             let after_fsyncs = REGISTRY_DIR_CREATE_PARENT_FSYNCS.load(Ordering::Relaxed);
             assert!(
@@ -7576,8 +8979,9 @@ mod tests {
             h.synced_paths.clear();
         });
         {
+            let nul_r8_m6 = "83".repeat(48);
             let reg = TaskNullifierRegistry::open_or_create(&db_path)?;
-            assert!(reg.check_and_record("task-r8-m6", "nul-r8-m6", None)?);
+            assert!(reg.check_and_record("task-r8-m6", &nul_r8_m6, None)?);
         }
         let canon_lvl1 = fs::canonicalize(&lvl1)?;
         let canon_lvl2 = fs::canonicalize(&lvl2)?;
@@ -8066,6 +9470,727 @@ mod tests {
             drop(reg);
             let _ = fs::remove_dir_all(&root);
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_r12_h1_m1_m2_acl_rejection_owner_only_parent_and_directory_form_paths() -> Result<()> {
+        // 1. [R12-NS-M2] Directory-form database paths MUST be rejected by BOTH
+        //    `registry_sidecar_lock_path` AND `TaskNullifierRegistry::open_or_create` BEFORE
+        //    creating any directory or sidecar lock file!
+        let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "noldor-r12-nullifier-test-{}-{seq}",
+            std::process::id()
+        ));
+        create_private_test_dir(&root)?;
+
+        let bad_paths = [
+            PathBuf::from(""),
+            PathBuf::from("."),
+            PathBuf::from(".."),
+            PathBuf::from("/"),
+            root.join("trailing-slash/"),
+            root.join("double-slash//"),
+            root.join("cur-dot/."),
+            root.join("parent-dot/.."),
+            PathBuf::from(format!("{}/absent-dir/", root.display())),
+        ];
+        for bad in &bad_paths {
+            assert!(
+                registry_sidecar_lock_path(bad).is_err(),
+                "registry_sidecar_lock_path MUST reject directory-form path {}",
+                bad.display()
+            );
+            assert!(
+                TaskNullifierRegistry::open_or_create(bad).is_err(),
+                "open_or_create MUST reject directory-form path {}",
+                bad.display()
+            );
+        }
+        assert!(
+            !root.join("absent-dir").exists()
+                && !root.join("absent-dir.lock").exists()
+                && !root.join("trailing-slash.lock").exists(),
+            "rejected directory-form paths MUST NOT create directories or sidecar locks"
+        );
+
+        let good_db = root.join("clean.json");
+        assert_eq!(
+            registry_sidecar_lock_path(&good_db)?,
+            root.join("clean.json.lock")
+        );
+
+        // 2. [R12-NS-M1] Non-owner-accessible parent directories (`0o755`, `0o750`, `0o711`, `0o705`)
+        //    MUST be rejected BEFORE creating `<db>.lock` so other local users cannot open the
+        //    parent directory to hold a conflicting `flock` indefinitely.
+        #[cfg(unix)]
+        {
+            for (label, mode) in [
+                ("dir-755", 0o755u32),
+                ("dir-750", 0o750u32),
+                ("dir-711", 0o711u32),
+                ("dir-705", 0o705u32),
+            ] {
+                let d = root.join(label);
+                fs::create_dir_all(&d)?;
+                fs::set_permissions(&d, fs::Permissions::from_mode(mode))?;
+                let db = d.join("nullifiers.json");
+                let err = TaskNullifierRegistry::open_or_create(&db)
+                    .expect_err(&format!("{label} (mode {mode:04o}) MUST be rejected"));
+                assert!(
+                    format!("{err:#}").contains("group/world-accessible"),
+                    "unexpected error for {label}: {err:#}"
+                );
+                assert!(
+                    !registry_sidecar_lock_path(&db)?.exists(),
+                    "sidecar lock MUST NOT be created inside rejected {label}"
+                );
+                let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        // 3. [R12-NS-H1] On macOS, extended ACLs on the registry parent dir, existing DB file,
+        //    existing lock file, post-open parent dir, and ALLOW-granting ancestors MUST fail
+        //    closed, while non-granting DENY-only ancestors (like macOS `/Users/<user>`'s
+        //    `group:everyone deny delete`) remain accepted.
+        #[cfg(target_os = "macos")]
+        {
+            let acl_dir = root.join("acl-parent");
+            create_private_test_dir(&acl_dir)?;
+            let attach_ok = std::process::Command::new("chmod")
+                .args(["+a", "everyone allow read,write,file_inherit,directory_inherit"])
+                .arg(&acl_dir)
+                .status()
+                .is_ok_and(|s| s.success());
+            if attach_ok {
+                let acl_db = acl_dir.join("nullifiers.json");
+                let err = TaskNullifierRegistry::open_or_create(&acl_db)
+                    .expect_err("parent directory with extended ACL MUST be rejected");
+                assert!(
+                    format!("{err:#}").contains("extended ACL"),
+                    "unexpected parent ACL error: {err:#}"
+                );
+                assert!(
+                    !registry_sidecar_lock_path(&acl_db)?.exists(),
+                    "lock file MUST NOT be created in ACL-bearing parent dir"
+                );
+                let _ = std::process::Command::new("chmod")
+                    .args(["-N"])
+                    .arg(&acl_dir)
+                    .status();
+
+                // Existing DB with extended ACL in clean 0o700 dir MUST be rejected.
+                let db_acl_dir = root.join("db-acl");
+                create_private_test_dir(&db_acl_dir)?;
+                let existing_db = db_acl_dir.join("existing.json");
+                fs::write(&existing_db, b"{}\n")?;
+                fs::set_permissions(&existing_db, fs::Permissions::from_mode(0o600))?;
+                let _ = std::process::Command::new("chmod")
+                    .args(["+a", "everyone allow write"])
+                    .arg(&existing_db)
+                    .status();
+                let err_db = TaskNullifierRegistry::open_or_create(&existing_db)
+                    .expect_err("existing DB with extended ACL MUST be rejected");
+                assert!(
+                    format!("{err_db:#}").contains("extended ACL"),
+                    "unexpected existing-DB ACL error: {err_db:#}"
+                );
+                let _ = std::process::Command::new("chmod")
+                    .args(["-N"])
+                    .arg(&existing_db)
+                    .status();
+
+                // Existing lock file with extended ACL in clean 0o700 dir MUST be rejected.
+                let lock_acl_dir = root.join("lock-acl");
+                create_private_test_dir(&lock_acl_dir)?;
+                let lock_db = lock_acl_dir.join("locked.json");
+                let lock_p = registry_sidecar_lock_path(&lock_db)?;
+                fs::write(&lock_p, b"")?;
+                fs::set_permissions(&lock_p, fs::Permissions::from_mode(0o600))?;
+                let _ = std::process::Command::new("chmod")
+                    .args(["+a", "everyone allow read"])
+                    .arg(&lock_p)
+                    .status();
+                let err_lock = TaskNullifierRegistry::open_or_create(&lock_db)
+                    .expect_err("existing lock file with extended ACL MUST be rejected");
+                assert!(
+                    format!("{err_lock:#}").contains("extended ACL"),
+                    "unexpected lock ACL error: {err_lock:#}"
+                );
+                let _ = std::process::Command::new("chmod")
+                    .args(["-N"])
+                    .arg(&lock_p)
+                    .status();
+
+                // Post-open ACL added to parent directory before commit MUST fail pre-rename and
+                // roll back RAM cleanly!
+                let live_dir = root.join("post-open-acl");
+                create_private_test_dir(&live_dir)?;
+                let live_db = live_dir.join("live.json");
+                let reg = TaskNullifierRegistry::open_or_create(&live_db)?;
+                let nul1 = "a".repeat(96);
+                let nul2 = "b".repeat(96);
+                assert!(reg.check_and_record("t1", &nul1, None)?);
+                let _ = std::process::Command::new("chmod")
+                    .args(["+a", "everyone allow write,file_inherit"])
+                    .arg(&live_dir)
+                    .status();
+                let err_commit = reg
+                    .check_and_record("t2", &nul2, None)
+                    .expect_err("commit MUST fail closed if extended ACL added to parent dir");
+                assert!(format!("{err_commit:#}").contains("extended ACL"));
+                assert!(
+                    !reg.contains("t2", &nul2),
+                    "pre-rename parent-ACL rejection MUST roll back RAM state"
+                );
+                let _ = std::process::Command::new("chmod")
+                    .args(["-N"])
+                    .arg(&live_dir)
+                    .status();
+                drop(reg);
+
+                // Ancestor with non-granting DENY-only ACE (`everyone deny delete`, matching macOS
+                // `/Users/<user>`) MUST allow opening a clean 0o700 child directory, while an
+                // ALLOW-granting ancestor MUST fail closed!
+                let deny_anc = root.join("deny-ancestor");
+                create_private_test_dir(&deny_anc)?;
+                let deny_child = deny_anc.join("child-700");
+                create_private_test_dir(&deny_child)?;
+                let _ = std::process::Command::new("chmod")
+                    .args(["+a", "everyone deny delete"])
+                    .arg(&deny_anc)
+                    .status();
+                {
+                    let reg_ok = TaskNullifierRegistry::open_or_create(&deny_child.join("ok.json"))?;
+                    assert!(reg_ok.check_and_record("t-anc", &nul1, None)?);
+                }
+                let _ = std::process::Command::new("chmod")
+                    .args(["+a", "everyone allow add_file"])
+                    .arg(&deny_anc)
+                    .status();
+                assert!(
+                    TaskNullifierRegistry::open_or_create(&deny_child.join("ok.json")).is_err(),
+                    "ALLOW-granting ancestor ACL MUST be rejected"
+                );
+                let _ = std::process::Command::new("chmod")
+                    .args(["-N"])
+                    .arg(&deny_anc)
+                    .status();
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn test_r13_m3_l2_l3_linux_acl_le_remote_fs_and_canonical_lowercase_digests() -> Result<()> {
+        // 1. [R13-L2] Linux POSIX ACL xattr parser MUST use little-endian byte order for
+        //    `a_version`, `e_tag`, and `e_perm`.
+        let build_acl = |version: [u8; 4], entries: &[([u8; 2], [u8; 2], u32)]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&version);
+            for &(tag, perm, id) in entries {
+                buf.extend_from_slice(&tag);
+                buf.extend_from_slice(&perm);
+                buf.extend_from_slice(&id.to_le_bytes());
+            }
+            buf
+        };
+        // Valid LE v2 read-only ACL (owner rwx, group rx, mask rx, other rx): NO non-owner write!
+        let ro_acl = build_acl(
+            2u32.to_le_bytes(),
+            &[
+                (0x01u16.to_le_bytes(), 0x07u16.to_le_bytes(), u32::MAX), // ACL_USER_OBJ rwx
+                (0x02u16.to_le_bytes(), 0x07u16.to_le_bytes(), 1000),     // ACL_USER rwx (masked down)
+                (0x04u16.to_le_bytes(), 0x05u16.to_le_bytes(), u32::MAX), // ACL_GROUP_OBJ r-x
+                (0x10u16.to_le_bytes(), 0x05u16.to_le_bytes(), u32::MAX), // ACL_MASK r-x (strips write)
+                (0x20u16.to_le_bytes(), 0x05u16.to_le_bytes(), u32::MAX), // ACL_OTHER r-x
+            ],
+        );
+        assert!(
+            !linux_posix_acl_grants_non_owner_write(&ro_acl),
+            "read-only LE v2 POSIX ACL must be accepted for ancestors"
+        );
+        // Same entries with big-endian version MUST fail closed (treated as invalid version).
+        let be_version_acl = build_acl(
+            2u32.to_be_bytes(),
+            &[(0x01u16.to_le_bytes(), 0x07u16.to_le_bytes(), u32::MAX)],
+        );
+        assert!(linux_posix_acl_grants_non_owner_write(&be_version_acl));
+        // LE v2 ACL granting named user write when mask permits write MUST fail closed!
+        let rw_user_acl = build_acl(
+            2u32.to_le_bytes(),
+            &[
+                (0x01u16.to_le_bytes(), 0x07u16.to_le_bytes(), u32::MAX),
+                (0x02u16.to_le_bytes(), 0x06u16.to_le_bytes(), 1000),
+                (0x10u16.to_le_bytes(), 0x07u16.to_le_bytes(), u32::MAX),
+            ],
+        );
+        assert!(linux_posix_acl_grants_non_owner_write(&rw_user_acl));
+        // LE v2 ACL granting ACL_OTHER write MUST fail closed!
+        let rw_other_acl = build_acl(
+            2u32.to_le_bytes(),
+            &[
+                (0x01u16.to_le_bytes(), 0x07u16.to_le_bytes(), u32::MAX),
+                (0x20u16.to_le_bytes(), 0x02u16.to_le_bytes(), u32::MAX),
+            ],
+        );
+        assert!(linux_posix_acl_grants_non_owner_write(&rw_other_acl));
+
+        // 2. [R13-M3] Linux remote ACL filesystem magic classifier rejects NFS/SMB/CIFS/SMB2
+        //    (including 32-bit sign-extended magic values) while allowing local filesystems.
+        assert!(linux_fs_type_uses_uninspected_remote_acls(0x6969)); // NFS_SUPER_MAGIC
+        assert!(linux_fs_type_uses_uninspected_remote_acls(0x517B)); // SMB_SUPER_MAGIC
+        assert!(linux_fs_type_uses_uninspected_remote_acls(0xFF53_4D42u32 as i64)); // CIFS 64-bit
+        assert!(linux_fs_type_uses_uninspected_remote_acls((0xFF53_4D42u32 as i32) as i64)); // CIFS 32-bit sign-extended
+        assert!(linux_fs_type_uses_uninspected_remote_acls((0xFE53_4D42u32 as i32) as i64)); // SMB2 32-bit sign-extended
+        assert!(!linux_fs_type_uses_uninspected_remote_acls(0xEF53)); // EXT4_SUPER_MAGIC
+        assert!(!linux_fs_type_uses_uninspected_remote_acls(0x0102_1994)); // TMPFS_MAGIC
+
+        // 3. [R13-L3] Canonical lowercase 96-hex SHA-384 digest validation at all store boundaries
+        //    AND normalization/deduplication of legacy uppercase entries on load!
+        let lower_n = "ab".repeat(48);
+        let upper_n = "AB".repeat(48);
+        let mixed_n = format!("A{}", &lower_n[1..]);
+        let lower_q = "cd".repeat(48);
+        let upper_q = "CD".repeat(48);
+
+        let mem = TaskNullifierRegistry::new_in_memory();
+        for bad in [&upper_n, &mixed_n, &"ab".repeat(47), &"zz".repeat(48), ""] {
+            assert!(mem.check_and_record("t1", bad, None).is_err());
+            assert!(mem.check_capacity_for_new_entry("t1", bad, None).is_err());
+            assert!(!mem.contains("t1", bad));
+            assert!(NullifierStore::contains(&mem, "t1", bad).is_err());
+        }
+        assert!(mem.check_and_record("t1", &lower_n, Some(&upper_q)).is_err());
+        assert!(
+            mem.check_capacity_for_new_entry("t1", &lower_n, Some(&upper_q))
+                .is_err()
+        );
+        assert!(mem.check_and_record("t1", &lower_n, Some(&lower_q))?);
+        assert!(mem.contains("t1", &lower_n));
+        assert!(NullifierStore::contains(&mem, "t1", &lower_n)?);
+        assert!(!mem.contains("t1", &upper_n));
+        assert!(NullifierStore::contains(&mem, "t1", &upper_n).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "noldor-r13-l3-nullifier-test-{}-{seq}",
+                std::process::id()
+            ));
+            create_private_test_dir(&root)?;
+
+            // Legacy file containing both uppercase and lowercase versions of the same digest
+            // AND mixed-case quota keys MUST normalize, deduplicate, merge quota counts, and
+            // rewrite canonical lowercase JSON on open!
+            let legacy_upper = root.join("legacy-upper.json");
+            let json_upper = format!(
+                r#"{{"entries":{{"t1":["{upper_n}","{lower_n}","{mixed_n}"]}},"account_quota_counts":{{"{upper_q}":1,"{lower_q}":1}}}}"#
+            );
+            fs::write(&legacy_upper, json_upper.as_bytes())?;
+            fs::set_permissions(&legacy_upper, fs::Permissions::from_mode(0o600))?;
+            {
+                let reg = TaskNullifierRegistry::open_or_create(&legacy_upper)?
+                    .with_per_account_limit(2);
+                assert!(reg.contains("t1", &lower_n));
+                assert!(!reg.check_and_record("t1", &lower_n, Some(&lower_q))?);
+                let guard = reg.state.lock().unwrap();
+                assert_eq!(guard.total_entries, 1, "case variants must deduplicate to 1 entry");
+                assert_eq!(
+                    guard.account_quota_counts.get(&lower_q),
+                    Some(&2),
+                    "case-variant quota keys must merge their counts"
+                );
+                assert_eq!(
+                    guard.serialized_bytes,
+                    fs::read(&legacy_upper)?.len(),
+                    "normalized canonical registry must be persisted and byte-accurate"
+                );
+            }
+            let persisted = fs::read_to_string(&legacy_upper)?;
+            assert!(persisted.contains(&lower_n));
+            assert!(!persisted.contains(&upper_n));
+            assert!(persisted.contains(&lower_q));
+            assert!(!persisted.contains(&upper_q));
+
+            // Malformed non-96-hex entry on disk MUST fail closed on load!
+            let bad_db = root.join("bad-digest.json");
+            fs::write(&bad_db, r#"{"entries":{"t1":["not-a-sha384-digest"]}}"#)?;
+            fs::set_permissions(&bad_db, fs::Permissions::from_mode(0o600))?;
+            assert!(
+                TaskNullifierRegistry::open_or_create(&bad_db).is_err(),
+                "non-SHA-384 entry in persisted registry MUST fail closed"
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_r14_m4_l2_duplicate_json_keys_long_basename_and_mount_allowlists() -> Result<()> {
+        // 1. [R14 + R15-H2] macOS mount-permission classifier enforces MNT_LOCAL &&
+        //    !MNT_IGNORE_OWNERSHIP && persistent local POSIX fstype allowlist on the final
+        //    persistent registry directory (rejecting volatile `tmpfs`), while allowing `tmpfs`
+        //    only on strict ancestor directories.
+        const MNT_LOCAL: u32 = 0x0000_1000;
+        const MNT_IGNORE_OWNERSHIP: u32 = 0x0020_0000;
+        for fs_ok in ["apfs", "APFS", "hfs", "ufs", "zfs"] {
+            assert!(
+                macos_mount_enforces_posix_permissions(MNT_LOCAL, fs_ok, false).is_ok(),
+                "persistent local POSIX macOS fstype {fs_ok:?} should be accepted"
+            );
+            assert!(
+                macos_mount_enforces_posix_permissions(MNT_LOCAL, fs_ok, true).is_ok(),
+                "persistent local POSIX macOS fstype {fs_ok:?} should be accepted for ancestors"
+            );
+            assert!(
+                macos_mount_enforces_posix_permissions(0, fs_ok, false).is_err(),
+                "non-local macOS mount for {fs_ok:?} MUST be rejected"
+            );
+            assert!(
+                macos_mount_enforces_posix_permissions(
+                    MNT_LOCAL | MNT_IGNORE_OWNERSHIP,
+                    fs_ok,
+                    false
+                )
+                .is_err(),
+                "MNT_IGNORE_OWNERSHIP mount for {fs_ok:?} MUST be rejected"
+            );
+        }
+        for volatile_fs in ["tmpfs", "TMPFS"] {
+            assert!(
+                macos_mount_enforces_posix_permissions(MNT_LOCAL, volatile_fs, false).is_err(),
+                "volatile macOS {volatile_fs:?} MUST be rejected for final persistent registry storage"
+            );
+            assert!(
+                macos_mount_enforces_posix_permissions(MNT_LOCAL, volatile_fs, true).is_ok(),
+                "macOS {volatile_fs:?} may remain allowed on strict ancestor directories"
+            );
+        }
+        for fs_bad in [
+            "msdos", "exfat", "ntfs", "ufsd_ntfs", "smbfs", "nfs", "afpfs", "webdav", "fuse",
+            "macfuse", "osxfuse", "lifs", "devfs", "autofs", "",
+        ] {
+            assert!(
+                macos_mount_enforces_posix_permissions(MNT_LOCAL, fs_bad, false).is_err(),
+                "non-POSIX/untrusted macOS fstype {fs_bad:?} MUST be rejected"
+            );
+            assert!(
+                macos_mount_enforces_posix_permissions(MNT_LOCAL, fs_bad, true).is_err(),
+                "non-POSIX/untrusted macOS fstype {fs_bad:?} MUST be rejected on ancestors too"
+            );
+        }
+
+        // 2. [R14 + R15-H2] Linux strict local POSIX filesystem allowlist accepts persistent
+        //    filesystems on both ancestors and final registry storage, admits volatile `tmpfs`/
+        //    `ramfs` ONLY for strict ancestors, and rejects `tmpfs`/`ramfs` on final persistent
+        //    storage as well as FUSE/SSHFS/NFS/CIFS/SMB/VFAT/exFAT/NTFS/9p/unknown magics.
+        for magic in [
+            0x0000_EF53i64,                        // ext2/3/4
+            0x5846_5342i64,                        // xfs
+            0x9123_683Eu32 as i64,                 // btrfs 64-bit
+            (0x9123_683Eu32 as i32) as i64,        // btrfs 32-bit sign-extended
+            0x794C_7630i64,                        // overlayfs
+            0x2FC1_2FC1i64,                        // zfs
+            0xF2F5_2010u32 as i64,                 // f2fs 64-bit
+            (0xF2F5_2010u32 as i32) as i64,        // f2fs 32-bit sign-extended
+            0xCA45_1A4Eu32 as i64,                 // bcachefs 64-bit
+            (0xCA45_1A4Eu32 as i32) as i64,        // bcachefs 32-bit sign-extended
+            0x0000_F15Fi64,                        // ecryptfs
+            0x3153_464Ai64,                        // jfs
+            0x5265_4973i64,                        // reiserfs
+        ] {
+            assert!(
+                linux_fs_type_is_trusted_local_posix(magic),
+                "allowlisted Linux magic 0x{:x} should be accepted on ancestors",
+                magic as u64
+            );
+            assert!(
+                linux_fs_type_is_trusted_persistent_local_posix(magic),
+                "persistent allowlisted Linux magic 0x{:x} should be accepted for final storage",
+                magic as u64
+            );
+        }
+        for volatile_magic in [
+            0x0102_1994i64,                 // tmpfs
+            0x8584_58F6u32 as i64,          // ramfs 64-bit
+            (0x8584_58F6u32 as i32) as i64, // ramfs 32-bit sign-extended
+        ] {
+            assert!(
+                linux_fs_type_is_volatile_memory(volatile_magic),
+                "volatile Linux magic 0x{:x} must be identified as volatile memory",
+                volatile_magic as u64
+            );
+            assert!(
+                linux_fs_type_is_trusted_local_posix(volatile_magic),
+                "volatile Linux magic 0x{:x} remains allowed on strict ancestor directories",
+                volatile_magic as u64
+            );
+            assert!(
+                !linux_fs_type_is_trusted_persistent_local_posix(volatile_magic),
+                "volatile Linux magic 0x{:x} MUST be rejected on final persistent registry storage",
+                volatile_magic as u64
+            );
+        }
+        for bad_magic in [
+            0x6573_5546i64,                        // FUSE / SSHFS / virtiofs
+            0x0000_6969i64,                        // NFS
+            0x0000_517Bi64,                        // SMB
+            0xFF53_4D42u32 as i64,                 // CIFS
+            (0xFF53_4D42u32 as i32) as i64,        // CIFS sign-extended
+            (0xFE53_4D42u32 as i32) as i64,        // SMB2 sign-extended
+            0x0000_4D44i64,                        // VFAT / MSDOS
+            0x2011_BAB0i64,                        // exFAT
+            0x5346_544Ei64,                        // NTFS
+            0x7366_746Ei64,                        // NTFS3
+            0x0102_1997i64,                        // 9p
+            0x0001_0000_0000_EF53u64 as i64,       // spoofed upper 32 bits
+        ] {
+            assert!(
+                !linux_fs_type_is_trusted_local_posix(bad_magic),
+                "untrusted Linux magic 0x{:x} MUST be rejected",
+                bad_magic as u64
+            );
+            assert!(
+                !linux_fs_type_is_trusted_persistent_local_posix(bad_magic),
+                "untrusted Linux magic 0x{:x} MUST be rejected for final storage too",
+                bad_magic as u64
+            );
+        }
+
+        // 3. [R14-M4] Duplicate JSON object keys MUST be rejected in BOTH V2 and Legacy formats
+        //    (preventing silent nullifier discard or quota count reduction).
+        let n1 = "11".repeat(48);
+        let n2 = "22".repeat(48);
+        let q1 = "33".repeat(48);
+        let duplicate_cases = [
+            (
+                "V2 duplicate task key in entries",
+                format!(r#"{{"entries":{{"t1":["{n1}"],"t1":["{n2}"]}}}}"#),
+            ),
+            (
+                "V2 duplicate quota key in account_quota_counts",
+                format!(
+                    r#"{{"entries":{{"t1":["{n1}"]}},"account_quota_counts":{{"{q1}":5,"{q1}":1}}}}"#
+                ),
+            ),
+            (
+                "V2 duplicate top-level entries key",
+                format!(r#"{{"entries":{{"t1":["{n1}"]}},"entries":{{"t2":["{n2}"]}}}}"#),
+            ),
+            (
+                "V2 duplicate top-level epoch key",
+                format!(r#"{{"epoch":"e1","epoch":"e2","entries":{{"t1":["{n1}"]}}}}"#),
+            ),
+            (
+                "Legacy duplicate task key",
+                format!(r#"{{"t1":["{n1}"],"t1":["{n2}"]}}"#),
+            ),
+            (
+                "Legacy duplicate entries-named task key",
+                format!(r#"{{"entries":["{n1}"],"entries":["{n2}"]}}"#),
+            ),
+        ];
+        for (case_name, json) in &duplicate_cases {
+            let err = serde_json::from_str::<TaskNullifierDbOnDisk>(json)
+                .expect_err(&format!("{case_name} MUST fail deserialization"));
+            assert!(
+                err.to_string().contains("duplicate JSON key"),
+                "{case_name} produced unexpected error: {err}"
+            );
+        }
+        // Valid V2, valid Legacy (including task named "entries"/"epoch"), and `{}` remain valid.
+        assert!(matches!(
+            serde_json::from_str::<TaskNullifierDbOnDisk>("{}")?,
+            TaskNullifierDbOnDisk::Legacy(m) if m.is_empty()
+        ));
+        assert!(matches!(
+            serde_json::from_str::<TaskNullifierDbOnDisk>(&format!(
+                r#"{{"epoch":["{n1}"],"entries":["{n2}"]}}"#
+            ))?,
+            TaskNullifierDbOnDisk::Legacy(m) if m.len() == 2
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let seq = REGISTRY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "noldor-r14-m4-l2-nullifier-test-{}-{seq}",
+                std::process::id()
+            ));
+            create_private_test_dir(&root)?;
+
+            // End-to-end open_or_create rejection of duplicate JSON keys on disk.
+            for (idx, (case_name, json)) in duplicate_cases.iter().enumerate() {
+                let dup_path = root.join(format!("dup-{idx}.json"));
+                fs::write(&dup_path, json.as_bytes())?;
+                fs::set_permissions(&dup_path, fs::Permissions::from_mode(0o600))?;
+                let err = TaskNullifierRegistry::open_or_create(&dup_path)
+                    .err()
+                    .expect(&format!("open_or_create MUST reject {case_name}"));
+                assert!(
+                    format!("{err:#}").contains("duplicate JSON key"),
+                    "{case_name} produced unexpected error: {err:#}"
+                );
+            }
+
+            // 4. [R14-L2] Long 230-byte registry basename (whose `.lock` sidecar is 235 bytes
+            //    <= 255) MUST persist cleanly without ENAMETOOLONG from embedding basename in tmp!
+            let long_name = format!("{}.json", "a".repeat(225));
+            assert_eq!(long_name.len(), 230);
+            let long_path = root.join(&long_name);
+            {
+                let reg = TaskNullifierRegistry::open_or_create(&long_path)?;
+                assert!(reg.check_and_record("task-long", &n1, Some(&q1))?);
+                assert!(!reg.check_and_record("task-long", &n1, Some(&q1))?);
+            }
+            let reopened = TaskNullifierRegistry::open_or_create(&long_path)?;
+            assert!(reopened.contains("task-long", &n1));
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_r15_h2_l1_reject_volatile_fs_and_streaming_task_limit() -> Result<()> {
+        use std::cell::Cell;
+        use std::io::Read;
+        use std::rc::Rc;
+
+        // 1. [R15-H2] Explicit volatile filesystem rejection checks (macOS tmpfs, Linux tmpfs/ramfs).
+        const MNT_LOCAL: u32 = 0x0000_1000;
+        let mac_err = macos_mount_enforces_posix_permissions(MNT_LOCAL, "tmpfs", false)
+            .expect_err("macOS tmpfs must be rejected for final persistent registry directory");
+        assert!(
+            mac_err.contains("volatile"),
+            "unexpected macOS tmpfs rejection reason: {mac_err}"
+        );
+        assert!(macos_mount_enforces_posix_permissions(MNT_LOCAL, "tmpfs", true).is_ok());
+        assert!(macos_mount_enforces_posix_permissions(MNT_LOCAL, "apfs", false).is_ok());
+
+        assert!(!linux_fs_type_is_trusted_persistent_local_posix(0x0102_1994i64)); // tmpfs
+        assert!(!linux_fs_type_is_trusted_persistent_local_posix(0x8584_58F6u32 as i64)); // ramfs
+        assert!(!linux_fs_type_is_trusted_persistent_local_posix((0x8584_58F6u32 as i32) as i64)); // ramfs sign-extended
+        assert!(linux_fs_type_is_trusted_persistent_local_posix(0x0000_EF53i64)); // ext4
+
+        // 2. [R15-L1] Streaming JSON generator feeding 1,000,000 tasks into `TaskNullifierDbOnDisk`
+        //    MUST abort inside the Serde `MapAccess` visitor right after `MAX_NULLIFIER_TASKS`
+        //    (50,000) in BOTH V2 (`entries`) and Legacy formats without reading/allocating the
+        //    remaining 950,000 tasks!
+        struct StreamingTasksReader {
+            v2: bool,
+            total_tasks: usize,
+            emitted: Rc<Cell<usize>>,
+            buf: Vec<u8>,
+            pos: usize,
+            started: bool,
+            finished: bool,
+        }
+
+        impl StreamingTasksReader {
+            fn new(v2: bool, total_tasks: usize, emitted: Rc<Cell<usize>>) -> Self {
+                Self {
+                    v2,
+                    total_tasks,
+                    emitted,
+                    buf: Vec::new(),
+                    pos: 0,
+                    started: false,
+                    finished: false,
+                }
+            }
+        }
+
+        impl Read for StreamingTasksReader {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.buf.len() {
+                    self.buf.clear();
+                    self.pos = 0;
+                    if !self.started {
+                        self.started = true;
+                        if self.v2 {
+                            self.buf.extend_from_slice(br#"{"entries":{"#);
+                        } else {
+                            self.buf.extend_from_slice(br#"{"#);
+                        }
+                    } else if self.emitted.get() < self.total_tasks {
+                        let idx = self.emitted.get();
+                        if idx > 0 {
+                            self.buf.push(b',');
+                        }
+                        self.buf
+                            .extend_from_slice(format!(r#""t{idx}":[]"#).as_bytes());
+                        self.emitted.set(idx + 1);
+                    } else if !self.finished {
+                        self.finished = true;
+                        if self.v2 {
+                            self.buf.extend_from_slice(b"}}");
+                        } else {
+                            self.buf.extend_from_slice(b"}");
+                        }
+                    } else {
+                        return Ok(0);
+                    }
+                }
+                let avail = self.buf.len() - self.pos;
+                let n = avail.min(out.len());
+                out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        for v2 in [true, false] {
+            let emitted = Rc::new(Cell::new(0usize));
+            let reader = StreamingTasksReader::new(v2, 1_000_000, Rc::clone(&emitted));
+            let err = serde_json::from_reader::<_, TaskNullifierDbOnDisk>(reader)
+                .err()
+                .expect("1,000,000 tasks MUST be rejected inside Serde visitor");
+            assert!(
+                err.to_string().contains("exceeds maximum task count"),
+                "unexpected task-limit error (v2={v2}): {err}"
+            );
+            let count = emitted.get();
+            assert!(
+                count <= MAX_NULLIFIER_TASKS + 2,
+                "Serde visitor MUST abort immediately at MAX_NULLIFIER_TASKS + 1 (v2={v2}, emitted={count})"
+            );
+        }
+
+        // Exact boundary `MAX_NULLIFIER_TASKS` (50,000) still deserializes cleanly in both formats.
+        for v2 in [true, false] {
+            let emitted = Rc::new(Cell::new(0usize));
+            let reader = StreamingTasksReader::new(v2, MAX_NULLIFIER_TASKS, Rc::clone(&emitted));
+            let parsed = serde_json::from_reader::<_, TaskNullifierDbOnDisk>(reader)?;
+            match (v2, parsed) {
+                (true, TaskNullifierDbOnDisk::V2(db)) => {
+                    assert_eq!(db.entries.len(), MAX_NULLIFIER_TASKS);
+                }
+                (false, TaskNullifierDbOnDisk::Legacy(m)) => {
+                    assert_eq!(m.len(), MAX_NULLIFIER_TASKS);
+                }
+                _ => panic!("unexpected format variant"),
+            }
+        }
+
+        // V2 duplicate `epoch: null` is still detected after removing `seen_top_keys` set.
+        let err_null_dup = serde_json::from_str::<TaskNullifierDbOnDisk>(
+            r#"{"epoch":null,"epoch":null,"entries":{}}"#,
+        )
+        .err()
+        .expect("duplicate null V2 field must be rejected");
+        assert!(err_null_dup.to_string().contains("duplicate JSON key"));
 
         Ok(())
     }

@@ -240,9 +240,13 @@ impl VerifierWindow {
         dur: Duration,
     ) -> Result<()> {
         let mut last = self.consumed;
+        let mut records_received: u32 = 0;
         let mut bytes = 0usize;
         let mut eof = false;
-        for _ in 0..self.limits.streaming_window_records + 2 {
+        let max_iters = usize::try_from(self.limits.streaming_window_records)
+            .unwrap_or(usize::MAX)
+            .saturating_add(2);
+        for _ in 0..max_iters {
             let msg = match self.staged.pop_front() {
                 Some(msg) => msg,
                 None => recv_ctrl_with_timeout(reader, dur).await?,
@@ -258,6 +262,10 @@ impl VerifierWindow {
                     && turn_id == self.turn_id
                     && last.checked_add(1) == Some(record_ordinal) =>
                 {
+                    records_received = records_received.saturating_add(1);
+                    if records_received > self.limits.streaming_window_records {
+                        bail!("turn drain exceeded record budget");
+                    }
                     validate_app_record_bounds(&record)?;
                     bytes += 5 + record.payload.len();
                     if bytes > self.limits.streaming_window_bytes as usize {
@@ -307,6 +315,8 @@ pub(super) struct RelayWindow {
     audit_records: Vec<RawRecord>,
     audit_bytes: usize,
     ping_id: u64,
+    last_ping_ordinal: u64,
+    deferred_read_err: Option<anyhow::Error>,
 }
 
 impl RelayWindow {
@@ -325,6 +335,27 @@ impl RelayWindow {
             audit_records: Vec::new(),
             audit_bytes: 0,
             ping_id: 0,
+            last_ping_ordinal: base,
+            deferred_read_err: None,
+        }
+    }
+
+    pub(super) fn has_deferred_read_error(&self) -> bool {
+        self.deferred_read_err.is_some()
+    }
+
+    pub(super) fn saw_upstream_eof(&self) -> bool {
+        self.eof
+    }
+
+    fn last_on_wire(&self) -> u64 {
+        if !self.writer.bytes.is_empty()
+            && self.writer.offset < self.writer.bytes.len()
+            && !self.eof
+        {
+            self.sent.saturating_sub(1)
+        } else {
+            self.sent
         }
     }
 
@@ -334,14 +365,7 @@ impl RelayWindow {
         advance: bool,
         pooled: &mut PooledUpstream<R>,
     ) -> Result<u64> {
-        let last_on_wire = if !self.writer.bytes.is_empty()
-            && self.writer.offset < self.writer.bytes.len()
-            && !self.eof
-        {
-            self.sent - 1
-        } else {
-            self.sent
-        };
+        let last_on_wire = self.last_on_wire();
         if through > last_on_wire
             || through < self.consumed
             || through > self.sent
@@ -405,6 +429,7 @@ impl RelayWindow {
             let max_bytes = self.limits.streaming_window_bytes as usize;
             let can_read = !pending
                 && !self.eof
+                && self.deferred_read_err.is_none()
                 && self.in_flight.len() < self.limits.streaming_window_records as usize
                 && self.bytes < max_bytes
                 && pooled.unconsumed_server_records.front().is_none_or(|r| {
@@ -413,7 +438,17 @@ impl RelayWindow {
             tokio::select! {
                 biased;
                 msg = self.reader.read(read) => {
-                    let msg = msg?;
+                    let mut msg = match msg {
+                        Ok(m) => m,
+                        Err(ctrl_err) => {
+                            if let Some(read_err) = self.deferred_read_err.take() {
+                                return Err(read_err.context(format!(
+                                    "upstream read failed before verifier control error: {ctrl_err:#}"
+                                )));
+                            }
+                            return Err(ctrl_err);
+                        }
+                    };
                     let terminal = match &msg {
                         ServerMsg::WindowCredit {conn_id,turn_id,consumed_through,consumed_wire_bytes} if (*conn_id,*turn_id)==(self.conn_id,self.turn_id) => {
                             if self.consume(*consumed_through, true, pooled)? != *consumed_wire_bytes { bail!("incorrect wire byte credit"); }
@@ -424,8 +459,11 @@ impl RelayWindow {
                             if *upstream_closed && self.eof && *consumed_through <= self.consumed {
                                 bail!("unauthenticated close_notify claim on bare TCP EOF");
                             }
+                            if !*is_complete && !*upstream_closed && plaintext.is_empty() {
+                                bail!("unexpected empty non-terminal ResponseChunk without plaintext");
+                            }
                             if self.consumed.checked_add(1) != Some(*first_ordinal) { bail!("incorrect response chunk ordinal range"); }
-                            self.consume(*consumed_through, !plaintext.is_empty() || *upstream_closed, pooled)?;
+                            self.consume(*consumed_through, !plaintext.is_empty() || *upstream_closed || !*is_complete, pooled)?;
                             if !plaintext.is_empty() || *is_complete || *upstream_closed {
                                 pooled.push_server_audit_batch(ServerAuditBatch { records: std::mem::take(&mut self.audit_records),
                                     expected_app_data_sha384: sha384_bytes(plaintext), claimed_close_notify: *upstream_closed && (!ws || plaintext.is_empty()) });
@@ -433,9 +471,16 @@ impl RelayWindow {
                             }
                             *is_complete
                         }
-                        ServerMsg::WsTurnPing {conn_id,turn_id,ping_id,at_ordinal,..} if ws && (*conn_id,*turn_id)==(self.conn_id,self.turn_id)
-                            && *at_ordinal > self.consumed && *at_ordinal <= self.sent && self.ping_id.checked_add(1)==Some(*ping_id) => {
+                        ServerMsg::WsTurnPing {conn_id,turn_id,ping_id,at_ordinal,..}
+                            if ws
+                                && (*conn_id,*turn_id)==(self.conn_id,self.turn_id)
+                                && *at_ordinal >= self.consumed
+                                && *at_ordinal > self.last_ping_ordinal
+                                && *at_ordinal <= self.last_on_wire()
+                                && self.ping_id.checked_add(1)==Some(*ping_id) =>
+                        {
                             self.ping_id = *ping_id;
+                            self.last_ping_ordinal = *at_ordinal;
                             if pending { timeout(UPSTREAM_RECORD_TIMEOUT, self.writer.flush(write)).await.context("control frame flush timed out")??; }
                             false
                         }
@@ -452,14 +497,19 @@ impl RelayWindow {
                         while let Some((_,record)) = self.in_flight.pop_back() {
                             pooled.unconsumed_server_records.push_front(record);
                         }
+                        if let ServerMsg::Error { ref mut message, .. } = msg
+                            && let Some(read_err) = self.deferred_read_err.take()
+                        {
+                            *message = format!("{message} (upstream read error: {read_err:#})");
+                        }
                     }
                     return Ok(msg);
                 }
                 _ = tokio::time::sleep(UPSTREAM_RECORD_TIMEOUT) => bail!("turn streaming timeout"),
                 result = self.writer.flush(write), if pending => result?,
                 record = pooled.next_server_record(), if can_read => {
-                    match record? {
-                        Some(record) => {
+                    match record {
+                        Ok(Some(record)) => {
                             let size = 5 + record.payload.len();
                             if !self.in_flight.is_empty() && self.bytes + size > max_bytes {
                                 pooled.unconsumed_server_records.push_front(record);
@@ -471,13 +521,152 @@ impl RelayWindow {
                             self.in_flight.push_back((self.sent,record));
                             pooled.observe_server_record();
                         }
-                        None => {
+                        Ok(None) => {
                             self.eof = true;
+                            self.writer.queue(&ClientMsg::ServerEof {conn_id:self.conn_id,turn_id:self.turn_id,after_ordinal:self.sent})?;
+                        }
+                        Err(e) => {
+                            // [R13-Pr-M1] Order speculative upstream read errors BEHIND all
+                            // outstanding records: stop reading, signal EOF after already-sent
+                            // records, and allow an already-complete response to finish cleanly
+                            // (retiring the broken upstream connection afterward).
+                            self.eof = true;
+                            self.deferred_read_err = Some(e);
                             self.writer.queue(&ClientMsg::ServerEof {conn_id:self.conn_id,turn_id:self.turn_id,after_ordinal:self.sent})?;
                         }
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    #[tokio::test]
+    async fn r14_window_speculative_clean_eof_and_post_release_ws_turn_ping() -> Result<()> {
+        let options = VerifierConfig::production(false).link_options()?;
+        let rec = RawRecord {
+            typ: CONTENT_APPLICATION_DATA,
+            version: [3, 3],
+            payload: vec![0xab; 32],
+        };
+
+        // 1. [R14-Pr-M8] Speculative clean TCP EOF after a single record MUST set
+        //    `saw_upstream_eof() == true` while leaving `has_deferred_read_error() == false`.
+        let wire_one = rec.to_wire();
+        let mut pooled_eof = crate::protocol::tests::test_stream_upstream(41, wire_one.as_slice());
+        let (a1, b1) = tokio::io::duplex(4096);
+        let mut client1 = a1.compat();
+        let mut server1 = b1.compat();
+        let mut rw1 = RelayWindow::new(41, 1, 0, options);
+        let v1 = async {
+            let ClientMsg::ServerRecord { record_ordinal: 1, .. } =
+                recv_ctrl::<_, ClientMsg>(&mut server1).await?
+            else {
+                bail!("expected ServerRecord(1)");
+            };
+            let ClientMsg::ServerEof { after_ordinal: 1, .. } =
+                recv_ctrl::<_, ClientMsg>(&mut server1).await?
+            else {
+                bail!("expected ServerEof(1)");
+            };
+            send_ctrl(
+                &mut server1,
+                &ServerMsg::ResponseChunk {
+                    conn_id: 41,
+                    turn_id: 1,
+                    first_ordinal: 1,
+                    consumed_through: 1,
+                    plaintext: b"ok".to_vec(),
+                    is_complete: true,
+                    upstream_closed: false,
+                },
+            )
+            .await?;
+            let ClientMsg::EndTurnStream { last_sent_ordinal: 1, .. } =
+                recv_ctrl::<_, ClientMsg>(&mut server1).await?
+            else {
+                bail!("expected EndTurnStream(1)");
+            };
+            Ok::<(), anyhow::Error>(())
+        };
+        let r1 = async {
+            let msg = rw1.next(&mut client1, &mut pooled_eof, true).await?;
+            assert!(matches!(msg, ServerMsg::ResponseChunk { is_complete: true, .. }));
+            assert!(
+                rw1.saw_upstream_eof(),
+                "R14-Pr-M8: speculative clean TCP EOF MUST be exposed via saw_upstream_eof()"
+            );
+            assert!(!rw1.has_deferred_read_error());
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::try_join!(r1, v1)?;
+
+        // 2. [R14-Pr-M7] `WsTurnPing` arriving immediately AFTER `ResponseChunk` consumed
+        //    `at_ordinal == self.consumed` MUST be accepted once, while a duplicate for the same
+        //    ordinal or an older ordinal `< self.consumed` MUST still be rejected!
+        let wire_two = rec.to_wire().repeat(2);
+        let mut pooled_ping = crate::protocol::tests::test_stream_upstream(42, wire_two.as_slice());
+        let (a2, b2) = tokio::io::duplex(4096);
+        let mut client2 = a2.compat();
+        let mut server2 = b2.compat();
+        let mut rw2 = RelayWindow::new(42, 1, 0, options);
+        let v2 = async {
+            let _ = recv_ctrl::<_, ClientMsg>(&mut server2).await?;
+            send_ctrl(
+                &mut server2,
+                &ServerMsg::ResponseChunk {
+                    conn_id: 42,
+                    turn_id: 1,
+                    first_ordinal: 1,
+                    consumed_through: 1,
+                    plaintext: b"ping-bytes".to_vec(),
+                    is_complete: false,
+                    upstream_closed: false,
+                },
+            )
+            .await?;
+            send_ctrl(
+                &mut server2,
+                &ServerMsg::WsTurnPing {
+                    conn_id: 42,
+                    turn_id: 1,
+                    ping_id: 1,
+                    at_ordinal: 1,
+                    payload: b"p1".to_vec(),
+                },
+            )
+            .await?;
+            // Duplicate ping for ordinal 1 MUST be rejected!
+            send_ctrl(
+                &mut server2,
+                &ServerMsg::WsTurnPing {
+                    conn_id: 42,
+                    turn_id: 1,
+                    ping_id: 2,
+                    at_ordinal: 1,
+                    payload: b"p2".to_vec(),
+                },
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
+        };
+        let r2 = async {
+            let chunk = rw2.next(&mut client2, &mut pooled_ping, true).await?;
+            assert!(matches!(chunk, ServerMsg::ResponseChunk { consumed_through: 1, .. }));
+            let ping = rw2.next(&mut client2, &mut pooled_ping, true).await?;
+            assert!(matches!(ping, ServerMsg::WsTurnPing { ping_id: 1, at_ordinal: 1, .. }));
+            assert!(
+                rw2.next(&mut client2, &mut pooled_ping, true).await.is_err(),
+                "R14-Pr-M7: duplicate WsTurnPing ordinal MUST still be rejected"
+            );
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::try_join!(r2, v2)?;
+        Ok(())
     }
 }

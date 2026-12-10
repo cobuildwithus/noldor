@@ -3,7 +3,7 @@
 //! incremental live-streaming HTTP/1.1 response tracker, receipt summaries, and leak scanning.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     io::{self, Read as _},
     net::Ipv6Addr,
@@ -63,11 +63,15 @@ const MAX_SECRET_CANDIDATES: usize = 256;
 /// Maximum total raw candidate bytes accumulated per secret header value (64 KiB).
 const MAX_SECRET_CANDIDATE_TOTAL_BYTES: usize = 64 * 1024;
 
-/// Maximum total encoded needle bytes (raw + hex + base64 + URL + JSON) per secret (256 KiB).
-const MAX_ENCODED_CANDIDATE_BYTES: usize = 256 * 1024;
+/// Maximum total encoded needle bytes (raw + hex + base64 + URL + JSON) per secret header (1 MiB).
+const MAX_ENCODED_CANDIDATE_BYTES: usize = 1024 * 1024;
+/// Maximum distinct deduplicated raw candidate slices retained across all secrets in one scan.
 const MAX_UNIQUE_CANDIDATES: usize = 1024;
+/// Maximum aggregate raw bytes across all distinct deduplicated candidates in one scan (256 KiB).
 const MAX_TOTAL_RAW_BYTES: usize = 256 * 1024;
+/// Maximum aggregate encoded needle bytes (and Aho-Corasick trie nodes) across all secrets (2 MiB).
 const MAX_TOTAL_ENCODED_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum source headers, candidate-to-source associations, and Aho-Corasick output tags per scan.
 const MAX_SCANNER_TAGS: usize = 128 * 1024;
 
 /// Maximum zstd decoder window log (`2^25 = 32 MiB`) to prevent window-memory OOM bombs.
@@ -369,22 +373,55 @@ fn secret_value_dedup_digest(val: &[u8]) -> [u8; 32] {
     Sha256::digest(val).into()
 }
 
+fn push_response_secret_entries<F>(
+    header_name: &str,
+    raw_val: &[u8],
+    mut emit: F,
+) -> Result<()>
+where
+    F: FnMut(&str, &[u8]) -> Result<()>,
+{
+    let norm = header_name.to_ascii_lowercase().replace('_', "-");
+    if is_credential_response_header_name(&norm) {
+        let trimmed = trim_ascii_ows_bytes(raw_val);
+        if !trimmed.is_empty() {
+            emit(&norm, trimmed)?;
+        }
+    } else if norm == "location" {
+        // [R14-HTTP-H2 / R14-HTTP-M6 / R15-HTTP-M3] Extract recognized OAuth/API credential
+        // parameters from redirect `Location` URL query strings and fragments (preserving exact
+        // lossless raw octets AND each parameter's exact `cred.param_kind` in both the emitted
+        // entry and its deduplication key) so redirect-delivered codes/tokens enter credential
+        // history with their true OAuth type BEFORE forwarding.
+        let trimmed = trim_ascii_ows_bytes(raw_val);
+        for cred in extract_typed_oauth_credentials_from_location_bytes(trimmed) {
+            if !cred.bytes.is_empty() {
+                emit(cred.param_kind, cred.bytes.as_slice())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Extracts typed `(normalized_header_name, trimmed_raw_value_bytes)` pairs for auth/identity
 /// response headers directly from raw HTTP header value bytes (BEFORE any lossy UTF-8 string
 /// conversion), preserving exact wire bytes including RFC 9110 `obs-text` (`0x80..=0xFF`).
+///
+/// Also extracts recognized OAuth/API credential parameters from redirect `Location` query
+/// strings and fragments under their exact normalized `param_kind` (e.g. `"oauth-access-token"`,
+/// `"oauth-id-token"`, `"oauth-code"`) (`[R14-HTTP-H2 / R15-HTTP-M3]`).
 pub fn extract_secret_response_headers_raw<'a>(
     headers: impl IntoIterator<Item = (&'a str, &'a [u8])>,
 ) -> Vec<(String, Vec<u8>)> {
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
     let mut seen: HashSet<[u8; 32]> = HashSet::new();
     for (k, raw_v) in headers {
-        let norm = k.to_ascii_lowercase().replace('_', "-");
-        if is_credential_response_header_name(&norm) {
-            let trimmed = trim_ascii_ows_bytes(raw_v);
-            if !trimmed.is_empty() && seen.insert(secret_header_dedup_digest(&norm, trimmed)) {
-                out.push((norm, trimmed.to_vec()));
+        let _ = push_response_secret_entries(k, raw_v, |label, val_bytes| {
+            if seen.insert(secret_header_dedup_digest(label, val_bytes)) {
+                out.push((label.to_string(), val_bytes.to_vec()));
             }
-        }
+            Ok(())
+        });
     }
     out
 }
@@ -1051,23 +1088,34 @@ fn is_jose_protected_header_b64url(candidate: &[u8]) -> bool {
             let json_bytes = raw_decoded
                 .strip_prefix(&[0xef, 0xbb, 0xbf])
                 .unwrap_or(raw_decoded);
-            match serde_json::from_slice::<Value>(json_bytes) {
+            match crate::policy::parse_json_value_no_duplicate_keys(json_bytes) {
                 Ok(Value::Object(map)) => RECOGNIZED_JOSE_HEADER_KEYS
                     .iter()
                     .any(|key| map.contains_key(*key)),
                 Ok(_) => false,
-                Err(err) => {
-                    // [R11-HTTP-M4] Fail closed when a decoded JSON object exhausts `serde_json`'s
-                    // recursion/nesting limit within the 2 KiB decode budget rather than
-                    // classifying an uninspected deeply-nested JOSE header as non-sensitive.
-                    let starts_with_object = json_bytes
-                        .iter()
-                        .copied()
-                        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-                        == Some(b'{');
-                    starts_with_object
-                        && err.is_syntax()
-                        && err.to_string().contains("recursion limit")
+                Err(_) => {
+                    // [R11-HTTP-M4 / R14-HTTP-M5] Fail closed whenever a decoded object-shaped
+                    // (`{...}`) JOSE protected-header candidate fails duplicate-key-rejecting JSON
+                    // parsing for ANY reason (including recursion limits, out-of-range JSON
+                    // numbers, duplicate keys, node-budget exhaustion, or object syntax errors),
+                    // matching `extract_jwt_claim_needles` without false-positiving on truncated
+                    // non-object prefixes such as `eyJhbG` (`{"al`).
+                    let mut trimmed = json_bytes;
+                    while let Some((&b, tail)) = trimmed.split_first() {
+                        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                            trimmed = tail;
+                        } else {
+                            break;
+                        }
+                    }
+                    while let Some((&b, init)) = trimmed.split_last() {
+                        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                            trimmed = init;
+                        } else {
+                            break;
+                        }
+                    }
+                    trimmed.len() >= 2 && trimmed[0] == b'{' && trimmed[trimmed.len() - 1] == b'}'
                 }
             }
         }
@@ -1304,6 +1352,225 @@ pub(crate) fn check_no_sensitive_query_params(target: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Typed credential parameter extracted from an HTTP request target query string or redirect
+/// `Location` URL query/fragment, preserving BOTH the exact normalized parameter kind and
+/// lossless percent-decoded raw octets (`[R14-HTTP-H2 / R14-HTTP-M6]`).
+///
+/// Implements redacted [`fmt::Debug`] (never prints `bytes`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExtractedQueryCredential {
+    pub param_kind: &'static str,
+    pub bytes: Zeroizing<Vec<u8>>,
+    pub raw_utf8_invalid: bool,
+}
+
+impl fmt::Debug for ExtractedQueryCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtractedQueryCredential")
+            .field("param_kind", &self.param_kind)
+            .field("bytes", &format_args!("<REDACTED {} B>", self.bytes.len()))
+            .field("raw_utf8_invalid", &self.raw_utf8_invalid)
+            .finish()
+    }
+}
+
+fn form_urlencoded_decode_lenient(hay: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(hay.len()));
+    let mut i = 0usize;
+    while i < hay.len() {
+        if hay[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if hay[i] == b'%'
+            && i + 2 < hay.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(hay[i + 1]), hex_nibble(hay[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(hay[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn classify_oauth_query_param_kind(raw_key: &[u8]) -> Option<&'static str> {
+    let decoded_key_buf = form_urlencoded_decode_lenient(raw_key);
+    let key_norm = String::from_utf8_lossy(&decoded_key_buf)
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    match key_norm.as_str() {
+        "access_token" => Some("oauth-access-token"),
+        "id_token" => Some("oauth-id-token"),
+        "refresh_token" => Some("oauth-refresh-token"),
+        "api_key" | "key" => Some("oauth-api-key"),
+        "client_secret" => Some("oauth-client-secret"),
+        "code" => Some("oauth-code"),
+        "code_verifier" => Some("oauth-code-verifier"),
+        "token" => Some("oauth-generic-token"),
+        _ => None,
+    }
+}
+
+fn push_unique_query_credential(
+    param_kind: &'static str,
+    bytes: Zeroizing<Vec<u8>>,
+    out: &mut Vec<ExtractedQueryCredential>,
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    if out.iter().any(|existing| {
+        existing.param_kind == param_kind && existing.bytes.as_slice() == bytes.as_slice()
+    }) {
+        return;
+    }
+    let raw_utf8_invalid = std::str::from_utf8(&bytes).is_err();
+    out.push(ExtractedQueryCredential {
+        param_kind,
+        bytes,
+        raw_utf8_invalid,
+    });
+}
+
+fn push_decoded_query_credential(
+    param_kind: &'static str,
+    raw_val: &[u8],
+    out: &mut Vec<ExtractedQueryCredential>,
+) {
+    if raw_val.is_empty() {
+        return;
+    }
+    // [R15-HTTP-M4] Capture the standard WHATWG `application/x-www-form-urlencoded` interpretation
+    // byte-for-byte (`+` decoded as ASCII space `0x20`, `%XX` decoded losslessly so `%2B` yields
+    // literal `+`).
+    let form_bytes = form_urlencoded_decode_lenient(raw_val);
+    push_unique_query_credential(param_kind, form_bytes, out);
+    // Defensively capture the literal-`+` RFC 3986 percent-decoded interpretation additionally
+    // whenever `raw_val` contains a literal `+` so neither form-decoding nor non-form consumers
+    // can diverge from credential history.
+    if raw_val.contains(&b'+') {
+        let literal_plus_bytes = match percent_decode_lenient(raw_val) {
+            Some(buf) => buf,
+            None => Zeroizing::new(raw_val.to_vec()),
+        };
+        push_unique_query_credential(param_kind, literal_plus_bytes, out);
+    }
+}
+
+fn extract_typed_oauth_credential_pair(
+    pair: &[u8],
+    allow_nested_query: bool,
+    out: &mut Vec<ExtractedQueryCredential>,
+) {
+    if pair.is_empty() {
+        return;
+    }
+    let Some(eq_pos) = pair.iter().position(|&b| b == b'=') else {
+        return;
+    };
+    let raw_key = &pair[..eq_pos];
+    let raw_val = &pair[eq_pos + 1..];
+    if raw_val.is_empty() {
+        return;
+    }
+    if let Some(param_kind) = classify_oauth_query_param_kind(raw_key) {
+        push_decoded_query_credential(param_kind, raw_val, out);
+    } else if allow_nested_query {
+        // Support SPA hash-router redirects such as `#/callback?code=...&access_token=...`
+        // and `#next=/callback?code=...`.
+        if let Some(qpos) = raw_key.iter().rposition(|&b| b == b'?') {
+            if let Some(param_kind) = classify_oauth_query_param_kind(&raw_key[qpos + 1..]) {
+                push_decoded_query_credential(param_kind, raw_val, out);
+            }
+        } else if let Some(qpos) = raw_val.iter().position(|&b| b == b'?') {
+            extract_typed_oauth_credentials_from_param_bytes(&raw_val[qpos + 1..], false, out);
+        }
+    }
+}
+
+fn extract_typed_oauth_credentials_from_param_bytes(
+    params: &[u8],
+    allow_nested_query: bool,
+    out: &mut Vec<ExtractedQueryCredential>,
+) {
+    // [R15-HTTP-M4] Split strictly on `&` per WHATWG `application/x-www-form-urlencoded` so raw
+    // `;` characters are preserved as value data; if a `&`-delimited pair also contains `;`,
+    // additionally capture the legacy `;`-separated interpretation without losing the standard
+    // form value.
+    for pair in params.split(|&b| b == b'&') {
+        if pair.is_empty() {
+            continue;
+        }
+        extract_typed_oauth_credential_pair(pair, allow_nested_query, out);
+        if pair.contains(&b';') {
+            for legacy_pair in pair.split(|&b| b == b';') {
+                extract_typed_oauth_credential_pair(legacy_pair, allow_nested_query, out);
+            }
+        }
+    }
+}
+
+/// Extracts all recognized OAuth / API credential query parameters from an HTTP request target
+/// (e.g. `/oauth2/v1/tokeninfo?access_token=...`), preserving BOTH the exact normalized
+/// parameter kind (`"oauth-access-token"`, `"oauth-id-token"`, `"oauth-refresh-token"`,
+/// `"oauth-api-key"`, `"oauth-client-secret"`, `"oauth-code"`, `"oauth-code-verifier"`,
+/// `"oauth-generic-token"`) AND lossless percent-decoded raw octets in [`Zeroizing<Vec<u8>>`]
+/// (`[R13-HTTP-M3 / R14-HTTP-M6]`).
+pub fn extract_typed_oauth_query_credentials_from_target(
+    target: &str,
+) -> Vec<ExtractedQueryCredential> {
+    let without_frag = target.split_once('#').map_or(target, |(t, _)| t);
+    let Some((_, query)) = without_frag.split_once('?') else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    extract_typed_oauth_credentials_from_param_bytes(query.as_bytes(), false, &mut out);
+    out
+}
+
+/// Extracts all recognized OAuth / API credential parameters from a raw `Location` redirect
+/// header value across BOTH its URL query string (`?...`) AND its fragment (`#...`, including
+/// hash-router queries like `#/callback?code=...`), preserving exact lossless percent-decoded
+/// raw octets (`[R14-HTTP-H2 / R14-HTTP-M6]`).
+pub fn extract_typed_oauth_credentials_from_location_bytes(
+    location_raw: &[u8],
+) -> Vec<ExtractedQueryCredential> {
+    let (before_frag, frag_opt) = match location_raw.iter().position(|&b| b == b'#') {
+        Some(pos) => (&location_raw[..pos], Some(&location_raw[pos + 1..])),
+        None => (location_raw, None),
+    };
+    let mut out = Vec::new();
+    if let Some(qpos) = before_frag.iter().position(|&b| b == b'?') {
+        extract_typed_oauth_credentials_from_param_bytes(&before_frag[qpos + 1..], false, &mut out);
+    }
+    if let Some(frag) = frag_opt {
+        extract_typed_oauth_credentials_from_param_bytes(frag, true, &mut out);
+    }
+    out
+}
+
+/// Compatibility wrapper returning lossy UTF-8 strings for recognized OAuth / API credential
+/// query parameters extracted by [`extract_typed_oauth_query_credentials_from_target`].
+/// Prefer [`extract_typed_oauth_query_credentials_from_target`] for lossless byte preservation
+/// and per-parameter credential typing (`[R13-HTTP-M3 / R14-HTTP-M6]`).
+pub fn extract_oauth_query_credential_values_from_target(target: &str) -> Vec<Zeroizing<String>> {
+    extract_typed_oauth_query_credentials_from_target(target)
+        .into_iter()
+        .map(|mut cred| {
+            let bytes = std::mem::take(&mut *cred.bytes);
+            match String::from_utf8(bytes) {
+                Ok(s) => Zeroizing::new(s),
+                Err(err) => {
+                    let raw_bytes = Zeroizing::new(err.into_bytes());
+                    Zeroizing::new(String::from_utf8_lossy(&raw_bytes).into_owned())
+                }
+            }
+        })
+        .collect()
 }
 
 fn validate_port_str(p: &str) -> Result<u16> {
@@ -2323,35 +2590,66 @@ async fn read_with_idle_timeout<R: AsyncRead + Unpin>(
     }
 }
 
-async fn read_http_head_with_timeout<R: AsyncRead + Unpin>(
+/// Reads ONLY an HTTP/1.1 request head (up to `\r\n\r\n`, bounded to `MAX_HEADER_BYTES` with
+/// zero over-read into any request body) into caller-owned `raw_head`.
+///
+/// Leaving partial bytes in `raw_head` on timeout, EOF, I/O error, oversized head, or async
+/// cancellation allows callers (such as `AgyLoopbackProxy` and local relay listeners) to detect
+/// partial unread heads and fail closed (`[R13-HTTP-H1]`).
+///
+/// Returns:
+/// - `Ok(true)` once the complete `\r\n\r\n`-terminated head has been read into `raw_head`.
+/// - `Ok(false)` on clean transport EOF before any byte of the request arrived.
+/// - `Err(_)` on idle timeout, transport I/O error, premature EOF mid-head, or oversized head.
+pub async fn read_http_head_into_with_timeout<R: AsyncRead + Unpin>(
     r: &mut R,
+    raw_head: &mut Zeroizing<Vec<u8>>,
     idle_timeout: Option<Duration>,
-) -> std::result::Result<Option<Zeroizing<Vec<u8>>>, HttpRequestReadError> {
+) -> std::result::Result<bool, HttpRequestReadError> {
+    raw_head.zeroize();
+    raw_head.clear();
     // [R11-HTTP-L9] Pre-reserve the full `MAX_HEADER_BYTES` (16 KiB) budget upfront so
     // credential-bearing request headers never reallocate and release an unwiped buffer before
     // `Zeroizing` drops.
-    let mut raw_head = Zeroizing::new(Vec::with_capacity(MAX_HEADER_BYTES));
+    if raw_head.capacity() < MAX_HEADER_BYTES {
+        raw_head.reserve(MAX_HEADER_BYTES);
+    }
     let mut byte = [0u8; 1];
 
     loop {
         let n = read_with_idle_timeout(r, &mut byte, idle_timeout).await?;
         if n == 0 {
             if raw_head.is_empty() {
-                return Ok(None);
+                return Ok(false);
             }
             return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
                 "EOF before HTTP header terminator"
             )));
         }
+        raw_head.push(byte[0]);
+        if raw_head.len() >= 4 && &raw_head[raw_head.len() - 4..] == b"\r\n\r\n" {
+            return Ok(true);
+        }
+        // [R12-HTTP-L5] Once the cap is reached without a complete `\r\n\r\n` terminator, a valid
+        // head can no longer fit; reject immediately instead of issuing another read that could
+        // wait for the idle timeout or consume an extra byte.
         if raw_head.len() >= MAX_HEADER_BYTES {
             return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
                 "HTTP request headers exceed {MAX_HEADER_BYTES} bytes"
             )));
         }
-        raw_head.push(byte[0]);
-        if raw_head.len() >= 4 && &raw_head[raw_head.len() - 4..] == b"\r\n\r\n" {
-            return Ok(Some(raw_head));
-        }
+    }
+}
+
+async fn read_http_head_with_timeout<R: AsyncRead + Unpin>(
+    r: &mut R,
+    idle_timeout: Option<Duration>,
+) -> std::result::Result<Option<Zeroizing<Vec<u8>>>, HttpRequestReadError> {
+    let mut raw_head = Zeroizing::new(Vec::with_capacity(MAX_HEADER_BYTES));
+    if read_http_head_into_with_timeout(r, &mut raw_head, idle_timeout).await? {
+        Ok(Some(raw_head))
+    } else {
+        Ok(None)
     }
 }
 
@@ -2363,19 +2661,11 @@ pub(crate) struct ReadHttpRequestHead {
     pub content_length: Option<usize>,
 }
 
-/// Reads and strictly validates ONLY an HTTP/1.1 request head (`<= 16 KiB`) without acknowledging
-/// `Expect: 100-continue` or consuming any request body bytes.
-///
-/// Used by strictly bodyless routes (such as the inspected OAuth endpoint) so disallowed methods,
-/// paths, hosts, upgrades, or non-empty body framing can be rejected from the head before any
-/// upload body is acknowledged or buffered.
-pub(crate) async fn read_http_request_head_only<R: AsyncRead + Unpin>(
-    r: &mut R,
-    idle_read_timeout: Option<Duration>,
-) -> std::result::Result<Option<ReadHttpRequestHead>, HttpRequestReadError> {
-    let Some(raw_head) = read_http_head_with_timeout(r, idle_read_timeout).await? else {
-        return Ok(None);
-    };
+/// Strictly validates an already-read raw HTTP/1.1 request head (`<= 16 KiB`) without
+/// acknowledging `Expect: 100-continue` or reading any request body bytes (`[R13-HTTP-H1]`).
+pub(crate) fn parse_http_request_head_only(
+    raw_head: Zeroizing<Vec<u8>>,
+) -> std::result::Result<ReadHttpRequestHead, HttpRequestReadError> {
     let (is_chunked, content_length, expect) = {
         let parsed =
             parse_strict_http_request_head(&raw_head).map_err(HttpRequestReadError::Malformed)?;
@@ -2384,31 +2674,59 @@ pub(crate) async fn read_http_request_head_only<R: AsyncRead + Unpin>(
     if matches!(expect, Some(ExpectHeader::Unsupported)) {
         return Err(HttpRequestReadError::ExpectationFailed);
     }
-    Ok(Some(ReadHttpRequestHead {
+    Ok(ReadHttpRequestHead {
         raw_head,
         is_chunked,
         content_length,
-    }))
+    })
 }
 
-/// Reads one complete HTTP/1.1 request `(raw_head, body)` from a bidirectional local stream,
-/// handling `Expect: 100-continue` immediately after validating headers (before reading the body)
-/// and enforcing `idle_read_timeout` per individual read operation so active large uploads never
-/// time out while stalled clients close promptly.
+/// Formats one or more validated chunked request trailer header lines (`name: value` or
+/// `name: value\r\n...`) as a canonical HTTP/1.1 request-head-shaped block
+/// (`POST / HTTP/1.1\r\n<trailers>\r\n`, ending in `\r\n\r\n`) inside a zeroizing buffer suitable
+/// for passing directly to request-head credential recorders (`[R14-HTTP-H1]`).
+pub fn format_request_trailer_head(raw_trailer_lines: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    if raw_trailer_lines.is_empty() {
+        return None;
+    }
+    const PREFIX: &[u8] = b"POST / HTTP/1.1\r\n";
+    let needs_crlf = !raw_trailer_lines.ends_with(b"\r\n");
+    let extra = if needs_crlf { 4 } else { 2 };
+    let mut head = Zeroizing::new(Vec::with_capacity(
+        PREFIX.len() + raw_trailer_lines.len() + extra,
+    ));
+    head.extend_from_slice(PREFIX);
+    head.extend_from_slice(raw_trailer_lines);
+    if needs_crlf {
+        head.extend_from_slice(b"\r\n");
+    }
+    head.extend_from_slice(b"\r\n");
+    Some(head)
+}
+
+/// Validates an already-read raw HTTP/1.1 request head, handles `Expect: 100-continue` (or rejects
+/// unsupported `Expect` values with `HttpRequestReadError::ExpectationFailed`), reads the exact
+/// chunked or `Content-Length` body from `stream`, and invokes `on_trailer` for every chunked
+/// request trailer line IMMEDIATELY as it is parsed (`[R14-HTTP-H1]`).
 ///
-/// - If `Expect` is `100-continue` (case-insensitive), writes `HTTP/1.1 100 Continue\r\n\r\n`
-///   and flushes before reading the body.
-/// - If `Expect` has any other non-empty value, returns `Err(HttpRequestReadError::ExpectationFailed)`
-///   before reading any body bytes so the caller can reply `HTTP/1.1 417 Expectation Failed`.
-pub async fn read_http_request_with_expect<S: AsyncRead + AsyncWrite + Unpin>(
+/// - Each validated trailer line is passed to `on_trailer` as a canonical HTTP/1.1 request-head
+///   block (`POST / HTTP/1.1\r\n<trailer_line>\r\n\r\n`) backed by a zeroizing buffer.
+/// - If `on_trailer` returns `Err(_)`, reading aborts immediately.
+/// - If reading or validating the chunked trailer section fails (truncation, timeout, I/O error,
+///   malformed trailer syntax, or trailer line/byte/wire cap overflow) before the terminating
+///   empty `\r\n`, `on_trailer` is notified with an empty slice (`&[]`) before returning the
+///   error so fail-closed credential recorders latch incomplete capture immediately.
+pub async fn read_http_request_body_after_head_with_trailer_hook<S, F>(
     stream: &mut S,
+    mut raw_head: Zeroizing<Vec<u8>>,
     idle_read_timeout: Option<Duration>,
     interim_write_timeout: Option<Duration>,
-) -> std::result::Result<Option<(Vec<u8>, Vec<u8>)>, HttpRequestReadError> {
-    let Some(mut raw_head) = read_http_head_with_timeout(stream, idle_read_timeout).await? else {
-        return Ok(None);
-    };
-
+    on_trailer: F,
+) -> std::result::Result<(Vec<u8>, Vec<u8>), HttpRequestReadError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut(&[u8]) -> Result<()>,
+{
     let (is_chunked, content_length, expect) = {
         let parsed =
             parse_strict_http_request_head(&raw_head).map_err(HttpRequestReadError::Malformed)?;
@@ -2448,8 +2766,13 @@ pub async fn read_http_request_with_expect<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     if is_chunked {
-        let body = read_chunked_body_exact_with_timeout(stream, idle_read_timeout).await?;
-        return Ok(Some((std::mem::take(&mut *raw_head), body)));
+        let body = read_chunked_body_exact_with_timeout_and_trailer_hook(
+            stream,
+            idle_read_timeout,
+            on_trailer,
+        )
+        .await?;
+        return Ok((std::mem::take(&mut *raw_head), body));
     }
 
     let cl = content_length.unwrap_or(0);
@@ -2459,7 +2782,102 @@ pub async fn read_http_request_with_expect<S: AsyncRead + AsyncWrite + Unpin>(
         read_exact_incremental_with_timeout(stream, &mut body, cl, idle_read_timeout, &mut scratch)
             .await?;
     }
-    Ok(Some((std::mem::take(&mut *raw_head), body)))
+    Ok((std::mem::take(&mut *raw_head), body))
+}
+
+/// Validates an already-read raw HTTP/1.1 request head, handles `Expect: 100-continue` (or rejects
+/// unsupported `Expect` values with `HttpRequestReadError::ExpectationFailed`), and reads the
+/// exact chunked or `Content-Length` body from `stream` (`[R13-HTTP-H1]`).
+pub async fn read_http_request_body_after_head<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    raw_head: Zeroizing<Vec<u8>>,
+    idle_read_timeout: Option<Duration>,
+    interim_write_timeout: Option<Duration>,
+) -> std::result::Result<(Vec<u8>, Vec<u8>), HttpRequestReadError> {
+    read_http_request_body_after_head_with_trailer_hook(
+        stream,
+        raw_head,
+        idle_read_timeout,
+        interim_write_timeout,
+        |_| Ok(()),
+    )
+    .await
+}
+
+/// Reads one complete HTTP/1.1 request `(raw_head, body)` from a bidirectional local stream,
+/// invoking `on_head(&raw_head)` IMMEDIATELY upon receiving the `\r\n\r\n` head terminator —
+/// BEFORE `Expect` validation, `100 Continue`, or reading any request body bytes — and invoking
+/// `on_trailer` for every chunked request trailer line as it is parsed (`[R13-HTTP-H1 / R14-HTTP-H1]`).
+pub async fn read_http_request_with_expect_and_hooks<S, FH, FT>(
+    stream: &mut S,
+    idle_read_timeout: Option<Duration>,
+    interim_write_timeout: Option<Duration>,
+    on_head: FH,
+    on_trailer: FT,
+) -> std::result::Result<Option<(Vec<u8>, Vec<u8>)>, HttpRequestReadError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    FH: FnOnce(&[u8]) -> Result<()>,
+    FT: FnMut(&[u8]) -> Result<()>,
+{
+    let Some(raw_head) = read_http_head_with_timeout(stream, idle_read_timeout).await? else {
+        return Ok(None);
+    };
+    on_head(&raw_head).map_err(HttpRequestReadError::Malformed)?;
+    read_http_request_body_after_head_with_trailer_hook(
+        stream,
+        raw_head,
+        idle_read_timeout,
+        interim_write_timeout,
+        on_trailer,
+    )
+    .await
+    .map(Some)
+}
+
+/// Reads one complete HTTP/1.1 request `(raw_head, body)` from a bidirectional local stream,
+/// invoking `on_head(&raw_head)` IMMEDIATELY upon receiving the `\r\n\r\n` head terminator —
+/// BEFORE `Expect` validation, `100 Continue`, or reading any request body bytes (`[R13-HTTP-H1]`).
+pub async fn read_http_request_with_expect_and_head_hook<S, F>(
+    stream: &mut S,
+    idle_read_timeout: Option<Duration>,
+    interim_write_timeout: Option<Duration>,
+    on_head: F,
+) -> std::result::Result<Option<(Vec<u8>, Vec<u8>)>, HttpRequestReadError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(&[u8]) -> Result<()>,
+{
+    read_http_request_with_expect_and_hooks(
+        stream,
+        idle_read_timeout,
+        interim_write_timeout,
+        on_head,
+        |_| Ok(()),
+    )
+    .await
+}
+
+/// Reads one complete HTTP/1.1 request `(raw_head, body)` from a bidirectional local stream,
+/// handling `Expect: 100-continue` immediately after validating headers (before reading the body)
+/// and enforcing `idle_read_timeout` per individual read operation so active large uploads never
+/// time out while stalled clients close promptly.
+///
+/// - If `Expect` is `100-continue` (case-insensitive), writes `HTTP/1.1 100 Continue\r\n\r\n`
+///   and flushes before reading the body.
+/// - If `Expect` has any other non-empty value, returns `Err(HttpRequestReadError::ExpectationFailed)`
+///   before reading any body bytes so the caller can reply `HTTP/1.1 417 Expectation Failed`.
+pub async fn read_http_request_with_expect<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    idle_read_timeout: Option<Duration>,
+    interim_write_timeout: Option<Duration>,
+) -> std::result::Result<Option<(Vec<u8>, Vec<u8>)>, HttpRequestReadError> {
+    let Some(raw_head) = read_http_head_with_timeout(stream, idle_read_timeout).await? else {
+        return Ok(None);
+    };
+    read_http_request_body_after_head(stream, raw_head, idle_read_timeout, interim_write_timeout)
+        .await
+        .map(Some)
 }
 
 /// Reads one complete HTTP/1.1 request `(raw_head, body)` from an async stream.
@@ -2546,12 +2964,14 @@ async fn read_exact_incremental_with_timeout<R: AsyncRead + Unpin>(
     Ok(())
 }
 
-async fn read_crlf_line_with_timeout<R: AsyncRead + Unpin>(
+async fn read_crlf_line_into_with_timeout<R: AsyncRead + Unpin>(
     r: &mut R,
+    line: &mut Zeroizing<Vec<u8>>,
     max_len: usize,
     idle_timeout: Option<Duration>,
-) -> std::result::Result<Vec<u8>, HttpRequestReadError> {
-    let mut line = Vec::with_capacity(64);
+) -> std::result::Result<(), HttpRequestReadError> {
+    line.zeroize();
+    line.zeroize();
     let mut byte = [0u8; 1];
     loop {
         let n = read_with_idle_timeout(r, &mut byte, idle_timeout).await?;
@@ -2564,7 +2984,7 @@ async fn read_crlf_line_with_timeout<R: AsyncRead + Unpin>(
         if line.last() == Some(&b'\r') {
             if b == b'\n' {
                 line.pop();
-                return Ok(line);
+                return Ok(());
             }
             return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
                 "bare CR inside chunked framing line"
@@ -2588,9 +3008,22 @@ async fn read_chunked_body_exact_with_timeout<R: AsyncRead + Unpin>(
     r: &mut R,
     idle_timeout: Option<Duration>,
 ) -> std::result::Result<Vec<u8>, HttpRequestReadError> {
+    read_chunked_body_exact_with_timeout_and_trailer_hook(r, idle_timeout, |_| Ok(())).await
+}
+
+async fn read_chunked_body_exact_with_timeout_and_trailer_hook<R, F>(
+    r: &mut R,
+    idle_timeout: Option<Duration>,
+    mut on_trailer: F,
+) -> std::result::Result<Vec<u8>, HttpRequestReadError>
+where
+    R: AsyncRead + Unpin,
+    F: FnMut(&[u8]) -> Result<()>,
+{
     let mut out = Vec::new();
     let mut wire_bytes = 0usize;
     let mut chunk_count = 0usize;
+    let mut size_line = Zeroizing::new(Vec::with_capacity(64));
     // [R10-HTTP-M10] Allocate a single 64-KiB scratch buffer once per chunked request (lazily on
     // the first non-empty chunk) instead of re-zeroing 64 KiB on every data chunk.
     let mut scratch: Option<Zeroizing<Vec<u8>>> = None;
@@ -2603,7 +3036,7 @@ async fn read_chunked_body_exact_with_timeout<R: AsyncRead + Unpin>(
         }
         let max_line_by_wire = remaining_wire - 2;
         let max_line_len = 8192usize.min(max_line_by_wire);
-        let size_line = read_crlf_line_with_timeout(r, max_line_len, idle_timeout)
+        read_crlf_line_into_with_timeout(r, &mut size_line, max_line_len, idle_timeout)
             .await
             .map_err(|e| match e {
                 HttpRequestReadError::Malformed(inner)
@@ -2632,12 +3065,26 @@ async fn read_chunked_body_exact_with_timeout<R: AsyncRead + Unpin>(
             parse_chunk_size_line(&size_line).map_err(HttpRequestReadError::Malformed)?;
 
         if chunk_size == 0 {
-            // Consume bounded optional trailer header lines until empty `\r\n`.
+            // [R14-HTTP-H1 / R15-HTTP-L7] Consume bounded optional trailer header lines until
+            // empty `\r\n`, recording every validated trailer line immediately via `on_trailer`
+            // (inside a pre-reserved zeroizing buffer sized to the exact bounded trailer line
+            // maximum plus 1 byte for the pending `\r` so `push` can never reallocate and release
+            // an unwiped credential-bearing buffer) and notifying incomplete capture
+            // (`on_trailer(&[])`) on any trailer read/truncation/validation/cap failure.
             let mut trailer_lines = 0usize;
             let mut trailer_bytes = 0usize;
+            let trailer_cap = MAX_TRAILER_BYTES
+                .min(
+                    MAX_CHUNKED_WIRE_BYTES
+                        .saturating_sub(wire_bytes)
+                        .saturating_sub(2),
+                )
+                .saturating_add(1);
+            let mut trailer = Zeroizing::new(Vec::with_capacity(trailer_cap));
             loop {
                 let remaining_wire = MAX_CHUNKED_WIRE_BYTES.saturating_sub(wire_bytes);
                 if remaining_wire < 2 {
+                    let _ = on_trailer(&[]);
                     return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
                         "chunked request wire bytes ({wire_bytes} B) exceed limit ({MAX_CHUNKED_WIRE_BYTES} B)"
                     )));
@@ -2645,9 +3092,12 @@ async fn read_chunked_body_exact_with_timeout<R: AsyncRead + Unpin>(
                 let max_trailer_by_wire = remaining_wire - 2;
                 let max_trailer_by_cap = MAX_TRAILER_BYTES.saturating_sub(trailer_bytes);
                 let remaining_bytes = max_trailer_by_cap.min(max_trailer_by_wire);
-                let trailer = read_crlf_line_with_timeout(r, remaining_bytes, idle_timeout)
-                    .await
-                    .map_err(|e| match e {
+                if let Err(err) =
+                    read_crlf_line_into_with_timeout(r, &mut trailer, remaining_bytes, idle_timeout)
+                        .await
+                {
+                    let _ = on_trailer(&[]);
+                    return Err(match err {
                         HttpRequestReadError::Malformed(inner)
                             if max_trailer_by_wire < max_trailer_by_cap
                                 && format!("{inner:#}")
@@ -2661,14 +3111,23 @@ async fn read_chunked_body_exact_with_timeout<R: AsyncRead + Unpin>(
                             HttpRequestReadError::Malformed(inner)
                         }
                         other => other,
-                    })?;
-                let trailer_wire = trailer.len().checked_add(2).ok_or_else(|| {
-                    HttpRequestReadError::Malformed(anyhow::anyhow!("chunked wire length overflow"))
-                })?;
-                wire_bytes = wire_bytes.checked_add(trailer_wire).ok_or_else(|| {
-                    HttpRequestReadError::Malformed(anyhow::anyhow!("chunked wire length overflow"))
-                })?;
+                    });
+                }
+                let Some(trailer_wire) = trailer.len().checked_add(2) else {
+                    let _ = on_trailer(&[]);
+                    return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                        "chunked wire length overflow"
+                    )));
+                };
+                let Some(next_wire_bytes) = wire_bytes.checked_add(trailer_wire) else {
+                    let _ = on_trailer(&[]);
+                    return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
+                        "chunked wire length overflow"
+                    )));
+                };
+                wire_bytes = next_wire_bytes;
                 if wire_bytes > MAX_CHUNKED_WIRE_BYTES {
+                    let _ = on_trailer(&[]);
                     return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
                         "chunked request wire bytes ({wire_bytes} B) exceed limit ({MAX_CHUNKED_WIRE_BYTES} B)"
                     )));
@@ -2676,18 +3135,26 @@ async fn read_chunked_body_exact_with_timeout<R: AsyncRead + Unpin>(
                 if trailer.is_empty() {
                     return Ok(out);
                 }
-                validate_trailer_line(&trailer).map_err(HttpRequestReadError::Malformed)?;
+                if let Err(err) = validate_trailer_line(&trailer) {
+                    let _ = on_trailer(&[]);
+                    return Err(HttpRequestReadError::Malformed(err));
+                }
                 trailer_lines += 1;
                 if trailer_lines > MAX_TRAILER_LINES {
+                    let _ = on_trailer(&[]);
                     return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
                         "chunked request trailers exceed {MAX_TRAILER_LINES} lines"
                     )));
                 }
                 trailer_bytes = trailer_bytes.saturating_add(trailer_wire);
                 if trailer_bytes > MAX_TRAILER_BYTES {
+                    let _ = on_trailer(&[]);
                     return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
                         "chunked request trailers exceed {MAX_TRAILER_BYTES} bytes"
                     )));
+                }
+                if let Some(trailer_head) = format_request_trailer_head(&trailer) {
+                    on_trailer(&trailer_head).map_err(HttpRequestReadError::Malformed)?;
                 }
             }
         }
@@ -3085,6 +3552,11 @@ struct ChunkedTracker {
     /// Stream-absolute byte offset where validated chunked trailers begin (immediately after the
     /// terminal `0[;ext]\r\n` chunk size line).
     trailers_start: Option<usize>,
+    /// Validated raw chunked trailer header lines (`name: value\r\n...`), strictly bounded to
+    /// `MAX_TRAILER_BYTES` and captured even in framing-only mode so proxies and relays can
+    /// record trailer credentials (`Set-Cookie`, etc.) BEFORE forwarding trailer bytes downstream
+    /// (`[R13-HTTP-H2]`).
+    raw_trailer_block: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -3103,35 +3575,29 @@ pub(crate) fn record_accumulated_response_secret(
     header_name: &str,
     raw_val: &[u8],
 ) -> Result<()> {
-    let norm = header_name.to_ascii_lowercase().replace('_', "-");
-    if !is_credential_response_header_name(&norm) {
-        return Ok(());
-    }
-    let trimmed = trim_ascii_ows_bytes(raw_val);
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-    let digest = secret_header_dedup_digest(&norm, trimmed);
-    if seen.contains(&digest) {
-        return Ok(());
-    }
-    if acc.len() >= MAX_ACCUMULATED_RESPONSE_SECRETS {
-        bail!(
-            "accumulated response credential headers exceed maximum entry count ({MAX_ACCUMULATED_RESPONSE_SECRETS})"
-        );
-    }
-    let next_total = total_bytes
-        .checked_add(trimmed.len())
-        .ok_or_else(|| anyhow::anyhow!("accumulated response credential header byte length overflow"))?;
-    if next_total > MAX_ACCUMULATED_RESPONSE_SECRET_BYTES {
-        bail!(
-            "accumulated response credential header bytes ({next_total} B) exceed limit ({MAX_ACCUMULATED_RESPONSE_SECRET_BYTES} B)"
-        );
-    }
-    *total_bytes = next_total;
-    seen.insert(digest);
-    acc.push((norm, trimmed.to_vec()));
-    Ok(())
+    push_response_secret_entries(header_name, raw_val, |label, val_bytes| {
+        let digest = secret_header_dedup_digest(label, val_bytes);
+        if seen.contains(&digest) {
+            return Ok(());
+        }
+        if acc.len() >= MAX_ACCUMULATED_RESPONSE_SECRETS {
+            bail!(
+                "accumulated response credential headers exceed maximum entry count ({MAX_ACCUMULATED_RESPONSE_SECRETS})"
+            );
+        }
+        let next_total = total_bytes.checked_add(val_bytes.len()).ok_or_else(|| {
+            anyhow::anyhow!("accumulated response credential header byte length overflow")
+        })?;
+        if next_total > MAX_ACCUMULATED_RESPONSE_SECRET_BYTES {
+            bail!(
+                "accumulated response credential header bytes ({next_total} B) exceed limit ({MAX_ACCUMULATED_RESPONSE_SECRET_BYTES} B)"
+            );
+        }
+        *total_bytes = next_total;
+        seen.insert(digest);
+        acc.push((label.to_string(), val_bytes.to_vec()));
+        Ok(())
+    })
 }
 
 struct ZeroizingSecretHeaders(Vec<(String, Vec<u8>)>);
@@ -3170,6 +3636,10 @@ pub struct HttpResponseStreamTracker {
     /// keep-alive without retaining decoded chunked body copies or forbidding wire release via
     /// [`Self::release_forwarded_wire`].
     framing_only: bool,
+    /// Stream-absolute `(start, end)` byte ranges for every validated HTTP response header block
+    /// (interim `1xx` heads and the final response head) as soon as each block completes parsing,
+    /// preserved even if a later framing/body error poisons the tracker (`[R15-Proxy-M2]`).
+    completed_head_ranges: Vec<(usize, usize)>,
     /// Cumulative prefix bytes released from `self.raw` via [`Self::release_forwarded_wire`]
     /// (always `0` in retaining mode).
     drained_wire_bytes: usize,
@@ -3224,6 +3694,7 @@ impl Drop for HttpResponseStreamTracker {
         self.raw.zeroize();
         if let ResponseFraming::Chunked(ref mut st) = self.framing {
             st.decoded_body.zeroize();
+            st.raw_trailer_block.zeroize();
         }
         if let Some(ref mut sl) = self.status_line {
             sl.zeroize();
@@ -3266,6 +3737,7 @@ impl HttpResponseStreamTracker {
             accumulated_extra_secret_seen: HashSet::new(),
             accumulated_extra_secret_bytes: 0,
             framing_only: false,
+            completed_head_ranges: Vec::new(),
             drained_wire_bytes: 0,
             total_wire_bytes: 0,
             keep_alive: false,
@@ -3353,7 +3825,9 @@ impl HttpResponseStreamTracker {
             let search_from = self.header_scan_pos.max(self.parse_offset);
             let Some(head_end) = find_sub(&self.raw, b"\r\n\r\n", search_from) else {
                 self.header_scan_pos = self.raw.len().saturating_sub(3).max(self.parse_offset);
-                if self.raw.len() - self.parse_offset > MAX_RESPONSE_HEADER_BYTES {
+                // [R13-HTTP-L2] Reject immediately once an unterminated response head reaches the
+                // cap (`>=`), since a complete `\r\n\r\n`-terminated head can no longer fit.
+                if self.raw.len() - self.parse_offset >= MAX_RESPONSE_HEADER_BYTES {
                     bail!(
                         "HTTP response headers exceed {} bytes",
                         MAX_RESPONSE_HEADER_BYTES
@@ -3509,6 +3983,82 @@ impl HttpResponseStreamTracker {
             ResponseFraming::Chunked(st) => st.trailers_start,
             _ => None,
         }
+    }
+
+    /// Returns the validated raw chunked trailer header lines (`name: value\r\n...`) once a
+    /// chunked HTTP response has completed with at least one trailer line (`[R13-HTTP-H2]`).
+    pub fn completed_chunked_raw_trailers(&self) -> Option<&[u8]> {
+        if self.poisoned || !self.complete {
+            return None;
+        }
+        match &self.framing {
+            ResponseFraming::Chunked(st) if !st.raw_trailer_block.is_empty() => {
+                Some(&st.raw_trailer_block)
+            }
+            _ => None,
+        }
+    }
+
+    /// Formats the completed, validated chunked trailer header lines as a canonical HTTP/1.1
+    /// response-head-shaped block (`HTTP/1.1 <status> OK\r\n<trailers>\r\n`, ending in
+    /// `\r\n\r\n`) suitable for passing directly to response-head credential recorders BEFORE
+    /// releasing trailer bytes downstream (`[R13-HTTP-H2]`).
+    ///
+    /// Returns `None` if the response is not a completed chunked response with at least one
+    /// trailer line, or if the tracker is poisoned.
+    pub fn completed_chunked_trailer_head(&self) -> Option<Zeroizing<Vec<u8>>> {
+        let raw_trailers = self.completed_chunked_raw_trailers()?;
+        let status = self.status_code.unwrap_or(200);
+        let status_prefix = format!("HTTP/1.1 {status:03} OK\r\n");
+        let mut head = Zeroizing::new(Vec::with_capacity(
+            status_prefix.len() + raw_trailers.len() + 2,
+        ));
+        head.extend_from_slice(status_prefix.as_bytes());
+        head.extend_from_slice(raw_trailers);
+        head.extend_from_slice(b"\r\n");
+        Some(head)
+    }
+
+    /// Takes and zeroizes the completed chunked trailer head block produced by
+    /// [`Self::completed_chunked_trailer_head`] (`[R13-HTTP-H2]`).
+    pub fn take_completed_trailer_head(&mut self) -> Option<Zeroizing<Vec<u8>>> {
+        let head = self.completed_chunked_trailer_head()?;
+        if let ResponseFraming::Chunked(ref mut st) = self.framing {
+            st.raw_trailer_block.zeroize();
+            st.raw_trailer_block.clear();
+        }
+        Some(head)
+    }
+
+    /// Returns stream-absolute `(start, end)` wire byte ranges for every completely parsed
+    /// response header block (interim `1xx` heads and the final head), even if a subsequent
+    /// body/trailer framing error or EOF poisoned the tracker (`[R15-Proxy-M2]`).
+    pub fn completed_head_ranges(&self) -> &[(usize, usize)] {
+        &self.completed_head_ranges
+    }
+
+    /// Takes and zeroizes any validated chunked trailer lines accumulated so far as a canonical
+    /// HTTP/1.1 response-head-shaped block (`HTTP/1.1 <status> OK\r\n<trailers>\r\n`), even if
+    /// the chunked trailer section has not yet completed or the tracker has been poisoned by a
+    /// subsequent framing error or transport EOF (`[R15-Proxy-M2]`).
+    pub fn take_validated_trailer_head(&mut self) -> Option<Zeroizing<Vec<u8>>> {
+        let status = self.status_code.unwrap_or(200);
+        let ResponseFraming::Chunked(ref mut st) = self.framing else {
+            return None;
+        };
+        if st.raw_trailer_block.is_empty() {
+            return None;
+        }
+        let status_prefix = format!("HTTP/1.1 {status:03} OK\r\n");
+        let mut head = Zeroizing::new(Vec::with_capacity(
+            status_prefix.len() + st.raw_trailer_block.len() + 2,
+        ));
+        head.extend_from_slice(status_prefix.as_bytes());
+        head.extend_from_slice(&st.raw_trailer_block);
+        head.extend_from_slice(b"\r\n");
+        st.raw_trailer_block.zeroize();
+        st.raw_trailer_block.clear();
+        Some(head)
     }
 
     /// Returns all deduplicated typed `(normalized_header_name, raw_value_bytes)` credential
@@ -3763,20 +4313,19 @@ impl HttpResponseStreamTracker {
                 continue;
             }
 
-            // [R8-HTTP-M2 / R9-HTTP-M8] Capture raw credential header value bytes BEFORE lossy
-            // UTF-8 text conversion using O(1) hash-based deduplication so exact wire bytes
-            // (including RFC 9110 obs-text) are preserved without O(N^2) scanning.
+            // [R8-HTTP-M2 / R9-HTTP-M8 / R14-HTTP-H2] Capture raw credential header value bytes
+            // (and redirect `Location` credential parameters) BEFORE lossy UTF-8 text conversion
+            // using O(1) hash-based deduplication so exact wire bytes (including RFC 9110 obs-text)
+            // are preserved without O(N^2) scanning.
             if !framing_only {
-                let norm = name_str.to_ascii_lowercase().replace('_', "-");
-                if is_credential_response_header_name(&norm) {
-                    let raw_trimmed = trim_ascii_ows_bytes(val_bytes);
-                    if !raw_trimmed.is_empty()
-                        && block_raw_secret_seen
-                            .insert(secret_header_dedup_digest(&norm, raw_trimmed))
-                    {
-                        block_raw_secrets.0.push((norm, raw_trimmed.to_vec()));
+                let _ = push_response_secret_entries(name_str, val_bytes, |label, val_bytes| {
+                    if block_raw_secret_seen.insert(secret_header_dedup_digest(label, val_bytes)) {
+                        block_raw_secrets
+                            .0
+                            .push((label.to_string(), val_bytes.to_vec()));
                     }
-                }
+                    Ok(())
+                });
             }
 
             let val = trim_http_ows(&String::from_utf8_lossy(val_bytes)).to_string();
@@ -3807,6 +4356,10 @@ impl HttpResponseStreamTracker {
 
         // Complete accepted interim 1xx response before waiting for the next header block.
         if is_interim {
+            self.completed_head_ranges.push((
+                self.drained_wire_bytes + self.parse_offset,
+                self.drained_wire_bytes + head_end + 4,
+            ));
             self.interim_count = self.interim_count.saturating_add(1);
             self.parse_offset = head_end + 4;
             self.header_scan_pos = self.parse_offset;
@@ -3874,6 +4427,7 @@ impl HttpResponseStreamTracker {
                 trailer_lines: 0,
                 trailer_bytes: 0,
                 trailers_start: None,
+                raw_trailer_block: Vec::new(),
             });
             self.keep_alive = default_keep_alive;
         } else if let Some(cl) = content_length {
@@ -3889,6 +4443,11 @@ impl HttpResponseStreamTracker {
             self.framing = ResponseFraming::UntilEof;
             self.keep_alive = false;
         }
+
+        self.completed_head_ranges.push((
+            self.drained_wire_bytes + self.parse_offset,
+            self.drained_wire_bytes + body_start_buf,
+        ));
 
         Ok(())
     }
@@ -4054,20 +4613,6 @@ impl HttpResponseStreamTracker {
                             }
                             let trailer_line = &self.raw[st.cursor..crlf_pos];
                             validate_trailer_line(trailer_line)?;
-                            // [R7-H-M4 / R8-HTTP-H1] Retain exact raw credential/auth header value
-                            // bytes from validated chunked trailers and fail closed on cap overflow.
-                            if !framing_only
-                                && let Some(colon) = trailer_line.iter().position(|&b| b == b':')
-                                && let Ok(name) = std::str::from_utf8(&trailer_line[..colon])
-                            {
-                                record_accumulated_response_secret(
-                                    &mut self.accumulated_extra_secret_headers,
-                                    &mut self.accumulated_extra_secret_seen,
-                                    &mut self.accumulated_extra_secret_bytes,
-                                    name,
-                                    &trailer_line[colon + 1..],
-                                )?;
-                            }
                             st.trailer_lines += 1;
                             if st.trailer_lines > MAX_TRAILER_LINES {
                                 bail!(
@@ -4081,6 +4626,24 @@ impl HttpResponseStreamTracker {
                                     "response chunk trailers exceed {MAX_TRAILER_BYTES} bytes"
                                 );
                             }
+                            // [R7-H-M4 / R8-HTTP-H1 / R13-HTTP-H2] Retain exact raw credential/auth
+                            // header value bytes AND the bounded raw trailer block even in
+                            // framing-only mode so streaming proxies/relays record trailer
+                            // credentials (`Set-Cookie`, etc.) BEFORE forwarding trailers downstream
+                            // and fail closed on cap overflow.
+                            if let Some(colon) = trailer_line.iter().position(|&b| b == b':')
+                                && let Ok(name) = std::str::from_utf8(&trailer_line[..colon])
+                            {
+                                record_accumulated_response_secret(
+                                    &mut self.accumulated_extra_secret_headers,
+                                    &mut self.accumulated_extra_secret_seen,
+                                    &mut self.accumulated_extra_secret_bytes,
+                                    name,
+                                    &trailer_line[colon + 1..],
+                                )?;
+                            }
+                            st.raw_trailer_block.extend_from_slice(trailer_line);
+                            st.raw_trailer_block.extend_from_slice(b"\r\n");
                             st.cursor = crlf_pos + 2;
                             st.scan_pos = st.cursor;
                         }
@@ -4338,6 +4901,10 @@ fn trim_ascii_ows_bytes(mut s: &[u8]) -> &[u8] {
 struct AggregateCandidateBudget {
     count: usize,
     total_bytes: usize,
+    /// Cross-secret SHA-256 deduplication set so identical tokens/claims across staged credentials,
+    /// live request headers, and rotated sessions are neither double-charged against the aggregate
+    /// raw/encoded budgets nor expanded twice into the Aho-Corasick automaton.
+    seen_digests: HashSet<[u8; 32]>,
     exceeded: bool,
 }
 
@@ -4347,6 +4914,7 @@ struct SecretCandidateSet {
     #[cfg(test)]
     total_bytes: usize,
     budget_exceeded: bool,
+    incomplete_inspection: bool,
 }
 
 impl Drop for SecretCandidateSet {
@@ -4374,6 +4942,10 @@ impl SecretCandidateSet {
         if self.items.iter().any(|existing| existing.as_slice() == val) {
             return true;
         }
+        let digest: [u8; 32] = Sha256::digest(val).into();
+        if agg.seen_digests.contains(&digest) {
+            return true;
+        }
         if agg.count >= MAX_SECRET_CANDIDATES
             || agg
                 .total_bytes
@@ -4386,6 +4958,7 @@ impl SecretCandidateSet {
         }
         agg.count += 1;
         agg.total_bytes += val.len();
+        agg.seen_digests.insert(digest);
         #[cfg(test)]
         {
             self.total_bytes += val.len();
@@ -4808,34 +5381,95 @@ fn parse_three_segment_jwt(cand: &[u8]) -> Option<(&[u8], &[u8], Option<&[u8]>)>
 fn collect_jwt_claim_strings(
     val: &Value,
     depth: usize,
+    in_identity_key: bool,
     out: &mut SecretCandidateSet,
     agg: &mut AggregateCandidateBudget,
 ) {
-    if out.budget_exceeded || agg.exceeded {
+    if out.budget_exceeded || out.incomplete_inspection || agg.exceeded {
         return;
     }
-    let Some(map) = val.as_object() else {
-        return;
-    };
-    for (k, v) in map {
-        if out.budget_exceeded || agg.exceeded {
-            return;
-        }
-        if matches!(
-            k.as_str(),
-            "email" | "chatgpt_user_id" | "sub" | "name" | "preferred_username"
-        ) {
-            if let Some(s) = v.as_str() {
-                let t = s.trim();
-                if t.len() >= MIN_SECRET_SLICE_LEN
-                    && !out.push_slice_with_budget(t.as_bytes(), agg)
-                {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if out.budget_exceeded || out.incomplete_inspection || agg.exceeded {
                     return;
                 }
+                let is_identity_key = matches!(
+                    k.as_str(),
+                    "email" | "chatgpt_user_id" | "sub" | "name" | "preferred_username"
+                );
+                match v {
+                    Value::String(s) if is_identity_key => {
+                        let t = s.trim();
+                        if t.len() >= MIN_SECRET_SLICE_LEN
+                            && !out.push_slice_with_budget(t.as_bytes(), agg)
+                        {
+                            return;
+                        }
+                    }
+                    Value::Object(child_map) => {
+                        if depth < 4 {
+                            collect_jwt_claim_strings(v, depth + 1, false, out, agg);
+                        } else if !child_map.is_empty() {
+                            // [R12-HTTP-M1 / R13-HTTP-M4] Fail closed rather than silently
+                            // skipping nested JWT claims past the traversal depth cap.
+                            out.incomplete_inspection = true;
+                            return;
+                        }
+                    }
+                    Value::Array(child_arr) => {
+                        if depth < 4 {
+                            collect_jwt_claim_strings(v, depth + 1, is_identity_key, out, agg);
+                        } else if !child_arr.is_empty() {
+                            // [R13-HTTP-M4] Fail closed rather than silently skipping nonempty
+                            // arrays past the traversal depth cap.
+                            out.incomplete_inspection = true;
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
             }
-        } else if depth < 4 && v.is_object() {
-            collect_jwt_claim_strings(v, depth + 1, out, agg);
         }
+        Value::Array(arr) => {
+            for elem in arr {
+                if out.budget_exceeded || out.incomplete_inspection || agg.exceeded {
+                    return;
+                }
+                match elem {
+                    Value::String(s) if in_identity_key => {
+                        let t = s.trim();
+                        if t.len() >= MIN_SECRET_SLICE_LEN
+                            && !out.push_slice_with_budget(t.as_bytes(), agg)
+                        {
+                            return;
+                        }
+                    }
+                    Value::Object(child_map) => {
+                        if depth < 4 {
+                            collect_jwt_claim_strings(elem, depth + 1, false, out, agg);
+                        } else if !child_map.is_empty() {
+                            // [R13-HTTP-M4] Fail closed rather than silently skipping nonempty
+                            // objects inside arrays past the traversal depth cap.
+                            out.incomplete_inspection = true;
+                            return;
+                        }
+                    }
+                    Value::Array(child_arr) => {
+                        if depth < 4 {
+                            collect_jwt_claim_strings(elem, depth + 1, in_identity_key, out, agg);
+                        } else if !child_arr.is_empty() {
+                            // [R13-HTTP-M4] Fail closed rather than silently skipping nested
+                            // nonempty arrays past the traversal depth cap.
+                            out.incomplete_inspection = true;
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -4844,17 +5478,36 @@ fn extract_jwt_claim_needles(
     out: &mut SecretCandidateSet,
     agg: &mut AggregateCandidateBudget,
 ) {
-    if out.budget_exceeded || agg.exceeded {
+    if out.budget_exceeded || out.incomplete_inspection || agg.exceeded {
         return;
     }
     let Some(raw) = base64_decode_flexible(payload_b64) else {
         return;
     };
     let decoded = Zeroizing::new(raw);
-    let Ok(val) = serde_json::from_slice::<Value>(&decoded) else {
-        return;
+    let json_bytes = decoded
+        .strip_prefix(&[0xef, 0xbb, 0xbf])
+        .unwrap_or(decoded.as_slice());
+    let val = match crate::policy::parse_json_value_no_duplicate_keys(json_bytes) {
+        Ok(val) => val,
+        Err(_err) => {
+            // [R12-HTTP-M1 / R13-HTTP-M5 / R14-HTTP-M4] Fail closed whenever a decoded
+            // object-shaped JWT payload fails duplicate-key-rejecting JSON parsing for ANY reason
+            // (including duplicate object keys, recursion limits, numeric out-of-range limits,
+            // node-budget exhaustion, or syntax errors) rather than silently overwriting or
+            // discarding payload identity claims (`email`, `sub`, `chatgpt_user_id`, etc.).
+            let starts_with_object = json_bytes
+                .iter()
+                .copied()
+                .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                == Some(b'{');
+            if starts_with_object {
+                out.incomplete_inspection = true;
+            }
+            return;
+        }
     };
-    collect_jwt_claim_strings(&val, 0, out, agg);
+    collect_jwt_claim_strings(&val, 0, false, out, agg);
 }
 
 fn extract_basic_auth_needles(
@@ -5148,7 +5801,7 @@ fn extract_typed_secret_candidates_with_budget(
     //    `name`, `preferred_username`), plus high-entropy API key 12-byte prefixes.
     let base_count = candidates.items.len();
     for idx in 0..base_count {
-        if candidates.budget_exceeded || agg.exceeded {
+        if candidates.budget_exceeded || candidates.incomplete_inspection || agg.exceeded {
             return candidates;
         }
         let cand = Zeroizing::new(candidates.items[idx].clone());
@@ -5160,7 +5813,7 @@ fn extract_typed_secret_candidates_with_budget(
                 return candidates;
             }
             extract_jwt_claim_needles(p, &mut candidates, agg);
-            if candidates.budget_exceeded || agg.exceeded {
+            if candidates.budget_exceeded || candidates.incomplete_inspection || agg.exceeded {
                 return candidates;
             }
         }
@@ -5177,14 +5830,14 @@ fn extract_typed_secret_candidates_with_budget(
         secret
     };
     extract_embedded_api_key_needles(embedded_key_source, &mut candidates, agg);
-    if candidates.budget_exceeded || agg.exceeded {
+    if candidates.budget_exceeded || candidates.incomplete_inspection || agg.exceeded {
         return candidates;
     }
 
     // 3. Add 16-byte slices for long candidates (>= 24 bytes).
     let expanded_count = candidates.items.len();
     for idx in 0..expanded_count {
-        if candidates.budget_exceeded || agg.exceeded {
+        if candidates.budget_exceeded || candidates.incomplete_inspection || agg.exceeded {
             return candidates;
         }
         let cand_len = candidates.items[idx].len();
@@ -5435,46 +6088,64 @@ pub fn scan_for_typed_secret_leaks(
     // Keep typed extraction independent. Identical slices share one automaton terminal
     // per encoding while every originating header retains its own diagnostic tag.
     let mut unique: Vec<(Zeroizing<Vec<u8>>, Vec<usize>)> = Vec::new();
-    let mut raw_bytes = 0;
-    let mut associations = 0;
+    let mut unique_by_digest: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut raw_bytes = 0usize;
+    let mut associations = 0usize;
     if secrets.len() > MAX_SCANNER_TAGS {
         return vec!["secret scan source budget exceeded (fail-closed)".into()];
     }
     for (secret_idx, typed) in secrets.iter().enumerate() {
         let hdr_ctx = (!typed.header_name.is_empty()).then_some(typed.header_name);
+        let mut per_secret_budget = AggregateCandidateBudget::default();
         let mut candidates = extract_typed_secret_candidates_with_budget(
             hdr_ctx,
             typed.value,
-            &mut AggregateCandidateBudget::default(),
+            &mut per_secret_budget,
         );
-        if candidates.budget_exceeded {
-            return vec![format!(
-                "secret #{secret_idx}: secret scan candidate budget exceeded (fail-closed)"
-            )];
+        if candidates.budget_exceeded
+            || candidates.incomplete_inspection
+            || per_secret_budget.exceeded
+        {
+            let reason = if candidates.incomplete_inspection {
+                "secret scan incomplete JWT claim inspection (fail-closed)"
+            } else {
+                "secret scan candidate budget exceeded (fail-closed)"
+            };
+            return vec![format!("secret #{secret_idx}: {reason}")];
         }
         while let Some(raw) = candidates.items.pop() {
             let raw = Zeroizing::new(raw);
-            associations += 1;
+            associations = associations.saturating_add(1);
             if associations > MAX_SCANNER_TAGS {
                 return vec!["secret scan association budget exceeded (fail-closed)".into()];
             }
-            if let Some((_, sources)) = unique.iter_mut().find(|(v, _)| **v == *raw) {
-                sources.push(secret_idx);
+            let digest: [u8; 32] = Sha256::digest(raw.as_slice()).into();
+            let existing_idx = match unique_by_digest.get(&digest) {
+                Some(&u_idx) if unique[u_idx].0.as_slice() == raw.as_slice() => Some(u_idx),
+                Some(_) => unique
+                    .iter()
+                    .position(|(v, _)| v.as_slice() == raw.as_slice()),
+                None => None,
+            };
+            if let Some(u_idx) = existing_idx {
+                unique[u_idx].1.push(secret_idx);
             } else {
-                raw_bytes += raw.len();
+                raw_bytes = raw_bytes.saturating_add(raw.len());
                 if unique.len() == MAX_UNIQUE_CANDIDATES || raw_bytes > MAX_TOTAL_RAW_BYTES {
                     return vec![format!(
                         "secret #{secret_idx}: secret scan candidate budget exceeded (fail-closed)"
                     )];
                 }
+                let u_idx = unique.len();
                 unique.push((raw, vec![secret_idx]));
+                unique_by_digest.entry(digest).or_insert(u_idx);
             }
         }
     }
     let mut ac_builder = SecretAhoCorasickBuilder::new();
     let mut source_cost = vec![0usize; secrets.len()];
-    let mut total_cost = 0;
-    let mut tags = 0;
+    let mut total_cost = 0usize;
+    let mut tags = 0usize;
     for (candidate, sources) in unique {
         let c = &*candidate;
         let mut encoded = EncodedNeedles::default();
@@ -5589,9 +6260,9 @@ pub fn scan_for_typed_secret_leaks(
             }
         }
 
-        total_cost += encoded_bytes;
+        total_cost = total_cost.saturating_add(encoded_bytes);
         for &idx in &sources {
-            source_cost[idx] += encoded_bytes;
+            source_cost[idx] = source_cost[idx].saturating_add(encoded_bytes);
             if exceeded
                 || source_cost[idx] > MAX_ENCODED_CANDIDATE_BYTES
                 || total_cost > MAX_TOTAL_ENCODED_BYTES
@@ -5611,7 +6282,7 @@ pub fn scan_for_typed_secret_leaks(
             (&encoded.json, LEAK_KIND_JSON),
         ] {
             for needle in list {
-                tags += sources.len();
+                tags = tags.saturating_add(sources.len());
                 if tags > MAX_SCANNER_TAGS {
                     return vec!["secret scan output tag budget exceeded (fail-closed)".into()];
                 }
@@ -6134,9 +6805,37 @@ fn summary_framing_from_content_type(content_type: &str) -> SummaryFraming {
     }
 }
 
-/// Extracts bounded SSE preview text and reports whether event-cap or data-line-cap truncation
-/// occurred (`truncation_conflict`), while model attribution & model-conflict detection come
-/// authoritatively from `crate::policy::extract_response_model_and_effort_with_options`.
+/// Appends one SSE `data:` line to the preview event buffer using the exact same per-event line
+/// and byte caps as `crate::policy` (`MAX_SSE_EVENT_DATA_LINES` and `MAX_SSE_EVENT_BYTES`,
+/// `[R12-HTTP-M3]`). Returns `false` if either limit would be exceeded, clearing the buffered
+/// event so a policy-rejected event is never joined, parsed, or displayed.
+fn push_preview_sse_data_line<'a>(
+    data_lines: &mut Vec<&'a str>,
+    event_bytes: &mut usize,
+    data_val: &'a str,
+) -> bool {
+    if data_lines.len() >= crate::policy::MAX_SSE_EVENT_DATA_LINES {
+        data_lines.clear();
+        *event_bytes = 0;
+        return false;
+    }
+    let sep = usize::from(!data_lines.is_empty());
+    let next_bytes = event_bytes
+        .saturating_add(data_val.len())
+        .saturating_add(sep);
+    if next_bytes > crate::policy::MAX_SSE_EVENT_BYTES {
+        data_lines.clear();
+        *event_bytes = 0;
+        return false;
+    }
+    *event_bytes = next_bytes;
+    data_lines.push(data_val);
+    true
+}
+
+/// Extracts bounded SSE preview text and reports whether event-cap or per-event policy line/byte
+/// cap truncation occurred (`truncation_conflict`), while model attribution & model-conflict
+/// detection come authoritatively from `crate::policy::extract_response_model_and_effort_with_options`.
 fn parse_sse_preview(body_no_bom: &[u8]) -> (String, bool) {
     let mut text = String::new();
     let mut text_chars = 0usize;
@@ -6144,34 +6843,32 @@ fn parse_sse_preview(body_no_bom: &[u8]) -> (String, bool) {
     let raw_text = String::from_utf8_lossy(body_no_bom);
     let mut sse_event_name: Option<&str> = None;
     let mut data_lines: Vec<&str> = Vec::new();
-    let mut data_lines_truncated = false;
+    let mut event_bytes = 0usize;
     let mut truncation_conflict = false;
     let mut event_count = 0usize;
 
     let flush_event = |event_name: Option<&str>,
                        data_lines: &mut Vec<&str>,
-                       data_lines_truncated: &mut bool,
+                       event_bytes: &mut usize,
                        truncation_conflict: &mut bool,
                        event_count: &mut usize,
                        text: &mut String,
                        text_chars: &mut usize,
                        err_msg: &mut Option<String>|
      -> bool {
-        let was_truncated = *data_lines_truncated;
-        *data_lines_truncated = false;
-        if data_lines.is_empty() && !was_truncated {
+        if data_lines.is_empty() {
+            *event_bytes = 0;
             return false;
         }
-        if was_truncated {
-            // [R9-HTTP-M5] Excess `data:` lines were dropped inside a dispatched SSE event;
-            // invalidate model attribution so hidden conflicts inside dropped data cannot slip by.
+        if data_lines.len() > crate::policy::MAX_SSE_EVENT_DATA_LINES
+            || *event_bytes > crate::policy::MAX_SSE_EVENT_BYTES
+        {
+            // [R12-HTTP-M3] Defense-in-depth guard: never join, parse, or display an event that
+            // violates policy's per-event line or byte limits.
             *truncation_conflict = true;
             data_lines.clear();
-            if *event_count >= MAX_SUMMARY_EVENTS {
-                return true;
-            }
-            *event_count += 1;
-            return false;
+            *event_bytes = 0;
+            return true;
         }
         let is_ordinary_sse_message_event = matches!(event_name, None | Some("") | Some("message"));
         if *event_count >= MAX_SUMMARY_EVENTS {
@@ -6194,6 +6891,7 @@ fn parse_sse_preview(body_no_bom: &[u8]) -> (String, bool) {
                 non_ws_lines > 0 && !is_done_only
             };
             data_lines.clear();
+            *event_bytes = 0;
             if has_unexamined_payload {
                 // [R9-HTTP-M5] At least one dispatched SSE event fell past MAX_SUMMARY_EVENTS;
                 // invalidate model attribution and stop scanning while keeping bounded preview.
@@ -6222,6 +6920,7 @@ fn parse_sse_preview(body_no_bom: &[u8]) -> (String, bool) {
             }
         }
         data_lines.clear();
+        *event_bytes = 0;
         false
     };
 
@@ -6231,7 +6930,7 @@ fn parse_sse_preview(body_no_bom: &[u8]) -> (String, bool) {
             if flush_event(
                 dispatched_event,
                 &mut data_lines,
-                &mut data_lines_truncated,
+                &mut event_bytes,
                 &mut truncation_conflict,
                 &mut event_count,
                 &mut text,
@@ -6245,16 +6944,17 @@ fn parse_sse_preview(body_no_bom: &[u8]) -> (String, bool) {
         } else if line == "event" {
             sse_event_name = None;
         } else if let Some(rest) = line.strip_prefix("data:") {
-            if data_lines.len() < MAX_SUMMARY_EVENTS {
-                data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
-            } else {
-                data_lines_truncated = true;
+            let data_val = rest.strip_prefix(' ').unwrap_or(rest);
+            if !push_preview_sse_data_line(&mut data_lines, &mut event_bytes, data_val) {
+                // [R12-HTTP-M3] Match `policy.rs`: reject immediately once an event exceeds
+                // `MAX_SSE_EVENT_DATA_LINES` or `MAX_SSE_EVENT_BYTES` before joining or parsing.
+                truncation_conflict = true;
+                break;
             }
         } else if line == "data" {
-            if data_lines.len() < MAX_SUMMARY_EVENTS {
-                data_lines.push("");
-            } else {
-                data_lines_truncated = true;
+            if !push_preview_sse_data_line(&mut data_lines, &mut event_bytes, "") {
+                truncation_conflict = true;
+                break;
             }
         }
     }
@@ -6435,6 +7135,18 @@ fn summarize_response_body(content_type: &str, body: &[u8]) -> ResponseSummary {
         }
     };
 
+    // [R12-HTTP-M2] Once bounded preview extraction latches truncation/conflict (e.g. >16,384
+    // SSE/NDJSON/JSON-seq records or an SSE event exceeding policy's line/byte limits), summary
+    // model attribution is already disqualified; return immediately instead of re-parsing the
+    // entire body through `policy::extract_response_model_and_effort_with_options`.
+    if truncation_conflict {
+        return ResponseSummary {
+            model: None,
+            model_conflict: true,
+            text,
+        };
+    }
+
     // [R10-HTTP-H1 / M3 / R11-HTTP-M2 / M3] Derive `response_model` and `response_model_conflict`
     // strictly from the authoritative policy parser (including shared `ResponseBodyFraming::JsonSeq`
     // with recursive nested-array inspection) combined with the bounded summary truncation flag.
@@ -6447,7 +7159,7 @@ fn summarize_response_body(content_type: &str, body: &[u8]) -> ResponseSummary {
     };
     let policy_info =
         crate::policy::extract_response_model_and_effort_with_options(body, policy_framing, false);
-    let model_conflict = truncation_conflict || policy_info.model_conflict.is_some();
+    let model_conflict = policy_info.model_conflict.is_some();
     let model = if model_conflict || !all_valid {
         None
     } else {
@@ -9116,13 +9828,86 @@ mod tests {
         assert!(huge_hits[0].contains("budget exceeded"));
 
         // 4. Raw candidates <= 64 KiB whose encoded needles exceed MAX_ENCODED_CANDIDATE_BYTES
-        //    (256 KiB) fail closed cleanly without unbounded allocation.
-        let big_enc_secret = vec![b'B'; 40 * 1024]; // 40 KiB raw -> >256 KiB after hex + b64
+        //    (1 MiB) fail closed cleanly without unbounded allocation.
+        let big_enc_secret = vec![b'&'; 60 * 1024]; // 60 KiB raw -> >1 MiB after hex + b64 + url + json
         let enc_cands = extract_secret_candidates(&big_enc_secret);
         assert!(!enc_cands.budget_exceeded);
         let enc_hits = scan_for_secret_leaks(&[("clean", b"innocent")], &[&big_enc_secret]);
         assert_eq!(enc_hits.len(), 1);
         assert!(enc_hits[0].contains("encoded needle budget exceeded"));
+
+        // 5. Realistic multi-JWT Codex session (staged id_token + staged access_token + duplicate
+        //    live Authorization Bearer access_token + refresh_token) deduplicates across secrets
+        //    without overflowing the encoded needle budget, while still catching leaks of every token.
+        let b64url = |raw: &[u8]| {
+            String::from_utf8(base64_encode_standard(raw))
+                .unwrap()
+                .replace('+', "-")
+                .replace('/', "_")
+                .trim_end_matches('=')
+                .to_string()
+        };
+        let jwt_hdr = b64url(br#"{"alg":"RS256","typ":"JWT","kid":"kid-live-1"}"#);
+        let id_payload = format!(
+            r#"{{"sub":"user-live-999","email":"alice@example.org","aud":"codex-cli","pad":"{}"}}"#,
+            "A".repeat(1200)
+        );
+        let access_payload = format!(
+            r#"{{"sub":"user-live-999","email":"alice@example.org","scope":"openid profile","pad":"{}"}}"#,
+            "B".repeat(1100)
+        );
+        let id_jwt = format!(
+            "{}.{}.{}",
+            jwt_hdr,
+            b64url(id_payload.as_bytes()),
+            "I".repeat(340)
+        );
+        let access_jwt = format!(
+            "{}.{}.{}",
+            jwt_hdr,
+            b64url(access_payload.as_bytes()),
+            "X".repeat(340)
+        );
+        let bearer_access = format!("Bearer {access_jwt}");
+        let refresh_tok = "rt_live_refresh_token_0123456789abcdefghijklmnopqrstuvwxyz";
+        let live_secrets = [
+            TypedSecretSlice {
+                header_name: "oauth-id-token",
+                value: id_jwt.as_bytes(),
+            },
+            TypedSecretSlice {
+                header_name: "oauth-access-token",
+                value: access_jwt.as_bytes(),
+            },
+            TypedSecretSlice {
+                header_name: "authorization",
+                value: bearer_access.as_bytes(),
+            },
+            TypedSecretSlice {
+                header_name: "oauth-refresh-token",
+                value: refresh_tok.as_bytes(),
+            },
+        ];
+        assert!(
+            scan_for_typed_secret_leaks(&[("clean", b"hello world")], &live_secrets).is_empty(),
+            "realistic staged + live Codex JWTs must fit cleanly inside encoded needle budget"
+        );
+        assert!(
+            !scan_for_typed_secret_leaks(
+                &[("leak", format!("echo {refresh_tok}").as_bytes())],
+                &live_secrets
+            )
+            .is_empty(),
+            "staged refresh token leak must still be detected"
+        );
+        assert!(
+            !scan_for_typed_secret_leaks(
+                &[("leak", format!("echo {}", &"I".repeat(340)).as_bytes())],
+                &live_secrets
+            )
+            .is_empty(),
+            "staged id_token signature leak must still be detected"
+        );
     }
 
     #[test]
@@ -11462,7 +12247,9 @@ mod tests {
             "R11-HTTP-M4: unsecured JWT with deeply nested JOSE header in query must be rejected"
         );
 
-        // Deeply nested JSON ARRAY (not an object) and normal invalid JSON still return `false`.
+        // Deeply nested JSON ARRAY (not an object), truncated non-object prefixes, and valid
+        // non-JOSE JSON objects still return `false`, while object-shaped `{...}` JSON parse
+        // errors fail closed (`[R14-HTTP-M5]`).
         let deep_arr_ws = format!("  {open_brackets}{close_brackets}");
         assert!(!is_jose_protected_header_b64url(
             b64url(deep_arr_ws.as_bytes()).as_bytes()
@@ -11470,7 +12257,7 @@ mod tests {
         assert!(!is_jose_protected_header_b64url(
             b64url(b"{not valid json at all").as_bytes()
         ));
-        assert!(!is_jose_protected_header_b64url(
+        assert!(is_jose_protected_header_b64url(
             b64url(br#"{"alg":}"#).as_bytes()
         ));
         assert!(!is_jose_protected_header_b64url(
@@ -11558,5 +12345,1012 @@ mod tests {
             MAX_HEADER_BYTES,
             "R11-HTTP-L9: >2 KiB header must fit in initial MAX_HEADER_BYTES allocation without reallocating"
         );
+    }
+
+    #[tokio::test]
+    async fn test_r12_http_m1_m2_m3_l5_jwt_incomplete_sse_limits_ndjson_short_circuit_and_head_cap()
+    {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        let b64url = |raw: &[u8]| -> String {
+            let std_b64 = base64_encode_standard(raw);
+            std_b64
+                .into_iter()
+                .filter(|&b| b != b'=')
+                .map(|b| match b {
+                    b'+' => b'-',
+                    b'/' => b'_',
+                    other => other,
+                })
+                .map(char::from)
+                .collect()
+        };
+
+        // 1. [R12-HTTP-M1] JWT payload hitting serde_json recursion limit OR traversal depth limit
+        //    MUST set `incomplete_inspection` and propagate to the scanner's fail-closed path.
+        let hdr_b64 = b64url(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let sig_b64 = b64url(b"signature-bytes-0123456789");
+
+        // 1a. Recursion exhaustion inside payload hides top-level `email` from serde_json -> fail closed!
+        let mut deep_arr_payload = String::from(r#"{"email":"top.secret@example.com","pad":"#);
+        for _ in 0..140 {
+            deep_arr_payload.push('[');
+        }
+        deep_arr_payload.push('0');
+        for _ in 0..140 {
+            deep_arr_payload.push(']');
+        }
+        deep_arr_payload.push('}');
+        let rec_jwt = format!("Bearer {hdr_b64}.{}.{sig_b64}", b64url(deep_arr_payload.as_bytes()));
+        let rec_cands = extract_secret_candidates(rec_jwt.as_bytes());
+        assert!(
+            rec_cands.incomplete_inspection,
+            "R12-HTTP-M1: recursion-exhausted JWT payload must set incomplete_inspection"
+        );
+        let rec_leaks = scan_for_typed_secret_leaks(
+            &[("body", b"clean public output")],
+            &[TypedSecretSlice {
+                header_name: "Authorization",
+                value: rec_jwt.as_bytes(),
+            }],
+        );
+        assert!(
+            rec_leaks
+                .iter()
+                .any(|m| m.contains("incomplete JWT claim inspection (fail-closed)")),
+            "R12-HTTP-M1: recursion-exhausted JWT must fail closed in scanner, got {rec_leaks:?}"
+        );
+
+        // 1b. Unsecured 3-segment JWT (`hdr.payload.`) with deeply nested payload objects -> fail closed!
+        let unsec_hdr = b64url(br#"{"alg":"none","typ":"JWT"}"#);
+        let deep_depth5_payload =
+            br#"{"a":{"b":{"c":{"d":{"e":{"email":"depth5.hidden@example.com"}}}}}}"#;
+        let depth5_unsec_jwt = format!("{unsec_hdr}.{}.", b64url(deep_depth5_payload));
+        let depth5_cands = extract_secret_candidates(depth5_unsec_jwt.as_bytes());
+        assert!(
+            depth5_cands.incomplete_inspection,
+            "R12-HTTP-M1: JWT payload exceeding depth cap must set incomplete_inspection"
+        );
+        let depth5_leaks = scan_for_typed_secret_leaks(
+            &[("body", b"clean public output")],
+            &[TypedSecretSlice {
+                header_name: "Authorization",
+                value: depth5_unsec_jwt.as_bytes(),
+            }],
+        );
+        assert!(
+            depth5_leaks
+                .iter()
+                .any(|m| m.contains("incomplete JWT claim inspection (fail-closed)")),
+            "R12-HTTP-M1: depth-exceeded JWT must fail closed in scanner, got {depth5_leaks:?}"
+        );
+
+        // 1c. Claim at depth 4 (within traversal limit) + empty depth-5 object + opaque dotted token
+        //     must NOT false-positive as incomplete_inspection, while still catching actual leaks.
+        let depth4_ok_payload =
+            br#"{"a":{"b":{"c":{"d":{"email":"depth4.caught@example.com","empty":{}}}}}}"#;
+        let depth4_jwt = format!("Bearer {hdr_b64}.{}.{sig_b64}", b64url(depth4_ok_payload));
+        let depth4_cands = extract_secret_candidates(depth4_jwt.as_bytes());
+        assert!(
+            !depth4_cands.incomplete_inspection && !depth4_cands.budget_exceeded,
+            "R12-HTTP-M1: fully inspected depth-4 JWT must not false-positive"
+        );
+        assert!(
+            scan_for_typed_secret_leaks(
+                &[("body", b"clean public output")],
+                &[TypedSecretSlice {
+                    header_name: "Authorization",
+                    value: depth4_jwt.as_bytes(),
+                }],
+            )
+            .is_empty()
+        );
+        assert!(
+            !scan_for_typed_secret_leaks(
+                &[("body", b"leaked depth4.caught@example.com")],
+                &[TypedSecretSlice {
+                    header_name: "Authorization",
+                    value: depth4_jwt.as_bytes(),
+                }],
+            )
+            .is_empty()
+        );
+        let opaque_dotted = b"Bearer tokpart1.notvalidjsonpayload.tokpart3";
+        let opaque_cands = extract_secret_candidates(opaque_dotted);
+        assert!(!opaque_cands.incomplete_inspection);
+
+        // 2. [R12-HTTP-M2] `summarize_response_body` short-circuits immediately when NDJSON /
+        //    JsonSeq / SSE preview truncation is latched (returns model=None, model_conflict=true,
+        //    bounded preview without re-parsing trailing records through policy).
+        let mut huge_ndjson = String::with_capacity((MAX_SUMMARY_EVENTS + 4_000) * 4);
+        huge_ndjson
+            .push_str("{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\n");
+        huge_ndjson.push_str("{\"type\":\"response.output_text.delta\",\"delta\":\"first-ok\"}\n");
+        for _ in 2..MAX_SUMMARY_EVENTS {
+            huge_ndjson.push_str("{}\n");
+        }
+        // Record 16,385 triggers truncation_conflict; thousands of trailing records follow.
+        for _ in 0..4_000 {
+            huge_ndjson.push_str("{\"type\":\"response.output_text.delta\",\"delta\":\"tail\"}\n");
+        }
+        let nd_sum = summarize_response_body("application/x-ndjson", huge_ndjson.as_bytes());
+        assert_eq!(nd_sum.model, None);
+        assert!(
+            nd_sum.model_conflict,
+            "R12-HTTP-M2: truncated NDJSON must short-circuit with model_conflict=true"
+        );
+        assert_eq!(nd_sum.text, "first-ok");
+
+        // 3. [R12-HTTP-M3] `parse_sse_preview` enforces `policy::MAX_SSE_EVENT_DATA_LINES` (4,096)
+        //    and `policy::MAX_SSE_EVENT_BYTES` (16 MiB) BEFORE joining/parsing/displaying.
+        // 3a. Exactly MAX_SSE_EVENT_DATA_LINES (4,096) data lines -> accepted & displayed.
+        let mut exact_lines_sse =
+            String::with_capacity(crate::policy::MAX_SSE_EVENT_DATA_LINES * 8 + 128);
+        exact_lines_sse.push_str("data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"at-line-limit\"}}\n");
+        for _ in 1..crate::policy::MAX_SSE_EVENT_DATA_LINES {
+            exact_lines_sse.push_str("data:\n");
+        }
+        exact_lines_sse.push('\n');
+        let (exact_preview, exact_trunc) = parse_sse_preview(exact_lines_sse.as_bytes());
+        assert!(!exact_trunc, "R12-HTTP-M3: exactly 4,096 data lines must be accepted");
+        assert_eq!(exact_preview, "at-line-limit");
+
+        // 3b. MAX_SSE_EVENT_DATA_LINES + 1 (4,097) data lines -> rejected before join/parse/display.
+        let mut over_lines_sse =
+            String::with_capacity(crate::policy::MAX_SSE_EVENT_DATA_LINES * 8 + 256);
+        over_lines_sse.push_str(
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"prior-ok\"}}\n\n",
+        );
+        over_lines_sse.push_str("data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"must-not-appear\"}}\n");
+        for _ in 1..=crate::policy::MAX_SSE_EVENT_DATA_LINES {
+            over_lines_sse.push_str("data:\n");
+        }
+        over_lines_sse.push('\n');
+        let over_lines_sum =
+            summarize_response_body("text/event-stream", over_lines_sse.as_bytes());
+        assert_eq!(over_lines_sum.model, None);
+        assert!(over_lines_sum.model_conflict);
+        assert_eq!(
+            over_lines_sum.text, "prior-ok",
+            "R12-HTTP-M3: >4,096-line SSE event must never be joined/parsed/displayed"
+        );
+
+        // 3c. Single SSE event exceeding MAX_SSE_EVENT_BYTES (16 MiB) -> rejected before parse/display.
+        let prefix_evt =
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"before-big\"}}\n\n";
+        let big_head =
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"oversized-hidden\"},\"pad\":\"";
+        let big_tail = "\"}\n\n";
+        let pad_len = crate::policy::MAX_SSE_EVENT_BYTES + 64;
+        let mut over_bytes_sse =
+            Vec::with_capacity(prefix_evt.len() + big_head.len() + pad_len + big_tail.len());
+        over_bytes_sse.extend_from_slice(prefix_evt.as_bytes());
+        over_bytes_sse.extend_from_slice(big_head.as_bytes());
+        over_bytes_sse.resize(over_bytes_sse.len() + pad_len, b'a');
+        over_bytes_sse.extend_from_slice(big_tail.as_bytes());
+        let over_bytes_sum = summarize_response_body("text/event-stream", &over_bytes_sse);
+        assert_eq!(over_bytes_sum.model, None);
+        assert!(over_bytes_sum.model_conflict);
+        assert_eq!(
+            over_bytes_sum.text, "before-big",
+            "R12-HTTP-M3: >16 MiB SSE event must never be joined/parsed/displayed"
+        );
+
+        // 4. [R12-HTTP-L5] `read_http_head_with_timeout` rejects an unterminated head immediately
+        //    at `MAX_HEADER_BYTES` without waiting for idle timeout or reading an extra byte.
+        struct StallAtLimitReader {
+            data: Vec<u8>,
+            pos: usize,
+            stall_after_data: bool,
+        }
+        impl AsyncRead for StallAtLimitReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.pos < self.data.len() {
+                    let take = (self.data.len() - self.pos).min(buf.remaining());
+                    buf.put_slice(&self.data[self.pos..self.pos + take]);
+                    self.pos += take;
+                    Poll::Ready(Ok(()))
+                } else if self.stall_after_data {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok(()))
+                }
+            }
+        }
+
+        // 4a. Unterminated exact MAX_HEADER_BYTES followed by stall -> immediate Malformed (NOT IdleTimeout).
+        let mut stalled = StallAtLimitReader {
+            data: vec![b'A'; MAX_HEADER_BYTES],
+            pos: 0,
+            stall_after_data: true,
+        };
+        let err = read_http_head_with_timeout(&mut stalled, Some(Duration::from_secs(5)))
+            .await
+            .expect_err("unterminated exact MAX_HEADER_BYTES head must reject immediately");
+        assert!(
+            matches!(err, HttpRequestReadError::Malformed(_)),
+            "R12-HTTP-L5: expected immediate Malformed, got {err:?}"
+        );
+        assert_eq!(
+            stalled.pos, MAX_HEADER_BYTES,
+            "R12-HTTP-L5: reader must stop at exact MAX_HEADER_BYTES"
+        );
+
+        // 4b. Unterminated > MAX_HEADER_BYTES -> rejects at exact MAX_HEADER_BYTES without reading byte 16,385.
+        let mut extra = StallAtLimitReader {
+            data: vec![b'B'; MAX_HEADER_BYTES + 32],
+            pos: 0,
+            stall_after_data: false,
+        };
+        let err2 = read_http_head_with_timeout(&mut extra, None)
+            .await
+            .expect_err("unterminated >MAX_HEADER_BYTES head must fail");
+        assert!(matches!(err2, HttpRequestReadError::Malformed(_)));
+        assert_eq!(
+            extra.pos, MAX_HEADER_BYTES,
+            "R12-HTTP-L5: must not consume byte MAX_HEADER_BYTES + 1"
+        );
+
+        // 4c. Valid head of EXACTLY MAX_HEADER_BYTES ending with `\r\n\r\n` -> accepted!
+        let prefix = b"GET / HTTP/1.1\r\nHost: api.openai.com\r\nX-Pad: ";
+        let suffix = b"\r\n\r\n";
+        let mut exact_valid = Vec::with_capacity(MAX_HEADER_BYTES);
+        exact_valid.extend_from_slice(prefix);
+        exact_valid.resize(MAX_HEADER_BYTES - suffix.len(), b'x');
+        exact_valid.extend_from_slice(suffix);
+        assert_eq!(exact_valid.len(), MAX_HEADER_BYTES);
+        let mut exact_reader = StallAtLimitReader {
+            data: exact_valid.clone(),
+            pos: 0,
+            stall_after_data: true,
+        };
+        let ok_head = read_http_head_with_timeout(&mut exact_reader, Some(Duration::from_secs(5)))
+            .await
+            .expect("exact MAX_HEADER_BYTES terminated head must succeed")
+            .expect("Some head");
+        assert_eq!(ok_head.as_slice(), exact_valid.as_slice());
+        assert_eq!(exact_reader.pos, MAX_HEADER_BYTES);
+    }
+
+    #[tokio::test]
+    async fn test_r13_http_head_hook_trailers_oauth_query_jwt_and_cap() {
+        // 1. [R13-HTTP-H1] `read_http_request_with_expect_and_head_hook` invokes `on_head`
+        //    IMMEDIATELY upon `\r\n\r\n` arrival — BEFORE Expect rejection or body timeout/EOF.
+        {
+            let (mut cli, mut srv) = tokio::io::duplex(4096);
+            cli.write_all(
+                b"POST /v1internal:countTokens HTTP/1.1\r\n\
+                  Host: daily-cloudcode-pa.googleapis.com\r\n\
+                  Authorization: Bearer r13-expect-head-token\r\n\
+                  Expect: custom-unsupported\r\n\
+                  Content-Length: 4\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut captured = Vec::new();
+            let err = read_http_request_with_expect_and_head_hook(
+                &mut srv,
+                Some(Duration::from_secs(2)),
+                Some(Duration::from_secs(2)),
+                |raw_head| {
+                    captured.extend_from_slice(raw_head);
+                    Ok(())
+                },
+            )
+            .await
+            .expect_err("unsupported Expect must return ExpectationFailed");
+            assert!(matches!(err, HttpRequestReadError::ExpectationFailed));
+            assert!(
+                String::from_utf8_lossy(&captured).contains("r13-expect-head-token"),
+                "R13-H1: head hook must fire BEFORE Expect validation"
+            );
+        }
+        {
+            // Partial unterminated head + EOF leaves partial bytes in caller-owned buffer.
+            let (mut cli, mut srv) = tokio::io::duplex(4096);
+            cli.write_all(b"POST / HTTP/1.1\r\nAuthorization: Bearer partial-head-tok")
+                .await
+                .unwrap();
+            drop(cli);
+            let mut partial = Zeroizing::new(Vec::with_capacity(MAX_HEADER_BYTES));
+            let err = read_http_head_into_with_timeout(&mut srv, &mut partial, None)
+                .await
+                .expect_err("EOF mid-head must fail");
+            assert!(matches!(err, HttpRequestReadError::Malformed(_)));
+            assert!(
+                !partial.is_empty(),
+                "R13-H1: partial head bytes must remain observable on premature EOF"
+            );
+        }
+
+        // 2. [R13-HTTP-H2] Framing-only `HttpResponseStreamTracker` captures chunked response
+        //    trailers AND secret trailer headers before returning chunked completion.
+        {
+            let mut tracker = HttpResponseStreamTracker::new_framing_only("POST");
+            tracker
+                .feed(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                      2\r\nok\r\n0\r\nSet-Cookie: tr_sess=opaque-trailer-777; HttpOnly\r\n",
+                )
+                .unwrap();
+            assert!(!tracker.is_complete());
+            assert!(
+                tracker.completed_chunked_trailer_head().is_none(),
+                "R13-H2: trailer head must not be exposed before final CRLF"
+            );
+            tracker.feed(b"X-Trace: done\r\n\r\n").unwrap();
+            assert!(tracker.is_complete());
+            assert!(
+                tracker.accumulated_secret_headers().iter().any(|(k, v)| {
+                    k == "set-cookie" && v == b"tr_sess=opaque-trailer-777; HttpOnly"
+                }),
+                "R13-H2: framing-only tracker must retain secret chunked trailer headers"
+            );
+            let trailer_head = tracker
+                .take_completed_trailer_head()
+                .expect("completed chunked trailer head must be present");
+            assert_eq!(
+                trailer_head.as_slice(),
+                b"HTTP/1.1 200 OK\r\nSet-Cookie: tr_sess=opaque-trailer-777; HttpOnly\r\nX-Trace: done\r\n\r\n"
+            );
+            assert!(
+                tracker.take_completed_trailer_head().is_none(),
+                "take_completed_trailer_head must clear buffer after taking"
+            );
+
+            // Trailer-less chunked response exposes None.
+            let mut empty_tr = HttpResponseStreamTracker::new_framing_only("GET");
+            empty_tr
+                .feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+                .unwrap();
+            assert!(empty_tr.is_complete());
+            assert!(empty_tr.completed_chunked_trailer_head().is_none());
+        }
+
+        // 3. [R13-HTTP-M3] `extract_oauth_query_credential_values_from_target` extracts repeated
+        //    and percent-decoded OAuth/API query credentials across all recognized names.
+        {
+            let target = "/oauth2/v1/tokeninfo?alt=json&access_token=ya29%2Efirst_tok&access%5Ftoken=ya29.second_tok;ID_TOKEN=id%2Ftok%2B3&refresh_token=rt4&token=t5&key=k6&api-key=ak7&code=c8&client_secret=cs9&code%2Dverifier=cv10#frag";
+            let vals: Vec<String> = extract_oauth_query_credential_values_from_target(target)
+                .into_iter()
+                .map(|z| z.to_string())
+                .collect();
+            assert_eq!(
+                vals,
+                vec![
+                    "ya29.first_tok",
+                    "ya29.second_tok;ID_TOKEN=id/tok+3",
+                    "ya29.second_tok",
+                    "id/tok+3",
+                    "rt4",
+                    "t5",
+                    "k6",
+                    "ak7",
+                    "c8",
+                    "cs9",
+                    "cv10",
+                ]
+            );
+            assert!(extract_oauth_query_credential_values_from_target("/oauth2/v2/userinfo?alt=json").is_empty());
+        }
+
+        // 4. [R13-HTTP-M4 + M5] JWT claim traversal descends through arrays under depth caps AND
+        //    fails closed on ANY object-shaped JWT payload parse error (including numeric range).
+        {
+            let b64url = |raw: &[u8]| -> String {
+                String::from_utf8(base64_encode_standard(raw))
+                    .unwrap()
+                    .replace('+', "-")
+                    .replace('/', "_")
+                    .trim_end_matches('=')
+                    .to_string()
+            };
+            let make_jwt = |payload_json: &[u8]| -> Vec<u8> {
+                let h = b64url(br#"{"alg":"RS256","typ":"JWT"}"#);
+                let p = b64url(payload_json);
+                format!("{h}.{p}.sig_segment_value_123456").into_bytes()
+            };
+
+            // M4a: Object inside array carries identity claim -> detected!
+            let jwt_arr_obj = make_jwt(
+                br#"{"identities":[{"provider":"google","email":"alice-arr-m4@corp.example"}]}"#,
+            );
+            let leaks = scan_for_typed_secret_leaks(
+                &[("body", b"leaked alice-arr-m4@corp.example here")],
+                &[TypedSecretSlice {
+                    header_name: "authorization",
+                    value: &jwt_arr_obj,
+                }],
+            );
+            assert!(
+                !leaks.is_empty(),
+                "R13-HTTP-M4: identity claim inside object-in-array must be detected"
+            );
+
+            // M4b: String directly inside array under identity key -> detected!
+            let jwt_id_arr = make_jwt(br#"{"email":["bob-direct-arr@corp.example"]}"#);
+            let leaks_id_arr = scan_for_typed_secret_leaks(
+                &[("body", b"leaked bob-direct-arr@corp.example here")],
+                &[TypedSecretSlice {
+                    header_name: "authorization",
+                    value: &jwt_id_arr,
+                }],
+            );
+            assert!(
+                !leaks_id_arr.is_empty(),
+                "R13-HTTP-M4: string inside array under identity key must be detected"
+            );
+
+            // M4c: Nonempty array past depth cap (depth == 4) -> fail closed!
+            let jwt_deep_arr =
+                make_jwt(br#"{"a":{"b":{"c":{"d":[{"email":"deep-m4@corp.example"}]}}}}"#);
+            let leaks_deep = scan_for_typed_secret_leaks(
+                &[("body", b"clean benign prompt")],
+                &[TypedSecretSlice {
+                    header_name: "authorization",
+                    value: &jwt_deep_arr,
+                }],
+            );
+            assert!(
+                leaks_deep
+                    .iter()
+                    .any(|l| l.contains("incomplete JWT claim inspection")),
+                "R13-HTTP-M4: nonempty array past depth cap must fail closed, got: {leaks_deep:?}"
+            );
+
+            // M4d: Empty array at depth cap -> does NOT falsely fail closed!
+            let jwt_empty_deep_arr = make_jwt(br#"{"a":{"b":{"c":{"d":{"e":[]}}}}}"#);
+            let leaks_empty = scan_for_typed_secret_leaks(
+                &[("body", b"clean benign prompt")],
+                &[TypedSecretSlice {
+                    header_name: "authorization",
+                    value: &jwt_empty_deep_arr,
+                }],
+            );
+            assert!(
+                leaks_empty.is_empty(),
+                "R13-HTTP-M4: empty array at depth cap must not fail closed, got: {leaks_empty:?}"
+            );
+
+            // M5: Syntactically valid JSON number outside f64 range in object-shaped JWT payload ->
+            //     serde_json fails -> MUST latch incomplete_inspection (fail closed)!
+            let jwt_big_num =
+                make_jwt(br#"{"big":1e99999,"email":"hidden-by-num-m5@corp.example"}"#);
+            let leaks_num = scan_for_typed_secret_leaks(
+                &[("body", b"clean benign prompt")],
+                &[TypedSecretSlice {
+                    header_name: "authorization",
+                    value: &jwt_big_num,
+                }],
+            );
+            assert!(
+                leaks_num
+                    .iter()
+                    .any(|l| l.contains("incomplete JWT claim inspection")),
+                "R13-HTTP-M5: numeric parse error on object-shaped JWT must fail closed, got: {leaks_num:?}"
+            );
+        }
+
+        // 5. [R13-HTTP-L2] `HttpResponseStreamTracker` rejects an unterminated response head at
+        //    EXACTLY `MAX_RESPONSE_HEADER_BYTES` immediately, while accepting an exact-cap
+        //    terminated head.
+        {
+            let mut t_unterm = HttpResponseStreamTracker::new();
+            let mut exact_unterm = Vec::with_capacity(MAX_RESPONSE_HEADER_BYTES);
+            exact_unterm.extend_from_slice(b"HTTP/1.1 200 OK\r\nX-Pad: ");
+            exact_unterm.resize(MAX_RESPONSE_HEADER_BYTES, b'A');
+            assert_eq!(exact_unterm.len(), MAX_RESPONSE_HEADER_BYTES);
+            assert!(
+                t_unterm.feed(&exact_unterm).is_err(),
+                "R13-HTTP-L2: unterminated response head at exact MAX_RESPONSE_HEADER_BYTES must reject immediately"
+            );
+
+            let mut t_term = HttpResponseStreamTracker::new();
+            let prefix = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Pad: ";
+            let suffix = b"\r\n\r\n";
+            let mut exact_term = Vec::with_capacity(MAX_RESPONSE_HEADER_BYTES);
+            exact_term.extend_from_slice(prefix);
+            exact_term.resize(MAX_RESPONSE_HEADER_BYTES - suffix.len(), b'B');
+            exact_term.extend_from_slice(suffix);
+            assert_eq!(exact_term.len(), MAX_RESPONSE_HEADER_BYTES);
+            t_term
+                .feed(&exact_term)
+                .expect("exact MAX_RESPONSE_HEADER_BYTES terminated head must succeed");
+            assert!(t_term.is_complete());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_r14_http_h1_h2_m4_m5_m6_trailers_location_jwt_and_exact_query_bytes() {
+        let b64url = |raw: &[u8]| -> String {
+            String::from_utf8(base64_encode_standard(raw))
+                .unwrap()
+                .replace('+', "-")
+                .replace('/', "_")
+                .trim_end_matches('=')
+                .to_string()
+        };
+
+        // 1. [R14-HTTP-H1] Chunked HTTP request trailer capture invokes `on_trailer` as each
+        //    validated trailer is parsed, aborts immediately on hook error, and notifies `&[]` on
+        //    truncated/malformed trailers.
+        {
+            let (mut cli, mut srv) = tokio::io::duplex(4096);
+            let wire = concat!(
+                "POST /v1/messages HTTP/1.1\r\n",
+                "Host: api.example.com\r\n",
+                "Transfer-Encoding: chunked\r\n\r\n",
+                "4\r\nbody\r\n",
+                "0\r\n",
+                "Authorization: Bearer trailer-secret-111\r\n",
+                "X-Api-Key: trailer-key-222\r\n",
+                "\r\n"
+            );
+            cli.write_all(wire.as_bytes()).await.unwrap();
+            cli.shutdown().await.unwrap();
+
+            let mut head_buf = Zeroizing::new(Vec::new());
+            assert!(
+                read_http_head_into_with_timeout(&mut srv, &mut head_buf, None)
+                    .await
+                    .unwrap()
+            );
+            let mut captured_trailers: Vec<Vec<u8>> = Vec::new();
+            let (_head, body) = read_http_request_body_after_head_with_trailer_hook(
+                &mut srv,
+                head_buf,
+                None,
+                None,
+                |trailer_head| {
+                    captured_trailers.push(trailer_head.to_vec());
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(body, b"body");
+            assert_eq!(captured_trailers.len(), 2);
+            assert_eq!(
+                captured_trailers[0],
+                b"POST / HTTP/1.1\r\nAuthorization: Bearer trailer-secret-111\r\n\r\n"
+            );
+            assert_eq!(
+                captured_trailers[1],
+                b"POST / HTTP/1.1\r\nX-Api-Key: trailer-key-222\r\n\r\n"
+            );
+        }
+
+        // H1b: Recording failure on first trailer aborts immediately before reading later trailers.
+        {
+            let (mut cli, mut srv) = tokio::io::duplex(4096);
+            let wire = concat!(
+                "POST /v1/messages HTTP/1.1\r\n",
+                "Host: api.example.com\r\n",
+                "Transfer-Encoding: chunked\r\n\r\n",
+                "0\r\n",
+                "Authorization: Bearer trailer-abort-1\r\n",
+                "X-Api-Key: trailer-never-seen-2\r\n",
+                "\r\n"
+            );
+            cli.write_all(wire.as_bytes()).await.unwrap();
+            cli.shutdown().await.unwrap();
+
+            let mut seen = Vec::new();
+            let err = read_http_request_with_expect_and_hooks(
+                &mut srv,
+                None,
+                None,
+                |_| Ok(()),
+                |t| {
+                    seen.push(t.to_vec());
+                    anyhow::bail!("simulated credential tracker overflow on trailer")
+                },
+            )
+            .await
+            .expect_err("trailer hook error must abort chunked request read");
+            assert!(matches!(err, HttpRequestReadError::Malformed(_)));
+            assert_eq!(seen.len(), 1);
+            assert!(seen[0].windows(15).any(|w| w == b"trailer-abort-1"));
+        }
+
+        // H1c: Truncated trailer notifies `on_trailer(&[])` after recording any earlier complete trailer.
+        {
+            let (mut cli, mut srv) = tokio::io::duplex(4096);
+            let wire = concat!(
+                "POST /v1/messages HTTP/1.1\r\n",
+                "Host: api.example.com\r\n",
+                "Transfer-Encoding: chunked\r\n\r\n",
+                "0\r\n",
+                "Authorization: Bearer trailer-before-eof\r\n",
+                "X-Api-Key: truncated-without-crlf"
+            );
+            cli.write_all(wire.as_bytes()).await.unwrap();
+            cli.shutdown().await.unwrap();
+
+            let mut events: Vec<Vec<u8>> = Vec::new();
+            let err = read_http_request_with_expect_and_hooks(
+                &mut srv,
+                None,
+                None,
+                |_| Ok(()),
+                |t| {
+                    events.push(t.to_vec());
+                    Ok(())
+                },
+            )
+            .await
+            .expect_err("truncated trailer must fail");
+            assert!(matches!(err, HttpRequestReadError::Malformed(_)));
+            assert_eq!(events.len(), 2);
+            assert!(events[0].windows(18).any(|w| w == b"trailer-before-eof"));
+            assert!(
+                events[1].is_empty(),
+                "R14-HTTP-H1: truncated trailer must notify incomplete capture via empty slice"
+            );
+        }
+
+        // 2. [R14-HTTP-H2] Extract recognized credential parameters from `Location` redirect
+        //    query strings AND fragments (including SPA `#/callback?code=...`) in
+        //    `extract_secret_response_headers_raw`, `extract_secret_response_header_values`, AND
+        //    `HttpResponseStreamTracker`, while keeping benign redirects empty.
+        {
+            let loc_query = b"http://127.0.0.1:8080/callback?code=oauth_code_998877&state=ok";
+            let loc_frag = b"http://127.0.0.1:8080/cb#access_token=tok_frag_112233&id_token=id_frag_445566&token_type=Bearer";
+            let loc_spa = b"https://app.example/#/callback?code=spa_code_778899&api-key=spa_key_123456";
+            let loc_non_utf8 = b"http://127.0.0.1:8080/cb?code=%ff%feraw_code_1234";
+            let extracted = extract_secret_response_headers_raw([
+                ("Location", loc_query.as_slice()),
+                ("Location", loc_frag.as_slice()),
+                ("Location", loc_spa.as_slice()),
+                ("Location", loc_non_utf8.as_slice()),
+                ("Location", b"https://example.com/benign?page=2&lang=en".as_slice()),
+            ]);
+            let expected_pairs: &[(&str, &[u8])] = &[
+                ("oauth-code", b"oauth_code_998877"),
+                ("oauth-access-token", b"tok_frag_112233"),
+                ("oauth-id-token", b"id_frag_445566"),
+                ("oauth-code", b"spa_code_778899"),
+                ("oauth-api-key", b"spa_key_123456"),
+                ("oauth-code", b"\xff\xferaw_code_1234"),
+            ];
+            assert_eq!(extracted.len(), expected_pairs.len());
+            for &(want_label, want_val) in expected_pairs {
+                assert!(
+                    extracted
+                        .iter()
+                        .any(|(label, v)| label == want_label && v.as_slice() == want_val),
+                    "R14-HTTP-H2 / R15-HTTP-M3: missing typed Location redirect credential ({want_label}, {want_val:?}) in {extracted:?}"
+                );
+            }
+
+            // Benign Location without credential params extracts nothing.
+            assert!(
+                extract_secret_response_header_values(&[(
+                    "Location".into(),
+                    "https://example.com/docs?page=1#section-2".into(),
+                )])
+                .is_empty()
+            );
+
+            // HttpResponseStreamTracker captures Location redirect credentials in final headers
+            // AND chunked trailers.
+            let mut tracker = HttpResponseStreamTracker::new();
+            let raw_resp = concat!(
+                "HTTP/1.1 302 Found\r\n",
+                "Location: http://127.0.0.1/cb?code=stream_redirect_code_1\r\n",
+                "Content-Length: 0\r\n\r\n"
+            );
+            tracker.feed(raw_resp.as_bytes()).unwrap();
+            assert!(tracker.is_complete());
+            assert!(
+                tracker
+                    .accumulated_secret_header_values()
+                    .contains(&b"stream_redirect_code_1".to_vec()),
+                "R14-HTTP-H2: HttpResponseStreamTracker must capture Location redirect code"
+            );
+        }
+
+        // 3. [R14-HTTP-M4] Duplicate-key-rejecting JSON parsing in `extract_jwt_claim_needles`
+        //    so duplicate keys in JWT payloads can NEVER silently overwrite an earlier identity
+        //    claim (latches `incomplete_inspection` fail-closed).
+        {
+            let hdr = b64url(br#"{"alg":"RS256","typ":"JWT"}"#);
+            let dup_payload = b64url(
+                br#"{"email":"hidden-earlier@corp.example","email":"benign@example.com","sub":"user_dup_1"}"#,
+            );
+            let dup_jwt = format!("Bearer {hdr}.{dup_payload}.sig_r14_m4").into_bytes();
+            let leaks = scan_for_typed_secret_leaks(
+                &[("body", b"clean benign prompt")],
+                &[TypedSecretSlice {
+                    header_name: "authorization",
+                    value: &dup_jwt,
+                }],
+            );
+            assert!(
+                leaks
+                    .iter()
+                    .any(|l| l.contains("incomplete JWT claim inspection")),
+                "R14-HTTP-M4: duplicate keys in JWT payload must fail closed, got: {leaks:?}"
+            );
+
+            // Nested duplicate keys must also fail closed.
+            let nested_dup_payload = b64url(
+                br#"{"https://api.openai.com/auth":{"chatgpt_user_id":"user-SecretFirst","chatgpt_user_id":"user-Second"}}"#,
+            );
+            let nested_dup_jwt =
+                format!("Bearer {hdr}.{nested_dup_payload}.sig_r14_m4n").into_bytes();
+            let nested_leaks = scan_for_typed_secret_leaks(
+                &[("body", b"clean benign prompt")],
+                &[TypedSecretSlice {
+                    header_name: "authorization",
+                    value: &nested_dup_jwt,
+                }],
+            );
+            assert!(
+                nested_leaks
+                    .iter()
+                    .any(|l| l.contains("incomplete JWT claim inspection")),
+                "R14-HTTP-M4: nested duplicate keys in JWT payload must fail closed, got: {nested_leaks:?}"
+            );
+        }
+
+        // 4. [R14-HTTP-M5] `is_jose_protected_header_b64url` fails closed on EVERY object-shaped
+        //    parse error (out-of-range JSON numbers, duplicate keys, syntax errors), NOT just
+        //    recursion limits.
+        {
+            let big_num_hdr = b64url(br#"{"big":1e99999,"alg":"HS256"}"#);
+            let big_num_non_eyj = b64url(br#"{ "big": 1e99999, "alg": "none" }"#);
+            let dup_key_hdr = b64url(br#"{ "alg": "none", "alg": "HS256" }"#);
+            assert!(
+                !big_num_non_eyj.starts_with("eyJ"),
+                "test vector must exercise structural JOSE parser (non-eyJ)"
+            );
+            assert!(is_jose_protected_header_b64url(big_num_hdr.as_bytes()));
+            assert!(is_jose_protected_header_b64url(big_num_non_eyj.as_bytes()));
+            assert!(is_jose_protected_header_b64url(dup_key_hdr.as_bytes()));
+
+            let payload_b64 = b64url(br#"{"sub":"user_m5"}"#);
+            assert!(contains_embedded_jwt(&format!(
+                "{big_num_non_eyj}.{payload_b64}."
+            )));
+            assert!(contains_embedded_jwt(&format!(
+                "{dup_key_hdr}.{payload_b64}.sig"
+            )));
+            // Valid non-JOSE JSON object remains non-sensitive.
+            assert!(!is_jose_protected_header_b64url(
+                b64url(br#"{"big":123,"hello":"world"}"#).as_bytes()
+            ));
+        }
+
+        // 5. [R14-HTTP-M6] `extract_typed_oauth_query_credentials_from_target` preserves BOTH
+        //    distinct `param_kind` labels AND exact lossless non-UTF-8 decoded octets.
+        {
+            let target = "/oauth2/v1/tokeninfo?access_token=acc_tok_1&id-token=id_tok_2&refresh_token=ref_tok_3&api_key=api_k_4&key=k_5&client_secret=csec_6&code=code_7&code_verifier=ver_8&token=gen_9&access_token=%ff%fe_raw_bytes_10&alt=json";
+            let creds = extract_typed_oauth_query_credentials_from_target(target);
+            let expected: &[(&str, &[u8], bool)] = &[
+                ("oauth-access-token", b"acc_tok_1", false),
+                ("oauth-id-token", b"id_tok_2", false),
+                ("oauth-refresh-token", b"ref_tok_3", false),
+                ("oauth-api-key", b"api_k_4", false),
+                ("oauth-api-key", b"k_5", false),
+                ("oauth-client-secret", b"csec_6", false),
+                ("oauth-code", b"code_7", false),
+                ("oauth-code-verifier", b"ver_8", false),
+                ("oauth-generic-token", b"gen_9", false),
+                ("oauth-access-token", b"\xff\xfe_raw_bytes_10", true),
+            ];
+            assert_eq!(creds.len(), expected.len());
+            for (got, &(kind, want_bytes, want_invalid)) in creds.iter().zip(expected.iter()) {
+                assert_eq!(got.param_kind, kind);
+                assert_eq!(got.bytes.as_slice(), want_bytes);
+                assert_eq!(got.raw_utf8_invalid, want_invalid);
+            }
+            // Verify lossless raw non-UTF-8 octets catch exact-byte echoes in leak scanning!
+            let raw_cred = &creds[9];
+            let leaks = scan_for_typed_secret_leaks(
+                &[("echo", b"prefix \xff\xfe_raw_bytes_10 suffix")],
+                &[TypedSecretSlice {
+                    header_name: raw_cred.param_kind,
+                    value: raw_cred.bytes.as_slice(),
+                }],
+            );
+            assert!(
+                !leaks.is_empty(),
+                "R14-HTTP-M6: exact lossless non-UTF-8 bytes must match exact-byte echoes"
+            );
+            // Verify redacted Debug never prints raw credential bytes.
+            let dbg = format!("{:?}", creds[0]);
+            assert!(!dbg.contains("acc_tok_1"));
+            assert!(dbg.contains("<REDACTED"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_r15_http_m3_m4_l7_redirect_types_form_decoding_and_trailer_capacity() {
+        // 1. [R15-HTTP-M3] Redirect `Location` credentials preserve exact `cred.param_kind`
+        //    (e.g. `oauth-access-token`, `oauth-id-token`, `oauth-code`) AND retain `param_kind`
+        //    in the deduplication key so identical token bytes under distinct parameter types are
+        //    both preserved without collapsing to `"location-oauth-param"`.
+        {
+            let loc = b"https://127.0.0.1:8080/cb#access_token=shared_tok_val&id_token=shared_tok_val&code=code_only_val";
+            let extracted = extract_secret_response_headers_raw([("Location", loc.as_slice())]);
+            assert!(
+                extracted
+                    .iter()
+                    .any(|(k, v)| k == "oauth-access-token" && v == b"shared_tok_val"),
+                "R15-HTTP-M3: access_token redirect param must keep oauth-access-token label: {extracted:?}"
+            );
+            assert!(
+                extracted
+                    .iter()
+                    .any(|(k, v)| k == "oauth-id-token" && v == b"shared_tok_val"),
+                "R15-HTTP-M3: id_token with identical bytes must NOT collide in dedup key: {extracted:?}"
+            );
+            assert!(
+                extracted
+                    .iter()
+                    .any(|(k, v)| k == "oauth-code" && v == b"code_only_val"),
+                "R15-HTTP-M3: code redirect param must keep oauth-code label: {extracted:?}"
+            );
+            assert!(
+                !extracted.iter().any(|(k, _)| k == "location-oauth-param"),
+                "R15-HTTP-M3: must not collapse redirect credentials to location-oauth-param"
+            );
+
+            // HttpResponseStreamTracker also preserves exact `param_kind` across final headers
+            // and chunked trailers.
+            let mut tracker = HttpResponseStreamTracker::new();
+            let raw = concat!(
+                "HTTP/1.1 302 Found\r\n",
+                "Location: http://127.0.0.1/cb#access_token=same_stream_tok&id_token=same_stream_tok\r\n",
+                "Content-Length: 0\r\n\r\n"
+            );
+            tracker.feed(raw.as_bytes()).unwrap();
+            assert!(tracker.is_complete());
+            let hdrs = tracker.accumulated_secret_headers();
+            assert!(hdrs.contains(&("oauth-access-token".to_string(), b"same_stream_tok".to_vec())));
+            assert!(hdrs.contains(&("oauth-id-token".to_string(), b"same_stream_tok".to_vec())));
+        }
+
+        // 2. [R15-HTTP-M4] Standard WHATWG `application/x-www-form-urlencoded` decoding decodes
+        //    raw `+` as space (`0x20`), `%2B` as literal `+`, and keeps raw `;` intact as value
+        //    data — while defensively capturing literal-`+` and legacy `;`-split interpretations
+        //    additionally without losing the standard form value!
+        {
+            let target = "/cb?code=part+one%2Btwo;tail+three&access_token=tok+with+space%2Bplus";
+            let creds = extract_typed_oauth_query_credentials_from_target(target);
+            let has = |kind: &str, bytes: &[u8]| {
+                creds
+                    .iter()
+                    .any(|c| c.param_kind == kind && c.bytes.as_slice() == bytes)
+            };
+            // Standard WHATWG form value for `code`: `+` -> space, `%2B` -> `+`, `;` kept in value!
+            assert!(
+                has("oauth-code", b"part one+two;tail three"),
+                "R15-HTTP-M4: missing WHATWG form-decoded value with raw ';' and '+': {creds:?}"
+            );
+            // Defensive literal-`+` interpretation of full value:
+            assert!(
+                has("oauth-code", b"part+one+two;tail+three"),
+                "R15-HTTP-M4: missing defensive literal-'+' interpretation: {creds:?}"
+            );
+            // Defensive legacy `;`-split interpretation:
+            assert!(
+                has("oauth-code", b"part one+two"),
+                "R15-HTTP-M4: missing legacy ';'-split WHATWG interpretation: {creds:?}"
+            );
+            assert!(
+                has("oauth-code", b"part+one+two"),
+                "R15-HTTP-M4: missing legacy ';'-split literal-'+' interpretation: {creds:?}"
+            );
+            // Standard WHATWG form value for `access_token`:
+            assert!(
+                has("oauth-access-token", b"tok with space+plus"),
+                "R15-HTTP-M4: missing WHATWG form-decoded access_token: {creds:?}"
+            );
+            assert!(
+                has("oauth-access-token", b"tok+with+space+plus"),
+                "R15-HTTP-M4: missing literal-'+' access_token: {creds:?}"
+            );
+
+            // Also verify redirect `Location` extraction captures standard WHATWG value with `;` and `+`!
+            let loc = b"http://127.0.0.1/cb?access_token=abc+def;ghi=1&state=ok#id_token=id+one;two";
+            let loc_extracted = extract_secret_response_headers_raw([("Location", loc.as_slice())]);
+            assert!(
+                loc_extracted
+                    .iter()
+                    .any(|(k, v)| k == "oauth-access-token" && v == b"abc def;ghi=1"),
+                "R15-HTTP-M4: Location query must capture WHATWG form value: {loc_extracted:?}"
+            );
+            assert!(
+                loc_extracted
+                    .iter()
+                    .any(|(k, v)| k == "oauth-id-token" && v == b"id one;two"),
+                "R15-HTTP-M4: Location fragment must capture WHATWG form value: {loc_extracted:?}"
+            );
+
+            // Value with `%2B` ONLY (no literal `+`) produces a single exact value with `+`.
+            let pct_only = extract_typed_oauth_query_credentials_from_target("/cb?code=a%2Bb");
+            assert_eq!(pct_only.len(), 1);
+            assert_eq!(pct_only[0].param_kind, "oauth-code");
+            assert_eq!(pct_only[0].bytes.as_slice(), b"a+b");
+        }
+
+        // 3. [R15-HTTP-L7] Pre-reserved trailer buffer (`MAX_TRAILER_BYTES + 1`) never reallocates
+        //    when reading long (> 256 B up to exact `MAX_TRAILER_BYTES - 2`) trailer lines, and
+        //    `read_chunked_body_exact_with_timeout_and_trailer_hook` captures long credential
+        //    trailers cleanly.
+        {
+            let max_line = MAX_TRAILER_BYTES - 2;
+            let mut buf = Zeroizing::new(Vec::with_capacity(MAX_TRAILER_BYTES + 1));
+            let ptr_before = buf.as_ptr();
+            let cap_before = buf.capacity();
+            let mut wire = b"Authorization: Bearer ".to_vec();
+            wire.resize(max_line, b'X');
+            wire.extend_from_slice(b"\r\n");
+            let mut cursor = std::io::Cursor::new(&wire);
+            read_crlf_line_into_with_timeout(&mut cursor, &mut buf, MAX_TRAILER_BYTES, None)
+                .await
+                .expect("exact bounded trailer line must read cleanly");
+            assert_eq!(buf.len(), max_line);
+            assert_eq!(
+                buf.as_ptr(),
+                ptr_before,
+                "R15-HTTP-L7: pre-reserved trailer buffer MUST NOT reallocate"
+            );
+            assert_eq!(buf.capacity(), cap_before);
+
+            // End-to-end chunked request with > 4 KiB credential trailer line succeeds and fires
+            // the trailer hook with the complete credential trailer.
+            let long_secret = "S".repeat(4096);
+            let chunked = format!("0\r\nAuthorization: Bearer {long_secret}\r\n\r\n");
+            let mut seen_trailers: Vec<Vec<u8>> = Vec::new();
+            let mut cursor2 = std::io::Cursor::new(chunked.as_bytes());
+            let body = read_chunked_body_exact_with_timeout_and_trailer_hook(
+                &mut cursor2,
+                None,
+                |t| {
+                    seen_trailers.push(t.to_vec());
+                    Ok(())
+                },
+            )
+            .await
+            .expect("long credential trailer must succeed");
+            assert!(body.is_empty());
+            assert_eq!(seen_trailers.len(), 1);
+            assert!(
+                String::from_utf8_lossy(&seen_trailers[0])
+                    .contains(&format!("Authorization: Bearer {long_secret}"))
+            );
+        }
+
+        // 4. [R15-Proxy-M2 support] `HttpResponseStreamTracker` preserves completed head ranges
+        //    and validated trailers even when poisoned by a subsequent framing error or EOF.
+        {
+            let mut tr_head_err = HttpResponseStreamTracker::new_framing_only("POST");
+            let wire = b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=s_err_1\r\nTransfer-Encoding: chunked\r\n\r\nNOTHEX\r\n";
+            assert!(tr_head_err.feed(wire).is_err());
+            assert_eq!(tr_head_err.completed_head_ranges().len(), 1);
+            let (s, e) = tr_head_err.completed_head_ranges()[0];
+            let head = tr_head_err.wire_slice(s, e).expect("completed head still in raw");
+            assert!(String::from_utf8_lossy(head).contains("Set-Cookie: sid=s_err_1"));
+
+            let mut tr_trailer_eof = HttpResponseStreamTracker::new_framing_only("POST");
+            tr_trailer_eof
+                .feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nSet-Cookie: tr=s_eof_2\r\n")
+                .unwrap();
+            tr_trailer_eof.mark_eof();
+            assert!(!tr_trailer_eof.is_complete());
+            let taken = tr_trailer_eof
+                .take_validated_trailer_head()
+                .expect("validated trailer must remain extractable after EOF");
+            assert!(String::from_utf8_lossy(&taken).contains("Set-Cookie: tr=s_eof_2"));
+            assert!(tr_trailer_eof.take_validated_trailer_head().is_none());
+        }
     }
 }
