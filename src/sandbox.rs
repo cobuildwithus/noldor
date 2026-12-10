@@ -9136,6 +9136,11 @@ pub fn build_codex_command_with_run_options(
     Ok(cmd)
 }
 
+/// Default AGY settings JSON passed when `allow_tools` is false so headless `agy` does not run
+/// in `"auto"` mode (which spawns non-frontier classifier/search model calls and crashes headless
+/// sessions when a tool requires interactive `"command"` approval).
+pub const AGY_NO_TOOLS_SETTINGS: &str = r#"{"agentMode":"","toolPermission":"strict","permissions":{"deny":["command(*)","write_file(*)","read_file(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}"#;
+
 /// Builds a `tokio::process::Command` to launch Antigravity CLI (`agy`) inside
 /// `workspace.workdir()`, routed through the ephemeral local loopback HTTPS proxy
 /// (`proxy_url`), trusting the combined CA bundle at `ca_bundle_path`, with strict
@@ -9373,6 +9378,7 @@ pub fn build_agy_command_with_run_options(
     cmd.arg("--disable-slash-commands");
     if !options.allow_tools {
         cmd.arg("--sandbox");
+        cmd.arg(format!("--settings={AGY_NO_TOOLS_SETTINGS}"));
     }
 
     if let Some(ref m) = effective_model {
@@ -15231,6 +15237,7 @@ mod tests {
             vec![
                 "--disable-slash-commands".to_string(),
                 "--sandbox".to_string(),
+                format!("--settings={AGY_NO_TOOLS_SETTINGS}"),
                 "--model=gemini-3.1-pro".to_string(),
                 "-p=What is 2+2?".to_string(),
                 "--effort=high".to_string(),
@@ -15300,6 +15307,7 @@ mod tests {
             vec![
                 "--disable-slash-commands".to_string(),
                 "--sandbox".to_string(),
+                format!("--settings={AGY_NO_TOOLS_SETTINGS}"),
             ]
         );
         // With `allow_tools=true`, `--sandbox` is omitted.
@@ -20866,6 +20874,7 @@ mod tests {
             vec![
                 "--disable-slash-commands".to_string(),
                 "--sandbox".to_string(),
+                format!("--settings={AGY_NO_TOOLS_SETTINGS}"),
                 "--effort=high".to_string(),
                 "-p=hello".to_string(),
             ]
@@ -20915,6 +20924,7 @@ mod tests {
             vec![
                 "--disable-slash-commands".to_string(),
                 "--sandbox".to_string(),
+                format!("--settings={AGY_NO_TOOLS_SETTINGS}"),
                 "--model=gemini-3.1-pro-high".to_string(),
                 "-p=hello".to_string(),
             ]
@@ -20946,6 +20956,7 @@ mod tests {
             vec![
                 "--disable-slash-commands".to_string(),
                 "--sandbox".to_string(),
+                format!("--settings={AGY_NO_TOOLS_SETTINGS}"),
                 "--model=gemini-3.1-pro-xhigh".to_string(),
                 "-p=hello".to_string(),
             ]
