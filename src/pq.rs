@@ -2903,9 +2903,11 @@ mod macos_acl {
 /// Positive allowlist of Linux `statfs::f_type` magic numbers for verified local
 /// POSIX-permission-enforcing filesystems.
 ///
-/// Any filesystem NOT on this allowlist — including `FUSE_SUPER_MAGIC` (`0x65735546`, e.g. SSHFS),
-/// `NFS_SUPER_MAGIC` (`0x6969`), `CIFS`/`SMB`/`SMB2`, `VFAT`/`MSDOS`, `NTFS`/`NTFS3`, `9P`,
-/// `VIRTIOFS`, and unknown mounts — fails closed.
+/// Any filesystem NOT on this allowlist — including `OVERLAYFS_SUPER_MAGIC` (`0x794C7630`, which
+/// reports its own magic even when backed by remote lower layers such as NFS or FUSE),
+/// `FUSE_SUPER_MAGIC` (`0x65735546`, e.g. SSHFS), `NFS_SUPER_MAGIC` (`0x6969`),
+/// `CIFS`/`SMB`/`SMB2`, `VFAT`/`MSDOS`, `NTFS`/`NTFS3`, `9P`, `VIRTIOFS`, and unknown mounts —
+/// fails closed.
 #[cfg(any(target_os = "linux", test))]
 const LINUX_EXT_SUPER_MAGIC: u64 = 0x0000_EF53;
 #[cfg(any(target_os = "linux", test))]
@@ -2914,8 +2916,6 @@ const LINUX_TMPFS_MAGIC: u64 = 0x0102_1994;
 const LINUX_XFS_SUPER_MAGIC: u64 = 0x5846_5342;
 #[cfg(any(target_os = "linux", test))]
 const LINUX_BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
-#[cfg(any(target_os = "linux", test))]
-const LINUX_OVERLAYFS_SUPER_MAGIC: u64 = 0x794C_7630;
 #[cfg(any(target_os = "linux", test))]
 const LINUX_ZFS_SUPER_MAGIC: u64 = 0x2FC1_2FC1;
 #[cfg(any(target_os = "linux", test))]
@@ -2932,8 +2932,8 @@ const LINUX_JFS_SUPER_MAGIC: u64 = 0x3153_464A;
 const LINUX_REISERFS_SUPER_MAGIC: u64 = 0x5265_4973;
 
 /// Returns `Some(fs_name)` ONLY if `fs_type` is on the positive allowlist of local
-/// POSIX-permission-enforcing Linux filesystems; returns `None` (fail-closed) for FUSE/SSHFS,
-/// NFS, CIFS/SMB/SMB2, VFAT/MSDOS, NTFS, 9P, virtiofs, and all other filesystems.
+/// POSIX-permission-enforcing Linux filesystems; returns `None` (fail-closed) for OverlayFS,
+/// FUSE/SSHFS, NFS, CIFS/SMB/SMB2, VFAT/MSDOS, NTFS, 9P, virtiofs, and all other filesystems.
 #[cfg(any(target_os = "linux", test))]
 fn linux_trusted_local_posix_fs_name(fs_type: u64) -> Option<&'static str> {
     // Normalize sign-extended 32-bit `statfs::f_type` values on 32-bit Linux targets
@@ -2948,7 +2948,6 @@ fn linux_trusted_local_posix_fs_name(fs_type: u64) -> Option<&'static str> {
         LINUX_TMPFS_MAGIC => Some("tmpfs"),
         LINUX_XFS_SUPER_MAGIC => Some("xfs"),
         LINUX_BTRFS_SUPER_MAGIC => Some("btrfs"),
-        LINUX_OVERLAYFS_SUPER_MAGIC => Some("overlayfs"),
         LINUX_ZFS_SUPER_MAGIC => Some("zfs"),
         LINUX_F2FS_SUPER_MAGIC => Some("f2fs"),
         LINUX_RAMFS_MAGIC => Some("ramfs"),
@@ -2977,15 +2976,18 @@ fn linux_posix_acl_grants_non_owner_write(raw: &[u8]) -> bool {
     if raw.len() < 4 || !(raw.len() - 4).is_multiple_of(8) {
         return true;
     }
-    let version = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    // Linux's `posix_acl_xattr_header` / `posix_acl_xattr_entry` wire ABI always encodes
+    // `a_version` (`__le32`), `e_tag` (`__le16`), `e_perm` (`__le16`), and `e_id` (`__le32`)
+    // in little-endian regardless of host CPU endianness.
+    let version = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
     if version != POSIX_ACL_XATTR_VERSION {
         return true;
     }
     let mut mask: Option<u16> = None;
     let mut entries = Vec::new();
     for chunk in raw[4..].chunks_exact(8) {
-        let tag = u16::from_ne_bytes([chunk[0], chunk[1]]);
-        let perm = u16::from_ne_bytes([chunk[2], chunk[3]]);
+        let tag = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let perm = u16::from_le_bytes([chunk[2], chunk[3]]);
         if tag == ACL_MASK {
             mask = Some(perm);
         }
@@ -3205,7 +3207,8 @@ mod linux_acl {
 /// Verifies via `fstatfs` that the open descriptor `fd` resides on a trusted local
 /// POSIX-permission-enforcing mount:
 /// - **Linux**: enforces a strict positive allowlist of local POSIX filesystems (rejecting
-///   FUSE/SSHFS, NFS, CIFS/SMB/SMB2, VFAT/MSDOS, NTFS, 9P, virtiofs, and all unknown mounts).
+///   OverlayFS, FUSE/SSHFS, NFS, CIFS/SMB/SMB2, VFAT/MSDOS, NTFS, 9P, virtiofs, and all unknown
+///   mounts).
 /// - **macOS**: rejects volumes ignoring ownership (`MNT_IGNORE_OWNERSHIP`), non-local mounts
 ///   (`MNT_LOCAL` unset), and non-POSIX or FUSE/network `f_fstypename` values.
 /// - **Other Unix**: fails closed with [`io::ErrorKind::Unsupported`].
@@ -3669,6 +3672,259 @@ fn open_root_verified_dir_fd_for_key_publication(
     Ok(root_file)
 }
 
+/// Bootstraps mode `0o700` on a directory we just created via `mkdirat` when a restrictive process
+/// `umask` (e.g. `0o777` with no inherited default ACL) leaves the new directory unreadable
+/// (`EACCES` on `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW)`), then reopens it for reading
+/// and verifies `(st_dev, st_ino)` identity match.
+#[cfg(unix)]
+fn bootstrap_mode_0700_on_just_created_dir(
+    parent_fd: std::os::unix::io::RawFd,
+    c_name: &std::ffi::CStr,
+    next_path: &Path,
+    euid: libc::uid_t,
+) -> Result<std::fs::File> {
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+
+        // Open a permission-independent handle (`O_PATH`) to the verified, just-created directory
+        // so mode `0o000` does not block opening before `0o700` is applied.
+        // SAFETY: `parent_fd` is a verified open directory fd and `c_name` is NUL-terminated.
+        let opath_fd = unsafe {
+            libc::openat(
+                parent_fd,
+                c_name.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if opath_fd < 0 {
+            return Err(io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "failed to open newly created directory {} with O_PATH|O_DIRECTORY|O_NOFOLLOW for PQ dual keypair publication",
+                    next_path.display()
+                )
+            });
+        }
+        // SAFETY: `opath_fd` was just returned by `openat` and is exclusively owned here.
+        let opath_file = unsafe { std::fs::File::from_raw_fd(opath_fd) };
+        let opath_st = fstat_unix(opath_file.as_raw_fd()).with_context(|| {
+            format!(
+                "failed to fstat O_PATH handle for newly created directory {} for PQ dual keypair publication",
+                next_path.display()
+            )
+        })?;
+        if (opath_st.st_mode & libc::S_IFMT) != libc::S_IFDIR || opath_st.st_uid != euid {
+            bail!(
+                "newly created PQ dual keypair directory {} failed ownership/type check on O_PATH handle (uid={}, euid={euid}, mode={:06o})",
+                next_path.display(),
+                opath_st.st_uid,
+                opath_st.st_mode
+            );
+        }
+
+        // Apply `0o700` directly to the pinned `O_PATH` inode via `/proc/self/fd/<n>` (zero TOCTOU).
+        // Fall back to symlink-safe `fchmodat(..., AT_SYMLINK_NOFOLLOW)` only if `/proc/self/fd` is
+        // unavailable (e.g. minimal chroot without procfs or non-dumpable process).
+        let proc_fd_path = CString::new(format!("/proc/self/fd/{}", opath_file.as_raw_fd()))
+            .expect("decimal fd path contains no NUL bytes");
+        // SAFETY: `proc_fd_path` is NUL-terminated and refers to the kernel-pinned `opath_file` inode.
+        if unsafe { libc::chmod(proc_fd_path.as_ptr(), 0o700 as libc::mode_t) } != 0 {
+            let proc_err = io::Error::last_os_error();
+            if matches!(
+                proc_err.raw_os_error(),
+                Some(e)
+                    if e == libc::ENOENT
+                        || e == libc::ENOTDIR
+                        || e == libc::EACCES
+                        || e == libc::EPERM
+            ) {
+                // SAFETY: `parent_fd` is a verified open directory fd and `c_name` is NUL-terminated.
+                if unsafe {
+                    libc::fchmodat(
+                        parent_fd,
+                        c_name.as_ptr(),
+                        0o700 as libc::mode_t,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } != 0
+                {
+                    let fchmodat_err = io::Error::last_os_error();
+                    return Err(fchmodat_err).with_context(|| {
+                        format!(
+                            "failed to chmod 0700 newly created directory {} via /proc/self/fd ({proc_err}) or fchmodat(AT_SYMLINK_NOFOLLOW)",
+                            next_path.display()
+                        )
+                    });
+                }
+            } else {
+                return Err(proc_err).with_context(|| {
+                    format!(
+                        "failed to chmod 0700 newly created directory {} via /proc/self/fd",
+                        next_path.display()
+                    )
+                });
+            }
+        }
+
+        // Reopen with `O_RDONLY` while STILL holding `opath_file` open so `(st_dev, st_ino)`
+        // cannot be recycled before identity verification succeeds.
+        // SAFETY: `parent_fd` is a verified open directory fd and `c_name` is NUL-terminated.
+        let reopened_fd = unsafe {
+            libc::openat(
+                parent_fd,
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if reopened_fd < 0 {
+            return Err(io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "failed to reopen newly created directory {} with O_RDONLY|O_DIRECTORY|O_NOFOLLOW after chmod 0700",
+                    next_path.display()
+                )
+            });
+        }
+        // SAFETY: `reopened_fd` was just returned by `openat` and is exclusively owned here.
+        let reopened_file = unsafe { std::fs::File::from_raw_fd(reopened_fd) };
+        let reopened_st = fstat_unix(reopened_file.as_raw_fd()).with_context(|| {
+            format!(
+                "failed to fstat reopened newly created directory {} for PQ dual keypair publication",
+                next_path.display()
+            )
+        })?;
+        if (reopened_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || reopened_st.st_uid != euid
+            || reopened_st.st_dev != opath_st.st_dev
+            || reopened_st.st_ino != opath_st.st_ino
+        {
+            bail!(
+                "newly created PQ dual keypair directory {} changed identity across chmod 0700 reopen",
+                next_path.display()
+            );
+        }
+        drop(opath_file);
+        Ok(reopened_file)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        // On macOS/BSD Unix (where Linux `O_PATH` does not exist and `O_EVTONLY`/`O_SEARCH` still
+        // enforce permission bits on mode-`0000` directories), verify the just-created entry inside
+        // the already-verified trusted `parent_fd` via `fstatat(AT_SYMLINK_NOFOLLOW)`, set `0o700`
+        // without following symlinks via `fchmodat(AT_SYMLINK_NOFOLLOW)`, reopen with
+        // `O_RDONLY|O_DIRECTORY|O_NOFOLLOW`, and verify `(st_dev, st_ino)` identity match.
+        let before_st = fstatat_nofollow_unix(parent_fd, c_name).with_context(|| {
+            format!(
+                "failed to fstatat newly created directory {} for PQ dual keypair publication",
+                next_path.display()
+            )
+        })?;
+        if (before_st.st_mode & libc::S_IFMT) != libc::S_IFDIR || before_st.st_uid != euid {
+            bail!(
+                "newly created PQ dual keypair directory {} failed ownership/type check before chmod 0700 (uid={}, euid={euid}, mode={:06o})",
+                next_path.display(),
+                before_st.st_uid,
+                before_st.st_mode
+            );
+        }
+        // SAFETY: `parent_fd` is a verified open directory fd and `c_name` is NUL-terminated.
+        if unsafe {
+            libc::fchmodat(
+                parent_fd,
+                c_name.as_ptr(),
+                0o700 as libc::mode_t,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "failed to fchmodat 0700 newly created directory {} for PQ dual keypair publication",
+                    next_path.display()
+                )
+            });
+        }
+        // SAFETY: `parent_fd` is a verified open directory fd and `c_name` is NUL-terminated.
+        let reopened_fd = unsafe {
+            libc::openat(
+                parent_fd,
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if reopened_fd < 0 {
+            return Err(io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "failed to reopen newly created directory {} with O_RDONLY|O_DIRECTORY|O_NOFOLLOW after fchmodat 0700",
+                    next_path.display()
+                )
+            });
+        }
+        // SAFETY: `reopened_fd` was just returned by `openat` and is exclusively owned here.
+        let reopened_file = unsafe { std::fs::File::from_raw_fd(reopened_fd) };
+        let reopened_st = fstat_unix(reopened_file.as_raw_fd()).with_context(|| {
+            format!(
+                "failed to fstat reopened newly created directory {} for PQ dual keypair publication",
+                next_path.display()
+            )
+        })?;
+        if (reopened_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || reopened_st.st_uid != euid
+            || reopened_st.st_dev != before_st.st_dev
+            || reopened_st.st_ino != before_st.st_ino
+        {
+            bail!(
+                "newly created PQ dual keypair directory {} changed identity across fchmodat 0700 reopen",
+                next_path.display()
+            );
+        }
+        Ok(reopened_file)
+    }
+}
+
+/// Opens a directory immediately after `mkdirat` (or `EEXIST` race) for PQ keypair publication.
+///
+/// When `created_by_us` is `true` and `openat(O_RDONLY)` returns `EACCES` (e.g. a restrictive
+/// process umask such as `0o777` stripped owner read bits from the freshly created directory),
+/// safely bootstraps `0o700` on the verified, just-created directory via
+/// [`bootstrap_mode_0700_on_just_created_dir`] before reopening for reading. Pre-existing
+/// directories (`created_by_us == false`) are NEVER `chmod`'d.
+#[cfg(unix)]
+fn open_just_created_dir_for_key_publication(
+    parent_fd: std::os::unix::io::RawFd,
+    c_name: &std::ffi::CStr,
+    next_path: &Path,
+    euid: libc::uid_t,
+    created_by_us: bool,
+) -> Result<std::fs::File> {
+    use std::os::unix::io::FromRawFd as _;
+
+    // SAFETY: `parent_fd` is a verified open directory fd and `c_name` is NUL-terminated.
+    let new_fd = unsafe {
+        libc::openat(
+            parent_fd,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if new_fd >= 0 {
+        // SAFETY: `new_fd` was just returned by `openat` and is exclusively owned here.
+        return Ok(unsafe { std::fs::File::from_raw_fd(new_fd) });
+    }
+    let open_err = io::Error::last_os_error();
+    if created_by_us && open_err.raw_os_error() == Some(libc::EACCES) {
+        return bootstrap_mode_0700_on_just_created_dir(parent_fd, c_name, next_path, euid);
+    }
+    Err(open_err).with_context(|| {
+        format!(
+            "failed to open newly created directory {} with O_DIRECTORY|O_NOFOLLOW for PQ dual keypair publication",
+            next_path.display()
+        )
+    })
+}
+
 /// Walks from `/` down to `parent` component-by-component via
 /// `openat(cur_fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`:
 /// - Verifies EVERY traversed strict ancestor directory for ownership (`euid` or `root`),
@@ -3681,9 +3937,10 @@ fn open_root_verified_dir_fd_for_key_publication(
 ///   through the exact same ancestor checks BEFORE creating any missing child directory.
 /// - When `create_missing` is `true` and a component does not exist (`ENOENT`), creates it via
 ///   `mkdirat(cur_fd, comp, 0o700)` strictly relative to the ALREADY-VALIDATED `cur_fd`, fsyncs
-///   `cur_fd`, opens the new child via `openat(..., O_DIRECTORY | O_NOFOLLOW)`, enforces `0o700`
-///   mode and ACL stripping via `fchmod` + `clear_and_verify_no_unsafe_acl_on_fd`, fsyncs the
-///   new child, and runs the standard ancestor/final-parent checks.
+///   `cur_fd`, opens the new child via [`open_just_created_dir_for_key_publication`] (bootstrapping
+///   `0o700` safely when a restrictive umask strips owner read bits on the just-created directory),
+///   enforces `0o700` mode and ACL stripping via `fchmod` + `clear_and_verify_no_unsafe_acl_on_fd`,
+///   fsyncs the new child, and runs the standard ancestor/final-parent checks.
 /// - ALWAYS rejects a symlink for the final `parent` directory component and strictly verifies the
 ///   final parent directory via [`verify_parent_dir_safe_for_key_publication`].
 #[cfg(unix)]
@@ -3819,24 +4076,13 @@ fn open_and_verify_parent_dir_for_key_publication_impl(
                     // (and on `EEXIST` races where a concurrent creator has not yet synced).
                     map_parent_dir_sync_result(&cur_path, cur_file.sync_all())?;
 
-                    // SAFETY: `cur_file` is a verified open directory fd and `c_name` is NUL-terminated.
-                    let new_fd = unsafe {
-                        libc::openat(
-                            cur_file.as_raw_fd(),
-                            c_name.as_ptr(),
-                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                        )
-                    };
-                    if new_fd < 0 {
-                        return Err(io::Error::last_os_error()).with_context(|| {
-                            format!(
-                                "failed to open newly created directory {} with O_DIRECTORY|O_NOFOLLOW for PQ dual keypair publication",
-                                next_path.display()
-                            )
-                        });
-                    }
-                    // SAFETY: `new_fd` was just returned by `openat` and is exclusively owned here.
-                    let next_file = unsafe { std::fs::File::from_raw_fd(new_fd) };
+                    let next_file = open_just_created_dir_for_key_publication(
+                        cur_file.as_raw_fd(),
+                        &c_name,
+                        &next_path,
+                        euid,
+                        created_by_us,
+                    )?;
                     if created_by_us {
                         let st = fstat_unix(next_file.as_raw_fd()).with_context(|| {
                             format!(
@@ -9177,7 +9423,6 @@ mod tests {
             linux_trusted_local_posix_fs_name(0xFFFF_FFFF_9123_683E),
             Some("btrfs")
         );
-        assert_eq!(linux_trusted_local_posix_fs_name(0x794C_7630), Some("overlayfs"));
         assert_eq!(linux_trusted_local_posix_fs_name(0x2FC1_2FC1), Some("zfs"));
         assert_eq!(linux_trusted_local_posix_fs_name(0xF2F5_2010), Some("f2fs"));
         assert_eq!(
@@ -9198,10 +9443,13 @@ mod tests {
         assert_eq!(linux_trusted_local_posix_fs_name(0x3153_464A), Some("jfs"));
         assert_eq!(linux_trusted_local_posix_fs_name(0x5265_4973), Some("reiserfs"));
 
-        // Fail closed on FUSE/SSHFS, NFS, CIFS/SMB/SMB2, VFAT/MSDOS, NTFS/NTFS3, 9P, virtiofs,
-        // and arbitrary unknown filesystems.
+        // Fail closed on OverlayFS (which may overlay remote NFS/FUSE lower layers), FUSE/SSHFS,
+        // NFS, CIFS/SMB/SMB2, VFAT/MSDOS, NTFS/NTFS3, 9P, virtiofs, and arbitrary unknown
+        // filesystems.
         for rejected_magic in [
-            0x6573_5546u64,        // FUSE_SUPER_MAGIC (SSHFS, etc.)
+            0x794C_7630u64,        // OVERLAYFS_SUPER_MAGIC (may overlay remote NFS/FUSE lower layer)
+            0xFFFF_FFFF_794C_7630, // sign-extended OVERLAYFS_SUPER_MAGIC
+            0x6573_5546,           // FUSE_SUPER_MAGIC (SSHFS, etc.)
             0x0000_6969,           // NFS_SUPER_MAGIC
             0xFF53_4D42,           // CIFS_SUPER_MAGIC
             0xFFFF_FFFF_FF53_4D42, // sign-extended CIFS
@@ -9223,14 +9471,15 @@ mod tests {
             );
         }
 
-        // Helper to encode Linux `posix_acl_xattr_header` + entries in native endian.
+        // Helper to encode Linux `posix_acl_xattr_header` + entries in little-endian
+        // (`__le32`/`__le16`, matching Linux's `posix_acl_xattr.h` wire ABI on all architectures).
         fn encode_posix_acl(version: u32, entries: &[(u16, u16, u32)]) -> Vec<u8> {
             let mut out = Vec::with_capacity(4 + entries.len() * 8);
-            out.extend_from_slice(&version.to_ne_bytes());
+            out.extend_from_slice(&version.to_le_bytes());
             for &(tag, perm, id) in entries {
-                out.extend_from_slice(&tag.to_ne_bytes());
-                out.extend_from_slice(&perm.to_ne_bytes());
-                out.extend_from_slice(&id.to_ne_bytes());
+                out.extend_from_slice(&tag.to_le_bytes());
+                out.extend_from_slice(&perm.to_le_bytes());
+                out.extend_from_slice(&id.to_le_bytes());
             }
             out
         }
@@ -9311,6 +9560,31 @@ mod tests {
             2,
             &[(0x99, 0o0, 0)]
         )));
+
+        // Explicit little-endian wire ABI checks (independent of host endianness):
+        // 1. Valid little-endian read-only ACL bytes are accepted as non-writable.
+        let raw_le_ro: &[u8] = &[
+            0x02, 0x00, 0x00, 0x00, // a_version = 2 (__le32)
+            0x01, 0x00, 0x07, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, // ACL_USER_OBJ rwx
+            0x20, 0x00, 0x05, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, // ACL_OTHER r-x
+        ];
+        assert!(!linux_posix_acl_grants_non_owner_write(raw_le_ro));
+
+        // 2. Valid little-endian ACL granting ACL_OTHER write fails closed.
+        let raw_le_other_w: &[u8] = &[
+            0x02, 0x00, 0x00, 0x00, // a_version = 2 (__le32)
+            0x01, 0x00, 0x07, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, // ACL_USER_OBJ rwx
+            0x20, 0x00, 0x02, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, // ACL_OTHER -w-
+        ];
+        assert!(linux_posix_acl_grants_non_owner_write(raw_le_other_w));
+
+        // 3. Big-endian encoded header/entries fail closed.
+        let raw_be_ro: &[u8] = &[
+            0x00, 0x00, 0x00, 0x02, // big-endian 2 != little-endian 2
+            0x00, 0x01, 0x00, 0x07, 0xFF, 0xFF, 0xFF, 0xFF,
+            0x00, 0x20, 0x00, 0x05, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        assert!(linux_posix_acl_grants_non_owner_write(raw_be_ro));
     }
 
     #[cfg(unix)]
@@ -10134,5 +10408,242 @@ mod tests {
             "unexpected error: {err_slh}"
         );
         assert!(!err_slh.contains(&fake_slh_pk[..32]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_just_created_dir_recovers_mode_0000_without_touching_preexisting_or_symlinks() {
+        use std::ffi::CString;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+
+        let mut uniq = [0u8; 8];
+        SystemRandom::new().fill(&mut uniq).unwrap();
+        let base = std::env::temp_dir().join(format!("noldor-dir-mode000-{}", hex::encode(uniq)));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // SAFETY: `geteuid()` has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        let c_base = CString::new(base.as_os_str().as_encoded_bytes()).unwrap();
+        let parent_fd = unsafe {
+            libc::open(
+                c_base.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(parent_fd >= 0);
+        // SAFETY: `parent_fd` was just returned by `open`.
+        let parent_file = unsafe { std::fs::File::from_raw_fd(parent_fd) };
+
+        // 1. Create a mode-0000 directory directly via `mkdirat` (simulating umask 0o777 without
+        //    mutating process-wide umask).
+        let child_name = c"mode000-dir";
+        let child_path = base.join("mode000-dir");
+        assert_eq!(
+            unsafe { libc::mkdirat(parent_file.as_raw_fd(), child_name.as_ptr(), 0o000) },
+            0
+        );
+        let orig_st = fstatat_nofollow_unix(parent_file.as_raw_fd(), child_name).unwrap();
+        assert_eq!(orig_st.st_mode & 0o777, 0o000);
+
+        // 2. Pre-existing mode-0000 directory (`created_by_us == false`) MUST NOT be chmod'd
+        //    (fails with EACCES when unprivileged).
+        if euid != 0 {
+            let err = open_just_created_dir_for_key_publication(
+                parent_file.as_raw_fd(),
+                child_name,
+                &child_path,
+                euid,
+                false,
+            )
+            .unwrap_err();
+            let io_err = err
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<io::Error>());
+            assert_eq!(
+                io_err.and_then(|e| e.raw_os_error()),
+                Some(libc::EACCES),
+                "expected EACCES for pre-existing mode-0000 dir, got {err:#}"
+            );
+            let still_000 = fstatat_nofollow_unix(parent_file.as_raw_fd(), child_name).unwrap();
+            assert_eq!(still_000.st_mode & 0o777, 0o000);
+        }
+
+        // 3. Just-created mode-0000 directory (`created_by_us == true`) recovers to mode 0o700 and
+        //    returns a readable fd for the EXACT same `(st_dev, st_ino)`.
+        let recovered = open_just_created_dir_for_key_publication(
+            parent_file.as_raw_fd(),
+            child_name,
+            &child_path,
+            euid,
+            true,
+        )
+        .expect("just-created mode-0000 directory must recover cleanly");
+        let rec_st = fstat_unix(recovered.as_raw_fd()).unwrap();
+        assert_eq!((rec_st.st_dev, rec_st.st_ino), (orig_st.st_dev, orig_st.st_ino));
+        assert_eq!(rec_st.st_mode & 0o777, 0o700);
+        drop(recovered);
+
+        // 4. Symlink to a mode-0000 directory MUST fail closed even with `created_by_us == true`
+        //    and MUST leave the symlink target's mode untouched.
+        let target_name = c"sym-target";
+        assert_eq!(
+            unsafe { libc::mkdirat(parent_file.as_raw_fd(), target_name.as_ptr(), 0o000) },
+            0
+        );
+        std::os::unix::fs::symlink(base.join("sym-target"), base.join("sym-link")).unwrap();
+        assert!(
+            open_just_created_dir_for_key_publication(
+                parent_file.as_raw_fd(),
+                c"sym-link",
+                &base.join("sym-link"),
+                euid,
+                true,
+            )
+            .is_err(),
+            "symlink must be rejected even when created_by_us == true"
+        );
+        assert!(
+            bootstrap_mode_0700_on_just_created_dir(
+                parent_file.as_raw_fd(),
+                c"sym-link",
+                &base.join("sym-link"),
+                euid,
+            )
+            .is_err(),
+            "bootstrap helper must refuse symlinks"
+        );
+        let target_st = fstatat_nofollow_unix(parent_file.as_raw_fd(), target_name).unwrap();
+        assert_eq!(
+            target_st.st_mode & 0o777,
+            0o000,
+            "symlink target mode must remain untouched"
+        );
+        // Restore mode so cleanup can remove it cleanly.
+        let _ = std::fs::set_permissions(
+            base.join("sym-target"),
+            std::fs::Permissions::from_mode(0o700),
+        );
+
+        // 5. Mode-0000 regular file MUST fail closed even when passed to bootstrap helper.
+        let reg_path = base.join("mode000-file");
+        std::fs::write(&reg_path, b"x").unwrap();
+        std::fs::set_permissions(&reg_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(
+            bootstrap_mode_0700_on_just_created_dir(
+                parent_file.as_raw_fd(),
+                c"mode000-file",
+                &reg_path,
+                euid,
+            )
+            .is_err(),
+            "bootstrap helper must refuse regular files"
+        );
+        let reg_st = fstatat_nofollow_unix(parent_file.as_raw_fd(), c"mode000-file").unwrap();
+        assert_eq!(
+            reg_st.st_mode & 0o777,
+            0o000,
+            "regular file mode must remain untouched"
+        );
+
+        let _ = std::fs::set_permissions(&reg_path, std::fs::Permissions::from_mode(0o600));
+        drop(parent_file);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "invoked in isolated child process by pq_dual_keypair_creates_missing_parent_dirs_under_restrictive_umask"]
+    fn pq_dual_keypair_missing_parent_dirs_umask_subprocess_helper() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let Some(key_path) = std::env::var_os("NOLDOR_TEST_UMASK_NESTED_KEY_PATH") else {
+            return;
+        };
+        let key_path = std::path::PathBuf::from(key_path);
+        let parent_b = key_path.parent().unwrap();
+        let parent_a = parent_b.parent().unwrap();
+
+        // Restrictive umask `0o777` causes `mkdirat(..., 0o700)` to create mode-`0000` directories
+        // when no inherited default ACL is present. `load_or_create` MUST bootstrap `0o700` on each
+        // newly created directory, publish the key at `0o600`, and remain reloadable after umask
+        // restoration.
+        // SAFETY: isolated single-threaded child process.
+        let prev_umask = unsafe { libc::umask(0o777) };
+        let created = PqDualKeypair::load_or_create(&key_path)
+            .expect("load_or_create must create missing nested dirs and keyfile despite umask 0o777");
+        assert_eq!(
+            std::fs::metadata(parent_a).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "first newly created ancestor dir must have exact mode 0o700"
+        );
+        assert_eq!(
+            std::fs::metadata(parent_b).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "final newly created parent dir must have exact mode 0o700"
+        );
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "published keyfile must have exact mode 0o600"
+        );
+        // SAFETY: restore original umask before reload check.
+        unsafe {
+            libc::umask(prev_umask);
+        }
+        let reloaded = PqDualKeypair::load_or_create(&key_path)
+            .expect("keypair in newly created dirs must remain loadable after restoring umask");
+        assert_eq!(reloaded.verifying_key(), created.verifying_key());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pq_dual_keypair_creates_missing_parent_dirs_under_restrictive_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut uniq = [0u8; 8];
+        SystemRandom::new().fill(&mut uniq).unwrap();
+        let base =
+            std::env::temp_dir().join(format!("noldor-umask-nested-dirs-{}", hex::encode(uniq)));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let nested_a = base.join("nested-a");
+        let nested_b = nested_a.join("nested-b");
+        let key_path = nested_b.join("umask-key.json");
+
+        let exe = std::env::current_exe().expect("resolve test binary path");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "pq::tests::pq_dual_keypair_missing_parent_dirs_umask_subprocess_helper",
+                "--ignored",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env("NOLDOR_TEST_UMASK_NESTED_KEY_PATH", &key_path)
+            .output()
+            .expect("spawn nested-dir umask helper test subprocess");
+        assert!(
+            output.status.success(),
+            "nested-dir umask helper failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::metadata(&nested_a).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&nested_b).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = PqDualKeypair::load_or_create(&key_path).unwrap();
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

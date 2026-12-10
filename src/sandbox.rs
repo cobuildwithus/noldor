@@ -88,6 +88,31 @@ const MINIMAL_CLAUDE_JSON: &str = "{\"hasCompletedOnboarding\":true}\n";
 // 1. Ephemeral Clean Workspace (`CleanWorkspace`)
 // ============================================================================
 
+/// A sensitive credential literal extracted directly from the exact bytes staged into a
+/// [`CleanWorkspace`] (`codex_home/auth.json`, `claude_home/.credentials.json`,
+/// `fake_home/.gemini/oauth_creds.json`, `fake_home/.gemini/google_accounts.json`) so callers
+/// (e.g. `noldor run`) can seed credential leak tracking BEFORE launching the child process
+/// (`[R15-SC-H3]`).
+///
+/// Implements redacted [`fmt::Debug`] (never prints `bytes`) and stores `bytes` in
+/// [`Zeroizing<Vec<u8>>`] so staged secret values are wiped from memory on [`Drop`].
+pub struct StagedCredentialSecret {
+    pub kind: &'static str,
+    pub bytes: Zeroizing<Vec<u8>>,
+}
+
+impl fmt::Debug for StagedCredentialSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StagedCredentialSecret")
+            .field("kind", &self.kind)
+            .field(
+                "bytes",
+                &format_args!("<redacted {} bytes>", self.bytes.len()),
+            )
+            .finish()
+    }
+}
+
 /// Ephemeral isolated workspace for launching `claude`, `codex`, or `agy` under `noldor run`.
 ///
 /// Creates a private `0o700` temporary root directory containing an empty `0o700` `workdir/`
@@ -108,6 +133,9 @@ pub struct CleanWorkspace {
     linux_open_strategy: LinuxOpenStrategy,
     codex_home: Option<PathBuf>,
     staged_codex_auth_json: Option<Zeroizing<Vec<u8>>>,
+    staged_agy_auth_hints: Option<Vec<String>>,
+    staged_credential_secrets: Vec<StagedCredentialSecret>,
+    prepared_for_claude_profile: bool,
     claude_home: Option<PathBuf>,
     cert_dir: Option<PathBuf>,
     keep_on_drop: bool,
@@ -131,8 +159,22 @@ impl fmt::Debug for CleanWorkspace {
             .staged_codex_auth_json
             .as_ref()
             .map(|b| format!("<redacted {} bytes>", b.len()));
+        let redacted_agy_hints = self
+            .staged_agy_auth_hints
+            .as_ref()
+            .map(|h| format!("<redacted {} hint(s)>", h.len()));
+        let redacted_secrets = format!(
+            "<redacted {} secret(s)>",
+            self.staged_credential_secrets.len()
+        );
         s.field("codex_home", &self.codex_home)
             .field("staged_codex_auth_json", &redacted_auth)
+            .field("staged_agy_auth_hints", &redacted_agy_hints)
+            .field("staged_credential_secrets", &redacted_secrets)
+            .field(
+                "prepared_for_claude_profile",
+                &self.prepared_for_claude_profile,
+            )
             .field("claude_home", &self.claude_home)
             .field("cert_dir", &self.cert_dir)
             .field("keep_on_drop", &self.keep_on_drop)
@@ -158,6 +200,9 @@ impl CleanWorkspace {
             linux_open_strategy: isolated.linux_open_strategy,
             codex_home: None,
             staged_codex_auth_json: None,
+            staged_agy_auth_hints: None,
+            staged_credential_secrets: Vec::new(),
+            prepared_for_claude_profile: false,
             claude_home: None,
             cert_dir: None,
             keep_on_drop: false,
@@ -378,6 +423,18 @@ impl CleanWorkspace {
         source_codex_home: Option<&Path>,
         relay_base_url: &str,
     ) -> Result<Self> {
+        Self::prepare_codex_inner(
+            source_codex_home,
+            relay_base_url,
+            env_var_non_empty("OPENAI_API_KEY"),
+        )
+    }
+
+    fn prepare_codex_inner(
+        source_codex_home: Option<&Path>,
+        relay_base_url: &str,
+        has_openai_api_key: bool,
+    ) -> Result<Self> {
         validate_relay_base_url(relay_base_url)?;
 
         let src_dir = resolve_codex_source_dir(source_codex_home)?;
@@ -416,8 +473,12 @@ impl CleanWorkspace {
                         src_auth.display()
                     )
                 })?;
+            extract_staged_credential_secrets_from_json_bytes(
+                staged_auth.as_slice(),
+                &mut ws.staged_credential_secrets,
+            );
             ws.staged_codex_auth_json = Some(staged_auth);
-        } else if !env_var_non_empty("OPENAI_API_KEY") {
+        } else if !has_openai_api_key {
             bail!(
                 "Codex auth.json not found at {} (and OPENAI_API_KEY is not set)",
                 src_auth.display()
@@ -523,7 +584,7 @@ impl CleanWorkspace {
                         format!("create isolated claude_home at {}", claude_home.display())
                     })?;
                 created_claude_home = true;
-                staged_oauth = copy_minimized_claude_credentials_at_fd(
+                if let Some(staged_claude_creds) = copy_minimized_claude_credentials_at_fd(
                     &src_creds,
                     dir_file.as_raw_fd(),
                     c".credentials.json",
@@ -534,7 +595,13 @@ impl CleanWorkspace {
                         "copy minimized Claude .credentials.json from {} into isolated sandbox",
                         src_creds.display()
                     )
-                })?;
+                })? {
+                    extract_staged_credential_secrets_from_json_bytes(
+                        staged_claude_creds.as_slice(),
+                        &mut ws.staged_credential_secrets,
+                    );
+                    staged_oauth = true;
+                }
                 if staged_oauth {
                     write_private_file_at_fd(
                         dir_file.as_raw_fd(),
@@ -553,7 +620,7 @@ impl CleanWorkspace {
                     format!("create isolated claude_home at {}", claude_home.display())
                 })?;
                 created_claude_home = true;
-                staged_oauth = copy_minimized_claude_credentials(
+                if let Some(staged_claude_creds) = copy_minimized_claude_credentials(
                     &src_creds,
                     &claude_home.join(".credentials.json"),
                 )
@@ -562,7 +629,13 @@ impl CleanWorkspace {
                         "copy minimized Claude .credentials.json from {} into isolated sandbox",
                         src_creds.display()
                     )
-                })?;
+                })? {
+                    extract_staged_credential_secrets_from_json_bytes(
+                        staged_claude_creds.as_slice(),
+                        &mut ws.staged_credential_secrets,
+                    );
+                    staged_oauth = true;
+                }
                 if staged_oauth {
                     write_private_file(
                         &claude_home.join(".claude.json"),
@@ -593,6 +666,7 @@ impl CleanWorkspace {
                     }
                 }
                 ws.claude_home = explicit_dir.or(env_dir);
+                ws.prepared_for_claude_profile = true;
             } else {
                 // Non-macOS (no Keychain fallback) OR explicit `ANTHROPIC_API_KEY` mode:
                 // isolate `claude_home` inside `ws.root` so real `HOME` / host `~/.claude` are never exposed.
@@ -630,6 +704,8 @@ impl CleanWorkspace {
                 }
                 ws.claude_home = Some(claude_home);
             }
+        } else {
+            ws.prepared_for_claude_profile = true;
         }
 
         Ok(ws)
@@ -648,6 +724,19 @@ impl CleanWorkspace {
     ///   `credential-user-scope` on Linux) — never copying personal `~/.gemini/GEMINI.md`,
     ///   `mcp_config.json`, `config.json`, skills, hooks, or conversation history.
     pub fn prepare_agy() -> Result<Self> {
+        let real_home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let real_xdg_config = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::prepare_agy_from_home(real_home.as_deref(), real_xdg_config.as_deref())
+    }
+
+    fn prepare_agy_from_home(
+        real_home: Option<&Path>,
+        real_xdg_config: Option<&Path>,
+    ) -> Result<Self> {
         let mut ws = Self::prepare_empty()?;
 
         let certs_dir = ws.root.join("certs");
@@ -684,28 +773,19 @@ impl CleanWorkspace {
         }
         ws.cert_dir = Some(certs_dir);
 
-        let real_home = std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        let real_xdg_config = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
         #[cfg(unix)]
-        stage_minimal_agy_auth_at_fds(
-            real_home.as_deref(),
-            real_xdg_config.as_deref(),
+        let staged = stage_minimal_agy_auth_at_fds(
+            real_home,
+            real_xdg_config,
             fake_home_dir.as_raw_fd(),
             &fake_home,
             xdg_config_dir.as_raw_fd(),
             &xdg_config,
         )?;
         #[cfg(not(unix))]
-        stage_minimal_agy_auth(
-            real_home.as_deref(),
-            real_xdg_config.as_deref(),
-            &fake_home,
-            &xdg_config,
-        )?;
+        let staged = stage_minimal_agy_auth(real_home, real_xdg_config, &fake_home, &xdg_config)?;
+        ws.staged_agy_auth_hints = Some(staged.pii_hints);
+        ws.staged_credential_secrets = staged.secrets;
 
         Ok(ws)
     }
@@ -731,6 +811,136 @@ impl CleanWorkspace {
     /// staged bytes for endpoint routing without a second filesystem read (`[R13-SC-M6]`).
     pub fn staged_codex_auth_json(&self) -> Option<&[u8]> {
         self.staged_codex_auth_json.as_deref().map(Vec::as_slice)
+    }
+
+    /// PII hints (emails, Google/opaque account IDs, JWT `sub` claims) extracted directly from
+    /// the exact Gemini credential bytes (`oauth_creds.json` / `google_accounts.json`) staged
+    /// into this AGY workspace (`Some(&[])` if prepared for AGY with no file-based Gemini
+    /// credentials present, `None` for non-AGY workspaces) so `noldor run` never reopens host
+    /// Gemini files after staging (`[R15-SC-M3]`).
+    pub fn staged_agy_auth_hints(&self) -> Option<&[String]> {
+        self.staged_agy_auth_hints.as_deref()
+    }
+
+    /// All sensitive credential literals (`refresh_token`, `access_token`, `id_token`, API keys,
+    /// client secrets, etc.) extracted directly from the exact credential bytes staged into this
+    /// workspace (`codex_home/auth.json`, `claude_home/.credentials.json`,
+    /// `fake_home/.gemini/{oauth_creds,google_accounts}.json`), retained in [`Zeroizing<Vec<u8>>`]
+    /// so `noldor run` can seed `RunCredentialTracker` BEFORE launching the child process
+    /// (`[R15-SC-H3]`).
+    pub fn staged_credential_secrets(&self) -> &[StagedCredentialSecret] {
+        &self.staged_credential_secrets
+    }
+
+    /// Returns the typed [`StagedAuthProfile`] describing the exact credentials/hints staged into
+    /// this workspace so [`collect_local_pii_hints_for_staged_profile`] never rediscovers
+    /// unrelated host auth profiles on API-key-only Codex or AGY runs (`[R15-SC-M3 / R15-SC-L1]`).
+    pub fn staged_auth_profile(&self) -> StagedAuthProfile<'_> {
+        StagedAuthProfile::Staged {
+            codex_auth_json: self.staged_codex_auth_json(),
+            agy_hints: self.staged_agy_auth_hints(),
+            include_claude_profile: self.prepared_for_claude_profile,
+        }
+    }
+
+    /// Atomically writes `config.toml` (`0o600`) inside the isolated `codex_home/` strictly via
+    /// the retained workspace root directory descriptor (`root_dir_file` -> `openat("codex_home",
+    /// O_DIRECTORY | O_NOFOLLOW)` -> temp file `openat(O_CREAT | O_EXCL | O_NOFOLLOW)` + `0o600` +
+    /// ACL clear/verify -> `renameat`), after re-verifying [`Self::verify_root_integrity`] so a
+    /// substituted workspace pathname can never redirect the config rewrite (`[R15-SC-L2]`).
+    pub fn write_codex_config_toml(&self, contents: &str) -> Result<()> {
+        let codex_home = self.codex_home.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("CleanWorkspace was not prepared for Codex (codex_home is unset)")
+        })?;
+        self.verify_root_integrity()?;
+        #[cfg(unix)]
+        {
+            let root_fd = self.root_fd()?;
+            let (expected_dev, _) = self.root_dev_ino.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "CleanWorkspace at {} is missing expected root (dev, ino)",
+                    self.root.display()
+                )
+            })?;
+            // SAFETY: `root_fd` is a verified open directory fd and `c"codex_home"` is NUL-terminated.
+            let dir_fd = unsafe {
+                libc::openat(
+                    root_fd,
+                    c"codex_home".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if dir_fd < 0 {
+                return Err(std::io::Error::last_os_error()).with_context(|| {
+                    format!(
+                        "open isolated codex_home via retained root fd at {}",
+                        codex_home.display()
+                    )
+                });
+            }
+            // SAFETY: `dir_fd` was just returned by `openat` and is exclusively owned here.
+            let dir_file = unsafe { fs::File::from_raw_fd(dir_fd) };
+            // SAFETY: `geteuid()` has no preconditions and always succeeds.
+            let euid = unsafe { libc::geteuid() };
+            let meta = dir_file.metadata().with_context(|| {
+                format!("fstat isolated codex_home at {}", codex_home.display())
+            })?;
+            if !meta.file_type().is_dir()
+                || meta.dev() != expected_dev
+                || meta.uid() != euid
+                || (meta.mode() & 0o7777) != 0o700
+                || meta.nlink() < 1
+            {
+                bail!(
+                    "isolated codex_home at {} failed integrity verification (uid={}, euid={euid}, mode={:04o}, nlink={})",
+                    codex_home.display(),
+                    meta.uid(),
+                    meta.mode() & 0o7777,
+                    meta.nlink()
+                );
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(expected_mnt_id) = self.root_mnt_id {
+                let actual_mnt_id = linux_fd_mnt_id(dir_file.as_raw_fd()).with_context(|| {
+                    format!(
+                        "inspect Linux mount ID for isolated codex_home at {}",
+                        codex_home.display()
+                    )
+                })?;
+                if actual_mnt_id != Some(expected_mnt_id) {
+                    bail!(
+                        "isolated codex_home at {} crossed mount boundary (expected mnt_id={expected_mnt_id}, got {actual_mnt_id:?})",
+                        codex_home.display()
+                    );
+                }
+            }
+            verify_no_unsafe_acl_on_fd(
+                dir_file.as_raw_fd(),
+                codex_home,
+                "isolated codex_home",
+                true,
+            )
+            .with_context(|| {
+                format!(
+                    "verify isolated codex_home ACL/mount at {}",
+                    codex_home.display()
+                )
+            })?;
+            write_private_file_atomic_at_fd(
+                dir_file.as_raw_fd(),
+                c"config.toml",
+                &codex_home.join("config.toml"),
+                contents.as_bytes(),
+            )
+            .context("atomically update minimal Codex config.toml via retained workspace fd")
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (codex_home, contents);
+            Err(anyhow::Error::new(
+                unsupported_non_unix_private_staging_error(),
+            ))
+        }
     }
 
     /// `CLAUDE_CONFIG_DIR` to pass to Claude Code (either isolated inside `root` for
@@ -779,6 +989,12 @@ impl CleanWorkspace {
 
 impl Drop for CleanWorkspace {
     fn drop(&mut self) {
+        if let Some(ref mut hints) = self.staged_agy_auth_hints {
+            for hint in hints.iter_mut() {
+                hint.zeroize();
+            }
+            hints.clear();
+        }
         if self.keep_on_drop {
             return;
         }
@@ -1274,15 +1490,15 @@ fn linux_posix_acl_grants_non_owner_write(raw: &[u8]) -> bool {
     if raw.len() < 4 || !(raw.len() - 4).is_multiple_of(8) {
         return true;
     }
-    let version = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let version = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
     if version != POSIX_ACL_XATTR_VERSION {
         return true;
     }
     let mut mask: Option<u16> = None;
     let mut entries = Vec::new();
     for chunk in raw[4..].chunks_exact(8) {
-        let tag = u16::from_ne_bytes([chunk[0], chunk[1]]);
-        let perm = u16::from_ne_bytes([chunk[2], chunk[3]]);
+        let tag = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let perm = u16::from_le_bytes([chunk[2], chunk[3]]);
         if tag == ACL_MASK {
             mask = Some(perm);
         }
@@ -2509,6 +2725,66 @@ fn write_private_file_at_fd(
     Ok(())
 }
 
+/// [R15-SC-L2] Atomically replaces `child_c` inside an already-verified open directory descriptor
+/// `parent_fd` by writing a unique `0o600` ACL-free temporary file via [`write_private_file_at_fd`]
+/// (`openat(O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)`) and renaming it into place with
+/// `renameat(2)`, unlinking the temp file on any error.
+#[cfg(unix)]
+fn write_private_file_atomic_at_fd(
+    parent_fd: RawFd,
+    child_c: &CStr,
+    display_path: &Path,
+    bytes: &[u8],
+) -> Result<()> {
+    let parent_display = display_path.parent().unwrap_or_else(|| Path::new("."));
+    let leaf_name = child_c.to_string_lossy();
+    let mut last_exists_err: Option<anyhow::Error> = None;
+    for _ in 0..8 {
+        let tmp_name = format!(".{leaf_name}.tmp.{}", random_hex(12));
+        let tmp_c = CString::new(tmp_name.as_bytes())
+            .map_err(|_| anyhow::anyhow!("atomic temp filename contains NUL byte"))?;
+        let tmp_display = parent_display.join(&tmp_name);
+        match write_private_file_at_fd(parent_fd, &tmp_c, &tmp_display, bytes) {
+            Ok(()) => {
+                // SAFETY: `parent_fd` is an open verified directory fd and `tmp_c`/`child_c` are
+                // NUL-terminated single-component filenames.
+                let rc = unsafe {
+                    libc::renameat(parent_fd, tmp_c.as_ptr(), parent_fd, child_c.as_ptr())
+                };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    // SAFETY: Best-effort cleanup of temp file after failed `renameat`.
+                    unsafe {
+                        libc::unlinkat(parent_fd, tmp_c.as_ptr(), 0);
+                    }
+                    return Err(err).with_context(|| {
+                        format!(
+                            "atomically rename temp private file into {}",
+                            display_path.display()
+                        )
+                    });
+                }
+                return Ok(());
+            }
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) =>
+            {
+                last_exists_err = Some(err);
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_exists_err.unwrap_or_else(|| {
+        anyhow::anyhow!(
+            "failed to allocate unique temp filename for {}",
+            display_path.display()
+        )
+    }))
+}
+
 #[cfg(unix)]
 fn symlink_at_dir_fd_if_missing(
     dir_fd: RawFd,
@@ -2750,6 +3026,104 @@ fn ensure_private_dir_chain(base: &Path, rel_components: &[&str]) -> Result<Path
     Ok(cur)
 }
 
+#[derive(Default)]
+struct StagedAgyAuthArtifacts {
+    pii_hints: Vec<String>,
+    secrets: Vec<StagedCredentialSecret>,
+}
+
+fn classify_staged_credential_secret_key(key: &str) -> Option<&'static str> {
+    let mut norm = String::with_capacity(key.len());
+    for c in key.chars() {
+        if c != '_' && c != '-' {
+            for lc in c.to_lowercase() {
+                norm.push(lc);
+            }
+        }
+    }
+    match norm.as_str() {
+        "accesstoken" => Some("oauth-access-token"),
+        "idtoken" => Some("oauth-id-token"),
+        "refreshtoken" => Some("oauth-refresh-token"),
+        "apikey" | "openaiapikey" | "anthropicapikey" | "geminiapikey" | "googleapikey" => {
+            Some("oauth-api-key")
+        }
+        "clientsecret" => Some("oauth-client-secret"),
+        "token" | "oauthtoken" | "sessiontoken" | "bearertoken" => Some("oauth-generic-token"),
+        _ => None,
+    }
+}
+
+fn push_unique_staged_secret(
+    out: &mut Vec<StagedCredentialSecret>,
+    kind: &'static str,
+    raw: &str,
+) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let bytes = trimmed.as_bytes();
+    if out
+        .iter()
+        .any(|existing| existing.kind == kind && existing.bytes.as_slice() == bytes)
+    {
+        return;
+    }
+    out.push(StagedCredentialSecret {
+        kind,
+        bytes: Zeroizing::new(bytes.to_vec()),
+    });
+}
+
+fn extract_staged_credential_secrets_from_value(
+    val: &Value,
+    depth: usize,
+    out: &mut Vec<StagedCredentialSecret>,
+) {
+    if depth > 6 {
+        return;
+    }
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                extract_staged_credential_secrets_from_value(item, depth + 1, out);
+            }
+        }
+        Value::Object(map) => {
+            for (key, value) in map {
+                if let Some(kind) = classify_staged_credential_secret_key(key) {
+                    if let Some(s) = value.as_str() {
+                        push_unique_staged_secret(out, kind, s);
+                    } else {
+                        extract_staged_credential_secrets_from_value(value, depth + 1, out);
+                    }
+                } else {
+                    extract_staged_credential_secrets_from_value(value, depth + 1, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extracts sensitive credential literals (`refresh_token`, `access_token`, `id_token`, API keys,
+/// client secrets, OAuth/session tokens) strictly from an already-loaded JSON credential byte
+/// slice staged into [`CleanWorkspace`], recursively zeroizing the parsed JSON AST on drop
+/// (`[R15-SC-H3]`).
+fn extract_staged_credential_secrets_from_json_bytes(
+    bytes: &[u8],
+    out: &mut Vec<StagedCredentialSecret>,
+) {
+    if bytes.len() > MAX_CREDENTIAL_FILE_BYTES {
+        return;
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(bytes).map(ZeroizingJsonValue) else {
+        return;
+    };
+    extract_staged_credential_secrets_from_value(&val.0, 0, out);
+}
+
 #[cfg(unix)]
 fn copy_optional_private_regular_file_bounded_at_fd(
     src: &Path,
@@ -2757,21 +3131,21 @@ fn copy_optional_private_regular_file_bounded_at_fd(
     dst_name: &CStr,
     dst_display: &Path,
     max_bytes: usize,
-) -> Result<bool> {
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let meta = match fs::symlink_metadata(src) {
         Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(err).with_context(|| format!("stat auth file {}", src.display()));
         }
     };
     if !meta.file_type().is_file() {
-        return Ok(false);
+        return Ok(None);
     }
     let buf = read_bounded_regular_file_nofollow_zeroizing(src, max_bytes)
         .with_context(|| format!("read auth file {}", src.display()))?;
     write_private_file_at_fd(dst_parent_fd, dst_name, dst_display, &buf)?;
-    Ok(true)
+    Ok(Some(buf))
 }
 
 #[cfg(not(unix))]
@@ -2779,27 +3153,30 @@ fn copy_optional_private_regular_file_bounded(
     src: &Path,
     dst: &Path,
     max_bytes: usize,
-) -> Result<bool> {
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let meta = match fs::symlink_metadata(src) {
         Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(err).with_context(|| format!("stat auth file {}", src.display()));
         }
     };
     if !meta.file_type().is_file() {
-        return Ok(false);
+        return Ok(None);
     }
     let buf = read_bounded_regular_file_nofollow_zeroizing(src, max_bytes)
         .with_context(|| format!("read auth file {}", src.display()))?;
     write_private_file(dst, &buf)?;
-    Ok(true)
+    Ok(Some(buf))
 }
 
 /// Stages ONLY the minimal credential bootstrap artifacts required for `agy` to authenticate
 /// inside an isolated `fake_home` / `xdg_config` sandbox strictly via retained directory file
 /// descriptors (`mkdirat`/`openat`/`symlinkat`) — never copying `GEMINI.md`, `mcp_config.json`,
 /// `settings.json`, skills, hooks, or conversation history (`[R14-SC-H3]`).
+///
+/// Extracts and returns Gemini PII hints (`[R15-SC-M3]`) and staged credential secrets
+/// (`[R15-SC-H3]`) directly from the exact bytes read and written into the sandbox.
 #[cfg(unix)]
 fn stage_minimal_agy_auth_at_fds(
     real_home: Option<&Path>,
@@ -2808,9 +3185,10 @@ fn stage_minimal_agy_auth_at_fds(
     fake_home_display: &Path,
     xdg_config_fd: RawFd,
     xdg_config_display: &Path,
-) -> Result<()> {
+) -> Result<StagedAgyAuthArtifacts> {
+    let mut artifacts = StagedAgyAuthArtifacts::default();
     let Some(home) = real_home else {
-        return Ok(());
+        return Ok(artifacts);
     };
 
     #[cfg(target_os = "macos")]
@@ -2894,6 +3272,8 @@ fn stage_minimal_agy_auth_at_fds(
 
     // Also support file-based Gemini OAuth credentials when present, copying strictly the
     // credential files and never `GEMINI.md`, `config/`, `antigravity/`, or `antigravity-cli/`.
+    // Extract PII hints (`[R15-SC-M3]`) and staged credential secrets (`[R15-SC-H3]`) strictly
+    // from the exact bytes staged into the workspace.
     for (name, c_name, limit) in [
         ("oauth_creds.json", c"oauth_creds.json", 1024 * 1024usize),
         (
@@ -2906,17 +3286,26 @@ fn stage_minimal_agy_auth_at_fds(
         if fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_file()) {
             let (dst_dir_file, dst_dir_path) =
                 ensure_private_dir_chain_at_fd(fake_home_fd, fake_home_display, &[".gemini"])?;
-            let _ = copy_optional_private_regular_file_bounded_at_fd(
+            if let Some(staged_bytes) = copy_optional_private_regular_file_bounded_at_fd(
                 &src,
                 dst_dir_file.as_raw_fd(),
                 c_name,
                 &dst_dir_path.join(name),
                 limit,
-            )?;
+            )? {
+                extract_gemini_pii_hints_from_bytes(
+                    staged_bytes.as_slice(),
+                    &mut artifacts.pii_hints,
+                );
+                extract_staged_credential_secrets_from_json_bytes(
+                    staged_bytes.as_slice(),
+                    &mut artifacts.secrets,
+                );
+            }
         }
     }
 
-    Ok(())
+    Ok(artifacts)
 }
 
 /// Stages ONLY the minimal credential bootstrap artifacts required for `agy` to authenticate
@@ -2928,7 +3317,7 @@ fn stage_minimal_agy_auth(
     real_xdg_config: Option<&Path>,
     fake_home: &Path,
     xdg_config: &Path,
-) -> Result<()> {
+) -> Result<StagedAgyAuthArtifacts> {
     #[cfg(unix)]
     {
         let fake_home_file = open_verified_parent_dir_no_acl(fake_home, "isolated agy fake_home")
@@ -2948,8 +3337,9 @@ fn stage_minimal_agy_auth(
     }
     #[cfg(not(unix))]
     {
+        let mut artifacts = StagedAgyAuthArtifacts::default();
         let Some(home) = real_home else {
-            return Ok(());
+            return Ok(artifacts);
         };
         let scope_candidates = [
             real_xdg_config.map(|p| p.join("Antigravity").join("credential-user-scope")),
@@ -2983,11 +3373,21 @@ fn stage_minimal_agy_auth(
             let src = home.join(".gemini").join(name);
             if fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_file()) {
                 let dst_dir = ensure_private_dir_chain(fake_home, &[".gemini"])?;
-                let _ =
-                    copy_optional_private_regular_file_bounded(&src, &dst_dir.join(name), limit)?;
+                if let Some(staged_bytes) =
+                    copy_optional_private_regular_file_bounded(&src, &dst_dir.join(name), limit)?
+                {
+                    extract_gemini_pii_hints_from_bytes(
+                        staged_bytes.as_slice(),
+                        &mut artifacts.pii_hints,
+                    );
+                    extract_staged_credential_secrets_from_json_bytes(
+                        staged_bytes.as_slice(),
+                        &mut artifacts.secrets,
+                    );
+                }
             }
         }
-        Ok(())
+        Ok(artifacts)
     }
 }
 
@@ -3157,21 +3557,24 @@ fn copy_minimized_claude_credentials_at_fd(
     dst_parent_fd: RawFd,
     dst_name: &CStr,
     dst_display: &Path,
-) -> Result<bool> {
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let Some(encoded) = encode_minimized_claude_credentials(src)? else {
-        return Ok(false);
+        return Ok(None);
     };
     write_private_file_at_fd(dst_parent_fd, dst_name, dst_display, &encoded)?;
-    Ok(true)
+    Ok(Some(encoded))
 }
 
 #[cfg(not(unix))]
-fn copy_minimized_claude_credentials(src: &Path, dst: &Path) -> Result<bool> {
+fn copy_minimized_claude_credentials(
+    src: &Path,
+    dst: &Path,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let Some(encoded) = encode_minimized_claude_credentials(src)? else {
-        return Ok(false);
+        return Ok(None);
     };
     write_private_file(dst, &encoded)?;
-    Ok(true)
+    Ok(Some(encoded))
 }
 
 #[cfg(unix)]
@@ -3626,25 +4029,20 @@ fn unlink_keychains_symlink_at(root_fd: RawFd, anchor: UnixMountAnchor) {
 }
 
 /// Sets the thread-local C `errno` on Unix targets so POSIX `readdir(3)` EOF vs error can be
-/// distinguished reliably (`[R14-SC-L1]`).
+/// distinguished reliably (`[R14-SC-L1 / R15-SC-L3]`).
 #[cfg(unix)]
 fn set_unix_errno(val: libc::c_int) {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "dragonfly"
-    ))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
     // SAFETY: `__error()` returns valid thread-local writable storage for `errno`.
     unsafe {
         *libc::__error() = val;
     }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
     // SAFETY: `__errno_location()` returns valid thread-local writable storage for `errno`.
     unsafe {
         *libc::__errno_location() = val;
     }
-    #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+    #[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
     // SAFETY: `__errno()` returns valid thread-local writable storage for `errno`.
     unsafe {
         *libc::__errno() = val;
@@ -7592,6 +7990,28 @@ pub fn validate_extra_args(provider: &str, extra_args: &[String]) -> Result<()> 
     Ok(())
 }
 
+/// Controls whether [`collect_local_pii_hints_for_staged_profile`] discovers host credential
+/// profiles on disk or restricts Codex/AGY/Claude PII hint collection strictly to the staged
+/// workspace snapshot (`[R15-SC-M3 / R15-SC-L1]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedAuthProfile<'a> {
+    /// Explicitly discover profile/host auth files (`.claude.json`, `auth.json`,
+    /// `~/.gemini/{google_accounts,oauth_creds}.json`) from `source_profile` or default host
+    /// directories (e.g., `noldor relay`).
+    DiscoverHost,
+    /// Derive PII hints strictly from the credentials/hints staged into a [`CleanWorkspace`]:
+    /// - When `codex_auth_json` is `Some(bytes)`, Codex hints come exclusively from `bytes`;
+    ///   when `None` (e.g. API-key-only Codex run), host `auth.json` is NEVER reopened.
+    /// - When `agy_hints` is `Some(hints)`, AGY/Gemini hints come exclusively from `hints`
+    ///   extracted from the exact staged bytes; host `~/.gemini/*` is NEVER reopened.
+    /// - Claude `.claude.json` metadata is inspected ONLY when `include_claude_profile` is `true`.
+    Staged {
+        codex_auth_json: Option<&'a [u8]>,
+        agy_hints: Option<&'a [String]>,
+        include_claude_profile: bool,
+    },
+}
+
 /// Collects local machine and profile PII hints (non-generic hostname, plus any email /
 /// `accountUuid` / `chatgpt_account_id` / `userID` / Google account ID found in
 /// `source_profile/.claude.json`, `source_profile/auth.json`, or `~/.gemini/google_accounts.json`
@@ -7599,7 +8019,7 @@ pub fn validate_extra_args(provider: &str, extra_args: &[String]) -> Result<()> 
 ///
 /// Best-effort and never fails if files or fields are absent.
 pub fn collect_local_pii_hints(source_profile: Option<&Path>) -> Vec<String> {
-    collect_local_pii_hints_with_staged_auth(source_profile, None)
+    collect_local_pii_hints_for_staged_profile(source_profile, StagedAuthProfile::DiscoverHost)
 }
 
 /// Extracts Codex PII hints (emails, `account_id`/`accountUuid`, and JWT profile/account claims)
@@ -7611,45 +8031,89 @@ pub fn collect_codex_pii_hints_from_auth_bytes(bytes: &[u8]) -> Vec<String> {
     hints
 }
 
+/// Collects local machine and profile PII hints according to a typed [`StagedAuthProfile`],
+/// cleanly distinguishing an empty staged profile (e.g. API-key-only Codex run where no host auth
+/// file was staged) from an explicit request for host discovery (`[R15-SC-M3 / R15-SC-L1]`).
+pub fn collect_local_pii_hints_for_staged_profile(
+    source_profile: Option<&Path>,
+    profile: StagedAuthProfile<'_>,
+) -> Vec<String> {
+    let mut hints = Vec::new();
+    collect_machine_hostname_pii_hints(&mut hints);
+
+    match profile {
+        StagedAuthProfile::DiscoverHost => {
+            collect_claude_profile_pii_hints(source_profile, &mut hints);
+            collect_host_codex_pii_hints(source_profile, &mut hints);
+            collect_host_gemini_pii_hints(source_profile, &mut hints);
+        }
+        StagedAuthProfile::Staged {
+            codex_auth_json,
+            agy_hints,
+            include_claude_profile,
+        } => {
+            if include_claude_profile {
+                collect_claude_profile_pii_hints(source_profile, &mut hints);
+            }
+            if let Some(staged_bytes) = codex_auth_json {
+                extract_codex_auth_pii_hints_from_bytes(staged_bytes, &mut hints);
+            }
+            if let Some(staged_agy) = agy_hints {
+                for hint in staged_agy {
+                    push_unique(&mut hints, hint);
+                }
+            }
+        }
+    }
+
+    hints
+}
+
 /// Collects local machine and profile PII hints just like [`collect_local_pii_hints`], except
 /// when `staged_codex_auth_json` is `Some(bytes)`, Codex account/email/JWT hints are derived
 /// EXCLUSIVELY from those exact staged bytes instead of reopening host `auth.json` (`[R14-SC-M2]`).
+///
+/// Retained for backwards compatibility; callers with a prepared [`CleanWorkspace`] should prefer
+/// [`collect_local_pii_hints_for_staged_profile`] with [`CleanWorkspace::staged_auth_profile`].
 pub fn collect_local_pii_hints_with_staged_auth(
     source_profile: Option<&Path>,
     staged_codex_auth_json: Option<&[u8]>,
 ) -> Vec<String> {
     let mut hints = Vec::new();
+    collect_machine_hostname_pii_hints(&mut hints);
+    collect_claude_profile_pii_hints(source_profile, &mut hints);
+    if let Some(staged_bytes) = staged_codex_auth_json {
+        extract_codex_auth_pii_hints_from_bytes(staged_bytes, &mut hints);
+    } else {
+        collect_host_codex_pii_hints(source_profile, &mut hints);
+    }
+    collect_host_gemini_pii_hints(source_profile, &mut hints);
+    hints
+}
 
+fn collect_machine_hostname_pii_hints(hints: &mut Vec<String>) {
     // 1. Non-generic machine hostname (plus short host without `.local`/`.lan`/`.home`).
     if let Some(hostname) = get_machine_hostname() {
-        push_pii_hint_if_non_generic_host(&mut hints, &hostname);
+        push_pii_hint_if_non_generic_host(hints, &hostname);
         if let Some((short, suffix)) = hostname.split_once('.') {
             if matches!(
                 suffix.to_ascii_lowercase().as_str(),
                 "local" | "lan" | "home" | "localdomain"
             ) {
-                push_pii_hint_if_non_generic_host(&mut hints, short);
+                push_pii_hint_if_non_generic_host(hints, short);
             }
         }
     }
+}
 
-    // 2. Candidate `.claude.json`, `auth.json`, and `~/.gemini/{google_accounts,oauth_creds}.json` paths.
+fn collect_claude_profile_pii_hints(source_profile: Option<&Path>, hints: &mut Vec<String>) {
     let mut claude_json_paths = Vec::new();
-    let mut codex_auth_paths = Vec::new();
-    let mut gemini_paths = Vec::new();
     if let Some(dir) = source_profile {
         // [R12-SC-M5] Resolve Claude profile path identically to `prepare_claude_inner` so
         // PII hints always inspect the exact same profile directory as credential staging/fallback.
         if let Ok(resolved_claude_dir) = resolve_claude_profile_path(dir) {
             claude_json_paths.push(resolved_claude_dir.join(".claude.json"));
         }
-        if staged_codex_auth_json.is_none() {
-            codex_auth_paths.push(dir.join("auth.json"));
-        }
-        gemini_paths.push(dir.join("google_accounts.json"));
-        gemini_paths.push(dir.join("oauth_creds.json"));
-        gemini_paths.push(dir.join(".gemini").join("google_accounts.json"));
-        gemini_paths.push(dir.join(".gemini").join("oauth_creds.json"));
     } else {
         if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
             if let Ok(resolved_claude_dir) = resolve_claude_profile_path(&PathBuf::from(dir)) {
@@ -7660,34 +8124,45 @@ pub fn collect_local_pii_hints_with_staged_auth(
             let h = PathBuf::from(home);
             claude_json_paths.push(h.join(".claude.json"));
             claude_json_paths.push(h.join(".claude").join(".claude.json"));
-            if staged_codex_auth_json.is_none() {
-                codex_auth_paths.push(h.join(".codex").join("auth.json"));
-            }
-            gemini_paths.push(h.join(".gemini").join("google_accounts.json"));
-            gemini_paths.push(h.join(".gemini").join("oauth_creds.json"));
         }
-        if staged_codex_auth_json.is_none()
-            && let Some(dir) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty())
-        {
+    }
+    for path in claude_json_paths {
+        extract_claude_json_pii_hints(&path, hints);
+    }
+}
+
+fn collect_host_codex_pii_hints(source_profile: Option<&Path>, hints: &mut Vec<String>) {
+    let mut codex_auth_paths = Vec::new();
+    if let Some(dir) = source_profile {
+        codex_auth_paths.push(dir.join("auth.json"));
+    } else {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            codex_auth_paths.push(PathBuf::from(home).join(".codex").join("auth.json"));
+        }
+        if let Some(dir) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
             codex_auth_paths.push(PathBuf::from(dir).join("auth.json"));
         }
     }
-
-    for path in claude_json_paths {
-        extract_claude_json_pii_hints(&path, &mut hints);
+    for path in codex_auth_paths {
+        extract_codex_auth_pii_hints(&path, hints);
     }
-    if let Some(staged_bytes) = staged_codex_auth_json {
-        extract_codex_auth_pii_hints_from_bytes(staged_bytes, &mut hints);
-    } else {
-        for path in codex_auth_paths {
-            extract_codex_auth_pii_hints(&path, &mut hints);
-        }
+}
+
+fn collect_host_gemini_pii_hints(source_profile: Option<&Path>, hints: &mut Vec<String>) {
+    let mut gemini_paths = Vec::new();
+    if let Some(dir) = source_profile {
+        gemini_paths.push(dir.join("google_accounts.json"));
+        gemini_paths.push(dir.join("oauth_creds.json"));
+        gemini_paths.push(dir.join(".gemini").join("google_accounts.json"));
+        gemini_paths.push(dir.join(".gemini").join("oauth_creds.json"));
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let h = PathBuf::from(home);
+        gemini_paths.push(h.join(".gemini").join("google_accounts.json"));
+        gemini_paths.push(h.join(".gemini").join("oauth_creds.json"));
     }
     for path in gemini_paths {
-        extract_gemini_pii_hints(&path, &mut hints);
+        extract_gemini_pii_hints(&path, hints);
     }
-
-    hints
 }
 
 fn get_machine_hostname() -> Option<String> {
@@ -7878,7 +8353,14 @@ fn extract_gemini_pii_hints(path: &Path, hints: &mut Vec<String>) {
     else {
         return;
     };
-    let Ok(val) = serde_json::from_slice::<Value>(&bytes).map(ZeroizingJsonValue) else {
+    extract_gemini_pii_hints_from_bytes(&bytes, hints);
+}
+
+fn extract_gemini_pii_hints_from_bytes(bytes: &[u8], hints: &mut Vec<String>) {
+    if bytes.len() > MAX_CREDENTIAL_FILE_BYTES {
+        return;
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(bytes).map(ZeroizingJsonValue) else {
         return;
     };
     extract_gemini_json_value_pii_hints(&val.0, 0, hints);
@@ -12721,10 +13203,11 @@ pub fn detect_embedded_secrets(text: &str) -> Vec<&'static str> {
     hits
 }
 
-/// Returns `true` for non-ASCII opening typographic quotes / guillemets that commonly wrap
-/// free-text email addresses (`“alice@example.com”`, `‘alice@example.com’`, `«alice@example.com»`)
-/// and should be stripped only at the outer span boundary rather than rejected inside RFC 6531
-/// §3.3 SMTPUTF8 local parts (`[R13-SC-M2]`).
+/// Returns `true` for non-ASCII opening typographic/fullwidth quotes and guillemets that commonly
+/// wrap free-text email addresses (`“alice@example.com”`, `‘alice@example.com’`,
+/// `«alice@example.com»`, `＂alice@example.com＂`, `＇alice@example.com＇`) and should be stripped
+/// only at the outer span boundary rather than rejected inside RFC 6531 §3.3 SMTPUTF8 local parts
+/// (`[R13-SC-M2 / R15-SC-M2]`).
 fn is_non_ascii_email_quote_opener(c: char) -> bool {
     matches!(
         c,
@@ -12738,14 +13221,17 @@ fn is_non_ascii_email_quote_opener(c: char) -> bool {
             | '\u{2039}' // ‹
             | '\u{2E42}' // ⹂
             | '\u{301D}' // 〝
+            | '\u{FF02}' // ＂
+            | '\u{FF07}' // ＇
     )
 }
 
-/// Returns `true` for non-ASCII leading prose punctuation (quotes, en/em/horizontal dashes,
-/// bullets, ellipsis, inverted exclamation/question marks) that may validly appear INSIDE an
-/// RFC 6531 §3.3 SMTPUTF8 local part (e.g. `alice–bob@example.com`, `alice—bob@example.com`)
-/// yet should be stripped ONLY at the outer left boundary of a candidate email span when
-/// remaining non-dot local-part characters exist (`[R14-SC-M6]`).
+/// Returns `true` for non-ASCII leading prose punctuation (quotes, fullwidth quotes/apostrophes,
+/// en/em/horizontal dashes, bullets, ellipsis, inverted exclamation/question marks) that may
+/// validly appear INSIDE an RFC 6531 §3.3 SMTPUTF8 local part (e.g. `alice＇bob@example.com`,
+/// `alice–bob@example.com`, `alice—bob@example.com`) yet should be stripped ONLY at the outer
+/// left boundary of a candidate email span when remaining non-dot local-part characters exist
+/// (`[R14-SC-M6 / R15-SC-M2]`).
 fn is_non_ascii_email_outer_leading_punct(c: char) -> bool {
     is_non_ascii_email_quote_opener(c)
         || matches!(
@@ -12755,15 +13241,18 @@ fn is_non_ascii_email_outer_leading_punct(c: char) -> bool {
                 | '\u{2013}'..='\u{2015}' // – — ―
                 | '\u{2022}' // •
                 | '\u{2026}' // …
+                | '\u{FE19}' // ︙
+                | '\u{FE58}' // ﹘
         )
 }
 
-/// Returns `true` when `(open, close)` form a balanced non-ASCII prose quote or symmetric dash /
-/// inverted punctuation pair around a candidate email span (`“...”`, `‘...’`, `«...»`, symmetric
-/// `’...’`/`”...”`/`—...—`/`–...–`, `¡...!`, `¿...?`, etc.), allowing outer enclosing wrappers
-/// (including empty wrapped `@domain` text) to be stripped cleanly without rejecting interior or
-/// trailing punctuation inside RFC 6531 §3.3 local parts like `o’@example.com` or
-/// `alice—@example.com` (`[R13-SC-M2 / R14-SC-M6]`).
+/// Returns `true` when `(open, close)` form a balanced non-ASCII prose quote, bracket, symmetric
+/// dash, or inverted punctuation pair around a candidate email span (`“...”`, `‘...’`, `«...»`,
+/// `＂...＂`, `＇...＇`, `（...）`, `「...」`, symmetric `’...’`/`”...”`/`—...—`/`–...–`,
+/// `¡...!`, `¿...?`, etc.), allowing outer enclosing wrappers (including empty wrapped `@domain`
+/// text) to be stripped cleanly without rejecting interior or trailing punctuation inside RFC 6531
+/// §3.3 local parts like `o’@example.com`, `o＇@example.com`, or `alice—@example.com`
+/// (`[R13-SC-M2 / R14-SC-M6 / R15-SC-M2]`).
 fn is_matching_non_ascii_email_quote_pair(open: char, close: char) -> bool {
     matches!(
         (open, close),
@@ -12784,22 +13273,59 @@ fn is_matching_non_ascii_email_quote_pair(open: char, close: char) -> bool {
             | ('\u{201F}', '\u{201D}')
             | ('\u{2039}', '\u{203A}')
             | ('\u{203A}', '\u{2039}' | '\u{203A}')
+            | ('\u{2045}', '\u{2046}')
+            | ('\u{27E6}', '\u{27E7}')
+            | ('\u{27E8}', '\u{27E9}')
+            | ('\u{27EA}', '\u{27EB}')
+            | ('\u{27EC}', '\u{27ED}')
+            | ('\u{27EE}', '\u{27EF}')
+            | ('\u{2983}', '\u{2984}')
+            | ('\u{2985}', '\u{2986}')
             | ('\u{2E42}', '\u{201C}' | '\u{201D}')
+            | ('\u{3008}', '\u{3009}')
+            | ('\u{300A}', '\u{300B}')
+            | ('\u{300C}', '\u{300D}')
+            | ('\u{300E}', '\u{300F}')
+            | ('\u{3010}', '\u{3011}')
+            | ('\u{3014}', '\u{3015}')
+            | ('\u{3016}', '\u{3017}')
+            | ('\u{3018}', '\u{3019}')
+            | ('\u{301A}', '\u{301B}')
             | ('\u{301D}', '\u{301E}' | '\u{301F}')
+            | ('\u{FE17}', '\u{FE18}')
+            | ('\u{FE35}', '\u{FE36}')
+            | ('\u{FE37}', '\u{FE38}')
+            | ('\u{FE39}', '\u{FE3A}')
+            | ('\u{FE3B}', '\u{FE3C}')
+            | ('\u{FE3D}', '\u{FE3E}')
+            | ('\u{FE3F}', '\u{FE40}')
+            | ('\u{FE41}', '\u{FE42}')
+            | ('\u{FE43}', '\u{FE44}')
+            | ('\u{FE47}', '\u{FE48}')
+            | ('\u{FE59}', '\u{FE5A}')
+            | ('\u{FE5B}', '\u{FE5C}')
+            | ('\u{FE5D}', '\u{FE5E}')
+            | ('\u{FF02}', '\u{FF02}')
+            | ('\u{FF07}', '\u{FF07}')
+            | ('\u{FF08}', '\u{FF09}')
+            | ('\u{FF1C}', '\u{FF1E}')
+            | ('\u{FF3B}', '\u{FF3D}')
+            | ('\u{FF5B}', '\u{FF5D}')
+            | ('\u{FF5F}', '\u{FF60}')
+            | ('\u{FF62}', '\u{FF63}')
     )
 }
 
 /// Returns `true` for non-ASCII Unicode clause/sentence prose delimiters and CJK/fullwidth
-/// brackets/commas/periods/semicolons/colons so free-text email scanning (e.g.
-/// `联系：alice@example.com。`, `邮箱（alice@example.com）`, `「alice@example.com」`) does not
-/// swallow surrounding prose punctuation into the email span (`[R10-SC-M6 / R12-SC-M4 / R13-SC-M2]`).
+/// brackets/commas/periods/semicolons/colons stripped ONLY at the outer left boundary (and used
+/// as >64-octet overflow recovery separators) in [`find_email_spans`] (`[R10-SC-M6 / R12-SC-M4 /
+/// R13-SC-M2 / R15-SC-M2]`).
 ///
-/// Typographic apostrophes, quotes (`‘`, `’`, `“`, `”`, `«`, `»`, etc.), and inline dashes /
-/// bullets / ellipsis (`–`, `—`, `―`, `•`, `…`, `·`, `¡`, `¿`) are intentionally NOT excluded here
-/// so valid RFC 6531 §3.3 SMTPUTF8 local parts such as `o’@example.com`, `alice–bob@example.com`,
-/// and `alice—bob@example.com` remain valid `atext` and never leak an identifying prefix during
-/// redaction; outer enclosing prose punctuation is stripped ONLY at the outer span boundary in
-/// [`find_email_spans`] (`[R14-SC-M6]`).
+/// Per RFC 6531 §3.3 (`atext =/ UTF8-non-ascii`), [`is_email_atext_char`] NEVER excludes these
+/// characters during backward local-part scanning, so interior SMTPUTF8 punctuation (such as
+/// fullwidth apostrophe `＇` `U+FF07`, fullwidth comma `，`, fullwidth colon `：`, or CJK
+/// punctuation) never terminates scanning prematurely and never leaves an identifying prefix
+/// unredacted.
 fn is_non_ascii_email_prose_delimiter(c: char) -> bool {
     matches!(
         c,
@@ -12820,14 +13346,14 @@ fn is_non_ascii_email_prose_delimiter(c: char) -> bool {
             | '\u{3008}'..='\u{3011}' // 〈 〉 《 》 「 」 『 』 【 】
             | '\u{3014}'..='\u{301B}' // 〔 〕 〖 〗 〘 〙 〚 〛
             // CJK Vertical / Small Form punctuation & brackets
-            | '\u{FE10}'..='\u{FE19}'
+            | '\u{FE10}'..='\u{FE18}'
             | '\u{FE35}'..='\u{FE44}'
             | '\u{FE47}'..='\u{FE48}'
-            | '\u{FE50}'..='\u{FE5E}'
-            // Fullwidth & halfwidth punctuation/brackets/delimiters
+            | '\u{FE50}'..='\u{FE57}'
+            | '\u{FE59}'..='\u{FE5E}'
+            // Fullwidth & halfwidth clause/sentence punctuation & brackets (quotes `＂`/`＇`
+            // are handled via `is_non_ascii_email_quote_opener`)
             | '\u{FF01}' // ！
-            | '\u{FF02}' // ＂
-            | '\u{FF07}' // ＇
             | '\u{FF08}'..='\u{FF09}' // （ ）
             | '\u{FF0C}' // ，
             | '\u{FF0E}' // ．
@@ -12876,9 +13402,11 @@ fn is_non_ascii_format_or_noncharacter(c: char) -> bool {
 }
 
 /// RFC 5321 §4.1.2 / RFC 5322 §3.2.3 `atext` plus RFC 6531 §3.3 `UTF8-non-ascii`
-/// (accepting non-ASCII Unicode letters, digits, combining marks, emoji, and symbols while
-/// excluding Unicode whitespace, control/format/noncharacter code points, and enclosing/sentence
-/// prose punctuation, `[R9-SC-M2 / R12-SC-M4]`).
+/// (accepting all non-ASCII Unicode scalar values except whitespace, control, and invisible
+/// format/noncharacter code points so interior SMTPUTF8 punctuation — including fullwidth
+/// apostrophes `＇`, quotes, dashes, commas, colons, and brackets — never terminates backward
+/// local-part scanning prematurely; outer prose delimiters and balanced wrappers are trimmed
+/// strictly at the outer span boundary in [`find_email_spans`], `[R9-SC-M2 / R12-SC-M4 / R15-SC-M2]`).
 fn is_email_atext_char(c: char) -> bool {
     if c.is_ascii() {
         c.is_ascii_alphanumeric()
@@ -12888,10 +13416,7 @@ fn is_email_atext_char(c: char) -> bool {
                     | '=' | '?' | '^' | '_' | '`' | '{' | '|' | '}' | '~'
             )
     } else {
-        !c.is_whitespace()
-            && !c.is_control()
-            && !is_non_ascii_format_or_noncharacter(c)
-            && !is_non_ascii_email_prose_delimiter(c)
+        !c.is_whitespace() && !c.is_control() && !is_non_ascii_format_or_noncharacter(c)
     }
 }
 
@@ -13283,6 +13808,37 @@ fn find_email_spans(text: &str) -> Vec<(usize, usize)> {
             continue;
         }
 
+        let trim_leading_local_boundary = |mut pos: usize, limit: usize| -> usize {
+            loop {
+                while pos < limit && bytes[pos] == b'.' {
+                    pos += 1;
+                }
+                let Some(ch) = text[pos..limit].chars().next() else {
+                    break;
+                };
+                if is_non_ascii_email_prose_delimiter(ch) {
+                    // Trim non-ASCII clause/sentence/bracket delimiters strictly at the outer left
+                    // boundary (including delimiter-only prefixes like `：@example.com`), while
+                    // preserving any interior occurrences inside RFC 6531 §3.3 local parts
+                    // (`[R15-SC-M2]`).
+                    pos += ch.len_utf8();
+                    continue;
+                }
+                if is_non_ascii_email_outer_leading_punct(ch) {
+                    let mut after_open = pos + ch.len_utf8();
+                    while after_open < limit && bytes[after_open] == b'.' {
+                        after_open += 1;
+                    }
+                    if after_open < limit {
+                        pos = after_open;
+                        continue;
+                    }
+                }
+                break;
+            }
+            pos
+        };
+
         // Scan left for either RFC 5321 §4.1.2 quoted local-part (`"..."@`) or unquoted
         // `Dot-string` (`Atom *("." Atom)` where `Atom = 1*atext`).
         let (start, is_quoted_local) = if let Some(quoted_start) = scan_quoted_email_local_start(text, i) {
@@ -13304,57 +13860,37 @@ fn find_email_spans(text: &str) -> Vec<(usize, usize)> {
                     break;
                 }
             }
-            // Trim leading dots and leading outer prose quotes/dashes (`‘`, `“`, `«`, `–`, `—`,
-            // `―`, `•`, `…`, `¡`, `¿`, etc.) ONLY at the outer span boundary whenever remaining
-            // non-dot local-part characters exist, preserving interior/trailing UTF-8 punctuation
-            // (apostrophes, en/em dashes, etc.) inside RFC 6531 §3.3 SMTPUTF8 local parts
-            // (`[R13-SC-M2 / R14-SC-M6]`).
-            let trim_leading_local_boundary = |mut pos: usize, limit: usize| -> usize {
-                loop {
-                    while pos < limit && bytes[pos] == b'.' {
-                        pos += 1;
-                    }
-                    let Some(ch) = text[pos..limit].chars().next() else {
-                        break;
-                    };
-                    if is_non_ascii_email_outer_leading_punct(ch) {
-                        let mut after_open = pos + ch.len_utf8();
-                        while after_open < limit && bytes[after_open] == b'.' {
-                            after_open += 1;
-                        }
-                        if after_open < limit {
-                            pos = after_open;
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                pos
-            };
+            // Trim leading dots, leading outer prose delimiters (`：`, `（`, `「`, etc.), and
+            // leading outer prose quotes/dashes (`‘`, `“`, `«`, `＇`, `＂`, `–`, `—`, `―`, `•`,
+            // `…`, `¡`, `¿`, etc.) ONLY at the outer span boundary, preserving interior/trailing
+            // UTF-8 punctuation inside RFC 6531 §3.3 SMTPUTF8 local parts
+            // (`[R13-SC-M2 / R14-SC-M6 / R15-SC-M2]`).
             unquoted_start = trim_leading_local_boundary(unquoted_start, i);
             let mut local = &text[unquoted_start..i];
             let mut local_octets = local.len();
             // Enforce the RFC 5321 §4.5.3.1.1 / RFC 6531 §3.3 64-octet local-part limit.
             // If an `atext` or prose delimiter pulled in a long URL/query/sentence prefix
-            // exceeding 64 octets, recover the rightmost valid Dot-string after a separator so
-            // long request targets or prose carrying an email still match (`[R9-SC-M2 / R14-SC-M6]`).
+            // exceeding 64 octets, recover the leftmost valid `<= 64`-octet Dot-string after a
+            // separator so long request targets or prose carrying an email still match WITHOUT
+            // splitting an interior SMTPUTF8 punctuation local part (`[R9-SC-M2 / R14-SC-M6 / R15-SC-M2]`).
             if local_octets > 64 {
-                if let Some(rel_sep) = local.rfind([
-                    '/', '?', '=', '&', '：', '、', '。', '（', '「', '“', '‘', '«', '‹', '\u{2013}',
-                    '\u{2014}', '\u{2015}', '\u{2022}', '\u{2026}',
-                ]) {
-                    let sep_len = local[rel_sep..]
-                        .chars()
-                        .next()
-                        .map_or(1, char::len_utf8);
-                    let clamped_start =
-                        trim_leading_local_boundary(unquoted_start + rel_sep + sep_len, i);
-                    let clamped = &text[clamped_start..i];
-                    let clamped_octets = clamped.len();
-                    if clamped_octets > 0 && clamped_octets <= 64 && !clamped.ends_with('.') {
-                        unquoted_start = clamped_start;
-                        local = clamped;
-                        local_octets = clamped_octets;
+                for (rel_sep, ch) in local.char_indices() {
+                    if matches!(ch, '/' | '?' | '=' | '&')
+                        || is_non_ascii_email_prose_delimiter(ch)
+                        || is_non_ascii_email_outer_leading_punct(ch)
+                    {
+                        let clamped_start = trim_leading_local_boundary(
+                            unquoted_start + rel_sep + ch.len_utf8(),
+                            i,
+                        );
+                        let clamped = &text[clamped_start..i];
+                        let clamped_octets = clamped.len();
+                        if clamped_octets > 0 && clamped_octets <= 64 && !clamped.ends_with('.') {
+                            unquoted_start = clamped_start;
+                            local = clamped;
+                            local_octets = clamped_octets;
+                            break;
+                        }
                     }
                 }
             }
@@ -13406,9 +13942,7 @@ fn find_email_spans(text: &str) -> Vec<(usize, usize)> {
                     if is_matching_non_ascii_email_quote_pair(open_ch, close_ch) {
                         final_start += open_ch.len_utf8();
                         trailing_pos += close_ch.len_utf8();
-                        while final_start < i && bytes[final_start] == b'.' {
-                            final_start += 1;
-                        }
+                        final_start = trim_leading_local_boundary(final_start, i);
                     } else {
                         break;
                     }
@@ -20044,14 +20578,20 @@ mod tests {
         let emoji_over_64 = format!("{}@example.com", "😀".repeat(17)); // 17 * 4 = 68 octets
         assert!(!contains_email_address(&emoji_over_64));
 
-        // 3. Enclosing & sentence prose punctuation, non-ASCII whitespace, and BOM MUST NOT be
-        //    swallowed into the redacted span (and MUST NOT act as a standalone local-part).
+        // 3. Outer enclosing prose punctuation, non-ASCII whitespace, and BOM MUST NOT be
+        //    swallowed into the redacted span (and MUST NOT act as a standalone local-part),
+        //    while interior non-ASCII punctuation per RFC 6531 §3.3 (e.g. unspaced `联系：alice`
+        //    or `邮箱（alice`) is fail-safe redacted in full so identifying prefixes never leak
+        //    (`[R12-SC-M4 / R15-SC-M2]`).
         for (input, expected) in [
             ("“alice@example.com”", "“[redacted-email]”"),
             ("‘alice@example.com’", "‘[redacted-email]’"),
             ("«alice@example.com»", "«[redacted-email]»"),
-            ("联系：alice@example.com。", "联系：[redacted-email]。"),
-            ("邮箱（alice@example.com）", "邮箱（[redacted-email]）"),
+            ("：alice@example.com。", "：[redacted-email]。"),
+            ("联系： alice@example.com。", "联系： [redacted-email]。"),
+            ("联系：alice@example.com。", "[redacted-email]。"),
+            ("（alice@example.com）", "（[redacted-email]）"),
+            ("邮箱（alice@example.com）", "[redacted-email]）"),
             ("「alice@example.com」", "「[redacted-email]」"),
             ("\u{00A0}alice@example.com", "\u{00A0}[redacted-email]"),
             ("\u{FEFF}alice@example.com", "\u{FEFF}[redacted-email]"),
@@ -20065,7 +20605,9 @@ mod tests {
         for non_email in [
             "“@example.com”",
             "«@example.com»",
-            "联系：@example.com",
+            "（@example.com）",
+            "「@example.com」",
+            "：@example.com",
             "\u{FEFF}@example.com",
             "\u{00A0}@example.com",
         ] {
@@ -20598,10 +21140,16 @@ mod tests {
                 "\u{2019}o\u{2019}@example.com\u{2019}",
                 "\u{2019}[redacted-email]\u{2019}",
             ),
-            ("联系：o\u{2019}@example.com。", "联系：[redacted-email]。"),
+            ("：o\u{2019}@example.com。", "：[redacted-email]。"),
+            ("联系： o\u{2019}@example.com。", "联系： [redacted-email]。"),
+            ("联系：o\u{2019}@example.com。", "[redacted-email]。"),
+            (
+                "（d\u{2019}artagnan\u{2019}@example.com）",
+                "（[redacted-email]）",
+            ),
             (
                 "邮箱（d\u{2019}artagnan\u{2019}@example.com）",
-                "邮箱（[redacted-email]）",
+                "[redacted-email]）",
             ),
             ("「o\u{2019}@example.com」", "「[redacted-email]」"),
             (
@@ -20614,13 +21162,16 @@ mod tests {
             assert_eq!(red, expected, "unexpected redaction for {input:?}");
         }
 
-        // 3. Balanced empty prose quotes around `@domain` MUST NOT false-positive as emails.
+        // 3. Balanced empty prose quotes/brackets and outer delimiter-only prefixes around
+        //    `@domain` MUST NOT false-positive as emails.
         for non_email in [
             "\u{201C}@example.com\u{201D}",
             "\u{2018}@example.com\u{2019}",
             "\u{00AB}@example.com\u{00BB}",
             "\u{2019}@example.com\u{2019}",
-            "联系：@example.com",
+            "（@example.com）",
+            "「@example.com」",
+            "：@example.com",
         ] {
             assert!(
                 !contains_email_address(non_email),
@@ -21255,24 +21806,25 @@ mod tests {
             );
         }
 
-        // 3. Linux POSIX ACL non-owner write parser rejects write-granting or malformed xattrs.
+        // 3. Linux POSIX ACL non-owner write parser decodes little-endian fields per
+        //    `posix_acl_xattr.h` and rejects write-granting or malformed xattrs.
         let mut ro_acl = Vec::new();
-        ro_acl.extend_from_slice(&2u32.to_ne_bytes()); // version 2
+        ro_acl.extend_from_slice(&2u32.to_le_bytes()); // version 2 (little-endian)
         // ACL_USER_OBJ (rwx), ACL_GROUP_OBJ (rx), ACL_OTHER (rx)
         for (tag, perm, id) in [(0x01u16, 0x07u16, u32::MAX), (0x04, 0x05, u32::MAX), (0x20, 0x05, u32::MAX)] {
-            ro_acl.extend_from_slice(&tag.to_ne_bytes());
-            ro_acl.extend_from_slice(&perm.to_ne_bytes());
-            ro_acl.extend_from_slice(&id.to_ne_bytes());
+            ro_acl.extend_from_slice(&tag.to_le_bytes());
+            ro_acl.extend_from_slice(&perm.to_le_bytes());
+            ro_acl.extend_from_slice(&id.to_le_bytes());
         }
         assert!(!linux_posix_acl_grants_non_owner_write(&ro_acl));
 
         let mut rw_acl = Vec::new();
-        rw_acl.extend_from_slice(&2u32.to_ne_bytes());
+        rw_acl.extend_from_slice(&2u32.to_le_bytes());
         // ACL_USER (rw) + ACL_MASK (rwx) => non-owner write!
         for (tag, perm, id) in [(0x01u16, 0x07u16, u32::MAX), (0x02, 0x06, 2000), (0x10, 0x07, u32::MAX)] {
-            rw_acl.extend_from_slice(&tag.to_ne_bytes());
-            rw_acl.extend_from_slice(&perm.to_ne_bytes());
-            rw_acl.extend_from_slice(&id.to_ne_bytes());
+            rw_acl.extend_from_slice(&tag.to_le_bytes());
+            rw_acl.extend_from_slice(&perm.to_le_bytes());
+            rw_acl.extend_from_slice(&id.to_le_bytes());
         }
         assert!(linux_posix_acl_grants_non_owner_write(&rw_acl));
         assert!(linux_posix_acl_grants_non_owner_write(&[1, 0, 0, 0])); // bad version -> fail closed
@@ -21369,8 +21921,16 @@ mod tests {
                 "Send \u{2014} [redacted-email] \u{2014} now.",
             ),
             (
+                "：alice\u{2014}bob@example.com。",
+                "：[redacted-email]。",
+            ),
+            (
+                "联系： alice\u{2014}bob@example.com。",
+                "联系： [redacted-email]。",
+            ),
+            (
                 "联系：alice\u{2014}bob@example.com。",
-                "联系：[redacted-email]。",
+                "[redacted-email]。",
             ),
             ("\u{2022}alice@example.com", "\u{2022}[redacted-email]"),
             ("\u{2026}alice@example.com", "\u{2026}[redacted-email]"),
@@ -21517,5 +22077,636 @@ mod tests {
         assert!(closed_eof);
         assert!(!eof_more);
         assert_eq!(eof_names, vec![CString::new("only_entry").unwrap()]);
+    }
+
+    #[test]
+    fn test_r15_h3_staged_credential_secrets_extracted_for_codex_agy_and_claude() {
+        // 1. Codex `auth.json`: extracts refresh/access/id/API-key secrets strictly from exact
+        //    staged bytes, omits non-secret metadata, survives host mutation, and redacts Debug.
+        let mock_codex = make_mock_dir("r15-h3-codex-staged-secrets");
+        let codex_refresh = concat!("rt_codex_", "r15h3_opaque_refresh_secret_111");
+        let codex_access = concat!("at_codex_", "r15h3_access_secret_222");
+        let codex_id = concat!("eyJhbGciOiJub25lIn0.", "eyJlbWFpbCI6InIxNUBleGFtcGxlLm9yZyJ9", ".sig333");
+        let codex_api_key = concat!("sk-proj-", "r15h3_codex_apikey_444");
+        let codex_json = serde_json::json!({
+            "auth_mode": "chatgpt",
+            "OPENAI_API_KEY": codex_api_key,
+            "last_refresh": "2026-12-10T00:00:00Z",
+            "tokens": {
+                "refresh_token": codex_refresh,
+                "access_token": codex_access,
+                "id_token": codex_id,
+                "account_id": "acct-not-a-secret-token",
+                "token_type": "Bearer",
+                "scope": "openid profile email"
+            }
+        });
+        fs::write(
+            mock_codex.join("auth.json"),
+            serde_json::to_vec(&codex_json).unwrap(),
+        )
+        .unwrap();
+
+        let codex_ws = CleanWorkspace::prepare_codex_inner(
+            Some(&mock_codex),
+            "http://127.0.0.1:18080/backend-api/codex",
+            false,
+        )
+        .expect("prepare_codex_inner");
+
+        // Mutate host auth.json after staging: retained staged secrets MUST remain original.
+        fs::write(
+            mock_codex.join("auth.json"),
+            br#"{"tokens":{"refresh_token":"rt_swapped_after_stage"}}"#,
+        )
+        .unwrap();
+
+        let has_secret = |ws: &CleanWorkspace, kind: &str, expected: &str| {
+            ws.staged_credential_secrets()
+                .iter()
+                .any(|s| s.kind == kind && s.bytes.as_slice() == expected.as_bytes())
+        };
+        assert!(has_secret(&codex_ws, "oauth-refresh-token", codex_refresh));
+        assert!(has_secret(&codex_ws, "oauth-access-token", codex_access));
+        assert!(has_secret(&codex_ws, "oauth-id-token", codex_id));
+        assert!(has_secret(&codex_ws, "oauth-api-key", codex_api_key));
+        assert!(
+            !codex_ws.staged_credential_secrets().iter().any(|s| {
+                matches!(
+                    s.bytes.as_slice(),
+                    b"chatgpt"
+                        | b"Bearer"
+                        | b"acct-not-a-secret-token"
+                        | b"openid profile email"
+                        | b"rt_swapped_after_stage"
+                )
+            }),
+            "non-secret metadata or post-staging host tokens MUST NOT be extracted"
+        );
+        let codex_dbg = format!("{codex_ws:?} {:?}", codex_ws.staged_credential_secrets());
+        for secret in [codex_refresh, codex_access, codex_id, codex_api_key] {
+            assert!(
+                !codex_dbg.contains(secret),
+                "Debug formatting MUST redact staged secret bytes: {codex_dbg}"
+            );
+        }
+
+        // 2. AGY `.gemini/oauth_creds.json`: extracts refresh/access/id/client_secret strictly
+        //    from exact staged bytes and redacts Debug.
+        let mock_home = make_mock_dir("r15-h3-agy-staged-secrets");
+        fs::create_dir_all(mock_home.join(".gemini")).unwrap();
+        let agy_refresh = concat!("1//0gAgy_", "r15h3_opaque_refresh_secret_555");
+        let agy_access = concat!("ya29.r15h3_", "agy_access_secret_666");
+        let agy_client_secret = concat!("GOCSPX-", "r15h3_client_secret_777");
+        fs::write(
+            mock_home.join(".gemini/oauth_creds.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "refresh_token": agy_refresh,
+                "access_token": agy_access,
+                "client_secret": agy_client_secret,
+                "token_type": "Bearer",
+                "expiry_date": 1893456000000u64
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let agy_ws = CleanWorkspace::prepare_agy_from_home(Some(&mock_home), None)
+            .expect("prepare_agy_from_home");
+        fs::write(
+            mock_home.join(".gemini/oauth_creds.json"),
+            br#"{"refresh_token":"1//0gSwappedAfterStage"}"#,
+        )
+        .unwrap();
+
+        assert!(has_secret(&agy_ws, "oauth-refresh-token", agy_refresh));
+        assert!(has_secret(&agy_ws, "oauth-access-token", agy_access));
+        assert!(has_secret(&agy_ws, "oauth-client-secret", agy_client_secret));
+        assert!(
+            !agy_ws
+                .staged_credential_secrets()
+                .iter()
+                .any(|s| s.bytes.as_slice() == b"1//0gSwappedAfterStage" || s.bytes.as_slice() == b"Bearer")
+        );
+        let agy_dbg = format!("{agy_ws:?} {:?}", agy_ws.staged_credential_secrets());
+        assert!(!agy_dbg.contains(agy_refresh) && !agy_dbg.contains(agy_access));
+
+        // 3. Claude `.credentials.json`: extracts staged `claudeAiOauth` tokens while excluding
+        //    stripped `mcpOAuth` third-party tokens.
+        let mock_claude = make_mock_dir("r15-h3-claude-staged-secrets");
+        let claude_refresh = concat!("rt_claude_", "r15h3_refresh_secret_888");
+        let claude_access = concat!("at_claude_", "r15h3_access_secret_999");
+        let mcp_token = concat!("gho_stripped_", "mcp_token_000");
+        fs::write(
+            mock_claude.join(".credentials.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": claude_access,
+                    "refreshToken": claude_refresh
+                },
+                "mcpOAuth": {
+                    "github": { "accessToken": mcp_token }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let claude_ws = CleanWorkspace::prepare_claude_inner(Some(&mock_claude), false)
+            .expect("prepare_claude_inner");
+        assert!(has_secret(&claude_ws, "oauth-refresh-token", claude_refresh));
+        assert!(has_secret(&claude_ws, "oauth-access-token", claude_access));
+        assert!(
+            !claude_ws
+                .staged_credential_secrets()
+                .iter()
+                .any(|s| s.bytes.as_slice() == mcp_token.as_bytes()),
+            "stripped mcpOAuth tokens MUST NOT appear in staged_credential_secrets"
+        );
+
+        // 4. API-key-only Codex (no staged auth.json) has empty staged_credential_secrets.
+        let empty_codex = make_mock_dir("r15-h3-codex-empty");
+        let api_only_ws = CleanWorkspace::prepare_codex_inner(
+            Some(&empty_codex),
+            "http://127.0.0.1:18080/v1",
+            true,
+        )
+        .expect("prepare_codex_inner api-key-only");
+        assert!(api_only_ws.staged_credential_secrets().is_empty());
+
+        drop(codex_ws);
+        drop(agy_ws);
+        drop(claude_ws);
+        drop(api_only_ws);
+        let _ = fs::remove_dir_all(&mock_codex);
+        let _ = fs::remove_dir_all(&mock_home);
+        let _ = fs::remove_dir_all(&mock_claude);
+        let _ = fs::remove_dir_all(&empty_codex);
+    }
+
+    #[test]
+    fn test_r15_m2_smtputf8_fullwidth_apostrophe_and_interior_punctuation() {
+        // 1. Interior and trailing RFC 6531 §3.3 non-ASCII punctuation (especially fullwidth
+        //    apostrophe `＇` U+FF07, quotes, commas, colons, periods, brackets, Arabic/Indic
+        //    punctuation) MUST NEVER terminate backward scanning prematurely or leak the
+        //    identifying `alice` prefix.
+        for addr in [
+            "alice\u{FF07}bob@example.com",
+            "o\u{FF07}@example.com",
+            "alice.\u{FF07}.bob@example.com",
+            "alice\u{FF02}bob@example.com",
+            "alice\u{FF01}bob@example.com",
+            "alice\u{FF0C}bob@example.com",
+            "alice\u{FF0E}bob@example.com",
+            "alice\u{FF1A}bob@example.com",
+            "alice\u{FF1B}bob@example.com",
+            "alice\u{FF1F}bob@example.com",
+            "alice\u{FF08}bob\u{FF09}@example.com",
+            "alice\u{300C}bob\u{300D}@example.com",
+            "alice\u{3001}bob@example.com",
+            "alice\u{3002}bob@example.com",
+            "alice\u{061B}bob@example.com",
+            "alice\u{0964}bob@example.com",
+            "alice\u{FE58}bob@example.com",
+        ] {
+            assert!(
+                contains_email_address(addr),
+                "RFC 6531 SMTPUTF8 address {addr:?} MUST be detected"
+            );
+            let (red, changed) = redact_emails(addr);
+            assert_eq!(
+                (changed, red.as_str()),
+                (true, "[redacted-email]"),
+                "SMTPUTF8 address {addr:?} MUST redact completely with zero leftover prefix"
+            );
+            assert!(
+                !red.contains("alice"),
+                "identifying prefix 'alice' MUST NOT leak for {addr:?}: {red:?}"
+            );
+        }
+
+        // 2. Outer prose delimiters and enclosing fullwidth quotes/brackets are trimmed strictly
+        //    at the outer span boundary while preserving interior SMTPUTF8 punctuation.
+        for (input, expected) in [
+            ("\u{FF07}alice@example.com\u{FF07}", "\u{FF07}[redacted-email]\u{FF07}"),
+            (
+                "\u{FF07}alice\u{FF07}bob@example.com\u{FF07}",
+                "\u{FF07}[redacted-email]\u{FF07}",
+            ),
+            ("\u{FF02}alice@example.com\u{FF02}", "\u{FF02}[redacted-email]\u{FF02}"),
+            ("（alice@example.com）", "（[redacted-email]）"),
+            ("「alice\u{FF07}bob@example.com」", "「[redacted-email]」"),
+            ("：alice\u{FF07}bob@example.com。", "：[redacted-email]。"),
+            ("联系： alice\u{FF07}bob@example.com。", "联系： [redacted-email]。"),
+        ] {
+            let (red, changed) = redact_emails(input);
+            assert!(changed, "expected redaction for {input:?}");
+            assert_eq!(red, expected, "unexpected outer-boundary redaction for {input:?}");
+        }
+
+        // 3. Balanced empty wrappers and standalone clause/bracket delimiters do NOT false-positive.
+        for non_email in [
+            "\u{FF07}@example.com\u{FF07}",
+            "\u{FF02}@example.com\u{FF02}",
+            "（@example.com）",
+            "「@example.com」",
+            "：@example.com",
+            "。@example.com",
+            "，@example.com",
+        ] {
+            assert!(
+                !contains_email_address(non_email),
+                "empty wrapper / delimiter-only {non_email:?} MUST NOT match as email"
+            );
+        }
+
+        // 4. Long (>64-octet) prefix before a delimiter + fullwidth-apostrophe email recovers the
+        //    ENTIRE email after the delimiter without splitting on the interior `＇`!
+        let long_prefix = "x".repeat(70);
+        let long_input = format!("{long_prefix}：alice\u{FF07}bob@example.com");
+        let (long_red, long_changed) = redact_emails(&long_input);
+        assert!(long_changed);
+        assert_eq!(long_red, format!("{long_prefix}：[redacted-email]"));
+        assert!(!long_red.contains("alice"));
+
+        // 5. End-to-end PiiGuard Block & Scrub enforcement on fullwidth apostrophe local parts.
+        let guard_block = PiiGuard::new(PiiMode::Block);
+        let guard_scrub = PiiGuard::new(PiiMode::Scrub);
+        let addr = "alice\u{FF07}bob@example.com";
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-4-6",
+            "metadata": { "user_id": format!("acct {addr}") },
+            "messages": [{
+                "role": "user",
+                "content": format!("<system-reminder>Owner: {addr}</system-reminder>\nhello")
+            }]
+        }))
+        .unwrap();
+        assert!(guard_block.sanitize_request_body(&body, None).is_err());
+        let (scrubbed, _, report) = guard_scrub
+            .sanitize_request_body(&body, None)
+            .expect("Scrub mode must redact fullwidth-apostrophe SMTPUTF8 email");
+        assert!(report.remaining_warnings.is_empty());
+        let scrubbed_str = String::from_utf8(scrubbed).unwrap();
+        assert!(
+            !scrubbed_str.contains("alice") && !scrubbed_str.contains("bob@example.com"),
+            "neither prefix nor suffix may remain after scrubbing {addr:?}: {scrubbed_str}"
+        );
+    }
+
+    #[test]
+    fn test_r15_m3_agy_pii_hints_retained_from_staged_bytes_without_host_reread() {
+        let mock_home = make_mock_dir("r15-m3-agy-staged-hints");
+        let gemini_dir = mock_home.join(".gemini");
+        fs::create_dir_all(&gemini_dir).unwrap();
+
+        // Account A JWT payload: {"email":"agy.alpha@example.org","sub":"111111111111111111111"}
+        let payload_a = "eyJlbWFpbCI6ImFneS5hbHBoYUBleGFtcGxlLm9yZyIsInN1YiI6IjExMTExMTExMTExMTExMTExMTExMSJ9";
+        fs::write(
+            gemini_dir.join("google_accounts.json"),
+            r#"{"active":"active.alpha@example.org","old":["old.alpha@example.org"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            gemini_dir.join("oauth_creds.json"),
+            format!(r#"{{"id_token":"eyJhbGciOiJub25lIn0.{payload_a}.sig"}}"#),
+        )
+        .unwrap();
+
+        let ws = CleanWorkspace::prepare_agy_from_home(Some(&mock_home), None)
+            .expect("prepare_agy_from_home");
+
+        // 1. Overwrite host Gemini credential files with Account B AFTER staging!
+        // Account B JWT payload: {"email":"agy.beta@example.org","sub":"999999999999999999999"}
+        let payload_b = "eyJlbWFpbCI6ImFneS5iZXRhQGV4YW1wbGUub3JnIiwic3ViIjoiOTk5OTk5OTk5OTk5OTk5OTk5OTk5In0";
+        fs::write(
+            gemini_dir.join("google_accounts.json"),
+            r#"{"active":"active.beta@example.org"}"#,
+        )
+        .unwrap();
+        fs::write(
+            gemini_dir.join("oauth_creds.json"),
+            format!(r#"{{"id_token":"eyJhbGciOiJub25lIn0.{payload_b}.sig"}}"#),
+        )
+        .unwrap();
+
+        let staged_hints = ws
+            .staged_agy_auth_hints()
+            .expect("AGY workspace MUST retain staged_agy_auth_hints");
+        assert!(staged_hints.contains(&"active.alpha@example.org".to_string()));
+        assert!(staged_hints.contains(&"old.alpha@example.org".to_string()));
+        assert!(staged_hints.contains(&"agy.alpha@example.org".to_string()));
+        assert!(staged_hints.contains(&"111111111111111111111".to_string()));
+        assert!(!staged_hints.contains(&"active.beta@example.org".to_string()));
+        assert!(!staged_hints.contains(&"999999999999999999999".to_string()));
+
+        // Debug formatting MUST NOT leak staged AGY PII hints!
+        let ws_dbg = format!("{ws:?}");
+        assert!(
+            !ws_dbg.contains("active.alpha@example.org")
+                && !ws_dbg.contains("111111111111111111111"),
+            "CleanWorkspace Debug output MUST redact staged_agy_auth_hints: {ws_dbg}"
+        );
+
+        let hints_after_swap =
+            collect_local_pii_hints_for_staged_profile(Some(&mock_home), ws.staged_auth_profile());
+        assert!(hints_after_swap.contains(&"active.alpha@example.org".to_string()));
+        assert!(hints_after_swap.contains(&"111111111111111111111".to_string()));
+        assert!(
+            !hints_after_swap.contains(&"active.beta@example.org".to_string())
+                && !hints_after_swap.contains(&"999999999999999999999".to_string()),
+            "staged AGY profile MUST NOT reopen swapped host Gemini files: {hints_after_swap:?}"
+        );
+
+        // 2. Delete host Gemini files completely: staged Account A hints MUST still block leaks!
+        fs::remove_file(gemini_dir.join("google_accounts.json")).unwrap();
+        fs::remove_file(gemini_dir.join("oauth_creds.json")).unwrap();
+        let hints_after_delete =
+            collect_local_pii_hints_for_staged_profile(Some(&mock_home), ws.staged_auth_profile());
+        assert!(hints_after_delete.contains(&"111111111111111111111".to_string()));
+        let guard = PiiGuard::new(PiiMode::Block).with_forbidden_literals(hints_after_delete);
+        assert!(
+            guard
+                .audit_request_head(
+                    "POST /v1/models:generateContent HTTP/1.1",
+                    &[("X-Acct".to_string(), "111111111111111111111".to_string())],
+                )
+                .is_err(),
+            "PiiGuard seeded from staged AGY hints MUST block staged opaque Google sub ID"
+        );
+
+        // 3. AGY workspace prepared when no Gemini files existed has `Some(&[])` and ignores
+        //    files created later on the host.
+        let empty_home = make_mock_dir("r15-m3-agy-empty-home");
+        let empty_agy_ws = CleanWorkspace::prepare_agy_from_home(Some(&empty_home), None)
+            .expect("prepare_agy_from_home empty");
+        assert_eq!(empty_agy_ws.staged_agy_auth_hints(), Some(&[][..]));
+        fs::create_dir_all(empty_home.join(".gemini")).unwrap();
+        fs::write(
+            empty_home.join(".gemini/google_accounts.json"),
+            r#"{"active":"created.later@example.org"}"#,
+        )
+        .unwrap();
+        let empty_hints = collect_local_pii_hints_for_staged_profile(
+            Some(&empty_home),
+            empty_agy_ws.staged_auth_profile(),
+        );
+        assert!(
+            !empty_hints.contains(&"created.later@example.org".to_string()),
+            "empty staged AGY workspace MUST NOT reopen newly created host Gemini files"
+        );
+
+        drop(ws);
+        drop(empty_agy_ws);
+        let _ = fs::remove_dir_all(&mock_home);
+        let _ = fs::remove_dir_all(&empty_home);
+    }
+
+    #[test]
+    fn test_r15_l1_empty_staged_profile_does_not_rediscover_host_auth() {
+        // 1. Prepare an API-key-only Codex workspace (NO `auth.json` staged).
+        let codex_dir = make_mock_dir("r15-l1-codex-api-only");
+        let api_only_ws = CleanWorkspace::prepare_codex_inner(
+            Some(&codex_dir),
+            "http://127.0.0.1:18080/v1",
+            true,
+        )
+        .expect("prepare_codex_inner api-key-only");
+        assert!(api_only_ws.staged_codex_auth_json().is_none());
+        assert_eq!(
+            api_only_ws.staged_auth_profile(),
+            StagedAuthProfile::Staged {
+                codex_auth_json: None,
+                agy_hints: None,
+                include_claude_profile: false,
+            }
+        );
+
+        // Populate Codex `auth.json`, Claude `.claude.json`, and Gemini files in `codex_dir`
+        // AFTER staging to verify empty staged profile NEVER rediscovers any of them!
+        fs::write(
+            codex_dir.join("auth.json"),
+            r#"{"email":"unrelated.codex@example.org","account_id":"acct-unrelated-codex-111"}"#,
+        )
+        .unwrap();
+        fs::write(
+            codex_dir.join(".claude.json"),
+            r#"{"userEmail":"unrelated.claude@example.org","accountUuid":"uuid-unrelated-claude-222"}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(codex_dir.join(".gemini")).unwrap();
+        fs::write(
+            codex_dir.join(".gemini/google_accounts.json"),
+            r#"{"active":"unrelated.gemini@example.org"}"#,
+        )
+        .unwrap();
+
+        let api_only_hints = collect_local_pii_hints_for_staged_profile(
+            Some(&codex_dir),
+            api_only_ws.staged_auth_profile(),
+        );
+        for unrelated in [
+            "unrelated.codex@example.org",
+            "acct-unrelated-codex-111",
+            "unrelated.claude@example.org",
+            "uuid-unrelated-claude-222",
+            "unrelated.gemini@example.org",
+        ] {
+            assert!(
+                !api_only_hints.contains(&unrelated.to_string()),
+                "API-key-only staged Codex profile MUST NOT rediscover host literal {unrelated:?}: {api_only_hints:?}"
+            );
+        }
+
+        // 2. Passing `StagedAuthProfile::DiscoverHost` explicitly DOES discover all host files.
+        let discovered_hints = collect_local_pii_hints_for_staged_profile(
+            Some(&codex_dir),
+            StagedAuthProfile::DiscoverHost,
+        );
+        assert!(discovered_hints.contains(&"unrelated.codex@example.org".to_string()));
+        assert!(discovered_hints.contains(&"acct-unrelated-codex-111".to_string()));
+        assert!(discovered_hints.contains(&"unrelated.claude@example.org".to_string()));
+        assert!(discovered_hints.contains(&"uuid-unrelated-claude-222".to_string()));
+        assert!(discovered_hints.contains(&"unrelated.gemini@example.org".to_string()));
+
+        // 3. Claude OAuth workspace collects ONLY `.claude.json` hints via `staged_auth_profile`,
+        //    never unrelated Codex or Gemini files in the same directory.
+        fs::write(
+            codex_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"r15-l1-claude-access-token"}}"#,
+        )
+        .unwrap();
+        let claude_ws = CleanWorkspace::prepare_claude_inner(Some(&codex_dir), false)
+            .expect("prepare_claude_inner");
+        let claude_hints = collect_local_pii_hints_for_staged_profile(
+            Some(&codex_dir),
+            claude_ws.staged_auth_profile(),
+        );
+        assert!(claude_hints.contains(&"unrelated.claude@example.org".to_string()));
+        assert!(claude_hints.contains(&"uuid-unrelated-claude-222".to_string()));
+        assert!(!claude_hints.contains(&"unrelated.codex@example.org".to_string()));
+        assert!(!claude_hints.contains(&"unrelated.gemini@example.org".to_string()));
+
+        drop(api_only_ws);
+        drop(claude_ws);
+        let _ = fs::remove_dir_all(&codex_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_r15_l2_write_codex_config_toml_uses_retained_workspace_dirfd() {
+        // 1. Non-Codex workspace fails closed.
+        let empty_ws = CleanWorkspace::prepare_empty().expect("prepare_empty");
+        assert!(
+            empty_ws
+                .write_codex_config_toml("openai_base_url = \"http://127.0.0.1:1/v1\"\n")
+                .is_err(),
+            "write_codex_config_toml MUST fail on non-Codex workspace"
+        );
+        drop(empty_ws);
+
+        // 2. Normal Codex workspace atomically rewrites `codex_home/config.toml` with 0600 perms
+        //    and leaves zero temp files behind.
+        let mock_codex = make_mock_dir("r15-l2-codex-config-fd");
+        fs::write(
+            mock_codex.join("auth.json"),
+            r#"{"tokens":{"access_token":"tok-r15-l2"}}"#,
+        )
+        .unwrap();
+        let ws = CleanWorkspace::prepare_codex_inner(
+            Some(&mock_codex),
+            "http://127.0.0.1:18080/v1",
+            false,
+        )
+        .expect("prepare_codex_inner");
+
+        let updated_cfg = "# updated via retained dirfd\nopenai_base_url = \"http://127.0.0.1:18080/backend-api/codex\"\n";
+        ws.write_codex_config_toml(updated_cfg)
+            .expect("write_codex_config_toml must succeed on intact workspace");
+
+        let codex_home = ws.codex_home().expect("codex_home set");
+        let cfg_path = codex_home.join("config.toml");
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), updated_cfg);
+        assert_eq!(
+            fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let mut entries: Vec<String> = fs::read_dir(codex_home)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec!["auth.json".to_string(), "config.toml".to_string()],
+            "atomic config write must leave no temporary files behind"
+        );
+
+        // 3. Workspace root substitution MUST fail closed without writing to the decoy directory
+        //    OR mutating the original moved workspace!
+        let orig_root = ws.root().to_path_buf();
+        let moved_root = orig_root.with_extension("r15-l2-moved");
+        fs::rename(&orig_root, &moved_root).expect("move original root");
+        fs::create_dir(&orig_root).expect("create decoy root");
+        fs::set_permissions(&orig_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let decoy_codex_home = orig_root.join("codex_home");
+        fs::create_dir(&decoy_codex_home).expect("create decoy codex_home");
+        fs::set_permissions(&decoy_codex_home, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let sub_err = ws
+            .write_codex_config_toml("openai_base_url = \"http://127.0.0.1:9999/decoy\"\n")
+            .expect_err("substituted root MUST reject write_codex_config_toml");
+        assert!(
+            format!("{sub_err:#}").contains("substituted"),
+            "expected root substitution error, got: {sub_err:#}"
+        );
+        assert!(
+            !decoy_codex_home.join("config.toml").exists(),
+            "decoy directory MUST NOT receive config.toml"
+        );
+        assert_eq!(
+            fs::read_to_string(moved_root.join("codex_home/config.toml")).unwrap(),
+            updated_cfg,
+            "moved original config.toml MUST NOT be mutated after substitution"
+        );
+
+        // 4. Replacing `codex_home` inside the real root with a symlink MUST fail closed via
+        //    `openat(O_DIRECTORY | O_NOFOLLOW)` without touching the symlink target!
+        let _ = fs::remove_dir_all(&orig_root);
+        fs::rename(&moved_root, &orig_root).expect("restore original root");
+        let external_target = make_mock_dir("r15-l2-symlink-target");
+        fs::remove_dir_all(orig_root.join("codex_home")).unwrap();
+        std::os::unix::fs::symlink(&external_target, orig_root.join("codex_home")).unwrap();
+        assert!(
+            ws.write_codex_config_toml("openai_base_url = \"http://127.0.0.1:9999/sym\"\n")
+                .is_err(),
+            "symlinked codex_home MUST fail closed via O_NOFOLLOW"
+        );
+        assert!(
+            !external_target.join("config.toml").exists(),
+            "symlink target MUST NOT receive config.toml"
+        );
+
+        drop(ws);
+        let _ = fs::remove_dir_all(&orig_root);
+        let _ = fs::remove_dir_all(&external_target);
+        let _ = fs::remove_dir_all(&mock_codex);
+    }
+
+    #[test]
+    fn test_r15_l4_linux_posix_acl_strict_little_endian_decoding() {
+        // Explicit wire little-endian bytes per Linux `include/uapi/linux/posix_acl_xattr.h`:
+        // header: a_version = 2 (__le32 => [0x02, 0x00, 0x00, 0x00])
+        // entries: { e_tag (__le16), e_perm (__le16), e_id (__le32) }
+        let ro_le_acl: [u8; 4 + 3 * 8] = [
+            0x02, 0x00, 0x00, 0x00, // version = 2 (LE)
+            0x01, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_USER_OBJ = rwx
+            0x04, 0x00, 0x05, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_GROUP_OBJ = rx
+            0x20, 0x00, 0x05, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_OTHER = rx
+        ];
+        assert!(
+            !linux_posix_acl_grants_non_owner_write(&ro_le_acl),
+            "valid little-endian read-only POSIX ACL must be accepted"
+        );
+
+        // Effective write masked off by ACL_MASK (rx = 0x05): still read-only.
+        let masked_ro_le_acl: [u8; 4 + 3 * 8] = [
+            0x02, 0x00, 0x00, 0x00, // version = 2 (LE)
+            0x01, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_USER_OBJ = rwx
+            0x02, 0x00, 0x06, 0x00, 0xd0, 0x07, 0x00, 0x00, // ACL_USER (uid 2000) = rw
+            0x10, 0x00, 0x05, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_MASK = rx (masks off W)
+        ];
+        assert!(
+            !linux_posix_acl_grants_non_owner_write(&masked_ro_le_acl),
+            "masked-off ACL_USER write must not trigger write rejection"
+        );
+
+        // Non-owner write via ACL_OTHER = rw (0x06).
+        let other_rw_le_acl: [u8; 4 + 2 * 8] = [
+            0x02, 0x00, 0x00, 0x00, // version = 2 (LE)
+            0x01, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_USER_OBJ = rwx
+            0x20, 0x00, 0x06, 0x00, 0xff, 0xff, 0xff, 0xff, // ACL_OTHER = rw
+        ];
+        assert!(linux_posix_acl_grants_non_owner_write(&other_rw_le_acl));
+
+        // Big-endian version (0x00000002) MUST fail closed (never accepted as LE version 2).
+        let be_version_acl: [u8; 4 + 8] = [
+            0x00, 0x00, 0x00, 0x02, // version encoded BE -> LE reads 0x02000000 != 2
+            0x01, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff,
+        ];
+        assert!(
+            linux_posix_acl_grants_non_owner_write(&be_version_acl),
+            "big-endian ACL header version MUST fail closed"
+        );
+
+        // Valid LE version with big-endian tag (0x0001 -> LE 0x0100) MUST fail closed.
+        let be_tag_acl: [u8; 4 + 8] = [
+            0x02, 0x00, 0x00, 0x00, // version = 2 (LE)
+            0x00, 0x01, 0x00, 0x07, 0xff, 0xff, 0xff, 0xff, // tag encoded BE
+        ];
+        assert!(
+            linux_posix_acl_grants_non_owner_write(&be_tag_acl),
+            "big-endian ACL tag MUST fail closed"
+        );
     }
 }

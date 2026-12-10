@@ -63,8 +63,8 @@ const MAX_SECRET_CANDIDATES: usize = 256;
 /// Maximum total raw candidate bytes accumulated per secret header value (64 KiB).
 const MAX_SECRET_CANDIDATE_TOTAL_BYTES: usize = 64 * 1024;
 
-/// Maximum total encoded needle bytes (raw + hex + base64 + URL + JSON) per secret (256 KiB).
-const MAX_ENCODED_CANDIDATE_BYTES: usize = 256 * 1024;
+/// Maximum total encoded needle bytes (raw + hex + base64 + URL + JSON) across all secrets (1 MiB).
+const MAX_ENCODED_CANDIDATE_BYTES: usize = 1024 * 1024;
 
 /// Maximum zstd decoder window log (`2^25 = 32 MiB`) to prevent window-memory OOM bombs.
 const ZSTD_WINDOW_LOG_MAX: u32 = 25;
@@ -380,13 +380,15 @@ where
             emit(&norm, trimmed)?;
         }
     } else if norm == "location" {
-        // [R14-HTTP-H2 / R14-HTTP-M6] Extract recognized OAuth/API credential parameters from
-        // redirect `Location` URL query strings and fragments (preserving exact lossless raw
-        // octets) so redirect-delivered codes/tokens enter credential history BEFORE forwarding.
+        // [R14-HTTP-H2 / R14-HTTP-M6 / R15-HTTP-M3] Extract recognized OAuth/API credential
+        // parameters from redirect `Location` URL query strings and fragments (preserving exact
+        // lossless raw octets AND each parameter's exact `cred.param_kind` in both the emitted
+        // entry and its deduplication key) so redirect-delivered codes/tokens enter credential
+        // history with their true OAuth type BEFORE forwarding.
         let trimmed = trim_ascii_ows_bytes(raw_val);
         for cred in extract_typed_oauth_credentials_from_location_bytes(trimmed) {
             if !cred.bytes.is_empty() {
-                emit("location-oauth-param", cred.bytes.as_slice())?;
+                emit(cred.param_kind, cred.bytes.as_slice())?;
             }
         }
     }
@@ -398,7 +400,8 @@ where
 /// conversion), preserving exact wire bytes including RFC 9110 `obs-text` (`0x80..=0xFF`).
 ///
 /// Also extracts recognized OAuth/API credential parameters from redirect `Location` query
-/// strings and fragments as `"location-oauth-param"` entries (`[R14-HTTP-H2]`).
+/// strings and fragments under their exact normalized `param_kind` (e.g. `"oauth-access-token"`,
+/// `"oauth-id-token"`, `"oauth-code"`) (`[R14-HTTP-H2 / R15-HTTP-M3]`).
 pub fn extract_secret_response_headers_raw<'a>(
     headers: impl IntoIterator<Item = (&'a str, &'a [u8])>,
 ) -> Vec<(String, Vec<u8>)> {
@@ -1365,10 +1368,30 @@ impl fmt::Debug for ExtractedQueryCredential {
     }
 }
 
+fn form_urlencoded_decode_lenient(hay: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(hay.len()));
+    let mut i = 0usize;
+    while i < hay.len() {
+        if hay[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if hay[i] == b'%'
+            && i + 2 < hay.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(hay[i + 1]), hex_nibble(hay[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(hay[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn classify_oauth_query_param_kind(raw_key: &[u8]) -> Option<&'static str> {
-    let decoded_key_buf = percent_decode_lenient(raw_key);
-    let key_bytes = decoded_key_buf.as_deref().map_or(raw_key, Vec::as_slice);
-    let key_norm = String::from_utf8_lossy(key_bytes)
+    let decoded_key_buf = form_urlencoded_decode_lenient(raw_key);
+    let key_norm = String::from_utf8_lossy(&decoded_key_buf)
         .to_ascii_lowercase()
         .replace('-', "_");
     match key_norm.as_str() {
@@ -1384,6 +1407,27 @@ fn classify_oauth_query_param_kind(raw_key: &[u8]) -> Option<&'static str> {
     }
 }
 
+fn push_unique_query_credential(
+    param_kind: &'static str,
+    bytes: Zeroizing<Vec<u8>>,
+    out: &mut Vec<ExtractedQueryCredential>,
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    if out.iter().any(|existing| {
+        existing.param_kind == param_kind && existing.bytes.as_slice() == bytes.as_slice()
+    }) {
+        return;
+    }
+    let raw_utf8_invalid = std::str::from_utf8(&bytes).is_err();
+    out.push(ExtractedQueryCredential {
+        param_kind,
+        bytes,
+        raw_utf8_invalid,
+    });
+}
+
 fn push_decoded_query_credential(
     param_kind: &'static str,
     raw_val: &[u8],
@@ -1392,19 +1436,52 @@ fn push_decoded_query_credential(
     if raw_val.is_empty() {
         return;
     }
-    let decoded_bytes = match percent_decode_lenient(raw_val) {
-        Some(buf) => buf,
-        None => Zeroizing::new(raw_val.to_vec()),
-    };
-    if decoded_bytes.is_empty() {
+    // [R15-HTTP-M4] Capture the standard WHATWG `application/x-www-form-urlencoded` interpretation
+    // byte-for-byte (`+` decoded as ASCII space `0x20`, `%XX` decoded losslessly so `%2B` yields
+    // literal `+`).
+    let form_bytes = form_urlencoded_decode_lenient(raw_val);
+    push_unique_query_credential(param_kind, form_bytes, out);
+    // Defensively capture the literal-`+` RFC 3986 percent-decoded interpretation additionally
+    // whenever `raw_val` contains a literal `+` so neither form-decoding nor non-form consumers
+    // can diverge from credential history.
+    if raw_val.contains(&b'+') {
+        let literal_plus_bytes = match percent_decode_lenient(raw_val) {
+            Some(buf) => buf,
+            None => Zeroizing::new(raw_val.to_vec()),
+        };
+        push_unique_query_credential(param_kind, literal_plus_bytes, out);
+    }
+}
+
+fn extract_typed_oauth_credential_pair(
+    pair: &[u8],
+    allow_nested_query: bool,
+    out: &mut Vec<ExtractedQueryCredential>,
+) {
+    if pair.is_empty() {
         return;
     }
-    let raw_utf8_invalid = std::str::from_utf8(&decoded_bytes).is_err();
-    out.push(ExtractedQueryCredential {
-        param_kind,
-        bytes: decoded_bytes,
-        raw_utf8_invalid,
-    });
+    let Some(eq_pos) = pair.iter().position(|&b| b == b'=') else {
+        return;
+    };
+    let raw_key = &pair[..eq_pos];
+    let raw_val = &pair[eq_pos + 1..];
+    if raw_val.is_empty() {
+        return;
+    }
+    if let Some(param_kind) = classify_oauth_query_param_kind(raw_key) {
+        push_decoded_query_credential(param_kind, raw_val, out);
+    } else if allow_nested_query {
+        // Support SPA hash-router redirects such as `#/callback?code=...&access_token=...`
+        // and `#next=/callback?code=...`.
+        if let Some(qpos) = raw_key.iter().rposition(|&b| b == b'?') {
+            if let Some(param_kind) = classify_oauth_query_param_kind(&raw_key[qpos + 1..]) {
+                push_decoded_query_credential(param_kind, raw_val, out);
+            }
+        } else if let Some(qpos) = raw_val.iter().position(|&b| b == b'?') {
+            extract_typed_oauth_credentials_from_param_bytes(&raw_val[qpos + 1..], false, out);
+        }
+    }
 }
 
 fn extract_typed_oauth_credentials_from_param_bytes(
@@ -1412,29 +1489,18 @@ fn extract_typed_oauth_credentials_from_param_bytes(
     allow_nested_query: bool,
     out: &mut Vec<ExtractedQueryCredential>,
 ) {
-    for pair in params.split(|&b| b == b'&' || b == b';') {
+    // [R15-HTTP-M4] Split strictly on `&` per WHATWG `application/x-www-form-urlencoded` so raw
+    // `;` characters are preserved as value data; if a `&`-delimited pair also contains `;`,
+    // additionally capture the legacy `;`-separated interpretation without losing the standard
+    // form value.
+    for pair in params.split(|&b| b == b'&') {
         if pair.is_empty() {
             continue;
         }
-        let Some(eq_pos) = pair.iter().position(|&b| b == b'=') else {
-            continue;
-        };
-        let raw_key = &pair[..eq_pos];
-        let raw_val = &pair[eq_pos + 1..];
-        if raw_val.is_empty() {
-            continue;
-        }
-        if let Some(param_kind) = classify_oauth_query_param_kind(raw_key) {
-            push_decoded_query_credential(param_kind, raw_val, out);
-        } else if allow_nested_query {
-            // Support SPA hash-router redirects such as `#/callback?code=...&access_token=...`
-            // and `#next=/callback?code=...`.
-            if let Some(qpos) = raw_key.iter().rposition(|&b| b == b'?') {
-                if let Some(param_kind) = classify_oauth_query_param_kind(&raw_key[qpos + 1..]) {
-                    push_decoded_query_credential(param_kind, raw_val, out);
-                }
-            } else if let Some(qpos) = raw_val.iter().position(|&b| b == b'?') {
-                extract_typed_oauth_credentials_from_param_bytes(&raw_val[qpos + 1..], false, out);
+        extract_typed_oauth_credential_pair(pair, allow_nested_query, out);
+        if pair.contains(&b';') {
+            for legacy_pair in pair.split(|&b| b == b';') {
+                extract_typed_oauth_credential_pair(legacy_pair, allow_nested_query, out);
             }
         }
     }
@@ -2897,7 +2963,7 @@ async fn read_crlf_line_into_with_timeout<R: AsyncRead + Unpin>(
     idle_timeout: Option<Duration>,
 ) -> std::result::Result<(), HttpRequestReadError> {
     line.zeroize();
-    line.clear();
+    line.zeroize();
     let mut byte = [0u8; 1];
     loop {
         let n = read_with_idle_timeout(r, &mut byte, idle_timeout).await?;
@@ -2991,13 +3057,22 @@ where
             parse_chunk_size_line(&size_line).map_err(HttpRequestReadError::Malformed)?;
 
         if chunk_size == 0 {
-            // [R14-HTTP-H1] Consume bounded optional trailer header lines until empty `\r\n`,
-            // recording every validated trailer line immediately via `on_trailer` (inside a
-            // zeroizing buffer) and notifying incomplete capture (`on_trailer(&[])`) on any
-            // trailer read/truncation/validation/cap failure.
+            // [R14-HTTP-H1 / R15-HTTP-L7] Consume bounded optional trailer header lines until
+            // empty `\r\n`, recording every validated trailer line immediately via `on_trailer`
+            // (inside a pre-reserved zeroizing buffer sized to the exact bounded trailer line
+            // maximum plus 1 byte for the pending `\r` so `push` can never reallocate and release
+            // an unwiped credential-bearing buffer) and notifying incomplete capture
+            // (`on_trailer(&[])`) on any trailer read/truncation/validation/cap failure.
             let mut trailer_lines = 0usize;
             let mut trailer_bytes = 0usize;
-            let mut trailer = Zeroizing::new(Vec::with_capacity(256));
+            let trailer_cap = MAX_TRAILER_BYTES
+                .min(
+                    MAX_CHUNKED_WIRE_BYTES
+                        .saturating_sub(wire_bytes)
+                        .saturating_sub(2),
+                )
+                .saturating_add(1);
+            let mut trailer = Zeroizing::new(Vec::with_capacity(trailer_cap));
             loop {
                 let remaining_wire = MAX_CHUNKED_WIRE_BYTES.saturating_sub(wire_bytes);
                 if remaining_wire < 2 {
@@ -3553,6 +3628,10 @@ pub struct HttpResponseStreamTracker {
     /// keep-alive without retaining decoded chunked body copies or forbidding wire release via
     /// [`Self::release_forwarded_wire`].
     framing_only: bool,
+    /// Stream-absolute `(start, end)` byte ranges for every validated HTTP response header block
+    /// (interim `1xx` heads and the final response head) as soon as each block completes parsing,
+    /// preserved even if a later framing/body error poisons the tracker (`[R15-Proxy-M2]`).
+    completed_head_ranges: Vec<(usize, usize)>,
     /// Cumulative prefix bytes released from `self.raw` via [`Self::release_forwarded_wire`]
     /// (always `0` in retaining mode).
     drained_wire_bytes: usize,
@@ -3650,6 +3729,7 @@ impl HttpResponseStreamTracker {
             accumulated_extra_secret_seen: HashSet::new(),
             accumulated_extra_secret_bytes: 0,
             framing_only: false,
+            completed_head_ranges: Vec::new(),
             drained_wire_bytes: 0,
             total_wire_bytes: 0,
             keep_alive: false,
@@ -3939,6 +4019,37 @@ impl HttpResponseStreamTracker {
             st.raw_trailer_block.zeroize();
             st.raw_trailer_block.clear();
         }
+        Some(head)
+    }
+
+    /// Returns stream-absolute `(start, end)` wire byte ranges for every completely parsed
+    /// response header block (interim `1xx` heads and the final head), even if a subsequent
+    /// body/trailer framing error or EOF poisoned the tracker (`[R15-Proxy-M2]`).
+    pub fn completed_head_ranges(&self) -> &[(usize, usize)] {
+        &self.completed_head_ranges
+    }
+
+    /// Takes and zeroizes any validated chunked trailer lines accumulated so far as a canonical
+    /// HTTP/1.1 response-head-shaped block (`HTTP/1.1 <status> OK\r\n<trailers>\r\n`), even if
+    /// the chunked trailer section has not yet completed or the tracker has been poisoned by a
+    /// subsequent framing error or transport EOF (`[R15-Proxy-M2]`).
+    pub fn take_validated_trailer_head(&mut self) -> Option<Zeroizing<Vec<u8>>> {
+        let status = self.status_code.unwrap_or(200);
+        let ResponseFraming::Chunked(ref mut st) = self.framing else {
+            return None;
+        };
+        if st.raw_trailer_block.is_empty() {
+            return None;
+        }
+        let status_prefix = format!("HTTP/1.1 {status:03} OK\r\n");
+        let mut head = Zeroizing::new(Vec::with_capacity(
+            status_prefix.len() + st.raw_trailer_block.len() + 2,
+        ));
+        head.extend_from_slice(status_prefix.as_bytes());
+        head.extend_from_slice(&st.raw_trailer_block);
+        head.extend_from_slice(b"\r\n");
+        st.raw_trailer_block.zeroize();
+        st.raw_trailer_block.clear();
         Some(head)
     }
 
@@ -4237,6 +4348,10 @@ impl HttpResponseStreamTracker {
 
         // Complete accepted interim 1xx response before waiting for the next header block.
         if is_interim {
+            self.completed_head_ranges.push((
+                self.drained_wire_bytes + self.parse_offset,
+                self.drained_wire_bytes + head_end + 4,
+            ));
             self.interim_count = self.interim_count.saturating_add(1);
             self.parse_offset = head_end + 4;
             self.header_scan_pos = self.parse_offset;
@@ -4320,6 +4435,11 @@ impl HttpResponseStreamTracker {
             self.framing = ResponseFraming::UntilEof;
             self.keep_alive = false;
         }
+
+        self.completed_head_ranges.push((
+            self.drained_wire_bytes + self.parse_offset,
+            self.drained_wire_bytes + body_start_buf,
+        ));
 
         Ok(())
     }
@@ -4782,6 +4902,10 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 struct AggregateCandidateBudget {
     count: usize,
     total_bytes: usize,
+    /// Cross-secret SHA-256 deduplication set so identical tokens/claims across staged credentials,
+    /// live request headers, and rotated sessions are neither double-charged against the aggregate
+    /// raw/encoded budgets nor expanded twice into the Aho-Corasick automaton.
+    seen_digests: HashSet<[u8; 32]>,
     exceeded: bool,
 }
 
@@ -4823,6 +4947,10 @@ impl SecretCandidateSet {
         {
             return true;
         }
+        let digest: [u8; 32] = Sha256::digest(val).into();
+        if agg.seen_digests.contains(&digest) {
+            return true;
+        }
         if agg.count >= MAX_SECRET_CANDIDATES
             || agg
                 .total_bytes
@@ -4835,6 +4963,7 @@ impl SecretCandidateSet {
         }
         agg.count += 1;
         agg.total_bytes += val.len();
+        agg.seen_digests.insert(digest);
         #[cfg(test)]
         {
             self.total_bytes += val.len();
@@ -9610,13 +9739,86 @@ mod tests {
         assert!(huge_hits[0].contains("budget exceeded"));
 
         // 4. Raw candidates <= 64 KiB whose encoded needles exceed MAX_ENCODED_CANDIDATE_BYTES
-        //    (256 KiB) fail closed cleanly without unbounded allocation.
-        let big_enc_secret = vec![b'B'; 40 * 1024]; // 40 KiB raw -> >256 KiB after hex + b64
+        //    (1 MiB) fail closed cleanly without unbounded allocation.
+        let big_enc_secret = vec![b'&'; 60 * 1024]; // 60 KiB raw -> >1 MiB after hex + b64 + url + json
         let enc_cands = extract_secret_candidates(&big_enc_secret);
         assert!(!enc_cands.budget_exceeded);
         let enc_hits = scan_for_secret_leaks(&[("clean", b"innocent")], &[&big_enc_secret]);
         assert_eq!(enc_hits.len(), 1);
         assert!(enc_hits[0].contains("encoded needle budget exceeded"));
+
+        // 5. Realistic multi-JWT Codex session (staged id_token + staged access_token + duplicate
+        //    live Authorization Bearer access_token + refresh_token) deduplicates across secrets
+        //    without overflowing the encoded needle budget, while still catching leaks of every token.
+        let b64url = |raw: &[u8]| {
+            String::from_utf8(base64_encode_standard(raw))
+                .unwrap()
+                .replace('+', "-")
+                .replace('/', "_")
+                .trim_end_matches('=')
+                .to_string()
+        };
+        let jwt_hdr = b64url(br#"{"alg":"RS256","typ":"JWT","kid":"kid-live-1"}"#);
+        let id_payload = format!(
+            r#"{{"sub":"user-live-999","email":"alice@example.org","aud":"codex-cli","pad":"{}"}}"#,
+            "A".repeat(1200)
+        );
+        let access_payload = format!(
+            r#"{{"sub":"user-live-999","email":"alice@example.org","scope":"openid profile","pad":"{}"}}"#,
+            "B".repeat(1100)
+        );
+        let id_jwt = format!(
+            "{}.{}.{}",
+            jwt_hdr,
+            b64url(id_payload.as_bytes()),
+            "I".repeat(340)
+        );
+        let access_jwt = format!(
+            "{}.{}.{}",
+            jwt_hdr,
+            b64url(access_payload.as_bytes()),
+            "X".repeat(340)
+        );
+        let bearer_access = format!("Bearer {access_jwt}");
+        let refresh_tok = "rt_live_refresh_token_0123456789abcdefghijklmnopqrstuvwxyz";
+        let live_secrets = [
+            TypedSecretSlice {
+                header_name: "oauth-id-token",
+                value: id_jwt.as_bytes(),
+            },
+            TypedSecretSlice {
+                header_name: "oauth-access-token",
+                value: access_jwt.as_bytes(),
+            },
+            TypedSecretSlice {
+                header_name: "authorization",
+                value: bearer_access.as_bytes(),
+            },
+            TypedSecretSlice {
+                header_name: "oauth-refresh-token",
+                value: refresh_tok.as_bytes(),
+            },
+        ];
+        assert!(
+            scan_for_typed_secret_leaks(&[("clean", b"hello world")], &live_secrets).is_empty(),
+            "realistic staged + live Codex JWTs must fit cleanly inside encoded needle budget"
+        );
+        assert!(
+            !scan_for_typed_secret_leaks(
+                &[("leak", format!("echo {refresh_tok}").as_bytes())],
+                &live_secrets
+            )
+            .is_empty(),
+            "staged refresh token leak must still be detected"
+        );
+        assert!(
+            !scan_for_typed_secret_leaks(
+                &[("leak", format!("echo {}", &"I".repeat(340)).as_bytes())],
+                &live_secrets
+            )
+            .is_empty(),
+            "staged id_token signature leak must still be detected"
+        );
     }
 
     #[test]
@@ -12433,6 +12635,7 @@ mod tests {
                 vals,
                 vec![
                     "ya29.first_tok",
+                    "ya29.second_tok;ID_TOKEN=id/tok+3",
                     "ya29.second_tok",
                     "id/tok+3",
                     "rt4",
@@ -12718,22 +12921,21 @@ mod tests {
                 ("Location", loc_non_utf8.as_slice()),
                 ("Location", b"https://example.com/benign?page=2&lang=en".as_slice()),
             ]);
-            let expected_values: &[&[u8]] = &[
-                b"oauth_code_998877",
-                b"tok_frag_112233",
-                b"id_frag_445566",
-                b"spa_code_778899",
-                b"spa_key_123456",
-                b"\xff\xferaw_code_1234",
+            let expected_pairs: &[(&str, &[u8])] = &[
+                ("oauth-code", b"oauth_code_998877"),
+                ("oauth-access-token", b"tok_frag_112233"),
+                ("oauth-id-token", b"id_frag_445566"),
+                ("oauth-code", b"spa_code_778899"),
+                ("oauth-api-key", b"spa_key_123456"),
+                ("oauth-code", b"\xff\xferaw_code_1234"),
             ];
-            assert_eq!(extracted.len(), expected_values.len());
-            for (label, _) in &extracted {
-                assert_eq!(label, "location-oauth-param");
-            }
-            for &want in expected_values {
+            assert_eq!(extracted.len(), expected_pairs.len());
+            for &(want_label, want_val) in expected_pairs {
                 assert!(
-                    extracted.iter().any(|(_, v)| v.as_slice() == want),
-                    "R14-HTTP-H2: missing Location redirect credential {want:?} in {extracted:?}"
+                    extracted
+                        .iter()
+                        .any(|(label, v)| label == want_label && v.as_slice() == want_val),
+                    "R14-HTTP-H2 / R15-HTTP-M3: missing typed Location redirect credential ({want_label}, {want_val:?}) in {extracted:?}"
                 );
             }
 
@@ -12876,6 +13078,190 @@ mod tests {
             let dbg = format!("{:?}", creds[0]);
             assert!(!dbg.contains("acc_tok_1"));
             assert!(dbg.contains("<REDACTED"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_r15_http_m3_m4_l7_redirect_types_form_decoding_and_trailer_capacity() {
+        // 1. [R15-HTTP-M3] Redirect `Location` credentials preserve exact `cred.param_kind`
+        //    (e.g. `oauth-access-token`, `oauth-id-token`, `oauth-code`) AND retain `param_kind`
+        //    in the deduplication key so identical token bytes under distinct parameter types are
+        //    both preserved without collapsing to `"location-oauth-param"`.
+        {
+            let loc = b"https://127.0.0.1:8080/cb#access_token=shared_tok_val&id_token=shared_tok_val&code=code_only_val";
+            let extracted = extract_secret_response_headers_raw([("Location", loc.as_slice())]);
+            assert!(
+                extracted
+                    .iter()
+                    .any(|(k, v)| k == "oauth-access-token" && v == b"shared_tok_val"),
+                "R15-HTTP-M3: access_token redirect param must keep oauth-access-token label: {extracted:?}"
+            );
+            assert!(
+                extracted
+                    .iter()
+                    .any(|(k, v)| k == "oauth-id-token" && v == b"shared_tok_val"),
+                "R15-HTTP-M3: id_token with identical bytes must NOT collide in dedup key: {extracted:?}"
+            );
+            assert!(
+                extracted
+                    .iter()
+                    .any(|(k, v)| k == "oauth-code" && v == b"code_only_val"),
+                "R15-HTTP-M3: code redirect param must keep oauth-code label: {extracted:?}"
+            );
+            assert!(
+                !extracted.iter().any(|(k, _)| k == "location-oauth-param"),
+                "R15-HTTP-M3: must not collapse redirect credentials to location-oauth-param"
+            );
+
+            // HttpResponseStreamTracker also preserves exact `param_kind` across final headers
+            // and chunked trailers.
+            let mut tracker = HttpResponseStreamTracker::new();
+            let raw = concat!(
+                "HTTP/1.1 302 Found\r\n",
+                "Location: http://127.0.0.1/cb#access_token=same_stream_tok&id_token=same_stream_tok\r\n",
+                "Content-Length: 0\r\n\r\n"
+            );
+            tracker.feed(raw.as_bytes()).unwrap();
+            assert!(tracker.is_complete());
+            let hdrs = tracker.accumulated_secret_headers();
+            assert!(hdrs.contains(&("oauth-access-token".to_string(), b"same_stream_tok".to_vec())));
+            assert!(hdrs.contains(&("oauth-id-token".to_string(), b"same_stream_tok".to_vec())));
+        }
+
+        // 2. [R15-HTTP-M4] Standard WHATWG `application/x-www-form-urlencoded` decoding decodes
+        //    raw `+` as space (`0x20`), `%2B` as literal `+`, and keeps raw `;` intact as value
+        //    data — while defensively capturing literal-`+` and legacy `;`-split interpretations
+        //    additionally without losing the standard form value!
+        {
+            let target = "/cb?code=part+one%2Btwo;tail+three&access_token=tok+with+space%2Bplus";
+            let creds = extract_typed_oauth_query_credentials_from_target(target);
+            let has = |kind: &str, bytes: &[u8]| {
+                creds
+                    .iter()
+                    .any(|c| c.param_kind == kind && c.bytes.as_slice() == bytes)
+            };
+            // Standard WHATWG form value for `code`: `+` -> space, `%2B` -> `+`, `;` kept in value!
+            assert!(
+                has("oauth-code", b"part one+two;tail three"),
+                "R15-HTTP-M4: missing WHATWG form-decoded value with raw ';' and '+': {creds:?}"
+            );
+            // Defensive literal-`+` interpretation of full value:
+            assert!(
+                has("oauth-code", b"part+one+two;tail+three"),
+                "R15-HTTP-M4: missing defensive literal-'+' interpretation: {creds:?}"
+            );
+            // Defensive legacy `;`-split interpretation:
+            assert!(
+                has("oauth-code", b"part one+two"),
+                "R15-HTTP-M4: missing legacy ';'-split WHATWG interpretation: {creds:?}"
+            );
+            assert!(
+                has("oauth-code", b"part+one+two"),
+                "R15-HTTP-M4: missing legacy ';'-split literal-'+' interpretation: {creds:?}"
+            );
+            // Standard WHATWG form value for `access_token`:
+            assert!(
+                has("oauth-access-token", b"tok with space+plus"),
+                "R15-HTTP-M4: missing WHATWG form-decoded access_token: {creds:?}"
+            );
+            assert!(
+                has("oauth-access-token", b"tok+with+space+plus"),
+                "R15-HTTP-M4: missing literal-'+' access_token: {creds:?}"
+            );
+
+            // Also verify redirect `Location` extraction captures standard WHATWG value with `;` and `+`!
+            let loc = b"http://127.0.0.1/cb?access_token=abc+def;ghi=1&state=ok#id_token=id+one;two";
+            let loc_extracted = extract_secret_response_headers_raw([("Location", loc.as_slice())]);
+            assert!(
+                loc_extracted
+                    .iter()
+                    .any(|(k, v)| k == "oauth-access-token" && v == b"abc def;ghi=1"),
+                "R15-HTTP-M4: Location query must capture WHATWG form value: {loc_extracted:?}"
+            );
+            assert!(
+                loc_extracted
+                    .iter()
+                    .any(|(k, v)| k == "oauth-id-token" && v == b"id one;two"),
+                "R15-HTTP-M4: Location fragment must capture WHATWG form value: {loc_extracted:?}"
+            );
+
+            // Value with `%2B` ONLY (no literal `+`) produces a single exact value with `+`.
+            let pct_only = extract_typed_oauth_query_credentials_from_target("/cb?code=a%2Bb");
+            assert_eq!(pct_only.len(), 1);
+            assert_eq!(pct_only[0].param_kind, "oauth-code");
+            assert_eq!(pct_only[0].bytes.as_slice(), b"a+b");
+        }
+
+        // 3. [R15-HTTP-L7] Pre-reserved trailer buffer (`MAX_TRAILER_BYTES + 1`) never reallocates
+        //    when reading long (> 256 B up to exact `MAX_TRAILER_BYTES - 2`) trailer lines, and
+        //    `read_chunked_body_exact_with_timeout_and_trailer_hook` captures long credential
+        //    trailers cleanly.
+        {
+            let max_line = MAX_TRAILER_BYTES - 2;
+            let mut buf = Zeroizing::new(Vec::with_capacity(MAX_TRAILER_BYTES + 1));
+            let ptr_before = buf.as_ptr();
+            let cap_before = buf.capacity();
+            let mut wire = b"Authorization: Bearer ".to_vec();
+            wire.resize(max_line, b'X');
+            wire.extend_from_slice(b"\r\n");
+            let mut cursor = std::io::Cursor::new(&wire);
+            read_crlf_line_into_with_timeout(&mut cursor, &mut buf, MAX_TRAILER_BYTES, None)
+                .await
+                .expect("exact bounded trailer line must read cleanly");
+            assert_eq!(buf.len(), max_line);
+            assert_eq!(
+                buf.as_ptr(),
+                ptr_before,
+                "R15-HTTP-L7: pre-reserved trailer buffer MUST NOT reallocate"
+            );
+            assert_eq!(buf.capacity(), cap_before);
+
+            // End-to-end chunked request with > 4 KiB credential trailer line succeeds and fires
+            // the trailer hook with the complete credential trailer.
+            let long_secret = "S".repeat(4096);
+            let chunked = format!("0\r\nAuthorization: Bearer {long_secret}\r\n\r\n");
+            let mut seen_trailers: Vec<Vec<u8>> = Vec::new();
+            let mut cursor2 = std::io::Cursor::new(chunked.as_bytes());
+            let body = read_chunked_body_exact_with_timeout_and_trailer_hook(
+                &mut cursor2,
+                None,
+                |t| {
+                    seen_trailers.push(t.to_vec());
+                    Ok(())
+                },
+            )
+            .await
+            .expect("long credential trailer must succeed");
+            assert!(body.is_empty());
+            assert_eq!(seen_trailers.len(), 1);
+            assert!(
+                String::from_utf8_lossy(&seen_trailers[0])
+                    .contains(&format!("Authorization: Bearer {long_secret}"))
+            );
+        }
+
+        // 4. [R15-Proxy-M2 support] `HttpResponseStreamTracker` preserves completed head ranges
+        //    and validated trailers even when poisoned by a subsequent framing error or EOF.
+        {
+            let mut tr_head_err = HttpResponseStreamTracker::new_framing_only("POST");
+            let wire = b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=s_err_1\r\nTransfer-Encoding: chunked\r\n\r\nNOTHEX\r\n";
+            assert!(tr_head_err.feed(wire).is_err());
+            assert_eq!(tr_head_err.completed_head_ranges().len(), 1);
+            let (s, e) = tr_head_err.completed_head_ranges()[0];
+            let head = tr_head_err.wire_slice(s, e).expect("completed head still in raw");
+            assert!(String::from_utf8_lossy(head).contains("Set-Cookie: sid=s_err_1"));
+
+            let mut tr_trailer_eof = HttpResponseStreamTracker::new_framing_only("POST");
+            tr_trailer_eof
+                .feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nSet-Cookie: tr=s_eof_2\r\n")
+                .unwrap();
+            tr_trailer_eof.mark_eof();
+            assert!(!tr_trailer_eof.is_complete());
+            let taken = tr_trailer_eof
+                .take_validated_trailer_head()
+                .expect("validated trailer must remain extractable after EOF");
+            assert!(String::from_utf8_lossy(&taken).contains("Set-Cookie: tr=s_eof_2"));
+            assert!(tr_trailer_eof.take_validated_trailer_head().is_none());
         }
     }
 }

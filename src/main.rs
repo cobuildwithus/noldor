@@ -51,7 +51,8 @@ use noldor::{
     },
     http::{
         HttpRequestReadError, SplitRequest, TypedSecretSlice,
-        extract_secret_response_headers_raw, extract_typed_oauth_query_credentials_from_target,
+        extract_secret_response_headers_raw, extract_typed_oauth_credentials_from_location_bytes,
+        extract_typed_oauth_query_credentials_from_target,
         is_body_mirrored_or_low_entropy_masked_header, is_secret_request_header,
         parse_and_split_http_request, read_http_request_body_after_head_with_trailer_hook,
         scan_for_typed_secret_leaks, zstd_decode_bounded,
@@ -79,10 +80,10 @@ use noldor::{
     proxy_protocol::{IpCidr, canonicalize_ip, parse_proxy_v2_header, per_ip_bucket_key},
     sandbox::{
         CleanWorkspace, CommandRunOptions, PiiAuditReport, PiiGuard, PiiMode,
-        build_agy_command_with_run_options, build_claude_command_with_run_options,
-        build_codex_command_with_run_options, collect_local_pii_hints,
-        collect_local_pii_hints_with_staged_auth, gunzip_bounded, is_zstd_frame_magic,
-        validate_cli_model_arg, validate_extra_args,
+        StagedCredentialSecret, build_agy_command_with_run_options,
+        build_claude_command_with_run_options, build_codex_command_with_run_options,
+        collect_local_pii_hints, collect_local_pii_hints_for_staged_profile, gunzip_bounded,
+        is_zstd_frame_magic, validate_cli_model_arg, validate_extra_args,
     },
     summary::{
         AssuranceTier, LOCAL_AUDIT_ARCHIVE_VERSION, LocalAuditArchive, LocalAuditTurnEntry,
@@ -152,6 +153,12 @@ const LOCAL_RELAY_HTTP_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(300);
 /// first byte arrives (`[R13-SC-M4]`), preventing slow 1-byte-at-a-time head trickles from
 /// retaining connection permits past the head deadline.
 const LOCAL_RELAY_HTTP_HEAD_COMPLETE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum wall-clock duration allowed to finish receiving an HTTP/1.1 request body and any
+/// chunked trailers once the request head has completed (`[R15-SC-M5]`), preventing slow
+/// 1-byte-at-a-time body/trailer trickles from retaining local relay connection permits
+/// indefinitely while leaving ample headroom for large legitimate local requests.
+const LOCAL_RELAY_HTTP_BODY_COMPLETE_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Maximum size (16 KiB) when reading `--nullifier-postgres-url-file`.
 const MAX_NULLIFIER_POSTGRES_URL_FILE_BYTES: u64 = 16 * 1024;
@@ -1294,6 +1301,32 @@ fn percent_decode_raw_bytes(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
     out
 }
 
+fn form_decode_raw_bytes(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(bytes.len()));
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
 fn percent_decode_ascii_key(raw: &str) -> String {
     let decoded = percent_decode_raw_bytes(raw.as_bytes());
     String::from_utf8_lossy(&decoded).into_owned()
@@ -2119,8 +2152,17 @@ impl Drop for ZeroizingHeaders {
     }
 }
 
+fn is_body_integrity_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("content-digest")
+        || name.eq_ignore_ascii_case("repr-digest")
+        || name.eq_ignore_ascii_case("digest")
+        || name.eq_ignore_ascii_case("content-md5")
+}
+
 /// Runs `PiiGuard` on the HTTP request body AND headers before `parse_and_split_http_request`,
-/// rewriting `Content-Length` / `Content-Encoding` / anonymized tracking headers cleanly inside `raw_head`.
+/// rewriting `Content-Length` / `Content-Encoding` / anonymized tracking headers and stripping
+/// stale body-integrity headers (`Content-Digest`, `Repr-Digest`, `Digest`, `Content-MD5`)
+/// cleanly inside `raw_head` whenever body bytes or encoding change (`[R15-SC-M6]`).
 fn sanitize_local_http_request(
     raw_head: &mut Vec<u8>,
     body: Vec<u8>,
@@ -2202,9 +2244,20 @@ fn sanitize_local_http_request(
         }
     }
 
+    let body_bytes_changed = new_body.as_slice() != body.as_slice();
     let body_len_changed = new_body.len() != body.len();
     let encoding_changed = new_encoding != content_encoding;
-    if body_len_changed || encoding_changed || !sanitized_headers.is_empty() {
+    let mut stripped_integrity_headers = false;
+    if body_bytes_changed || encoding_changed {
+        let before_len = headers.len();
+        headers.retain(|(k, _)| !is_body_integrity_header(k));
+        stripped_integrity_headers = headers.len() != before_len;
+    }
+    if body_len_changed
+        || encoding_changed
+        || stripped_integrity_headers
+        || !sanitized_headers.is_empty()
+    {
         if body_len_changed {
             for (k, v) in headers.iter_mut() {
                 if k.eq_ignore_ascii_case("content-length") {
@@ -2262,99 +2315,319 @@ const MAX_VERIFYING_KEY_FILE_BYTES: usize = 64 * 1024;
 const MAX_SIGNED_RECEIPT_FILE_BYTES: usize = 200 * 1024 * 1024;
 const MAX_REVEALED_BUNDLE_FILE_BYTES: usize = 200 * 1024 * 1024;
 
-fn create_private_output_dir(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        // Normalize via `Path::components()` so trailing `/` and `/.` are stripped without
-        // lossy UTF-8 conversion and `symlink_metadata` inspects the target itself rather than
-        // dereferencing a symlinked directory path (e.g. `/tmp/sym/.`).
-        let clean_path: PathBuf = path.components().collect();
-        if clean_path.as_os_str().is_empty() {
-            bail!("private output directory path must not be empty");
+#[cfg(unix)]
+fn readlinkat_os_string_main(
+    dirfd: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    display_path: &Path,
+) -> Result<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let mut cap: usize = 256;
+    loop {
+        let mut buf = vec![0u8; cap];
+        // SAFETY: `dirfd` is an open directory fd, `name` is NUL-terminated, and `buf` is writable.
+        let n = unsafe {
+            libc::readlinkat(
+                dirfd,
+                name.as_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!("readlinkat ancestor symlink {}", display_path.display())
+            });
         }
-        let euid = unsafe { libc::geteuid() };
-        match std::fs::symlink_metadata(&clean_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    bail!(
-                        "refusing to use symlink as private output directory {}",
-                        clean_path.display()
-                    );
-                }
-                if !meta.file_type().is_dir() {
-                    bail!(
-                        "private output directory path {} exists and is not a directory",
-                        clean_path.display()
-                    );
-                }
-                if meta.uid() != euid {
-                    bail!(
-                        "private output directory {} is owned by uid {} (expected current euid {euid})",
-                        clean_path.display(),
-                        meta.uid()
-                    );
-                }
+        let n = n as usize;
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(std::ffi::OsString::from_vec(buf));
+        }
+        if cap >= 65_536 {
+            bail!(
+                "ancestor symlink target at {} exceeds 64 KiB",
+                display_path.display()
+            );
+        }
+        cap *= 2;
+    }
+}
+
+/// Opens `path` strictly via a root-anchored descriptor walk (`/` -> `openat(O_DIRECTORY |
+/// O_NOFOLLOW | O_CLOEXEC)`), validating ownership and non-replaceable mode at every ancestor
+/// (and following intermediate symlinks only when both enclosing directory and symlink are trusted
+/// `euid`/`root`), refusing final symlinks and non-`euid` leaves, and tightening an existing
+/// owner-writable-only leaf (e.g. `0o755`) to `0o700` via `fchmod` on the pinned descriptor
+/// (`[R15-SC-M5]`).
+#[cfg(unix)]
+fn open_verified_private_output_dir_pinned(path: &Path) -> Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    const MAX_SYMLINKS: usize = 40;
+
+    enum WalkComp {
+        Parent,
+        Normal(std::ffi::OsString),
+    }
+
+    fn push_back(p: &Path, q: &mut VecDeque<WalkComp>) {
+        for c in p.components() {
+            match c {
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+                Component::ParentDir => q.push_back(WalkComp::Parent),
+                Component::Normal(seg) => q.push_back(WalkComp::Normal(seg.to_os_string())),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // [R9-NS-M5] Create newly missing directory components privately (`0o700`) with
-                // containing-parent `fsync` barriers so a crash cannot lose the output directory.
-                create_dir_all_private_durable(&clean_path).with_context(|| {
-                    format!("create private durable output directory {}", clean_path.display())
-                })?;
-                let meta = std::fs::symlink_metadata(&clean_path).with_context(|| {
-                    format!("stat created output directory {}", clean_path.display())
-                })?;
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    bail!(
-                        "refusing to use non-directory or symlink output path {}",
-                        clean_path.display()
-                    );
-                }
-                if meta.uid() != euid {
-                    bail!(
-                        "created output directory {} is owned by uid {} (expected current euid {euid})",
-                        clean_path.display(),
-                        meta.uid()
-                    );
-                }
+        }
+    }
+
+    fn push_front(p: &Path, q: &mut VecDeque<WalkComp>) {
+        let mut items = Vec::new();
+        for c in p.components() {
+            match c {
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+                Component::ParentDir => items.push(WalkComp::Parent),
+                Component::Normal(seg) => items.push(WalkComp::Normal(seg.to_os_string())),
             }
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("inspect output directory {}", clean_path.display())
+        }
+        for item in items.into_iter().rev() {
+            q.push_front(item);
+        }
+    }
+
+    fn verify_ancestor(dir: &std::fs::File, p: &Path, euid: libc::uid_t) -> Result<()> {
+        let meta = dir
+            .metadata()
+            .with_context(|| format!("fstat ancestor directory {}", p.display()))?;
+        if !meta.file_type().is_dir() {
+            bail!("ancestor path {} is not a directory", p.display());
+        }
+        let uid = meta.uid();
+        let mode = meta.mode() & 0o7777;
+        let trusted_owner = uid == 0 || uid == euid;
+        let safe_mode = (mode & 0o022) == 0 || (mode & 0o1000) != 0;
+        if !trusted_owner || !safe_mode {
+            bail!(
+                "refusing untrusted/replaceable ancestor directory {} (uid={uid}, euid={euid}, mode={mode:04o})",
+                p.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn open_root(euid: libc::uid_t) -> Result<std::fs::File> {
+        let fd = unsafe {
+            libc::open(
+                c"/".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("open root directory '/' for private output directory verification");
+        }
+        let root_file = unsafe { std::fs::File::from_raw_fd(fd) };
+        verify_ancestor(&root_file, Path::new("/"), euid)?;
+        Ok(root_file)
+    }
+
+    let euid = unsafe { libc::geteuid() };
+    let abs_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .with_context(|| {
+                format!(
+                    "determine current working directory for private output directory {}",
+                    path.display()
+                )
+            })?
+            .join(path)
+    };
+    let mut queue = VecDeque::new();
+    push_back(&abs_path, &mut queue);
+    if queue.is_empty() {
+        bail!("refusing to use filesystem root '/' as private output directory");
+    }
+
+    let mut cur_file = open_root(euid)?;
+    let mut cur_path = PathBuf::from("/");
+    let mut symlinks_followed: usize = 0;
+
+    while let Some(comp) = queue.pop_front() {
+        let is_final = queue.is_empty();
+        match comp {
+            WalkComp::Parent => {
+                let next_path = cur_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                let fd = unsafe {
+                    libc::openat(
+                        cur_file.as_raw_fd(),
+                        c"..".as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    )
+                };
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error()).with_context(|| {
+                        format!(
+                            "open '..' from {} for private output directory",
+                            cur_path.display()
+                        )
+                    });
+                }
+                let next_file = unsafe { std::fs::File::from_raw_fd(fd) };
+                if !is_final {
+                    verify_ancestor(&next_file, &next_path, euid)?;
+                }
+                cur_file = next_file;
+                cur_path = next_path;
+            }
+            WalkComp::Normal(seg) => {
+                let c_name = CString::new(seg.as_bytes()).map_err(|_| {
+                    anyhow::anyhow!(
+                        "private output directory path contains NUL byte: {}",
+                        path.display()
+                    )
+                })?;
+                let next_path = cur_path.join(&seg);
+                let fd = unsafe {
+                    libc::openat(
+                        cur_file.as_raw_fd(),
+                        c_name.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if fd >= 0 {
+                    let next_file = unsafe { std::fs::File::from_raw_fd(fd) };
+                    if !is_final {
+                        verify_ancestor(&next_file, &next_path, euid)?;
+                    }
+                    cur_file = next_file;
+                    cur_path = next_path;
+                    continue;
+                }
+                let open_err = std::io::Error::last_os_error();
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let is_symlink = matches!(
+                    open_err.raw_os_error(),
+                    Some(libc::ELOOP | libc::ENOTDIR)
+                ) && unsafe {
+                    libc::fstatat(
+                        cur_file.as_raw_fd(),
+                        c_name.as_ptr(),
+                        &mut st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } == 0
+                    && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK;
+
+                if is_symlink {
+                    if is_final {
+                        bail!(
+                            "refusing to use symlink as private output directory {}",
+                            next_path.display()
+                        );
+                    }
+                    if st.st_uid != 0 && st.st_uid != euid {
+                        bail!(
+                            "refusing untrusted intermediate symlink {} owned by uid {} (expected euid {euid} or root)",
+                            next_path.display(),
+                            st.st_uid
+                        );
+                    }
+                    symlinks_followed += 1;
+                    if symlinks_followed > MAX_SYMLINKS {
+                        bail!(
+                            "too many symlinks (> {MAX_SYMLINKS}) while resolving private output directory {}",
+                            path.display()
+                        );
+                    }
+                    let target =
+                        readlinkat_os_string_main(cur_file.as_raw_fd(), &c_name, &next_path)?;
+                    let target_bytes = target.as_bytes();
+                    if target_bytes.is_empty() {
+                        bail!(
+                            "intermediate symlink {} has empty target",
+                            next_path.display()
+                        );
+                    }
+                    push_front(Path::new(&target), &mut queue);
+                    if target_bytes[0] == b'/' {
+                        cur_file = open_root(euid)?;
+                        cur_path = PathBuf::from("/");
+                    }
+                    if queue.is_empty() {
+                        bail!(
+                            "refusing to use root '/' resolved via symlink as private output directory"
+                        );
+                    }
+                    continue;
+                }
+
+                return Err(open_err).with_context(|| {
+                    format!(
+                        "open private output directory component {} with O_DIRECTORY|O_NOFOLLOW",
+                        next_path.display()
+                    )
                 });
             }
         }
-        // Open the verified directory fd with O_NOFOLLOW | O_DIRECTORY, re-verify owner/type
-        // via fstat, and apply 0o700 via fchmod to eliminate symlink-swap TOCTOU races.
-        let dir_fd = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&clean_path)
-            .with_context(|| {
-                format!(
-                    "open private output directory with O_NOFOLLOW {}",
-                    clean_path.display()
-                )
-            })?;
-        let fmeta = dir_fd.metadata().with_context(|| {
-            format!("fstat private output directory {}", clean_path.display())
-        })?;
-        if !fmeta.file_type().is_dir() || fmeta.uid() != euid {
-            bail!(
-                "private output directory {} failed post-open directory/owner verification",
-                clean_path.display()
-            );
-        }
-        if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| {
-                format!("fchmod 0700 on output directory {}", clean_path.display())
-            });
-        }
     }
-    #[cfg(not(unix))]
+
+    if cur_path == Path::new("/") {
+        bail!("refusing to use filesystem root '/' as private output directory");
+    }
+    let fmeta = cur_file.metadata().with_context(|| {
+        format!("fstat private output directory {}", cur_path.display())
+    })?;
+    if !fmeta.file_type().is_dir() || fmeta.uid() != euid {
+        bail!(
+            "private output directory {} failed post-open directory/owner verification (uid={}, expected euid={euid})",
+            cur_path.display(),
+            fmeta.uid()
+        );
+    }
+    let mode = fmeta.mode() & 0o7777;
+    if (mode & 0o022) != 0 {
+        bail!(
+            "refusing group/world-writable private output directory {} (mode={mode:04o})",
+            cur_path.display()
+        );
+    }
+    if mode != 0o700 && unsafe { libc::fchmod(cur_file.as_raw_fd(), 0o700) } != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!("fchmod 0700 on output directory {}", cur_path.display())
+        });
+    }
+    Ok(cur_file)
+}
+
+fn create_private_output_dir(path: &Path) -> Result<()> {
+    // Normalize via `Path::components()` so trailing `/` and `/.` are stripped without
+    // lossy UTF-8 conversion and final-component symlink checks inspect the target itself.
+    let clean_path: PathBuf = path.components().collect();
+    if clean_path.as_os_str().is_empty() {
+        bail!("private output directory path must not be empty");
+    }
+    // [R9-NS-M5 / R15-SC-M5] Root-anchored trusted ancestor walk + durable private `0o700`
+    // creation + mount/owner/mode/ACL verification + containing-parent fsync barriers.
+    create_dir_all_private_durable(&clean_path).with_context(|| {
+        format!(
+            "create private durable output directory {}",
+            clean_path.display()
+        )
+    })?;
+    #[cfg(unix)]
     {
-        create_dir_all_private_durable(path)
-            .with_context(|| format!("create output directory {}", path.display()))?;
+        // Re-open strictly relative to verified pinned ancestors (never by raw pathname),
+        // enforce `uid == euid` and non-group/world-writable mode, and tighten existing e.g.
+        // `0o755` directories to `0o700` via `fchmod` on the pinned descriptor.
+        let _pinned = open_verified_private_output_dir_pinned(&clean_path)?;
     }
     Ok(())
 }
@@ -2927,20 +3200,134 @@ const RUN_CREDENTIAL_TRACKER_OVERFLOW_TAG: &str = "secret:run_credential_tracker
 /// closed (`[R12-SC-H1]`).
 const RUN_CREDENTIAL_CAPTURE_INCOMPLETE_TAG: &str = "secret:run_credential_capture_incomplete";
 
+/// RFC 9110 authentication scheme parsed strictly from an actual `Authorization` HTTP header
+/// (`[R14-SC-H2 / R15-SC-H2]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthorizationSchemeKind {
+    Bearer,
+    Basic,
+    DPoP,
+    Other,
+}
+
+impl AuthorizationSchemeKind {
+    fn as_header_label(self) -> &'static str {
+        match self {
+            Self::Bearer => "authorization-bearer",
+            Self::Basic => "authorization-basic",
+            Self::DPoP => "authorization-dpop",
+            Self::Other => "authorization-other",
+        }
+    }
+}
+
+/// Trusted OAuth / API credential parameter kind parsed strictly from URL query parameters,
+/// redirect `Location` headers, or staged credential files — NEVER from arbitrary raw HTTP
+/// header names (`[R15-SC-H2 / R15-SC-H3]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OAuthParamKind {
+    AccessToken,
+    IdToken,
+    RefreshToken,
+    ApiKey,
+    ClientSecret,
+    Code,
+    CodeVerifier,
+    GenericToken,
+}
+
+impl OAuthParamKind {
+    fn from_param_kind(kind: &str) -> Option<Self> {
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "oauth-access-token" => Some(Self::AccessToken),
+            "oauth-id-token" => Some(Self::IdToken),
+            "oauth-refresh-token" => Some(Self::RefreshToken),
+            "oauth-api-key" => Some(Self::ApiKey),
+            "oauth-client-secret" => Some(Self::ClientSecret),
+            "oauth-code" => Some(Self::Code),
+            "oauth-code-verifier" => Some(Self::CodeVerifier),
+            "oauth-generic-token" => Some(Self::GenericToken),
+            _ => None,
+        }
+    }
+
+    fn as_header_label(self) -> &'static str {
+        match self {
+            Self::AccessToken => "oauth-access-token",
+            Self::IdToken => "oauth-id-token",
+            Self::RefreshToken => "oauth-refresh-token",
+            Self::ApiKey => "oauth-api-key",
+            Self::ClientSecret => "oauth-client-secret",
+            Self::Code => "oauth-code",
+            Self::CodeVerifier => "oauth-code-verifier",
+            Self::GenericToken => "oauth-generic-token",
+        }
+    }
+}
+
+/// Strongly-typed provenance for a tracked run credential (`[R15-SC-H2]`), strictly separating:
+/// - `RawHeader(name)`: caller- or peer-controlled raw HTTP header name (NEVER trusted as an
+///   OAuth parameter or `Authorization: Bearer` scheme even if named `OAuth-Access-Token` or
+///   `Authorization-Bearer`).
+/// - `AuthorizationScheme(scheme)`: parsed scheme from a genuine `Authorization` HTTP header.
+/// - `OAuthParam(kind)`: trusted OAuth parameter extracted from query string, redirect `Location`,
+///   or staged workspace credential files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CredentialProvenance {
+    RawHeader(String),
+    AuthorizationScheme(AuthorizationSchemeKind),
+    OAuthParam(OAuthParamKind),
+}
+
+impl CredentialProvenance {
+    fn zeroize_in_place(&mut self) {
+        if let Self::RawHeader(name) = self {
+            name.zeroize();
+        }
+    }
+
+    fn as_typed_secret_header_name(&self) -> &str {
+        match self {
+            Self::RawHeader(name) => name.as_str(),
+            Self::AuthorizationScheme(scheme) => scheme.as_header_label(),
+            Self::OAuthParam(kind) => kind.as_header_label(),
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        self.as_typed_secret_header_name().len()
+    }
+
+    fn allows_tokeninfo_param(&self, param: TokeninfoQueryParamKind) -> bool {
+        match param {
+            TokeninfoQueryParamKind::AccessToken => matches!(
+                self,
+                Self::OAuthParam(OAuthParamKind::AccessToken)
+                    | Self::AuthorizationScheme(AuthorizationSchemeKind::Bearer)
+            ),
+            TokeninfoQueryParamKind::IdToken => matches!(
+                self,
+                Self::OAuthParam(OAuthParamKind::IdToken)
+                    | Self::AuthorizationScheme(AuthorizationSchemeKind::Bearer)
+            ),
+        }
+    }
+}
+
 /// Zeroizing point-in-time snapshot of [`RunCredentialTracker`] so concurrent HTTP/WS receipt,
 /// summary, and pre-send audits never hold the tracker mutex across zstd decompression or scanning
-/// (`[R11-SC-H1 / R12-SC-H1 / R12-SC-H3]`).
+/// (`[R11-SC-H1 / R12-SC-H1 / R12-SC-H3 / R15-SC-H2]`).
 #[derive(Default)]
 struct RunCredentialSnapshot {
-    entries: Vec<(String, Zeroizing<Vec<u8>>)>,
+    entries: Vec<(CredentialProvenance, Zeroizing<Vec<u8>>)>,
     overflowed: bool,
     incomplete_capture: bool,
 }
 
 impl Drop for RunCredentialSnapshot {
     fn drop(&mut self) {
-        for (hdr, val) in &mut self.entries {
-            hdr.zeroize();
+        for (prov, val) in &mut self.entries {
+            prov.zeroize_in_place();
             val.zeroize();
         }
         self.entries.clear();
@@ -2951,8 +3338,8 @@ impl RunCredentialSnapshot {
     fn typed_slices(&self) -> Vec<TypedSecretSlice<'_>> {
         self.entries
             .iter()
-            .map(|(h, v)| TypedSecretSlice {
-                header_name: h.as_str(),
+            .map(|(prov, v)| TypedSecretSlice {
+                header_name: prov.as_typed_secret_header_name(),
                 value: v.as_slice(),
             })
             .collect()
@@ -2971,9 +3358,10 @@ impl RunCredentialSnapshot {
     }
 }
 
-/// Bounded, zeroizing per-run collector of typed turn credentials (`(normalized_header_name, raw_bytes)`)
-/// seen across HTTP requests/responses (including refused routes and AGY loopback proxy traffic)
-/// and WebSocket upgrades/turns (`[R10-SC-H2 / R11-SC-H1 / R11-SC-H2 / R12-SC-H1 / R12-SC-H4]`).
+/// Bounded, zeroizing per-run collector of typed turn credentials (`(CredentialProvenance, raw_bytes)`)
+/// seen across staged workspace credentials, HTTP requests/responses (including refused routes and
+/// AGY loopback proxy traffic), and WebSocket upgrades/turns
+/// (`[R10-SC-H2 / R11-SC-H1 / R11-SC-H2 / R12-SC-H1 / R12-SC-H4 / R15-SC-H2 / R15-SC-H3]`).
 ///
 /// If either the distinct-entry cap (`256`) or cumulative byte cap (`256 KiB`) is exceeded,
 /// `overflowed` is latched permanently; if any request/response head fails credential capture or
@@ -2982,7 +3370,7 @@ impl RunCredentialSnapshot {
 /// fail closed instead of transmitting or releasing artifacts with incomplete credential history.
 #[derive(Default)]
 struct RunCredentialTracker {
-    entries: Vec<(String, Zeroizing<Vec<u8>>)>,
+    entries: Vec<(CredentialProvenance, Zeroizing<Vec<u8>>)>,
     total_bytes: usize,
     overflowed: bool,
     incomplete_capture: bool,
@@ -2995,28 +3383,18 @@ impl Drop for RunCredentialTracker {
 }
 
 impl RunCredentialTracker {
-    fn record_typed_slices(&mut self, slices: &[TypedSecretSlice<'_>]) {
-        for slice in slices {
-            self.record_one(slice.header_name, slice.value);
-        }
-    }
-
-    fn record_one(&mut self, header_name: &str, value: &[u8]) {
+    fn record_provenance(&mut self, provenance: CredentialProvenance, value: &[u8]) {
         if value.is_empty() {
             return;
-        }
-        let mut norm_hdr = header_name.trim().to_ascii_lowercase();
-        if norm_hdr == "authorization" {
-            norm_hdr = classify_authorization_header_label(value).to_string();
         }
         if self
             .entries
             .iter()
-            .any(|(h, v)| h == &norm_hdr && v.as_slice() == value)
+            .any(|(p, v)| p == &provenance && v.as_slice() == value)
         {
             return;
         }
-        let added = norm_hdr.len().saturating_add(value.len());
+        let added = provenance.byte_len().saturating_add(value.len());
         if self.entries.len() >= MAX_RUN_TRACKED_CREDENTIALS
             || self.total_bytes.saturating_add(added) > MAX_RUN_TRACKED_CREDENTIAL_BYTES
         {
@@ -3025,7 +3403,80 @@ impl RunCredentialTracker {
         }
         self.total_bytes = self.total_bytes.saturating_add(added);
         self.entries
-            .push((norm_hdr, Zeroizing::new(value.to_vec())));
+            .push((provenance, Zeroizing::new(value.to_vec())));
+    }
+
+    fn record_entries(&mut self, entries: &[(CredentialProvenance, Zeroizing<Vec<u8>>)]) {
+        for (prov, val) in entries {
+            self.record_provenance(prov.clone(), val.as_slice());
+        }
+    }
+
+    /// Records a raw HTTP request header credential, NEVER upgrading arbitrary header names into
+    /// [`CredentialProvenance::OAuthParam`] (`[R15-SC-H2]`).
+    fn record_request_header_one(&mut self, header_name: &str, value: &[u8]) {
+        if value.is_empty() {
+            return;
+        }
+        let norm_hdr = header_name.trim().to_ascii_lowercase();
+        let prov = if norm_hdr == "authorization" {
+            CredentialProvenance::AuthorizationScheme(classify_authorization_scheme(value))
+        } else {
+            CredentialProvenance::RawHeader(norm_hdr)
+        };
+        self.record_provenance(prov, value);
+    }
+
+    fn record_request_header_typed_slices(&mut self, slices: &[TypedSecretSlice<'_>]) {
+        for slice in slices {
+            self.record_request_header_one(slice.header_name, slice.value);
+        }
+    }
+
+    /// Records typed response/redirect credentials emitted by `http::push_response_secret_entries`,
+    /// mapping trusted OAuth redirect `param_kind` labels into [`CredentialProvenance::OAuthParam`]
+    /// while keeping response header names strictly in [`CredentialProvenance::RawHeader`] or
+    /// [`CredentialProvenance::AuthorizationScheme`] (`[R15-SC-H2]`).
+    fn record_response_typed_slices(&mut self, slices: &[TypedSecretSlice<'_>]) {
+        for slice in slices {
+            if slice.value.is_empty() {
+                continue;
+            }
+            let norm = slice.header_name.trim().to_ascii_lowercase().replace('_', "-");
+            let prov = if norm == "authorization" {
+                CredentialProvenance::AuthorizationScheme(classify_authorization_scheme(
+                    slice.value,
+                ))
+            } else if let Some(kind) = OAuthParamKind::from_param_kind(&norm) {
+                CredentialProvenance::OAuthParam(kind)
+            } else {
+                CredentialProvenance::RawHeader(norm)
+            };
+            self.record_provenance(prov, slice.value);
+        }
+    }
+
+    /// Seeds trusted staged credential literals extracted directly from isolated workspace auth
+    /// files BEFORE launching the child process (`[R15-SC-H3]`).
+    fn record_staged_credentials(&mut self, secrets: &[StagedCredentialSecret]) {
+        for sec in secrets {
+            if sec.bytes.is_empty() {
+                continue;
+            }
+            let kind = OAuthParamKind::from_param_kind(sec.kind)
+                .unwrap_or(OAuthParamKind::GenericToken);
+            self.record_provenance(CredentialProvenance::OAuthParam(kind), sec.bytes.as_slice());
+        }
+    }
+
+    #[cfg(test)]
+    fn record_typed_slices(&mut self, slices: &[TypedSecretSlice<'_>]) {
+        self.record_request_header_typed_slices(slices);
+    }
+
+    #[cfg(test)]
+    fn record_one(&mut self, header_name: &str, value: &[u8]) {
+        self.record_request_header_one(header_name, value);
     }
 
     fn mark_incomplete_capture(&mut self) {
@@ -3035,8 +3486,8 @@ impl RunCredentialTracker {
     fn typed_slices(&self) -> Vec<TypedSecretSlice<'_>> {
         self.entries
             .iter()
-            .map(|(h, v)| TypedSecretSlice {
-                header_name: h.as_str(),
+            .map(|(prov, v)| TypedSecretSlice {
+                header_name: prov.as_typed_secret_header_name(),
                 value: v.as_slice(),
             })
             .collect()
@@ -3047,7 +3498,7 @@ impl RunCredentialTracker {
             entries: self
                 .entries
                 .iter()
-                .map(|(h, v)| (h.clone(), Zeroizing::new(v.as_slice().to_vec())))
+                .map(|(p, v)| (p.clone(), Zeroizing::new(v.as_slice().to_vec())))
                 .collect(),
             overflowed: self.overflowed,
             incomplete_capture: self.incomplete_capture,
@@ -3067,8 +3518,8 @@ impl RunCredentialTracker {
     }
 
     fn clear_and_zeroize(&mut self) {
-        for (hdr, val) in &mut self.entries {
-            hdr.zeroize();
+        for (prov, val) in &mut self.entries {
+            prov.zeroize_in_place();
             val.zeroize();
         }
         self.entries.clear();
@@ -3242,33 +3693,34 @@ fn trim_raw_http_ows(mut b: &[u8]) -> &[u8] {
 }
 
 /// Classifies an HTTP `Authorization` header value by its RFC 9110 authentication scheme so
-/// `Bearer` tokens are never conflated with `Basic`, `DPoP`, or other auth schemes (`[R14-SC-H2]`).
-fn classify_authorization_header_label(val_bytes: &[u8]) -> &'static str {
+/// `Bearer` tokens are never conflated with `Basic`, `DPoP`, or other auth schemes
+/// (`[R14-SC-H2 / R15-SC-H2]`).
+fn classify_authorization_scheme(val_bytes: &[u8]) -> AuthorizationSchemeKind {
     let trimmed = trim_raw_http_ows(val_bytes);
     let Some(sep) = trimmed.iter().position(|&b| b == b' ' || b == b'\t') else {
-        return "authorization-other";
+        return AuthorizationSchemeKind::Other;
     };
     let scheme = &trimmed[..sep];
     let rest = trim_raw_http_ows(&trimmed[sep + 1..]);
     if rest.is_empty() {
-        return "authorization-other";
+        return AuthorizationSchemeKind::Other;
     }
     if scheme.eq_ignore_ascii_case(b"bearer") && !rest.iter().any(|&b| b == b' ' || b == b'\t') {
-        "authorization-bearer"
+        AuthorizationSchemeKind::Bearer
     } else if scheme.eq_ignore_ascii_case(b"basic") {
-        "authorization-basic"
+        AuthorizationSchemeKind::Basic
     } else if scheme.eq_ignore_ascii_case(b"dpop") {
-        "authorization-dpop"
+        AuthorizationSchemeKind::DPoP
     } else {
-        "authorization-other"
+        AuthorizationSchemeKind::Other
     }
 }
 
 /// Strictly parses a raw local HTTP/1.1 request head BEFORE any route rejection, origin check,
 /// upgrade rejection, or split error and extracts all high-value credential header values
 /// (`is_secret_request_header && !is_body_mirrored_or_low_entropy_masked_header`, `[R11-SC-H2]`)
-/// plus typed OAuth/API query credentials with exact parameter kinds and lossless raw octets
-/// (`[R14-SC-H2 / R14-HTTP-M6]`).
+/// plus typed OAuth/API query credentials with exact [`CredentialProvenance`] and lossless raw
+/// octets (`[R14-SC-H2 / R14-HTTP-M6 / R15-SC-H2]`).
 ///
 /// Returns `Err` if the head is truncated, lacks a clean `\r\n\r\n` terminator, or contains
 /// malformed request/header syntax (bare CR/LF, obs-fold, invalid token/value bytes) so callers
@@ -3276,7 +3728,7 @@ fn classify_authorization_header_label(val_bytes: &[u8]) -> &'static str {
 /// containing an unrecorded credential.
 fn extract_typed_request_credentials_from_raw_head(
     raw_head: &[u8],
-) -> Result<Vec<(String, Zeroizing<Vec<u8>>)>> {
+) -> Result<Vec<(CredentialProvenance, Zeroizing<Vec<u8>>)>> {
     if raw_head.len() < 4 {
         bail!("raw HTTP request head truncated before header terminator");
     }
@@ -3323,13 +3775,15 @@ fn extract_typed_request_credentials_from_raw_head(
     }
 
     let target_str = std::str::from_utf8(target).context("HTTP request target UTF-8")?;
-    let mut extracted: Vec<(String, Zeroizing<Vec<u8>>)> = Vec::new();
-    // [R13-HTTP-M3 / R14-SC-H2 / R14-HTTP-M6] Capture recognized OAuth / API credential query
-    // parameters under their EXACT normalized `param_kind` AND exact lossless raw octets (never
-    // corrupting non-UTF-8 bytes via `from_utf8_lossy`).
+    let mut extracted: Vec<(CredentialProvenance, Zeroizing<Vec<u8>>)> = Vec::new();
+    // [R13-HTTP-M3 / R14-SC-H2 / R14-HTTP-M6 / R15-SC-H2] Capture recognized OAuth / API
+    // credential query parameters under their strongly-typed `CredentialProvenance::OAuthParam`
+    // AND exact lossless raw octets (never corrupting non-UTF-8 bytes via `from_utf8_lossy`).
     for query_cred in extract_typed_oauth_query_credentials_from_target(target_str) {
         if !query_cred.bytes.is_empty() {
-            extracted.push((query_cred.param_kind.to_string(), query_cred.bytes));
+            let kind = OAuthParamKind::from_param_kind(query_cred.param_kind)
+                .unwrap_or(OAuthParamKind::GenericToken);
+            extracted.push((CredentialProvenance::OAuthParam(kind), query_cred.bytes));
         }
     }
     for &line in header_lines {
@@ -3362,23 +3816,26 @@ fn extract_typed_request_credentials_from_raw_head(
             && !is_body_mirrored_or_low_entropy_masked_header(&lower)
             && !val_bytes.is_empty()
         {
-            let label = if lower == "authorization" {
-                classify_authorization_header_label(val_bytes).to_string()
+            // [R15-SC-H2] Raw caller-controlled header names NEVER acquire `OAuthParam` or
+            // `AuthorizationScheme` provenance (only an actual `Authorization` header parses its
+            // scheme; every other header stays `RawHeader(lower)`).
+            let prov = if lower == "authorization" {
+                CredentialProvenance::AuthorizationScheme(classify_authorization_scheme(val_bytes))
             } else {
-                lower
+                CredentialProvenance::RawHeader(lower)
             };
-            extracted.push((label, Zeroizing::new(val_bytes.to_vec())));
+            extracted.push((prov, Zeroizing::new(val_bytes.to_vec())));
         }
     }
     Ok(extracted)
 }
 
 /// Strictly parses a raw HTTP/1.1 response head block (`HTTP/1.1 200 OK\r\n...\r\n\r\n`, including
-/// interim `1xx` / `101` heads) and extracts all credential/auth response header values via
-/// [`extract_secret_response_headers_raw`] (`[R12-SC-H4]`).
+/// interim `1xx` / `101` heads) and extracts all credential/auth response header values with
+/// strongly-typed [`CredentialProvenance`] (`[R12-SC-H4 / R15-SC-H2]`).
 fn extract_typed_response_credentials_from_raw_head(
     raw_head: &[u8],
-) -> Result<Vec<(String, Zeroizing<Vec<u8>>)>> {
+) -> Result<Vec<(CredentialProvenance, Zeroizing<Vec<u8>>)>> {
     if raw_head.len() < 4 {
         bail!("raw HTTP response head truncated before header terminator");
     }
@@ -3455,15 +3912,53 @@ fn extract_typed_response_credentials_from_raw_head(
         raw_headers.push((name_str, val_bytes));
     }
 
-    Ok(extract_secret_response_headers_raw(raw_headers)
-        .into_iter()
-        .map(|(h, v)| (h, Zeroizing::new(v)))
-        .collect())
+    let mut extracted: Vec<(CredentialProvenance, Zeroizing<Vec<u8>>)> = Vec::new();
+    for (name_str, val_bytes) in raw_headers {
+        let norm = name_str.to_ascii_lowercase().replace('_', "-");
+        if norm == "location" {
+            for cred in extract_typed_oauth_credentials_from_location_bytes(val_bytes) {
+                if cred.bytes.is_empty() {
+                    continue;
+                }
+                let kind = OAuthParamKind::from_param_kind(cred.param_kind)
+                    .unwrap_or(OAuthParamKind::GenericToken);
+                let prov = CredentialProvenance::OAuthParam(kind);
+                if !extracted
+                    .iter()
+                    .any(|(p, v)| p == &prov && v.as_slice() == cred.bytes.as_slice())
+                {
+                    extracted.push((prov, cred.bytes));
+                }
+            }
+        } else {
+            for (emitted_name, emitted_val) in
+                extract_secret_response_headers_raw(std::iter::once((name_str, val_bytes)))
+            {
+                if emitted_val.is_empty() {
+                    continue;
+                }
+                let prov = if emitted_name == "authorization" {
+                    CredentialProvenance::AuthorizationScheme(classify_authorization_scheme(
+                        &emitted_val,
+                    ))
+                } else {
+                    CredentialProvenance::RawHeader(emitted_name)
+                };
+                if !extracted
+                    .iter()
+                    .any(|(p, v)| p == &prov && v.as_slice() == emitted_val.as_slice())
+                {
+                    extracted.push((prov, Zeroizing::new(emitted_val)));
+                }
+            }
+        }
+    }
+    Ok(extracted)
 }
 
 /// Strictly parses a raw HTTP/1.1 response head (including interim `1xx` / `101` heads and
 /// canonicalized chunked trailer blocks) and records all typed response credentials into
-/// `run_credentials` BEFORE those bytes are forwarded downstream (`[R13-SC-H1]`).
+/// `run_credentials` BEFORE those bytes are forwarded downstream (`[R13-SC-H1 / R15-SC-H2]`).
 ///
 /// Fails closed on parse failure, tracker overflow, mutex poison, or pre-existing incomplete
 /// capture/audit latch, permanently latching BOTH `run_credentials` AND `any_incomplete`.
@@ -3480,17 +3975,10 @@ fn record_response_head_credentials_strict(
             return Err(err);
         }
     };
-    let slices: Vec<TypedSecretSlice<'_>> = creds
-        .iter()
-        .map(|(h, v)| TypedSecretSlice {
-            header_name: h.as_str(),
-            value: v.as_slice(),
-        })
-        .collect();
     let incomplete = match run_credentials.lock() {
         Ok(mut g) => {
-            if !slices.is_empty() {
-                g.record_typed_slices(&slices);
+            if !creds.is_empty() {
+                g.record_entries(&creds);
             }
             g.is_incomplete()
         }
@@ -3545,17 +4033,10 @@ fn build_agy_proxy_credential_recorder(
                 return Err(err);
             }
         };
-        let slices: Vec<TypedSecretSlice<'_>> = creds
-            .iter()
-            .map(|(h, v)| TypedSecretSlice {
-                header_name: h.as_str(),
-                value: v.as_slice(),
-            })
-            .collect();
         let incomplete = match run_credentials.lock() {
             Ok(mut g) => {
-                if !slices.is_empty() {
-                    g.record_typed_slices(&slices);
+                if !creds.is_empty() {
+                    g.record_entries(&creds);
                 }
                 g.is_incomplete()
             }
@@ -3585,8 +4066,8 @@ enum TokeninfoQueryParamKind {
 struct DirectAgyHeadInspection {
     masked_head: Zeroizing<Vec<u8>>,
     public_request_line: String,
-    public_headers: Vec<(String, String)>,
-    public_header_invalid_utf8: bool,
+    forwarded_headers: ZeroizingHeaders,
+    forwarded_header_invalid_utf8: bool,
     content_encoding: Option<String>,
     tokeninfo_query_values: Vec<(TokeninfoQueryParamKind, Zeroizing<Vec<u8>>)>,
 }
@@ -3597,12 +4078,15 @@ struct DirectAgyHeadInspection {
 ///    while ALL public headers, low-entropy headers, request target, and query parameters stay
 ///    unmasked — except canonical `access_token`/`id_token` query values on `GET
 ///    /oauth2/v1/tokeninfo` to `Host: www.googleapis.com`.
-/// 2. The final public request line and public headers (excluding masked secret auth headers) for
-///    [`PiiGuard::audit_request_head`] (`[R14-SC-M1]`).
+/// 2. The final request line and ALL actual forwarded headers (in [`ZeroizingHeaders`]) for
+///    [`PiiGuard::audit_request_head`] so receipt-masked identifying headers (`From`, `Referer`,
+///    `Forwarded`, `X-Forwarded-For`, etc.) are NEVER omitted from outbound PII auditing and ONLY
+///    the guard's narrow credential exemptions apply (`[R14-SC-M1 / R15-SC-H1]`).
 /// 3. Any `Content-Encoding` header value(s) joined with `", "`.
-/// 4. Typed raw (and losslessly percent-decoded) `access_token` vs `id_token` query values
-///    extracted from `GET /oauth2/v1/tokeninfo` so the caller can strictly reject mismatched or
-///    non-OAuth credential leaks (`[R14-SC-H2 / R14-HTTP-M6]`).
+/// 4. Typed raw, percent-decoded, and form-decoded `access_token` vs `id_token` query values
+///    extracted from `GET /oauth2/v1/tokeninfo` so the caller can enforce BOTH the request-target
+///    email/PII check AND strict provenance-based secret leak scanning
+///    (`[R14-SC-H2 / R14-HTTP-M6 / R15-SC-H2 / R15-SC-M1]`).
 fn mask_direct_agy_request_head_for_leak_scan(
     forwarded_head: &[u8],
 ) -> Result<DirectAgyHeadInspection> {
@@ -3746,6 +4230,14 @@ fn mask_direct_agy_request_head_for_leak_scan(
                     if !decoded.is_empty() && decoded.as_slice() != v.as_bytes() {
                         tokeninfo_query_values.push((param_kind, decoded));
                     }
+                    let form_decoded = form_decode_raw_bytes(v.as_bytes());
+                    if !form_decoded.is_empty()
+                        && !tokeninfo_query_values.iter().any(|(k, existing)| {
+                            *k == param_kind && existing.as_slice() == form_decoded.as_slice()
+                        })
+                    {
+                        tokeninfo_query_values.push((param_kind, form_decoded));
+                    }
                 }
             } else {
                 masked_head.extend_from_slice(seg.as_bytes());
@@ -3777,8 +4269,8 @@ fn mask_direct_agy_request_head_for_leak_scan(
         pub_rl
     };
 
-    let mut public_headers: Vec<(String, String)> = Vec::with_capacity(parsed_headers.len());
-    let mut public_header_invalid_utf8 = false;
+    let mut forwarded_headers = ZeroizingHeaders(Vec::with_capacity(parsed_headers.len()));
+    let mut forwarded_header_invalid_utf8 = false;
     for (name_bytes, name_str, lower, val_bytes) in parsed_headers {
         masked_head.extend_from_slice(name_bytes);
         if is_secret_request_header(&lower)
@@ -3789,12 +4281,15 @@ fn mask_direct_agy_request_head_for_leak_scan(
             masked_head.extend_from_slice(b": ");
             masked_head.extend_from_slice(val_bytes);
             masked_head.extend_from_slice(b"\r\n");
-            match std::str::from_utf8(val_bytes) {
-                Ok(v_str) => public_headers.push((name_str, v_str.to_string())),
-                Err(_) => {
-                    public_header_invalid_utf8 = true;
-                    public_headers.push((name_str, String::from_utf8_lossy(val_bytes).into_owned()));
-                }
+        }
+        // [R15-SC-H1] Retain ALL actual forwarded headers for `PiiGuard::audit_request_head`
+        // (never omitting receipt-masked identifying headers like `From`, `Referer`, `Forwarded`,
+        // `X-Forwarded-For`, etc.) so ONLY the guard's narrow credential exemptions apply.
+        match std::str::from_utf8(val_bytes) {
+            Ok(v_str) => forwarded_headers.push((name_str, v_str.to_string())),
+            Err(_) => {
+                forwarded_header_invalid_utf8 = true;
+                forwarded_headers.push((name_str, String::from_utf8_lossy(val_bytes).into_owned()));
             }
         }
     }
@@ -3804,16 +4299,120 @@ fn mask_direct_agy_request_head_for_leak_scan(
     Ok(DirectAgyHeadInspection {
         masked_head,
         public_request_line,
-        public_headers,
-        public_header_invalid_utf8,
+        forwarded_headers,
+        forwarded_header_invalid_utf8,
         content_encoding,
         tokeninfo_query_values,
     })
 }
 
+fn is_expected_tokeninfo_oauth_warning(
+    param_kind: TokeninfoQueryParamKind,
+    val_text: &str,
+    warning: &str,
+) -> bool {
+    match warning {
+        "secret:google_api_key" => {
+            if param_kind != TokeninfoQueryParamKind::AccessToken {
+                return false;
+            }
+            let decoded = percent_decode_raw_bytes(val_text.as_bytes());
+            let decoded_text = Zeroizing::new(String::from_utf8_lossy(&decoded).into_owned());
+            let has_ya29 = val_text.starts_with("ya29.") || decoded_text.starts_with("ya29.");
+            let has_disallowed_google_secret = val_text.contains("AIza")
+                || val_text.contains("GOCSPX-")
+                || decoded_text.contains("AIza")
+                || decoded_text.contains("GOCSPX-");
+            has_ya29 && !has_disallowed_google_secret
+        }
+        "secret:jwt" => matches!(
+            param_kind,
+            TokeninfoQueryParamKind::IdToken | TokeninfoQueryParamKind::AccessToken
+        ),
+        _ => false,
+    }
+}
+
+/// Parses the `Vec<String>` Debug list printed at the end of a `PiiGuard::audit_request_head`
+/// refusal error (`... warnings=[...]` / `... residual PII=[...]`). Returns `None` if the error
+/// format is unexpected so callers fail closed.
+fn parse_audit_request_head_error_warnings(err_msg: &str) -> Option<Vec<String>> {
+    let list_start = err_msg.find("=[")?;
+    let bracket_slice = &err_msg[list_start + 1..];
+    serde_json::from_str::<Vec<String>>(bracket_slice).ok()
+}
+
+/// Audits a `GET /oauth2/v1/tokeninfo` query parameter value using BOTH `audit_for_residual_pii`
+/// AND `PiiGuard::audit_request_head` BEFORE granting token-specific exemptions so bare,
+/// previously unknown (including percent-encoded, form-encoded, and SMTPUTF8) email addresses
+/// stuffed into `access_token=` or `id_token=` are always rejected (`[R15-SC-M1]`).
+fn audit_tokeninfo_query_value(
+    pii_guard: &PiiGuard,
+    param_kind: TokeninfoQueryParamKind,
+    raw_val: &[u8],
+) -> std::result::Result<(), Vec<String>> {
+    let val_text = Zeroizing::new(String::from_utf8_lossy(raw_val).into_owned());
+    let mut disallowed_warnings: Vec<String> = Vec::new();
+
+    for w in pii_guard.audit_for_residual_pii(&val_text) {
+        if !is_expected_tokeninfo_oauth_warning(param_kind, &val_text, &w)
+            && !disallowed_warnings.contains(&w)
+        {
+            disallowed_warnings.push(w);
+        }
+    }
+
+    let param_name = match param_kind {
+        TokeninfoQueryParamKind::AccessToken => "access_token",
+        TokeninfoQueryParamKind::IdToken => "id_token",
+    };
+    let probe_req_line = Zeroizing::new(format!(
+        "GET /oauth2/v1/tokeninfo?{param_name}={} HTTP/1.1",
+        val_text.as_str()
+    ));
+    let probe_headers = ZeroizingHeaders(vec![(
+        "X-Tokeninfo-Value".to_string(),
+        val_text.as_str().to_string(),
+    )]);
+    match pii_guard.audit_request_head(&probe_req_line, &probe_headers) {
+        Ok(warnings) => {
+            for w in warnings {
+                if !is_expected_tokeninfo_oauth_warning(param_kind, &val_text, &w)
+                    && !disallowed_warnings.contains(&w)
+                {
+                    disallowed_warnings.push(w);
+                }
+            }
+        }
+        Err(err) => {
+            let err_msg = format!("{err:#}");
+            match parse_audit_request_head_error_warnings(&err_msg) {
+                Some(warnings) => {
+                    for w in warnings {
+                        if !is_expected_tokeninfo_oauth_warning(param_kind, &val_text, &w)
+                            && !disallowed_warnings.contains(&w)
+                        {
+                            disallowed_warnings.push(w);
+                        }
+                    }
+                }
+                None => {
+                    disallowed_warnings.push("tokeninfo_head_audit_refused".to_string());
+                }
+            }
+        }
+    }
+
+    if disallowed_warnings.is_empty() {
+        Ok(())
+    } else {
+        Err(disallowed_warnings)
+    }
+}
+
 /// Builds a fail-closed [`DirectRequestValidator`] for [`AgyLoopbackProxy`] bound to the run's
 /// shared [`RunCredentialTracker`], `any_incomplete_response_audit` latch, and [`PiiGuard`]
-/// (`[R13-SC-H3 / R14-SC-H2 / R14-SC-M1]`).
+/// (`[R13-SC-H3 / R14-SC-H2 / R14-SC-M1 / R15-SC-H1 / R15-SC-H2 / R15-SC-M1]`).
 ///
 /// Runs AFTER PII scrubbing and hop-by-hop filtering and IMMEDIATELY BEFORE opening/writing to a
 /// direct upstream TLS connection (both direct control-plane RPCs and inspected OAuth GETs):
@@ -3821,18 +4420,19 @@ fn mask_direct_agy_request_head_for_leak_scan(
 ///    either is set, latches `any_incomplete_response_audit` and fails closed immediately.
 /// 2. Masks ONLY true secret request headers on `forwarded_head` (plus canonical
 ///    `access_token`/`id_token` query values on `GET /oauth2/v1/tokeninfo` to
-///    `Host: www.googleapis.com`), keeping public headers, low-entropy headers, request target,
-///    and all other query parameters unmasked.
-/// 3. Runs [`PiiGuard::audit_request_head`] on the final public request line and public headers
-///    (excluding masked secret auth headers) AND audits `tokeninfo` query values against forbidden
-///    literals / non-OAuth PII, recording any violation into `pii_errors` and blocking fail-closed.
+///    `Host: www.googleapis.com`) for historical secret-leak scanning while retaining ALL actual
+///    forwarded headers in `ZeroizingHeaders` for PII auditing.
+/// 3. Runs [`PiiGuard::audit_request_head`] on the final request line and ALL actual forwarded
+///    headers (applying ONLY `PiiGuard`'s narrow credential exemptions so identifying headers like
+///    `From`, `Referer`, and `Forwarded` are always audited) AND runs the full request-target
+///    mailbox/email + residual PII check on each raw/percent-decoded/form-decoded `tokeninfo`
+///    value BEFORE granting token-specific exemptions.
 /// 4. Decodes `forwarded_body` when `Content-Encoding` is present (fail-closed on unsupported or
 ///    corrupt encoding) and scans masked head + raw body + decoded body against ALL historical
 ///    typed credentials via [`scan_for_typed_secret_leaks`].
-/// 5. On `GET /oauth2/v1/tokeninfo`, scans each `access_token` query value against every
-///    credential EXCEPT `"oauth-access-token"` and `"authorization-bearer"`, and scans each
-///    `id_token` query value against every credential EXCEPT `"oauth-id-token"` and
-///    `"authorization-bearer"`.
+/// 5. On `GET /oauth2/v1/tokeninfo`, exempts ONLY credentials with genuine
+///    `CredentialProvenance::OAuthParam(AccessToken | IdToken)` or
+///    `CredentialProvenance::AuthorizationScheme(Bearer)` provenance — NEVER a `RawHeader(...)`.
 fn build_agy_proxy_direct_request_validator(
     run_credentials: Arc<StdMutex<RunCredentialTracker>>,
     any_incomplete_response_audit: Arc<AtomicBool>,
@@ -3865,8 +4465,9 @@ fn build_agy_proxy_direct_request_validator(
 
         let inspection = mask_direct_agy_request_head_for_leak_scan(forwarded_head)?;
 
-        // [R14-SC-M1] Audit final public request line (including query string) and public headers
-        // (excluding masked secret auth headers) with `PiiGuard::audit_request_head` BEFORE
+        // [R14-SC-M1 / R15-SC-H1 / R15-SC-M1] Audit final request line (including query string)
+        // and ALL actual forwarded headers with `PiiGuard::audit_request_head` (plus the full
+        // request-target mailbox/email check on every raw/decoded `tokeninfo` token value) BEFORE
         // forwarding ANY direct control-plane or inspected `www.googleapis.com` OAuth request.
         if pii_guard.mode() != PiiMode::Off {
             let record_direct_pii_err = |msg: &str| {
@@ -3877,45 +4478,25 @@ fn build_agy_proxy_direct_request_validator(
                     }
                 }
             };
-            if inspection.public_header_invalid_utf8 {
+            if inspection.forwarded_header_invalid_utf8 {
                 let msg =
-                    "direct AGY request blocked by PII guard: public header value is not valid UTF-8"
+                    "direct AGY request blocked by PII guard: forwarded header value is not valid UTF-8"
                         .to_string();
                 record_direct_pii_err(&msg);
                 bail!("{msg}");
             }
             if let Err(err) = pii_guard.audit_request_head(
                 &inspection.public_request_line,
-                &inspection.public_headers,
+                &inspection.forwarded_headers,
             ) {
                 let msg = format!("direct AGY request head blocked by PII guard: {err:#}");
                 record_direct_pii_err(&msg);
                 bail!("{msg}");
             }
             for (param_kind, raw_val) in &inspection.tokeninfo_query_values {
-                let val_text = Zeroizing::new(String::from_utf8_lossy(raw_val).into_owned());
-                let disallowed_warnings: Vec<String> = pii_guard
-                    .audit_for_residual_pii(&val_text)
-                    .into_iter()
-                    .filter(|w| {
-                        let expected_oauth_token = match w.as_str() {
-                            "secret:google_api_key" => {
-                                *param_kind == TokeninfoQueryParamKind::AccessToken
-                                    && val_text.contains("ya29.")
-                                    && !val_text.contains("AIza")
-                                    && !val_text.contains("GOCSPX-")
-                            }
-                            "secret:jwt" => matches!(
-                                param_kind,
-                                TokeninfoQueryParamKind::IdToken
-                                    | TokeninfoQueryParamKind::AccessToken
-                            ),
-                            _ => false,
-                        };
-                        !expected_oauth_token
-                    })
-                    .collect();
-                if !disallowed_warnings.is_empty() {
+                if let Err(disallowed_warnings) =
+                    audit_tokeninfo_query_value(&pii_guard, *param_kind, raw_val.as_slice())
+                {
                     let msg = format!(
                         "direct AGY OAuth tokeninfo query blocked by PII guard: warnings={disallowed_warnings:?}"
                     );
@@ -3951,20 +4532,18 @@ fn build_agy_proxy_direct_request_validator(
             );
         }
 
-        // [R14-SC-H2] On `GET /oauth2/v1/tokeninfo` to `www.googleapis.com`, exempt ONLY the exact
-        // credential types permitted in each parameter (`oauth-access-token` / `authorization-bearer`
-        // for `access_token`; `oauth-id-token` / `authorization-bearer` for `id_token`).
+        // [R14-SC-H2 / R15-SC-H2] On `GET /oauth2/v1/tokeninfo` to `www.googleapis.com`, exempt
+        // ONLY credentials with genuine `OAuthParam(AccessToken | IdToken)` or
+        // `AuthorizationScheme(Bearer)` provenance — NEVER a `RawHeader(...)` even if a caller
+        // named a custom header `OAuth-Access-Token` or `Authorization-Bearer`.
         for (param_kind, raw_val) in &inspection.tokeninfo_query_values {
-            let disallowed_slices: Vec<TypedSecretSlice<'_>> = all_slices
+            let disallowed_slices: Vec<TypedSecretSlice<'_>> = snap
+                .entries
                 .iter()
-                .copied()
-                .filter(|s| match param_kind {
-                    TokeninfoQueryParamKind::AccessToken => {
-                        !matches!(s.header_name, "oauth-access-token" | "authorization-bearer")
-                    }
-                    TokeninfoQueryParamKind::IdToken => {
-                        !matches!(s.header_name, "oauth-id-token" | "authorization-bearer")
-                    }
+                .filter(|(prov, _)| !prov.allows_tokeninfo_param(*param_kind))
+                .map(|(prov, val)| TypedSecretSlice {
+                    header_name: prov.as_typed_secret_header_name(),
+                    value: val.as_slice(),
                 })
                 .collect();
             if !disallowed_slices.is_empty() {
@@ -4257,6 +4836,7 @@ async fn read_local_http_head_into_with_deadlines<R: tokio::io::AsyncRead + Unpi
 /// - Any partial-head failure, malformed request, unsupported `Expect`, async cancellation mid-
 ///   chunked request, or credential capture / overflow failure permanently latches BOTH
 ///   `tracker.incomplete_capture` (or `overflowed`) AND `any_incomplete`.
+#[cfg(test)]
 async fn read_and_capture_local_http_request_with_expect<
     S: tokio::io::AsyncRead + AsyncWrite + Unpin,
 >(
@@ -4266,6 +4846,34 @@ async fn read_and_capture_local_http_request_with_expect<
     any_incomplete: &AtomicBool,
     idle_read_timeout: Option<Duration>,
     interim_write_timeout: Option<Duration>,
+) -> std::result::Result<Option<(Vec<u8>, Vec<u8>)>, HttpRequestReadError> {
+    let body_complete_timeout = idle_read_timeout.map(|_| LOCAL_RELAY_HTTP_BODY_COMPLETE_TIMEOUT);
+    read_and_capture_local_http_request_with_expect_and_body_timeout(
+        stream,
+        partial_head,
+        tracker,
+        any_incomplete,
+        idle_read_timeout,
+        interim_write_timeout,
+        body_complete_timeout,
+    )
+    .await
+}
+
+/// Like [`read_and_capture_local_http_request_with_expect`], additionally enforcing an absolute
+/// wall-clock deadline (`body_complete_timeout`) across the entire request body and chunked
+/// trailer phase alongside the renewable per-read `idle_read_timeout` so slow trickle bodies
+/// cannot hold local relay connection permits indefinitely (`[R15-SC-M5]`).
+async fn read_and_capture_local_http_request_with_expect_and_body_timeout<
+    S: tokio::io::AsyncRead + AsyncWrite + Unpin,
+>(
+    stream: &mut S,
+    partial_head: &mut Zeroizing<Vec<u8>>,
+    tracker: &StdMutex<RunCredentialTracker>,
+    any_incomplete: &AtomicBool,
+    idle_read_timeout: Option<Duration>,
+    interim_write_timeout: Option<Duration>,
+    body_complete_timeout: Option<Duration>,
 ) -> std::result::Result<Option<(Vec<u8>, Vec<u8>)>, HttpRequestReadError> {
     match read_local_http_head_into(stream, partial_head, idle_read_timeout).await {
         Ok(false) => return Ok(None),
@@ -4294,7 +4902,7 @@ async fn read_and_capture_local_http_request_with_expect<
         tracker,
         any_incomplete,
     };
-    let req_res = read_http_request_body_after_head_with_trailer_hook(
+    let body_fut = read_http_request_body_after_head_with_trailer_hook(
         stream,
         raw_head,
         idle_read_timeout,
@@ -4311,9 +4919,19 @@ async fn read_and_capture_local_http_request_with_expect<
             }
             Ok(())
         },
-    )
-    .await;
-    chunked_cancel_guard.active = false;
+    );
+    let req_res = match body_complete_timeout {
+        Some(limit) => match timeout(limit, body_fut).await {
+            Ok(res) => res,
+            Err(_) => Err(HttpRequestReadError::IdleTimeout),
+        },
+        None => body_fut.await,
+    };
+    // Keep `chunked_cancel_guard` active if a chunked body/trailer timed out so incomplete
+    // credential capture is always latched fail-closed when the deadline cuts off unread trailers.
+    if !matches!(req_res, Err(HttpRequestReadError::IdleTimeout)) {
+        chunked_cancel_guard.active = false;
+    }
     if let Err(ref err) = req_res
         && matches!(
             err,
@@ -5146,17 +5764,17 @@ fn latch_incomplete_credential_capture(ctx: &RelayServerContext) {
     );
 }
 
-/// Records typed turn credentials into `ctx.run_credentials` and returns `true` iff the bounded
-/// tracker is overflowed or incomplete (latching `ctx.any_incomplete_response_audit` fail-closed
-/// on overflow, incomplete capture, or mutex poison, `[R11-SC-H1 / R12-SC-H1]`).
-fn record_run_typed_credentials(
+/// Records raw HTTP request header credentials into `ctx.run_credentials` (NEVER upgrading raw
+/// header names into `OAuthParam` provenance) and returns `true` iff the bounded tracker is
+/// overflowed or incomplete (`[R11-SC-H1 / R12-SC-H1 / R15-SC-H2]`).
+fn record_run_request_header_credentials(
     ctx: &RelayServerContext,
     slices: &[TypedSecretSlice<'_>],
 ) -> bool {
     let incomplete = match ctx.run_credentials.lock() {
         Ok(mut g) => {
             if !slices.is_empty() {
-                g.record_typed_slices(slices);
+                g.record_request_header_typed_slices(slices);
             }
             g.is_incomplete()
         }
@@ -5170,6 +5788,64 @@ fn record_run_typed_credentials(
     if incomplete {
         ctx.any_incomplete_response_audit
             .store(true, Ordering::SeqCst);
+    }
+    incomplete
+}
+
+/// Records typed response/redirect credentials emitted by `http::push_response_secret_entries`
+/// into `ctx.run_credentials` and returns `true` iff the bounded tracker is overflowed or
+/// incomplete (`[R11-SC-H1 / R12-SC-H1 / R15-SC-H2]`).
+fn record_run_response_credentials(
+    ctx: &RelayServerContext,
+    slices: &[TypedSecretSlice<'_>],
+) -> bool {
+    let incomplete = match ctx.run_credentials.lock() {
+        Ok(mut g) => {
+            if !slices.is_empty() {
+                g.record_response_typed_slices(slices);
+            }
+            g.is_incomplete()
+        }
+        Err(mut poison) => {
+            let g = poison.get_mut();
+            g.overflowed = true;
+            g.incomplete_capture = true;
+            true
+        }
+    };
+    if incomplete {
+        ctx.any_incomplete_response_audit
+            .store(true, Ordering::SeqCst);
+    }
+    incomplete
+}
+
+/// Seeds `run_credentials` from `workspace.staged_credential_secrets()` BEFORE launching the child
+/// process so bare opaque refresh/access/id/API tokens staged into the workspace cannot escape via
+/// child stdout/stderr or outbound requests before ever appearing in network traffic
+/// (`[R15-SC-H3]`). Returns `true` iff the bounded tracker overflowed or was poisoned.
+fn seed_run_credentials_from_workspace(
+    run_credentials: &StdMutex<RunCredentialTracker>,
+    any_incomplete: &AtomicBool,
+    workspace: &CleanWorkspace,
+) -> bool {
+    let secrets = workspace.staged_credential_secrets();
+    let incomplete = match run_credentials.lock() {
+        Ok(mut g) => {
+            if !secrets.is_empty() {
+                g.record_staged_credentials(secrets);
+            }
+            g.is_incomplete()
+        }
+        Err(mut poison) => {
+            let g = poison.get_mut();
+            g.overflowed = true;
+            g.incomplete_capture = true;
+            true
+        }
+    };
+    if incomplete {
+        any_incomplete.store(true, Ordering::SeqCst);
     }
     incomplete
 }
@@ -5208,17 +5884,10 @@ fn capture_request_head_credentials_into(
 ) -> bool {
     match extract_typed_request_credentials_from_raw_head(raw_head) {
         Ok(creds) => {
-            let slices: Vec<TypedSecretSlice<'_>> = creds
-                .iter()
-                .map(|(h, v)| TypedSecretSlice {
-                    header_name: h.as_str(),
-                    value: v.as_slice(),
-                })
-                .collect();
             let incomplete = match tracker.lock() {
                 Ok(mut g) => {
-                    if !slices.is_empty() {
-                        g.record_typed_slices(&slices);
+                    if !creds.is_empty() {
+                        g.record_entries(&creds);
                     }
                     g.is_incomplete()
                 }
@@ -6527,7 +7196,7 @@ async fn handle_local_ws_socket(
             return;
         }
     };
-    record_run_typed_credentials(&ctx, &split.credential_typed_secret_slices());
+    record_run_request_header_credentials(&ctx, &split.credential_typed_secret_slices());
 
     // [R12-SC-H1 / R12-SC-H2 / R12-SC-H3] Pre-send own-secret check on the WS upgrade Record 0
     // masked head against BOTH current-turn secrets AND historical `RunCredentialSnapshot`,
@@ -6625,7 +7294,7 @@ async fn handle_local_ws_socket(
     };
 
     let mut ws_session = upgrade.session;
-    record_run_typed_credentials(&ctx, &ws_session.upgrade_response_typed_secret_slices());
+    record_run_response_credentials(&ctx, &ws_session.upgrade_response_typed_secret_slices());
     let ws_conn_id = ws_session.conn_id();
     let raw_101_head = upgrade.raw_101_head;
     let leftover_server_bytes = upgrade.leftover_server_bytes;
@@ -6884,7 +7553,10 @@ async fn handle_local_ws_socket(
 
                     match turn_res {
                         Ok(mut res) => {
-                            record_run_typed_credentials(&ctx, &res.typed_response_secret_slices());
+                            record_run_response_credentials(
+                                &ctx,
+                                &res.typed_response_secret_slices(),
+                            );
                             if let Some((
                                 upg_wire,
                                 upg_timings,
@@ -7952,13 +8624,14 @@ async fn handle_local_relay_socket(
                 let _ = local_sock.shutdown().await;
                 break;
             }
-            req_res = read_and_capture_local_http_request_with_expect(
+            req_res = read_and_capture_local_http_request_with_expect_and_body_timeout(
                 &mut local_sock,
                 &mut partial_head,
                 &ctx.run_credentials,
                 &ctx.any_incomplete_response_audit,
                 Some(LOCAL_RELAY_HTTP_IDLE_READ_TIMEOUT),
                 Some(LOCAL_RELAY_HTTP_INTERIM_WRITE_TIMEOUT),
+                Some(LOCAL_RELAY_HTTP_BODY_COMPLETE_TIMEOUT),
             ) => match req_res {
                 Ok(Some(req)) => req,
                 Ok(None) => break,
@@ -8081,7 +8754,7 @@ async fn handle_local_relay_socket(
                 break;
             }
         };
-        record_run_typed_credentials(&ctx, &split.credential_typed_secret_slices());
+        record_run_request_header_credentials(&ctx, &split.credential_typed_secret_slices());
 
         // [R11-SC-H1 / R12-SC-H1 / R12-SC-H2 / R12-SC-H3] Pre-send own-secret head + body scan:
         // refuse BEFORE sending to Verifier/upstream if Record 0 masked headers or the request
@@ -8177,7 +8850,7 @@ async fn handle_local_relay_socket(
 
         match turn_res {
             Ok(mut res) => {
-                record_run_typed_credentials(&ctx, &res.typed_response_secret_slices());
+                record_run_response_credentials(&ctx, &res.typed_response_secret_slices());
                 // Pin `active_turn_guard` to `turn_conn_id` and keep it held until BOTH PII/secret
                 // audits AND post-audit leaf publication complete so no sibling task or shutdown
                 // can publish an unaudited turn.
@@ -8721,7 +9394,7 @@ async fn cmd_relay(
         "relay",
     )?;
 
-    let summary_only = summary_only || signing.deferred_summary_signing;
+    let summary_only = resolve_effective_summary_only_mode(summary_only, &signing);
     let mut relay_cfg = RelayConfig::production(
         verifier,
         pinned_vk,
@@ -9605,21 +10278,23 @@ fn codex_auth_json_uses_chatgpt_oauth(auth_path: &Path) -> bool {
     codex_auth_json_bytes_uses_chatgpt_oauth(raw.as_slice())
 }
 
-/// Collects local PII hints for `noldor run`, deriving Codex `auth.json` hints strictly from
-/// [`CleanWorkspace::staged_codex_auth_json`] instead of reopening host `auth.json` (`[R14-SC-M2]`).
+/// Collects local PII hints for `noldor run`, deriving profile hints strictly from the workspace's
+/// typed [`CleanWorkspace::staged_auth_profile`] so API-key-only Codex runs and AGY runs never
+/// rediscover unrelated host auth files (`[R14-SC-M2 / R15-SC-M3 / R15-SC-L1]`).
 fn collect_run_pii_hints(
     source_profile: Option<&Path>,
     workspace: &CleanWorkspace,
 ) -> Vec<String> {
-    collect_local_pii_hints_with_staged_auth(source_profile, workspace.staged_codex_auth_json())
+    collect_local_pii_hints_for_staged_profile(source_profile, workspace.staged_auth_profile())
 }
 
 /// Stages the isolated Codex workspace FIRST (reading `auth.json` ONCE into
 /// `ws.staged_codex_auth_json()`), then derives BOTH the upstream endpoint (`chatgpt.com` vs
 /// `api.openai.com`) AND `relay_base_url` strictly from those exact staged bytes (`[R13-SC-M6]`).
-/// Updates the isolated `codex_home/config.toml` atomically when the resolved base URL differs
-/// from the initial default so a concurrent login or profile swap can NEVER cause an
-/// endpoint/credential mismatch.
+/// Updates the isolated `codex_home/config.toml` atomically through the retained workspace
+/// directory descriptor ([`CleanWorkspace::write_codex_config_toml`], `[R15-SC-L2]`) when the
+/// resolved base URL differs from the initial default so a concurrent login or workspace path
+/// swap can NEVER cause an endpoint/credential mismatch or redirect the write.
 fn prepare_codex_workspace_and_route(
     source_profile: Option<&Path>,
     relay_addr: SocketAddr,
@@ -9639,9 +10314,7 @@ fn prepare_codex_workspace_and_route(
     } else {
         ("api.openai.com".to_string(), default_base_url.clone(), Vec::new())
     };
-    if base_url != default_base_url
-        && let Some(codex_home) = ws.codex_home()
-    {
+    if base_url != default_base_url && ws.codex_home().is_some() {
         let escaped_url = serde_json::to_string(&base_url)
             .context("escape resolved relay_base_url for Codex config.toml")?;
         let config_toml = format!(
@@ -9658,7 +10331,7 @@ fn prepare_codex_workspace_and_route(
              [feedback]\n\
              enabled = false\n"
         );
-        write_private_file_atomic(&codex_home.join("config.toml"), config_toml.as_bytes())
+        ws.write_codex_config_toml(&config_toml)
             .context("update minimal Codex config.toml with resolved relay_base_url")?;
     }
     Ok((host, base_url, refuse, ws))
@@ -10550,6 +11223,37 @@ fn is_summary_eligible_primary_receipt(rcpt: &NoldorReceipt) -> bool {
     }
 }
 
+/// Resolves effective summary-only / zero-retention mode BEFORE constructing either the ephemeral
+/// in-process verifier or the local relay so `--deferred-summary-signing` alone always enables
+/// zero-retention on BOTH components (`[R15-SC-M4]`).
+fn resolve_effective_summary_only_mode(summary_only: bool, signing: &SigningOptions) -> bool {
+    summary_only || signing.deferred_summary_signing
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ephemeral_run_verifier_config(
+    nullifier_epoch: String,
+    enforce_unique_task_nullifier: bool,
+    allow_shared_google_consumer_project: bool,
+    nullifier_registry: Arc<TaskNullifierRegistry>,
+    require_commit_before_decrypt: bool,
+    model_policy: Option<ModelPolicy>,
+    summary_only: bool,
+    signing: &SigningOptions,
+    redact_summary_text: bool,
+) -> VerifierConfig {
+    let effective_summary_only = resolve_effective_summary_only_mode(summary_only, signing);
+    VerifierConfig::production(false)
+        .with_nullifier_epoch(nullifier_epoch)
+        .with_enforce_unique_task_nullifier(enforce_unique_task_nullifier)
+        .with_allow_shared_google_consumer_project(allow_shared_google_consumer_project)
+        .with_nullifier_registry(nullifier_registry)
+        .with_require_commit_before_decrypt(require_commit_before_decrypt)
+        .with_model_policy(model_policy)
+        .with_zero_retention(effective_summary_only)
+        .with_redact_summary_text(redact_summary_text)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_run(
     provider: RunProvider,
@@ -10627,6 +11331,10 @@ async fn cmd_run(
     // fail fast instead of clobbering turn filenames and verifying each other's receipts.
     let _out_dir_lock = acquire_out_dir_exclusive_lock(&out_dir)?;
 
+    // [R15-SC-M4] Fold `--deferred-summary-signing` into `summary_only` BEFORE constructing either
+    // the ephemeral in-process Verifier or RelayDaemon so BOTH components honor zero-retention!
+    let summary_only = resolve_effective_summary_only_mode(summary_only, &signing);
+
     // 1. Resolve Verifier (either external `--verifier` or ephemeral in-process Verifier on 127.0.0.1:0).
     let ephemeral_verifier = verifier.is_none();
     let verifier_stop = Arc::new(Notify::new());
@@ -10678,15 +11386,17 @@ async fn cmd_run(
             let stop_flag = verifier_stop.clone();
             let kp_clone = kp.clone();
             let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFIER_CONNS));
-            let verifier_config = VerifierConfig::production(false)
-                .with_nullifier_epoch(nullifier_epoch.clone())
-                .with_enforce_unique_task_nullifier(enforce_unique)
-                .with_allow_shared_google_consumer_project(allow_shared_google_consumer_project)
-                .with_nullifier_registry(nullifier_registry)
-                .with_require_commit_before_decrypt(require_commit_before_decrypt)
-                .with_model_policy(model_policy.clone())
-                .with_zero_retention(summary_only)
-                .with_redact_summary_text(redact_summary_text);
+            let verifier_config = build_ephemeral_run_verifier_config(
+                nullifier_epoch.clone(),
+                enforce_unique,
+                allow_shared_google_consumer_project,
+                nullifier_registry,
+                require_commit_before_decrypt,
+                model_policy.clone(),
+                summary_only,
+                &signing,
+                redact_summary_text,
+            );
 
             let task = tokio::spawn(async move {
                 loop {
@@ -10763,7 +11473,6 @@ async fn cmd_run(
     };
 
     // 3. Connect RelayDaemon (pinning Verifier key!) and spawn local HTTP/WS relay accept loop.
-    let summary_only = summary_only || signing.deferred_summary_signing;
     let mut relay_cfg = RelayConfig::production(
         verifier_addr,
         pinned_vk,
@@ -10837,6 +11546,16 @@ async fn cmd_run(
     let any_incomplete_response_audit = Arc::new(AtomicBool::new(false));
     let run_credentials: Arc<StdMutex<RunCredentialTracker>> =
         Arc::new(StdMutex::new(RunCredentialTracker::default()));
+    // [R15-SC-H3] Seed `run_credentials` from the exact credentials staged into `workspace`
+    // BEFORE starting relay/proxy/child so bare opaque refresh/access/id/API tokens cannot escape
+    // through child stdout/stderr or outbound requests before appearing in network traffic.
+    if seed_run_credentials_from_workspace(
+        &run_credentials,
+        &any_incomplete_response_audit,
+        &workspace,
+    ) {
+        bail!("staged workspace credentials overflowed bounded run credential tracker");
+    }
     let relay_shutdown_notify = Arc::new(Notify::new());
     let relay_shutdown_requested = Arc::new(AtomicBool::new(false));
     let mut protected_inputs = Vec::new();
@@ -20135,19 +20854,43 @@ mod tests {
             );
             let extracted = extract_typed_request_credentials_from_raw_head(typed_req.as_bytes())
                 .expect("extract typed query credentials");
-            let has_pair = |label: &str, val: &[u8]| {
+            let has_pair = |prov: CredentialProvenance, val: &[u8]| {
                 extracted
                     .iter()
-                    .any(|(k, v)| k == label && v.as_slice() == val)
+                    .any(|(p, v)| p == &prov && v.as_slice() == val)
             };
-            assert!(has_pair("oauth-access-token", access_tok.as_bytes()));
-            assert!(has_pair("oauth-id-token", id_tok.as_bytes()));
-            assert!(has_pair("oauth-refresh-token", refresh_tok.as_bytes()));
-            assert!(has_pair("oauth-api-key", api_key_tok.as_bytes()));
-            assert!(has_pair("oauth-client-secret", client_secret_tok.as_bytes()));
-            assert!(has_pair("oauth-code", code_tok.as_bytes()));
-            assert!(has_pair("oauth-code-verifier", verifier_tok.as_bytes()));
-            assert!(has_pair("oauth-generic-token", generic_tok.as_bytes()));
+            assert!(has_pair(
+                CredentialProvenance::OAuthParam(OAuthParamKind::AccessToken),
+                access_tok.as_bytes()
+            ));
+            assert!(has_pair(
+                CredentialProvenance::OAuthParam(OAuthParamKind::IdToken),
+                id_tok.as_bytes()
+            ));
+            assert!(has_pair(
+                CredentialProvenance::OAuthParam(OAuthParamKind::RefreshToken),
+                refresh_tok.as_bytes()
+            ));
+            assert!(has_pair(
+                CredentialProvenance::OAuthParam(OAuthParamKind::ApiKey),
+                api_key_tok.as_bytes()
+            ));
+            assert!(has_pair(
+                CredentialProvenance::OAuthParam(OAuthParamKind::ClientSecret),
+                client_secret_tok.as_bytes()
+            ));
+            assert!(has_pair(
+                CredentialProvenance::OAuthParam(OAuthParamKind::Code),
+                code_tok.as_bytes()
+            ));
+            assert!(has_pair(
+                CredentialProvenance::OAuthParam(OAuthParamKind::CodeVerifier),
+                verifier_tok.as_bytes()
+            ));
+            assert!(has_pair(
+                CredentialProvenance::OAuthParam(OAuthParamKind::GenericToken),
+                generic_tok.as_bytes()
+            ));
 
             // Non-UTF-8 percent-encoded query credential MUST preserve exact raw octets losslessly!
             let non_utf8_req = b"GET /cb?api_key=%FF%FEr14_nonutf8_key_8899 HTTP/1.1\r\nHost: example.test\r\n\r\n";
@@ -20157,9 +20900,10 @@ mod tests {
             let mut expected_raw = vec![0xffu8, 0xfe];
             expected_raw.extend_from_slice(b"r14_nonutf8_key_8899");
             assert!(
-                non_utf8_extracted
-                    .iter()
-                    .any(|(k, v)| k == "oauth-api-key" && v.as_slice() == expected_raw.as_slice()),
+                non_utf8_extracted.iter().any(|(p, v)| {
+                    *p == CredentialProvenance::OAuthParam(OAuthParamKind::ApiKey)
+                        && v.as_slice() == expected_raw.as_slice()
+                }),
                 "R14-HTTP-M6: non-UTF-8 query credential MUST preserve exact lossless bytes"
             );
 
@@ -20168,11 +20912,23 @@ mod tests {
             let basic_b64 = "dXNlcjpyMTRfYmFzaWNfc2VjcmV0X3Bhc3M="; // user:r14_basic_secret_pass
             let dpop_tok = concat!("eyJ0eXAiOiJkcG9wK2p3dCJ9.", "eyJqdGkiOiJyMTRfZHBvcCJ9.", "sig_r14_dpop_999");
             let other_tok = concat!("oth_", "r14_custom_scheme_secret_777");
-            for (hdr_val, expected_label) in [
-                (format!("Bearer {bearer_tok}"), "authorization-bearer"),
-                (format!("Basic {basic_b64}"), "authorization-basic"),
-                (format!("DPoP {dpop_tok}"), "authorization-dpop"),
-                (format!("Token {other_tok}"), "authorization-other"),
+            for (hdr_val, expected_prov) in [
+                (
+                    format!("Bearer {bearer_tok}"),
+                    CredentialProvenance::AuthorizationScheme(AuthorizationSchemeKind::Bearer),
+                ),
+                (
+                    format!("Basic {basic_b64}"),
+                    CredentialProvenance::AuthorizationScheme(AuthorizationSchemeKind::Basic),
+                ),
+                (
+                    format!("DPoP {dpop_tok}"),
+                    CredentialProvenance::AuthorizationScheme(AuthorizationSchemeKind::DPoP),
+                ),
+                (
+                    format!("Token {other_tok}"),
+                    CredentialProvenance::AuthorizationScheme(AuthorizationSchemeKind::Other),
+                ),
             ] {
                 let req = format!(
                     "GET /v1/check HTTP/1.1\r\nHost: api.example.test\r\nAuthorization: {hdr_val}\r\n\r\n"
@@ -20180,9 +20936,9 @@ mod tests {
                 let ex = extract_typed_request_credentials_from_raw_head(req.as_bytes()).unwrap();
                 assert!(
                     ex.iter()
-                        .any(|(k, v)| k == expected_label && v.as_slice() == hdr_val.as_bytes()),
-                    "R14-SC-H2: Authorization {hdr_val:?} MUST classify as {expected_label}, got {:?}",
-                    ex.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>()
+                        .any(|(p, v)| p == &expected_prov && v.as_slice() == hdr_val.as_bytes()),
+                    "R14-SC-H2: Authorization {hdr_val:?} MUST classify as {expected_prov:?}, got {:?}",
+                    ex.iter().map(|(p, _)| p).collect::<Vec<_>>()
                 );
             }
 
@@ -20562,6 +21318,843 @@ mod tests {
             );
             assert!(bad_incomplete.load(Ordering::Acquire));
             assert!(bad_tracker.lock().unwrap().is_incomplete_capture());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn round15_cli_security_fixes_regression() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "noldor-r15-cli-tests-{}-{unique}",
+            std::process::id()
+        ));
+        create_private_output_dir(&base).expect("create r15 base dir");
+
+        // 1. [R15-SC-H1] Identifying receipt-masked headers (`From`, `Referer`, `Forwarded`,
+        //    `X-Forwarded-For`, `X-Goog-User-Project`) MUST NOT bypass `PiiGuard::audit_request_head`
+        //    in `build_agy_proxy_direct_request_validator`, while live AGY `www.googleapis.com`
+        //    OAuth `userinfo`/`tokeninfo` requests STILL pass cleanly in Scrub & Block modes!
+        {
+            let live_oauth_tok = concat!("ya29.", "a0R15LiveAntigravityOAuthToken0123456789");
+            let live_id_tok = concat!(
+                "eyJhbGciOiJSUzI1NiJ9.",
+                "eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+                "sig_r15_live_id_token_9876"
+            );
+            for mode in [PiiMode::Scrub, PiiMode::Block] {
+                let tracker = Arc::new(StdMutex::new(RunCredentialTracker::default()));
+                let any_incomplete = Arc::new(AtomicBool::new(false));
+                let pii_errs = Arc::new(StdMutex::new(BoundedErrorLog::default()));
+                let pii_guard = Arc::new(
+                    PiiGuard::new(mode)
+                        .with_forbidden_literals(vec!["acme-r15-secret-codename".to_string()]),
+                );
+                let validator = build_agy_proxy_direct_request_validator(
+                    tracker.clone(),
+                    any_incomplete.clone(),
+                    pii_guard,
+                    Some(pii_errs.clone()),
+                );
+
+                // Live AGY OAuth compatibility preserved cleanly!
+                for legit in [
+                    format!(
+                        "GET /oauth2/v1/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\nAuthorization: Bearer {live_oauth_tok}\r\nUser-Agent: antigravity-cli/1.0\r\nAccept: application/json\r\n\r\n"
+                    ),
+                    format!(
+                        "GET /oauth2/v2/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\nAuthorization: Bearer {live_oauth_tok}\r\nUser-Agent: antigravity-cli/1.0\r\n\r\n"
+                    ),
+                    format!(
+                        "GET /oauth2/v3/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\nAuthorization: Bearer {live_oauth_tok}\r\nAccept: application/json\r\n\r\n"
+                    ),
+                    format!(
+                        "GET /oauth2/v1/tokeninfo?access_token={live_oauth_tok} HTTP/1.1\r\nHost: www.googleapis.com\r\nUser-Agent: antigravity-cli/1.0\r\n\r\n"
+                    ),
+                    format!(
+                        "GET /oauth2/v1/tokeninfo?id_token={live_id_tok} HTTP/1.1\r\nHost: www.googleapis.com\r\nUser-Agent: antigravity-cli/1.0\r\n\r\n"
+                    ),
+                ] {
+                    validator(legit.as_bytes(), &[]).unwrap_or_else(|e| {
+                        panic!("R15-SC-H1: legit live AGY OAuth GET must pass in {mode:?}: {e:#}")
+                    });
+                }
+                assert!(pii_errs.lock().unwrap().is_empty());
+
+                // Receipt-masked identifying headers containing emails or forbidden literals MUST be blocked!
+                let blocked_cases = [
+                    (
+                        "From email",
+                        format!(
+                            "GET /oauth2/v2/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\nAuthorization: Bearer {live_oauth_tok}\r\nFrom: unknown-user@corp.example\r\n\r\n"
+                        ),
+                    ),
+                    (
+                        "From forbidden literal",
+                        format!(
+                            "GET /oauth2/v2/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\nAuthorization: Bearer {live_oauth_tok}\r\nFrom: acme-r15-secret-codename\r\n\r\n"
+                        ),
+                    ),
+                    (
+                        "Referer forbidden literal",
+                        format!(
+                            "GET /oauth2/v2/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\nAuthorization: Bearer {live_oauth_tok}\r\nReferer: https://internal.example/acme-r15-secret-codename\r\n\r\n"
+                        ),
+                    ),
+                    (
+                        "Referer email",
+                        format!(
+                            "GET /oauth2/v2/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\nAuthorization: Bearer {live_oauth_tok}\r\nReferer: https://internal.example/u/alice@corp.example\r\n\r\n"
+                        ),
+                    ),
+                    (
+                        "Forwarded forbidden literal",
+                        format!(
+                            "GET /oauth2/v3/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\nAuthorization: Bearer {live_oauth_tok}\r\nForwarded: for=192.0.2.1;by=acme-r15-secret-codename\r\n\r\n"
+                        ),
+                    ),
+                    (
+                        "X-Forwarded-For forbidden literal",
+                        format!(
+                            "GET /oauth2/v3/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\nAuthorization: Bearer {live_oauth_tok}\r\nX-Forwarded-For: acme-r15-secret-codename\r\n\r\n"
+                        ),
+                    ),
+                    (
+                        "X-Goog-User-Project forbidden literal",
+                        format!(
+                            "GET /oauth2/v1/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\nAuthorization: Bearer {live_oauth_tok}\r\nX-Goog-User-Project: acme-r15-secret-codename\r\n\r\n"
+                        ),
+                    ),
+                ];
+                for (desc, req) in &blocked_cases {
+                    assert!(
+                        validator(req.as_bytes(), &[]).is_err(),
+                        "R15-SC-H1: {desc} MUST be rejected in {mode:?} mode"
+                    );
+                }
+                // Non-UTF-8 bytes in a receipt-masked identifying header MUST also fail closed!
+                let mut non_utf8_referer = format!(
+                    "GET /oauth2/v2/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\nAuthorization: Bearer {live_oauth_tok}\r\nReferer: "
+                )
+                .into_bytes();
+                non_utf8_referer.extend_from_slice(&[0xff, 0xfe, b'x']);
+                non_utf8_referer.extend_from_slice(b"\r\n\r\n");
+                assert!(
+                    validator(&non_utf8_referer, &[]).is_err(),
+                    "R15-SC-H1: non-UTF-8 Referer MUST be rejected in {mode:?} mode"
+                );
+                assert_eq!(pii_errs.lock().unwrap().total, blocked_cases.len() + 1);
+            }
+        }
+
+        // 2. [R15-SC-H2] Raw caller/peer header names MUST NEVER acquire trusted `OAuthParam`
+        //    or `AuthorizationScheme` provenance, and custom headers named `OAuth-Access-Token`
+        //    / `OAuth-Id-Token` / `Authorization-Bearer` MUST NEVER receive `tokeninfo` exemptions!
+        {
+            let spoofed_access = "spoofA_hdr_access_tok_1111_qrst";
+            let spoofed_id = "spoofB_hdr_id_tok_2222_uvwx";
+            let spoofed_bearer = "spoofC_hdr_bearer_tok_3333_yzab";
+            let resp_custom_hdr = "respD_custom_oauth_hdr_4444_cdef";
+            let redir_access = concat!("ya29.", "redirE_access_5555_ghijklmno");
+            let redir_refresh = "redirF_refresh_6666_pqrstuvwx";
+            let real_bearer = concat!("ya29.", "realG_bearer_7777_yzabcdefg");
+
+            let spoof_req = format!(
+                "POST /v1internal:countTokens HTTP/1.1\r\n\
+                 Host: cloudcode-pa.googleapis.com\r\n\
+                 OAuth-Access-Token: {spoofed_access}\r\n\
+                 OAuth-Id-Token: {spoofed_id}\r\n\
+                 Authorization-Bearer: {spoofed_bearer}\r\n\
+                 Authorization: Bearer {real_bearer}\r\n\
+                 Content-Length: 2\r\n\r\n"
+            );
+            let req_creds = extract_typed_request_credentials_from_raw_head(spoof_req.as_bytes())
+                .expect("extract spoofed header req creds");
+            assert!(req_creds.iter().any(|(p, v)| {
+                *p == CredentialProvenance::RawHeader("oauth-access-token".to_string())
+                    && v.as_slice() == spoofed_access.as_bytes()
+            }));
+            assert!(req_creds.iter().any(|(p, v)| {
+                *p == CredentialProvenance::RawHeader("oauth-id-token".to_string())
+                    && v.as_slice() == spoofed_id.as_bytes()
+            }));
+            assert!(req_creds.iter().any(|(p, v)| {
+                *p == CredentialProvenance::RawHeader("authorization-bearer".to_string())
+                    && v.as_slice() == spoofed_bearer.as_bytes()
+            }));
+            assert!(req_creds.iter().any(|(p, v)| {
+                *p == CredentialProvenance::AuthorizationScheme(AuthorizationSchemeKind::Bearer)
+                    && v.as_slice() == format!("Bearer {real_bearer}").as_bytes()
+            }));
+
+            let resp_head = format!(
+                "HTTP/1.1 302 Found\r\n\
+                 OAuth-Access-Token: {resp_custom_hdr}\r\n\
+                 Location: https://cb.example/done#access_token={redir_access}&refresh_token={redir_refresh}\r\n\
+                 Content-Length: 0\r\n\r\n"
+            );
+            let resp_creds = extract_typed_response_credentials_from_raw_head(resp_head.as_bytes())
+                .expect("extract resp creds");
+            assert!(resp_creds.iter().any(|(p, v)| {
+                *p == CredentialProvenance::RawHeader("oauth-access-token".to_string())
+                    && v.as_slice() == resp_custom_hdr.as_bytes()
+            }));
+            assert!(resp_creds.iter().any(|(p, v)| {
+                *p == CredentialProvenance::OAuthParam(OAuthParamKind::AccessToken)
+                    && v.as_slice() == redir_access.as_bytes()
+            }));
+            assert!(resp_creds.iter().any(|(p, v)| {
+                *p == CredentialProvenance::OAuthParam(OAuthParamKind::RefreshToken)
+                    && v.as_slice() == redir_refresh.as_bytes()
+            }));
+
+            // Verify `record_request_header_typed_slices` NEVER upgrades raw header names while
+            // `record_response_typed_slices` maps trusted redirect `param_kind` to `OAuthParam`.
+            let mut split_tracker = RunCredentialTracker::default();
+            split_tracker.record_request_header_typed_slices(&[TypedSecretSlice {
+                header_name: "oauth-access-token",
+                value: b"noldor_test_split_raw_hdr_8888",
+            }]);
+            assert_eq!(
+                split_tracker.entries[0].0,
+                CredentialProvenance::RawHeader("oauth-access-token".to_string())
+            );
+            split_tracker.record_response_typed_slices(&[TypedSecretSlice {
+                header_name: "oauth-access-token",
+                value: b"noldor_test_resp_redirect_9999",
+            }]);
+            assert_eq!(
+                split_tracker.entries[1].0,
+                CredentialProvenance::OAuthParam(OAuthParamKind::AccessToken)
+            );
+
+            // End-to-end validator check on `GET /oauth2/v1/tokeninfo`!
+            let tracker = Arc::new(StdMutex::new(RunCredentialTracker::default()));
+            let any_incomplete = Arc::new(AtomicBool::new(false));
+            let recorder =
+                build_agy_proxy_credential_recorder(tracker.clone(), any_incomplete.clone());
+            let validator = build_agy_proxy_direct_request_validator(
+                tracker.clone(),
+                any_incomplete.clone(),
+                Arc::new(PiiGuard::new(PiiMode::Off)),
+                None,
+            );
+            recorder(spoof_req.as_bytes(), false).expect("record spoof req");
+            recorder(resp_head.as_bytes(), true).expect("record resp head");
+
+            for (desc, query) in [
+                ("spoofed OAuth-Access-Token req header", format!("access_token={spoofed_access}")),
+                ("spoofed Authorization-Bearer req header", format!("access_token={spoofed_bearer}")),
+                ("spoofed OAuth-Id-Token req header", format!("id_token={spoofed_id}")),
+                ("spoofed OAuth-Access-Token resp header", format!("access_token={resp_custom_hdr}")),
+                ("redirect refresh_token in access_token", format!("access_token={redir_refresh}")),
+            ] {
+                let req = format!(
+                    "GET /oauth2/v1/tokeninfo?{query} HTTP/1.1\r\nHost: www.googleapis.com\r\n\r\n"
+                );
+                // Even if recorder sees the tokeninfo request first, the prior RawHeader / RefreshToken
+                // provenance remains in `RunCredentialTracker` and MUST block the exemption!
+                recorder(req.as_bytes(), false).expect("record tokeninfo attempt");
+                assert!(
+                    validator(req.as_bytes(), &[]).is_err(),
+                    "R15-SC-H2: tokeninfo MUST reject {desc}"
+                );
+            }
+            for legit_tok in [redir_access, real_bearer] {
+                let req = format!(
+                    "GET /oauth2/v1/tokeninfo?access_token={legit_tok} HTTP/1.1\r\nHost: www.googleapis.com\r\n\r\n"
+                );
+                recorder(req.as_bytes(), false).expect("record legit tokeninfo");
+                validator(req.as_bytes(), &[]).unwrap_or_else(|e| {
+                    panic!("R15-SC-H2: genuine OAuth/Bearer token MUST pass tokeninfo: {e:#}")
+                });
+            }
+        }
+
+        // 3. [R15-SC-H3] Staged refresh/access/id tokens seeded into `RunCredentialTracker` BEFORE
+        //    child launch MUST block bare opaque refresh tokens printed to child stdout/stderr AND
+        //    exfiltrated via `tokeninfo`, while allowing legitimate staged access/id tokens on `tokeninfo`!
+        {
+            let codex_src = base.join("r15_staged_seed_codex");
+            create_private_output_dir(&codex_src).expect("create codex_src");
+            let staged_access = concat!("ya29.", "stagedA_access_123456_qrstuvwx");
+            let staged_id = concat!(
+                "eyJhbGciOiJSUzI1NiJ9.",
+                "eyJzdWIiOiJyMTVfc3RhZ2VkX2lkIn0.",
+                "sigB_r15_staged_id_123456"
+            );
+            let staged_refresh = "stagedC_opaque_refresh_987654321_yzab";
+            let auth_json = format!(
+                r#"{{"auth_mode":"chatgpt","tokens":{{"access_token":"{staged_access}","id_token":"{staged_id}","refresh_token":"{staged_refresh}"}}}}"#
+            );
+            write_private_file_atomic(&codex_src.join("auth.json"), auth_json.as_bytes())
+                .expect("write staged codex auth.json");
+
+            let relay_addr: SocketAddr = "127.0.0.1:41950".parse().unwrap();
+            let (_host, _base_url, _refuse, ws) =
+                prepare_codex_workspace_and_route(Some(&codex_src), relay_addr)
+                    .expect("prepare codex workspace");
+            assert!(
+                ws.staged_credential_secrets().len() >= 3,
+                "staged workspace must expose staged access/id/refresh tokens"
+            );
+
+            let tracker = Arc::new(StdMutex::new(RunCredentialTracker::default()));
+            let any_incomplete = Arc::new(AtomicBool::new(false));
+            assert!(
+                !seed_run_credentials_from_workspace(&tracker, &any_incomplete, &ws),
+                "seeding normal staged credentials must not overflow"
+            );
+            assert!(!any_incomplete.load(Ordering::Acquire));
+
+            // Child prints bare opaque staged refresh token to stdout BEFORE any network traffic
+            // (even in PiiMode::Off!): MUST be caught and zeroized!
+            let guard_off = PiiGuard::new(PiiMode::Off);
+            let locked = tracker.lock().unwrap();
+            let mut stdout_leak = format!("oops printed {staged_refresh}\n").into_bytes();
+            let mut stderr_clean = Vec::new();
+            let audited_out = audit_child_streams_after_run_with_capture_status(
+                &guard_off,
+                &locked,
+                &mut stdout_leak,
+                &mut stderr_clean,
+                ChildStreamCaptureStatus::complete(),
+                ChildStreamCaptureStatus::complete(),
+                false,
+                false,
+                false,
+            );
+            assert!(
+                audited_out.cli_output.is_none() && audited_out.child_secret_leak_error.is_some(),
+                "R15-SC-H3: bare staged refresh token in child stdout MUST be blocked even in PiiMode::Off"
+            );
+            assert!(stdout_leak.is_empty());
+
+            // Child prints bare opaque staged refresh token to stderr: MUST be caught and zeroized!
+            let mut stdout_clean = b"clean answer\n".to_vec();
+            let mut stderr_leak = format!("debug: {staged_refresh}\n").into_bytes();
+            let audited_err = audit_child_streams_after_run_with_capture_status(
+                &guard_off,
+                &locked,
+                &mut stdout_clean,
+                &mut stderr_leak,
+                ChildStreamCaptureStatus::complete(),
+                ChildStreamCaptureStatus::complete(),
+                false,
+                false,
+                false,
+            );
+            assert!(
+                audited_err.cli_output.is_none()
+                    && audited_err.filtered_stderr.is_none()
+                    && audited_err.child_secret_leak_error.is_some(),
+                "R15-SC-H3: bare staged refresh token in child stderr MUST suppress both streams"
+            );
+
+            // Clean child output passes!
+            let mut ok_stdout = b"all clear\n".to_vec();
+            let mut ok_stderr = Vec::new();
+            let audited_ok = audit_child_streams_after_run_with_capture_status(
+                &guard_off,
+                &locked,
+                &mut ok_stdout,
+                &mut ok_stderr,
+                ChildStreamCaptureStatus::complete(),
+                ChildStreamCaptureStatus::complete(),
+                false,
+                false,
+                false,
+            );
+            assert_eq!(audited_ok.cli_output.as_deref(), Some("all clear\n"));
+            drop(locked);
+
+            // Tokeninfo checks against seeded staged credentials:
+            let validator = build_agy_proxy_direct_request_validator(
+                tracker.clone(),
+                any_incomplete.clone(),
+                Arc::new(PiiGuard::new(PiiMode::Scrub)),
+                None,
+            );
+            let ok_access_req = format!(
+                "GET /oauth2/v1/tokeninfo?access_token={staged_access} HTTP/1.1\r\nHost: www.googleapis.com\r\n\r\n"
+            );
+            validator(ok_access_req.as_bytes(), &[])
+                .expect("staged access_token must pass tokeninfo access_token check");
+            let ok_id_req = format!(
+                "GET /oauth2/v1/tokeninfo?id_token={staged_id} HTTP/1.1\r\nHost: www.googleapis.com\r\n\r\n"
+            );
+            validator(ok_id_req.as_bytes(), &[])
+                .expect("staged id_token must pass tokeninfo id_token check");
+
+            for bad_query in [
+                format!("access_token={staged_refresh}"),
+                format!("id_token={staged_refresh}"),
+                format!("access_token={staged_id}"),
+                format!("id_token={staged_access}"),
+            ] {
+                let req = format!(
+                    "GET /oauth2/v1/tokeninfo?{bad_query} HTTP/1.1\r\nHost: www.googleapis.com\r\n\r\n"
+                );
+                assert!(
+                    validator(req.as_bytes(), &[]).is_err(),
+                    "R15-SC-H3: tokeninfo MUST reject {bad_query}"
+                );
+            }
+        }
+
+        // 4. [R15-SC-M1] `tokeninfo` query values MUST run the request-target mailbox/email check
+        //    on raw, percent-decoded, AND form-decoded values BEFORE granting token exemptions!
+        {
+            let live_oauth_tok = concat!("ya29.", "a0R15TokeninfoLegitAccess0123456789");
+            let live_id_tok = concat!(
+                "eyJhbGciOiJSUzI1NiJ9.",
+                "eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+                "sig_r15_tokeninfo_legit_id"
+            );
+            for mode in [PiiMode::Scrub, PiiMode::Block] {
+                let tracker = Arc::new(StdMutex::new(RunCredentialTracker::default()));
+                let any_incomplete = Arc::new(AtomicBool::new(false));
+                let pii_errs = Arc::new(StdMutex::new(BoundedErrorLog::default()));
+                // Deliberately empty `forbidden_literals` so the email is completely unknown!
+                let pii_guard = Arc::new(PiiGuard::new(mode));
+                let validator = build_agy_proxy_direct_request_validator(
+                    tracker,
+                    any_incomplete,
+                    pii_guard,
+                    Some(pii_errs.clone()),
+                );
+
+                // Legitimate tokens (including `%2E`-encoded `ya29.`) pass cleanly!
+                for legit in [
+                    format!(
+                        "GET /oauth2/v1/tokeninfo?access_token={live_oauth_tok} HTTP/1.1\r\nHost: www.googleapis.com\r\n\r\n"
+                    ),
+                    "GET /oauth2/v1/tokeninfo?access_token=ya29%2Ea0R15TokeninfoEncodedDot012345 HTTP/1.1\r\nHost: www.googleapis.com\r\n\r\n"
+                        .to_string(),
+                    format!(
+                        "GET /oauth2/v1/tokeninfo?id_token={live_id_tok} HTTP/1.1\r\nHost: www.googleapis.com\r\n\r\n"
+                    ),
+                ] {
+                    validator(legit.as_bytes(), &[]).unwrap_or_else(|e| {
+                        panic!("R15-SC-M1: legit tokeninfo must pass in {mode:?}: {e:#}")
+                    });
+                }
+                assert!(pii_errs.lock().unwrap().is_empty());
+
+                // Previously unknown emails (bare, percent-encoded, form-encoded, SMTPUTF8, and
+                // concatenated onto a `ya29.` prefix) MUST ALL be rejected!
+                let bad_email_queries = [
+                    "access_token=stranger@unknown-domain.example",
+                    "id_token=stranger@unknown-domain.example",
+                    "access_token=stranger%40unknown-domain.example",
+                    "id_token=stranger%40unknown-domain.example",
+                    "access_token=prefix+stranger%40unknown-domain.example",
+                    "access_token=alice%EF%BC%87bob%40unknown-domain.example",
+                    "access_token=ya29.a0PrefixToken123456_stranger@unknown-domain.example",
+                ];
+                for q in bad_email_queries {
+                    let req = format!(
+                        "GET /oauth2/v1/tokeninfo?{q} HTTP/1.1\r\nHost: www.googleapis.com\r\n\r\n"
+                    );
+                    assert!(
+                        validator(req.as_bytes(), &[]).is_err(),
+                        "R15-SC-M1: tokeninfo email smuggling ({q}) MUST be rejected in {mode:?}"
+                    );
+                }
+                assert_eq!(pii_errs.lock().unwrap().total, bad_email_queries.len());
+            }
+        }
+
+        // 5. [R15-SC-M2] `--deferred-summary-signing` alone MUST fold into `summary_only` BEFORE
+        //    constructing the ephemeral in-process Verifier so `zero_retention == true`!
+        {
+            let deferred_only = SigningOptions {
+                deferred_summary_signing: true,
+                signed_per_turn: false,
+            };
+            let plain_default = SigningOptions::default();
+            assert!(resolve_effective_summary_only_mode(false, &deferred_only));
+            assert!(!resolve_effective_summary_only_mode(false, &plain_default));
+            assert!(resolve_effective_summary_only_mode(true, &plain_default));
+
+            let cfg_deferred = build_ephemeral_run_verifier_config(
+                "default-epoch-v1".to_string(),
+                false,
+                false,
+                Arc::new(TaskNullifierRegistry::new_in_memory()),
+                false,
+                None,
+                false,
+                &deferred_only,
+                false,
+            );
+            assert!(
+                cfg_deferred.zero_retention,
+                "R15-SC-M2: --deferred-summary-signing alone MUST set zero_retention=true on ephemeral verifier"
+            );
+
+            let cfg_default = build_ephemeral_run_verifier_config(
+                "default-epoch-v1".to_string(),
+                false,
+                false,
+                Arc::new(TaskNullifierRegistry::new_in_memory()),
+                false,
+                None,
+                false,
+                &plain_default,
+                false,
+            );
+            assert!(!cfg_default.zero_retention);
+        }
+
+        // 6. [R15-SC-M3] `create_private_output_dir` MUST walk/pin trusted ancestors, refuse
+        //    replaceable `0o777` intermediate directories without chmodding unintended targets,
+        //    and safely tighten an existing owner-owned `0o755` dir to `0o700`!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            // (a) Existing euid-owned 0o755 directory under trusted ancestors gets tightened to 0o700.
+            let existing_755 = base.join("existing_755_out");
+            std::fs::create_dir(&existing_755).expect("create 755 dir");
+            std::fs::set_permissions(&existing_755, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+            create_private_output_dir(&existing_755)
+                .expect("trusted existing 0o755 dir must succeed");
+            let mode_after = std::fs::metadata(&existing_755).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode_after, 0o700,
+                "existing trusted dir must be tightened to 0o700"
+            );
+
+            // (b) Replaceable 0o777 (non-sticky!) intermediate dir MUST fail BEFORE touching or
+            //     chmodding a child directory or symlink target!
+            let replaceable = base.join("replaceable_777_parent");
+            std::fs::create_dir(&replaceable).expect("create replaceable parent");
+            let victim = replaceable.join("victim_dir");
+            std::fs::create_dir(&victim).expect("create victim dir");
+            std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod victim 755");
+
+            let external_target = base.join("external_victim_target");
+            std::fs::create_dir(&external_target).expect("create external target");
+            std::fs::set_permissions(&external_target, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod external target 755");
+            let bad_link = replaceable.join("link_to_target");
+            std::os::unix::fs::symlink(&external_target, &bad_link).expect("create symlink");
+
+            // Make parent world-writable WITHOUT sticky bit (`0o777`)!
+            std::fs::set_permissions(&replaceable, std::fs::Permissions::from_mode(0o777))
+                .expect("chmod replaceable 777");
+
+            assert!(
+                create_private_output_dir(&victim).is_err(),
+                "R15-SC-M3: replaceable 0o777 ancestor MUST be refused"
+            );
+            let victim_mode = std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                victim_mode, 0o755,
+                "R15-SC-M3: victim dir under replaceable ancestor MUST NOT be chmodded"
+            );
+
+            assert!(
+                create_private_output_dir(&bad_link.join("nested")).is_err(),
+                "R15-SC-M3: symlink inside replaceable 0o777 ancestor MUST be refused"
+            );
+            assert!(
+                !external_target.join("nested").exists(),
+                "R15-SC-M3: nested dir MUST NOT be created through replaceable ancestor symlink"
+            );
+            let ext_mode = std::fs::metadata(&external_target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(ext_mode, 0o755);
+
+            // Root `/` MUST be refused.
+            assert!(create_private_output_dir(Path::new("/")).is_err());
+
+            // Restore safe mode before cleanup.
+            let _ = std::fs::set_permissions(&replaceable, std::fs::Permissions::from_mode(0o700));
+        }
+
+        // 7. [R15-SC-M4] `sanitize_local_http_request` MUST strip stale integrity headers
+        //    (`Content-Digest`, `Repr-Digest`, `Digest`, `Content-MD5`) on ANY body byte change
+        //    (including EQUAL-LENGTH replacements!), while preserving them when body is unchanged!
+        {
+            let guard = PiiGuard::new(PiiMode::Scrub);
+
+            // (a) Equal-length body scrubbing: real 64-hex device_id + 36-char account/session UUIDs
+            //     replaced by same-length ephemeral identifiers so `new_body.len() == body.len()`!
+            let orig_dev = "a".repeat(guard.ephemeral_device_id().len());
+            let orig_uuid = "11111111-2222-3333-4444-555555555555";
+            assert_ne!(orig_dev, guard.ephemeral_device_id());
+            assert_ne!(orig_uuid, guard.ephemeral_account_uuid());
+            assert_eq!(orig_uuid.len(), guard.ephemeral_account_uuid().len());
+            assert_eq!(orig_uuid.len(), guard.ephemeral_session_id().len());
+            let eq_body = format!(
+                r#"{{"metadata":{{"user_id":"user_{orig_dev}_account_{orig_uuid}_session_{orig_uuid}"}}}}"#
+            );
+            let mut eq_head = format!(
+                "POST /v1/messages HTTP/1.1\r\n\
+                 Host: api.anthropic.com\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Content-Digest: sha-256=:AAAA:\r\n\
+                 Repr-Digest: sha-256=:BBBB:\r\n\
+                 Digest: SHA-256=CCCC\r\n\
+                 content-md5: DDDD==\r\n\r\n",
+                eq_body.len()
+            )
+            .into_bytes();
+            let (scrubbed_eq_body, _report) =
+                sanitize_local_http_request(&mut eq_head, eq_body.as_bytes().to_vec(), &guard)
+                    .expect("equal-length scrub must succeed");
+            assert_eq!(
+                scrubbed_eq_body.len(),
+                eq_body.len(),
+                "test must exercise equal-length body replacement"
+            );
+            assert_ne!(scrubbed_eq_body.as_slice(), eq_body.as_bytes());
+            let eq_head_str = String::from_utf8(eq_head).unwrap().to_ascii_lowercase();
+            assert!(!eq_head_str.contains("content-digest:"));
+            assert!(!eq_head_str.contains("repr-digest:"));
+            assert!(!eq_head_str.contains("\ndigest:"));
+            assert!(!eq_head_str.contains("content-md5:"));
+
+            // (b) Length-changing body scrubbing also strips all 4 integrity headers & updates Content-Length.
+            let diff_body = r#"{"msg":"path is /Users/alice_r15_long_username/project"}"#;
+            let mut diff_head = format!(
+                "POST /v1/messages HTTP/1.1\r\n\
+                 Host: api.anthropic.com\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Content-Digest: sha-256=:1111:\r\n\
+                 Repr-Digest: sha-256=:2222:\r\n\
+                 Digest: SHA-256=3333\r\n\
+                 Content-MD5: 4444==\r\n\r\n",
+                diff_body.len()
+            )
+            .into_bytes();
+            let (scrubbed_diff_body, _) =
+                sanitize_local_http_request(&mut diff_head, diff_body.as_bytes().to_vec(), &guard)
+                    .expect("diff-length scrub must succeed");
+            assert_ne!(scrubbed_diff_body.len(), diff_body.len());
+            let diff_head_str = String::from_utf8(diff_head).unwrap().to_ascii_lowercase();
+            assert!(!diff_head_str.contains("content-digest:"));
+            assert!(!diff_head_str.contains("repr-digest:"));
+            assert!(!diff_head_str.contains("\ndigest:"));
+            assert!(!diff_head_str.contains("content-md5:"));
+            assert!(
+                diff_head_str.contains(&format!("content-length: {}", scrubbed_diff_body.len()))
+            );
+
+            // (c) Unmodified body preserves integrity headers untouched!
+            let clean_body = br#"{"msg":"hello world"}"#.to_vec();
+            let mut clean_head = format!(
+                "POST /v1/messages HTTP/1.1\r\n\
+                 Host: api.anthropic.com\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Content-Digest: sha-256=:KEEP:\r\n\
+                 Content-MD5: KEEP==\r\n\r\n",
+                clean_body.len()
+            )
+            .into_bytes();
+            let (out_clean, _) =
+                sanitize_local_http_request(&mut clean_head, clean_body.clone(), &guard)
+                    .expect("clean request must succeed");
+            assert_eq!(out_clean, clean_body);
+            let clean_head_str = String::from_utf8(clean_head).unwrap();
+            assert!(clean_head_str.contains("Content-Digest: sha-256=:KEEP:"));
+            assert!(clean_head_str.contains("Content-MD5: KEEP=="));
+        }
+
+        // 8. [R15-SC-M5] Slow trickle request bodies (Content-Length AND Chunked) MUST hit the
+        //    absolute body-completion deadline even while making continuous progress faster than
+        //    the per-read idle timeout!
+        {
+            // (a) Content-Length slow trickle: idle=500ms, total_body=120ms, 1 byte every 20ms!
+            let tracker = StdMutex::new(RunCredentialTracker::default());
+            let any_incomplete = AtomicBool::new(false);
+            let trickle_tok = "noldor_test_trickle_body_bearer_12345";
+            let (mut client_w, mut server_s) = tokio::io::duplex(4096);
+            let writer_task = tokio::spawn(async move {
+                let head = format!(
+                    "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: Bearer {trickle_tok}\r\nContent-Length: 100\r\n\r\n"
+                );
+                if client_w.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                for _ in 0..100 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    if client_w.write_all(b"a").await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut partial = Zeroizing::new(Vec::with_capacity(LOCAL_RELAY_MAX_HTTP_HEADER_BYTES));
+            let started = Instant::now();
+            let err = read_and_capture_local_http_request_with_expect_and_body_timeout(
+                &mut server_s,
+                &mut partial,
+                &tracker,
+                &any_incomplete,
+                Some(Duration::from_millis(500)),
+                Some(Duration::from_millis(500)),
+                Some(Duration::from_millis(120)),
+            )
+            .await
+            .expect_err("R15-SC-M5: slow Content-Length trickle MUST hit absolute body deadline");
+            let elapsed = started.elapsed();
+            assert!(matches!(err, HttpRequestReadError::IdleTimeout));
+            assert!(
+                elapsed < Duration::from_millis(450),
+                "R15-SC-M5: must time out on 120ms body deadline, not 500ms idle timeout (elapsed={elapsed:?})"
+            );
+            drop(server_s);
+            let _ = writer_task.await;
+            // Head credential MUST still have been captured before the body timed out!
+            let snap = tracker.lock().unwrap().snapshot();
+            assert!(
+                snap.entries
+                    .iter()
+                    .any(|(_, v)| v.as_slice() == format!("Bearer {trickle_tok}").as_bytes()),
+                "head credential must survive body-deadline timeout"
+            );
+
+            // (b) Chunked slow trickle: MUST hit absolute body deadline AND latch incomplete_capture!
+            let c_tracker = StdMutex::new(RunCredentialTracker::default());
+            let c_incomplete = AtomicBool::new(false);
+            let (mut cw, mut cs) = tokio::io::duplex(4096);
+            let c_writer = tokio::spawn(async move {
+                let head = "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nTransfer-Encoding: chunked\r\n\r\n";
+                if cw.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                for _ in 0..50 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    if cw.write_all(b"1\r\nx\r\n").await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut c_partial =
+                Zeroizing::new(Vec::with_capacity(LOCAL_RELAY_MAX_HTTP_HEADER_BYTES));
+            let c_started = Instant::now();
+            let c_err = read_and_capture_local_http_request_with_expect_and_body_timeout(
+                &mut cs,
+                &mut c_partial,
+                &c_tracker,
+                &c_incomplete,
+                Some(Duration::from_millis(500)),
+                Some(Duration::from_millis(500)),
+                Some(Duration::from_millis(120)),
+            )
+            .await
+            .expect_err("R15-SC-M5: slow chunked trickle MUST hit absolute body deadline");
+            assert!(matches!(c_err, HttpRequestReadError::IdleTimeout));
+            assert!(c_started.elapsed() < Duration::from_millis(450));
+            assert!(
+                c_incomplete.load(Ordering::Acquire)
+                    && c_tracker.lock().unwrap().is_incomplete_capture(),
+                "R15-SC-M5: timed-out chunked request MUST latch incomplete capture fail-closed"
+            );
+            drop(cs);
+            let _ = c_writer.await;
+        }
+
+        // 9. [R15-SC-L1] API-key-only Codex runs MUST NOT rediscover unrelated host auth files
+        //    via `collect_run_pii_hints`!
+        {
+            struct RestoreOpenAiKey(Option<std::ffi::OsString>);
+            impl Drop for RestoreOpenAiKey {
+                fn drop(&mut self) {
+                    match self.0.take() {
+                        Some(v) => unsafe { std::env::set_var("OPENAI_API_KEY", v) },
+                        None => unsafe { std::env::remove_var("OPENAI_API_KEY") },
+                    }
+                }
+            }
+            let empty_codex_src = base.join("r15_codex_apikey_empty_src");
+            create_private_output_dir(&empty_codex_src).expect("create empty_codex_src");
+            let relay_addr: SocketAddr = "127.0.0.1:41951".parse().unwrap();
+            let (host, _base_url, _refuse, ws) = {
+                let _key_guard = RestoreOpenAiKey(std::env::var_os("OPENAI_API_KEY"));
+                unsafe { std::env::set_var("OPENAI_API_KEY", "noldor_test_apikey_only_codex") };
+                prepare_codex_workspace_and_route(Some(&empty_codex_src), relay_addr)
+                    .expect("prepare API-key-only codex workspace")
+            };
+            assert_eq!(host, "api.openai.com");
+            assert!(ws.staged_codex_auth_json().is_none());
+
+            // Now place an unrelated host `auth.json` in `empty_codex_src`: `collect_run_pii_hints`
+            // MUST NOT rediscover it because `ws.staged_auth_profile()` is `Staged { codex_auth_json: None, .. }`!
+            let unrelated_acct = "acct_r15_unrelated_host_codex_9999";
+            let unrelated_email = "unrelated-r15-host@example.test";
+            let unrelated_auth = format!(
+                r#"{{"auth_mode":"chatgpt","tokens":{{"access_token":"tok_unrelated","account_id":"{unrelated_acct}"}},"email":"{unrelated_email}"}}"#
+            );
+            write_private_file_atomic(
+                &empty_codex_src.join("auth.json"),
+                unrelated_auth.as_bytes(),
+            )
+            .expect("write unrelated host auth.json");
+
+            let hints = collect_run_pii_hints(Some(&empty_codex_src), &ws);
+            assert!(
+                !hints.iter().any(|h| h == unrelated_acct || h == unrelated_email),
+                "R15-SC-L1: API-key-only Codex run MUST NOT rediscover host auth.json: {hints:?}"
+            );
+        }
+
+        // 10. [R15-SC-L2] Final Codex `config.toml` rewrite in `prepare_codex_workspace_and_route`
+        //     uses `CleanWorkspace::write_codex_config_toml` via retained workspace dirfd!
+        {
+            let codex_oauth_src = base.join("r15_codex_oauth_cfg_src");
+            create_private_output_dir(&codex_oauth_src).expect("create codex_oauth_src");
+            let auth_json = r#"{"auth_mode":"chatgpt","tokens":{"access_token":"noldor_test_codex_oauth_cfg_tok"}}"#;
+            write_private_file_atomic(&codex_oauth_src.join("auth.json"), auth_json.as_bytes())
+                .expect("write codex oauth auth.json");
+
+            let relay_addr: SocketAddr = "127.0.0.1:41952".parse().unwrap();
+            let (host, base_url, _refuse, ws) =
+                prepare_codex_workspace_and_route(Some(&codex_oauth_src), relay_addr)
+                    .expect("prepare OAuth codex workspace");
+            assert_eq!(host, "chatgpt.com");
+            assert_eq!(base_url, format!("http://{relay_addr}/backend-api/codex"));
+            let cfg_path = ws.codex_home().unwrap().join("config.toml");
+            let cfg_text = std::fs::read_to_string(&cfg_path).expect("read rewritten config.toml");
+            assert!(
+                cfg_text.contains(&format!("openai_base_url = \"{base_url}\"")),
+                "rewritten config.toml must contain resolved ChatGPT relay URL: {cfg_text}"
+            );
+
+            // Verify retained-dirfd workspace identity check rejects a swapped workspace root!
+            #[cfg(unix)]
+            {
+                let original_root = ws.root().to_path_buf();
+                let moved_aside = base.join("r15_moved_ws_root");
+                std::fs::rename(&original_root, &moved_aside).expect("move ws root aside");
+                std::fs::create_dir(&original_root).expect("plant decoy ws root");
+                std::fs::create_dir(original_root.join("codex_home"))
+                    .expect("plant decoy codex_home");
+
+                assert!(
+                    ws.write_codex_config_toml("openai_base_url = \"http://127.0.0.1:1\"\n")
+                        .is_err(),
+                    "R15-SC-L2: write_codex_config_toml MUST reject swapped workspace root"
+                );
+                assert!(
+                    !original_root.join("codex_home/config.toml").exists(),
+                    "R15-SC-L2: decoy workspace must NOT receive config.toml"
+                );
+
+                // Restore original workspace root so Drop cleans it cleanly.
+                let _ = std::fs::remove_dir_all(&original_root);
+                std::fs::rename(&moved_aside, &original_root).expect("restore ws root");
+            }
         }
 
         let _ = std::fs::remove_dir_all(&base);

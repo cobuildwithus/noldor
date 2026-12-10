@@ -1981,7 +1981,7 @@ async fn handle_client(
     let _ = client_tcp.set_nodelay(true);
 
     let mut partial_connect = Zeroizing::new(Vec::with_capacity(MAX_CONNECT_HEADER_BYTES));
-    let (header_bytes, leftover) =
+    let (header_bytes, mut leftover) =
         match read_connect_header_into(&mut client_tcp, &mut partial_connect, &mut shutdown_rx)
             .await
         {
@@ -2048,6 +2048,7 @@ async fn handle_client(
         Ok(req) => req,
         Err(http_err) => {
             drop(header_bytes);
+            leftover.zeroize();
             write_error_and_close(&mut client_tcp, http_err).await;
             return Ok(());
         }
@@ -4884,6 +4885,112 @@ where
     .await
 }
 
+fn push_response_credential_pii_error(pii_errors: Option<&Arc<Mutex<Vec<String>>>>) {
+    if let Some(pii_list) = pii_errors
+        && let Ok(mut g) = pii_list.lock()
+    {
+        push_bounded_pii_error(&mut g, "agy_proxy_credential_response_record_failed");
+    }
+}
+
+fn record_unrecorded_response_heads(
+    tracker: &HttpResponseStreamTracker,
+    recorded_head_count: &mut usize,
+    credential_recorder: Option<&CredentialHeadRecorder>,
+    pii_errors: Option<&Arc<Mutex<Vec<String>>>>,
+) -> Result<()> {
+    let ranges = tracker.completed_head_ranges();
+    while *recorded_head_count < ranges.len() {
+        let (abs_start, abs_end) = ranges[*recorded_head_count];
+        *recorded_head_count += 1;
+        let Some(recorder) = credential_recorder else {
+            continue;
+        };
+        let raw_block = match tracker.wire_slice(abs_start, abs_end) {
+            Some(slice) => slice,
+            None => {
+                let _ = recorder(&[], true);
+                push_response_credential_pii_error(pii_errors);
+                anyhow::bail!(
+                    "internal framing buffer underflow while recording HTTP response head"
+                );
+            }
+        };
+        if let Err(err) = recorder(raw_block, true) {
+            push_response_credential_pii_error(pii_errors);
+            return Err(err.context("credential recorder rejected upstream HTTP response head"));
+        }
+    }
+    Ok(())
+}
+
+fn record_validated_response_trailers(
+    tracker: &mut HttpResponseStreamTracker,
+    credential_recorder: Option<&CredentialHeadRecorder>,
+    pii_errors: Option<&Arc<Mutex<Vec<String>>>>,
+) -> Result<()> {
+    let Some(trailer_head) = tracker.take_validated_trailer_head() else {
+        return Ok(());
+    };
+    if let Some(recorder) = credential_recorder
+        && let Err(err) = recorder(&trailer_head, true)
+    {
+        push_response_credential_pii_error(pii_errors);
+        return Err(err.context("credential recorder rejected upstream HTTP chunked trailers"));
+    }
+    Ok(())
+}
+
+/// Flushes every completed HTTP response head and validated chunked trailer line parsed so far
+/// into `credential_recorder`, and signals incomplete capture (`recorder(&[], true)`) whenever an
+/// error, EOF, timeout, or shutdown interrupts a pending response section (`[R15-Proxy-M2]`).
+fn flush_interrupted_response_credentials(
+    tracker: &mut HttpResponseStreamTracker,
+    recorded_head_count: &mut usize,
+    credential_recorder: Option<&CredentialHeadRecorder>,
+    pii_errors: Option<&Arc<Mutex<Vec<String>>>>,
+    force_signal_incomplete: bool,
+) -> Option<anyhow::Error> {
+    let mut first_rec_err: Option<anyhow::Error> = None;
+    let total_heads = tracker.completed_head_ranges().len();
+    while *recorded_head_count < total_heads {
+        let (abs_start, abs_end) = tracker.completed_head_ranges()[*recorded_head_count];
+        *recorded_head_count += 1;
+        let Some(recorder) = credential_recorder else {
+            continue;
+        };
+        if let Some(raw_block) = tracker.wire_slice(abs_start, abs_end) {
+            if let Err(err) = recorder(raw_block, true) {
+                push_response_credential_pii_error(pii_errors);
+                if first_rec_err.is_none() {
+                    first_rec_err = Some(
+                        err.context("credential recorder rejected upstream HTTP response head"),
+                    );
+                }
+            }
+        } else if first_rec_err.is_none() {
+            push_response_credential_pii_error(pii_errors);
+            first_rec_err = Some(anyhow::anyhow!(
+                "internal framing buffer underflow while recording HTTP response head"
+            ));
+        }
+    }
+    if let Err(err) = record_validated_response_trailers(tracker, credential_recorder, pii_errors)
+        && first_rec_err.is_none()
+    {
+        first_rec_err = Some(err);
+    }
+    let needs_incomplete_signal =
+        force_signal_incomplete || (!tracker.is_complete() && tracker.total_wire_bytes() > 0);
+    if needs_incomplete_signal
+        && let Some(recorder) = credential_recorder
+        && recorder(&[], true).is_err()
+    {
+        push_response_credential_pii_error(pii_errors);
+    }
+    first_rec_err
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn forward_http_response_streaming_with_keep_alive_and_credentials<U, C>(
     upstream: &mut U,
@@ -4905,6 +5012,7 @@ where
     let mut tracker = HttpResponseStreamTracker::new_framing_only(request_method);
     let mut buf = Zeroizing::new([0u8; 16 * 1024]);
     let mut forwarded_len = 0usize;
+    let mut recorded_head_count = 0usize;
     let mut final_head_forwarded = false;
     let mut final_connection_nominated: HashSet<String> = HashSet::new();
     let mut write_state = DownstreamWriteState::default();
@@ -4915,6 +5023,13 @@ where
                 tokio::select! {
                     biased;
                     () = wait_for_shutdown(shutdown_rx) => {
+                        let _ = flush_interrupted_response_credentials(
+                            &mut tracker,
+                            &mut recorded_head_count,
+                            credential_recorder,
+                            pii_errors,
+                            false,
+                        );
                         if write_state.committed_close_delimited {
                             return Err(write_state.into_error(anyhow::anyhow!(
                                 "proxy shutdown interrupted close-delimited HTTP response"
@@ -4926,6 +5041,13 @@ where
                         match res {
                             Ok(r) => r,
                             Err(_) => {
+                                let _ = flush_interrupted_response_credentials(
+                                    &mut tracker,
+                                    &mut recorded_head_count,
+                                    credential_recorder,
+                                    pii_errors,
+                                    false,
+                                );
                                 return Err(write_state.into_error(anyhow::anyhow!(
                                     "timed out reading HTTP response from upstream"
                                 )));
@@ -4938,6 +5060,13 @@ where
                 tokio::select! {
                     biased;
                     () = wait_for_shutdown(shutdown_rx) => {
+                        let _ = flush_interrupted_response_credentials(
+                            &mut tracker,
+                            &mut recorded_head_count,
+                            credential_recorder,
+                            pii_errors,
+                            false,
+                        );
                         if write_state.committed_close_delimited {
                             return Err(write_state.into_error(anyhow::anyhow!(
                                 "proxy shutdown interrupted close-delimited HTTP response"
@@ -4953,6 +5082,13 @@ where
         let n = match read_res {
             Ok(n) => n,
             Err(err) => {
+                let _ = flush_interrupted_response_credentials(
+                    &mut tracker,
+                    &mut recorded_head_count,
+                    credential_recorder,
+                    pii_errors,
+                    false,
+                );
                 return Err(write_state.into_error(
                     anyhow::Error::new(err).context("read HTTP response from upstream"),
                 ));
@@ -4962,10 +5098,36 @@ where
         if n == 0 {
             tracker.mark_eof();
             if tracker.is_complete() {
+                if let Err(err) = record_unrecorded_response_heads(
+                    &tracker,
+                    &mut recorded_head_count,
+                    credential_recorder,
+                    pii_errors,
+                ) {
+                    return Err(write_state.into_credential_error(err));
+                }
+                if let Err(err) = record_validated_response_trailers(
+                    &mut tracker,
+                    credential_recorder,
+                    pii_errors,
+                ) {
+                    return Err(write_state.into_credential_error(err));
+                }
                 return Ok(Some(StreamResponseOutcome {
                     keep_alive: false,
                     downstream_keep_alive: false,
                 }));
+            }
+            // [R15-Proxy-M2] Flush any completed head(s) and validated chunked trailer line(s)
+            // parsed prior to EOF AND signal incomplete capture so the run-wide latch trips.
+            if let Some(rec_err) = flush_interrupted_response_credentials(
+                &mut tracker,
+                &mut recorded_head_count,
+                credential_recorder,
+                pii_errors,
+                false,
+            ) {
+                return Err(write_state.into_credential_error(rec_err));
             }
             let msg = if write_state.completed_interim_heads > 0
                 && !write_state.partial_or_final_committed
@@ -4981,9 +5143,40 @@ where
         }
 
         if let Err(err) = tracker.feed(&buf[..n]) {
+            // [R15-Proxy-M2] Even when a framing/body/trailer error occurs in the SAME read after
+            // a completed credential-bearing head or validated trailer line, record every parsed
+            // section immediately AND signal incomplete capture before returning the error.
+            if let Some(rec_err) = flush_interrupted_response_credentials(
+                &mut tracker,
+                &mut recorded_head_count,
+                credential_recorder,
+                pii_errors,
+                true,
+            ) {
+                return Err(write_state.into_credential_error(rec_err));
+            }
             return Err(write_state.into_error(
                 err.context("invalid HTTP/1.1 response framing from upstream"),
             ));
+        }
+
+        // [R12-SC-H4 / R13-H2 / R15-Proxy-M2] Record EVERY newly completed interim 1xx head and
+        // final response head IMMEDIATELY as soon as parsed — BEFORE filtering or forwarding ANY
+        // bytes downstream — and once a chunked response completes, record its validated trailer
+        // block BEFORE forwarding ANY trailer bytes downstream.
+        if let Err(err) = record_unrecorded_response_heads(
+            &tracker,
+            &mut recorded_head_count,
+            credential_recorder,
+            pii_errors,
+        ) {
+            return Err(write_state.into_credential_error(err));
+        }
+        if tracker.is_complete()
+            && let Err(err) =
+                record_validated_response_trailers(&mut tracker, credential_recorder, pii_errors)
+        {
+            return Err(write_state.into_credential_error(err));
         }
 
         // [A5-M6 / R7-H-M2 / R8-Proxy-M9 / R10-Proxy-M9 / R10-Proxy-L1] Buffer each interim (1xx)
@@ -5006,49 +5199,46 @@ where
                     downstream_keep_alive_allowed && !tracker.is_until_eof();
                 let mut head_pos = forwarded_len;
                 while head_pos < head_ready_end {
-                    let (filtered, nominated, next_abs, is_final_block) = {
+                    let filter_res = {
                         let slice = tracker.wire_slice(head_pos, head_ready_end).ok_or_else(
                             || {
-                                write_state.into_error(anyhow::anyhow!(
+                                anyhow::anyhow!(
                                     "internal framing buffer underflow while reading HTTP response head"
-                                ))
+                                )
                             },
-                        )?;
-                        let rel_next = slice
-                            .windows(4)
-                            .position(|w| w == b"\r\n\r\n")
-                            .map(|p| p + 4)
-                            .unwrap_or(slice.len());
-                        let next_abs = head_pos + rel_next;
-                        let is_final_block = is_final_ready && next_abs == head_ready_end;
-                        let raw_block = &slice[..rel_next];
-                        // [R12-SC-H4] Record any credential headers (`Set-Cookie`, etc.) from
-                        // upstream HTTP response heads BEFORE forwarding bytes downstream.
-                        if let Some(recorder) = credential_recorder
-                            && let Err(err) = recorder(raw_block, true)
-                        {
-                            if let Some(pii_list) = pii_errors
-                                && let Ok(mut g) = pii_list.lock()
-                            {
-                                push_bounded_pii_error(
-                                    &mut g,
-                                    "agy_proxy_credential_response_record_failed",
-                                );
-                            }
-                            return Err(write_state.into_credential_error(
-                                err.context("credential recorder rejected upstream HTTP response head"),
-                            ));
+                        );
+                        slice.and_then(|slice| {
+                            let rel_next = slice
+                                .windows(4)
+                                .position(|w| w == b"\r\n\r\n")
+                                .map(|p| p + 4)
+                                .unwrap_or(slice.len());
+                            let next_abs = head_pos + rel_next;
+                            let is_final_block = is_final_ready && next_abs == head_ready_end;
+                            let raw_block = &slice[..rel_next];
+                            // [R13-Proxy-M2] Reject responses whose `Connection` header nominates a
+                            // present `Content-Encoding` BEFORE committing the final response head.
+                            let (filtered, nominated) = filter_http_response_head(
+                                raw_block,
+                                is_final_block,
+                                downstream_keep_alive,
+                                false,
+                            )?;
+                            Ok((filtered, nominated, next_abs, is_final_block))
+                        })
+                    };
+                    let (filtered, nominated, next_abs, is_final_block) = match filter_res {
+                        Ok(tuple) => tuple,
+                        Err(err) => {
+                            let _ = flush_interrupted_response_credentials(
+                                &mut tracker,
+                                &mut recorded_head_count,
+                                credential_recorder,
+                                pii_errors,
+                                false,
+                            );
+                            return Err(write_state.into_error(err));
                         }
-                        // [R13-Proxy-M2] Reject responses whose `Connection` header nominates a
-                        // present `Content-Encoding` BEFORE committing the final response head.
-                        let (filtered, nominated) = filter_http_response_head(
-                            raw_block,
-                            is_final_block,
-                            downstream_keep_alive,
-                            false,
-                        )
-                        .map_err(|err| write_state.into_error(err))?;
-                        (filtered, nominated, next_abs, is_final_block)
                     };
                     if is_final_block {
                         final_connection_nominated = nominated;
@@ -5081,6 +5271,13 @@ where
                             }
                         }
                         Ok(false) => {
+                            let _ = flush_interrupted_response_credentials(
+                                &mut tracker,
+                                &mut recorded_head_count,
+                                credential_recorder,
+                                pii_errors,
+                                false,
+                            );
                             if write_started {
                                 write_state.wrote_any = true;
                                 if is_final_block {
@@ -5096,6 +5293,13 @@ where
                             return Ok(None);
                         }
                         Err((err, started)) => {
+                            let _ = flush_interrupted_response_credentials(
+                                &mut tracker,
+                                &mut recorded_head_count,
+                                credential_recorder,
+                                pii_errors,
+                                false,
+                            );
                             if started {
                                 write_state.wrote_any = true;
                                 write_state.partial_or_final_committed = true;
@@ -5123,48 +5327,64 @@ where
             {
                 if trailers_start > forwarded_len {
                     let body_end = trailers_start.min(validated_len);
-                    let body_slice =
-                        tracker.wire_slice(forwarded_len, body_end).ok_or_else(|| {
-                            write_state.into_error(anyhow::anyhow!(
-                                "internal framing buffer underflow while streaming chunked response body"
-                            ))
-                        })?;
-                    if !write_committed_body_bytes(
-                        client,
-                        body_slice,
-                        &mut write_state,
-                        client_write_timeout,
-                        shutdown_rx,
-                    )
-                    .await?
-                    {
-                        return Ok(None);
+                    let write_res = {
+                        let body_slice = tracker.wire_slice(forwarded_len, body_end).ok_or_else(
+                            || {
+                                write_state.into_error(anyhow::anyhow!(
+                                    "internal framing buffer underflow while streaming chunked response body"
+                                ))
+                            },
+                        );
+                        match body_slice {
+                            Ok(slice) => {
+                                write_committed_body_bytes(
+                                    client,
+                                    slice,
+                                    &mut write_state,
+                                    client_write_timeout,
+                                    shutdown_rx,
+                                )
+                                .await
+                            }
+                            Err(err) => Err(err),
+                        }
+                    };
+                    match write_res {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let _ = flush_interrupted_response_credentials(
+                                &mut tracker,
+                                &mut recorded_head_count,
+                                credential_recorder,
+                                pii_errors,
+                                false,
+                            );
+                            return Ok(None);
+                        }
+                        Err(err) => {
+                            let _ = flush_interrupted_response_credentials(
+                                &mut tracker,
+                                &mut recorded_head_count,
+                                credential_recorder,
+                                pii_errors,
+                                false,
+                            );
+                            return Err(err);
+                        }
                     }
                     forwarded_len = body_end;
                     tracker.release_forwarded_wire(forwarded_len);
                 }
-                // [R13-H2] Withhold ALL chunked trailer bytes until the trailer section completes
-                // (`tracker.is_complete()`), then record validated trailers via
-                // `credential_recorder` BEFORE forwarding ANY trailer bytes downstream; abort
-                // without flushing trailers if recording fails!
+                // [R13-H2 / R15-Proxy-M2] Withhold ALL chunked trailer bytes until the trailer
+                // section completes (`tracker.is_complete()`). Validated trailers were already
+                // recorded above BEFORE reaching this forwarding step.
                 if tracker.is_complete() && validated_len > forwarded_len {
-                    if let Some(trailer_head) = tracker.take_completed_trailer_head()
-                        && let Some(recorder) = credential_recorder
-                        && let Err(err) = recorder(&trailer_head, true)
-                    {
-                        if let Some(pii_list) = pii_errors
-                            && let Ok(mut g) = pii_list.lock()
-                        {
-                            push_bounded_pii_error(
-                                &mut g,
-                                "agy_proxy_credential_response_record_failed",
-                            );
-                        }
-                        return Err(write_state.into_credential_error(
-                            err.context(
-                                "credential recorder rejected upstream HTTP chunked trailers",
-                            ),
-                        ));
+                    if let Err(err) = record_validated_response_trailers(
+                        &mut tracker,
+                        credential_recorder,
+                        pii_errors,
+                    ) {
+                        return Err(write_state.into_credential_error(err));
                     }
                     let filtered_trailers = {
                         let trailer_slice = tracker
@@ -5191,23 +5411,50 @@ where
                     tracker.release_forwarded_wire(forwarded_len);
                 }
             } else {
-                let body_slice = tracker
-                    .wire_slice(forwarded_len, validated_len)
-                    .ok_or_else(|| {
-                        write_state.into_error(anyhow::anyhow!(
-                            "internal framing buffer underflow while streaming response body"
-                        ))
-                    })?;
-                if !write_committed_body_bytes(
-                    client,
-                    body_slice,
-                    &mut write_state,
-                    client_write_timeout,
-                    shutdown_rx,
-                )
-                .await?
-                {
-                    return Ok(None);
+                let write_res = {
+                    let body_slice = tracker
+                        .wire_slice(forwarded_len, validated_len)
+                        .ok_or_else(|| {
+                            write_state.into_error(anyhow::anyhow!(
+                                "internal framing buffer underflow while streaming response body"
+                            ))
+                        });
+                    match body_slice {
+                        Ok(slice) => {
+                            write_committed_body_bytes(
+                                client,
+                                slice,
+                                &mut write_state,
+                                client_write_timeout,
+                                shutdown_rx,
+                            )
+                            .await
+                        }
+                        Err(err) => Err(err),
+                    }
+                };
+                match write_res {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = flush_interrupted_response_credentials(
+                            &mut tracker,
+                            &mut recorded_head_count,
+                            credential_recorder,
+                            pii_errors,
+                            false,
+                        );
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        let _ = flush_interrupted_response_credentials(
+                            &mut tracker,
+                            &mut recorded_head_count,
+                            credential_recorder,
+                            pii_errors,
+                            false,
+                        );
+                        return Err(err);
+                    }
                 }
                 forwarded_len = validated_len;
                 tracker.release_forwarded_wire(forwarded_len);
@@ -5964,8 +6211,10 @@ fn parse_connect_request(header_bytes: &[u8]) -> std::result::Result<ConnectRequ
         return Err(HttpError::BadRequest);
     }
 
-    // Validate header lines strictly (no bare CR/LF/NUL, valid token header names) and validate
-    // `Host` cardinality/syntax per RFC 9112 §3.2 (`[R14-Proxy-L3]`).
+    // Validate header lines strictly (no bare CR/LF/NUL, valid token header names), validate
+    // `Host` cardinality/syntax per RFC 9112 §3.2 (`[R14-Proxy-L3]`), and reject any
+    // `Transfer-Encoding` or malformed, conflicting, or nonzero `Content-Length` on outer CONNECT
+    // per RFC 9110 §9.3.6 & RFC 9112 §6.3 (`[R15-Proxy-M5]`).
     let mut host_count = 0usize;
     for line in lines {
         if line.is_empty()
@@ -5991,6 +6240,23 @@ fn parse_connect_request(header_bytes: &[u8]) -> std::result::Result<ConnectRequ
                 return Err(HttpError::BadRequest);
             }
             crate::http::parse_host_port(trim_http_ows(value)).map_err(|_| HttpError::BadRequest)?;
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(HttpError::BadRequest);
+        } else if name.eq_ignore_ascii_case("content-length") {
+            let trimmed = trim_http_ows(value);
+            if trimmed.is_empty() {
+                return Err(HttpError::BadRequest);
+            }
+            for part in trimmed.split(',') {
+                let item = trim_http_ows(part);
+                if item.is_empty() || !item.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(HttpError::BadRequest);
+                }
+                let parsed = item.parse::<usize>().map_err(|_| HttpError::BadRequest)?;
+                if parsed != 0 {
+                    return Err(HttpError::BadRequest);
+                }
+            }
         }
     }
 
@@ -13034,6 +13300,304 @@ mod tests {
         assert!(proxy.shutdown_and_drain(Duration::from_secs(3)).await);
         cp_task.abort();
         oauth_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_r15_proxy_m2_boundary_independent_response_capture_and_m5_connect_framing()
+    -> Result<()> {
+        // 1. [R15-Proxy-M2] Complete credential-bearing head followed by malformed body framing
+        //    in the SAME transport read MUST still record the head AND signal incomplete capture.
+        {
+            let recorded: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+            let pii_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+            let rec_cl = Arc::clone(&recorded);
+            let recorder: CredentialHeadRecorder =
+                Arc::new(move |raw: &[u8], is_response: bool| {
+                    assert!(is_response);
+                    rec_cl.lock().unwrap().push(raw.to_vec());
+                    if raw.is_empty() {
+                        anyhow::bail!("incomplete response capture latched");
+                    }
+                    Ok(())
+                });
+
+            let (mut up_w, mut up_r) = tokio::io::duplex(8192);
+            let (mut cli_w, mut cli_r) = tokio::io::duplex(8192);
+            let (_tx, mut shutdown_rx) = watch::channel(false);
+
+            up_w.write_all(
+                b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=r15_same_read_secret\r\nTransfer-Encoding: chunked\r\n\r\nNOTHEX\r\n",
+            )
+            .await?;
+            drop(up_w);
+
+            let err = forward_http_response_streaming_with_keep_alive_and_credentials(
+                &mut up_r,
+                &mut cli_w,
+                "POST",
+                true,
+                Some(Duration::from_secs(2)),
+                Duration::from_secs(2),
+                &mut shutdown_rx,
+                Some(&recorder),
+                Some(&pii_errors),
+            )
+            .await
+            .expect_err("malformed chunked body must fail");
+            assert!(!err.credential_record_failed);
+            drop(cli_w);
+
+            let mut client_bytes = Vec::new();
+            cli_r.read_to_end(&mut client_bytes).await?;
+            assert!(
+                client_bytes.is_empty(),
+                "malformed same-read response must not forward bytes downstream"
+            );
+            let recs = recorded.lock().unwrap();
+            assert!(
+                recs.iter()
+                    .any(|b| String::from_utf8_lossy(b).contains("r15_same_read_secret")),
+                "R15-Proxy-M2: completed head before malformed body in same read MUST be recorded: {recs:?}"
+            );
+            assert!(
+                recs.iter().any(|b| b.is_empty()),
+                "R15-Proxy-M2: malformed body framing MUST signal incomplete capture via empty slice: {recs:?}"
+            );
+            assert!(
+                pii_errors
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e == "agy_proxy_credential_response_record_failed")
+            );
+        }
+
+        // 1b. [R15-Proxy-M2] Completed interim 1xx head followed by malformed final head in the
+        //     SAME read records the 1xx head AND signals incomplete capture.
+        {
+            let recorded: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+            let rec_cl = Arc::clone(&recorded);
+            let recorder: CredentialHeadRecorder =
+                Arc::new(move |raw: &[u8], is_response: bool| {
+                    assert!(is_response);
+                    rec_cl.lock().unwrap().push(raw.to_vec());
+                    if raw.is_empty() {
+                        anyhow::bail!("incomplete response capture latched");
+                    }
+                    Ok(())
+                });
+
+            let (mut up_w, mut up_r) = tokio::io::duplex(8192);
+            let (mut cli_w, _cli_r) = tokio::io::duplex(8192);
+            let (_tx, mut shutdown_rx) = watch::channel(false);
+
+            up_w.write_all(
+                b"HTTP/1.1 103 Early Hints\r\nSet-Cookie: c103=r15_interim_secret\r\n\r\nHTTP/1.1 200 OK\r\nBad Header\r\n\r\n",
+            )
+            .await?;
+            drop(up_w);
+
+            assert!(
+                forward_http_response_streaming_with_keep_alive_and_credentials(
+                    &mut up_r,
+                    &mut cli_w,
+                    "POST",
+                    true,
+                    Some(Duration::from_secs(2)),
+                    Duration::from_secs(2),
+                    &mut shutdown_rx,
+                    Some(&recorder),
+                    None,
+                )
+                .await
+                .is_err()
+            );
+            let recs = recorded.lock().unwrap();
+            assert!(
+                recs.iter()
+                    .any(|b| String::from_utf8_lossy(b).contains("r15_interim_secret")),
+                "R15-Proxy-M2: completed 1xx head before malformed final head MUST be recorded: {recs:?}"
+            );
+            assert!(recs.iter().any(|b| b.is_empty()));
+        }
+
+        // 1c. [R15-Proxy-M2] Validated credential trailer followed by transport EOF MUST record
+        //     the validated trailer AND signal incomplete capture.
+        {
+            let recorded: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+            let rec_cl = Arc::clone(&recorded);
+            let recorder: CredentialHeadRecorder =
+                Arc::new(move |raw: &[u8], is_response: bool| {
+                    assert!(is_response);
+                    rec_cl.lock().unwrap().push(raw.to_vec());
+                    if raw.is_empty() {
+                        anyhow::bail!("incomplete response capture latched");
+                    }
+                    Ok(())
+                });
+
+            let (mut up_w, mut up_r) = tokio::io::duplex(8192);
+            let (mut cli_w, mut cli_r) = tokio::io::duplex(8192);
+            let (_tx, mut shutdown_rx) = watch::channel(false);
+
+            let producer = tokio::spawn(async move {
+                up_w.write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nSet-Cookie: tr_eof=r15_trailer_before_eof\r\n",
+                )
+                .await
+                .unwrap();
+                // Close without final empty CRLF!
+                drop(up_w);
+            });
+            let consumer = tokio::spawn(async move {
+                let mut out = Vec::new();
+                cli_r.read_to_end(&mut out).await.unwrap();
+                out
+            });
+
+            assert!(
+                forward_http_response_streaming_with_keep_alive_and_credentials(
+                    &mut up_r,
+                    &mut cli_w,
+                    "POST",
+                    true,
+                    Some(Duration::from_secs(2)),
+                    Duration::from_secs(2),
+                    &mut shutdown_rx,
+                    Some(&recorder),
+                    None,
+                )
+                .await
+                .is_err()
+            );
+            drop(cli_w);
+            producer.await?;
+            let forwarded = String::from_utf8_lossy(&consumer.await?).into_owned();
+            assert!(
+                !forwarded.contains("r15_trailer_before_eof"),
+                "truncated trailer must never be forwarded downstream"
+            );
+            let recs = recorded.lock().unwrap();
+            assert!(
+                recs.iter()
+                    .any(|b| String::from_utf8_lossy(b).contains("r15_trailer_before_eof")),
+                "R15-Proxy-M2: validated trailer before EOF MUST be recorded: {recs:?}"
+            );
+            assert!(
+                recs.iter().any(|b| b.is_empty()),
+                "R15-Proxy-M2: EOF interrupting pending trailer section MUST signal incomplete capture: {recs:?}"
+            );
+        }
+
+        // 1d. [R15-Proxy-M2] Incomplete/truncated response head followed by EOF signals incomplete
+        //     capture.
+        {
+            let recorded: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+            let rec_cl = Arc::clone(&recorded);
+            let recorder: CredentialHeadRecorder =
+                Arc::new(move |raw: &[u8], is_response: bool| {
+                    assert!(is_response);
+                    rec_cl.lock().unwrap().push(raw.to_vec());
+                    if raw.is_empty() {
+                        anyhow::bail!("incomplete response capture latched");
+                    }
+                    Ok(())
+                });
+
+            let (mut up_w, mut up_r) = tokio::io::duplex(8192);
+            let (mut cli_w, _cli_r) = tokio::io::duplex(8192);
+            let (_tx, mut shutdown_rx) = watch::channel(false);
+
+            up_w.write_all(b"HTTP/1.1 200 OK\r\nSet-Cookie: partial=trunc")
+                .await?;
+            drop(up_w);
+
+            assert!(
+                forward_http_response_streaming_with_keep_alive_and_credentials(
+                    &mut up_r,
+                    &mut cli_w,
+                    "GET",
+                    true,
+                    Some(Duration::from_secs(2)),
+                    Duration::from_secs(2),
+                    &mut shutdown_rx,
+                    Some(&recorder),
+                    None,
+                )
+                .await
+                .is_err()
+            );
+            let recs = recorded.lock().unwrap();
+            assert!(
+                recs.iter().any(|b| b.is_empty()),
+                "R15-Proxy-M2: truncated head before EOF MUST signal incomplete capture: {recs:?}"
+            );
+        }
+
+        // 2. [R15-Proxy-M5] `parse_connect_request` rejects `Transfer-Encoding` and malformed,
+        //    conflicting, or nonzero `Content-Length` BEFORE acknowledging a tunnel with `200`,
+        //    while accepting absent or valid zero `Content-Length: 0`.
+        for ok_connect in [
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\n\r\n".as_slice(),
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\nContent-Length: 0\r\n\r\n",
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\nContent-Length: 0, 0\r\n\r\n",
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.0\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            assert!(
+                parse_connect_request(ok_connect).is_ok(),
+                "R15-Proxy-M5: valid CONNECT {ok_connect:?} must succeed"
+            );
+        }
+        for bad_connect in [
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\nTransfer-Encoding: \r\n\r\n",
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\nContent-Length: 5\r\n\r\n",
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\n",
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\nContent-Length: 0, 5\r\n\r\n",
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\nContent-Length: abc\r\n\r\n",
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\nContent-Length: \r\n\r\n",
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\nContent-Length: +0\r\n\r\n",
+            b"CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\nContent-Length: 999999999999999999999999999\r\n\r\n",
+        ] {
+            assert_eq!(
+                parse_connect_request(bad_connect),
+                Err(HttpError::BadRequest),
+                "R15-Proxy-M5: invalid CONNECT framing must yield 400: {bad_connect:?}"
+            );
+        }
+
+        // End-to-end live proxy check: CONNECT with nonzero Content-Length + trailing body bytes
+        // returns `400 Bad Request` directly without ever emitting `200 Connection Established`.
+        let temp_dir = TestTempDir::new("agy-proxy-r15-m5")?;
+        let relay_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = AgyLoopbackProxy::start(
+            DEFAULT_AGY_UPSTREAM_HOST,
+            relay_listener.local_addr()?,
+            temp_dir.path(),
+        )
+        .await?;
+        for wire in [
+            format!(
+                "CONNECT {DEFAULT_AGY_UPSTREAM_HOST}:443 HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}:443\r\nContent-Length: 5\r\n\r\nSMUGG"
+            ),
+            format!(
+                "CONNECT {DEFAULT_AGY_UPSTREAM_HOST}:443 HTTP/1.1\r\nHost: {DEFAULT_AGY_UPSTREAM_HOST}:443\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            ),
+        ] {
+            let mut tcp = TcpStream::connect(proxy.proxy_addr()).await?;
+            tcp.write_all(wire.as_bytes()).await?;
+            let mut resp = Vec::new();
+            let _ = tcp.read_to_end(&mut resp).await;
+            let resp_str = String::from_utf8_lossy(&resp);
+            assert!(
+                resp_str.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "R15-Proxy-M5: live proxy MUST reject invalid CONNECT framing with 400 before 200, got: {resp_str:?}"
+            );
+        }
+        assert!(proxy.shutdown_and_drain(Duration::from_secs(3)).await);
+
         Ok(())
     }
 }

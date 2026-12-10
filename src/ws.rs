@@ -2500,18 +2500,21 @@ fn observe_lifecycle_response_id_borrowed<'a>(
 }
 
 /// Shared lifecycle response-ID observation and conflict-detection rule for BOTH live WebSocket
-/// turn tracking ([`CodexWsTurnTracker`]) and offline receipt replay (`protocol.rs`) (`[R14-WS-M3]`):
-/// - Ignores events carrying an explicit non-lifecycle `"type"`.
+/// turn tracking ([`CodexWsTurnTracker`]) and offline receipt replay (`protocol.rs`) (`[R14-WS-M3 / R15-WS-H1]`):
+/// - Ignores events carrying an explicit non-lifecycle (or non-string/non-null) `"type"`.
 /// - Inspects BOTH `/response/id` and top-level `/response_id`.
 /// - Rejects non-string, empty, or whitespace-only IDs (treating them as [`LifecycleResponseId::Absent`]).
 /// - Latches [`LifecycleResponseId::Conflict`] whenever an ID exceeds
 ///   `MAX_ANCHOR_RESPONSE_ID_BYTES` or `/response/id` and `/response_id` are both present and
 ///   differ verbatim.
 pub fn observe_authoritative_lifecycle_response_id(val: &Value) -> LifecycleResponseId {
-    if let Some(ev_type) = val.get("type").and_then(Value::as_str)
-        && !is_authoritative_response_lifecycle_event(ev_type)
+    if let Some(raw_type) = val.get("type")
+        && !raw_type.is_null()
     {
-        return LifecycleResponseId::Absent;
+        match raw_type.as_str() {
+            Some(ev_type) if is_authoritative_response_lifecycle_event(ev_type) => {}
+            _ => return LifecycleResponseId::Absent,
+        }
     }
     match observe_lifecycle_response_id_borrowed(val) {
         Ok(None) => LifecycleResponseId::Absent,
@@ -2520,16 +2523,48 @@ pub fn observe_authoritative_lifecycle_response_id(val: &Value) -> LifecycleResp
     }
 }
 
-/// Extracts the exact verbatim (untrimmed, non-blank, `<= MAX_ANCHOR_RESPONSE_ID_BYTES`)
-/// response ID across `/response/id` and top-level `/response_id` from an authoritative OpenAI
-/// Responses lifecycle event, or `None` if `ev_type` is not a lifecycle event, both fields are
-/// absent/`null`, either field is malformed, or the two fields conflict (`[R13-WS-M6 / R14-WS-M3]`).
+/// Shared three-state lifecycle response-ID observation given an explicitly resolved event type
+/// `ev_type` (e.g. from an SSE `event:` header or JSON `"type"` field) and event JSON `val`
+/// (`[R15-WS-H1]`):
+/// - Returns [`LifecycleResponseId::Absent`] if `ev_type` is not an authoritative OpenAI Responses
+///   lifecycle event or if `val` carries an explicit non-lifecycle (or non-string/non-null) `"type"`.
+/// - Otherwise delegates to [`observe_authoritative_lifecycle_response_id`], preserving
+///   [`LifecycleResponseId::Conflict`] distinctly from [`LifecycleResponseId::Absent`] so offline
+///   receipt replay latches conflicts identically to live WebSocket tracking.
+pub fn observe_authoritative_lifecycle_response_id_for_type(
+    ev_type: &str,
+    val: &Value,
+) -> LifecycleResponseId {
+    if !is_authoritative_response_lifecycle_event(ev_type) {
+        return LifecycleResponseId::Absent;
+    }
+    observe_authoritative_lifecycle_response_id(val)
+}
+
+/// Legacy two-state wrapper that extracts the exact verbatim (untrimmed, non-blank,
+/// `<= MAX_ANCHOR_RESPONSE_ID_BYTES`) response ID across `/response/id` and top-level
+/// `/response_id` from an authoritative OpenAI Responses lifecycle event, or `None` if `ev_type`
+/// is not a lifecycle event, both fields are absent/`null`, either field is malformed, or the two
+/// fields conflict (`[R13-WS-M6 / R14-WS-M3]`).
+///
+/// NOTE (`[R15-WS-H1]`): Because this helper collapses [`LifecycleResponseId::Conflict`] and
+/// [`LifecycleResponseId::Absent`] into `None`, continuity-anchor and receipt-replay callers MUST
+/// use [`observe_authoritative_lifecycle_response_id`] or
+/// [`observe_authoritative_lifecycle_response_id_for_type`] directly and latch `Conflict` fail-closed.
 pub fn extract_authoritative_lifecycle_response_id<'a>(
     ev_type: &str,
     val: &'a Value,
 ) -> Option<&'a str> {
     if !is_authoritative_response_lifecycle_event(ev_type) {
         return None;
+    }
+    if let Some(raw_type) = val.get("type")
+        && !raw_type.is_null()
+    {
+        match raw_type.as_str() {
+            Some(inner_type) if is_authoritative_response_lifecycle_event(inner_type) => {}
+            _ => return None,
+        }
     }
     observe_lifecycle_response_id_borrowed(val).ok().flatten()
 }
@@ -2803,7 +2838,7 @@ impl CodexWsTurnTracker {
         // latch `invalidated_response_id = true` + clear `response_id = None` on any conflicting,
         // malformed (non-string / blank / whitespace-only), or oversized lifecycle response ID.
         if is_lifecycle {
-            match observe_authoritative_lifecycle_response_id(&val) {
+            match observe_authoritative_lifecycle_response_id_for_type(ev_type, &val) {
                 LifecycleResponseId::Absent => {}
                 LifecycleResponseId::Conflict => {
                     if let Some(ref mut prev) = self.response_id {
@@ -5778,6 +5813,107 @@ mod tests {
             extract_offered_ws_protocol_sha384s_from_split(&split),
             extract_offered_ws_protocol_sha384s_from_raw_head(tab_offer_raw.as_bytes()).unwrap(),
             "R14-WS-L4: offered protocol SHA-384 digests must match raw head after canonicalization"
+        );
+    }
+
+    #[test]
+    fn test_r15_ws_h1_observe_authoritative_lifecycle_response_id_for_type() {
+        // Explicit SSE/WS `ev_type` + JSON without embedded `"type"` returns Valid/Absent/Conflict
+        // without collapsing Conflict into Absent.
+        let sse_valid = serde_json::json!({
+            "response": { "id": "resp_sse_1" },
+            "response_id": "resp_sse_1"
+        });
+        assert_eq!(
+            observe_authoritative_lifecycle_response_id_for_type("response.created", &sse_valid),
+            LifecycleResponseId::Valid("resp_sse_1".to_string())
+        );
+        assert_eq!(
+            observe_authoritative_lifecycle_response_id(&sse_valid),
+            LifecycleResponseId::Valid("resp_sse_1".to_string())
+        );
+
+        let sse_conflict = serde_json::json!({
+            "response": { "id": "resp_nested_conflict" },
+            "response_id": "resp_top_conflict"
+        });
+        assert_eq!(
+            observe_authoritative_lifecycle_response_id_for_type(
+                "response.completed",
+                &sse_conflict
+            ),
+            LifecycleResponseId::Conflict
+        );
+        assert_eq!(
+            observe_authoritative_lifecycle_response_id(&sse_conflict),
+            LifecycleResponseId::Conflict
+        );
+
+        // Explicit non-lifecycle `ev_type` ignores even conflicting IDs on a typeless payload.
+        assert_eq!(
+            observe_authoritative_lifecycle_response_id_for_type(
+                "response.output_text.delta",
+                &sse_conflict
+            ),
+            LifecycleResponseId::Absent
+        );
+
+        // Standalone JSON with explicit non-lifecycle `"type"` or non-string `"type"` yields Absent
+        // even if `ev_type` is lifecycle.
+        let inner_non_lifecycle = serde_json::json!({
+            "type": "response.output_text.delta",
+            "response": { "id": "resp_a" },
+            "response_id": "resp_b"
+        });
+        assert_eq!(
+            observe_authoritative_lifecycle_response_id(&inner_non_lifecycle),
+            LifecycleResponseId::Absent
+        );
+        assert_eq!(
+            observe_authoritative_lifecycle_response_id_for_type(
+                "response.created",
+                &inner_non_lifecycle
+            ),
+            LifecycleResponseId::Absent
+        );
+
+        let non_string_type = serde_json::json!({
+            "type": 42,
+            "response": { "id": "resp_a" },
+            "response_id": "resp_b"
+        });
+        assert_eq!(
+            observe_authoritative_lifecycle_response_id(&non_string_type),
+            LifecycleResponseId::Absent
+        );
+        assert_eq!(
+            observe_authoritative_lifecycle_response_id_for_type(
+                "response.created",
+                &non_string_type
+            ),
+            LifecycleResponseId::Absent
+        );
+
+        // Oversized top-level `/response_id` with explicit lifecycle `ev_type` yields Conflict.
+        let oversized_top = serde_json::json!({
+            "response_id": "z".repeat(MAX_ANCHOR_RESPONSE_ID_BYTES + 1)
+        });
+        assert_eq!(
+            observe_authoritative_lifecycle_response_id_for_type(
+                "response.queued",
+                &oversized_top
+            ),
+            LifecycleResponseId::Conflict
+        );
+
+        // Absent / blank / whitespace / non-string IDs yield Absent (distinct from Conflict).
+        let blank_only = serde_json::json!({
+            "response": { "id": "  " },
+            "response_id": ""
+        });
+        assert_eq!(
+            observe_authoritative_lifecycle_response_id_for_type("response.done", &blank_only),
+            LifecycleResponseId::Absent
         );
     }
 }

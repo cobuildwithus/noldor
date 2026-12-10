@@ -1937,7 +1937,7 @@ impl Drop for ZeroizeDecodeFuture {
 /// drop) until the VM itself is dropped.
 fn assign_secret_raw<M>(vm: &mut M, raw: Slice, secret: &[u8]) -> Result<()>
 where
-    M: mpz_memory_core::Memory<Binary>,
+    M: mpz_memory_core::Memory<Binary> + ?Sized,
     M::Error: std::error::Error + Send + Sync + 'static,
 {
     let expected_bits = secret
@@ -1976,7 +1976,7 @@ where
 /// Assigns a secret byte witness into a `Vector<U8>` via [`assign_secret_raw`].
 fn assign_secret_bytes<M>(vm: &mut M, target: Vector<U8>, secret: &[u8]) -> Result<()>
 where
-    M: mpz_memory_core::Memory<Binary>,
+    M: mpz_memory_core::Memory<Binary> + ?Sized,
     M::Error: std::error::Error + Send + Sync + 'static,
 {
     if secret.len() != target.len() {
@@ -1990,14 +1990,15 @@ where
 }
 
 /// Assigns a fixed-size secret array witness into an `Array<U8, N>` via [`assign_secret_raw`],
-/// avoiding multi-bit packed `BitVec` witness buffers for GHASH powers and QuickSilver masks.
+/// avoiding multi-bit packed `BitVec` witness buffers for GHASH powers, keystreams, and QuickSilver
+/// masks.
 fn assign_secret_array<const N: usize, M>(
     vm: &mut M,
     target: Array<U8, N>,
     secret: &[u8; N],
 ) -> Result<()>
 where
-    M: mpz_memory_core::Memory<Binary>,
+    M: mpz_memory_core::Memory<Binary> + ?Sized,
     M::Error: std::error::Error + Send + Sync + 'static,
 {
     assign_secret_raw(vm, target.to_raw(), secret)
@@ -2058,6 +2059,20 @@ fn alloc_pub_array<const N: usize>(vm: &mut dyn Vm<Binary>, data: [u8; N]) -> Re
     let a: Array<U8, N> = vm.alloc()?;
     vm.mark_public(a)?;
     vm.assign(a, data)?;
+    vm.commit(a)?;
+    Ok(a)
+}
+
+/// Allocates a public `Array<U8, N>` circuit input in `vm` and assigns its bytes by reference
+/// through [`assign_secret_array`] (one zeroized single-bit `BitVec` at a time), avoiding both a
+/// by-value stack copy and an unwiped packed `BitVec` heap allocation.
+fn alloc_pub_secret_array<const N: usize>(
+    vm: &mut dyn Vm<Binary>,
+    data: &[u8; N],
+) -> Result<Array<U8, N>> {
+    let a: Array<U8, N> = vm.alloc()?;
+    vm.mark_public(a)?;
+    assign_secret_array(vm, a, data)?;
     vm.commit(a)?;
     Ok(a)
 }
@@ -2246,6 +2261,14 @@ fn macs_to_bytes_16(macs: &[Mac]) -> [u8; 16] {
         *byte = b;
     }
     out
+}
+
+/// Constant-time equality check between the 128 pointer bits of `macs` and an expected 16-byte
+/// secret value, zeroizing the temporary unpacked buffer on drop so debug assertions never format
+/// secret authentication bytes in panic diagnostics.
+fn secret_macs_eq_16(macs: &[Mac], expected: &[u8; 16]) -> bool {
+    let observed = Zeroizing::new(macs_to_bytes_16(macs));
+    bool::from(observed.as_slice().ct_eq(expected.as_slice()))
 }
 
 /// Wire message for opening `t_pub` directly when `k == 0` (no secret blocks) or in `--strict-body-zk`.
@@ -2696,7 +2719,7 @@ fn build_qs2_circuit(
             }
         }
 
-        let ks_pub_ref = alloc_pub_array(vm, *ks_padded)?;
+        let ks_pub_ref = alloc_pub_secret_array(vm, ks_padded)?;
         let mut cb = Call::builder(xor_128.clone());
         for s in m_slices {
             cb = cb.arg(s);
@@ -2862,7 +2885,10 @@ impl Qs1ServerState {
         let h_macs = vm
             .get_macs(handles.h_ref)
             .map_err(|e| anyhow!("QS-1 server get_macs(H): {e}"))?;
-        debug_assert_eq!(macs_to_bytes_16(h_macs), *h_bytes);
+        debug_assert!(
+            secret_macs_eq_16(h_macs, &h_bytes),
+            "QS-1 server MAC pointer bits mismatch (H)"
+        );
         let h_auth = ZeroizeAuthProver(AuthElemProver {
             val: bytes_to_ghash_block(&h_bytes),
             mac: macs_to_ghash_vole(h_macs),
@@ -3163,7 +3189,10 @@ impl Qs1ServerState {
             .vm
             .get_macs(rec_handles.e_k_j0_ref)
             .map_err(|e| anyhow!("QS-1 server get_macs(E_K(J_0)): {e}"))?;
-        debug_assert_eq!(macs_to_bytes_16(e_k_j0_macs), *e_k_j0_bytes);
+        debug_assert!(
+            secret_macs_eq_16(e_k_j0_macs, &e_k_j0_bytes),
+            "QS-1 server MAC pointer bits mismatch (E_K(J_0))"
+        );
         let e_k_j0_auth = ZeroizeAuthProver(AuthElemProver {
             val: bytes_to_ghash_block(&e_k_j0_bytes),
             mac: macs_to_ghash_vole(e_k_j0_macs),
@@ -3172,14 +3201,17 @@ impl Qs1ServerState {
 
         let mut h_powers = ZeroizeAuthProverVec(Vec::with_capacity(m + 2));
         h_powers.0.push(self.h_auth);
-        for (&hp_ref, &hp_bytes) in h_pow_refs.iter().zip(h_pow_bytes[1..].iter()) {
+        for (&hp_ref, hp_bytes) in h_pow_refs.iter().zip(h_pow_bytes[1..].iter()) {
             let macs = self
                 .vm
                 .get_macs(hp_ref)
                 .map_err(|e| anyhow!("QS-1 server get_macs(H^j): {e}"))?;
-            debug_assert_eq!(macs_to_bytes_16(macs), hp_bytes);
+            debug_assert!(
+                secret_macs_eq_16(macs, hp_bytes),
+                "QS-1 server MAC pointer bits mismatch (H^j)"
+            );
             h_powers.0.push(AuthElemProver {
-                val: bytes_to_ghash_block(&hp_bytes),
+                val: bytes_to_ghash_block(hp_bytes),
                 mac: macs_to_ghash_vole(macs),
             });
         }
@@ -3189,7 +3221,10 @@ impl Qs1ServerState {
             .vm
             .get_macs(r_mask_ref)
             .map_err(|e| anyhow!("QS-1 server get_macs(r_mask): {e}"))?;
-        debug_assert_eq!(macs_to_bytes_16(r_mask_macs), *r_mask_bytes);
+        debug_assert!(
+            secret_macs_eq_16(r_mask_macs, &r_mask_bytes),
+            "QS-1 server MAC pointer bits mismatch (r_mask)"
+        );
         let r_mask_auth = ZeroizeAuthProver(AuthElemProver {
             val: bytes_to_ghash_block(&r_mask_bytes),
             mac: macs_to_ghash_vole(r_mask_macs),
@@ -3202,7 +3237,10 @@ impl Qs1ServerState {
                     .vm
                     .get_macs(r_ref)
                     .map_err(|e| anyhow!("QS-1 server get_macs(ole_chk_mask): {e}"))?;
-                debug_assert_eq!(macs_to_bytes_16(macs), *bytes);
+                debug_assert!(
+                    secret_macs_eq_16(macs, &bytes),
+                    "QS-1 server MAC pointer bits mismatch (ole_chk_mask)"
+                );
                 Some(ZeroizeAuthProver(AuthElemProver {
                     val: bytes_to_ghash_block(&bytes),
                     mac: macs_to_ghash_vole(macs),
@@ -3519,7 +3557,10 @@ impl Qs1ServerState {
             .vm
             .get_macs(rec_handles.e_k_j0_ref)
             .map_err(|e| anyhow!("QS-1 server body get_macs(E_K(J_0)): {e}"))?;
-        debug_assert_eq!(macs_to_bytes_16(e_k_j0_macs), *e_k_j0_bytes);
+        debug_assert!(
+            secret_macs_eq_16(e_k_j0_macs, &e_k_j0_bytes),
+            "QS-1 server MAC pointer bits mismatch (body E_K(J_0))"
+        );
         let e_k_j0_auth = ZeroizeAuthProver(AuthElemProver {
             val: bytes_to_ghash_block(&e_k_j0_bytes),
             mac: macs_to_ghash_vole(e_k_j0_macs),
@@ -3528,14 +3569,17 @@ impl Qs1ServerState {
 
         let mut h_powers = ZeroizeAuthProverVec(Vec::with_capacity(m + 2));
         h_powers.0.push(self.h_auth);
-        for (&hp_ref, &hp_bytes) in h_pow_refs.iter().zip(h_pow_bytes[1..].iter()) {
+        for (&hp_ref, hp_bytes) in h_pow_refs.iter().zip(h_pow_bytes[1..].iter()) {
             let macs = self
                 .vm
                 .get_macs(hp_ref)
                 .map_err(|e| anyhow!("QS-1 server body get_macs(H^j): {e}"))?;
-            debug_assert_eq!(macs_to_bytes_16(macs), hp_bytes);
+            debug_assert!(
+                secret_macs_eq_16(macs, hp_bytes),
+                "QS-1 server MAC pointer bits mismatch (body H^j)"
+            );
             h_powers.0.push(AuthElemProver {
-                val: bytes_to_ghash_block(&hp_bytes),
+                val: bytes_to_ghash_block(hp_bytes),
                 mac: macs_to_ghash_vole(macs),
             });
         }
@@ -3545,6 +3589,10 @@ impl Qs1ServerState {
             .vm
             .get_macs(r_mask_ref)
             .map_err(|e| anyhow!("QS-1 server body get_macs(r_mask): {e}"))?;
+        debug_assert!(
+            secret_macs_eq_16(r_mask_macs, &r_mask_bytes),
+            "QS-1 server MAC pointer bits mismatch (body r_mask)"
+        );
         let r_mask_auth = ZeroizeAuthProver(AuthElemProver {
             val: bytes_to_ghash_block(&r_mask_bytes),
             mac: macs_to_ghash_vole(r_mask_macs),
@@ -8818,5 +8866,74 @@ mod tests {
         drop(qs1_v);
         wire.close().await;
         Ok(())
+    }
+
+    #[test]
+    fn alloc_pub_secret_array_assigns_public_inputs_by_ref_on_prover_and_verifier() {
+        let keystream = Zeroizing::new([
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ]);
+
+        // 1. ZkProver (QS-2 client role) via `&mut dyn Vm<Binary>`.
+        let ferret_p = DualFerretClient::new();
+        let mut prover_vm = ZkProver::new(Default::default(), ferret_p.qs2_receiver.clone());
+        let prover_ref = alloc_pub_secret_array(&mut prover_vm, &keystream).unwrap();
+        assert_eq!(prover_vm.get(prover_ref).unwrap(), Some(*keystream));
+
+        // 2. ZkVerifier (QS-2 server role) via `&mut dyn Vm<Binary>`.
+        let ferret_v = DualFerretServer::new();
+        let mut verifier_vm = ZkVerifier::new(
+            Default::default(),
+            ferret_v.delta_v,
+            ferret_v.qs2_sender.clone(),
+        );
+        let verifier_ref = alloc_pub_secret_array(&mut verifier_vm, &keystream).unwrap();
+        assert_eq!(verifier_vm.get(verifier_ref).unwrap(), Some(*keystream));
+    }
+
+    #[test]
+    fn secret_macs_eq_16_verifies_constant_time_without_leaking_secret_bytes_on_panic() {
+        let expected: [u8; 16] = [
+            0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE, 0x13, 0x37, 0x42, 0x99, 0x71, 0x82,
+            0x93, 0xA4,
+        ];
+        let mut wrong = expected;
+        wrong[7] ^= 0x01;
+
+        let make_macs = |bytes: &[u8; 16]| -> Vec<Mac> {
+            let mut macs = Vec::with_capacity(128);
+            for &b in bytes {
+                for bit in 0..8 {
+                    let ptr = ((b >> bit) & 1) != 0;
+                    let mut blk = Block::ZERO;
+                    blk.set_lsb(ptr);
+                    macs.push(Mac::from(blk));
+                }
+            }
+            macs
+        };
+
+        let matching_macs = make_macs(&expected);
+        assert!(secret_macs_eq_16(&matching_macs, &expected));
+
+        let mismatched_macs = make_macs(&wrong);
+        assert!(!secret_macs_eq_16(&mismatched_macs, &expected));
+
+        // Verify a panic using the fixed-message pattern never includes any secret byte values.
+        let fixed_msg = "QS-1 server MAC pointer bits mismatch (H)";
+        let panic_res = std::panic::catch_unwind(|| {
+            assert!(secret_macs_eq_16(&mismatched_macs, &expected), "{fixed_msg}");
+        });
+        let payload = panic_res.expect_err("mismatched secret MACs must trigger assertion");
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .expect("string panic payload");
+        assert_eq!(msg, fixed_msg);
+        assert!(!msg.contains("222")); // 0xDE decimal
+        assert!(!msg.contains("173")); // 0xAD decimal
+        assert!(!msg.contains("de"));
     }
 }

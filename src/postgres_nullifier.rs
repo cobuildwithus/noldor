@@ -158,15 +158,15 @@ $$;
 "#;
 
 const VERIFY_TABLE_PERSISTENCE_SQL: &str = r#"
-WITH RECURSIVE rel_tree(oid, relkind, relpersistence) AS (
-    SELECT t.oid, t.relkind, t.relpersistence
+WITH RECURSIVE rel_tree(oid, relkind, relpersistence, relispartition) AS (
+    SELECT t.oid, t.relkind, t.relpersistence, t.relispartition
     FROM pg_catalog.pg_class t
     JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
     WHERE n.nspname = 'public'
       AND t.relname = $1
       AND t.relkind IN ('r', 'p')
     UNION
-    SELECT child.oid, child.relkind, child.relpersistence
+    SELECT child.oid, child.relkind, child.relpersistence, child.relispartition
     FROM rel_tree parent
     JOIN pg_catalog.pg_inherits inh ON inh.inhparent = parent.oid
     JOIN pg_catalog.pg_class child ON child.oid = inh.inhrelid
@@ -178,9 +178,33 @@ SELECT EXISTS (SELECT 1 FROM rel_tree)
        WHERE relpersistence <> 'p'
           OR relkind NOT IN ('r', 'p')
    )
+   AND NOT EXISTS (
+       SELECT 1
+       FROM rel_tree node
+       JOIN pg_catalog.pg_inherits inh
+         ON inh.inhparent = node.oid OR inh.inhrelid = node.oid
+       JOIN pg_catalog.pg_class p ON p.oid = inh.inhparent
+       JOIN pg_catalog.pg_class c ON c.oid = inh.inhrelid
+       WHERE p.relkind <> 'p'
+          OR NOT c.relispartition
+   )
 "#;
 
 const VERIFY_UNIQUE_INDEX_SQL: &str = r#"
+WITH RECURSIVE rel_tree(oid) AS (
+    SELECT t.oid
+    FROM pg_catalog.pg_class t
+    JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = 'public'
+      AND t.relname = $1
+      AND t.relkind IN ('r', 'p')
+      AND t.relpersistence = 'p'
+    UNION
+    SELECT child.oid
+    FROM rel_tree parent
+    JOIN pg_catalog.pg_inherits inh ON inh.inhparent = parent.oid
+    JOIN pg_catalog.pg_class child ON child.oid = inh.inhrelid
+)
 SELECT EXISTS (
     SELECT 1
     FROM pg_catalog.pg_class t
@@ -196,6 +220,12 @@ SELECT EXISTS (
       AND i.indimmediate
       AND i.indpred IS NULL
       AND i.indexprs IS NULL
+      AND NOT EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_constraint con
+          WHERE con.conindid = i.indexrelid
+            AND con.condeferrable
+      )
       AND i.indnkeyatts = pg_catalog.array_length($2::text[], 1)
       AND (
           SELECT pg_catalog.array_agg(a.attname::text ORDER BY a.attname::text COLLATE "C")
@@ -209,13 +239,47 @@ SELECT EXISTS (
             AND a.attnotnull
       ) = $2::text[]
 )
+   AND NOT EXISTS (
+       SELECT 1
+       FROM rel_tree node
+       JOIN pg_catalog.pg_inherits inh
+         ON inh.inhparent = node.oid OR inh.inhrelid = node.oid
+       JOIN pg_catalog.pg_class p ON p.oid = inh.inhparent
+       JOIN pg_catalog.pg_class c ON c.oid = inh.inhrelid
+       WHERE p.relkind <> 'p'
+          OR NOT c.relispartition
+   )
+   AND NOT EXISTS (
+       SELECT 1
+       FROM rel_tree rt
+       JOIN pg_catalog.pg_index i ON i.indrelid = rt.oid
+       LEFT JOIN pg_catalog.pg_constraint con ON con.conindid = i.indexrelid
+       WHERE i.indisunique
+         AND i.indpred IS NULL
+         AND i.indexprs IS NULL
+         AND (NOT i.indimmediate OR con.condeferrable IS TRUE)
+         AND (
+             SELECT pg_catalog.array_agg(attname ORDER BY attname COLLATE "C")
+             FROM (
+                 SELECT DISTINCT a.attname::text AS attname
+                 FROM pg_catalog.unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                 JOIN pg_catalog.pg_attribute a
+                   ON a.attrelid = rt.oid
+                  AND a.attnum = k.attnum
+                  AND NOT a.attisdropped
+                 WHERE k.ord <= i.indnkeyatts
+                   AND k.attnum > 0
+             ) cols
+         ) = $2::text[]
+   )
 "#;
 
 const ENSURE_DURABLE_SYNCHRONOUS_COMMIT_SQL: &str = "SELECT CASE \
      WHEN pg_catalog.current_setting('synchronous_commit') IN ('local', 'on', 'remote_write', 'remote_apply') \
          THEN pg_catalog.current_setting('synchronous_commit') \
      ELSE pg_catalog.set_config('synchronous_commit', 'local', true) \
-     END";
+     END, \
+     pg_catalog.current_setting('fsync')";
 
 const UPSERT_EPOCH_SQL: &str = "INSERT INTO public.noldor_epochs (epoch, domain_id, max_account_tasks) \
      VALUES ($1, $2, $3) ON CONFLICT (epoch) DO NOTHING";
@@ -257,15 +321,63 @@ fn is_durable_synchronous_commit(value: &str) -> bool {
     matches!(value, "local" | "on" | "remote_write" | "remote_apply")
 }
 
+fn is_durable_fsync(value: &str) -> bool {
+    value == "on"
+}
+
+/// Discards a checked-out pool connection via `deadpool_postgres::Object::take` on `Drop` unless
+/// explicitly marked reusable after the transaction reaches a known clean idle state (committed or
+/// rolled back cleanly). Guarantees that caller future cancellation (e.g., an outer
+/// `tokio::time::timeout` dropping the future mid-query or mid-commit) never recycles an
+/// in-flight/dirty client under `RecyclingMethod::Fast`.
+struct PooledClientGuard {
+    client: Option<deadpool_postgres::Object>,
+    reusable: bool,
+}
+
+impl PooledClientGuard {
+    fn new(client: deadpool_postgres::Object) -> Self {
+        Self {
+            client: Some(client),
+            reusable: false,
+        }
+    }
+
+    fn client_mut(&mut self) -> &mut deadpool_postgres::Object {
+        self.client
+            .as_mut()
+            .expect("pooled Postgres client present until drop")
+    }
+
+    fn mark_reusable(&mut self) {
+        self.reusable = true;
+    }
+}
+
+impl Drop for PooledClientGuard {
+    fn drop(&mut self) {
+        if !self.reusable
+            && let Some(client) = self.client.take()
+        {
+            let _ = deadpool_postgres::Object::take(client);
+        }
+    }
+}
+
 async fn ensure_durable_synchronous_commit(tx: &Transaction<'_>) -> Result<()> {
     let row = tx
         .query_typed_one(ENSURE_DURABLE_SYNCHRONOUS_COMMIT_SQL, &[])
         .await
-        .context("failed to enforce durable Postgres synchronous_commit")?;
-    let effective: &str = row.try_get(0)?;
+        .context("failed to enforce durable Postgres synchronous_commit and fsync")?;
+    let effective_sync: &str = row.try_get(0)?;
+    let effective_fsync: &str = row.try_get(1)?;
     ensure!(
-        is_durable_synchronous_commit(effective),
-        "Postgres transaction refused durable synchronous_commit (effective={effective:?})"
+        is_durable_synchronous_commit(effective_sync),
+        "Postgres transaction refused durable synchronous_commit (effective={effective_sync:?})"
+    );
+    ensure!(
+        is_durable_fsync(effective_fsync),
+        "Postgres server has fsync disabled (fsync={effective_fsync:?}); durable nullifier storage requires fsync=on"
     );
     Ok(())
 }
@@ -278,7 +390,7 @@ async fn verify_permanent_table(tx: &Transaction<'_>, table: &str) -> Result<()>
     let permanent: bool = row.try_get(0)?;
     ensure!(
         permanent,
-        "Postgres nullifier schema drift: public.{table} (or an attached partition) is not a permanent WAL-logged table (relpersistence='p')"
+        "Postgres nullifier schema drift: public.{table} (or an attached child/partition) is not a permanent WAL-logged table (relpersistence='p') or uses unsupported non-partition table inheritance"
     );
     Ok(())
 }
@@ -304,7 +416,7 @@ async fn verify_unique_index(
     let valid: bool = row.try_get(0)?;
     ensure!(
         valid,
-        "Postgres nullifier schema drift: missing valid ready immediate non-partial NOT NULL unique index on permanent table public.{table} ({})",
+        "Postgres nullifier schema drift: missing valid ready immediate non-partial NOT NULL unique index (or found conflicting deferrable arbiter / non-partition inheritance) on permanent table public.{table} ({})",
         sorted_columns.join(", ")
     );
     Ok(())
@@ -343,11 +455,12 @@ impl PostgresNullifierStore {
         let (domain, epoch) = domain_and_epoch(&binding)?;
         let pool = cfg.pool()?;
         let deadline = Instant::now() + cfg.query_timeout;
-        let mut client = timeout_at(deadline, pool.get())
+        let client = timeout_at(deadline, pool.get())
             .await
             .context("Postgres nullifier initialization timed out")??;
+        let mut guard = PooledClientGuard::new(client);
         let init_res: Result<()> = match timeout_at(deadline, async {
-            let tx = client.transaction().await?;
+            let tx = guard.client_mut().transaction().await?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             tx.batch_execute(&set_local_statement_timeout_sql(remaining))
                 .await?;
@@ -394,9 +507,10 @@ impl PostgresNullifierStore {
             Ok(inner) => inner,
             Err(_) => Err(anyhow!("Postgres nullifier initialization timed out")),
         };
-        if init_res.is_err() {
-            let _ = deadpool_postgres::Object::take(client);
+        if init_res.is_ok() {
+            guard.mark_reusable();
         }
+        drop(guard);
         init_res?;
         Ok(Self {
             pool,
@@ -414,11 +528,12 @@ impl PostgresNullifierStore {
         budget: Duration,
     ) -> Result<Vec<Row>> {
         let deadline = Instant::now() + budget;
-        let mut client = timeout_at(deadline, self.pool.get())
+        let client = timeout_at(deadline, self.pool.get())
             .await
             .context("Postgres nullifier query timed out")??;
+        let mut guard = PooledClientGuard::new(client);
         let res = match timeout_at(deadline, async {
-            let tx = client.transaction().await?;
+            let tx = guard.client_mut().transaction().await?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             tx.batch_execute(&format!(
                 "SET LOCAL TRANSACTION READ ONLY; {}",
@@ -434,9 +549,10 @@ impl PostgresNullifierStore {
             Ok(inner) => inner,
             Err(_) => Err(anyhow!("Postgres nullifier query timed out")),
         };
-        if res.is_err() {
-            let _ = deadpool_postgres::Object::take(client);
+        if res.is_ok() {
+            guard.mark_reusable();
         }
+        drop(guard);
         res
     }
 
@@ -458,132 +574,96 @@ impl AsyncNullifierStore for PostgresNullifierStore {
         let nullifier = decode_digest(nullifier)?;
         let quota = quota.map(decode_digest).transpose()?;
         let deadline = Instant::now() + self.query_timeout;
-        let mut client = timeout_at(deadline, self.pool.get())
+        let client = timeout_at(deadline, self.pool.get())
             .await
             .context("Postgres nullifier connection timed out")??;
-        let mut discard_conn = false;
-        let result: Result<bool> = async {
-            let tx = match timeout_at(deadline, client.transaction()).await {
-                Ok(Ok(tx)) => tx,
-                Ok(Err(err)) => {
-                    discard_conn = true;
-                    return Err(err.into());
-                }
-                Err(_) => {
-                    discard_conn = true;
-                    bail!("Postgres nullifier transaction start timed out");
-                }
-            };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match timeout_at(
-                deadline,
-                tx.batch_execute(&set_local_statement_timeout_sql(remaining)),
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    discard_conn = true;
-                    return Err(err.into());
-                }
-                Err(_) => {
-                    discard_conn = true;
-                    bail!("Postgres nullifier statement_timeout setup timed out");
-                }
-            }
-            match timeout_at(deadline, ensure_durable_synchronous_commit(&tx)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    discard_conn = true;
-                    return Err(err);
-                }
-                Err(_) => {
-                    discard_conn = true;
-                    bail!("Postgres nullifier synchronous_commit setup timed out");
-                }
-            }
-            let rows = match timeout_at(
-                deadline,
-                tx.query_typed(
-                    CHECK_AND_RECORD_SQL,
-                    &[
-                        (&self.domain, Type::BYTEA),
-                        (&task, Type::TEXT),
-                        (&nullifier, Type::BYTEA),
-                        (&quota, Type::BYTEA),
-                        (&self.max_account_tasks, Type::INT4),
-                    ],
-                ),
-            )
-            .await
-            {
-                Ok(Ok(rows)) => rows,
-                Ok(Err(err)) => {
-                    let is_quota = err.as_db_error().is_some_and(|e| {
-                        e.code().code() == "P0001" && e.message() == "NOLDOR_QUOTA_EXCEEDED"
-                    });
-                    if is_quota {
-                        if !matches!(timeout_at(deadline, tx.rollback()).await, Ok(Ok(()))) {
-                            discard_conn = true;
-                        }
-                        bail!("per-account task capacity reached");
+        let mut guard = PooledClientGuard::new(client);
+        let tx = match timeout_at(deadline, guard.client_mut().transaction()).await {
+            Ok(Ok(tx)) => tx,
+            Ok(Err(err)) => return Err(err.into()),
+            Err(_) => bail!("Postgres nullifier transaction start timed out"),
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match timeout_at(
+            deadline,
+            tx.batch_execute(&set_local_statement_timeout_sql(remaining)),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err.into()),
+            Err(_) => bail!("Postgres nullifier statement_timeout setup timed out"),
+        }
+        match timeout_at(deadline, ensure_durable_synchronous_commit(&tx)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(_) => bail!("Postgres nullifier synchronous_commit setup timed out"),
+        }
+        let rows = match timeout_at(
+            deadline,
+            tx.query_typed(
+                CHECK_AND_RECORD_SQL,
+                &[
+                    (&self.domain, Type::BYTEA),
+                    (&task, Type::TEXT),
+                    (&nullifier, Type::BYTEA),
+                    (&quota, Type::BYTEA),
+                    (&self.max_account_tasks, Type::INT4),
+                ],
+            ),
+        )
+        .await
+        {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(err)) => {
+                let is_quota = err.as_db_error().is_some_and(|e| {
+                    e.code().code() == "P0001" && e.message() == "NOLDOR_QUOTA_EXCEEDED"
+                });
+                if is_quota {
+                    if matches!(timeout_at(deadline, tx.rollback()).await, Ok(Ok(()))) {
+                        guard.mark_reusable();
                     }
-                    discard_conn = true;
-                    return Err(err.into());
+                    bail!("per-account task capacity reached");
                 }
-                Err(_) => {
-                    // Explicit transaction was never committed; closing the connection discards
-                    // any uncommitted server work cleanly.
-                    discard_conn = true;
-                    bail!("Postgres nullifier query timed out");
-                }
-            };
-            let [row] = rows.as_slice() else {
-                discard_conn = true;
-                bail!("unexpected nullifier registration row count");
-            };
-            let status = match row.try_get::<_, &str>(0) {
-                Ok(s) => s,
-                Err(err) => {
-                    discard_conn = true;
-                    return Err(err.into());
-                }
-            };
-            let inserted = match status {
-                "inserted" => true,
-                "duplicate" => false,
-                _ => {
-                    discard_conn = true;
-                    bail!("invalid nullifier registration result");
-                }
-            };
-            if !inserted {
-                if !matches!(timeout_at(deadline, tx.rollback()).await, Ok(Ok(()))) {
-                    discard_conn = true;
-                }
-                return Ok(false);
+                return Err(err.into());
             }
-            match timeout_at(deadline, tx.commit()).await {
-                Ok(Ok(())) => Ok(true),
-                Ok(Err(err)) => {
-                    discard_conn = true;
-                    bail!(
-                        "NULLIFIER_PERSIST_INDETERMINATE: Postgres nullifier commit failed after registration (registration may already be committed): {err}"
-                    );
-                }
-                Err(_) => {
-                    discard_conn = true;
-                    bail!(
-                        "NULLIFIER_PERSIST_INDETERMINATE: Postgres nullifier commit acknowledgement timed out (registration may already be committed)"
-                    );
-                }
+            Err(_) => {
+                // Explicit transaction was never committed; dropping `guard` discards
+                // the connection and any uncommitted server work cleanly.
+                bail!("Postgres nullifier query timed out");
+            }
+        };
+        let [row] = rows.as_slice() else {
+            bail!("unexpected nullifier registration row count");
+        };
+        let status = row.try_get::<_, &str>(0)?;
+        let inserted = match status {
+            "inserted" => true,
+            "duplicate" => false,
+            _ => bail!("invalid nullifier registration result"),
+        };
+        if !inserted {
+            if matches!(timeout_at(deadline, tx.rollback()).await, Ok(Ok(()))) {
+                guard.mark_reusable();
+            }
+            return Ok(false);
+        }
+        match timeout_at(deadline, tx.commit()).await {
+            Ok(Ok(())) => {
+                guard.mark_reusable();
+                Ok(true)
+            }
+            Ok(Err(err)) => {
+                bail!(
+                    "NULLIFIER_PERSIST_INDETERMINATE: Postgres nullifier commit failed after registration (registration may already be committed): {err}"
+                );
+            }
+            Err(_) => {
+                bail!(
+                    "NULLIFIER_PERSIST_INDETERMINATE: Postgres nullifier commit acknowledgement timed out (registration may already be committed)"
+                );
             }
         }
-        .await;
-        if discard_conn {
-            let _ = deadpool_postgres::Object::take(client);
-        }
-        result
     }
 
     async fn contains(&self, task: &str, nullifier: &str) -> Result<bool> {
@@ -1109,32 +1189,53 @@ mod tests {
                                     tokio::time::sleep(Duration::from_secs(2)).await;
                                     break;
                                 }
-                                // ParseComplete, BindComplete, RowDescription(1 TEXT col), DataRow, CommandComplete, ReadyForQuery
+                                // ParseComplete, BindComplete, RowDescription, DataRow, CommandComplete, ReadyForQuery
                                 write_pg_msg(&mut sock, b'1', &[]).await.unwrap();
                                 write_pg_msg(&mut sock, b'2', &[]).await.unwrap();
-                                // RowDescription: 1 col named "res", oid 25 (TEXT), format 0 (text)
-                                let mut rd = Vec::new();
-                                rd.extend_from_slice(&1i16.to_be_bytes());
-                                rd.extend_from_slice(b"res\0");
-                                rd.extend_from_slice(&0i32.to_be_bytes()); // table oid
-                                rd.extend_from_slice(&0i16.to_be_bytes()); // col attr
-                                rd.extend_from_slice(&25i32.to_be_bytes()); // TEXT oid
-                                rd.extend_from_slice(&(-1i16).to_be_bytes()); // typlen
-                                rd.extend_from_slice(&(-1i32).to_be_bytes()); // typmod
-                                rd.extend_from_slice(&0i16.to_be_bytes()); // text format
-                                write_pg_msg(&mut sock, b'T', &rd).await.unwrap();
-                                let val: &[u8] = if q == ENSURE_DURABLE_SYNCHRONOUS_COMMIT_SQL {
-                                    b"local"
-                                } else if matches!(behavior, MockBehavior::DuplicateRollback) {
-                                    b"duplicate"
+                                if q == ENSURE_DURABLE_SYNCHRONOUS_COMMIT_SQL {
+                                    // RowDescription: 2 TEXT cols (`sync`, `fsync`)
+                                    let mut rd = Vec::new();
+                                    rd.extend_from_slice(&2i16.to_be_bytes());
+                                    for name in [b"sync\0".as_slice(), b"fsync\0".as_slice()] {
+                                        rd.extend_from_slice(name);
+                                        rd.extend_from_slice(&0i32.to_be_bytes());
+                                        rd.extend_from_slice(&0i16.to_be_bytes());
+                                        rd.extend_from_slice(&25i32.to_be_bytes());
+                                        rd.extend_from_slice(&(-1i16).to_be_bytes());
+                                        rd.extend_from_slice(&(-1i32).to_be_bytes());
+                                        rd.extend_from_slice(&0i16.to_be_bytes());
+                                    }
+                                    write_pg_msg(&mut sock, b'T', &rd).await.unwrap();
+                                    let mut dr = Vec::new();
+                                    dr.extend_from_slice(&2i16.to_be_bytes());
+                                    dr.extend_from_slice(&(5i32).to_be_bytes());
+                                    dr.extend_from_slice(b"local");
+                                    dr.extend_from_slice(&(2i32).to_be_bytes());
+                                    dr.extend_from_slice(b"on");
+                                    write_pg_msg(&mut sock, b'D', &dr).await.unwrap();
                                 } else {
-                                    b"inserted"
-                                };
-                                let mut dr = Vec::new();
-                                dr.extend_from_slice(&1i16.to_be_bytes());
-                                dr.extend_from_slice(&(val.len() as i32).to_be_bytes());
-                                dr.extend_from_slice(val);
-                                write_pg_msg(&mut sock, b'D', &dr).await.unwrap();
+                                    // RowDescription: 1 col named "res", oid 25 (TEXT), format 0 (text)
+                                    let mut rd = Vec::new();
+                                    rd.extend_from_slice(&1i16.to_be_bytes());
+                                    rd.extend_from_slice(b"res\0");
+                                    rd.extend_from_slice(&0i32.to_be_bytes()); // table oid
+                                    rd.extend_from_slice(&0i16.to_be_bytes()); // col attr
+                                    rd.extend_from_slice(&25i32.to_be_bytes()); // TEXT oid
+                                    rd.extend_from_slice(&(-1i16).to_be_bytes()); // typlen
+                                    rd.extend_from_slice(&(-1i32).to_be_bytes()); // typmod
+                                    rd.extend_from_slice(&0i16.to_be_bytes()); // text format
+                                    write_pg_msg(&mut sock, b'T', &rd).await.unwrap();
+                                    let val: &[u8] = if matches!(behavior, MockBehavior::DuplicateRollback) {
+                                        b"duplicate"
+                                    } else {
+                                        b"inserted"
+                                    };
+                                    let mut dr = Vec::new();
+                                    dr.extend_from_slice(&1i16.to_be_bytes());
+                                    dr.extend_from_slice(&(val.len() as i32).to_be_bytes());
+                                    dr.extend_from_slice(val);
+                                    write_pg_msg(&mut sock, b'D', &dr).await.unwrap();
+                                }
                                 write_pg_msg(&mut sock, b'C', b"SELECT 1\0").await.unwrap();
                                 write_pg_msg(&mut sock, b'Z', b"T").await.unwrap();
                             }
@@ -1307,6 +1408,37 @@ mod tests {
             Ok(())
         }
 
+        async fn send_two_text_col_row(
+            sock: &mut tokio::net::TcpStream,
+            val1: &[u8],
+            val2: &[u8],
+        ) -> Result<()> {
+            write_pg_msg(sock, b'1', &[]).await?;
+            write_pg_msg(sock, b'2', &[]).await?;
+            let mut rd = Vec::new();
+            rd.extend_from_slice(&2i16.to_be_bytes());
+            for name in [b"c1\0".as_slice(), b"c2\0".as_slice()] {
+                rd.extend_from_slice(name);
+                rd.extend_from_slice(&0i32.to_be_bytes());
+                rd.extend_from_slice(&0i16.to_be_bytes());
+                rd.extend_from_slice(&25i32.to_be_bytes());
+                rd.extend_from_slice(&(-1i16).to_be_bytes());
+                rd.extend_from_slice(&(-1i32).to_be_bytes());
+                rd.extend_from_slice(&0i16.to_be_bytes());
+            }
+            write_pg_msg(sock, b'T', &rd).await?;
+            let mut dr = Vec::new();
+            dr.extend_from_slice(&2i16.to_be_bytes());
+            dr.extend_from_slice(&(val1.len() as i32).to_be_bytes());
+            dr.extend_from_slice(val1);
+            dr.extend_from_slice(&(val2.len() as i32).to_be_bytes());
+            dr.extend_from_slice(val2);
+            write_pg_msg(sock, b'D', &dr).await?;
+            write_pg_msg(sock, b'C', b"SELECT 1\0").await?;
+            write_pg_msg(sock, b'Z', b"T").await?;
+            Ok(())
+        }
+
         // 2. [R14-H1 + M5] `connect_and_verify` fails closed when `VERIFY_TABLE_PERSISTENCE_SQL`
         //    returns false (e.g., UNLOGGED table or UNLOGGED partition), AND when
         //    `VERIFY_UNIQUE_INDEX_SQL` returns false (e.g., deferrable unique constraint).
@@ -1366,7 +1498,7 @@ mod tests {
                         b'S' => {
                             if let Some(q) = pending_query.take() {
                                 if q == ENSURE_DURABLE_SYNCHRONOUS_COMMIT_SQL {
-                                    send_single_col_row(&mut sock, 25, 0, b"on").await.unwrap();
+                                    send_two_text_col_row(&mut sock, b"on", b"on").await.unwrap();
                                 } else if q == VERIFY_TABLE_PERSISTENCE_SQL {
                                     persistence_queries += 1;
                                     // Fail on the 2nd table (`noldor_nullifiers`) when testing H1.
@@ -1473,7 +1605,7 @@ mod tests {
                         b'S' => {
                             if let Some(q) = pending_query.take() {
                                 assert_eq!(q, ENSURE_DURABLE_SYNCHRONOUS_COMMIT_SQL);
-                                send_single_col_row(&mut sock, 25, 0, b"off").await.unwrap();
+                                send_two_text_col_row(&mut sock, b"off", b"on").await.unwrap();
                             }
                         }
                         b'X' => break,
@@ -1620,6 +1752,391 @@ mod tests {
             );
             // Subsequent read opens a fresh connection and succeeds cleanly.
             assert!(!store.contains("task-m6", &digest).await?);
+            assert_eq!(store.pool.status().size, 1);
+            drop(store);
+            assert!(server.await.unwrap());
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn r15_h1_m1_m2_m3_inheritance_fsync_deferrable_and_cancel_discard() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. [R15-H1] Ordinary PostgreSQL table inheritance edges (parent `relkind <> 'p'` or
+        //    child `NOT relispartition`, covering both parent-to-child and ancestors) MUST be
+        //    rejected across the verified table tree in both catalog checks.
+        for required in [
+            "relispartition",
+            "inh.inhparent = node.oid OR inh.inhrelid = node.oid",
+            "p.relkind <> 'p'",
+            "NOT c.relispartition",
+        ] {
+            assert!(
+                VERIFY_TABLE_PERSISTENCE_SQL.contains(required),
+                "VERIFY_TABLE_PERSISTENCE_SQL missing R15-H1 clause {required}"
+            );
+            assert!(
+                VERIFY_UNIQUE_INDEX_SQL.contains(required),
+                "VERIFY_UNIQUE_INDEX_SQL missing R15-H1 defense-in-depth clause {required}"
+            );
+        }
+
+        // 2. [R15-M2] Matching deferrable unique index/constraint (`NOT i.indimmediate` or
+        //    `pg_constraint.condeferrable`) across the verified table/partition tree MUST be
+        //    rejected so `ON CONFLICT (...)` cannot infer a deferrable arbiter at runtime.
+        for required in [
+            "WITH RECURSIVE rel_tree",
+            "pg_catalog.pg_constraint",
+            "con.condeferrable",
+            "NOT i.indimmediate",
+            "SELECT DISTINCT a.attname::text AS attname",
+            "ORDER BY attname COLLATE \"C\"",
+        ] {
+            assert!(
+                VERIFY_UNIQUE_INDEX_SQL.contains(required),
+                "VERIFY_UNIQUE_INDEX_SQL missing R15-M2 deferrable-arbiter clause {required}"
+            );
+        }
+
+        // 3. [R15-M1] `fsync = on` MUST be checked alongside `synchronous_commit` in
+        //    `ENSURE_DURABLE_SYNCHRONOUS_COMMIT_SQL` and fail closed on any non-`'on'` value.
+        assert!(
+            ENSURE_DURABLE_SYNCHRONOUS_COMMIT_SQL.contains("pg_catalog.current_setting('fsync')"),
+            "ENSURE_DURABLE_SYNCHRONOUS_COMMIT_SQL must query fsync"
+        );
+        assert!(is_durable_fsync("on"));
+        for bad_fsync in ["off", "false", "0", "no", "ON", ""] {
+            assert!(!is_durable_fsync(bad_fsync));
+        }
+
+        async fn write_pg_msg(
+            socket: &mut tokio::net::TcpStream,
+            tag: u8,
+            body: &[u8],
+        ) -> Result<()> {
+            let len = i32::try_from(body.len() + 4)?;
+            let mut buf = Vec::with_capacity(5 + body.len());
+            buf.push(tag);
+            buf.extend_from_slice(&len.to_be_bytes());
+            buf.extend_from_slice(body);
+            socket.write_all(&buf).await?;
+            Ok(())
+        }
+
+        async fn pg_handshake(sock: &mut tokio::net::TcpStream) -> Result<()> {
+            let mut len_buf = [0u8; 4];
+            sock.read_exact(&mut len_buf).await?;
+            let startup_len = u32::from_be_bytes(len_buf) as usize;
+            let mut startup_body = vec![0u8; startup_len - 4];
+            sock.read_exact(&mut startup_body).await?;
+            write_pg_msg(sock, b'R', &0i32.to_be_bytes()).await?;
+            write_pg_msg(sock, b'Z', b"I").await?;
+            Ok(())
+        }
+
+        async fn send_text_cols(sock: &mut tokio::net::TcpStream, vals: &[&[u8]]) -> Result<()> {
+            write_pg_msg(sock, b'1', &[]).await?;
+            write_pg_msg(sock, b'2', &[]).await?;
+            let mut rd = Vec::new();
+            rd.extend_from_slice(&(vals.len() as i16).to_be_bytes());
+            for idx in 0..vals.len() {
+                rd.extend_from_slice(format!("c{idx}\0").as_bytes());
+                rd.extend_from_slice(&0i32.to_be_bytes());
+                rd.extend_from_slice(&0i16.to_be_bytes());
+                rd.extend_from_slice(&25i32.to_be_bytes());
+                rd.extend_from_slice(&(-1i16).to_be_bytes());
+                rd.extend_from_slice(&(-1i32).to_be_bytes());
+                rd.extend_from_slice(&0i16.to_be_bytes());
+            }
+            write_pg_msg(sock, b'T', &rd).await?;
+            let mut dr = Vec::new();
+            dr.extend_from_slice(&(vals.len() as i16).to_be_bytes());
+            for v in vals {
+                dr.extend_from_slice(&(v.len() as i32).to_be_bytes());
+                dr.extend_from_slice(v);
+            }
+            write_pg_msg(sock, b'D', &dr).await?;
+            write_pg_msg(sock, b'C', b"SELECT 1\0").await?;
+            write_pg_msg(sock, b'Z', b"T").await?;
+            Ok(())
+        }
+
+        // 3a. [R15-M1] `connect_and_verify` and `check_and_record` MUST fail closed when
+        //     `synchronous_commit = 'on'` but `fsync = 'off'`, NEVER executing registration or
+        //     COMMIT, and discarding the connection from the pool.
+        for test_startup in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let mut cfg = config(&format!("postgres://fixture@{addr}/fixture?sslmode=disable"));
+            cfg.allow_insecure_tls = true;
+            let digest = "56".repeat(48);
+            let binding = cluster("ep-r15-m1", &digest);
+            let (domain, _) = domain_and_epoch(&binding)?;
+
+            let server = tokio::spawn(async move {
+                let mut observed = Vec::new();
+                let (mut sock, _) = listener.accept().await.unwrap();
+                pg_handshake(&mut sock).await.unwrap();
+                let mut pending: Option<String> = None;
+                loop {
+                    let mut hdr = [0u8; 5];
+                    if sock.read_exact(&mut hdr).await.is_err() {
+                        break;
+                    }
+                    let tag = hdr[0];
+                    let body_len =
+                        u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+                    let mut body = vec![0u8; body_len];
+                    if sock.read_exact(&mut body).await.is_err() {
+                        break;
+                    }
+                    match tag {
+                        b'Q' => {
+                            let sql = String::from_utf8_lossy(
+                                body.strip_suffix(&[0]).unwrap_or(&body),
+                            )
+                            .to_string();
+                            observed.push(sql);
+                            write_pg_msg(&mut sock, b'C', b"OK\0").await.unwrap();
+                            write_pg_msg(&mut sock, b'Z', b"T").await.unwrap();
+                        }
+                        b'P' => {
+                            if let Some(first_nul) = body.iter().position(|&b| b == 0)
+                                && let Some(q_end) =
+                                    body[first_nul + 1..].iter().position(|&b| b == 0)
+                            {
+                                let q = String::from_utf8_lossy(
+                                    &body[first_nul + 1..first_nul + 1 + q_end],
+                                )
+                                .to_string();
+                                observed.push(q.clone());
+                                pending = Some(q);
+                            }
+                        }
+                        b'S' => {
+                            if let Some(q) = pending.take() {
+                                assert_eq!(q, ENSURE_DURABLE_SYNCHRONOUS_COMMIT_SQL);
+                                send_text_cols(&mut sock, &[b"on", b"off"]).await.unwrap();
+                            }
+                        }
+                        b'X' => break,
+                        _ => {}
+                    }
+                }
+                observed
+            });
+
+            if test_startup {
+                let err = PostgresNullifierStore::connect_and_verify(cfg, binding)
+                    .await
+                    .err()
+                    .expect("fsync=off MUST fail connect_and_verify");
+                assert!(
+                    format!("{err:#}").contains("fsync"),
+                    "unexpected startup fsync error: {err:#}"
+                );
+            } else {
+                let store = PostgresNullifierStore {
+                    pool: cfg.pool()?,
+                    binding,
+                    domain,
+                    max_account_tasks: 2,
+                    query_timeout: Duration::from_secs(2),
+                };
+                let err = store
+                    .check_and_record("task-fsync-off", &digest, None)
+                    .await
+                    .expect_err("fsync=off MUST fail check_and_record");
+                assert!(
+                    format!("{err:#}").contains("fsync"),
+                    "unexpected runtime fsync error: {err:#}"
+                );
+                assert_eq!(
+                    store.pool.status().size,
+                    0,
+                    "fsync=off connection MUST be discarded from pool"
+                );
+                drop(store);
+            }
+            let observed = server.await.unwrap();
+            assert!(!observed.iter().any(|s| s == CHECK_AND_RECORD_SQL));
+            assert!(!observed.iter().any(|s| s.to_ascii_uppercase().starts_with("COMMIT")));
+        }
+
+        // 4. [R15-M3] Outer caller cancellation (`tokio::time::timeout` dropping `check_and_record`
+        //    mid-query AND mid-commit while internal `query_timeout` is still far away) MUST
+        //    discard the in-flight connection via `PooledClientGuard` (`Object::take`), so the
+        //    next borrower on a `max_conns = 1` pool gets a FRESH TCP connection instead of
+        //    queueing behind the cancelled connection!
+        for cancel_during_commit in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let mut cfg = config(&format!("postgres://fixture@{addr}/fixture?sslmode=disable"));
+            cfg.allow_insecure_tls = true;
+            cfg.max_conns = 1;
+            cfg.query_timeout = Duration::from_secs(5);
+            let digest = "78".repeat(48);
+            let binding = cluster("ep-r15-m3", &digest);
+            let (domain, _) = domain_and_epoch(&binding)?;
+            let store = PostgresNullifierStore {
+                pool: cfg.pool()?,
+                binding,
+                domain,
+                max_account_tasks: 2,
+                query_timeout: Duration::from_secs(5),
+            };
+
+            let server = tokio::spawn(async move {
+                // Connection 1: stalls on CHECK_AND_RECORD_SQL or COMMIT until outer caller cancels.
+                let (mut sock1, _) = listener.accept().await.unwrap();
+                let conn1_task = tokio::spawn(async move {
+                    pg_handshake(&mut sock1).await.unwrap();
+                    let mut pending: Option<String> = None;
+                    loop {
+                        let mut hdr = [0u8; 5];
+                        if sock1.read_exact(&mut hdr).await.is_err() {
+                            break;
+                        }
+                        let tag = hdr[0];
+                        let body_len =
+                            u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+                        let mut body = vec![0u8; body_len];
+                        if sock1.read_exact(&mut body).await.is_err() {
+                            break;
+                        }
+                        match tag {
+                            b'Q' => {
+                                let sql = String::from_utf8_lossy(
+                                    body.strip_suffix(&[0]).unwrap_or(&body),
+                                )
+                                .to_ascii_uppercase();
+                                if cancel_during_commit && sql.starts_with("COMMIT") {
+                                    tokio::time::sleep(Duration::from_secs(2)).await;
+                                    break;
+                                }
+                                write_pg_msg(&mut sock1, b'C', b"OK\0").await.unwrap();
+                                write_pg_msg(&mut sock1, b'Z', b"T").await.unwrap();
+                            }
+                            b'P' => {
+                                if let Some(first_nul) = body.iter().position(|&b| b == 0)
+                                    && let Some(q_end) =
+                                        body[first_nul + 1..].iter().position(|&b| b == 0)
+                                {
+                                    pending = Some(
+                                        String::from_utf8_lossy(
+                                            &body[first_nul + 1..first_nul + 1 + q_end],
+                                        )
+                                        .to_string(),
+                                    );
+                                }
+                            }
+                            b'S' => {
+                                if let Some(q) = pending.take() {
+                                    if q == ENSURE_DURABLE_SYNCHRONOUS_COMMIT_SQL {
+                                        send_text_cols(&mut sock1, &[b"local", b"on"])
+                                            .await
+                                            .unwrap();
+                                    } else if q == CHECK_AND_RECORD_SQL {
+                                        if !cancel_during_commit {
+                                            tokio::time::sleep(Duration::from_secs(2)).await;
+                                            break;
+                                        }
+                                        send_text_cols(&mut sock1, &[b"inserted"]).await.unwrap();
+                                    }
+                                }
+                            }
+                            b'X' => break,
+                            _ => {}
+                        }
+                    }
+                });
+
+                // Connection 2: MUST be a fresh TCP connection proving conn1 was discarded on drop!
+                let (mut sock2, _) = listener.accept().await.unwrap();
+                pg_handshake(&mut sock2).await.unwrap();
+                let mut pending2: Option<String> = None;
+                loop {
+                    let mut hdr = [0u8; 5];
+                    if sock2.read_exact(&mut hdr).await.is_err() {
+                        break;
+                    }
+                    let tag = hdr[0];
+                    let body_len =
+                        u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+                    let mut body = vec![0u8; body_len];
+                    if sock2.read_exact(&mut body).await.is_err() {
+                        break;
+                    }
+                    match tag {
+                        b'Q' => {
+                            let sql = String::from_utf8_lossy(
+                                body.strip_suffix(&[0]).unwrap_or(&body),
+                            )
+                            .to_ascii_uppercase();
+                            let z = if sql.starts_with("COMMIT") || sql.starts_with("ROLLBACK") {
+                                b"I"
+                            } else {
+                                b"T"
+                            };
+                            write_pg_msg(&mut sock2, b'C', b"OK\0").await.unwrap();
+                            write_pg_msg(&mut sock2, b'Z', z).await.unwrap();
+                        }
+                        b'P' => {
+                            if let Some(first_nul) = body.iter().position(|&b| b == 0)
+                                && let Some(q_end) =
+                                    body[first_nul + 1..].iter().position(|&b| b == 0)
+                            {
+                                pending2 = Some(
+                                    String::from_utf8_lossy(
+                                        &body[first_nul + 1..first_nul + 1 + q_end],
+                                    )
+                                    .to_string(),
+                                );
+                            }
+                        }
+                        b'S' => {
+                            if let Some(q) = pending2.take() {
+                                if q == ENSURE_DURABLE_SYNCHRONOUS_COMMIT_SQL {
+                                    send_text_cols(&mut sock2, &[b"local", b"on"]).await.unwrap();
+                                } else {
+                                    send_text_cols(&mut sock2, &[b"inserted"]).await.unwrap();
+                                }
+                            }
+                        }
+                        b'X' => break,
+                        _ => {}
+                    }
+                }
+                conn1_task.abort();
+                true
+            });
+
+            // Cancel via outer `tokio::time::timeout` MUCH shorter than `store.query_timeout` (5s).
+            let cancelled = tokio::time::timeout(
+                Duration::from_millis(120),
+                store.check_and_record("task-cancel", &digest, None),
+            )
+            .await;
+            assert!(
+                cancelled.is_err(),
+                "outer caller timeout must drop check_and_record future mid-flight"
+            );
+            assert_eq!(
+                store.pool.status().size,
+                0,
+                "dropping check_and_record future (cancel_during_commit={cancel_during_commit}) MUST discard connection via PooledClientGuard"
+            );
+
+            // Subsequent borrower on `max_conns = 1` pool opens a fresh connection cleanly!
+            let next_res = tokio::time::timeout(
+                Duration::from_secs(2),
+                store.check_and_record("task-after-cancel", &digest, None),
+            )
+            .await
+            .expect("subsequent call must not queue behind cancelled connection")?;
+            assert!(next_res);
             assert_eq!(store.pool.status().size, 1);
             drop(store);
             assert!(server.await.unwrap());
