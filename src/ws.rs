@@ -1845,16 +1845,23 @@ pub fn encode_ws_frame(
 ///
 /// Samples a fresh 4-byte CSPRNG masking key when `client_to_server == true`.
 pub fn encode_ws_message(msg: &WsMessage, client_to_server: bool) -> Result<Vec<u8>> {
-    let mask_key = if client_to_server {
-        let mut key = [0u8; 4];
-        SystemRandom::new()
-            .fill(&mut key)
-            .map_err(|_| anyhow!("CSPRNG failed generating WebSocket masking key"))?;
-        Some(key)
-    } else {
-        None
-    };
+    let mask = client_to_server.then(sample_ws_mask_key).transpose()?;
+    encode_message(msg, mask)
+}
 
+pub fn sample_ws_mask_key() -> Result<[u8; 4]> {
+    let mut key = [0; 4];
+    SystemRandom::new()
+        .fill(&mut key)
+        .map_err(|_| anyhow!("CSPRNG failed generating WebSocket masking key"))?;
+    Ok(key)
+}
+
+pub fn encode_ws_message_with_mask(msg: &WsMessage, mask_key: [u8; 4]) -> Result<Vec<u8>> {
+    encode_message(msg, Some(mask_key))
+}
+
+fn encode_message(msg: &WsMessage, mask_key: Option<[u8; 4]>) -> Result<Vec<u8>> {
     match msg {
         WsMessage::Text(s) => encode_ws_frame(WsOpcode::Text, s.as_bytes(), mask_key),
         WsMessage::Binary(b) => encode_ws_frame(WsOpcode::Binary, b, mask_key),
@@ -2772,6 +2779,34 @@ impl CodexWsTurnTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v6_mask_reconstructs_exact_client_text_frame() -> Result<()> {
+        let key = sample_ws_mask_key()?;
+        let mut changed = key;
+        changed[0] ^= 1;
+        for len in [0, 1, 125, 126, 65535, 65536] {
+            let text = "a".repeat(len);
+            let msg = WsMessage::Text(text.clone());
+            let wire = encode_ws_message_with_mask(&msg, key)?;
+            assert_eq!(wire[0], 0x81);
+            let prefix = match len {
+                0..=125 => 2,
+                126..=65535 => 4,
+                _ => 10,
+            };
+            assert_eq!(&wire[prefix..prefix + 4], &key);
+            let decoded: Vec<_> = wire[prefix + 4..]
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b ^ key[i % 4])
+                .collect();
+            assert_eq!(decoded, text.as_bytes());
+            assert_eq!(encode_ws_message_with_mask(&msg, key)?, wire);
+            assert_ne!(encode_ws_message_with_mask(&msg, changed)?, wire);
+        }
+        Ok(())
+    }
 
     fn sample_codex_ws_upgrade_request() -> Vec<u8> {
         concat!(

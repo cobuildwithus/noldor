@@ -243,6 +243,10 @@ Omit `--verifier` to automatically spin up an ephemeral pinned in-process Verifi
 
 ### 4. Zero-Retention Summary Mode, Selective Reveal & Cloud-Agnostic Docker (`v0.2.0+`)
 
+Protocol v6 requires matching Relay and Verifier wire versions. Relay and Run select deferred session signing with `--summary-only` or `--deferred-summary-signing`. Relay checks each acknowledgement against local turn facts before releasing a commit-before-decrypt response. At close it verifies one Dual-PQ summary signature. Pass `--signed-per-turn` to require a signed receipt for every turn.
+
+To compare the response windows over simulated latency, run `noldor self-bench --turns 3 --summary-only --simulated-rtt-ms 40 --window-records 1` and repeat with `--window-records 64`. The report includes directional wire bytes, signature count, elapsed time and peak RSS.
+
 Run the Verifier with `--ephemeral-key --summary-only` (or via the included multi-stage `Dockerfile`) so raw prompts and responses are verified and wiped from Verifier RAM after each turn, leaving only a compact Dual-PQ `NoldorSummaryReceipt` (`noldor-cnsa2-summary-v1`) plus a Prover-held `0o600` AES-256-GCM encrypted local audit archive (`conn-NNN.audit.enc` / `.key`):
 
 ```bash
@@ -309,7 +313,7 @@ Summary receipts classify every session honestly into one of three `AssuranceTie
 |---|---|---|---|
 | **Crate & CLI SemVer** | `0.2.0` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
 | **Receipt Schemas** | `noldor-cnsa2-v1`, `noldor-cnsa2-summary-v1` | `NoldorReceipt.protocol`, `NoldorSummaryReceipt.protocol` | Additive optional fields stay on `v1`; separate Dual-PQ signing domains prevent cross-schema replay. |
-| **Daemon Wire Protocol** | `2` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Checked during `DaemonHello`; incompatible Relay/Verifier wire versions fail fast with an explicit mismatch error. |
+| **Daemon Wire Protocol** | `6` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Checked during `DaemonHello`; incompatible Relay/Verifier wire versions fail fast with an explicit mismatch error. |
 
 Releases are tagged as `vX.Y.Z` on `main` and published under [GitHub Releases](https://github.com/cobuildwithus/noldor/releases).
 

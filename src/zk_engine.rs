@@ -1147,6 +1147,10 @@ impl DualFerretClient {
         self.poisoned.is_poisoned()
     }
 
+    pub(crate) fn has_qs1_borrowers(&self) -> bool {
+        Arc::strong_count(&self.qs1_sender.inner) > 1
+    }
+
     /// Permanently poisons this RCOT pool so a potentially desynchronized OT stream cannot be reused.
     pub fn poison(&self) {
         self.poisoned.poison();
@@ -4236,6 +4240,26 @@ pub async fn verify_plaintext_record_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v6_releasing_qs1_borrowers_frees_both_ferret_pools_on_reset() {
+        let mut client = DualFerretClient::new();
+        let mut server = DualFerretServer::new();
+        let client_qs1 = Arc::downgrade(&client.qs1_sender.inner);
+        let client_qs2 = Arc::downgrade(&client.qs2_receiver.inner);
+        let server_qs1 = Arc::downgrade(&server.qs1_receiver.inner);
+        let server_qs2 = Arc::downgrade(&server.qs2_sender.inner);
+        let borrowed = (client.qs1_sender().clone(), server.qs1_receiver().clone());
+        assert!(client.has_qs1_borrowers());
+        drop(borrowed);
+        assert!(!client.has_qs1_borrowers());
+        client = DualFerretClient::new();
+        server = DualFerretServer::new();
+        assert!(client_qs1.upgrade().is_none() && client_qs2.upgrade().is_none());
+        assert!(server_qs1.upgrade().is_none() && server_qs2.upgrade().is_none());
+        assert_eq!((client.qs1_available(), server.qs1_available()), (0, 0));
+    }
+
     use std::{
         pin::Pin,
         sync::{Mutex, atomic::AtomicUsize},

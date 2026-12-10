@@ -62,14 +62,14 @@ use noldor::{
     },
     pq::{PqDualKeypair, PqDualVerifyingKey},
     protocol::{
-        ChainVerificationReport, ConnectionAuditReport, RelayConfig, RelayDaemon,
-        SecretScanReport, SelfBenchConfig, SignedReceipt, StreamingReceiptChainVerifier,
-        TurnExecutionResult, TurnMeta, TurnTimings, VerifiedReceiptData, VerifierConfig,
-        WsIdleAction, base64_decode, compute_turn_leaf_from_receipt,
-        is_eligible_primary_generation_route, is_eligible_primary_ws_generation_route,
-        is_primary_http_inference, local_request_has_upgrade, local_request_path,
-        local_request_wants_close, peak_rss_mb, run_self_bench, run_verifier_connection,
-        scan_pre_send_request_for_own_secrets,
+        ChainVerificationReport, ConnectionAuditReport, NoldorReceipt, RelayConfig, RelayDaemon,
+        ReleasePolicy, SecretScanReport, SelfBenchConfig, SignedReceipt,
+        StreamingReceiptChainVerifier, TurnExecutionResult, TurnMeta, TurnTimings,
+        VerifiedReceiptData, VerifierConfig, WsIdleAction, base64_decode,
+        compute_turn_leaf_from_payload, is_eligible_primary_generation_route,
+        is_eligible_primary_ws_generation_route, is_primary_http_inference,
+        local_request_has_upgrade, local_request_path, local_request_wants_close, peak_rss_mb,
+        run_self_bench, run_verifier_connection, scan_pre_send_request_for_own_secrets,
         scan_pre_send_request_for_own_secrets_with_typed_extra,
         scan_turn_for_secret_leaks_with_typed_extra, verify_receipt_policy_with_turn_opts,
     },
@@ -191,8 +191,35 @@ fn parse_concurrency(value: &str) -> std::result::Result<usize, String> {
         .ok_or_else(|| "expected a positive concurrency limit within semaphore bounds".into())
 }
 
+#[derive(clap::Args, Default)]
+struct SigningOptions {
+    /// Finalize one dual-signed summary per session.
+    #[arg(long, conflicts_with = "signed_per_turn")]
+    deferred_summary_signing: bool,
+    /// Require a dual-signed receipt for each turn, including in summary-only mode.
+    #[arg(long)]
+    signed_per_turn: bool,
+}
+
+impl SigningOptions {
+    fn policy(&self, summary_only: bool) -> ReleasePolicy {
+        if (summary_only || self.deferred_summary_signing) && !self.signed_per_turn {
+            ReleasePolicy::DeferredSession
+        } else {
+            ReleasePolicy::SignedPerTurn
+        }
+    }
+}
+
 #[derive(clap::Args)]
 struct FleetOptions {
+    #[arg(long, default_value_t = noldor::protocol::DEFAULT_PREWARM_QS1_COTS)]
+    prewarm_qs1_cots: usize,
+    #[arg(long, default_value_t = noldor::protocol::DEFAULT_PREWARM_QS2_COTS)]
+    prewarm_qs2_cots: usize,
+    /// Require a dual-signed receipt before each turn release.
+    #[arg(long)]
+    signed_per_turn: bool,
     /// Maximum number of active verifier connections.
     #[arg(long, default_value_t = MAX_CONCURRENT_VERIFIER_CONNS, value_parser = parse_concurrency)]
     max_conns: usize,
@@ -351,6 +378,8 @@ enum Cmd {
         /// Zero-retention summary mode: write `conn-NNN.summary.receipt.json` + local `0o600` encrypted `conn-NNN.audit.enc`/`.key` instead of raw per-turn receipts.
         #[arg(long)]
         summary_only: bool,
+        #[command(flatten)]
+        signing: SigningOptions,
         /// Omit plaintext `initial_prompt_text` and `final_output_text` from `NoldorSummaryReceipt` (hashes only).
         #[arg(long)]
         redact_summary_text: bool,
@@ -448,6 +477,8 @@ enum Cmd {
         /// Zero-retention summary mode: write `conn-NNN.summary.receipt.json` + local `0o600` encrypted `conn-NNN.audit.enc`/`.key` instead of raw per-turn receipts.
         #[arg(long)]
         summary_only: bool,
+        #[command(flatten)]
+        signing: SigningOptions,
         /// Omit plaintext `initial_prompt_text` and `final_output_text` from `NoldorSummaryReceipt` (hashes only).
         #[arg(long)]
         redact_summary_text: bool,
@@ -544,6 +575,12 @@ enum Cmd {
 
     /// Built-in local end-to-end protocol benchmark (PQ transport + PQ Base OT + X25519MLKEM768 + Dual-PQ receipts).
     SelfBench {
+        #[arg(long)]
+        summary_only: bool,
+        #[arg(long, default_value_t = 0)]
+        simulated_rtt_ms: u64,
+        #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=256))]
+        window_records: u32,
         /// Number of sequential multi-turn LLM requests to benchmark.
         #[arg(long, default_value_t = 5)]
         turns: usize,
@@ -647,6 +684,7 @@ async fn main() -> Result<()> {
             task_id,
             commit_before_decrypt,
             summary_only,
+            signing,
             redact_summary_text,
             repo_commit_sha,
             tee_measurement,
@@ -671,6 +709,7 @@ async fn main() -> Result<()> {
                 task_id,
                 commit_before_decrypt,
                 summary_only,
+                signing,
                 redact_summary_text,
                 repo_commit_sha,
                 tee_measurement,
@@ -706,6 +745,7 @@ async fn main() -> Result<()> {
             allow_model,
             min_reasoning_effort,
             summary_only,
+            signing,
             redact_summary_text,
             repo_commit_sha,
             allow_output_forcing,
@@ -740,6 +780,7 @@ async fn main() -> Result<()> {
                 allow_model,
                 min_reasoning_effort,
                 summary_only,
+                signing,
                 redact_summary_text,
                 repo_commit_sha,
                 allow_output_forcing,
@@ -795,12 +836,27 @@ async fn main() -> Result<()> {
             out,
         } => cmd_reveal(summary_receipt, audit_log, audit_key, turns, out),
         Cmd::SelfBench {
+            summary_only,
+            simulated_rtt_ms,
+            window_records,
             turns,
             prefer_aes128,
             strict_body_zk,
             no_keep_alive,
             prewarm,
-        } => cmd_self_bench(turns, prefer_aes128, strict_body_zk, !no_keep_alive, prewarm).await,
+        } => {
+            cmd_self_bench(
+                turns,
+                prefer_aes128,
+                strict_body_zk,
+                !no_keep_alive,
+                prewarm,
+                summary_only,
+                simulated_rtt_ms,
+                window_records,
+            )
+            .await
+        }
     }
 }
 
@@ -1345,6 +1401,16 @@ async fn cmd_verifier(
         .with_model_policy(model_policy.clone())
         .with_zero_retention(summary_only)
         .with_redact_summary_text(redact_summary_text);
+    if fleet.prewarm_qs1_cots > noldor::protocol::MAX_PREWARM_QS1_COTS
+        || fleet.prewarm_qs2_cots > noldor::protocol::MAX_PREWARM_QS2_COTS
+    {
+        bail!("Ferret prewarm budget exceeds protocol limit");
+    }
+    config.prewarm_qs1_cots = fleet.prewarm_qs1_cots;
+    config.prewarm_qs2_cots = fleet.prewarm_qs2_cots;
+    if fleet.signed_per_turn {
+        config.release_policy = noldor::protocol::ReleasePolicy::SignedPerTurn;
+    }
     if let Some(key) = master_key {
         config = config.with_nullifier_hmac_master_key(key)?;
     }
@@ -2330,7 +2396,7 @@ fn audit_receipt_response_before_write_with_secrets(
             value: s.as_bytes(),
         })
         .collect();
-    audit_receipt_response_before_write_with_typed_secrets(pii_guard, receipt, &typed)
+    audit_receipt_response_before_write_with_typed_secrets(pii_guard, &receipt.payload, &typed)
 }
 
 /// Audits a Verifier-signed receipt's sanitized response body, response preview, and redacted
@@ -2344,7 +2410,7 @@ fn audit_receipt_response_before_write_with_secrets(
 /// - `soft_warnings`: informational warnings recorded in `TurnMeta.pii_audit.remaining_warnings`.
 fn audit_receipt_response_before_write_with_typed_secrets(
     pii_guard: &PiiGuard,
-    receipt: &SignedReceipt,
+    receipt: &NoldorReceipt,
     extra_secrets: &[TypedSecretSlice<'_>],
 ) -> (Vec<String>, Vec<String>) {
     let has_secrets = extra_secrets.iter().any(|s| s.value.len() >= 6);
@@ -2352,10 +2418,10 @@ fn audit_receipt_response_before_write_with_typed_secrets(
         return (Vec::new(), Vec::new());
     }
     let mut all_warnings: Vec<String> = Vec::new();
-    let zstd_bytes = if receipt.payload.response_body_zstd_b64.is_empty() {
+    let zstd_bytes = if receipt.response_body_zstd_b64.is_empty() {
         Vec::new()
     } else {
-        match base64_decode(&receipt.payload.response_body_zstd_b64) {
+        match base64_decode(&receipt.response_body_zstd_b64) {
             Ok(bytes) => bytes,
             Err(_) => {
                 all_warnings.push("response_body_decode_error".to_string());
@@ -2365,16 +2431,16 @@ fn audit_receipt_response_before_write_with_typed_secrets(
     };
     for tag in pii_guard.audit_response_for_receipt_with_typed_secrets(
         &zstd_bytes,
-        &receipt.payload.response_headers_redacted,
+        &receipt.response_headers_redacted,
         extra_secrets,
     ) {
         if !all_warnings.contains(&tag) {
             all_warnings.push(tag);
         }
     }
-    if !receipt.payload.response_status.is_empty() {
+    if !receipt.response_status.is_empty() {
         for tag in pii_guard.audit_response_for_receipt_with_typed_secrets(
-            receipt.payload.response_status.as_bytes(),
+            receipt.response_status.as_bytes(),
             &[],
             extra_secrets,
         ) {
@@ -2383,9 +2449,9 @@ fn audit_receipt_response_before_write_with_typed_secrets(
             }
         }
     }
-    if !receipt.payload.response_text_preview.is_empty() {
+    if !receipt.response_text_preview.is_empty() {
         for tag in pii_guard.audit_response_for_receipt_with_typed_secrets(
-            receipt.payload.response_text_preview.as_bytes(),
+            receipt.response_text_preview.as_bytes(),
             &[],
             extra_secrets,
         ) {
@@ -2453,19 +2519,19 @@ fn validate_optional_repo_commit_sha(repo_commit_sha: Option<&str>) -> Result<()
     Ok(())
 }
 
-fn decode_receipt_bodies_for_leaf(rcpt: &SignedReceipt) -> (Vec<u8>, Vec<u8>) {
-    let req_bytes = if rcpt.payload.request_body_zstd_b64.is_empty() {
+fn decode_receipt_bodies_for_leaf(rcpt: &NoldorReceipt) -> (Vec<u8>, Vec<u8>) {
+    let req_bytes = if rcpt.request_body_zstd_b64.is_empty() {
         Vec::new()
     } else {
-        base64_decode(&rcpt.payload.request_body_zstd_b64)
+        base64_decode(&rcpt.request_body_zstd_b64)
             .ok()
             .and_then(|z| zstd_decode_bounded(&z, MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES).ok())
             .unwrap_or_default()
     };
-    let resp_bytes = if rcpt.payload.response_body_zstd_b64.is_empty() {
+    let resp_bytes = if rcpt.response_body_zstd_b64.is_empty() {
         Vec::new()
     } else {
-        base64_decode(&rcpt.payload.response_body_zstd_b64)
+        base64_decode(&rcpt.response_body_zstd_b64)
             .ok()
             .and_then(|z| zstd_decode_bounded(&z, MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES).ok())
             .unwrap_or_default()
@@ -2634,7 +2700,7 @@ fn merge_typed_secret_slices<'a>(
 /// later receipts after rotation.
 fn audit_receipt_response_before_write_with_run_history(
     pii_guard: &PiiGuard,
-    receipt: &SignedReceipt,
+    receipt: &NoldorReceipt,
     current_turn_secrets: &[TypedSecretSlice<'_>],
     cred_history: &RunCredentialSnapshot,
 ) -> (Vec<String>, Vec<String>) {
@@ -2650,6 +2716,44 @@ fn audit_receipt_response_before_write_with_run_history(
         hard_blocks.push(RUN_CREDENTIAL_TRACKER_OVERFLOW_TAG.to_string());
     }
     (hard_blocks, soft_warnings)
+}
+
+fn audit_turn_before_archive(
+    pii_guard: &PiiGuard,
+    turn: &TurnExecutionResult,
+    meta: &TurnMeta,
+    current_turn_secrets: &[TypedSecretSlice<'_>],
+    history: &RunCredentialSnapshot,
+) -> (Vec<String>, Vec<String>) {
+    let (mut blocks, mut warnings) = audit_receipt_response_before_write_with_run_history(
+        pii_guard,
+        turn.payload(),
+        current_turn_secrets,
+        history,
+    );
+    if let noldor::protocol::TurnEvidence::Deferred(ack) = &turn.evidence {
+        let prior = history.typed_slices();
+        let secrets = merge_typed_secret_slices(&[current_turn_secrets, &prior]);
+        let metadata = serde_json::to_vec(&(ack, &turn.payload().request_headers_masked, meta));
+        match metadata {
+            Ok(bytes) => {
+                for tag in
+                    pii_guard.audit_response_for_receipt_with_typed_secrets(&bytes, &[], &secrets)
+                {
+                    let dst = if is_hard_block_response_audit_tag(&tag) {
+                        &mut blocks
+                    } else {
+                        &mut warnings
+                    };
+                    if !dst.contains(&tag) {
+                        dst.push(tag);
+                    }
+                }
+            }
+            Err(_) => blocks.push("turn_metadata_encode_error".into()),
+        }
+    }
+    (blocks, warnings)
 }
 
 /// Scans serialized receipt, metadata, Record 0 template, and decompressed embedded request/response
@@ -4170,7 +4274,7 @@ impl AuditPersistWorker {
     }
 }
 
-fn record_local_audit_turn(ctx: &RelayServerContext, rcpt: &SignedReceipt) {
+fn record_local_audit_turn(ctx: &RelayServerContext, rcpt: &NoldorReceipt) {
     // [R8-NS-M9] Select ONLY the exact same positively-eligible primary generation turns
     // (`is_eligible_primary_generation_route` / `is_eligible_primary_ws_generation_route`) that
     // Verifier's `SessionSummaryAccumulator` adds as Merkle leaves, so non-generation routes such
@@ -4178,15 +4282,15 @@ fn record_local_audit_turn(ctx: &RelayServerContext, rcpt: &SignedReceipt) {
     if !ctx.summary_only || !is_summary_eligible_primary_receipt(rcpt) {
         return;
     }
-    let conn_id = rcpt.payload.conn_id;
+    let conn_id = rcpt.conn_id;
     // Fast pre-check before decoding zstd bodies; the authoritative taint + per-connection +
     // aggregate archive byte cap check happens atomically inside the SAME `finalize_state` lock
     // that inserts the turn entry.
     let pre_est = LOCAL_AUDIT_TURN_JSON_OVERHEAD_BYTES
-        .saturating_add(rcpt.payload.request_line.len())
-        .saturating_add(rcpt.payload.request_body_encoding.len())
-        .saturating_add(rcpt.payload.request_body_zstd_b64.len())
-        .saturating_add(rcpt.payload.response_body_zstd_b64.len());
+        .saturating_add(rcpt.request_line.len())
+        .saturating_add(rcpt.request_body_encoding.len())
+        .saturating_add(rcpt.request_body_zstd_b64.len())
+        .saturating_add(rcpt.response_body_zstd_b64.len());
     let precheck_overflow: Option<ArchiveBudgetOverflow> = {
         let Ok(st) = ctx.finalize_state.lock() else {
             return;
@@ -4230,14 +4334,14 @@ fn record_local_audit_turn(ctx: &RelayServerContext, rcpt: &SignedReceipt) {
         return;
     }
     let (req_bytes, resp_bytes) = decode_receipt_bodies_for_leaf(rcpt);
-    let is_ws_warmup = rcpt.payload.request_line.starts_with("WS ")
-        && is_codex_ws_warmup_request_bytes(&req_bytes);
-    let leaf = compute_turn_leaf_from_receipt(rcpt, &req_bytes, &resp_bytes);
+    let is_ws_warmup =
+        rcpt.request_line.starts_with("WS ") && is_codex_ws_warmup_request_bytes(&req_bytes);
+    let leaf = compute_turn_leaf_from_payload(rcpt, &resp_bytes);
     let entry = LocalAuditTurnEntry {
         leaf,
-        request_body_encoding: rcpt.payload.request_body_encoding.clone(),
-        request_body_zstd_b64: rcpt.payload.request_body_zstd_b64.clone(),
-        response_body_zstd_b64: rcpt.payload.response_body_zstd_b64.clone(),
+        request_body_encoding: rcpt.request_body_encoding.clone(),
+        request_body_zstd_b64: rcpt.request_body_zstd_b64.clone(),
+        response_body_zstd_b64: rcpt.response_body_zstd_b64.clone(),
     };
 
     let mut budget_exceeded: Option<ArchiveBudgetOverflow> = None;
@@ -5080,12 +5184,11 @@ async fn handle_local_ws_socket(
                                 );
                             }
 
-                            let n = res.signed_receipt.payload.turn_index;
+                            let n = res.payload().turn_index;
                             let (receipt_path, meta_path) =
                                 build_turn_output_paths(&ctx.out_dir, &ctx.prefix, n);
 
-                            let receipt_json = match serde_json::to_vec_pretty(&res.signed_receipt)
-                            {
+                            let receipt_json = match res.audit_json() {
                                 Ok(b) => b,
                                 Err(e) => {
                                     let msg = format!(
@@ -5104,28 +5207,16 @@ async fn handle_local_ws_socket(
                             };
 
                             let mut meta = TurnMeta {
-                                protocol: res.signed_receipt.payload.protocol.clone(),
-                                turn_index: res.signed_receipt.payload.turn_index,
-                                conn_id: res.signed_receipt.payload.conn_id,
-                                host: res.signed_receipt.payload.host.clone(),
-                                cipher_suite: res.signed_receipt.payload.cipher_suite.clone(),
-                                key_exchange_group: res
-                                    .signed_receipt
-                                    .payload
-                                    .key_exchange_group
-                                    .clone(),
-                                base_ot: res.signed_receipt.payload.base_ot.clone(),
-                                signature_scheme: res
-                                    .signed_receipt
-                                    .payload
-                                    .signature_scheme
-                                    .clone(),
-                                request_line: res.signed_receipt.payload.request_line.clone(),
-                                response_status: res
-                                    .signed_receipt
-                                    .payload
-                                    .response_status_code
-                                    .to_string(),
+                                protocol: res.payload().protocol.clone(),
+                                turn_index: res.payload().turn_index,
+                                conn_id: res.payload().conn_id,
+                                host: res.payload().host.clone(),
+                                cipher_suite: res.payload().cipher_suite.clone(),
+                                key_exchange_group: res.payload().key_exchange_group.clone(),
+                                base_ot: res.payload().base_ot.clone(),
+                                signature_scheme: res.payload().signature_scheme.clone(),
+                                request_line: res.payload().request_line.clone(),
+                                response_status: res.payload().response_status_code.to_string(),
                                 request_header_bytes: res.request_header_bytes,
                                 request_body_bytes: res.request_body_bytes,
                                 response_wire_bytes: res.response_wire_bytes,
@@ -5141,36 +5232,22 @@ async fn handle_local_ws_socket(
                                 process_peak_rss_mb: peak_rss_mb(),
                                 secret_scan: Default::default(),
                                 pii_audit: Some(turn_pii_audit.clone()),
-                                task_id: res.signed_receipt.payload.task_id.clone(),
+                                task_id: res.payload().task_id.clone(),
                                 account_nullifier_sha384: res
-                                    .signed_receipt
-                                    .payload
+                                    .payload()
                                     .account_nullifier_sha384
                                     .clone(),
-                                nullifier_source: res
-                                    .signed_receipt
-                                    .payload
-                                    .nullifier_source
-                                    .clone(),
-                                commit_before_decrypt: res
-                                    .signed_receipt
-                                    .payload
-                                    .commit_before_decrypt,
+                                nullifier_source: res.payload().nullifier_source.clone(),
+                                commit_before_decrypt: res.payload().commit_before_decrypt,
                                 request_reasoning_effort: res
-                                    .signed_receipt
-                                    .payload
+                                    .payload()
                                     .request_reasoning_effort
                                     .clone(),
                                 response_reasoning_effort: res
-                                    .signed_receipt
-                                    .payload
+                                    .payload()
                                     .response_reasoning_effort
                                     .clone(),
-                                noldor_version: res
-                                    .signed_receipt
-                                    .payload
-                                    .noldor_version
-                                    .clone(),
+                                noldor_version: res.payload().noldor_version.clone(),
                                 receipt: receipt_filename_for_meta(&receipt_path),
                             };
 
@@ -5181,13 +5258,13 @@ async fn handle_local_ws_socket(
                             let cred_snapshot = snapshot_run_credentials(&ctx);
                             let mut turn_typed_secrets = split.credential_typed_secret_slices();
                             turn_typed_secrets.extend(res.typed_response_secret_slices());
-                            let (resp_hard_blocks, resp_soft_warnings) =
-                                audit_receipt_response_before_write_with_run_history(
-                                    &ctx.pii_guard,
-                                    &res.signed_receipt,
-                                    &turn_typed_secrets,
-                                    &cred_snapshot,
-                                );
+                            let (resp_hard_blocks, resp_soft_warnings) = audit_turn_before_archive(
+                                &ctx.pii_guard,
+                                &res,
+                                &meta,
+                                &turn_typed_secrets,
+                                &cred_snapshot,
+                            );
                             drop(turn_typed_secrets);
                             if !resp_soft_warnings.is_empty()
                                 && let Some(ref mut pii_aud) = meta.pii_audit
@@ -5284,7 +5361,7 @@ async fn handle_local_ws_socket(
                             // Publish into local `--summary-only` archive ONLY AFTER BOTH privacy
                             // and secret audits passed, while `ws_active_turn_guard` is still held.
                             if ctx.summary_only {
-                                record_local_audit_turn(&ctx, &res.signed_receipt);
+                                record_local_audit_turn(&ctx, res.payload());
                             }
                             let should_drain = ws_active_turn_guard.release();
                             if should_drain {
@@ -5351,11 +5428,10 @@ async fn handle_local_ws_socket(
                             }
 
                             let model_str = res
-                                .signed_receipt
-                                .payload
+                                .payload()
                                 .response_model
                                 .as_deref()
-                                .or(res.signed_receipt.payload.request_model.as_deref())
+                                .or(res.payload().request_model.as_deref())
                                 .unwrap_or("unknown");
                             let turn_task_info =
                                 match (&meta.task_id, &meta.account_nullifier_sha384) {
@@ -5395,7 +5471,7 @@ async fn handle_local_ws_socket(
                                 reused_tls_connection: meta.wire.reused_tls_connection,
                                 reused_ferret_pool: meta.wire.reused_ferret_pool,
                                 request_line: meta.request_line.clone(),
-                                response_status_code: res.signed_receipt.payload.response_status_code,
+                                response_status_code: res.payload().response_status_code,
                                 request_body_bytes: meta.request_body_bytes,
                                 response_body_bytes: meta.response_body_bytes,
                                 wire_up_bytes: meta.wire.total_up_bytes,
@@ -6054,15 +6130,15 @@ async fn handle_local_relay_socket(
                 // Pin `active_turn_guard` to `turn_conn_id` and keep it held until BOTH PII/secret
                 // audits AND post-audit leaf publication complete so no sibling task or shutdown
                 // can publish an unaudited turn.
-                let turn_conn_id = res.signed_receipt.payload.conn_id;
+                let turn_conn_id = res.payload().conn_id;
                 active_turn_guard.assign_conn(turn_conn_id);
 
                 // Use the Verifier/Daemon-locked monotonic `turn_index` for race-free filenames!
-                let n = res.signed_receipt.payload.turn_index;
+                let n = res.payload().turn_index;
                 let (receipt_path, meta_path) =
                     build_turn_output_paths(&ctx.out_dir, &ctx.prefix, n);
 
-                let receipt_json = match serde_json::to_vec_pretty(&res.signed_receipt) {
+                let receipt_json = match res.audit_json() {
                     Ok(b) => b,
                     Err(e) => {
                         split.secret_bytes.zeroize();
@@ -6099,16 +6175,16 @@ async fn handle_local_relay_socket(
                 }
 
                 let mut meta = TurnMeta {
-                    protocol: res.signed_receipt.payload.protocol.clone(),
-                    turn_index: res.signed_receipt.payload.turn_index,
-                    conn_id: res.signed_receipt.payload.conn_id,
-                    host: res.signed_receipt.payload.host.clone(),
-                    cipher_suite: res.signed_receipt.payload.cipher_suite.clone(),
-                    key_exchange_group: res.signed_receipt.payload.key_exchange_group.clone(),
-                    base_ot: res.signed_receipt.payload.base_ot.clone(),
-                    signature_scheme: res.signed_receipt.payload.signature_scheme.clone(),
+                    protocol: res.payload().protocol.clone(),
+                    turn_index: res.payload().turn_index,
+                    conn_id: res.payload().conn_id,
+                    host: res.payload().host.clone(),
+                    cipher_suite: res.payload().cipher_suite.clone(),
+                    key_exchange_group: res.payload().key_exchange_group.clone(),
+                    base_ot: res.payload().base_ot.clone(),
+                    signature_scheme: res.payload().signature_scheme.clone(),
                     request_line: split.request_line.clone(),
-                    response_status: res.signed_receipt.payload.response_status_code.to_string(),
+                    response_status: res.payload().response_status_code.to_string(),
                     request_header_bytes: res.request_header_bytes,
                     request_body_bytes: res.request_body_bytes,
                     response_wire_bytes: res.response_wire_bytes,
@@ -6124,38 +6200,26 @@ async fn handle_local_relay_socket(
                     process_peak_rss_mb: peak_rss_mb(),
                     secret_scan: Default::default(),
                     pii_audit: Some(pii_audit.clone()),
-                    task_id: res.signed_receipt.payload.task_id.clone(),
-                    account_nullifier_sha384: res
-                        .signed_receipt
-                        .payload
-                        .account_nullifier_sha384
-                        .clone(),
-                    nullifier_source: res.signed_receipt.payload.nullifier_source.clone(),
-                    commit_before_decrypt: res.signed_receipt.payload.commit_before_decrypt,
-                    request_reasoning_effort: res
-                        .signed_receipt
-                        .payload
-                        .request_reasoning_effort
-                        .clone(),
-                    response_reasoning_effort: res
-                        .signed_receipt
-                        .payload
-                        .response_reasoning_effort
-                        .clone(),
-                    noldor_version: res.signed_receipt.payload.noldor_version.clone(),
+                    task_id: res.payload().task_id.clone(),
+                    account_nullifier_sha384: res.payload().account_nullifier_sha384.clone(),
+                    nullifier_source: res.payload().nullifier_source.clone(),
+                    commit_before_decrypt: res.payload().commit_before_decrypt,
+                    request_reasoning_effort: res.payload().request_reasoning_effort.clone(),
+                    response_reasoning_effort: res.payload().response_reasoning_effort.clone(),
+                    noldor_version: res.payload().noldor_version.clone(),
                     receipt: receipt_filename_for_meta(&receipt_path),
                 };
 
                 let cred_snapshot = snapshot_run_credentials(&ctx);
                 let mut turn_typed_secrets = split.credential_typed_secret_slices();
                 turn_typed_secrets.extend(res.typed_response_secret_slices());
-                let (resp_hard_blocks, resp_soft_warnings) =
-                    audit_receipt_response_before_write_with_run_history(
-                        &ctx.pii_guard,
-                        &res.signed_receipt,
-                        &turn_typed_secrets,
-                        &cred_snapshot,
-                    );
+                let (resp_hard_blocks, resp_soft_warnings) = audit_turn_before_archive(
+                    &ctx.pii_guard,
+                    &res,
+                    &meta,
+                    &turn_typed_secrets,
+                    &cred_snapshot,
+                );
                 drop(turn_typed_secrets);
                 if !resp_soft_warnings.is_empty()
                     && let Some(ref mut pii_aud) = meta.pii_audit
@@ -6266,7 +6330,7 @@ async fn handle_local_relay_socket(
                 // Publish into local `--summary-only` archive ONLY AFTER BOTH privacy and secret
                 // audits passed, while `active_turn_guard` is still held.
                 if ctx.summary_only {
-                    record_local_audit_turn(&ctx, &res.signed_receipt);
+                    record_local_audit_turn(&ctx, res.payload());
                     for audit in res
                         .prior_closed_audits
                         .iter()
@@ -6346,7 +6410,7 @@ async fn handle_local_relay_socket(
                     reused_tls_connection: meta.wire.reused_tls_connection,
                     reused_ferret_pool: meta.wire.reused_ferret_pool,
                     request_line: meta.request_line.clone(),
-                    response_status_code: res.signed_receipt.payload.response_status_code,
+                    response_status_code: res.payload().response_status_code,
                     request_body_bytes: meta.request_body_bytes,
                     response_body_bytes: meta.response_body_bytes,
                     wire_up_bytes: meta.wire.total_up_bytes,
@@ -6556,6 +6620,7 @@ async fn cmd_relay(
     task_id: Option<String>,
     commit_before_decrypt: bool,
     summary_only: bool,
+    signing: SigningOptions,
     redact_summary_text: bool,
     repo_commit_sha: Option<String>,
     tee_measurement: Option<String>,
@@ -6593,7 +6658,8 @@ async fn cmd_relay(
         "relay",
     )?;
 
-    let relay_cfg = RelayConfig::production(
+    let summary_only = summary_only || signing.deferred_summary_signing;
+    let mut relay_cfg = RelayConfig::production(
         verifier,
         pinned_vk,
         upstream_host.clone(),
@@ -6612,6 +6678,7 @@ async fn cmd_relay(
     .with_repo_commit_sha(repo_commit_sha.clone())
     .with_tee_pin(tee_pin);
 
+    relay_cfg.release_policy = signing.policy(summary_only);
     let daemon = RelayDaemon::connect(relay_cfg).await?;
     let effective_summary_only = summary_only || daemon.verifier_zero_retention().await;
     let verifier_vk = daemon.verifier_pubkey().await;
@@ -8220,17 +8287,17 @@ fn is_primary_inference_receipt(rcpt: &SignedReceipt) -> bool {
 /// (`[R8-NS-M9]`): matches `is_eligible_primary_generation_route` (HTTP) and
 /// `is_eligible_primary_ws_generation_route` (WebSocket) so Relay's local archive selects the
 /// exact same turns that contribute signed Merkle leaves.
-fn is_summary_eligible_primary_receipt(rcpt: &SignedReceipt) -> bool {
-    let mut parts = rcpt.payload.request_line.trim().split_ascii_whitespace();
+fn is_summary_eligible_primary_receipt(rcpt: &NoldorReceipt) -> bool {
+    let mut parts = rcpt.request_line.trim().split_ascii_whitespace();
     let (Some(method), Some(target), Some(_proto), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
         return false;
     };
     if method == "WS" {
-        is_eligible_primary_ws_generation_route(&rcpt.payload.host, target)
+        is_eligible_primary_ws_generation_route(&rcpt.host, target)
     } else {
-        is_eligible_primary_generation_route(&rcpt.payload.host, method, target)
+        is_eligible_primary_generation_route(&rcpt.host, method, target)
     }
 }
 
@@ -8263,6 +8330,7 @@ async fn cmd_run(
     allow_model: Vec<String>,
     min_reasoning_effort: Option<ReasoningEffort>,
     summary_only: bool,
+    signing: SigningOptions,
     redact_summary_text: bool,
     repo_commit_sha: Option<String>,
     allow_output_forcing: bool,
@@ -8462,7 +8530,8 @@ async fn cmd_run(
     };
 
     // 3. Connect RelayDaemon (pinning Verifier key!) and spawn local HTTP/WS relay accept loop.
-    let relay_cfg = RelayConfig::production(
+    let summary_only = summary_only || signing.deferred_summary_signing;
+    let mut relay_cfg = RelayConfig::production(
         verifier_addr,
         pinned_vk,
         upstream_host.clone(),
@@ -8481,6 +8550,7 @@ async fn cmd_run(
     .with_repo_commit_sha(repo_commit_sha.clone())
     .with_tee_pin(tee_pin);
 
+    relay_cfg.release_policy = signing.policy(summary_only);
     let daemon = RelayDaemon::connect(relay_cfg).await?;
     let effective_summary_only = summary_only || daemon.verifier_zero_retention().await;
     let verifier_vk = daemon.verifier_pubkey().await;
@@ -10207,6 +10277,9 @@ async fn cmd_self_bench(
     strict_body_zk: bool,
     keep_alive: bool,
     prewarm: bool,
+    summary_only: bool,
+    simulated_rtt_ms: u64,
+    window_records: u32,
 ) -> Result<()> {
     let report = run_self_bench(SelfBenchConfig {
         turns,
@@ -10214,6 +10287,9 @@ async fn cmd_self_bench(
         strict_body_zk,
         keep_alive,
         prewarm,
+        summary_only,
+        simulated_rtt_ms,
+        window_records,
     })
     .await?;
 
@@ -10248,8 +10324,10 @@ async fn cmd_self_bench(
         );
     }
     eprintln!(
-        "Summary: turns={} | chain_verified={} | anti_body_tamper_ok={} | peak_rss={:.1} MB",
-        report.turns_completed, report.chain_verified, report.anti_body_tamper_ok, report.peak_rss_mb
+        "Summary: turns={} | receipt signatures={} | R->V={} B | V->R={} B | elapsed={:.3} s | chain_verified={} | anti_body_tamper_ok={} | peak_rss={:.1} MB",
+        report.turns_completed, report.dual_pq_signatures_issued, report.total_up_bytes,
+        report.total_down_bytes, report.total_latency_s, report.chain_verified,
+        report.anti_body_tamper_ok, report.peak_rss_mb
     );
 
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -10259,6 +10337,42 @@ async fn cmd_self_bench(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn v6_release_cli_defaults_and_benchmark_options() {
+        assert_eq!(
+            SigningOptions::default().policy(false),
+            ReleasePolicy::SignedPerTurn
+        );
+        assert_eq!(
+            SigningOptions::default().policy(true),
+            ReleasePolicy::DeferredSession
+        );
+        let required = SigningOptions {
+            signed_per_turn: true,
+            ..Default::default()
+        };
+        assert_eq!(required.policy(true), ReleasePolicy::SignedPerTurn);
+        let cli = Cli::try_parse_from([
+            "noldor",
+            "self-bench",
+            "--summary-only",
+            "--window-records",
+            "1",
+            "--simulated-rtt-ms",
+            "40",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::SelfBench {
+                summary_only: true,
+                window_records: 1,
+                simulated_rtt_ms: 40,
+                ..
+            }
+        ));
+    }
+
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -11368,6 +11482,7 @@ mod tests {
             None,
             false,
             false,
+            SigningOptions::default(),
             false,
             None,
             None,
@@ -13694,7 +13809,7 @@ mod tests {
             );
             assert!(is_primary_inference_receipt(&embeddings_rcpt));
             assert!(
-                !is_summary_eligible_primary_receipt(&embeddings_rcpt),
+                !is_summary_eligible_primary_receipt(&embeddings_rcpt.payload),
                 "/v1/embeddings must NOT enter Relay's local summary archive"
             );
 
@@ -13705,7 +13820,7 @@ mod tests {
                 1,
                 false,
             );
-            assert!(is_summary_eligible_primary_receipt(&responses_rcpt));
+            assert!(is_summary_eligible_primary_receipt(&responses_rcpt.payload));
 
             let claude_rcpt = make_test_receipt_with_host(
                 &kp,
@@ -13714,7 +13829,7 @@ mod tests {
                 1,
                 false,
             );
-            assert!(is_summary_eligible_primary_receipt(&claude_rcpt));
+            assert!(is_summary_eligible_primary_receipt(&claude_rcpt.payload));
 
             let ws_codex_rcpt = make_test_receipt_with_host(
                 &kp,
@@ -13723,7 +13838,7 @@ mod tests {
                 1,
                 false,
             );
-            assert!(is_summary_eligible_primary_receipt(&ws_codex_rcpt));
+            assert!(is_summary_eligible_primary_receipt(&ws_codex_rcpt.payload));
 
             let ws_other_rcpt = make_test_receipt_with_host(
                 &kp,
@@ -13733,7 +13848,7 @@ mod tests {
                 false,
             );
             assert!(
-                !is_summary_eligible_primary_receipt(&ws_other_rcpt),
+                !is_summary_eligible_primary_receipt(&ws_other_rcpt.payload),
                 "non-generation WS route must NOT enter Relay's local summary archive"
             );
         }
@@ -13825,7 +13940,7 @@ mod tests {
             };
             let (hard_req, _) = audit_receipt_response_before_write_with_typed_secrets(
                 &guard_off,
-                &rcpt,
+                &rcpt.payload,
                 &[req_cookie],
             );
             assert!(
@@ -13841,7 +13956,7 @@ mod tests {
             };
             let (hard_set_cookie, _) = audit_receipt_response_before_write_with_typed_secrets(
                 &guard_off,
-                &rcpt,
+                &rcpt.payload,
                 &[resp_set_cookie],
             );
             assert!(
@@ -14960,7 +15075,7 @@ mod tests {
             let turn2_cur_secrets = turn2_split.credential_typed_secret_slices();
             let (hard_blocks, _) = audit_receipt_response_before_write_with_run_history(
                 &guard_off,
-                &turn2_rcpt_leaking_t1,
+                &turn2_rcpt_leaking_t1.payload,
                 &turn2_cur_secrets,
                 &history_snap,
             );
@@ -14995,7 +15110,7 @@ mod tests {
             );
             let (clean_blocks, _) = audit_receipt_response_before_write_with_run_history(
                 &guard_off,
-                &turn2_rcpt_clean,
+                &turn2_rcpt_clean.payload,
                 &turn2_cur_secrets,
                 &history_snap,
             );
@@ -15077,7 +15192,7 @@ mod tests {
 
             let (ovf_rcpt_blocks, _) = audit_receipt_response_before_write_with_run_history(
                 &guard_off,
-                &turn2_rcpt_clean,
+                &turn2_rcpt_clean.payload,
                 &turn2_cur_secrets,
                 &ovf_snap,
             );

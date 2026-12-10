@@ -5,6 +5,15 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-10
+
+- Relay and Verifier now require daemon wire protocol v6. The handshake negotiates release policy, streaming windows and both Ferret prewarm budgets. Both ends must be upgraded together.
+- HTTP and WebSocket responses pipeline TLS records within record and byte limits. A turn-end fence preserves trailing records for the next turn or idle WebSocket exchange. Active WebSocket Pings can interrupt the pipeline for a Pong.
+- Summary-only sessions default to deferred signing. Relay verifies each acknowledgement against the request, response and local Merkle leaf, then checks the final Dual-PQ summary against its session audit. Use `--signed-per-turn` to require per-turn signatures. The public summary receipt format is unchanged.
+- Fast WebSocket turns transmit a four-byte mask key and ciphertext. Relay reconstructs the frame for the close-time audit. Link-owned Ferret pools use demand-sized QS-1 and QS-2 budgets and can be reset after a fast-body upgrade.
+- Fleet deployments support a shared nullifier HMAC key, a feature-gated PostgreSQL nullifier store, separate PQ handshake and signing concurrency limits, trusted PROXY v2 ingress and an HTTP health and metadata sidecar.
+- `self-bench` accepts `--summary-only`, `--simulated-rtt-ms` and `--window-records` and reports signature count, directional wire traffic, elapsed time and peak RSS.
+
 ## [0.3.0] - 2026-12-09
 
 Daemon Wire Protocol v4, active-turn WebSocket keepalive `Ping → Pong`, long-SSE deflate & Google `thinkingLevel: 100` support, mandatory pre-`eps` MASCOT OLE-GHASH consistency checks, deferred 2xx anti-Sybil nullifier recording, and multi-pass security hardening across all modules (265/265 release tests).

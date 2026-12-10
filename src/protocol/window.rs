@@ -1,0 +1,483 @@
+//! Bounded TLS record streaming on a full-duplex daemon control stream.
+
+use super::*;
+
+/// Partial frame bytes and write offsets survive a losing select branch. Reads stop
+/// exactly at a frame boundary so the same link can immediately switch to Pong or MPC.
+#[derive(Default)]
+struct CtrlFrameReader {
+    bytes: Zeroizing<Vec<u8>>,
+}
+
+impl CtrlFrameReader {
+    async fn read<R: futures::AsyncRead + Unpin, T: serde::de::DeserializeOwned>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<T> {
+        loop {
+            let target = if self.bytes.len() < 4 {
+                4
+            } else {
+                let len = u32::from_be_bytes(self.bytes[..4].try_into()?) as usize;
+                if len > MAX_CTRL_MSG_BYTES {
+                    bail!("oversize control frame");
+                }
+                4 + len
+            };
+            if self.bytes.len() == target {
+                let result = bincode::deserialize(&self.bytes[4..])?;
+                self.bytes.zeroize();
+                return Ok(result);
+            }
+            let mut chunk = [0; 16384];
+            let want = (target - self.bytes.len()).min(chunk.len());
+            let n = reader.read(&mut chunk[..want]).await?;
+            if n == 0 {
+                bail!("unexpected EOF in control frame");
+            }
+            self.bytes.extend_from_slice(&chunk[..n]);
+        }
+    }
+}
+
+#[derive(Default)]
+struct CtrlFrameWriter {
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
+impl CtrlFrameWriter {
+    fn queue(&mut self, msg: &ClientMsg) -> Result<()> {
+        if !self.bytes.is_empty() {
+            bail!("unfinished outbound control frame");
+        }
+        let len = u32::try_from(bincode::serialized_size(msg)?)?;
+        if len as usize > MAX_CTRL_MSG_BYTES {
+            bail!("oversize outbound frame");
+        }
+        self.bytes.extend_from_slice(&len.to_be_bytes());
+        bincode::serialize_into(&mut self.bytes, msg)?;
+        Ok(())
+    }
+
+    async fn flush<W: futures::AsyncWrite + Unpin>(&mut self, writer: &mut W) -> Result<()> {
+        while self.offset < self.bytes.len() {
+            let n = writer.write(&self.bytes[self.offset..]).await?;
+            if n == 0 {
+                bail!("control frame write returned zero");
+            }
+            self.offset += n;
+        }
+        writer.flush().await?;
+        self.bytes.clear();
+        self.offset = 0;
+        Ok(())
+    }
+}
+
+pub(super) struct VerifierWindow {
+    conn_id: u64,
+    turn_id: u64,
+    limits: LinkOptions,
+    pub(super) consumed: u64,
+    pub(super) credited: u64,
+    pub(super) bytes: u64,
+    last_credit: Instant,
+    pub(super) staged: VecDeque<ClientMsg>,
+}
+
+impl VerifierWindow {
+    pub(super) fn new(conn_id: u64, turn_id: u64, base: u64, limits: LinkOptions) -> Self {
+        Self {
+            conn_id,
+            turn_id,
+            limits,
+            consumed: base,
+            credited: base,
+            bytes: 0,
+            last_credit: Instant::now(),
+            staged: VecDeque::new(),
+        }
+    }
+
+    pub(super) fn observe(&mut self, ordinal: u64, record: &RawRecord) -> Result<()> {
+        if self.consumed.checked_add(1) != Some(ordinal) {
+            bail!("out-of-order server record");
+        }
+        self.consumed = ordinal;
+        self.bytes += (5 + record.payload.len()) as u64;
+        Ok(())
+    }
+
+    pub(super) fn credit_due(&self) -> bool {
+        self.consumed > self.credited
+            && (self.consumed - self.credited
+                >= u64::from(self.limits.streaming_window_records / 2)
+                || self.bytes >= u64::from(self.limits.streaming_window_bytes / 2)
+                || self.bytes + 16_645 > u64::from(self.limits.streaming_window_bytes)
+                || self.last_credit.elapsed() >= Duration::from_secs(30))
+    }
+
+    pub(super) fn credit(&mut self) -> ServerMsg {
+        let msg = ServerMsg::WindowCredit {
+            conn_id: self.conn_id,
+            turn_id: self.turn_id,
+            consumed_through: self.consumed,
+            consumed_wire_bytes: self.bytes,
+        };
+        self.acknowledge();
+        msg
+    }
+    pub(super) fn acknowledge(&mut self) {
+        self.credited = self.consumed;
+        self.bytes = 0;
+        self.last_credit = Instant::now();
+    }
+
+    pub(super) async fn next_record(
+        &mut self,
+        stream: &mut MuxStream,
+        dur: Duration,
+    ) -> Result<Option<ClientMsg>> {
+        if let Some(msg) = self.staged.pop_front() {
+            return Ok(Some(msg));
+        }
+        if self.consumed == self.credited {
+            return recv_ctrl_opt_with_timeout(stream, dur).await;
+        }
+        let (mut read, mut write) = futures::AsyncReadExt::split(stream);
+        let result = {
+            let incoming = recv_ctrl_opt_with_timeout(&mut read, dur);
+            tokio::pin!(incoming);
+            tokio::select! {
+                biased;
+                msg = &mut incoming => msg,
+                _ = tokio::time::sleep(Duration::from_secs(30).saturating_sub(self.last_credit.elapsed())) => {
+                    send_ctrl_with_timeout(&mut write, &self.credit(), dur).await?;
+                    incoming.await
+                }
+            }
+        };
+        read.reunite(write)
+            .map_err(|_| anyhow!("unpaired verifier control halves"))?;
+        result
+    }
+
+    pub(super) async fn wait_pong<R: futures::AsyncRead + Unpin>(
+        &mut self,
+        stream: &mut R,
+        dur: Duration,
+    ) -> Result<Option<ClientMsg>> {
+        timeout(dur, async {
+            let mut next = self.consumed;
+            let mut bytes = 0;
+            let mut eof = false;
+            for staged in &self.staged {
+                match staged {
+                    ClientMsg::ServerRecord {
+                        record,
+                        record_ordinal,
+                        ..
+                    } => {
+                        next = *record_ordinal;
+                        bytes += 5 + record.payload.len();
+                    }
+                    ClientMsg::ServerEof { .. } => eof = true,
+                    _ => bail!("invalid staged record"),
+                }
+            }
+            loop {
+                let Some(msg) = recv_ctrl_opt_with_timeout(stream, dur).await? else {
+                    return Ok(None);
+                };
+                match &msg {
+                    ClientMsg::ServerRecord {
+                        conn_id,
+                        turn_id,
+                        record_ordinal,
+                        record,
+                    } if *conn_id == self.conn_id
+                        && *turn_id == self.turn_id
+                        && !eof
+                        && next.checked_add(1) == Some(*record_ordinal) =>
+                    {
+                        validate_app_record_bounds(record)?;
+                        bytes += 5 + record.payload.len();
+                        if self.staged.len() >= self.limits.streaming_window_records as usize
+                            || bytes > self.limits.streaming_window_bytes as usize
+                        {
+                            bail!("WS Pong staging window exceeded");
+                        }
+                        next = *record_ordinal;
+                        self.staged.push_back(msg);
+                    }
+                    ClientMsg::ServerEof {
+                        conn_id,
+                        turn_id,
+                        after_ordinal,
+                    } if !eof
+                        && *conn_id == self.conn_id
+                        && *turn_id == self.turn_id
+                        && *after_ordinal == next =>
+                    {
+                        eof = true;
+                        self.staged.push_back(msg);
+                    }
+                    ClientMsg::WsSendControl { .. } | ClientMsg::AbortTurn { .. } => {
+                        return Ok(Some(msg));
+                    }
+                    _ => bail!("unexpected control frame during active Pong exchange"),
+                }
+            }
+        })
+        .await
+        .context("active Pong staging timed out")?
+    }
+
+    pub(super) async fn drain<R: futures::AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        dur: Duration,
+    ) -> Result<()> {
+        let mut last = self.consumed;
+        let mut bytes = 0usize;
+        let mut eof = false;
+        for _ in 0..self.limits.streaming_window_records + 2 {
+            let msg = match self.staged.pop_front() {
+                Some(msg) => msg,
+                None => recv_ctrl_with_timeout(reader, dur).await?,
+            };
+            match msg {
+                ClientMsg::ServerRecord {
+                    conn_id,
+                    turn_id,
+                    record_ordinal,
+                    record,
+                } if !eof
+                    && conn_id == self.conn_id
+                    && turn_id == self.turn_id
+                    && last.checked_add(1) == Some(record_ordinal) =>
+                {
+                    validate_app_record_bounds(&record)?;
+                    bytes += 5 + record.payload.len();
+                    if bytes > self.limits.streaming_window_bytes as usize {
+                        bail!("turn drain exceeded byte budget");
+                    }
+                    last = record_ordinal;
+                }
+                ClientMsg::ServerEof {
+                    conn_id,
+                    turn_id,
+                    after_ordinal,
+                } if !eof
+                    && conn_id == self.conn_id
+                    && turn_id == self.turn_id
+                    && after_ordinal == last =>
+                {
+                    eof = true
+                }
+                ClientMsg::EndTurnStream {
+                    conn_id,
+                    turn_id,
+                    last_sent_ordinal,
+                } if conn_id == self.conn_id
+                    && turn_id == self.turn_id
+                    && last_sent_ordinal == last =>
+                {
+                    return Ok(());
+                }
+                _ => bail!("invalid turn fence or trailing record"),
+            }
+        }
+        bail!("turn drain exceeded record budget")
+    }
+}
+
+pub(super) struct RelayWindow {
+    conn_id: u64,
+    turn_id: u64,
+    limits: LinkOptions,
+    sent: u64,
+    consumed: u64,
+    in_flight: VecDeque<(u64, RawRecord)>,
+    bytes: usize,
+    eof: bool,
+    reader: CtrlFrameReader,
+    writer: CtrlFrameWriter,
+    audit_records: Vec<RawRecord>,
+    audit_bytes: usize,
+    ping_id: u64,
+}
+
+impl RelayWindow {
+    pub(super) fn new(conn_id: u64, turn_id: u64, base: u64, limits: LinkOptions) -> Self {
+        Self {
+            conn_id,
+            turn_id,
+            limits,
+            sent: base,
+            consumed: base,
+            in_flight: VecDeque::new(),
+            bytes: 0,
+            eof: false,
+            reader: CtrlFrameReader::default(),
+            writer: CtrlFrameWriter::default(),
+            audit_records: Vec::new(),
+            audit_bytes: 0,
+            ping_id: 0,
+        }
+    }
+
+    fn consume<R>(
+        &mut self,
+        through: u64,
+        advance: bool,
+        pooled: &mut PooledUpstream<R>,
+    ) -> Result<u64> {
+        let last_on_wire = if !self.writer.bytes.is_empty()
+            && self.writer.offset < self.writer.bytes.len()
+            && !self.eof
+        {
+            self.sent - 1
+        } else {
+            self.sent
+        };
+        if through > last_on_wire
+            || through < self.consumed
+            || through > self.sent
+            || (advance && through == self.consumed)
+        {
+            bail!("verifier returned invalid consumed_through");
+        }
+        let mut count = 0;
+        while self.in_flight.front().is_some_and(|(n, _)| *n <= through) {
+            let (_, record) = self.in_flight.pop_front().unwrap();
+            let size = 5 + record.payload.len();
+            self.bytes -= size;
+            count += size;
+            self.audit_bytes += size;
+            if pooled.server_audit_bytes.saturating_add(self.audit_bytes)
+                > MAX_SERVER_AUDIT_LOG_BYTES
+            {
+                pooled.server_audit_overflowed = true;
+                self.audit_records.clear();
+            } else if !pooled.server_audit_overflowed {
+                self.audit_records.push(record);
+            }
+        }
+        self.consumed = through;
+        pooled.record_ordinal = through;
+        Ok(count as u64)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn next<
+        C: futures::AsyncRead + futures::AsyncWrite + Unpin,
+        R: AsyncRead + Unpin,
+    >(
+        &mut self,
+        ctrl: &mut C,
+        pooled: &mut PooledUpstream<R>,
+        ws: bool,
+    ) -> Result<ServerMsg> {
+        let (mut read, mut write) = futures::AsyncReadExt::split(ctrl);
+        let result = self.next_on_halves(&mut read, &mut write, pooled, ws).await;
+        read.reunite(write)
+            .map_err(|_| anyhow!("unpaired control halves"))?;
+        result
+    }
+
+    /// Returns the next release, Ping or terminal error. Credit messages stay internal.
+    pub(super) async fn next_on_halves<A, W, R>(
+        &mut self,
+        read: &mut A,
+        write: &mut W,
+        pooled: &mut PooledUpstream<R>,
+        ws: bool,
+    ) -> Result<ServerMsg>
+    where
+        A: futures::AsyncRead + Unpin,
+        W: futures::AsyncWrite + Unpin,
+        R: AsyncRead + Unpin,
+    {
+        loop {
+            let pending = !self.writer.bytes.is_empty();
+            let max_bytes = self.limits.streaming_window_bytes as usize;
+            let can_read = !pending
+                && !self.eof
+                && self.in_flight.len() < self.limits.streaming_window_records as usize
+                && self.bytes < max_bytes
+                && pooled.unconsumed_server_records.front().is_none_or(|r| {
+                    self.in_flight.is_empty() || self.bytes + 5 + r.payload.len() <= max_bytes
+                });
+            tokio::select! {
+                biased;
+                msg = self.reader.read(read) => {
+                    let msg = msg?;
+                    let terminal = match &msg {
+                        ServerMsg::WindowCredit {conn_id,turn_id,consumed_through,consumed_wire_bytes} if (*conn_id,*turn_id)==(self.conn_id,self.turn_id) => {
+                            if self.consume(*consumed_through, true, pooled)? != *consumed_wire_bytes { bail!("incorrect wire byte credit"); }
+                            continue;
+                        }
+                        ServerMsg::ResponseChunk {conn_id,turn_id,first_ordinal,consumed_through,plaintext,is_complete,upstream_closed}
+                            if (*conn_id,*turn_id)==(self.conn_id,self.turn_id) => {
+                            if *upstream_closed && self.eof && *consumed_through <= self.consumed {
+                                bail!("unauthenticated close_notify claim on bare TCP EOF");
+                            }
+                            if self.consumed.checked_add(1) != Some(*first_ordinal) { bail!("incorrect response chunk ordinal range"); }
+                            self.consume(*consumed_through, !plaintext.is_empty() || *upstream_closed, pooled)?;
+                            if !plaintext.is_empty() || *is_complete || *upstream_closed {
+                                pooled.push_server_audit_batch(ServerAuditBatch { records: std::mem::take(&mut self.audit_records),
+                                    expected_app_data_sha384: sha384_bytes(plaintext), claimed_close_notify: *upstream_closed && (!ws || plaintext.is_empty()) });
+                                self.audit_bytes = 0;
+                            }
+                            *is_complete
+                        }
+                        ServerMsg::WsTurnPing {conn_id,turn_id,ping_id,at_ordinal,..} if ws && (*conn_id,*turn_id)==(self.conn_id,self.turn_id)
+                            && *at_ordinal > self.consumed && *at_ordinal <= self.sent && self.ping_id.checked_add(1)==Some(*ping_id) => {
+                            self.ping_id = *ping_id;
+                            if pending { timeout(UPSTREAM_RECORD_TIMEOUT, self.writer.flush(write)).await.context("control frame flush timed out")??; }
+                            false
+                        }
+                        ServerMsg::Error {conn_id:Some(id),..} if *id == self.conn_id => true,
+                        _ => bail!("unexpected message or ordinal in turn stream: {msg:?}"),
+                    };
+                    if terminal {
+                        if pending { timeout(UPSTREAM_RECORD_TIMEOUT, self.writer.flush(write)).await.context("control frame flush timed out")??; }
+                        send_ctrl_with_timeout(write, &ClientMsg::EndTurnStream {conn_id:self.conn_id,turn_id:self.turn_id,last_sent_ordinal:self.sent}, UPSTREAM_RECORD_TIMEOUT).await?;
+                        // Credited records stay in the audit latch on an error. Only the
+                        // unconsumed tail is returned to the upstream's replay queue.
+                        pooled.unbatched_observed_server_records = pooled.unbatched_observed_server_records
+                            .checked_sub(self.in_flight.len()).context("audit count underflow")?;
+                        while let Some((_,record)) = self.in_flight.pop_back() {
+                            pooled.unconsumed_server_records.push_front(record);
+                        }
+                    }
+                    return Ok(msg);
+                }
+                _ = tokio::time::sleep(UPSTREAM_RECORD_TIMEOUT) => bail!("turn streaming timeout"),
+                result = self.writer.flush(write), if pending => result?,
+                record = pooled.next_server_record(), if can_read => {
+                    match record? {
+                        Some(record) => {
+                            let size = 5 + record.payload.len();
+                            if !self.in_flight.is_empty() && self.bytes + size > max_bytes {
+                                pooled.unconsumed_server_records.push_front(record);
+                                continue;
+                            }
+                            self.sent = self.sent.checked_add(1).context("record ordinal overflow")?;
+                            self.writer.queue(&ClientMsg::ServerRecord {conn_id:self.conn_id,turn_id:self.turn_id,record_ordinal:self.sent,record:record.clone()})?;
+                            self.bytes += size;
+                            self.in_flight.push_back((self.sent,record));
+                            pooled.observe_server_record();
+                        }
+                        None => {
+                            self.eof = true;
+                            self.writer.queue(&ClientMsg::ServerEof {conn_id:self.conn_id,turn_id:self.turn_id,after_ordinal:self.sent})?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

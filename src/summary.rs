@@ -9350,7 +9350,7 @@ fn read_private_key_bytes(key_path: &Path) -> Result<Zeroizing<Vec<u8>>> {
 // ============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct TestTempDir(std::path::PathBuf);
@@ -9405,7 +9405,7 @@ mod tests {
         }
     }
 
-    fn make_sample_summary(
+    pub(crate) fn make_sample_summary(
         turns_count: usize,
         merkle_root: [u8; 48],
         initial_prompt: Option<&str>,
@@ -9468,6 +9468,65 @@ mod tests {
             repo_commit_sha: None,
             tee_attestation: None,
         }
+    }
+
+    #[test]
+    fn v6_public_summary_field_set() -> Result<()> {
+        let mut receipt = make_sample_summary(1, [2; 48], Some("input"), Some("output"));
+        receipt.repo_commit_sha = Some("ab".repeat(20));
+        receipt.tee_attestation = Some(crate::tee::TeeAttestationBundle::AwsNitro {
+            cose_sign1_b64: String::new(),
+            pcr0_hex: String::new(),
+            binding_sha384_hex: String::new(),
+        });
+        let value = serde_json::to_value(receipt)?;
+        let keys = value.as_object().unwrap();
+        let expected = [
+            "protocol",
+            "noldor_version",
+            "assurance_tier",
+            "host",
+            "conn_id",
+            "timestamp_start_utc",
+            "timestamp_end_utc",
+            "tls_version",
+            "cipher_suite",
+            "key_exchange_group",
+            "base_ot",
+            "signature_scheme",
+            "server_cert_leaf_sha384",
+            "turns_count",
+            "models_used",
+            "min_reasoning_effort",
+            "policy_verified",
+            "strict_anti_forcing_ok",
+            "pure_single_user_turn",
+            "all_turns_completed_2xx",
+            "had_session_abort_or_error",
+            "chain_verified",
+            "anti_body_tamper_ok",
+            "anti_body_tamper_mode",
+            "strict_body_zk_all_turns",
+            "tools_seen",
+            "commit_before_decrypt",
+            "verifier_require_commit_before_decrypt",
+            "zero_retention",
+            "task_id",
+            "account_nullifier_sha384",
+            "nullifier_source",
+            "initial_prompt_sha384",
+            "initial_prompt_text",
+            "final_output_sha384",
+            "final_output_text",
+            "transcript_merkle_root_sha384",
+            "repo_commit_sha",
+            "tee_attestation",
+        ];
+        assert_eq!(keys.len(), expected.len());
+        for field in expected {
+            assert!(keys.contains_key(field), "missing {field}");
+        }
+        Ok(())
     }
 
     #[test]
