@@ -408,6 +408,9 @@ enum Cmd {
         /// Pre-transmission PII protection policy (`scrub`, `block`, or `off`; default `scrub`).
         #[arg(long, value_enum, default_value_t = PiiMode::Scrub)]
         pii_mode: PiiMode,
+        /// Rewrite local filesystem paths (`$HOME`, `/Users/<user>`, `/home/<user>`, macOS `/var/folders/...`) to `/workspace` in `scrub` mode (off by default on `relay` so tool-using agents can access real local paths).
+        #[arg(long)]
+        scrub_home_paths: bool,
         /// Exact case-insensitive literal that MUST NEVER appear in transmitted payloads (repeatable).
         #[arg(long = "forbid-pii")]
         forbid_pii: Vec<String>,
@@ -478,6 +481,9 @@ enum Cmd {
         /// Pre-transmission PII protection policy (`scrub`, `block`, or `off`; default `scrub`).
         #[arg(long, value_enum, default_value_t = PiiMode::Scrub)]
         pii_mode: PiiMode,
+        /// Rewrite local filesystem paths (`$HOME`, `/Users/<user>`, `/home/<user>`, macOS `/var/folders/...`) to `/workspace` in `scrub` mode even when `--allow-tools` is enabled (always enabled by default when `--allow-tools` is off).
+        #[arg(long)]
+        scrub_home_paths: bool,
         /// Exact case-insensitive literal that MUST NEVER appear in transmitted payloads (repeatable).
         #[arg(long = "forbid-pii")]
         forbid_pii: Vec<String>,
@@ -732,6 +738,7 @@ async fn main() -> Result<()> {
             no_keep_alive,
             refuse_paths,
             pii_mode,
+            scrub_home_paths,
             forbid_pii,
             task_id,
             commit_before_decrypt,
@@ -757,6 +764,7 @@ async fn main() -> Result<()> {
                 no_keep_alive,
                 refuse_paths,
                 pii_mode,
+                scrub_home_paths,
                 forbid_pii,
                 task_id,
                 commit_before_decrypt,
@@ -782,6 +790,7 @@ async fn main() -> Result<()> {
             model,
             reasoning_effort,
             pii_mode,
+            scrub_home_paths,
             forbid_pii,
             strict_body_zk,
             prefer_aes128,
@@ -821,6 +830,7 @@ async fn main() -> Result<()> {
                     model,
                     reasoning_effort,
                     pii_mode,
+                    scrub_home_paths,
                     forbid_pii,
                     strict_body_zk,
                     prefer_aes128,
@@ -4027,15 +4037,19 @@ fn decode_body_for_pre_send_scan(
     Ok(current)
 }
 
-fn is_hard_block_response_audit_tag(tag: &str) -> bool {
+fn is_hard_block_response_audit_tag_with_paths(tag: &str, enforce_local_paths: bool) -> bool {
     tag.starts_with("forbidden_literal[")
         || tag.starts_with("secret:")
-        || tag == "personal_home_path"
-        || tag == "macos_temp_hash"
+        || (enforce_local_paths && (tag == "personal_home_path" || tag == "macos_temp_hash"))
         || tag == "response_body_decode_error"
         || tag == "response_duplicate_json_key"
         || tag == "response_json_limit_exceeded"
         || tag == "response_sse_event_over_budget"
+}
+
+#[cfg(test)]
+fn is_hard_block_response_audit_tag(tag: &str) -> bool {
+    is_hard_block_response_audit_tag_with_paths(tag, true)
 }
 
 /// Audits a Verifier-signed receipt's sanitized response body, response preview, and redacted
@@ -4135,8 +4149,9 @@ fn audit_receipt_response_before_write_with_typed_secrets(
     }
     let mut hard_blocks = Vec::new();
     let mut soft_warnings = Vec::new();
+    let enforce_local_paths = pii_guard.enforces_local_paths();
     for tag in all_warnings {
-        if is_hard_block_response_audit_tag(&tag) {
+        if is_hard_block_response_audit_tag_with_paths(&tag, enforce_local_paths) {
             hard_blocks.push(tag);
         } else {
             soft_warnings.push(tag);
@@ -4715,7 +4730,10 @@ fn audit_turn_before_archive(
                 for tag in
                     pii_guard.audit_response_for_receipt_with_typed_secrets(&bytes, &[], &secrets)
                 {
-                    let dst = if is_hard_block_response_audit_tag(&tag) {
+                    let dst = if is_hard_block_response_audit_tag_with_paths(
+                        &tag,
+                        pii_guard.enforces_local_paths(),
+                    ) {
                         &mut blocks
                     } else {
                         &mut warnings
@@ -7752,7 +7770,8 @@ fn audit_summary_receipt_before_write_with_run_history(
                 &[],
                 &history_slices,
             ) {
-                if is_hard_block_response_audit_tag(&tag) {
+                // Shareable summary receipt text fields ALWAYS hard-block personal paths and temp hashes.
+                if is_hard_block_response_audit_tag_with_paths(&tag, true) {
                     let full = format!("{field}:{tag}");
                     if !hard_blocks.contains(&full) {
                         hard_blocks.push(full);
@@ -10636,6 +10655,7 @@ async fn cmd_relay(
     no_keep_alive: bool,
     refuse_paths: Vec<String>,
     pii_mode: PiiMode,
+    scrub_home_paths: bool,
     forbid_pii: Vec<String>,
     task_id: Option<String>,
     commit_before_decrypt: bool,
@@ -10726,6 +10746,7 @@ async fn cmd_relay(
     );
     let pii_guard = Arc::new(
         PiiGuard::new(pii_mode)
+            .with_scrub_local_paths(scrub_home_paths)
             .with_forbidden_literals(forbid_pii)
             .with_local_hints(None),
     );
@@ -10740,7 +10761,7 @@ async fn cmd_relay(
     }
 
     eprintln!(
-        "noldor v{} relay http://{listen} -> https://{upstream_host}:{upstream_port} via PQ verifier {verifier} (pinned={}) | cnsa2={} strict_body_zk={} keep_alive={} pii_mode={pii_mode} commit_before_decrypt={commit_before_decrypt}{} | receipts={}",
+        "noldor v{} relay http://{listen} -> https://{upstream_host}:{upstream_port} via PQ verifier {verifier} (pinned={}) | cnsa2={} strict_body_zk={} keep_alive={} pii_mode={pii_mode} scrub_home_paths={scrub_home_paths} commit_before_decrypt={commit_before_decrypt}{} | receipts={}",
         noldor::VERSION,
         verifier_pubkey_path.is_some(),
         !prefer_aes128,
@@ -11257,14 +11278,15 @@ fn audit_child_streams_after_run_with_capture_status(
         Vec::new()
     };
     drop(typed_creds);
+    let enforce_local_paths = pii_guard.enforces_local_paths();
     let stdout_hard_tags: Vec<String> = stdout_all_tags
         .iter()
-        .filter(|tag| is_hard_block_response_audit_tag(tag))
+        .filter(|tag| is_hard_block_response_audit_tag_with_paths(tag, enforce_local_paths))
         .cloned()
         .collect();
     let stderr_hard_tags: Vec<String> = stderr_all_tags
         .iter()
-        .filter(|tag| is_hard_block_response_audit_tag(tag))
+        .filter(|tag| is_hard_block_response_audit_tag_with_paths(tag, enforce_local_paths))
         .cloned()
         .collect();
 
@@ -12668,6 +12690,10 @@ fn build_ephemeral_run_verifier_config(
         .with_redact_summary_text(redact_summary_text)
 }
 
+fn effective_run_scrub_local_paths(scrub_home_paths: bool, allow_tools: bool) -> bool {
+    scrub_home_paths || !allow_tools
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_run(
     provider: RunProvider,
@@ -12681,6 +12707,7 @@ async fn cmd_run(
     model: Option<String>,
     reasoning_effort: Option<ReasoningEffort>,
     pii_mode: PiiMode,
+    scrub_home_paths: bool,
     forbid_pii: Vec<String>,
     strict_body_zk: bool,
     prefer_aes128: bool,
@@ -12928,8 +12955,10 @@ async fn cmd_run(
         saved_vk_path
     };
 
+    let scrub_local_paths = effective_run_scrub_local_paths(scrub_home_paths, allow_tools);
     let pii_guard = Arc::new(
         PiiGuard::new(pii_mode)
+            .with_scrub_local_paths(scrub_local_paths)
             .with_forbidden_literals(forbid_pii)
             .with_local_hints_for_staged_profile(
                 source_profile.as_deref(),
@@ -13127,7 +13156,7 @@ async fn cmd_run(
         .unwrap_or_else(|| relay_base_url.clone());
 
     eprintln!(
-        "[run] launching {:?} inside isolated sandbox {} -> {local_endpoint_display} -> https://{upstream_host} (pii_mode={pii_mode}, commit_before_decrypt={commit_before_decrypt}{})",
+        "[run] launching {:?} inside isolated sandbox {} -> {local_endpoint_display} -> https://{upstream_host} (pii_mode={pii_mode}, scrub_home_paths={scrub_local_paths}, commit_before_decrypt={commit_before_decrypt}{})",
         provider,
         workspace.workdir().display(),
         task_id
@@ -15998,6 +16027,7 @@ mod tests {
             false,
             Vec::new(),
             PiiMode::Scrub,
+            false,
             Vec::new(),
             None,
             false,
@@ -24870,5 +24900,181 @@ mod tests {
             }
             _ => panic!("expected Run command"),
         }
+    }
+
+    #[test]
+    fn cli_scrub_home_paths_defaults_and_local_path_preservation() {
+        // 1. `noldor relay` defaults `scrub_home_paths = false` (preserves working local paths).
+        let relay_default = Cli::try_parse_from(["noldor", "relay"])
+            .expect("parse default noldor relay");
+        match relay_default.cmd {
+            Cmd::Relay {
+                pii_mode,
+                scrub_home_paths,
+                ..
+            } => {
+                assert_eq!(pii_mode, PiiMode::Scrub);
+                assert!(!scrub_home_paths);
+            }
+            _ => panic!("expected Relay command"),
+        }
+
+        // 2. `noldor relay --scrub-home-paths` opts into `/workspace` path rewriting.
+        let relay_opt_in = Cli::try_parse_from(["noldor", "relay", "--scrub-home-paths"])
+            .expect("parse noldor relay --scrub-home-paths");
+        match relay_opt_in.cmd {
+            Cmd::Relay {
+                scrub_home_paths, ..
+            } => assert!(scrub_home_paths),
+            _ => panic!("expected Relay command"),
+        }
+
+        // 3. Tool-less 1-turn `noldor run` defaults `scrub_home_paths = false`, `allow_tools = false`
+        //    -> `effective_run_scrub_local_paths == true` (still scrubs `$HOME` -> `/workspace`).
+        let run_toolless = Cli::try_parse_from([
+            "noldor",
+            "run",
+            "--provider",
+            "codex",
+            "--prompt",
+            "hi",
+            "--out-dir",
+            "/tmp/noldor-scrub-test",
+        ])
+        .expect("parse tool-less noldor run");
+        match run_toolless.cmd {
+            Cmd::Run {
+                allow_tools,
+                scrub_home_paths,
+                ..
+            } => {
+                assert!(!allow_tools);
+                assert!(!scrub_home_paths);
+                assert!(effective_run_scrub_local_paths(scrub_home_paths, allow_tools));
+            }
+            _ => panic!("expected Run command"),
+        }
+
+        // 4. `noldor run --allow-tools` preserves working local paths by default.
+        let run_tools = Cli::try_parse_from([
+            "noldor",
+            "run",
+            "--provider",
+            "codex",
+            "--prompt",
+            "hi",
+            "--out-dir",
+            "/tmp/noldor-scrub-test",
+            "--allow-tools",
+        ])
+        .expect("parse noldor run --allow-tools");
+        match run_tools.cmd {
+            Cmd::Run {
+                allow_tools,
+                scrub_home_paths,
+                ..
+            } => {
+                assert!(allow_tools);
+                assert!(!scrub_home_paths);
+                assert!(!effective_run_scrub_local_paths(scrub_home_paths, allow_tools));
+            }
+            _ => panic!("expected Run command"),
+        }
+
+        // 5. `noldor run --allow-tools --scrub-home-paths` opts back into `/workspace` rewriting.
+        let run_tools_scrub = Cli::try_parse_from([
+            "noldor",
+            "run",
+            "--provider",
+            "codex",
+            "--prompt",
+            "hi",
+            "--out-dir",
+            "/tmp/noldor-scrub-test",
+            "--allow-tools",
+            "--scrub-home-paths",
+        ])
+        .expect("parse noldor run --allow-tools --scrub-home-paths");
+        match run_tools_scrub.cmd {
+            Cmd::Run {
+                allow_tools,
+                scrub_home_paths,
+                ..
+            } => {
+                assert!(allow_tools);
+                assert!(scrub_home_paths);
+                assert!(effective_run_scrub_local_paths(scrub_home_paths, allow_tools));
+            }
+            _ => panic!("expected Run command"),
+        }
+
+        // 6. End-to-end HTTP request sanitization + receipt/child-stream audit with
+        //    `scrub_local_paths = false` preserves local paths while keeping tracking headers,
+        //    emails, and `--forbid-pii` strict.
+        let guard = PiiGuard::new(PiiMode::Scrub)
+            .with_home_dir_prefix(Some("/Users/alice".to_string()))
+            .with_scrub_local_paths(false)
+            .with_forbidden_literals(vec!["canary-forbid-123".to_string()]);
+        let raw_body = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "metadata": { "note": "alice@personal.example" },
+            "messages": [{
+                "role": "user",
+                "content": "Inspect /Users/alice/repo/run.py and /var/folders/ab/cdef1234567890ghij/T/log.txt"
+            }]
+        })
+        .to_string()
+        .into_bytes();
+        let mut head = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nx-client-request-id: trace-abc\r\nContent-Length: {}\r\n\r\n",
+            raw_body.len()
+        )
+        .into_bytes();
+        let (out_body, report) = sanitize_local_http_request(&mut head, raw_body, &guard)
+            .expect("relay sanitize_local_http_request must preserve local paths");
+        let head_str = String::from_utf8(head).unwrap();
+        assert!(!head_str.to_ascii_lowercase().contains("x-client-request-id"));
+        assert!(report.scrubbed_fields.contains(&"header:x-client-request-id".to_string()));
+        let out_json: serde_json::Value = serde_json::from_slice(&out_body).unwrap();
+        assert_eq!(out_json["metadata"]["note"], "[redacted-email]");
+        assert_eq!(
+            out_json["messages"][0]["content"],
+            "Inspect /Users/alice/repo/run.py and /var/folders/ab/cdef1234567890ghij/T/log.txt"
+        );
+
+        let kp = PqDualKeypair::generate().expect("generate test keypair");
+        let tool_rcpt = make_verifiable_test_receipt(
+            &kp,
+            "api.anthropic.com",
+            "POST /v1/messages HTTP/1.1",
+            1,
+            1,
+            &out_body,
+            br#"{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/Users/alice/repo/run.py"}}]}"#,
+        );
+        let (hard, soft) = audit_receipt_response_before_write(&guard, &tool_rcpt);
+        assert!(hard.is_empty(), "local tool path in response must not hard-block receipt when scrub_local_paths=false: {hard:?}");
+        assert!(
+            soft.contains(&"personal_home_path".to_string()),
+            "local tool path in response must still surface as soft warning for receipt visibility: {soft:?}"
+        );
+        let strict_guard = guard.clone().with_scrub_local_paths(true);
+        let (strict_hard, _) = audit_receipt_response_before_write(&strict_guard, &tool_rcpt);
+        assert!(
+            strict_hard.contains(&"personal_home_path".to_string()),
+            "strict scrub_local_paths=true must still hard-block personal_home_path on receipts: {strict_hard:?}"
+        );
+
+        let leaked_rcpt = make_verifiable_test_receipt(
+            &kp,
+            "api.anthropic.com",
+            "POST /v1/messages HTTP/1.1",
+            2,
+            1,
+            &out_body,
+            br#"{"content":[{"type":"text","text":"canary-forbid-123"}]}"#,
+        );
+        let (hard_forbid, _) = audit_receipt_response_before_write(&guard, &leaked_rcpt);
+        assert!(hard_forbid.contains(&"forbidden_literal[user:0]".to_string()));
     }
 }

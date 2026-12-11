@@ -4883,6 +4883,7 @@ pub struct PiiGuard {
     ephemeral_client_request_id: String,
     ephemeral_turn_id: String,
     home_dir_prefixes: Vec<String>,
+    scrub_local_paths: bool,
 }
 
 impl PiiGuard {
@@ -4902,6 +4903,7 @@ impl PiiGuard {
             ephemeral_client_request_id: random_uuid_v4(),
             ephemeral_turn_id: random_uuid_v4(),
             home_dir_prefixes: detect_personal_home_prefixes(),
+            scrub_local_paths: true,
         }
     }
 
@@ -4999,6 +5001,28 @@ impl PiiGuard {
             None => Vec::new(),
         };
         self
+    }
+
+    /// Controls whether [`PiiMode::Scrub`] rewrites and rejects local filesystem paths
+    /// (`$HOME`, `/Users/<user>`, `/home/<user>`, `C:\Users\<user>`, `file://` home URIs,
+    /// percent-encoded home paths, and macOS `/var/folders/...` temp paths) to `/workspace`.
+    ///
+    /// Defaults to `true`. When set to `false` in [`PiiMode::Scrub`], real local paths are
+    /// preserved intact so tool-using agents can read/edit local files and invoke `$HOME`
+    /// binaries without hitting `ENOENT` on `/workspace`, while email redaction, tracking-header
+    /// scrubbing, `--forbid-pii` literals, secret scanning, and [`PiiMode::Block`] remain strict.
+    pub fn with_scrub_local_paths(mut self, scrub_local_paths: bool) -> Self {
+        self.scrub_local_paths = scrub_local_paths;
+        self
+    }
+
+    pub fn scrub_local_paths(&self) -> bool {
+        self.scrub_local_paths
+    }
+
+    /// True when local home/temp paths must be enforced (scrubbed in requests and hard-blocked on receipts).
+    pub fn enforces_local_paths(&self) -> bool {
+        self.mode == PiiMode::Block || self.scrub_local_paths
     }
 
     pub fn mode(&self) -> PiiMode {
@@ -5321,21 +5345,23 @@ impl PiiGuard {
             push_unique(warnings, "artifacts_block");
         }
 
-        // 5. Personal `$HOME` path (raw + canonicalized, case-insensitive, plain / JSON-escaped /
-        //    URL-encoded) AND generic `/Users/<name>`, `/home/<name>`, `C:\Users\<name>` paths.
-        if self
-            .home_dir_prefixes
-            .iter()
-            .any(|home| contains_personal_home_path(text, home))
-            || contains_generic_home_path(text)
-        {
-            push_unique(warnings, "personal_home_path");
-        }
+        if self.enforces_local_paths() {
+            // 5. Personal `$HOME` path (raw + canonicalized, case-insensitive, plain / JSON-escaped /
+            //    URL-encoded) AND generic `/Users/<name>`, `/home/<name>`, `C:\Users\<name>` paths.
+            if self
+                .home_dir_prefixes
+                .iter()
+                .any(|home| contains_personal_home_path(text, home))
+                || contains_generic_home_path(text)
+            {
+                push_unique(warnings, "personal_home_path");
+            }
 
-        // 5b. macOS `/private/var/folders/<2>/<hash>/T/...`, `/var/folders/...`, and
-        //     hyphen-slugified `-private-var-folders-<2>-<hash>-T-...` per-user hashes.
-        if contains_macos_temp_hash(text) {
-            push_unique(warnings, "macos_temp_hash");
+            // 5b. macOS `/private/var/folders/<2>/<hash>/T/...`, `/var/folders/...`, and
+            //     hyphen-slugified `-private-var-folders-<2>-<hash>-T-...` per-user hashes.
+            if contains_macos_temp_hash(text) {
+                push_unique(warnings, "macos_temp_hash");
+            }
         }
 
         // 6. Email address inside tagged sensitive regions (`<system-reminder>`, `<user_info>`,
@@ -5368,16 +5394,18 @@ impl PiiGuard {
             if contains_artifacts_tag(&decoded) {
                 push_unique(warnings, "artifacts_block");
             }
-            if self
-                .home_dir_prefixes
-                .iter()
-                .any(|home| contains_personal_home_path(&decoded, home))
-                || contains_generic_home_path(&decoded)
-            {
-                push_unique(warnings, "personal_home_path");
-            }
-            if contains_macos_temp_hash(&decoded) {
-                push_unique(warnings, "macos_temp_hash");
+            if self.enforces_local_paths() {
+                if self
+                    .home_dir_prefixes
+                    .iter()
+                    .any(|home| contains_personal_home_path(&decoded, home))
+                    || contains_generic_home_path(&decoded)
+                {
+                    push_unique(warnings, "personal_home_path");
+                }
+                if contains_macos_temp_hash(&decoded) {
+                    push_unique(warnings, "macos_temp_hash");
+                }
             }
             if contains_email_in_tagged_regions(&decoded)
                 || contains_git_or_config_email_line(&decoded)
@@ -7714,37 +7742,39 @@ impl PiiGuard {
             changed = true;
         }
 
-        // Step 6: Replace personal `$HOME` path prefixes (raw + canonicalized, plain /
-        // JSON-escaped / double-escaped / URL-encoded) with `/workspace`.
-        for home in &self.home_dir_prefixes {
-            let (after_home, home_changed) =
-                replace_personal_home_path(&current, home, SANITIZED_WORKSPACE_PREFIX);
-            if home_changed {
-                current = after_home;
+        if self.enforces_local_paths() {
+            // Step 6: Replace personal `$HOME` path prefixes (raw + canonicalized, plain /
+            // JSON-escaped / double-escaped / URL-encoded) with `/workspace`.
+            for home in &self.home_dir_prefixes {
+                let (after_home, home_changed) =
+                    replace_personal_home_path(&current, home, SANITIZED_WORKSPACE_PREFIX);
+                if home_changed {
+                    current = after_home;
+                    push_unique(scrubbed, "personal_home_path");
+                    changed = true;
+                }
+            }
+
+            // Step 6b: Replace generic `/Users/<name>`, `/home/<name>`, `C:\Users\<name>`,
+            // `C:\\Users\\<name>`, and escaped variants with `/workspace`.
+            let (after_generic_home, generic_home_changed) =
+                replace_generic_home_paths(&current, SANITIZED_WORKSPACE_PREFIX);
+            if generic_home_changed {
+                current = after_generic_home;
                 push_unique(scrubbed, "personal_home_path");
                 changed = true;
             }
-        }
 
-        // Step 6b: Replace generic `/Users/<name>`, `/home/<name>`, `C:\Users\<name>`,
-        // `C:\\Users\\<name>`, and escaped variants with `/workspace`.
-        let (after_generic_home, generic_home_changed) =
-            replace_generic_home_paths(&current, SANITIZED_WORKSPACE_PREFIX);
-        if generic_home_changed {
-            current = after_generic_home;
-            push_unique(scrubbed, "personal_home_path");
-            changed = true;
-        }
-
-        // Step 6c: Replace macOS `/private/var/folders/<2>/<hash>/T...`,
-        // `/var/folders/<2>/<hash>/T...`, and hyphen-slugified
-        // `-private-var-folders-<2>-<hash>-T-...` with `/workspace`.
-        let (after_macos_tmp, macos_tmp_changed) =
-            replace_macos_temp_hashes(&current, SANITIZED_WORKSPACE_PREFIX);
-        if macos_tmp_changed {
-            current = after_macos_tmp;
-            push_unique(scrubbed, "macos_temp_hash");
-            changed = true;
+            // Step 6c: Replace macOS `/private/var/folders/<2>/<hash>/T...`,
+            // `/var/folders/<2>/<hash>/T...`, and hyphen-slugified
+            // `-private-var-folders-<2>-<hash>-T-...` with `/workspace`.
+            let (after_macos_tmp, macos_tmp_changed) =
+                replace_macos_temp_hashes(&current, SANITIZED_WORKSPACE_PREFIX);
+            if macos_tmp_changed {
+                current = after_macos_tmp;
+                push_unique(scrubbed, "macos_temp_hash");
+                changed = true;
+            }
         }
 
         (current, changed)
@@ -9099,7 +9129,9 @@ fn build_claude_command_with_options_inner(
     } else {
         // Claude Code's built-in `WebSearch` / `WebFetch` spawn side-channel `/v1/messages`
         // sub-requests (and Anthropic's `web_search_result.encrypted_content` embeds the
-        // caller's `anthropic-organization-id`), breaking single-chain session continuity.
+        // caller's `anthropic-organization-id`), and `Monitor` spawns background watchers that
+        // inject untrusted command stdout as `role: "system"` `<task-notification>` messages,
+        // breaking single-chain session continuity.
         let overrides_disallowed = extra_args.iter().any(|a| {
             a == "--disallowedTools"
                 || a == "--disallowed-tools"
@@ -9107,7 +9139,7 @@ fn build_claude_command_with_options_inner(
                 || a.starts_with("--disallowed-tools=")
         });
         if !overrides_disallowed {
-            cmd.arg("--disallowedTools=WebSearch,WebFetch");
+            cmd.arg("--disallowedTools=WebSearch,WebFetch,Monitor");
         }
         if prompt.is_some() && !claude_extra_args_override_permissions(extra_args) {
             cmd.args(["--permission-mode", "bypassPermissions"]);
@@ -24941,8 +24973,193 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(
-            args.iter().any(|a| a == "--disallowedTools=WebSearch,WebFetch"),
-            "allow_tools Claude command must disallow side-channel WebSearch,WebFetch by default: {args:?}"
+            args.iter()
+                .any(|a| a == "--disallowedTools=WebSearch,WebFetch,Monitor"),
+            "allow_tools Claude command must disallow WebSearch,WebFetch,Monitor by default: {args:?}"
         );
+        assert!(
+            cmd.as_std().get_envs().any(|(k, v)| {
+                k == "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"
+                    && v == Some(std::ffi::OsStr::new("1"))
+            }),
+            "Claude command must set CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1"
+        );
+    }
+
+    #[test]
+    fn scrub_local_paths_false_preserves_working_paths_while_keeping_emails_headers_forbid_and_block_strict() {
+        // Default constructor preserves existing `/workspace` scrubbing behavior.
+        let default_scrub = PiiGuard::new(PiiMode::Scrub)
+            .with_home_dir_prefix(Some("/Users/alice".to_string()));
+        assert!(default_scrub.scrub_local_paths());
+
+        let preserve_scrub = PiiGuard::new(PiiMode::Scrub)
+            .with_home_dir_prefix(Some("/Users/alice".to_string()))
+            .with_scrub_local_paths(false)
+            .with_forbidden_literals(vec!["canary-secret-token".to_string()]);
+        assert!(!preserve_scrub.scrub_local_paths());
+
+        let req_body = serde_json::json!({
+            "model": "gpt-6.2-astra",
+            "metadata": {
+                "note": "owner alice@personal.example"
+            },
+            "input": [{
+                "role": "user",
+                "content": concat!(
+                    "<system-reminder>\nContact: alice@personal.example\n</system-reminder>\n",
+                    "Author: Alice <alice@personal.example>\n",
+                    "Read /Users/alice/repo/run.py and /home/bob/app/main.rs\n",
+                    "Skill: file:///Users/alice/.codex-7/skills/demo/SKILL.md\n",
+                    "Encoded: %2FUsers%2Falice%2F.local%2Fbin%2Fwestmarch\n",
+                    "Temp: /var/folders/ab/cdef1234567890ghij/T/tool-out.txt\n",
+                    "PrivateTemp: /private/var/folders/ab/cdef1234567890ghij/T/tool-out.txt"
+                )
+            }]
+        })
+        .to_string();
+
+        // 1. `with_scrub_local_paths(false)` in `PiiMode::Scrub` preserves real local paths
+        //    while STILL scrubbing emails -> `[redacted-email]`.
+        let (preserved_bytes, _, preserved_report) = preserve_scrub
+            .sanitize_request_body(req_body.as_bytes(), None)
+            .expect("scrub_local_paths=false must allow real local paths without failing closed");
+        let preserved_json: serde_json::Value = serde_json::from_slice(&preserved_bytes).unwrap();
+        let preserved_content = preserved_json["input"][0]["content"].as_str().unwrap();
+        assert!(preserved_content.contains("/Users/alice/repo/run.py"), "got: {preserved_content}");
+        assert!(preserved_content.contains("/home/bob/app/main.rs"), "got: {preserved_content}");
+        assert!(
+            preserved_content.contains("file:///Users/alice/.codex-7/skills/demo/SKILL.md"),
+            "got: {preserved_content}"
+        );
+        assert!(
+            preserved_content.contains("%2FUsers%2Falice%2F.local%2Fbin%2Fwestmarch"),
+            "got: {preserved_content}"
+        );
+        assert!(
+            preserved_content.contains("/var/folders/ab/cdef1234567890ghij/T/tool-out.txt"),
+            "got: {preserved_content}"
+        );
+        assert!(
+            preserved_content.contains("/private/var/folders/ab/cdef1234567890ghij/T/tool-out.txt"),
+            "got: {preserved_content}"
+        );
+        assert!(!preserved_content.contains("/workspace"), "must not rewrite to /workspace: {preserved_content}");
+        assert!(!preserved_content.contains("alice@personal.example"), "emails must still be scrubbed: {preserved_content}");
+        assert!(preserved_content.contains("[redacted-email]"), "got: {preserved_content}");
+        assert_eq!(
+            preserved_json["metadata"]["note"].as_str(),
+            Some("owner [redacted-email]")
+        );
+        assert!(
+            preserved_report.remaining_warnings.is_empty(),
+            "unexpected residual warnings: {:?}",
+            preserved_report.remaining_warnings
+        );
+
+        // 2. Tracking headers are STILL scrubbed/stripped via `sanitize_request_headers_strict`.
+        let mut headers = vec![
+            ("Host".to_string(), "api.anthropic.com".to_string()),
+            ("x-client-request-id".to_string(), "req-trace-123".to_string()),
+            ("x-anthropic-billing-header".to_string(), "cc_version=1.0".to_string()),
+            ("x-codex-installation-id".to_string(), "real-install-id".to_string()),
+            ("oai-device-id".to_string(), "real-device-id".to_string()),
+            ("x-claude-code-session-id".to_string(), "real-session-id".to_string()),
+        ];
+        let scrubbed_hdrs = preserve_scrub
+            .sanitize_request_headers_strict(&mut headers)
+            .expect("tracking headers must scrub cleanly");
+        assert!(scrubbed_hdrs.contains(&"x-client-request-id".to_string()));
+        assert!(scrubbed_hdrs.contains(&"x-anthropic-billing-header".to_string()));
+        assert!(scrubbed_hdrs.contains(&"x-codex-installation-id".to_string()));
+        assert!(scrubbed_hdrs.contains(&"oai-device-id".to_string()));
+        assert!(scrubbed_hdrs.contains(&"x-claude-code-session-id".to_string()));
+        assert!(!headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-client-request-id")));
+        assert!(!headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-anthropic-billing-header")));
+        assert!(headers.iter().any(|(k, v)| k == "oai-device-id" && v == preserve_scrub.ephemeral_device_id()));
+
+        // 3. Explicit `--forbid-pii` literals and embedded secrets STILL fail closed!
+        let forbid_body = serde_json::json!({
+            "model": "gpt-6.2-astra",
+            "input": [{ "role": "user", "content": "Run /Users/alice/repo/run.py with canary-secret-token" }]
+        })
+        .to_string();
+        assert!(
+            preserve_scrub.sanitize_request_body(forbid_body.as_bytes(), None).is_err(),
+            "--forbid-pii literal must still fail closed when scrub_local_paths=false"
+        );
+        let secret_body = serde_json::json!({
+            "model": "gpt-6.2-astra",
+            "input": [{ "role": "user", "content": "Key sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA in /Users/alice/repo/run.py" }]
+        })
+        .to_string();
+        assert!(
+            preserve_scrub.sanitize_request_body(secret_body.as_bytes(), None).is_err(),
+            "embedded secret must still fail closed when scrub_local_paths=false"
+        );
+
+        // 4. Response audit STILL emits path warnings for receipt visibility even when
+        //    `scrub_local_paths=false`, while also flagging `--forbid-pii` literals and secrets.
+        let tool_resp = br#"{"type":"tool_use","name":"Read","input":{"file_path":"/Users/alice/repo/run.py","tmp":"/var/folders/ab/cdef1234567890ghij/T/x"}}"#;
+        let tool_warnings = preserve_scrub.audit_response_for_receipt(tool_resp, &[]);
+        assert!(tool_warnings.contains(&"personal_home_path".to_string()));
+        assert!(tool_warnings.contains(&"macos_temp_hash".to_string()));
+        let leaked_resp = br#"{"text":"Path /Users/alice/repo/run.py canary-secret-token sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#;
+        let leaked_warnings = preserve_scrub.audit_response_for_receipt(leaked_resp, &[]);
+        assert!(leaked_warnings.contains(&"forbidden_literal[user:0]".to_string()));
+        assert!(leaked_warnings.iter().any(|w| w.starts_with("secret:")));
+        assert!(leaked_warnings.contains(&"personal_home_path".to_string()));
+
+        // 5. `with_scrub_local_paths(true)` preserves existing `/workspace` scrubbing unchanged.
+        let strict_scrub = default_scrub.with_scrub_local_paths(true);
+        let (scrubbed_bytes, _, _) = strict_scrub
+            .sanitize_request_body(req_body.as_bytes(), None)
+            .expect("scrub_local_paths=true must rewrite local paths to /workspace");
+        let scrubbed_json: serde_json::Value = serde_json::from_slice(&scrubbed_bytes).unwrap();
+        let scrubbed_content = scrubbed_json["input"][0]["content"].as_str().unwrap();
+        assert!(scrubbed_content.contains("/workspace/repo/run.py"), "got: {scrubbed_content}");
+        assert!(scrubbed_content.contains("/workspace/app/main.rs"), "got: {scrubbed_content}");
+        assert!(scrubbed_content.contains("%2Fworkspace%2F.local%2Fbin%2Fwestmarch"), "got: {scrubbed_content}");
+        assert!(!scrubbed_content.contains("/Users/alice"), "got: {scrubbed_content}");
+        assert!(!scrubbed_content.contains("/home/bob"), "got: {scrubbed_content}");
+        assert!(!scrubbed_content.contains("/var/folders/"), "got: {scrubbed_content}");
+        let strict_resp_warnings = strict_scrub.audit_response_for_receipt(tool_resp, &[]);
+        assert!(strict_resp_warnings.contains(&"personal_home_path".to_string()));
+        assert!(strict_resp_warnings.contains(&"macos_temp_hash".to_string()));
+
+        // 6. `PiiMode::Block` stays strict even if `.with_scrub_local_paths(false)` is set!
+        let block_guard = PiiGuard::new(PiiMode::Block)
+            .with_home_dir_prefix(Some("/Users/alice".to_string()))
+            .with_scrub_local_paths(false);
+        let path_only_body = serde_json::json!({
+            "model": "gpt-6.2-astra",
+            "input": [{ "role": "user", "content": "Read /Users/alice/repo/run.py" }]
+        })
+        .to_string();
+        assert!(
+            block_guard.sanitize_request_body(path_only_body.as_bytes(), None).is_err(),
+            "PiiMode::Block must strictly reject personal home paths regardless of scrub_local_paths"
+        );
+        let temp_only_body = serde_json::json!({
+            "model": "gpt-6.2-astra",
+            "input": [{ "role": "user", "content": "Check /var/folders/ab/cdef1234567890ghij/T/x" }]
+        })
+        .to_string();
+        assert!(
+            block_guard.sanitize_request_body(temp_only_body.as_bytes(), None).is_err(),
+            "PiiMode::Block must strictly reject macOS temp paths regardless of scrub_local_paths"
+        );
+        assert!(
+            block_guard
+                .audit_request_head(
+                    "POST /v1/messages HTTP/1.1",
+                    &[("X-Workdir".to_string(), "/Users/alice/repo".to_string())],
+                )
+                .is_err(),
+            "PiiMode::Block audit_request_head must strictly reject local paths"
+        );
+        let block_resp_warnings = block_guard.audit_response_for_receipt(tool_resp, &[]);
+        assert!(block_resp_warnings.contains(&"personal_home_path".to_string()));
+        assert!(block_resp_warnings.contains(&"macos_temp_hash".to_string()));
     }
 }
