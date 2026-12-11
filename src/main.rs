@@ -378,9 +378,9 @@ enum Cmd {
         /// Upstream HTTPS port (default 443).
         #[arg(long, default_value_t = 443)]
         upstream_port: u16,
-        /// Verifier daemon TCP address.
+        /// Verifier daemon TCP address (`host:port` or `IP:port`).
         #[arg(long, default_value = "127.0.0.1:7443")]
-        verifier: SocketAddr,
+        verifier: String,
         /// Pinned Verifier Dual-PQ public key JSON (`verifier.pqpub.json`). Required for non-loopback `--verifier` unless `--allow-unpinned-verifier` is set.
         #[arg(long)]
         verifier_pubkey: Option<PathBuf>,
@@ -457,9 +457,9 @@ enum Cmd {
         /// Output directory for attested receipts, metadata, audits, and verifier public key.
         #[arg(long)]
         out_dir: PathBuf,
-        /// Optional external Verifier daemon TCP address (if omitted, starts an ephemeral in-process Verifier on `127.0.0.1:0` and pins its pubkey).
+        /// Optional external Verifier daemon TCP address (`host:port` or `IP:port`; if omitted, starts an ephemeral in-process Verifier on `127.0.0.1:0` and pins its pubkey).
         #[arg(long)]
-        verifier: Option<SocketAddr>,
+        verifier: Option<String>,
         /// Optional pinned Verifier Dual-PQ public key JSON (used with external `--verifier`).
         #[arg(long, requires = "verifier")]
         verifier_pubkey: Option<PathBuf>,
@@ -490,7 +490,7 @@ enum Cmd {
         /// Extra arguments forwarded verbatim to `claude`, `codex`, or `agy` (repeatable).
         #[arg(long = "extra-arg")]
         extra_args: Vec<String>,
-        /// Relax default per-provider CLI tool restrictions (`claude`: omits `--tools ""`, `codex`: omits `-s read-only`, `agy`: omits `--sandbox`); restricted by default for isolation.
+        /// Enable tool execution for the launched provider CLI (`claude`: omits `--tools ""` and passes `--permission-mode bypassPermissions` in headless mode; `codex`: replaces `-s read-only` with `-s workspace-write`, workspace network access, and `approval_policy="never"` in headless mode; `agy`: omits `--sandbox` and enables headless tool permissions in `--settings`); restricted by default for isolation.
         #[arg(long)]
         allow_tools: bool,
         /// Allow dangerous `--extra-arg` overrides (`--mcp-config`, `--add-dir`, `--dangerously-skip-permissions`, etc.).
@@ -3793,7 +3793,26 @@ fn local_request_has_origin_header(raw_head: &[u8]) -> bool {
 fn default_refuse_paths_for_host(host: &str) -> Vec<String> {
     match host.to_ascii_lowercase().as_str() {
         "api.anthropic.com" => vec!["/api/event_logging".to_string()],
-        "chatgpt.com" => vec!["/backend-api/codex/models".to_string()],
+        "chatgpt.com" => vec![
+            "/backend-api/codex/models".to_string(),
+            "/backend-api/codex/usage".to_string(),
+            "/backend-api/codex/turn-costs".to_string(),
+            "/backend-api/codex/analytics-events".to_string(),
+            "/backend-api/codex/config".to_string(),
+            "/backend-api/codex/requirements".to_string(),
+            "/backend-api/codex/managed_config".to_string(),
+            "/backend-api/codex/memories".to_string(),
+            "/backend-api/codex/statsig".to_string(),
+            "/backend-api/codex/settings".to_string(),
+            "/backend-api/codex/accounts".to_string(),
+            "/backend-api/codex/profiles".to_string(),
+            "/backend-api/codex/workspace-messages".to_string(),
+            "/backend-api/codex/rate-limit-reset-credits".to_string(),
+            "/backend-api/codex/responses/compact".to_string(),
+            "/backend-api/codex/responses/input_tokens".to_string(),
+            "/backend-api/codex/wham".to_string(),
+            "/backend-api/wham".to_string(),
+        ],
         "daily-cloudcode-pa.googleapis.com" | "cloudcode-pa.googleapis.com" => vec![
             "/v1internal:recordTrajectoryAnalytics".to_string(),
             "/v1internal:recordCodeAssistMetrics".to_string(),
@@ -4009,8 +4028,45 @@ fn audit_receipt_response_before_write_with_typed_secrets(
     (hard_blocks, soft_warnings)
 }
 
+/// Resolves `--verifier <host:port | IP:port>` to `(resolved_addr, is_literal_loopback)`.
+///
+/// Only literal loopback `SocketAddr` arguments (e.g. `127.0.0.1:7443`, `[::1]:7443`) set
+/// `is_literal_loopback = true`; DNS hostnames always return `is_literal_loopback = false` even
+/// if they resolve to loopback, preventing DNS-rebinding bypass of `--verifier-pubkey` pinning.
+async fn resolve_verifier_endpoint(raw: &str) -> Result<(SocketAddr, bool)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        bail!("invalid --verifier address {raw:?}: expected <host:port> or <IP:port>");
+    }
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return Ok((addr, addr.ip().is_loopback()));
+    }
+    let (host, port_str) = trimmed.rsplit_once(':').ok_or_else(|| {
+        anyhow::anyhow!("invalid --verifier address {raw:?}: missing :port (expected <host:port>)")
+    })?;
+    if host.is_empty() || host.contains(':') || port_str.parse::<u16>().is_err() {
+        bail!("invalid --verifier address {raw:?}: expected <host:port> or <[ipv6]:port> with valid u16 port");
+    }
+    let resolved: Vec<SocketAddr> = timeout(
+        Duration::from_secs(10),
+        tokio::net::lookup_host(trimmed),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("DNS resolution timed out for --verifier {trimmed:?}"))?
+    .with_context(|| format!("resolve --verifier hostname {trimmed:?}"))?
+    .collect();
+    let addr = resolved
+        .iter()
+        .copied()
+        .find(SocketAddr::is_ipv4)
+        .or_else(|| resolved.first().copied())
+        .ok_or_else(|| anyhow::anyhow!("DNS resolution returned no addresses for --verifier {trimmed:?}"))?;
+    Ok((addr, false))
+}
+
 fn validate_verifier_pinning(
-    verifier: SocketAddr,
+    verifier_label: &str,
+    is_literal_loopback: bool,
     verifier_pubkey_path: Option<&Path>,
     allow_unpinned_verifier: bool,
     context_label: &str,
@@ -4018,13 +4074,13 @@ fn validate_verifier_pinning(
     match verifier_pubkey_path {
         Some(p) => Ok(Some(load_verifying_key(p)?)),
         None => {
-            if !verifier.ip().is_loopback() && !allow_unpinned_verifier {
+            if !is_literal_loopback && !allow_unpinned_verifier {
                 bail!(
-                    "[{context_label}] refusing to connect to non-loopback verifier {verifier} without pinned --verifier-pubkey (pass --verifier-pubkey <verifier.pqpub.json> or explicitly opt in with --allow-unpinned-verifier)"
+                    "[{context_label}] refusing to connect to non-loopback verifier {verifier_label} without pinned --verifier-pubkey (pass --verifier-pubkey <verifier.pqpub.json> or explicitly opt in with --allow-unpinned-verifier)"
                 );
             }
             eprintln!(
-                "[{context_label}] WARNING: connecting to verifier {verifier} WITHOUT pinned --verifier-pubkey (TOFU mode)"
+                "[{context_label}] WARNING: connecting to verifier {verifier_label} WITHOUT pinned --verifier-pubkey (TOFU mode)"
             );
             Ok(None)
         }
@@ -8253,9 +8309,14 @@ async fn handle_local_ws_socket(
             }
 
             let event = tokio::select! {
+                biased;
                 _ = ctx.wait_for_shutdown() => WsLoopEvent::Shutdown,
-                local_msg = local_decoder.read_next_message(&mut local_sock) => WsLoopEvent::Local(local_msg),
-                upstream_rec = ws_session.read_next_upstream_tls_record() => WsLoopEvent::Upstream(upstream_rec),
+                io_ev = async {
+                    tokio::select! {
+                        local_msg = local_decoder.read_next_message(&mut local_sock) => WsLoopEvent::Local(local_msg),
+                        upstream_rec = ws_session.read_next_upstream_tls_record() => WsLoopEvent::Upstream(upstream_rec),
+                    }
+                } => io_ev,
             };
 
             match event {
@@ -9522,6 +9583,7 @@ async fn handle_local_relay_socket(
         // incomplete capture fail-closed across pre-send, receipt, summary, and child-output gates).
         let mut partial_head = Zeroizing::new(Vec::with_capacity(LOCAL_RELAY_MAX_HTTP_HEADER_BYTES));
         let (mut raw_head, body) = tokio::select! {
+            biased;
             _ = ctx.wait_for_shutdown() => {
                 if !partial_head.is_empty() {
                     latch_incomplete_credential_capture(&ctx);
@@ -10292,7 +10354,7 @@ async fn cmd_relay(
     allow_non_loopback_listen: bool,
     upstream_host: String,
     upstream_port: u16,
-    verifier: SocketAddr,
+    verifier: String,
     verifier_pubkey_path: Option<PathBuf>,
     allow_unpinned_verifier: bool,
     out_dir: PathBuf,
@@ -10338,8 +10400,10 @@ async fn cmd_relay(
     // until every in-flight blocking filesystem write completes even on shutdown timeout.
     let out_dir_lock = Arc::new(acquire_out_dir_exclusive_lock(&out_dir)?);
 
+    let (verifier_addr, verifier_is_literal_loopback) = resolve_verifier_endpoint(&verifier).await?;
     let pinned_vk = validate_verifier_pinning(
-        verifier,
+        &verifier,
+        verifier_is_literal_loopback,
         verifier_pubkey_path.as_deref(),
         allow_unpinned_verifier,
         "relay",
@@ -10347,7 +10411,7 @@ async fn cmd_relay(
 
     let summary_only = resolve_effective_summary_only_mode(summary_only, &signing);
     let mut relay_cfg = RelayConfig::production(
-        verifier,
+        verifier_addr,
         pinned_vk,
         upstream_host.clone(),
         upstream_port,
@@ -11269,7 +11333,7 @@ fn prepare_codex_workspace_and_route(
         (
             "chatgpt.com".to_string(),
             format!("http://{relay_addr}/backend-api/codex"),
-            vec!["/backend-api/codex/models".to_string()],
+            default_refuse_paths_for_host("chatgpt.com"),
         )
     } else {
         ("api.openai.com".to_string(), default_base_url.clone(), Vec::new())
@@ -11517,7 +11581,7 @@ fn validate_run_provider_profile_config(
 
 fn validate_run_path_config(
     out_dir: &Path,
-    verifier: Option<SocketAddr>,
+    verifier: Option<&str>,
     verifier_pubkey_path: Option<&Path>,
     nullifier_db: Option<&Path>,
     source_profile: Option<&Path>,
@@ -12300,7 +12364,7 @@ async fn cmd_run(
     prompt: String,
     timeout_secs: Option<u64>,
     out_dir: PathBuf,
-    verifier: Option<SocketAddr>,
+    verifier: Option<String>,
     verifier_pubkey_path: Option<PathBuf>,
     allow_unpinned_verifier: bool,
     source_profile: Option<PathBuf>,
@@ -12360,7 +12424,7 @@ async fn cmd_run(
 
     validate_run_path_config(
         &out_dir,
-        verifier,
+        verifier.as_deref(),
         verifier_pubkey_path.as_deref(),
         nullifier_db.as_deref(),
         source_profile.as_deref(),
@@ -12383,24 +12447,26 @@ async fn cmd_run(
     let verifier_stop = Arc::new(Notify::new());
     let mut verifier_stop_guard = StopNotifyOnDrop(None);
     let (verifier_addr, pinned_vk, saved_vk_path, ephemeral_verifier_task) = match verifier {
-        Some(addr) => {
+        Some(raw_verifier) => {
+            let (addr, is_literal_loopback) = resolve_verifier_endpoint(&raw_verifier).await?;
             if enforce_unique_task_nullifier
                 || allow_shared_google_consumer_project
                 || require_commit_before_decrypt
                 || nullifier_epoch != "default-epoch-v1"
             {
                 eprintln!(
-                    "[run] NOTE: --nullifier-epoch / --enforce-unique-task-nullifier / --allow-shared-google-consumer-project / --require-commit-before-decrypt only apply to the ephemeral in-process Verifier; configure them on the external verifier daemon at {addr}"
+                    "[run] NOTE: --nullifier-epoch / --enforce-unique-task-nullifier / --allow-shared-google-consumer-project / --require-commit-before-decrypt only apply to the ephemeral in-process Verifier; configure them on the external verifier daemon at {raw_verifier} ({addr})"
                 );
             }
             if model_policy.is_some() {
                 eprintln!(
-                    "[run] NOTE: model policy ({}) will be enforced offline on generated receipts; configure matching flags on the external verifier daemon at {addr} for live pre-send enforcement",
+                    "[run] NOTE: model policy ({}) will be enforced offline on generated receipts; configure matching flags on the external verifier daemon at {raw_verifier} ({addr}) for live pre-send enforcement",
                     format_model_policy(model_policy.as_ref())
                 );
             }
             let vk = validate_verifier_pinning(
-                addr,
+                &raw_verifier,
+                is_literal_loopback,
                 verifier_pubkey_path.as_deref(),
                 allow_unpinned_verifier,
                 "run",
@@ -15486,10 +15552,10 @@ mod tests {
             default_refuse_paths_for_host("api.anthropic.com"),
             vec!["/api/event_logging".to_string()]
         );
-        assert_eq!(
-            default_refuse_paths_for_host("chatgpt.com"),
-            vec!["/backend-api/codex/models".to_string()]
-        );
+        let codex_refuse = default_refuse_paths_for_host("chatgpt.com");
+        assert!(codex_refuse.contains(&"/backend-api/codex/models".to_string()));
+        assert!(codex_refuse.contains(&"/backend-api/wham".to_string()));
+        assert!(codex_refuse.contains(&"/backend-api/codex/analytics-events".to_string()));
         let agy_refuse = default_refuse_paths_for_host("daily-cloudcode-pa.googleapis.com");
         assert!(agy_refuse.contains(&"/v1internal:recordTrajectoryAnalytics".to_string()));
         assert!(agy_refuse.contains(&"/v1internal:recordCodeAssistMetrics".to_string()));
@@ -15611,7 +15677,7 @@ mod tests {
             false,
             "api.anthropic.com".to_string(),
             443,
-            "127.0.0.1:7443".parse().unwrap(),
+            "127.0.0.1:7443".to_string(),
             None,
             false,
             std::env::temp_dir().join("noldor-non-loopback-test"),
@@ -16395,7 +16461,7 @@ mod tests {
         );
         // cmd_run: vk_path aliasing --verifier-pubkey or --nullifier-db / lock MUST fail.
         let vk_path = base.join("verifier.pqpub.json");
-        let ext: SocketAddr = "127.0.0.1:7443".parse().unwrap();
+        let ext = "127.0.0.1:7443";
         assert!(
             validate_run_path_config(&base, None, Some(&vk_path), None, None).is_err(),
             "vk_path aliasing --verifier-pubkey must be rejected"
@@ -16861,7 +16927,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("noldor-r6-main-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
-        let ext: SocketAddr = "127.0.0.1:7443".parse().unwrap();
+        let ext = "127.0.0.1:7443";
         for bad_name in [
             "wire-001.receipt.json",
             "wire-001.meta.json",
@@ -21617,7 +21683,9 @@ mod tests {
                     .expect("prepare oauth codex workspace");
             assert_eq!(host, "chatgpt.com");
             assert_eq!(base_url, "http://127.0.0.1:41234/backend-api/codex");
-            assert_eq!(refuse, vec!["/backend-api/codex/models".to_string()]);
+            assert_eq!(refuse, default_refuse_paths_for_host("chatgpt.com"));
+            assert!(refuse.iter().any(|p| p == "/backend-api/codex/models"));
+            assert!(refuse.iter().any(|p| p == "/backend-api/codex/analytics-events"));
             assert_eq!(ws.staged_codex_auth_json(), Some(oauth_bytes.as_slice()));
             let cfg_text =
                 std::fs::read_to_string(ws.codex_home().unwrap().join("config.toml")).unwrap();
@@ -24184,5 +24252,76 @@ mod tests {
             bounded.restore_if_stripped("toolu_bound_0299", "echo 299"),
             Some("cd /private/tmp/demo/workdir && echo 299")
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_verifier_endpoint_supports_host_port_and_prevents_dns_loopback_pin_bypass() {
+        let (ip_addr, is_lit) = resolve_verifier_endpoint("127.0.0.1:7443")
+            .await
+            .expect("literal loopback IPv4");
+        assert_eq!(ip_addr, "127.0.0.1:7443".parse::<SocketAddr>().unwrap());
+        assert!(is_lit);
+
+        let (v6_addr, is_lit_v6) = resolve_verifier_endpoint("[::1]:9444")
+            .await
+            .expect("literal loopback IPv6");
+        assert_eq!(v6_addr, "[::1]:9444".parse::<SocketAddr>().unwrap());
+        assert!(is_lit_v6);
+
+        let (pub_addr, is_lit_pub) = resolve_verifier_endpoint("184.194.91.123:9444")
+            .await
+            .expect("literal public IP");
+        assert_eq!(pub_addr, "184.194.91.123:9444".parse::<SocketAddr>().unwrap());
+        assert!(!is_lit_pub);
+
+        // Even when a DNS hostname resolves to 127.0.0.1, `is_literal_loopback` MUST be false
+        // so `--verifier-pubkey` pinning can never be bypassed via DNS rebinding.
+        let (lh_addr, is_lit_lh) = resolve_verifier_endpoint("localhost:9444")
+            .await
+            .expect("resolve localhost hostname");
+        assert!(lh_addr.ip().is_loopback());
+        assert!(!is_lit_lh);
+        assert!(
+            validate_verifier_pinning("localhost:9444", is_lit_lh, None, false, "run").is_err(),
+            "DNS hostname resolving to loopback must still require --verifier-pubkey"
+        );
+        assert!(
+            validate_verifier_pinning("127.0.0.1:7443", is_lit, None, false, "run").is_ok(),
+            "literal loopback IP allows local dev TOFU"
+        );
+
+        for bad in [
+            "",
+            "verifier.westmarch.org",
+            "verifier.westmarch.org:abc",
+            "bad host:9444",
+            "2001:db8::1:9444",
+        ] {
+            assert!(
+                resolve_verifier_endpoint(bad).await.is_err(),
+                "invalid verifier spec {bad:?} must fail closed"
+            );
+        }
+
+        // CLI parser accepts DNS host:port for both `relay` and `run`.
+        let parsed_run = Cli::try_parse_from([
+            "noldor",
+            "run",
+            "--provider",
+            "claude",
+            "--prompt",
+            "hi",
+            "--out-dir",
+            "/tmp/noldor-host-test",
+            "--verifier",
+            "verifier.westmarch.org:9444",
+        ])
+        .expect("noldor run accepts DNS host:port for --verifier");
+        match parsed_run.cmd {
+            Cmd::Run { verifier, .. } => {
+                assert_eq!(verifier.as_deref(), Some("verifier.westmarch.org:9444"));
+            }
+            _ => panic!("expected Run command"),
+        }
     }
 }

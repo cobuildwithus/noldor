@@ -8874,7 +8874,9 @@ pub fn build_claude_command(
 
 /// Builds a `tokio::process::Command` to launch Claude Code (`claude`) inside
 /// `workspace.workdir()` with explicit `allow_tools` control (`false` passes `--tools ""`
-/// to disable all built-in tools) and strict `validate_extra_args("claude", extra_args)` checking.
+/// to disable all built-in tools; `true` in headless `-p` mode passes
+/// `--permission-mode bypassPermissions` unless overridden in `extra_args`) and strict
+/// `validate_extra_args("claude", extra_args)` checking.
 pub fn build_claude_command_with_options(
     workspace: &CleanWorkspace,
     relay_base_url: &str,
@@ -8917,6 +8919,61 @@ pub fn build_claude_command_with_run_options(
         options,
         env_var_non_empty("ANTHROPIC_API_KEY"),
     )
+}
+
+/// Returns `true` when `extra_args` (before `--`) explicitly supplies a Claude permission flag
+/// (`--permission-mode`, `--permission-mode=...`, or `--dangerously-skip-permissions`) so headless
+/// `--allow-tools` does not emit a duplicate or conflicting `--permission-mode bypassPermissions`.
+fn claude_extra_args_override_permissions(extra_args: &[String]) -> bool {
+    const CLAUDE_REQUIRED_VALUE_FLAGS: &[&str] = &[
+        "--effort",
+        "--max-turns",
+        "--max-budget-usd",
+        "--output-format",
+        "--input-format",
+        "--fallback-model",
+        "--model",
+        "--autocompact",
+        "--thinking",
+        "--thinking-display",
+        "--system-prompt-snapshot",
+        "--system-prompt",
+        "--append-system-prompt",
+        "--system-prompt-file",
+        "--append-system-prompt-file",
+        "--json-schema",
+        "--mcp-config",
+        "--settings",
+        "--setting-sources",
+        "--plugin-dir",
+        "--plugin-url",
+        "--agent",
+        "--agents",
+        "--debug-file",
+        "--session-id",
+        "--permission-prompt-tool",
+        "--name",
+        "-n",
+        "--color",
+    ];
+    let mut idx = 0usize;
+    while idx < extra_args.len() {
+        let arg = extra_args[idx].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--permission-mode"
+            || arg.starts_with("--permission-mode=")
+            || arg == "--dangerously-skip-permissions"
+        {
+            return true;
+        }
+        if !arg.contains('=') && CLAUDE_REQUIRED_VALUE_FLAGS.contains(&arg) {
+            idx += 1;
+        }
+        idx += 1;
+    }
+    false
 }
 
 fn build_claude_command_with_options_inner(
@@ -8995,6 +9052,8 @@ fn build_claude_command_with_options_inner(
         // Place variadic `--tools <tools...>` BEFORE fixed boolean flags so Commander.js
         // unconditionally terminates `--tools` option parsing before `extra_args`.
         cmd.args(["--tools", ""]);
+    } else if prompt.is_some() && !claude_extra_args_override_permissions(extra_args) {
+        cmd.args(["--permission-mode", "bypassPermissions"]);
     }
     cmd.arg("--no-session-persistence");
     cmd.arg("--disable-slash-commands");
@@ -9040,8 +9099,10 @@ pub fn build_codex_command(
 }
 
 /// Builds a `tokio::process::Command` to launch Codex CLI (`codex`) inside
-/// `workspace.workdir()` with explicit `allow_tools` control (`false` passes `-s read-only`)
-/// and strict `validate_extra_args("codex", extra_args)` checking.
+/// `workspace.workdir()` with explicit `allow_tools` control (`false` passes `-s read-only`;
+/// `true` in headless `exec` mode passes `-s workspace-write`,
+/// `-c sandbox_workspace_write.network_access=true`, and `-c approval_policy="never"` unless
+/// overridden in `extra_args`) and strict `validate_extra_args("codex", extra_args)` checking.
 pub fn build_codex_command_with_options(
     workspace: &CleanWorkspace,
     relay_base_url: &str,
@@ -9062,6 +9123,128 @@ pub fn build_codex_command_with_options(
             allow_unsafe_extra_args: false,
         },
     )
+}
+
+#[derive(Debug, Default)]
+struct CodexExtraOverrides {
+    sandbox: bool,
+    network_access: bool,
+    approval_policy: bool,
+}
+
+impl CodexExtraOverrides {
+    fn record_config(&mut self, cfg: &str) {
+        if let Some((raw_key, raw_val)) = cfg.split_once('=') {
+            let key = raw_key.trim();
+            if key == "sandbox_mode" {
+                self.sandbox = true;
+            } else if key == "sandbox_workspace_write.network_access"
+                || (key == "sandbox_workspace_write" && raw_val.contains("network_access"))
+            {
+                self.network_access = true;
+            } else if key == "approval_policy" {
+                self.approval_policy = true;
+            }
+        }
+    }
+}
+
+/// Inspects Codex `extra_args` (before `--`) for caller-supplied sandbox, workspace network
+/// access, or approval policy flags/config overrides so headless `--allow-tools` avoids emitting
+/// duplicate or conflicting defaults.
+fn inspect_codex_extra_overrides(extra_args: &[String]) -> CodexExtraOverrides {
+    const CODEX_OTHER_VALUE_FLAGS: &[&str] = &[
+        "--model",
+        "-m",
+        "--color",
+        "--cd",
+        "-C",
+        "--profile",
+        "-p",
+        "--image",
+        "-i",
+        "--output-last-message",
+        "-o",
+        "--output-schema",
+        "--enable",
+        "--disable",
+        "--local-provider",
+        "--add-dir",
+        "--remote-auth-token-env",
+    ];
+    let mut overrides = CodexExtraOverrides::default();
+    let mut idx = 0usize;
+    while idx < extra_args.len() {
+        let arg = extra_args[idx].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with("--") {
+            let (flag, inline_val) = arg
+                .split_once('=')
+                .map_or((arg, None), |(k, v)| (k, Some(v)));
+            match flag {
+                "--dangerously-bypass-approvals-and-sandbox"
+                | "--full-auto"
+                | "--approve-for-me" => {
+                    overrides.sandbox = true;
+                    overrides.approval_policy = true;
+                }
+                "--sandbox" => {
+                    overrides.sandbox = true;
+                    if inline_val.is_none() {
+                        idx += 1;
+                    }
+                }
+                "--ask-for-approval" => {
+                    overrides.approval_policy = true;
+                    if inline_val.is_none() {
+                        idx += 1;
+                    }
+                }
+                "--config" => {
+                    let val = match inline_val {
+                        Some(v) => Some(v),
+                        None => {
+                            idx += 1;
+                            extra_args.get(idx).map(String::as_str)
+                        }
+                    };
+                    if let Some(v) = val {
+                        overrides.record_config(v);
+                    }
+                }
+                _ if inline_val.is_none() && CODEX_OTHER_VALUE_FLAGS.contains(&flag) => {
+                    idx += 1;
+                }
+                _ => {}
+            }
+        } else if let Some(rest) = arg.strip_prefix("-s") {
+            overrides.sandbox = true;
+            if rest.is_empty() {
+                idx += 1;
+            }
+        } else if let Some(rest) = arg.strip_prefix("-a") {
+            overrides.approval_policy = true;
+            if rest.is_empty() {
+                idx += 1;
+            }
+        } else if let Some(rest) = arg.strip_prefix("-c") {
+            let val = if rest.is_empty() {
+                idx += 1;
+                extra_args.get(idx).map(String::as_str)
+            } else {
+                Some(rest.strip_prefix('=').unwrap_or(rest))
+            };
+            if let Some(v) = val {
+                overrides.record_config(v);
+            }
+        } else if CODEX_OTHER_VALUE_FLAGS.contains(&arg) {
+            idx += 1;
+        }
+        idx += 1;
+    }
+    overrides
 }
 
 /// Builds a `tokio::process::Command` to launch Codex CLI (`codex`) with explicit runner options,
@@ -9119,6 +9302,17 @@ pub fn build_codex_command_with_run_options(
 
     if !options.allow_tools {
         cmd.args(["-s", "read-only"]);
+    } else if prompt.is_some() {
+        let overrides = inspect_codex_extra_overrides(extra_args);
+        if !overrides.sandbox {
+            cmd.args(["-s", "workspace-write"]);
+            if !overrides.network_access {
+                cmd.args(["-c", "sandbox_workspace_write.network_access=true"]);
+            }
+        }
+        if !overrides.approval_policy {
+            cmd.args(["-c", "approval_policy=\"never\""]);
+        }
     }
 
     let quoted_url = serde_json::to_string(relay_base_url)
@@ -9156,10 +9350,16 @@ pub fn build_codex_command_with_run_options(
 /// sessions when a tool requires interactive `"command"` approval).
 pub const AGY_NO_TOOLS_SETTINGS: &str = r#"{"agentMode":"","toolPermission":"strict","permissions":{"deny":["command(*)","write_file(*)","read_file(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}"#;
 
-/// Default AGY settings JSON passed when `allow_tools` is true (unless the caller supplies an
-/// explicit `--settings` override via `extra_args`) so headless `agy` keeps tools enabled while
-/// disabling `"auto"` mode's non-frontier classifier/search routing calls.
+/// Default AGY settings JSON passed for interactive `allow_tools` (`prompt == None`, unless the
+/// caller supplies an explicit `--settings` override via `extra_args`) so `agy` disables `"auto"`
+/// mode's non-frontier classifier/search routing calls while preserving interactive approval prompts.
 pub const AGY_ALLOW_TOOLS_SETTINGS: &str = r#"{"agentMode":""}"#;
+
+/// Default AGY settings JSON passed for headless `allow_tools` (`prompt.is_some()`, unless the
+/// caller supplies an explicit `--settings` override via `extra_args`) so headless `agy -p`
+/// disables `"auto"` mode's non-frontier classifier/search routing calls and allows built-in/MCP
+/// tools without an interactive TTY approval prompt.
+pub const AGY_HEADLESS_ALLOW_TOOLS_SETTINGS: &str = r#"{"agentMode":"","permissions":{"allow":["command(*)","write_file(*)","read_file(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}"#;
 
 /// Builds a `tokio::process::Command` to launch Antigravity CLI (`agy`) inside
 /// `workspace.workdir()`, routed through the ephemeral local loopback HTTPS proxy
@@ -9416,7 +9616,12 @@ pub fn build_agy_command_with_run_options(
         cmd.arg("--sandbox");
         cmd.arg(format!("--settings={AGY_NO_TOOLS_SETTINGS}"));
     } else if !extra_has_settings {
-        cmd.arg(format!("--settings={AGY_ALLOW_TOOLS_SETTINGS}"));
+        let default_settings = if prompt.is_some() {
+            AGY_HEADLESS_ALLOW_TOOLS_SETTINGS
+        } else {
+            AGY_ALLOW_TOOLS_SETTINGS
+        };
+        cmd.arg(format!("--settings={default_settings}"));
     }
 
     if let Some(ref m) = effective_model {
@@ -23660,7 +23865,7 @@ mod tests {
             allow_tools_args,
             vec![
                 "--disable-slash-commands".to_string(),
-                format!("--settings={AGY_ALLOW_TOOLS_SETTINGS}"),
+                format!("--settings={AGY_HEADLESS_ALLOW_TOOLS_SETTINGS}"),
                 "--model=gemini-3.1-pro-high".to_string(),
                 "-p=hi".to_string(),
                 "--output-format=json".to_string(),
@@ -23729,8 +23934,9 @@ mod tests {
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect();
             assert!(
-                !args.iter().any(|a| a == &format!("--settings={AGY_ALLOW_TOOLS_SETTINGS}")),
-                "default AGY_ALLOW_TOOLS_SETTINGS must be omitted when caller passes {extra:?}: {args:?}"
+                !args.iter().any(|a| a == &format!("--settings={AGY_HEADLESS_ALLOW_TOOLS_SETTINGS}")
+                    || a == &format!("--settings={AGY_ALLOW_TOOLS_SETTINGS}")),
+                "default AGY allow-tools settings must be omitted when caller passes {extra:?}: {args:?}"
             );
             let settings_count = args
                 .iter()
@@ -23839,6 +24045,490 @@ mod tests {
             locked_settings_count, 1,
             "allow_tools=false must emit exactly one --settings flag: {locked_args:?}"
         );
+    }
+
+    #[test]
+    fn test_headless_allow_tools_flags_across_providers() {
+        // 1. AGY: interactive `AGY_ALLOW_TOOLS_SETTINGS` keeps interactive approval prompts
+        //    (no blanket permissions.allow), while headless `AGY_HEADLESS_ALLOW_TOOLS_SETTINGS`
+        //    explicitly allows built-in and MCP tool categories when no TTY is attached.
+        let agy_interactive_json: Value = serde_json::from_str(AGY_ALLOW_TOOLS_SETTINGS)
+            .expect("AGY_ALLOW_TOOLS_SETTINGS must be valid JSON");
+        assert_eq!(agy_interactive_json, serde_json::json!({"agentMode": ""}));
+        let agy_allow_json: Value = serde_json::from_str(AGY_HEADLESS_ALLOW_TOOLS_SETTINGS)
+            .expect("AGY_HEADLESS_ALLOW_TOOLS_SETTINGS must be valid JSON");
+        assert_eq!(agy_allow_json["agentMode"], "");
+        assert!(agy_allow_json.get("toolPermission").is_none());
+        assert_eq!(
+            agy_allow_json["permissions"]["allow"],
+            serde_json::json!([
+                "command(*)",
+                "write_file(*)",
+                "read_file(*)",
+                "read_url(*)",
+                "execute_url(*)",
+                "download_url(*)",
+                "mcp(*)"
+            ])
+        );
+        assert!(agy_allow_json["permissions"].get("deny").is_none());
+
+        let ws = CleanWorkspace::prepare_empty().expect("prepare_empty");
+        let collect_args = |cmd: &tokio::process::Command| -> Vec<String> {
+            cmd.as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        // 2. Claude (`build_claude_command_with_run_options`):
+        //    - Headless (`prompt: Some(...)`) + `allow_tools: true` emits
+        //      `--permission-mode bypassPermissions` (for both inline and stdin-streamed prompts).
+        let big_prompt = "x".repeat(PROMPT_STDIN_THRESHOLD + 1);
+        for prompt in ["hi", big_prompt.as_str()] {
+            let cmd = build_claude_command_with_run_options(
+                &ws,
+                "http://127.0.0.1:8443",
+                Some("claude-opus-4-6"),
+                Some(prompt),
+                &[],
+                CommandRunOptions {
+                    allow_tools: true,
+                    reasoning_effort: None,
+                    allow_unsafe_extra_args: false,
+                },
+            )
+            .expect("claude headless allow_tools=true");
+            let args = collect_args(&cmd);
+            assert!(args.contains(&"-p".to_string()), "expected -p: {args:?}");
+            assert!(
+                args.windows(2)
+                    .any(|w| w == ["--permission-mode", "bypassPermissions"]),
+                "headless claude allow_tools=true must emit --permission-mode bypassPermissions: {args:?}"
+            );
+            assert!(
+                !args.iter().any(|a| a == "--tools"),
+                "allow_tools=true must not pass --tools: {args:?}"
+            );
+        }
+
+        //    - `allow_tools: false` stays locked down (`--tools ""`, zero `--permission-mode`),
+        //      and interactive mode (`prompt: None`) with `allow_tools: true` stays untouched.
+        for prompt in [Some("hi"), None] {
+            let locked = build_claude_command_with_run_options(
+                &ws,
+                "http://127.0.0.1:8443",
+                None,
+                prompt,
+                &[],
+                CommandRunOptions {
+                    allow_tools: false,
+                    reasoning_effort: None,
+                    allow_unsafe_extra_args: false,
+                },
+            )
+            .expect("claude allow_tools=false");
+            let args = collect_args(&locked);
+            assert!(args.windows(2).any(|w| w == ["--tools", ""]));
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a == "--permission-mode" || a.starts_with("--permission-mode=")),
+                "allow_tools=false must never emit --permission-mode: {args:?}"
+            );
+        }
+        let claude_interactive = build_claude_command_with_run_options(
+            &ws,
+            "http://127.0.0.1:8443",
+            None,
+            None,
+            &[],
+            CommandRunOptions {
+                allow_tools: true,
+                reasoning_effort: None,
+                allow_unsafe_extra_args: false,
+            },
+        )
+        .expect("claude interactive allow_tools=true");
+        let interactive_claude_args = collect_args(&claude_interactive);
+        assert!(!interactive_claude_args.contains(&"-p".to_string()));
+        assert!(!interactive_claude_args.iter().any(|a| a == "--tools"));
+        assert!(
+            !interactive_claude_args
+                .iter()
+                .any(|a| a == "--permission-mode" || a.starts_with("--permission-mode=")),
+            "interactive claude must not emit --permission-mode: {interactive_claude_args:?}"
+        );
+
+        //    - `validate_extra_args("claude", ...)` still rejects permission flags without
+        //      `allow_unsafe_extra_args`, even when `allow_tools == true`.
+        let claude_override_cases: &[Vec<String>] = &[
+            vec!["--permission-mode".into(), "plan".into()],
+            vec!["--permission-mode=acceptEdits".into()],
+            vec!["--dangerously-skip-permissions".into()],
+        ];
+        for extra in claude_override_cases {
+            assert!(
+                validate_extra_args("claude", extra).is_err(),
+                "validate_extra_args must reject {extra:?}"
+            );
+            assert!(
+                build_claude_command_with_run_options(
+                    &ws,
+                    "http://127.0.0.1:8443",
+                    None,
+                    Some("hi"),
+                    extra,
+                    CommandRunOptions {
+                        allow_tools: true,
+                        reasoning_effort: None,
+                        allow_unsafe_extra_args: false,
+                    },
+                )
+                .is_err(),
+                "claude must reject {extra:?} without allow_unsafe_extra_args"
+            );
+
+            // Under `allow_unsafe_extra_args: true`, caller permission flag suppresses default
+            // `--permission-mode bypassPermissions` (no duplicate flags).
+            let cmd = build_claude_command_with_run_options(
+                &ws,
+                "http://127.0.0.1:8443",
+                None,
+                Some("hi"),
+                extra,
+                CommandRunOptions {
+                    allow_tools: true,
+                    reasoning_effort: None,
+                    allow_unsafe_extra_args: true,
+                },
+            )
+            .expect("claude allow_tools=true with caller permission override");
+            let args = collect_args(&cmd);
+            assert!(
+                !args
+                    .windows(2)
+                    .any(|w| w == ["--permission-mode", "bypassPermissions"]),
+                "default bypassPermissions must be omitted for {extra:?}: {args:?}"
+            );
+            let perm_count = args
+                .iter()
+                .filter(|a| *a == "--permission-mode" || a.starts_with("--permission-mode="))
+                .count();
+            let expected_perm_count = if extra[0] == "--dangerously-skip-permissions" {
+                0
+            } else {
+                1
+            };
+            assert_eq!(
+                perm_count, expected_perm_count,
+                "unexpected --permission-mode count for {extra:?}: {args:?}"
+            );
+        }
+
+        //    - Tokens after `--` or consumed as a value of another flag do NOT suppress default
+        //      `--permission-mode bypassPermissions`.
+        for non_flag in [
+            vec!["--".to_string(), "--permission-mode".to_string(), "plan".to_string()],
+            vec!["--".to_string(), "--dangerously-skip-permissions".to_string()],
+            vec!["--output-format".to_string(), "--permission-mode".to_string()],
+        ] {
+            let cmd = build_claude_command_with_run_options(
+                &ws,
+                "http://127.0.0.1:8443",
+                None,
+                Some("hi"),
+                &non_flag,
+                CommandRunOptions {
+                    allow_tools: true,
+                    reasoning_effort: None,
+                    allow_unsafe_extra_args: true,
+                },
+            )
+            .expect("claude non-flag permission token");
+            let args = collect_args(&cmd);
+            assert!(
+                args.windows(2)
+                    .any(|w| w == ["--permission-mode", "bypassPermissions"]),
+                "non-flag token {non_flag:?} must not suppress bypassPermissions: {args:?}"
+            );
+        }
+
+        // 3. Codex (`build_codex_command_with_run_options`):
+        //    - Headless (`prompt: Some(...)`) + `allow_tools: true` emits `-s workspace-write`,
+        //      `-c sandbox_workspace_write.network_access=true`, and `-c approval_policy="never"`
+        //      (for both inline and stdin-streamed prompts).
+        let codex_relay = "http://127.0.0.1:8444/backend-api/codex";
+        for prompt in ["hi", big_prompt.as_str()] {
+            let cmd = build_codex_command_with_run_options(
+                &ws,
+                codex_relay,
+                Some("gpt-6.2-astra"),
+                Some(prompt),
+                &[],
+                CommandRunOptions {
+                    allow_tools: true,
+                    reasoning_effort: None,
+                    allow_unsafe_extra_args: false,
+                },
+            )
+            .expect("codex headless allow_tools=true");
+            let args = collect_args(&cmd);
+            assert!(args.contains(&"exec".to_string()));
+            assert!(
+                !args.windows(2).any(|w| w == ["-s", "read-only"]),
+                "allow_tools=true must not pass -s read-only: {args:?}"
+            );
+            assert!(
+                args.windows(2).any(|w| w == ["-s", "workspace-write"]),
+                "headless codex allow_tools=true must emit -s workspace-write: {args:?}"
+            );
+            assert!(
+                args.windows(2)
+                    .any(|w| w == ["-c", "sandbox_workspace_write.network_access=true"]),
+                "headless codex allow_tools=true must enable workspace network access: {args:?}"
+            );
+            assert!(
+                args.windows(2)
+                    .any(|w| w == ["-c", "approval_policy=\"never\""]),
+                "headless codex allow_tools=true must set approval_policy=\"never\": {args:?}"
+            );
+        }
+
+        //    - `allow_tools: false` stays locked down (`-s read-only` only), and interactive mode
+        //      (`prompt: None`) with `allow_tools: true` stays untouched.
+        for prompt in [Some("hi"), None] {
+            let locked = build_codex_command_with_run_options(
+                &ws,
+                codex_relay,
+                Some("gpt-6.2-astra"),
+                prompt,
+                &[],
+                CommandRunOptions {
+                    allow_tools: false,
+                    reasoning_effort: None,
+                    allow_unsafe_extra_args: false,
+                },
+            )
+            .expect("codex allow_tools=false");
+            let args = collect_args(&locked);
+            assert!(args.windows(2).any(|w| w == ["-s", "read-only"]));
+            assert!(!args.windows(2).any(|w| w == ["-s", "workspace-write"]));
+            assert!(
+                !args
+                    .windows(2)
+                    .any(|w| w == ["-c", "sandbox_workspace_write.network_access=true"])
+            );
+            assert!(
+                !args
+                    .windows(2)
+                    .any(|w| w == ["-c", "approval_policy=\"never\""])
+            );
+        }
+        let codex_interactive = build_codex_command_with_run_options(
+            &ws,
+            codex_relay,
+            Some("gpt-6.2-astra"),
+            None,
+            &[],
+            CommandRunOptions {
+                allow_tools: true,
+                reasoning_effort: None,
+                allow_unsafe_extra_args: false,
+            },
+        )
+        .expect("codex interactive allow_tools=true");
+        let interactive_codex_args = collect_args(&codex_interactive);
+        assert!(!interactive_codex_args.contains(&"exec".to_string()));
+        assert!(!interactive_codex_args.windows(2).any(|w| w == ["-s", "read-only"]));
+        assert!(!interactive_codex_args.windows(2).any(|w| w == ["-s", "workspace-write"]));
+        assert!(
+            !interactive_codex_args
+                .windows(2)
+                .any(|w| w == ["-c", "sandbox_workspace_write.network_access=true"])
+        );
+        assert!(
+            !interactive_codex_args
+                .windows(2)
+                .any(|w| w == ["-c", "approval_policy=\"never\""])
+        );
+
+        //    - `validate_extra_args("codex", ...)` still rejects `-s`/`--sandbox`/`-c`/`-a`/
+        //      `--dangerously-bypass-approvals-and-sandbox`/`--full-auto` without
+        //      `allow_unsafe_extra_args`, even when `allow_tools == true`.
+        let codex_override_matrix: &[(&[&str], bool, bool, bool)] = &[
+            // (extra_args, expect_default_sandbox, expect_default_net, expect_default_approval)
+            (&["-s", "danger-full-access"], false, false, true),
+            (&["-s=read-only"], false, false, true),
+            (&["--sandbox", "read-only"], false, false, true),
+            (&["--sandbox=danger-full-access"], false, false, true),
+            (&["-c", "sandbox_mode=\"read-only\""], false, false, true),
+            (&["--config=sandbox_mode=\"read-only\""], false, false, true),
+            (
+                &["-c", "sandbox_workspace_write.network_access=false"],
+                true,
+                false,
+                true,
+            ),
+            (
+                &["--config=sandbox_workspace_write.network_access=false"],
+                true,
+                false,
+                true,
+            ),
+            (
+                &["-csandbox_workspace_write.network_access=false"],
+                true,
+                false,
+                true,
+            ),
+            (
+                &["-c", "approval_policy=\"on-request\""],
+                true,
+                true,
+                false,
+            ),
+            (
+                &["--config", "approval_policy=\"untrusted\""],
+                true,
+                true,
+                false,
+            ),
+            (
+                &["--config=approval_policy=\"on-request\""],
+                true,
+                true,
+                false,
+            ),
+            (&["-a", "on-request"], true, true, false),
+            (&["-a=on-request"], true, true, false),
+            (&["--ask-for-approval", "on-request"], true, true, false),
+            (&["--ask-for-approval=untrusted"], true, true, false),
+            (
+                &["--dangerously-bypass-approvals-and-sandbox"],
+                false,
+                false,
+                false,
+            ),
+            (&["--full-auto"], false, false, false),
+            (&["--approve-for-me"], false, false, false),
+            (
+                &[
+                    "-s",
+                    "danger-full-access",
+                    "-c",
+                    "sandbox_workspace_write.network_access=false",
+                    "-c",
+                    "approval_policy=\"on-request\"",
+                ],
+                false,
+                false,
+                false,
+            ),
+        ];
+        for &(raw_extra, want_sandbox, want_net, want_approval) in codex_override_matrix {
+            let extra: Vec<String> = raw_extra.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                validate_extra_args("codex", &extra).is_err(),
+                "validate_extra_args must reject {extra:?}"
+            );
+            assert!(
+                build_codex_command_with_run_options(
+                    &ws,
+                    codex_relay,
+                    None,
+                    Some("hi"),
+                    &extra,
+                    CommandRunOptions {
+                        allow_tools: true,
+                        reasoning_effort: None,
+                        allow_unsafe_extra_args: false,
+                    },
+                )
+                .is_err(),
+                "codex must reject {extra:?} without allow_unsafe_extra_args"
+            );
+
+            let cmd = build_codex_command_with_run_options(
+                &ws,
+                codex_relay,
+                None,
+                Some("hi"),
+                &extra,
+                CommandRunOptions {
+                    allow_tools: true,
+                    reasoning_effort: None,
+                    allow_unsafe_extra_args: true,
+                },
+            )
+            .expect("codex allow_tools=true with caller override");
+            let args = collect_args(&cmd);
+            assert_eq!(
+                args.windows(2).any(|w| w == ["-s", "workspace-write"]),
+                want_sandbox,
+                "unexpected -s workspace-write presence for {extra:?}: {args:?}"
+            );
+            assert_eq!(
+                args.windows(2)
+                    .any(|w| w == ["-c", "sandbox_workspace_write.network_access=true"]),
+                want_net,
+                "unexpected network_access default presence for {extra:?}: {args:?}"
+            );
+            assert_eq!(
+                args.windows(2)
+                    .any(|w| w == ["-c", "approval_policy=\"never\""]),
+                want_approval,
+                "unexpected approval_policy default presence for {extra:?}: {args:?}"
+            );
+        }
+
+        //    - Tokens after `--` or consumed as a value of another flag do NOT suppress defaults.
+        for non_flag in [
+            vec![
+                "--".to_string(),
+                "-s".to_string(),
+                "read-only".to_string(),
+                "-a".to_string(),
+                "on-request".to_string(),
+                "-c".to_string(),
+                "sandbox_workspace_write.network_access=false".to_string(),
+            ],
+            vec![
+                "-m".to_string(),
+                "-s".to_string(),
+                "--color".to_string(),
+                "--full-auto".to_string(),
+            ],
+        ] {
+            let cmd = build_codex_command_with_run_options(
+                &ws,
+                codex_relay,
+                None,
+                Some("hi"),
+                &non_flag,
+                CommandRunOptions {
+                    allow_tools: true,
+                    reasoning_effort: None,
+                    allow_unsafe_extra_args: true,
+                },
+            )
+            .expect("codex non-flag override tokens");
+            let args = collect_args(&cmd);
+            assert!(
+                args.windows(2).any(|w| w == ["-s", "workspace-write"]),
+                "non-flag token {non_flag:?} must not suppress -s workspace-write: {args:?}"
+            );
+            assert!(
+                args.windows(2)
+                    .any(|w| w == ["-c", "sandbox_workspace_write.network_access=true"]),
+                "non-flag token {non_flag:?} must not suppress network_access: {args:?}"
+            );
+            assert!(
+                args.windows(2)
+                    .any(|w| w == ["-c", "approval_policy=\"never\""]),
+                "non-flag token {non_flag:?} must not suppress approval_policy: {args:?}"
+            );
+        }
     }
 
     #[test]
