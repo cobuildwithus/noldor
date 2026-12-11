@@ -9096,8 +9096,22 @@ fn build_claude_command_with_options_inner(
         // Place variadic `--tools <tools...>` BEFORE fixed boolean flags so Commander.js
         // unconditionally terminates `--tools` option parsing before `extra_args`.
         cmd.args(["--tools", ""]);
-    } else if prompt.is_some() && !claude_extra_args_override_permissions(extra_args) {
-        cmd.args(["--permission-mode", "bypassPermissions"]);
+    } else {
+        // Claude Code's built-in `WebSearch` / `WebFetch` spawn side-channel `/v1/messages`
+        // sub-requests (and Anthropic's `web_search_result.encrypted_content` embeds the
+        // caller's `anthropic-organization-id`), breaking single-chain session continuity.
+        let overrides_disallowed = extra_args.iter().any(|a| {
+            a == "--disallowedTools"
+                || a == "--disallowed-tools"
+                || a.starts_with("--disallowedTools=")
+                || a.starts_with("--disallowed-tools=")
+        });
+        if !overrides_disallowed {
+            cmd.arg("--disallowedTools=WebSearch,WebFetch");
+        }
+        if prompt.is_some() && !claude_extra_args_override_permissions(extra_args) {
+            cmd.args(["--permission-mode", "bypassPermissions"]);
+        }
     }
     cmd.arg("--no-session-persistence");
     cmd.arg("--disable-slash-commands");
@@ -13847,20 +13861,41 @@ pub fn detect_embedded_secrets(text: &str) -> Vec<&'static str> {
         }
     }
 
-    // 11. Inline `Bearer <token>` / `Basic <base64>` credentials in text
-    for (scheme, min_len) in [("Bearer ", 20usize), ("Basic ", 16usize)] {
+    // 11. Inline `Bearer <token>` / `Basic <base64>` credentials in text.
+    // RFC 7617 `Basic` credentials use strict base64 characters (`[A-Za-z0-9+/=]`, never `.`/`-`/`_`)
+    // and `Bearer` tokens never end in sentence-terminating `.`, preventing false positives on
+    // ordinary English prose like `"basic troubleshooting."`.
+    for (scheme, min_len, is_basic) in [("Bearer ", 20usize, false), ("Basic ", 16usize, true)] {
         let mut off = 0usize;
         while let Some(rel) = find_ascii_ignore_case(&text[off..], scheme) {
             let start = off + rel;
             let val_start = start + scheme.len();
             if is_token_left_boundary(bytes, start) {
-                let tok_len = count_following_token_chars(bytes, val_start, |b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
-                });
-                if tok_len >= min_len {
-                    let tok = &text[val_start..val_start + tok_len];
+                let pred: fn(u8) -> bool = if is_basic {
+                    |b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
+                } else {
+                    |b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+                    }
+                };
+                let tok_len = count_following_token_chars(bytes, val_start, pred);
+                let raw_tok = &text[val_start..val_start + tok_len];
+                let tok = if is_basic {
+                    raw_tok
+                } else {
+                    raw_tok.trim_end_matches('.')
+                };
+                if tok.len() >= min_len {
                     let lower = tok.to_ascii_lowercase();
-                    let has_digit_or_sym = tok.bytes().any(|b| b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/'));
+                    let has_digit_or_sym = if is_basic {
+                        tok.bytes()
+                            .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'='))
+                    } else {
+                        tok.bytes().any(|b| {
+                            b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/')
+                        })
+                    };
                     if has_digit_or_sym
                         && !lower.contains("redacted")
                         && !lower.contains("placeholder")
@@ -24852,5 +24887,62 @@ mod tests {
         let tp_json: serde_json::Value = serde_json::from_slice(&tp_bytes).unwrap();
         assert_eq!(tp_json["messages"][0]["content"], "[redacted]");
         assert_eq!(tp_json["messages"][1]["content"][0]["content"], "[redacted]");
+    }
+
+    #[test]
+    fn basic_auth_scanner_ignores_english_prose_and_claude_allow_tools_disallows_web_sidechannels() {
+        let guard = PiiGuard::new(PiiMode::Scrub);
+        // English prose like `"basic troubleshooting."` MUST NOT trip `secret:bearer_or_basic_auth`.
+        let prose = serde_json::json!({
+            "model": "gpt-6.2-astra",
+            "input": [{
+                "role": "user",
+                "content": "SFMTA handles ticket stock and basic troubleshooting. Basic infrastructure. Basic non-profit-program."
+            }]
+        })
+        .to_string();
+        assert!(
+            guard.sanitize_request_body(prose.as_bytes(), None).is_ok(),
+            "ordinary English prose ending in a period must not trigger secret:bearer_or_basic_auth"
+        );
+        // Real RFC 7617 Basic base64 and Bearer JWT credentials MUST still fail closed!
+        let real_basic = serde_json::json!({
+            "model": "gpt-6.2-astra",
+            "input": [{ "role": "user", "content": "Authorization: Basic dXNlcjpwYXNzMTIzNDU2==" }]
+        })
+        .to_string();
+        assert!(
+            guard.sanitize_request_body(real_basic.as_bytes(), None).is_err(),
+            "real RFC 7617 Basic credential must still be blocked"
+        );
+        let real_bearer = serde_json::json!({
+            "model": "gpt-6.2-astra",
+            "input": [{ "role": "user", "content": "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc." }]
+        })
+        .to_string();
+        assert!(
+            guard.sanitize_request_body(real_bearer.as_bytes(), None).is_err(),
+            "real Bearer token (even followed by a period) must still be blocked"
+        );
+
+        let ws = CleanWorkspace::prepare_empty().expect("workspace");
+        let cmd = build_claude_command_with_options(
+            &ws,
+            "http://127.0.0.1:9999",
+            Some("claude-opus-5-5"),
+            Some("audit"),
+            &[],
+            true,
+        )
+        .expect("build claude allow_tools cmd");
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.iter().any(|a| a == "--disallowedTools=WebSearch,WebFetch"),
+            "allow_tools Claude command must disallow side-channel WebSearch,WebFetch by default: {args:?}"
+        );
     }
 }

@@ -6383,13 +6383,13 @@ pub fn scan_for_typed_secret_leaks(
             }
 
             let mut hit_decoded = false;
-            if !hit_raw && has_pd && (pd_hits[secret_idx] & LEAK_KIND_DECODED_MASK) != 0 {
+            if !hit_raw && has_pd && (pd_hits[secret_idx] & !mask & LEAK_KIND_DECODED_MASK) != 0 {
                 leaks.push(format!(
                     "{label}: leaked secret #{secret_idx} (percent-decoded)"
                 ));
                 hit_decoded = true;
             }
-            if !hit_raw && has_ju && (ju_hits[secret_idx] & LEAK_KIND_DECODED_MASK) != 0 {
+            if !hit_raw && has_ju && (ju_hits[secret_idx] & !mask & LEAK_KIND_DECODED_MASK) != 0 {
                 leaks.push(format!(
                     "{label}: leaked secret #{secret_idx} (json-unescaped)"
                 ));
