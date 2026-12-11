@@ -1977,6 +1977,106 @@ pub fn compute_merkle_root_sha384(leaves: &[[u8; 48]]) -> [u8; 48] {
     layer[0]
 }
 
+/// Fixed-size streaming SHA-384 Merkle frontier (`O(log n)` space, zero heap allocations per turn)
+/// that computes the exact same root as [`compute_merkle_root_sha384`] (RFC 6962 domain-separated
+/// SHA-384 with odd-node promotion, dedicated empty root, and unchanged single-leaf root).
+///
+/// Holds at most [`Self::MAX_LEVELS`] (`16`) binary subtree peaks, supporting up to `65,535`
+/// leaves (`>= MAX_SUMMARY_TURNS = 16,384`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamingMerkleFrontier {
+    count: usize,
+    peaks: [Option<[u8; 48]>; Self::MAX_LEVELS],
+    last_leaf: Option<[u8; 48]>,
+}
+
+const _: () = assert!(MAX_SUMMARY_TURNS <= StreamingMerkleFrontier::MAX_LEAVES);
+
+impl Default for StreamingMerkleFrontier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamingMerkleFrontier {
+    /// Number of binary peak slots (`0..16`), supporting up to `2^16 - 1 = 65,535` leaves.
+    pub const MAX_LEVELS: usize = 16;
+
+    /// Maximum number of leaves accepted by a single frontier (`65,535`).
+    pub const MAX_LEAVES: usize = (1usize << Self::MAX_LEVELS) - 1;
+
+    /// Creates an empty Merkle frontier.
+    pub const fn new() -> Self {
+        Self {
+            count: 0,
+            peaks: [None; Self::MAX_LEVELS],
+            last_leaf: None,
+        }
+    }
+
+    /// Returns the number of leaves pushed into this frontier.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Returns `true` if no leaves have been pushed yet.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Returns the most recently pushed leaf digest, if any.
+    #[inline]
+    pub const fn last_leaf(&self) -> Option<[u8; 48]> {
+        self.last_leaf
+    }
+
+    /// Appends one leaf digest, merging equal-height subtrees with the older subtree on the left.
+    pub fn push(&mut self, leaf: [u8; 48]) -> Result<()> {
+        if self.count >= Self::MAX_LEAVES {
+            bail!(
+                "StreamingMerkleFrontier capacity exceeded (max {} leaves)",
+                Self::MAX_LEAVES
+            );
+        }
+        let mut cur = leaf;
+        let mut level = 0usize;
+        while let Some(left) = self.peaks[level].take() {
+            cur = hash_merkle_node(&left, &cur);
+            level += 1;
+        }
+        self.peaks[level] = Some(cur);
+        self.count += 1;
+        self.last_leaf = Some(leaf);
+        Ok(())
+    }
+
+    /// Computes the current Merkle root without mutating the frontier.
+    ///
+    /// Matches [`compute_merkle_root_sha384`] byte-for-byte for every leaf count:
+    /// - `count == 0`: `SHA-384(b"noldor/empty-merkle/v1")`.
+    /// - `count == 1`: the single pushed leaf unchanged.
+    /// - `count >= 2`: folds occupied peaks from lowest height to highest height with each older,
+    ///   larger peak on the left (`hash_merkle_node(&older_left, &acc_right)`), reproducing
+    ///   bottom-up odd-node promotion identically.
+    pub fn root(&self) -> [u8; 48] {
+        let mut acc: Option<[u8; 48]> = None;
+        for peak in self.peaks.into_iter().flatten() {
+            acc = Some(match acc {
+                None => peak,
+                Some(right) => hash_merkle_node(&peak, &right),
+            });
+        }
+        acc.unwrap_or_else(|| sha384_bytes(EMPTY_MERKLE_DOMAIN))
+    }
+
+    /// Returns [`Self::root`] encoded as lowercase hexadecimal (96 ASCII hex chars).
+    pub fn root_hex(&self) -> String {
+        hex::encode(self.root())
+    }
+}
+
 /// Pre-builds all levels of the SHA-384 Merkle tree (`levels[0] = leaves`, `levels.last()[0] = root`)
 /// in O(n) time so multiple inclusion proofs can be extracted in O(log n) each without O(n^2) rebuilds.
 fn build_merkle_levels(leaves: &[[u8; 48]]) -> Vec<Vec<[u8; 48]>> {
@@ -15235,6 +15335,84 @@ pub(crate) mod tests {
             compute_merkle_root_sha384(&[l0, l1, l2, l2]),
             "odd-node promotion must prevent trailing-leaf duplication collisions"
         );
+    }
+
+    #[test]
+    fn test_streaming_merkle_frontier_matches_batch_root_small_and_boundary_counts() {
+        let mut frontier = StreamingMerkleFrontier::new();
+        assert!(frontier.is_empty());
+        assert_eq!(frontier.len(), 0);
+        assert_eq!(frontier.last_leaf(), None);
+
+        // n = 0: empty domain-separated root.
+        let empty_expected = compute_merkle_root_sha384(&[]);
+        assert_eq!(frontier.root(), empty_expected);
+        assert_eq!(frontier.root_hex(), hex::encode(empty_expected));
+
+        // Deterministic distinct leaves for every index 0..MAX_SUMMARY_TURNS.
+        let leaves: Vec<[u8; 48]> = (0..MAX_SUMMARY_TURNS)
+            .map(|i| sha384_bytes(&(i as u64).to_be_bytes()))
+            .collect();
+
+        // Exhaustively verify EVERY size n in 1..=512 (and idempotence of non-mutating root()).
+        for n in 1..=512usize {
+            let leaf = leaves[n - 1];
+            frontier.push(leaf).expect("push within capacity");
+            assert_eq!(frontier.len(), n);
+            assert!(!frontier.is_empty());
+            assert_eq!(frontier.last_leaf(), Some(leaf));
+
+            let expected = compute_merkle_root_sha384(&leaves[..n]);
+            let root = frontier.root();
+            assert_eq!(
+                root, expected,
+                "StreamingMerkleFrontier root mismatch at n={n}"
+            );
+            assert_eq!(
+                frontier.root(),
+                root,
+                "StreamingMerkleFrontier::root must be non-mutating at n={n}"
+            );
+            assert_eq!(
+                frontier.root_hex(),
+                hex::encode(expected),
+                "StreamingMerkleFrontier root_hex mismatch at n={n}"
+            );
+        }
+
+        // Verify power-of-two +/- 1 boundaries up to MAX_SUMMARY_TURNS.
+        let milestones = [
+            513usize, 1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193,
+            16_383, 16_384,
+        ];
+        let mut next_idx = 512usize;
+        for target in milestones {
+            while next_idx < target {
+                frontier
+                    .push(leaves[next_idx])
+                    .expect("push within capacity");
+                next_idx += 1;
+            }
+            assert_eq!(frontier.len(), target);
+            assert_eq!(frontier.last_leaf(), Some(leaves[target - 1]));
+            let expected = compute_merkle_root_sha384(&leaves[..target]);
+            assert_eq!(
+                frontier.root(),
+                expected,
+                "StreamingMerkleFrontier root mismatch at n={target}"
+            );
+            assert_eq!(frontier.root_hex(), hex::encode(expected));
+        }
+
+        // CVE-2012-2459 guard on StreamingMerkleFrontier: [A, B, C] != [A, B, C, C].
+        let mut f3 = StreamingMerkleFrontier::new();
+        let mut f4 = StreamingMerkleFrontier::new();
+        for leaf in [leaves[0], leaves[1], leaves[2]] {
+            f3.push(leaf).unwrap();
+            f4.push(leaf).unwrap();
+        }
+        f4.push(leaves[2]).unwrap();
+        assert_ne!(f3.root(), f4.root());
     }
 
     #[test]

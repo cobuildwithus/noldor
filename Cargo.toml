@@ -47,6 +47,7 @@ clap = { version = "4.5", features = ["derive"] }
 fips203 = "0.5"
 fips204 = "0.5"
 fips205 = "0.5"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures = "0.3"
 hex = "0.4"
 hmac = "0.12"

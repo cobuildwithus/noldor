@@ -6235,10 +6235,16 @@ impl PiiGuard {
         }
     }
 
-    /// Anonymizes unique user-identifying tracking HTTP request headers in-place (and strips
-    /// opaque state/trace/billing fingerprint headers) while keeping standard SDK/protocol
-    /// headers (`User-Agent`, `x-stainless-*`, `anthropic-*`, `originator`, etc.) intact so
-    /// TLS/HTTP fingerprints remain natural.
+    /// Anonymizes unique user-identifying tracking HTTP request headers in-place and strips
+    /// optional non-credential tracing/correlation/state/billing fingerprint headers
+    /// (`x-client-request-id`, `x-request-id`, `x-trace-id`, `traceparent`, `tracestate`,
+    /// `x-cloud-trace-context`, `sentry-trace`, `baggage`, `from`, `x-codex-turn-state`,
+    /// `x-anthropic-billing-header`) while keeping auth, org/project, and standard SDK/protocol
+    /// headers (`Authorization`, `x-api-key`, `Cookie`, `User-Agent`, `x-stainless-*`,
+    /// `anthropic-*`, `x-goog-request-params`, `x-goog-api-client`, `originator`, etc.) intact.
+    /// Optional trace headers explicitly covered by an RFC 9421 `Signature-Input` header are
+    /// preserved in `Scrub` mode so HTTP message signatures are never invalidated (while `Block`
+    /// mode still reports them for fail-closed refusal).
     ///
     /// Returns `Err` (fail-closed) if any structured JSON metadata header contains malformed JSON,
     /// duplicate JSON keys, a scrubbed key collision, or fails ASCII re-serialization (overwriting
@@ -6252,6 +6258,7 @@ impl PiiGuard {
             return Ok(Vec::new());
         }
 
+        let signed_headers = extract_signature_input_covered_headers(headers);
         let mut sanitized = Vec::new();
         let mut first_err: Option<anyhow::Error> = None;
         let mut header_idx = 0usize;
@@ -6260,12 +6267,24 @@ impl PiiGuard {
             let idx = header_idx;
             let lower = name.to_ascii_lowercase();
             match lower.as_str() {
-                "from"
-                | "x-codex-turn-state"
+                "x-client-request-id"
+                | "x-request-id"
+                | "x-trace-id"
                 | "traceparent"
+                | "tracestate"
+                | "x-cloud-trace-context"
                 | "sentry-trace"
-                | "baggage"
-                | "x-anthropic-billing-header" => {
+                | "baggage" => {
+                    if signed_headers.contains(&lower) {
+                        if self.mode == PiiMode::Block {
+                            push_unique(&mut sanitized, lower);
+                        }
+                        return true;
+                    }
+                    push_unique(&mut sanitized, lower);
+                    return false;
+                }
+                "from" | "x-codex-turn-state" | "x-anthropic-billing-header" => {
                     push_unique(&mut sanitized, lower);
                     return false;
                 }
@@ -6275,22 +6294,9 @@ impl PiiGuard {
                         push_unique(&mut sanitized, lower);
                     }
                 }
-                "x-client-request-id" | "x-request-id" => {
-                    if *value != self.ephemeral_client_request_id {
-                        *value = self.ephemeral_client_request_id.clone();
-                        push_unique(&mut sanitized, lower);
-                    }
-                }
                 "oai-device-id" | "x-device-id" | "device-id" | "x-machine-id" => {
                     if *value != self.ephemeral_device_id {
                         *value = self.ephemeral_device_id.clone();
-                        push_unique(&mut sanitized, lower);
-                    }
-                }
-                "x-trace-id" => {
-                    let trace_id = &self.ephemeral_device_id[..32];
-                    if value.as_str() != trace_id {
-                        *value = trace_id.to_string();
                         push_unique(&mut sanitized, lower);
                     }
                 }
@@ -9012,6 +9018,13 @@ fn build_claude_command_with_options_inner(
     Ok(cmd)
 }
 
+/// Codex `-c` config override passed unconditionally by [`build_codex_command_with_run_options`]
+/// so Codex CLI v0.175.0+ (which enabled `features.reasoning_effort_override` by default) keeps
+/// top-level `"reasoning": {"effort": ...}` intact instead of appending `configuration_update`
+/// input items that `policy.rs` (`R5-H4`) unconditionally rejects.
+pub const CODEX_DISABLE_REASONING_EFFORT_OVERRIDE_CONFIG: &str =
+    "features.reasoning_effort_override=false";
+
 /// Builds a `tokio::process::Command` to launch Codex CLI (`codex`) inside
 /// `workspace.workdir()`, routed through `relay_base_url` with strict `env_clear()`
 /// allowlisting, `CODEX_HOME`, XDG, `HOME` isolation, validated `model`/`extra_args`, and
@@ -9052,7 +9065,8 @@ pub fn build_codex_command_with_options(
 }
 
 /// Builds a `tokio::process::Command` to launch Codex CLI (`codex`) with explicit runner options,
-/// emitting internal `-c model_reasoning_effort=...` separately from validated user `extra_args`.
+/// emitting internal `-c openai_base_url=...`, `-c features.reasoning_effort_override=false`, and
+/// `-c model_reasoning_effort=...` separately from validated user `extra_args`.
 pub fn build_codex_command_with_run_options(
     workspace: &CleanWorkspace,
     relay_base_url: &str,
@@ -9110,6 +9124,7 @@ pub fn build_codex_command_with_run_options(
     let quoted_url = serde_json::to_string(relay_base_url)
         .unwrap_or_else(|_| format!("\"{relay_base_url}\""));
     cmd.args(["-c", &format!("openai_base_url={quoted_url}")]);
+    cmd.args(["-c", CODEX_DISABLE_REASONING_EFFORT_OVERRIDE_CONFIG]);
 
     if let Some(effort) = options.reasoning_effort {
         cmd.args([
@@ -9141,6 +9156,11 @@ pub fn build_codex_command_with_run_options(
 /// sessions when a tool requires interactive `"command"` approval).
 pub const AGY_NO_TOOLS_SETTINGS: &str = r#"{"agentMode":"","toolPermission":"strict","permissions":{"deny":["command(*)","write_file(*)","read_file(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}"#;
 
+/// Default AGY settings JSON passed when `allow_tools` is true (unless the caller supplies an
+/// explicit `--settings` override via `extra_args`) so headless `agy` keeps tools enabled while
+/// disabling `"auto"` mode's non-frontier classifier/search routing calls.
+pub const AGY_ALLOW_TOOLS_SETTINGS: &str = r#"{"agentMode":""}"#;
+
 /// Builds a `tokio::process::Command` to launch Antigravity CLI (`agy`) inside
 /// `workspace.workdir()`, routed through the ephemeral local loopback HTTPS proxy
 /// (`proxy_url`), trusting the combined CA bundle at `ca_bundle_path`, with strict
@@ -9165,8 +9185,9 @@ pub fn build_agy_command(
 }
 
 /// Builds a `tokio::process::Command` to launch Antigravity CLI (`agy`) inside
-/// `workspace.workdir()` with explicit `allow_tools` control (`false` passes `--sandbox`) and
-/// strict `validate_extra_args("agy", extra_args)` checking.
+/// `workspace.workdir()` with explicit `allow_tools` control (`false` passes `--sandbox` and
+/// `AGY_NO_TOOLS_SETTINGS`; `true` passes `AGY_ALLOW_TOOLS_SETTINGS` unless `extra_args` supplies
+/// `--settings`) and strict `validate_extra_args("agy", extra_args)` checking.
 pub fn build_agy_command_with_options(
     workspace: &CleanWorkspace,
     proxy_url: &str,
@@ -9218,8 +9239,11 @@ pub fn build_agy_command_with_run_options(
     // flags inside `extra_args` together with structured `model` and `options.reasoning_effort`
     // BEFORE launching the child so extra arguments can never smuggle conflicting models or
     // reasoning efforts (or silently override structured effort settings via Go's last-flag-wins).
+    // Also track explicit caller `--settings` / `-settings` overrides (permitted under
+    // `allow_unsafe_extra_args`) so `allow_tools` does not emit a duplicate `--settings` flag.
     let mut extra_models: Vec<&str> = Vec::new();
     let mut extra_efforts: Vec<crate::policy::ReasoningEffort> = Vec::new();
+    let mut extra_has_settings = false;
     {
         let mut idx = 0usize;
         while idx < extra_args.len() {
@@ -9277,6 +9301,12 @@ pub fn build_agy_command_with_run_options(
                         })?;
                         extra_efforts.push(eff);
                     }
+                    "settings" => {
+                        extra_has_settings = true;
+                        if inline_val.is_none() {
+                            idx += 1;
+                        }
+                    }
                     "output-format" | "input-format" | "print-timeout" if inline_val.is_none() => {
                         idx += 1;
                     }
@@ -9285,6 +9315,12 @@ pub fn build_agy_command_with_run_options(
             }
             idx += 1;
         }
+    }
+
+    if !options.allow_tools && extra_has_settings {
+        bail!(
+            "conflicting AGY settings: --settings/-settings in extra_args cannot override no-tools mode (pass --allow-tools to customize AGY settings)"
+        );
     }
 
     let mut reconciled_effort: Option<(crate::policy::ReasoningEffort, String)> = None;
@@ -9379,6 +9415,8 @@ pub fn build_agy_command_with_run_options(
     if !options.allow_tools {
         cmd.arg("--sandbox");
         cmd.arg(format!("--settings={AGY_NO_TOOLS_SETTINGS}"));
+    } else if !extra_has_settings {
+        cmd.arg(format!("--settings={AGY_ALLOW_TOOLS_SETTINGS}"));
     }
 
     if let Some(ref m) = effective_model {
@@ -10526,6 +10564,177 @@ fn is_email_key(kl: &str) -> bool {
 }
 
 const METADATA_HEADER_SCRUB_ERROR_SENTINEL: &str = "<noldor-metadata-scrub-error>";
+
+/// Extracts lowercased HTTP header field names explicitly listed as covered component identifiers
+/// inside syntactically valid RFC 9421 `Signature-Input` dictionary members
+/// (`sig1=("@method" "x-request-id";sf);created=...`). Quoted strings in parameters (e.g.
+/// `;keyid="baggage"`) and malformed/unterminated declarations are ignored so malformed headers
+/// cannot exempt trace headers from PII scrubbing.
+fn extract_signature_input_covered_headers(headers: &[(String, String)]) -> HashSet<String> {
+    fn is_sf_key_start(b: u8) -> bool {
+        b.is_ascii_lowercase() || b == b'*'
+    }
+    fn is_sf_key_char(b: u8) -> bool {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'*')
+    }
+    fn skip_ows(bytes: &[u8], i: &mut usize) {
+        while *i < bytes.len() && (bytes[*i] == b' ' || bytes[*i] == b'\t') {
+            *i += 1;
+        }
+    }
+    fn parse_sf_string(bytes: &[u8], i: &mut usize) -> Option<String> {
+        if *i >= bytes.len() || bytes[*i] != b'"' {
+            return None;
+        }
+        *i += 1;
+        let mut out = String::new();
+        while *i < bytes.len() {
+            let b = bytes[*i];
+            if b == b'\\' {
+                if *i + 1 >= bytes.len() || !matches!(bytes[*i + 1], b'"' | b'\\') {
+                    return None;
+                }
+                out.push(bytes[*i + 1] as char);
+                *i += 2;
+            } else if b == b'"' {
+                *i += 1;
+                return Some(out);
+            } else if !(0x20..=0x7e).contains(&b) {
+                return None;
+            } else {
+                out.push(b as char);
+                *i += 1;
+            }
+        }
+        None
+    }
+
+    fn skip_sf_params(bytes: &[u8], i: &mut usize, stop_at_rparen: bool) -> bool {
+        while *i < bytes.len() && bytes[*i] == b';' {
+            *i += 1;
+            skip_ows(bytes, i);
+            if *i >= bytes.len() || !is_sf_key_start(bytes[*i]) {
+                return false;
+            }
+            while *i < bytes.len() && is_sf_key_char(bytes[*i]) {
+                *i += 1;
+            }
+            if *i < bytes.len() && bytes[*i] == b'=' {
+                *i += 1;
+                if *i >= bytes.len() {
+                    return false;
+                }
+                if bytes[*i] == b'"' {
+                    if parse_sf_string(bytes, i).is_none() {
+                        return false;
+                    }
+                } else {
+                    let start = *i;
+                    while *i < bytes.len() {
+                        let b = bytes[*i];
+                        if b == b';' || b == b',' || b == b' ' || b == b'\t' || (stop_at_rparen && b == b')') {
+                            break;
+                        }
+                        if !b.is_ascii_graphic() {
+                            return false;
+                        }
+                        *i += 1;
+                    }
+                    if *i == start {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    let mut covered = HashSet::new();
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("signature-input") {
+            continue;
+        }
+        let bytes = value.as_bytes();
+        let mut i = 0usize;
+        let mut header_candidates: Vec<String> = Vec::new();
+        let mut header_valid = true;
+        while i < bytes.len() {
+            skip_ows(bytes, &mut i);
+            if i >= bytes.len() {
+                break;
+            }
+            // RFC 8941 dictionary member: `member-key "=" "(" *SP ... ")" parameters`
+            if !is_sf_key_start(bytes[i]) {
+                header_valid = false;
+                break;
+            }
+            while i < bytes.len() && is_sf_key_char(bytes[i]) {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b'=' {
+                header_valid = false;
+                break;
+            }
+            i += 1;
+            if i >= bytes.len() || bytes[i] != b'(' {
+                header_valid = false;
+                break;
+            }
+            i += 1;
+            let mut member_candidates: Vec<String> = Vec::new();
+            let mut closed_inner = false;
+            while i < bytes.len() {
+                skip_ows(bytes, &mut i);
+                if i >= bytes.len() {
+                    break;
+                }
+                if bytes[i] == b')' {
+                    i += 1;
+                    closed_inner = true;
+                    break;
+                }
+                let Some(unescaped) = parse_sf_string(bytes, &mut i) else {
+                    header_valid = false;
+                    break;
+                };
+                if !skip_sf_params(bytes, &mut i, true) {
+                    header_valid = false;
+                    break;
+                }
+                if !unescaped.is_empty() && !unescaped.starts_with('@') {
+                    member_candidates.push(unescaped.to_ascii_lowercase());
+                }
+                // Next inside inner list must be SP/TAB or ')'
+                if i < bytes.len() && bytes[i] != b')' && bytes[i] != b' ' && bytes[i] != b'\t' {
+                    header_valid = false;
+                    break;
+                }
+            }
+            if !header_valid || !closed_inner || !skip_sf_params(bytes, &mut i, false) {
+                header_valid = false;
+                break;
+            }
+            skip_ows(bytes, &mut i);
+            if i < bytes.len() {
+                if bytes[i] != b',' {
+                    header_valid = false;
+                    break;
+                }
+                i += 1;
+                skip_ows(bytes, &mut i);
+                if i >= bytes.len() {
+                    header_valid = false;
+                    break;
+                }
+            }
+            header_candidates.extend(member_candidates);
+        }
+        if header_valid {
+            covered.extend(header_candidates);
+        }
+    }
+    covered
+}
 
 fn is_structured_metadata_header(lower: &str) -> bool {
     matches!(
@@ -15128,6 +15337,12 @@ mod tests {
         assert!(xargs.contains(&"exec".to_string()));
         assert!(xargs.contains(&"--ephemeral".to_string()));
         assert!(xargs.contains(&"--skip-git-repo-check".to_string()));
+        assert!(
+            xargs
+                .windows(2)
+                .any(|w| w == ["-c", CODEX_DISABLE_REASONING_EFFORT_OVERRIDE_CONFIG]),
+            "build_codex_command must disable Codex v0.175.0+ reasoning_effort_override: {xargs:?}"
+        );
         assert!(xstd.get_envs().any(|(k, v)| {
             k == "OPENAI_BASE_URL"
                 && v.and_then(|x| x.to_str())
@@ -15310,7 +15525,8 @@ mod tests {
                 format!("--settings={AGY_NO_TOOLS_SETTINGS}"),
             ]
         );
-        // With `allow_tools=true`, `--sandbox` is omitted.
+        // With `allow_tools=true`, `--sandbox` is omitted and default `AGY_ALLOW_TOOLS_SETTINGS`
+        // disables `"auto"` mode routing while keeping all tools enabled.
         let tools_cmd = build_agy_command_with_options(
             &agy_ws,
             proxy_url,
@@ -15326,7 +15542,13 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(tools_args, vec!["--disable-slash-commands".to_string()]);
+        assert_eq!(
+            tools_args,
+            vec![
+                "--disable-slash-commands".to_string(),
+                format!("--settings={AGY_ALLOW_TOOLS_SETTINGS}"),
+            ]
+        );
     }
 
     /// Minimal pure-Rust RFC 1952 gzip encoder using stored DEFLATE blocks for unit testing.
@@ -23238,5 +23460,572 @@ mod tests {
             linux_posix_acl_grants_non_owner_write(&be_tag_acl),
             "big-endian ACL tag MUST fail closed"
         );
+    }
+
+    #[test]
+    fn test_codex_v0175_disables_reasoning_effort_override_and_allows_idempotent_extra_arg() {
+        let ws = CleanWorkspace::prepare_empty().expect("prepare_empty");
+        let relay_url = "http://127.0.0.1:8444/backend-api/codex";
+
+        // 1. `build_codex_command_with_run_options` unconditionally passes
+        //    `-c features.reasoning_effort_override=false` next to `-c openai_base_url=...` /
+        //    `-c model_reasoning_effort=...` across all run modes (prompt/interactive,
+        //    allow_tools false/true, with/without reasoning_effort).
+        let cases = [
+            (
+                Some("hi"),
+                CommandRunOptions {
+                    allow_tools: false,
+                    reasoning_effort: Some(crate::policy::ReasoningEffort::High),
+                    allow_unsafe_extra_args: false,
+                },
+            ),
+            (
+                Some("hi"),
+                CommandRunOptions {
+                    allow_tools: true,
+                    reasoning_effort: None,
+                    allow_unsafe_extra_args: false,
+                },
+            ),
+            (
+                None,
+                CommandRunOptions {
+                    allow_tools: false,
+                    reasoning_effort: None,
+                    allow_unsafe_extra_args: false,
+                },
+            ),
+        ];
+        for (prompt, opts) in cases {
+            let cmd = build_codex_command_with_run_options(
+                &ws,
+                relay_url,
+                Some("gpt-6.2-astra"),
+                prompt,
+                &[],
+                opts,
+            )
+            .expect("build_codex_command_with_run_options");
+            let args: Vec<String> = cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let base_idx = args
+                .windows(2)
+                .position(|w| w == ["-c", &format!("openai_base_url=\"{relay_url}\"")])
+                .expect("expected -c openai_base_url=...");
+            assert_eq!(
+                &args[base_idx + 2..base_idx + 4],
+                ["-c", CODEX_DISABLE_REASONING_EFFORT_OVERRIDE_CONFIG],
+                "expected -c features.reasoning_effort_override=false immediately after openai_base_url: {args:?}"
+            );
+            if opts.reasoning_effort.is_some() {
+                assert_eq!(
+                    &args[base_idx + 4..base_idx + 6],
+                    ["-c", "model_reasoning_effort=\"high\""],
+                    "expected -c model_reasoning_effort=\"high\" right after feature override: {args:?}"
+                );
+            }
+        }
+
+        // 2. ALL user-supplied `-c` / `--config` overrides (including
+        //    `-c features.reasoning_effort_override=false`, which `build_codex_command_with_run_options`
+        //    already emits automatically), uppercase `-C` (`--cd`), short clusters, attached values,
+        //    dangling flags, and secret values are strictly rejected without leaking inline/next-token
+        //    secrets.
+        let secret = "codex-cfg-secret-canary";
+        let rejected_forms: &[Vec<String>] = &[
+            vec!["-c".into()],
+            vec!["--config".into()],
+            vec!["-c".into(), "features.reasoning_effort_override=false".into()],
+            vec!["-c=features.reasoning_effort_override=false".into()],
+            vec![
+                "--config".into(),
+                "features.reasoning_effort_override=false".into(),
+            ],
+            vec!["--config=features.reasoning_effort_override=false".into()],
+            vec![
+                "--json".into(),
+                "-c".into(),
+                "features.reasoning_effort_override=false".into(),
+            ],
+            vec![
+                "-c".into(),
+                "features.reasoning_effort_override=false".into(),
+                "--json".into(),
+            ],
+            vec!["-c".into(), "features.reasoning_effort_override=true".into()],
+            vec!["-c=features.reasoning_effort_override=true".into()],
+            vec!["--config".into(), "features.reasoning_effort_override=true".into()],
+            vec!["--config=features.reasoning_effort_override=true".into()],
+            vec!["-C".into(), "features.reasoning_effort_override=false".into()],
+            vec!["-C=features.reasoning_effort_override=false".into()],
+            vec!["-vc=features.reasoning_effort_override=false".into()],
+            vec!["-cfeatures.reasoning_effort_override=false".into()],
+            vec!["--CONFIG=features.reasoning_effort_override=false".into()],
+            vec!["features.reasoning_effort_override=false".into()],
+            vec!["-c".into(), "--json".into()],
+            vec!["-c".into(), "-".into()],
+            vec![
+                "-c".into(),
+                "features.reasoning_effort_override=false".into(),
+                "extra".into(),
+            ],
+            vec![
+                "--model".into(),
+                "-c".into(),
+                "features.reasoning_effort_override=false".into(),
+            ],
+            vec!["-c".into(), format!("api_key={secret}")],
+            vec!["--config".into(), format!("api_key={secret}")],
+            vec!["-c".into(), format!("--unknown={secret}")],
+        ];
+        for bad in rejected_forms {
+            let err = validate_extra_args("codex", bad)
+                .expect_err(&format!("codex MUST reject {bad:?}"));
+            let msg = format!("{err:#}");
+            assert!(
+                !msg.contains(secret),
+                "codex validate_extra_args leaked secret in error for {bad:?}: {msg}"
+            );
+            assert!(
+                build_codex_command(&ws, relay_url, Some("gpt-6.2-astra"), Some("hi"), bad)
+                    .is_err(),
+                "build_codex_command MUST reject user config override {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_agy_allow_tools_passes_default_settings_unless_caller_overrides() {
+        let agy_ws = CleanWorkspace::prepare_agy().expect("prepare_agy");
+        let proxy_url = "http://127.0.0.1:18999";
+        let ca_bundle = agy_ws.cert_dir().expect("cert_dir").join("ca-bundle.pem");
+
+        // 1. `allow_tools == false`: passes `--sandbox` and `AGY_NO_TOOLS_SETTINGS`.
+        let no_tools_cmd = build_agy_command_with_run_options(
+            &agy_ws,
+            proxy_url,
+            &ca_bundle,
+            Some("gemini-3.1-pro"),
+            Some("hi"),
+            &[],
+            CommandRunOptions {
+                allow_tools: false,
+                reasoning_effort: Some(crate::policy::ReasoningEffort::High),
+                allow_unsafe_extra_args: false,
+            },
+        )
+        .expect("agy allow_tools=false");
+        let no_tools_args: Vec<String> = no_tools_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            no_tools_args,
+            vec![
+                "--disable-slash-commands".to_string(),
+                "--sandbox".to_string(),
+                format!("--settings={AGY_NO_TOOLS_SETTINGS}"),
+                "--model=gemini-3.1-pro-high".to_string(),
+                "-p=hi".to_string(),
+            ]
+        );
+
+        // 2. `allow_tools == true`: omits `--sandbox` and passes `AGY_ALLOW_TOOLS_SETTINGS`
+        //    so headless `agy` disables `"auto"` mode helper calls while keeping tools enabled.
+        let allow_tools_cmd = build_agy_command_with_run_options(
+            &agy_ws,
+            proxy_url,
+            &ca_bundle,
+            Some("gemini-3.1-pro"),
+            Some("hi"),
+            &["--output-format=json".to_string()],
+            CommandRunOptions {
+                allow_tools: true,
+                reasoning_effort: Some(crate::policy::ReasoningEffort::High),
+                allow_unsafe_extra_args: false,
+            },
+        )
+        .expect("agy allow_tools=true");
+        let allow_tools_args: Vec<String> = allow_tools_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            allow_tools_args,
+            vec![
+                "--disable-slash-commands".to_string(),
+                format!("--settings={AGY_ALLOW_TOOLS_SETTINGS}"),
+                "--model=gemini-3.1-pro-high".to_string(),
+                "-p=hi".to_string(),
+                "--output-format=json".to_string(),
+            ]
+        );
+
+        // 3. `validate_extra_args("agy", ...)` still rejects caller `--settings` / `-settings`
+        //    unless `allow_unsafe_extra_args` is explicitly enabled.
+        for bad_settings in [
+            vec!["--settings={\"agentMode\":\"\"}".to_string()],
+            vec!["-settings={\"agentMode\":\"\"}".to_string()],
+            vec!["--settings".to_string(), "{\"agentMode\":\"\"}".to_string()],
+            vec!["-settings".to_string(), "{\"agentMode\":\"\"}".to_string()],
+        ] {
+            assert!(
+                validate_extra_args("agy", &bad_settings).is_err(),
+                "safe validate_extra_args MUST still reject {bad_settings:?}"
+            );
+            assert!(
+                build_agy_command_with_run_options(
+                    &agy_ws,
+                    proxy_url,
+                    &ca_bundle,
+                    None,
+                    Some("hi"),
+                    &bad_settings,
+                    CommandRunOptions {
+                        allow_tools: true,
+                        reasoning_effort: None,
+                        allow_unsafe_extra_args: false,
+                    },
+                )
+                .is_err(),
+                "build_agy_command_with_run_options MUST reject {bad_settings:?} without allow_unsafe_extra_args"
+            );
+        }
+
+        // 4. When `allow_tools == true` and `allow_unsafe_extra_args == true`, explicit caller
+        //    `--settings` / `-settings` (inline or two-token) suppresses default
+        //    `AGY_ALLOW_TOOLS_SETTINGS` so no duplicate `--settings` flags are emitted.
+        let custom_json = r#"{"agentMode":"","toolPermission":"auto"}"#;
+        let override_cases: &[Vec<String>] = &[
+            vec![format!("--settings={custom_json}")],
+            vec![format!("-settings={custom_json}")],
+            vec!["--settings".to_string(), custom_json.to_string()],
+            vec!["-settings".to_string(), custom_json.to_string()],
+        ];
+        for extra in override_cases {
+            let cmd = build_agy_command_with_run_options(
+                &agy_ws,
+                proxy_url,
+                &ca_bundle,
+                Some("gemini-3.1-pro"),
+                Some("hi"),
+                extra,
+                CommandRunOptions {
+                    allow_tools: true,
+                    reasoning_effort: None,
+                    allow_unsafe_extra_args: true,
+                },
+            )
+            .expect("agy allow_tools=true with caller --settings override");
+            let args: Vec<String> = cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                !args.iter().any(|a| a == &format!("--settings={AGY_ALLOW_TOOLS_SETTINGS}")),
+                "default AGY_ALLOW_TOOLS_SETTINGS must be omitted when caller passes {extra:?}: {args:?}"
+            );
+            let settings_count = args
+                .iter()
+                .filter(|a| {
+                    *a == "--settings"
+                        || *a == "-settings"
+                        || a.starts_with("--settings=")
+                        || a.starts_with("-settings=")
+                })
+                .count();
+            assert_eq!(
+                settings_count, 1,
+                "must emit exactly one settings flag for {extra:?}: {args:?}"
+            );
+        }
+
+        // 5. Edge cases under `allow_unsafe_extra_args == true`:
+        //    - `--settings` appearing after `--` or as the value of `--output-format` is NOT a
+        //      flag, so default `AGY_ALLOW_TOOLS_SETTINGS` is still emitted.
+        for non_flag_extra in [
+            vec!["--".to_string(), "--settings={}".to_string()],
+            vec!["--output-format".to_string(), "--settings".to_string()],
+        ] {
+            let cmd = build_agy_command_with_run_options(
+                &agy_ws,
+                proxy_url,
+                &ca_bundle,
+                None,
+                None,
+                &non_flag_extra,
+                CommandRunOptions {
+                    allow_tools: true,
+                    reasoning_effort: None,
+                    allow_unsafe_extra_args: true,
+                },
+            )
+            .expect("non-flag --settings token");
+            let args: Vec<String> = cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.contains(&format!("--settings={AGY_ALLOW_TOOLS_SETTINGS}")),
+                "non-flag token {non_flag_extra:?} must not suppress AGY_ALLOW_TOOLS_SETTINGS: {args:?}"
+            );
+        }
+
+        // 6. When `allow_tools == false`, conflicting caller `--settings` / `-settings` overrides
+        //    are rejected even when `allow_unsafe_extra_args == true` (preventing Go's last-flag-wins
+        //    from overriding `AGY_NO_TOOLS_SETTINGS`), and validated `allow_tools == false` emits
+        //    `--sandbox` and exactly one `--settings` flag (`AGY_NO_TOOLS_SETTINGS`).
+        for extra in override_cases {
+            let err = build_agy_command_with_run_options(
+                &agy_ws,
+                proxy_url,
+                &ca_bundle,
+                None,
+                None,
+                extra,
+                CommandRunOptions {
+                    allow_tools: false,
+                    reasoning_effort: None,
+                    allow_unsafe_extra_args: true,
+                },
+            )
+            .expect_err(&format!(
+                "allow_tools=false MUST reject conflicting caller settings {extra:?} even with allow_unsafe_extra_args"
+            ));
+            assert!(
+                format!("{err:#}").contains("conflicting AGY settings"),
+                "unexpected error for {extra:?}: {err:#}"
+            );
+        }
+        let locked_cmd = build_agy_command_with_run_options(
+            &agy_ws,
+            proxy_url,
+            &ca_bundle,
+            None,
+            None,
+            &["--output-format=json".to_string()],
+            CommandRunOptions {
+                allow_tools: false,
+                reasoning_effort: None,
+                allow_unsafe_extra_args: false,
+            },
+        )
+        .expect("allow_tools=false with validated extra_args");
+        let locked_args: Vec<String> = locked_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(locked_args.contains(&"--sandbox".to_string()));
+        assert!(locked_args.contains(&format!("--settings={AGY_NO_TOOLS_SETTINGS}")));
+        let locked_settings_count = locked_args
+            .iter()
+            .filter(|a| {
+                *a == "--settings"
+                    || *a == "-settings"
+                    || a.starts_with("--settings=")
+                    || a.starts_with("-settings=")
+            })
+            .count();
+        assert_eq!(
+            locked_settings_count, 1,
+            "allow_tools=false must emit exactly one --settings flag: {locked_args:?}"
+        );
+    }
+
+    #[test]
+    fn test_sanitize_request_headers_strips_optional_trace_headers() {
+        let trace_headers = vec![
+            ("X-Client-Request-Id".to_string(), "req-client-123".to_string()),
+            ("x-request-id".to_string(), "req-456".to_string()),
+            ("X-Trace-Id".to_string(), "abcdef0123456789abcdef0123456789".to_string()),
+            (
+                "Traceparent".to_string(),
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string(),
+            ),
+            ("tracestate".to_string(), "rojo=00f067aa0ba902b7".to_string()),
+            (
+                "X-Cloud-Trace-Context".to_string(),
+                "105445aa7843bc8bf206b12000100000/1;o=1".to_string(),
+            ),
+            (
+                "sentry-trace".to_string(),
+                "12345678901234567890123456789012-1234567890123456-1".to_string(),
+            ),
+            ("Baggage".to_string(), "sentry-environment=prod".to_string()),
+        ];
+        let preserved_headers = vec![
+            ("Authorization".to_string(), "Bearer sk-ant-test-token".to_string()),
+            ("x-api-key".to_string(), "sk-ant-api-key-123".to_string()),
+            ("Cookie".to_string(), "session=opaque-cookie-val".to_string()),
+            ("anthropic-version".to_string(), "2023-06-01".to_string()),
+            ("anthropic-beta".to_string(), "claude-code-20250219".to_string()),
+            ("x-goog-request-params".to_string(), "project=test".to_string()),
+            ("x-goog-api-client".to_string(), "gl-node/22.0.0".to_string()),
+            ("OpenAI-Organization".to_string(), "org-123".to_string()),
+            ("OpenAI-Project".to_string(), "proj-456".to_string()),
+            ("User-Agent".to_string(), "claude-cli/2.1.0".to_string()),
+            ("Content-Type".to_string(), "application/json".to_string()),
+        ];
+
+        let mut base = Vec::new();
+        base.extend(preserved_headers.clone());
+        base.extend(trace_headers.clone());
+
+        let expected_stripped = [
+            "x-client-request-id",
+            "x-request-id",
+            "x-trace-id",
+            "traceparent",
+            "tracestate",
+            "x-cloud-trace-context",
+            "sentry-trace",
+            "baggage",
+        ];
+
+        // 1. Scrub mode removes all 8 optional trace/correlation headers while keeping auth &
+        //    protocol headers intact.
+        let scrub = PiiGuard::new(PiiMode::Scrub);
+        let mut scrub_hdrs = base.clone();
+        let scrub_reported = scrub
+            .sanitize_request_headers_strict(&mut scrub_hdrs)
+            .expect("Scrub mode succeeds");
+        for name in expected_stripped {
+            assert!(
+                scrub_reported.iter().any(|h| h == name),
+                "Scrub mode must report stripped header {name}: {scrub_reported:?}"
+            );
+            assert!(
+                !scrub_hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)),
+                "Scrub mode must remove optional trace header {name}: {scrub_hdrs:?}"
+            );
+        }
+        assert_eq!(
+            scrub_hdrs, preserved_headers,
+            "auth, org, project, and protocol headers must remain untouched"
+        );
+
+        // 2. Block mode reports every optional trace/correlation header as detected so callers
+        //    refuse the request (and fails closed if a caller ignores the return value).
+        let block = PiiGuard::new(PiiMode::Block);
+        let mut block_hdrs = base.clone();
+        let block_reported = block
+            .sanitize_request_headers_strict(&mut block_hdrs)
+            .expect("Block mode reports detected headers for caller refusal");
+        for name in expected_stripped {
+            assert!(
+                block_reported.iter().any(|h| h == name),
+                "Block mode must report optional trace header {name}: {block_reported:?}"
+            );
+        }
+        assert_eq!(block_hdrs, preserved_headers);
+
+        // 3. Off mode leaves all headers untouched and reports nothing.
+        let off = PiiGuard::new(PiiMode::Off);
+        let mut off_hdrs = base.clone();
+        let off_reported = off
+            .sanitize_request_headers_strict(&mut off_hdrs)
+            .expect("Off mode succeeds");
+        assert!(off_reported.is_empty());
+        assert_eq!(off_hdrs, base);
+
+        // 4. RFC 9421 `Signature-Input` guard: in Scrub mode, trace headers explicitly listed as
+        //    covered components inside `Signature-Input` inner lists are preserved so HTTP message
+        //    signatures are never invalidated, while uncovered trace headers (including names
+        //    mentioned only in `;keyid="..."` or `;key="..."` parameters) and `From` email headers
+        //    are still stripped. In Block mode, signed trace headers are not silently stripped and
+        //    are still reported so callers fail closed.
+        let signed_base = vec![
+            ("Authorization".to_string(), "Bearer sk-ant-test-token".to_string()),
+            (
+                "Signature-Input".to_string(),
+                r#"sig1=("@method" "x-request-id";sf "Traceparent");created=1700000000;keyid="baggage", sig2=("sentry-trace";key="x-trace-id" "from");tag="foo(\"tracestate\")""#.to_string(),
+            ),
+            ("Signature".to_string(), "sig1=:AAAA:, sig2=:BBBB:".to_string()),
+            ("X-Request-Id".to_string(), "req-signed-1".to_string()),
+            (
+                "Traceparent".to_string(),
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string(),
+            ),
+            ("sentry-trace".to_string(), "1234567890abcdef-12345678-1".to_string()),
+            ("Baggage".to_string(), "env=prod".to_string()),
+            ("X-Trace-Id".to_string(), "uncovered-trace-id".to_string()),
+            ("tracestate".to_string(), "rojo=uncovered".to_string()),
+            ("From".to_string(), "alice@example.com".to_string()),
+        ];
+
+        let mut signed_scrub = signed_base.clone();
+        let signed_scrub_reported = scrub
+            .sanitize_request_headers_strict(&mut signed_scrub)
+            .expect("Scrub mode with Signature-Input succeeds");
+        for preserved_trace in ["x-request-id", "traceparent", "sentry-trace"] {
+            assert!(
+                signed_scrub
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case(preserved_trace)),
+                "Signature-Input-covered trace header {preserved_trace} must be preserved in Scrub mode: {signed_scrub:?}"
+            );
+            assert!(
+                !signed_scrub_reported.iter().any(|h| h == preserved_trace),
+                "preserved signed trace header {preserved_trace} must not be reported as stripped: {signed_scrub_reported:?}"
+            );
+        }
+        for stripped_hdr in ["baggage", "x-trace-id", "tracestate", "from"] {
+            assert!(
+                !signed_scrub
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case(stripped_hdr)),
+                "uncovered/email header {stripped_hdr} must still be stripped: {signed_scrub:?}"
+            );
+            assert!(
+                signed_scrub_reported.iter().any(|h| h == stripped_hdr),
+                "stripped header {stripped_hdr} must be reported: {signed_scrub_reported:?}"
+            );
+        }
+
+        let mut signed_block = signed_base;
+        let signed_block_reported = block
+            .sanitize_request_headers_strict(&mut signed_block)
+            .expect("Block mode reports detected headers for caller refusal");
+        for covered_trace in ["x-request-id", "traceparent", "sentry-trace"] {
+            assert!(
+                signed_block
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case(covered_trace)),
+                "Block mode must not silently strip signed trace header {covered_trace}: {signed_block:?}"
+            );
+            assert!(
+                signed_block_reported.iter().any(|h| h == covered_trace),
+                "Block mode must still report signed trace header {covered_trace} so caller fails closed: {signed_block_reported:?}"
+            );
+        }
+
+        // 5. Malformed RFC 8941 `Signature-Input` (invalid backslash escape `\x` in component or param)
+        //    must NOT preserve trace headers in Scrub mode.
+        for malformed in [
+            r#"sig1=("x-\request-id")"#,
+            r#"sig1=("x-request-id");tag="\x""#,
+        ] {
+            let mut bad_hdrs = vec![
+                ("Signature-Input".to_string(), malformed.to_string()),
+                ("X-Request-Id".to_string(), "req-malformed".to_string()),
+            ];
+            let reported = scrub
+                .sanitize_request_headers_strict(&mut bad_hdrs)
+                .expect("Scrub mode strips trace header on malformed Signature-Input");
+            assert!(
+                !bad_hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-request-id")),
+                "malformed Signature-Input `{malformed}` must not preserve x-request-id"
+            );
+            assert!(reported.iter().any(|h| h == "x-request-id"));
+        }
     }
 }

@@ -2,11 +2,12 @@
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use deadpool_postgres::{
-    Config, Manager, ManagerConfig, Pool, PoolConfig, RecyclingMethod, Runtime,
+    Config, Hook, HookError, Manager, ManagerConfig, Pool, PoolConfig, PoolError, QueueMode,
+    RecyclingMethod, Runtime, Timeouts,
 };
 use rustls::{ClientConfig, RootCertStore};
 use sha2::{Digest, Sha384};
-use std::{fmt, fs::File, io::BufReader, path::PathBuf, time::Duration};
+use std::{error::Error as _, fmt, fs::File, io::BufReader, path::PathBuf, time::Duration};
 use tokio::time::{Instant, timeout_at};
 use tokio_postgres::{
     Row, Transaction,
@@ -43,8 +44,45 @@ impl fmt::Debug for PostgresNullifierConfig {
     }
 }
 
+/// Idle duration before the OS sends TCP keepalive probes on pooled Postgres sockets.
+const PG_KEEPALIVES_IDLE: Duration = Duration::from_secs(30);
+/// Interval between consecutive TCP keepalive probes after `PG_KEEPALIVES_IDLE`.
+const PG_KEEPALIVES_INTERVAL: Duration = Duration::from_secs(10);
+/// Maximum unanswered TCP keepalive probes before the OS terminates a dead socket.
+const PG_KEEPALIVES_RETRIES: u32 = 3;
+/// Upper bound on `RecyclingMethod::Verified` probes and recycled-socket pre-write setup so
+/// half-open TCP sockets (including a multi-zombie idle pool) fail quickly inside `deadpool`'s
+/// recycle loop with budget left to dial a fresh connection, without blanket-evicting healthy
+/// idle sockets.
+const MAX_PG_RECYCLE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Minimum Linux `TCP_USER_TIMEOUT` floor so fast unit tests are unaffected while production
+/// half-open sockets fail promptly at the TCP layer.
+const MIN_PG_TCP_USER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum idle age before `pre_recycle` discards an idle pooled connection without network I/O
+/// (strictly below common NAT / serverless Postgres idle-suspend windows).
+const MAX_PG_IDLE_AGE: Duration = Duration::from_secs(120);
+
+fn recycle_timeout(budget: Duration) -> Duration {
+    (budget / 8)
+        .min(MAX_PG_RECYCLE_TIMEOUT)
+        .max(Duration::from_millis(1))
+        .min(budget)
+}
+
+fn is_stale_or_broken_pg_error(err: &tokio_postgres::Error) -> bool {
+    if err.is_closed() {
+        return true;
+    }
+    if let Some(db_err) = err.as_db_error() {
+        let code = db_err.code().code();
+        return code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P05");
+    }
+    err.source()
+        .is_some_and(|src| src.is::<std::io::Error>())
+}
+
 impl PostgresNullifierConfig {
-    fn pool(&self) -> Result<Pool> {
+    fn build_pg_config(&self) -> Result<tokio_postgres::Config> {
         ensure!(
             self.max_conns > 0 && self.max_conns <= tokio::sync::Semaphore::MAX_PERMITS,
             "invalid Postgres pool size"
@@ -70,6 +108,57 @@ impl PostgresNullifierConfig {
             );
             pg_config.ssl_mode(SslMode::Require);
         }
+        // Enforce active TCP keepalives and bounded connect/user timeouts so NAT gateways,
+        // load balancers, and serverless Postgres suspend transitions cannot leave half-open
+        // zombie sockets lingering in the pool.
+        let keepalives_idle = pg_config
+            .get_keepalives_idle()
+            .min(PG_KEEPALIVES_IDLE)
+            .max(Duration::from_secs(1));
+        let keepalives_interval = pg_config
+            .get_keepalives_interval()
+            .map_or(PG_KEEPALIVES_INTERVAL, |d| {
+                d.min(PG_KEEPALIVES_INTERVAL).max(Duration::from_secs(1))
+            });
+        let keepalives_retries = pg_config
+            .get_keepalives_retries()
+            .map_or(PG_KEEPALIVES_RETRIES, |n| n.clamp(1, PG_KEEPALIVES_RETRIES));
+        let connect_timeout = pg_config
+            .get_connect_timeout()
+            .copied()
+            .map_or(self.query_timeout, |d| d.min(self.query_timeout));
+        let max_tcp_user_timeout = self.query_timeout.max(MIN_PG_TCP_USER_TIMEOUT);
+        let tcp_user_timeout = pg_config
+            .get_tcp_user_timeout()
+            .copied()
+            .map_or(max_tcp_user_timeout, |d| d.min(max_tcp_user_timeout));
+        pg_config
+            .keepalives(true)
+            .keepalives_idle(keepalives_idle)
+            .keepalives_interval(keepalives_interval)
+            .keepalives_retries(keepalives_retries)
+            .connect_timeout(connect_timeout)
+            .tcp_user_timeout(tcp_user_timeout);
+        Ok(pg_config)
+    }
+
+    fn build_pool_config(&self) -> PoolConfig {
+        let mut pool = PoolConfig::new(self.max_conns);
+        pool.queue_mode = QueueMode::Lifo;
+        pool.timeouts.wait = Some(self.query_timeout);
+        pool.timeouts.create = Some(self.query_timeout);
+        pool.timeouts.recycle = Some(recycle_timeout(self.query_timeout));
+        pool
+    }
+
+    fn manager_config() -> ManagerConfig {
+        ManagerConfig {
+            recycling_method: RecyclingMethod::Verified,
+        }
+    }
+
+    fn pool(&self) -> Result<Pool> {
+        let pg_config = self.build_pg_config()?;
         let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         if let Some(path) = &self.ca_cert_path {
             let mut pem =
@@ -90,19 +179,25 @@ impl PostgresNullifierConfig {
                 .with_safe_default_protocol_versions()?
                 .with_root_certificates(roots)
                 .with_no_client_auth();
-        let mut pool = PoolConfig::new(self.max_conns);
-        pool.timeouts.wait = Some(Duration::from_secs(5));
-        pool.timeouts.create = Some(Duration::from_secs(5));
+        let pool = self.build_pool_config();
+        let max_idle_age = MAX_PG_IDLE_AGE.max(self.query_timeout.saturating_mul(2));
         let manager = Manager::from_config(
             pg_config,
             MakeRustlsConnect::new(tls),
-            ManagerConfig {
-                recycling_method: RecyclingMethod::Fast,
-            },
+            Self::manager_config(),
         );
         Pool::builder(manager)
             .config(pool)
             .runtime(Runtime::Tokio1)
+            .pre_recycle(Hook::sync_fn(move |_, metrics| {
+                if metrics.last_used() > max_idle_age {
+                    Err(HookError::message(
+                        "idle Postgres nullifier connection exceeded max idle age",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }))
             .build()
             .map_err(|_| anyhow!("invalid nullifier Postgres pool configuration"))
     }
@@ -328,8 +423,9 @@ fn is_durable_fsync(value: &str) -> bool {
 /// Discards a checked-out pool connection via `deadpool_postgres::Object::take` on `Drop` unless
 /// explicitly marked reusable after the transaction reaches a known clean idle state (committed or
 /// rolled back cleanly). Guarantees that caller future cancellation (e.g., an outer
-/// `tokio::time::timeout` dropping the future mid-query or mid-commit) never recycles an
-/// in-flight/dirty client under `RecyclingMethod::Fast`.
+/// `tokio::time::timeout` dropping the future mid-query or mid-commit) immediately evicts any
+/// in-flight/dirty client instead of returning it to the pool, complementing
+/// `RecyclingMethod::Verified`.
 struct PooledClientGuard {
     client: Option<deadpool_postgres::Object>,
     reusable: bool,
@@ -360,6 +456,139 @@ impl Drop for PooledClientGuard {
             && let Some(client) = self.client.take()
         {
             let _ = deadpool_postgres::Object::take(client);
+        }
+    }
+}
+
+enum PreWriteError {
+    /// Stale/broken transport failure or pre-write timeout where no state-mutating query was sent.
+    Retryable(anyhow::Error),
+    /// Non-retryable policy/durability rejection or database error — MUST fail closed immediately.
+    Fatal(anyhow::Error),
+}
+
+async fn prepare_write_tx<'a>(
+    guard: &'a mut PooledClientGuard,
+    setup_deadline: Instant,
+    tx_deadline: Instant,
+    allow_timeout_retry: bool,
+) -> std::result::Result<deadpool_postgres::Transaction<'a>, PreWriteError> {
+    let tx = match timeout_at(setup_deadline, guard.client_mut().transaction()).await {
+        Ok(Ok(tx)) => tx,
+        Ok(Err(err)) => {
+            return if is_stale_or_broken_pg_error(&err) {
+                Err(PreWriteError::Retryable(err.into()))
+            } else {
+                Err(PreWriteError::Fatal(err.into()))
+            };
+        }
+        Err(_) => {
+            let err = anyhow!("Postgres nullifier transaction start timed out");
+            return if allow_timeout_retry {
+                Err(PreWriteError::Retryable(err))
+            } else {
+                Err(PreWriteError::Fatal(err))
+            };
+        }
+    };
+    let remaining = tx_deadline.saturating_duration_since(Instant::now());
+    match timeout_at(
+        setup_deadline,
+        tx.batch_execute(&set_local_statement_timeout_sql(remaining)),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            return if is_stale_or_broken_pg_error(&err) {
+                Err(PreWriteError::Retryable(err.into()))
+            } else {
+                Err(PreWriteError::Fatal(err.into()))
+            };
+        }
+        Err(_) => {
+            let err = anyhow!("Postgres nullifier statement_timeout setup timed out");
+            return if allow_timeout_retry {
+                Err(PreWriteError::Retryable(err))
+            } else {
+                Err(PreWriteError::Fatal(err))
+            };
+        }
+    }
+    match timeout_at(setup_deadline, ensure_durable_synchronous_commit(&tx)).await {
+        Ok(Ok(())) => Ok(tx),
+        Ok(Err(err)) => {
+            let retryable = err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<tokio_postgres::Error>()
+                    .is_some_and(is_stale_or_broken_pg_error)
+            });
+            if retryable {
+                Err(PreWriteError::Retryable(err))
+            } else {
+                Err(PreWriteError::Fatal(err))
+            }
+        }
+        Err(_) => {
+            let err = anyhow!("Postgres nullifier synchronous_commit setup timed out");
+            if allow_timeout_retry {
+                Err(PreWriteError::Retryable(err))
+            } else {
+                Err(PreWriteError::Fatal(err))
+            }
+        }
+    }
+}
+
+async fn prepare_readonly_tx<'a>(
+    guard: &'a mut PooledClientGuard,
+    setup_deadline: Instant,
+    tx_deadline: Instant,
+    allow_timeout_retry: bool,
+) -> std::result::Result<deadpool_postgres::Transaction<'a>, PreWriteError> {
+    let tx = match timeout_at(setup_deadline, guard.client_mut().transaction()).await {
+        Ok(Ok(tx)) => tx,
+        Ok(Err(err)) => {
+            return if is_stale_or_broken_pg_error(&err) {
+                Err(PreWriteError::Retryable(err.into()))
+            } else {
+                Err(PreWriteError::Fatal(err.into()))
+            };
+        }
+        Err(_) => {
+            let err = anyhow!("Postgres nullifier query timed out");
+            return if allow_timeout_retry {
+                Err(PreWriteError::Retryable(err))
+            } else {
+                Err(PreWriteError::Fatal(err))
+            };
+        }
+    };
+    let remaining = tx_deadline.saturating_duration_since(Instant::now());
+    match timeout_at(
+        setup_deadline,
+        tx.batch_execute(&format!(
+            "SET LOCAL TRANSACTION READ ONLY; {}",
+            set_local_statement_timeout_sql(remaining)
+        )),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(tx),
+        Ok(Err(err)) => {
+            if is_stale_or_broken_pg_error(&err) {
+                Err(PreWriteError::Retryable(err.into()))
+            } else {
+                Err(PreWriteError::Fatal(err.into()))
+            }
+        }
+        Err(_) => {
+            let err = anyhow!("Postgres nullifier query timed out");
+            if allow_timeout_retry {
+                Err(PreWriteError::Retryable(err))
+            } else {
+                Err(PreWriteError::Fatal(err))
+            }
         }
     }
 }
@@ -521,44 +750,110 @@ impl PostgresNullifierStore {
         })
     }
 
-    async fn query_with_timeout(
+    async fn checkout_client(
+        &self,
+        deadline: Instant,
+        budget: Duration,
+        timeout_msg: &'static str,
+    ) -> Result<(PooledClientGuard, bool)> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("{timeout_msg}");
+        }
+        let timeouts = Timeouts {
+            wait: Some(remaining),
+            create: Some(remaining),
+            recycle: Some(recycle_timeout(budget).min(remaining)),
+        };
+        match timeout_at(deadline, self.pool.timeout_get(&timeouts)).await {
+            Ok(Ok(client)) => {
+                let was_recycled = deadpool_postgres::Object::metrics(&client).recycle_count > 0;
+                Ok((PooledClientGuard::new(client), was_recycled))
+            }
+            Ok(Err(PoolError::Timeout(_))) | Err(_) => bail!("{timeout_msg}"),
+            Ok(Err(err)) => Err(err.into()),
+        }
+    }
+
+    async fn readonly_query_with_timeout(
         &self,
         sql: &str,
         params: &[(&(dyn ToSql + Sync), Type)],
         budget: Duration,
     ) -> Result<Vec<Row>> {
         let deadline = Instant::now() + budget;
-        let client = timeout_at(deadline, self.pool.get())
+        let recycle_limit = recycle_timeout(budget);
+        let mut attempt = 0usize;
+        loop {
+            let (mut guard, was_recycled) = self
+                .checkout_client(deadline, budget, "Postgres nullifier query timed out")
+                .await?;
+            let can_retry = attempt == 0 && Instant::now() < deadline;
+            let setup_deadline = if can_retry && was_recycled {
+                (Instant::now() + recycle_limit).min(deadline)
+            } else {
+                deadline
+            };
+            let tx = match prepare_readonly_tx(
+                &mut guard,
+                setup_deadline,
+                deadline,
+                can_retry && was_recycled,
+            )
             .await
-            .context("Postgres nullifier query timed out")??;
-        let mut guard = PooledClientGuard::new(client);
-        let res = match timeout_at(deadline, async {
-            let tx = guard.client_mut().transaction().await?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            tx.batch_execute(&format!(
-                "SET LOCAL TRANSACTION READ ONLY; {}",
-                set_local_statement_timeout_sql(remaining)
-            ))
-            .await?;
-            let rows = tx.query_typed(sql, params).await?;
-            tx.commit().await?;
-            Ok::<_, anyhow::Error>(rows)
-        })
-        .await
-        {
-            Ok(inner) => inner,
-            Err(_) => Err(anyhow!("Postgres nullifier query timed out")),
-        };
-        if res.is_ok() {
-            guard.mark_reusable();
+            {
+                Ok(tx) => tx,
+                Err(PreWriteError::Retryable(err)) if can_retry => {
+                    // `guard` remains unmarked and drops at `continue`/`return`, discarding only
+                    // this broken/stale connection via `Object::take` without evicting healthy
+                    // idle connections from the pool.
+                    if Instant::now() >= deadline {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        error = %err,
+                        was_recycled,
+                        "Postgres nullifier read-only setup failed on stale/broken connection; retrying once with a new checkout"
+                    );
+                    attempt += 1;
+                    continue;
+                }
+                Err(PreWriteError::Retryable(err) | PreWriteError::Fatal(err)) => {
+                    return Err(err);
+                }
+            };
+            match timeout_at(deadline, async {
+                let rows = tx.query_typed(sql, params).await?;
+                tx.commit().await?;
+                Ok::<_, tokio_postgres::Error>(rows)
+            })
+            .await
+            {
+                Ok(Ok(rows)) => {
+                    guard.mark_reusable();
+                    drop(guard);
+                    return Ok(rows);
+                }
+                Ok(Err(err)) => {
+                    let retryable = can_retry && is_stale_or_broken_pg_error(&err);
+                    drop(guard);
+                    if retryable && Instant::now() < deadline {
+                        tracing::warn!(
+                            error = %err,
+                            was_recycled,
+                            "Postgres nullifier read-only query failed on broken connection; retrying once with a new checkout"
+                        );
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(err.into());
+                }
+                Err(_) => {
+                    drop(guard);
+                    bail!("Postgres nullifier query timed out");
+                }
+            }
         }
-        drop(guard);
-        res
-    }
-
-    async fn query(&self, sql: &str, params: &[(&(dyn ToSql + Sync), Type)]) -> Result<Vec<Row>> {
-        self.query_with_timeout(sql, params, self.query_timeout)
-            .await
     }
 }
 
@@ -574,95 +869,119 @@ impl AsyncNullifierStore for PostgresNullifierStore {
         let nullifier = decode_digest(nullifier)?;
         let quota = quota.map(decode_digest).transpose()?;
         let deadline = Instant::now() + self.query_timeout;
-        let client = timeout_at(deadline, self.pool.get())
+        let recycle_limit = recycle_timeout(self.query_timeout);
+        let mut attempt = 0usize;
+        loop {
+            let (mut guard, was_recycled) = self
+                .checkout_client(
+                    deadline,
+                    self.query_timeout,
+                    "Postgres nullifier connection timed out",
+                )
+                .await?;
+            let can_retry = attempt == 0 && Instant::now() < deadline;
+            let setup_deadline = if can_retry && was_recycled {
+                (Instant::now() + recycle_limit).min(deadline)
+            } else {
+                deadline
+            };
+            let tx = match prepare_write_tx(
+                &mut guard,
+                setup_deadline,
+                deadline,
+                can_retry && was_recycled,
+            )
             .await
-            .context("Postgres nullifier connection timed out")??;
-        let mut guard = PooledClientGuard::new(client);
-        let tx = match timeout_at(deadline, guard.client_mut().transaction()).await {
-            Ok(Ok(tx)) => tx,
-            Ok(Err(err)) => return Err(err.into()),
-            Err(_) => bail!("Postgres nullifier transaction start timed out"),
-        };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match timeout_at(
-            deadline,
-            tx.batch_execute(&set_local_statement_timeout_sql(remaining)),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(err.into()),
-            Err(_) => bail!("Postgres nullifier statement_timeout setup timed out"),
-        }
-        match timeout_at(deadline, ensure_durable_synchronous_commit(&tx)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(err),
-            Err(_) => bail!("Postgres nullifier synchronous_commit setup timed out"),
-        }
-        let rows = match timeout_at(
-            deadline,
-            tx.query_typed(
-                CHECK_AND_RECORD_SQL,
-                &[
-                    (&self.domain, Type::BYTEA),
-                    (&task, Type::TEXT),
-                    (&nullifier, Type::BYTEA),
-                    (&quota, Type::BYTEA),
-                    (&self.max_account_tasks, Type::INT4),
-                ],
-            ),
-        )
-        .await
-        {
-            Ok(Ok(rows)) => rows,
-            Ok(Err(err)) => {
-                let is_quota = err.as_db_error().is_some_and(|e| {
-                    e.code().code() == "P0001" && e.message() == "NOLDOR_QUOTA_EXCEEDED"
-                });
-                if is_quota {
-                    if matches!(timeout_at(deadline, tx.rollback()).await, Ok(Ok(()))) {
-                        guard.mark_reusable();
+            {
+                Ok(tx) => tx,
+                Err(PreWriteError::Retryable(err)) if can_retry => {
+                    // `guard` remains unmarked and drops at `continue`/`return`, discarding only
+                    // this stale/broken socket via `Object::take` and releasing its pool permit
+                    // without evicting healthy idle connections.
+                    if Instant::now() >= deadline {
+                        return Err(err);
                     }
-                    bail!("per-account task capacity reached");
+                    tracing::warn!(
+                        error = %err,
+                        was_recycled,
+                        "Postgres nullifier pre-write setup failed on stale/broken connection; retrying once with a new checkout"
+                    );
+                    attempt += 1;
+                    continue;
                 }
-                return Err(err.into());
-            }
-            Err(_) => {
-                // Explicit transaction was never committed; dropping `guard` discards
-                // the connection and any uncommitted server work cleanly.
+                Err(PreWriteError::Retryable(err) | PreWriteError::Fatal(err)) => {
+                    return Err(err);
+                }
+            };
+            // Point of no return: NEVER `continue`/retry once `CHECK_AND_RECORD_SQL` is dispatched.
+            if Instant::now() >= deadline {
                 bail!("Postgres nullifier query timed out");
             }
-        };
-        let [row] = rows.as_slice() else {
-            bail!("unexpected nullifier registration row count");
-        };
-        let status = row.try_get::<_, &str>(0)?;
-        let inserted = match status {
-            "inserted" => true,
-            "duplicate" => false,
-            _ => bail!("invalid nullifier registration result"),
-        };
-        if !inserted {
-            if matches!(timeout_at(deadline, tx.rollback()).await, Ok(Ok(()))) {
-                guard.mark_reusable();
+            let rows = match timeout_at(
+                deadline,
+                tx.query_typed(
+                    CHECK_AND_RECORD_SQL,
+                    &[
+                        (&self.domain, Type::BYTEA),
+                        (&task, Type::TEXT),
+                        (&nullifier, Type::BYTEA),
+                        (&quota, Type::BYTEA),
+                        (&self.max_account_tasks, Type::INT4),
+                    ],
+                ),
+            )
+            .await
+            {
+                Ok(Ok(rows)) => rows,
+                Ok(Err(err)) => {
+                    let is_quota = err.as_db_error().is_some_and(|e| {
+                        e.code().code() == "P0001" && e.message() == "NOLDOR_QUOTA_EXCEEDED"
+                    });
+                    if is_quota {
+                        if matches!(timeout_at(deadline, tx.rollback()).await, Ok(Ok(()))) {
+                            guard.mark_reusable();
+                        }
+                        bail!("per-account task capacity reached");
+                    }
+                    return Err(err.into());
+                }
+                Err(_) => {
+                    // Explicit transaction was never committed; dropping `guard` discards
+                    // the connection and any uncommitted server work cleanly.
+                    bail!("Postgres nullifier query timed out");
+                }
+            };
+            let [row] = rows.as_slice() else {
+                bail!("unexpected nullifier registration row count");
+            };
+            let status = row.try_get::<_, &str>(0)?;
+            let inserted = match status {
+                "inserted" => true,
+                "duplicate" => false,
+                _ => bail!("invalid nullifier registration result"),
+            };
+            if !inserted {
+                if matches!(timeout_at(deadline, tx.rollback()).await, Ok(Ok(()))) {
+                    guard.mark_reusable();
+                }
+                return Ok(false);
             }
-            return Ok(false);
-        }
-        match timeout_at(deadline, tx.commit()).await {
-            Ok(Ok(())) => {
-                guard.mark_reusable();
-                Ok(true)
-            }
-            Ok(Err(err)) => {
-                bail!(
-                    "NULLIFIER_PERSIST_INDETERMINATE: Postgres nullifier commit failed after registration (registration may already be committed): {err}"
-                );
-            }
-            Err(_) => {
-                bail!(
-                    "NULLIFIER_PERSIST_INDETERMINATE: Postgres nullifier commit acknowledgement timed out (registration may already be committed)"
-                );
-            }
+            return match timeout_at(deadline, tx.commit()).await {
+                Ok(Ok(())) => {
+                    guard.mark_reusable();
+                    Ok(true)
+                }
+                Ok(Err(err)) => {
+                    bail!(
+                        "NULLIFIER_PERSIST_INDETERMINATE: Postgres nullifier commit failed after registration (registration may already be committed): {err}"
+                    );
+                }
+                Err(_) => {
+                    bail!(
+                        "NULLIFIER_PERSIST_INDETERMINATE: Postgres nullifier commit acknowledgement timed out (registration may already be committed)"
+                    );
+                }
+            };
         }
     }
 
@@ -670,13 +989,14 @@ impl AsyncNullifierStore for PostgresNullifierStore {
         validate_task_id(task)?;
         let nullifier = decode_digest(nullifier)?;
         let rows = self
-            .query(
+            .readonly_query_with_timeout(
                 CONTAINS_SQL,
                 &[
                     (&self.domain, Type::BYTEA),
                     (&task, Type::TEXT),
                     (&nullifier, Type::BYTEA),
                 ],
+                self.query_timeout,
             )
             .await?;
         Ok(!rows.is_empty())
@@ -697,9 +1017,10 @@ impl AsyncNullifierStore for PostgresNullifierStore {
         if let Some(key) = quota {
             let key = decode_digest(key)?;
             let rows = self
-                .query(
+                .readonly_query_with_timeout(
                     QUOTA_COUNT_SQL,
                     &[(&self.domain, Type::BYTEA), (&key, Type::BYTEA)],
+                    self.query_timeout,
                 )
                 .await?;
             if let Some(row) = rows.first() {
@@ -721,9 +1042,13 @@ impl AsyncNullifierStore for PostgresNullifierStore {
     }
 
     async fn health_check(&self) -> Result<()> {
-        self.query_with_timeout("SELECT 1", &[], Duration::from_secs(2).min(self.query_timeout))
-            .await
-            .context("Postgres readiness check failed")?;
+        self.readonly_query_with_timeout(
+            "SELECT 1",
+            &[],
+            Duration::from_secs(2).min(self.query_timeout),
+        )
+        .await
+        .context("Postgres readiness check failed")?;
         Ok(())
     }
 }
@@ -1634,7 +1959,7 @@ mod tests {
             assert!(!observed.iter().any(|s| s.to_ascii_uppercase().starts_with("COMMIT")));
         }
 
-        // 4. [R14-M6] Outer timeout in `query_with_timeout` (`contains` / `health_check`) MUST
+        // 4. [R14-M6] Outer timeout in `readonly_query_with_timeout` (`contains` / `health_check`) MUST
         //    discard the stalled connection from the pool instead of recycling it!
         {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1748,7 +2073,7 @@ mod tests {
             assert_eq!(
                 store.pool.status().size,
                 0,
-                "outer timeout in query_with_timeout MUST discard connection via Object::take"
+                "outer timeout in readonly_query_with_timeout MUST discard connection via Object::take"
             );
             // Subsequent read opens a fresh connection and succeeds cleanly.
             assert!(!store.contains("task-m6", &digest).await?);
@@ -2140,6 +2465,1020 @@ mod tests {
             assert_eq!(store.pool.status().size, 1);
             drop(store);
             assert!(server.await.unwrap());
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_pool_liveness_config_sets_verified_recycle_timeouts_and_keepalives() -> Result<()> {
+        // 1. Manager MUST use `RecyclingMethod::Verified` (never `Fast`, which misses half-open sockets).
+        assert_eq!(
+            PostgresNullifierConfig::manager_config().recycling_method,
+            RecyclingMethod::Verified
+        );
+
+        // 2. Default URL gets aggressive TCP keepalives + bounded connect & TCP user timeouts.
+        let cfg = config("postgres://fixture@127.0.0.1:5432/fixture?sslmode=require");
+        let pg_cfg = cfg.build_pg_config()?;
+        assert!(pg_cfg.get_keepalives());
+        assert_eq!(pg_cfg.get_keepalives_idle(), PG_KEEPALIVES_IDLE);
+        assert_eq!(pg_cfg.get_keepalives_interval(), Some(PG_KEEPALIVES_INTERVAL));
+        assert_eq!(pg_cfg.get_keepalives_retries(), Some(PG_KEEPALIVES_RETRIES));
+        assert_eq!(pg_cfg.get_connect_timeout(), Some(&Duration::from_secs(5)));
+        assert_eq!(pg_cfg.get_tcp_user_timeout(), Some(&Duration::from_secs(5)));
+
+        // 3. Pool config uses LIFO queue mode and derives wait/create/recycle timeouts from `query_timeout`.
+        let pool_cfg = cfg.build_pool_config();
+        assert!(matches!(pool_cfg.queue_mode, QueueMode::Lifo));
+        assert_eq!(pool_cfg.timeouts.wait, Some(Duration::from_secs(5)));
+        assert_eq!(pool_cfg.timeouts.create, Some(Duration::from_secs(5)));
+        assert_eq!(pool_cfg.timeouts.recycle, Some(MAX_PG_RECYCLE_TIMEOUT));
+
+        let pool = cfg.pool()?;
+        assert_eq!(pool.timeouts().wait, Some(Duration::from_secs(5)));
+        assert_eq!(pool.timeouts().create, Some(Duration::from_secs(5)));
+        assert_eq!(pool.timeouts().recycle, Some(MAX_PG_RECYCLE_TIMEOUT));
+
+        // 4. `recycle_timeout` scales cleanly (`budget / 8`) and clamps between 1ms and MAX_PG_RECYCLE_TIMEOUT (500ms).
+        assert_eq!(recycle_timeout(Duration::from_millis(120)), Duration::from_millis(15));
+        assert_eq!(recycle_timeout(Duration::from_millis(800)), Duration::from_millis(100));
+        assert_eq!(recycle_timeout(Duration::from_secs(2)), Duration::from_millis(250));
+        assert_eq!(recycle_timeout(Duration::from_secs(5)), MAX_PG_RECYCLE_TIMEOUT);
+        assert_eq!(recycle_timeout(Duration::from_secs(12)), MAX_PG_RECYCLE_TIMEOUT);
+        assert_eq!(recycle_timeout(Duration::from_micros(500)), Duration::from_micros(500));
+
+        // 5. Larger `query_timeout` propagates to pool timeouts while capping recycle at 500ms.
+        let mut long_cfg = config("postgres://fixture@127.0.0.1:5432/fixture?sslmode=require");
+        long_cfg.query_timeout = Duration::from_secs(12);
+        let long_pool = long_cfg.pool()?;
+        assert_eq!(long_pool.timeouts().wait, Some(Duration::from_secs(12)));
+        assert_eq!(long_pool.timeouts().create, Some(Duration::from_secs(12)));
+        assert_eq!(long_pool.timeouts().recycle, Some(MAX_PG_RECYCLE_TIMEOUT));
+
+        // 6. URL keepalive/timeout overrides: disable/loose values are clamped to our liveness floor,
+        //    while tighter explicit operator values are preserved.
+        let loose_cfg = config(
+            "postgres://fixture@127.0.0.1:5432/fixture?sslmode=require&keepalives=0&keepalives_idle=3600&keepalives_interval=60&keepalives_retries=9&connect_timeout=30&tcp_user_timeout=60000",
+        );
+        let loose_pg = loose_cfg.build_pg_config()?;
+        assert!(loose_pg.get_keepalives());
+        assert_eq!(loose_pg.get_keepalives_idle(), PG_KEEPALIVES_IDLE);
+        assert_eq!(loose_pg.get_keepalives_interval(), Some(PG_KEEPALIVES_INTERVAL));
+        assert_eq!(loose_pg.get_keepalives_retries(), Some(PG_KEEPALIVES_RETRIES));
+        assert_eq!(loose_pg.get_connect_timeout(), Some(&Duration::from_secs(5)));
+        assert_eq!(loose_pg.get_tcp_user_timeout(), Some(&Duration::from_secs(5)));
+
+        let tight_cfg = config(
+            "postgres://fixture@127.0.0.1:5432/fixture?sslmode=require&keepalives_idle=15&keepalives_interval=5&keepalives_retries=2&connect_timeout=2&tcp_user_timeout=3000",
+        );
+        let tight_pg = tight_cfg.build_pg_config()?;
+        assert!(tight_pg.get_keepalives());
+        assert_eq!(tight_pg.get_keepalives_idle(), Duration::from_secs(15));
+        assert_eq!(tight_pg.get_keepalives_interval(), Some(Duration::from_secs(5)));
+        assert_eq!(tight_pg.get_keepalives_retries(), Some(2));
+        assert_eq!(tight_pg.get_connect_timeout(), Some(&Duration::from_secs(2)));
+        assert_eq!(tight_pg.get_tcp_user_timeout(), Some(&Duration::from_secs(3)));
+
+        let zero_retries_cfg = config(
+            "postgres://fixture@127.0.0.1:5432/fixture?sslmode=require&keepalives_retries=0",
+        );
+        assert_eq!(zero_retries_cfg.build_pg_config()?.get_keepalives_retries(), Some(1));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_stale_socket_recovery_and_strict_pre_write_retry_invariants() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn write_pg_msg(
+            socket: &mut tokio::net::TcpStream,
+            tag: u8,
+            body: &[u8],
+        ) -> Result<()> {
+            let len = i32::try_from(body.len() + 4)?;
+            let mut buf = Vec::with_capacity(5 + body.len());
+            buf.push(tag);
+            buf.extend_from_slice(&len.to_be_bytes());
+            buf.extend_from_slice(body);
+            socket.write_all(&buf).await?;
+            Ok(())
+        }
+
+        async fn write_pg_error(
+            socket: &mut tokio::net::TcpStream,
+            severity: &str,
+            code: &str,
+            message: &str,
+            ready_status: Option<u8>,
+        ) -> Result<()> {
+            let mut body = Vec::new();
+            body.push(b'S');
+            body.extend_from_slice(severity.as_bytes());
+            body.push(0);
+            body.push(b'C');
+            body.extend_from_slice(code.as_bytes());
+            body.push(0);
+            body.push(b'M');
+            body.extend_from_slice(message.as_bytes());
+            body.push(0);
+            body.push(0);
+            write_pg_msg(socket, b'E', &body).await?;
+            if let Some(status) = ready_status {
+                write_pg_msg(socket, b'Z', &[status]).await?;
+            }
+            Ok(())
+        }
+
+        async fn pg_handshake(sock: &mut tokio::net::TcpStream) -> Result<()> {
+            let mut len_buf = [0u8; 4];
+            sock.read_exact(&mut len_buf).await?;
+            let startup_len = u32::from_be_bytes(len_buf) as usize;
+            let mut startup_body = vec![0u8; startup_len - 4];
+            sock.read_exact(&mut startup_body).await?;
+            write_pg_msg(sock, b'R', &0i32.to_be_bytes()).await?;
+            write_pg_msg(sock, b'Z', b"I").await?;
+            Ok(())
+        }
+
+        async fn send_text_cols(sock: &mut tokio::net::TcpStream, vals: &[&[u8]]) -> Result<()> {
+            write_pg_msg(sock, b'1', &[]).await?;
+            write_pg_msg(sock, b'2', &[]).await?;
+            let mut rd = Vec::new();
+            rd.extend_from_slice(&(vals.len() as i16).to_be_bytes());
+            for idx in 0..vals.len() {
+                rd.extend_from_slice(format!("c{idx}\0").as_bytes());
+                rd.extend_from_slice(&0i32.to_be_bytes());
+                rd.extend_from_slice(&0i16.to_be_bytes());
+                rd.extend_from_slice(&25i32.to_be_bytes());
+                rd.extend_from_slice(&(-1i16).to_be_bytes());
+                rd.extend_from_slice(&(-1i32).to_be_bytes());
+                rd.extend_from_slice(&0i16.to_be_bytes());
+            }
+            write_pg_msg(sock, b'T', &rd).await?;
+            let mut dr = Vec::new();
+            dr.extend_from_slice(&(vals.len() as i16).to_be_bytes());
+            for v in vals {
+                dr.extend_from_slice(&(v.len() as i32).to_be_bytes());
+                dr.extend_from_slice(v);
+            }
+            write_pg_msg(sock, b'D', &dr).await?;
+            write_pg_msg(sock, b'C', b"SELECT 1\0").await?;
+            write_pg_msg(sock, b'Z', b"T").await?;
+            Ok(())
+        }
+
+        async fn send_int4_row(sock: &mut tokio::net::TcpStream, val: i32) -> Result<()> {
+            write_pg_msg(sock, b'1', &[]).await?;
+            write_pg_msg(sock, b'2', &[]).await?;
+            let mut rd = Vec::new();
+            rd.extend_from_slice(&1i16.to_be_bytes());
+            rd.extend_from_slice(b"v\0");
+            rd.extend_from_slice(&0i32.to_be_bytes());
+            rd.extend_from_slice(&0i16.to_be_bytes());
+            rd.extend_from_slice(&23i32.to_be_bytes()); // INT4 oid
+            rd.extend_from_slice(&4i16.to_be_bytes());
+            rd.extend_from_slice(&(-1i32).to_be_bytes());
+            rd.extend_from_slice(&1i16.to_be_bytes()); // binary format
+            write_pg_msg(sock, b'T', &rd).await?;
+            let mut dr = Vec::new();
+            dr.extend_from_slice(&1i16.to_be_bytes());
+            dr.extend_from_slice(&4i32.to_be_bytes());
+            dr.extend_from_slice(&val.to_be_bytes());
+            write_pg_msg(sock, b'D', &dr).await?;
+            write_pg_msg(sock, b'C', b"SELECT 1\0").await?;
+            write_pg_msg(sock, b'Z', b"T").await?;
+            Ok(())
+        }
+
+        #[derive(Clone, Copy)]
+        enum ConnScript {
+            Healthy,
+            HangOnEmptyRecycleQuery,
+            DropOnSecondBegin,
+            HangOnSecondBegin,
+            AdminShutdownOnSecondBegin,
+            DropOnSecondSelect,
+            QuotaExceededOnWrite,
+            DropOnWriteQuery,
+            DropOnFirstBegin,
+        }
+
+        async fn serve_conn(
+            mut sock: tokio::net::TcpStream,
+            script: ConnScript,
+            saw_empty_recycle: Arc<AtomicUsize>,
+            saw_write_queries: Arc<AtomicUsize>,
+        ) {
+            if pg_handshake(&mut sock).await.is_err() {
+                return;
+            }
+            let mut begin_count = 0usize;
+            let mut select_count = 0usize;
+            let mut in_tx = false;
+            let mut pending_query: Option<String> = None;
+            loop {
+                let mut hdr = [0u8; 5];
+                if sock.read_exact(&mut hdr).await.is_err() {
+                    break;
+                }
+                let tag = hdr[0];
+                let body_len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+                let mut body = vec![0u8; body_len];
+                if sock.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                match tag {
+                    b'Q' => {
+                        let sql = String::from_utf8_lossy(
+                            body.strip_suffix(&[0]).unwrap_or(&body),
+                        )
+                        .to_string();
+                        if sql.is_empty() {
+                            saw_empty_recycle.fetch_add(1, Ordering::SeqCst);
+                            if matches!(script, ConnScript::HangOnEmptyRecycleQuery) {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                break;
+                            }
+                            let _ = write_pg_msg(&mut sock, b'I', &[]).await;
+                            let _ = write_pg_msg(&mut sock, b'Z', b"I").await;
+                            continue;
+                        }
+                        let upper = sql.to_ascii_uppercase();
+                        if upper.starts_with("BEGIN") || upper.starts_with("START TRANSACTION") {
+                            begin_count += 1;
+                            if matches!(script, ConnScript::DropOnFirstBegin) && begin_count == 1 {
+                                drop(sock);
+                                break;
+                            }
+                            if begin_count == 2 {
+                                match script {
+                                    ConnScript::DropOnSecondBegin => {
+                                        drop(sock);
+                                        break;
+                                    }
+                                    ConnScript::HangOnSecondBegin => {
+                                        tokio::time::sleep(Duration::from_secs(5)).await;
+                                        break;
+                                    }
+                                    ConnScript::AdminShutdownOnSecondBegin => {
+                                        let _ = write_pg_error(
+                                            &mut sock,
+                                            "FATAL",
+                                            "57P01",
+                                            "terminating connection due to administrator command",
+                                            None,
+                                        )
+                                        .await;
+                                        drop(sock);
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            in_tx = true;
+                            let _ = write_pg_msg(&mut sock, b'C', b"BEGIN\0").await;
+                            let _ = write_pg_msg(&mut sock, b'Z', b"T").await;
+                        } else if upper.starts_with("COMMIT") {
+                            in_tx = false;
+                            let _ = write_pg_msg(&mut sock, b'C', b"COMMIT\0").await;
+                            let _ = write_pg_msg(&mut sock, b'Z', b"I").await;
+                        } else if upper.starts_with("ROLLBACK") {
+                            in_tx = false;
+                            let _ = write_pg_msg(&mut sock, b'C', b"ROLLBACK\0").await;
+                            let _ = write_pg_msg(&mut sock, b'Z', b"I").await;
+                        } else {
+                            let _ = write_pg_msg(&mut sock, b'C', b"SET\0").await;
+                            let _ = write_pg_msg(&mut sock, b'Z', if in_tx { b"T" } else { b"I" })
+                                .await;
+                        }
+                    }
+                    b'P' => {
+                        if let Some(first_nul) = body.iter().position(|&b| b == 0)
+                            && let Some(q_end) =
+                                body[first_nul + 1..].iter().position(|&b| b == 0)
+                        {
+                            pending_query = Some(
+                                String::from_utf8_lossy(
+                                    &body[first_nul + 1..first_nul + 1 + q_end],
+                                )
+                                .to_string(),
+                            );
+                        }
+                    }
+                    b'S' => {
+                        if let Some(q) = pending_query.take() {
+                            if q == ENSURE_DURABLE_SYNCHRONOUS_COMMIT_SQL {
+                                let _ = send_text_cols(&mut sock, &[b"local", b"on"]).await;
+                            } else if q == CHECK_AND_RECORD_SQL {
+                                saw_write_queries.fetch_add(1, Ordering::SeqCst);
+                                match script {
+                                    ConnScript::QuotaExceededOnWrite => {
+                                        let _ = write_pg_error(
+                                            &mut sock,
+                                            "ERROR",
+                                            "P0001",
+                                            "NOLDOR_QUOTA_EXCEEDED",
+                                            Some(b'E'),
+                                        )
+                                        .await;
+                                    }
+                                    ConnScript::DropOnWriteQuery => {
+                                        drop(sock);
+                                        break;
+                                    }
+                                    _ => {
+                                        let _ = send_text_cols(&mut sock, &[b"inserted"]).await;
+                                    }
+                                }
+                            } else {
+                                select_count += 1;
+                                if matches!(script, ConnScript::DropOnSecondSelect)
+                                    && select_count == 2
+                                {
+                                    drop(sock);
+                                    break;
+                                }
+                                let _ = send_int4_row(&mut sock, 1).await;
+                            }
+                        }
+                    }
+                    b'X' => break,
+                    _ => {}
+                }
+            }
+        }
+
+        fn make_store(
+            addr: std::net::SocketAddr,
+            max_conns: usize,
+            query_timeout: Duration,
+            digest: &str,
+        ) -> Result<PostgresNullifierStore> {
+            let mut cfg = config(&format!("postgres://fixture@{addr}/fixture?sslmode=disable"));
+            cfg.allow_insecure_tls = true;
+            cfg.max_conns = max_conns;
+            cfg.query_timeout = query_timeout;
+            let binding = cluster("ep-stale", digest);
+            let (domain, _) = domain_and_epoch(&binding)?;
+            Ok(PostgresNullifierStore {
+                pool: cfg.pool()?,
+                binding,
+                domain,
+                max_account_tasks: 2,
+                query_timeout,
+            })
+        }
+
+        let digest = "aa".repeat(48);
+
+        // A. Single half-open zombie socket: `RecyclingMethod::Verified` probes `Q ""`, times out
+        //    at `recycle_timeout` (100ms), discards the zombie BEFORE `BEGIN`, dials a fresh
+        //    connection, and succeeds on the very first `check_and_record` call!
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let store = make_store(addr, 2, Duration::from_millis(800), &digest)?;
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let empty_probes = Arc::new(AtomicUsize::new(0));
+            let write_queries = Arc::new(AtomicUsize::new(0));
+            let (acc_s, ep_s, wq_s) = (
+                Arc::clone(&accepted),
+                Arc::clone(&empty_probes),
+                Arc::clone(&write_queries),
+            );
+            let server = tokio::spawn(async move {
+                let mut tasks = Vec::new();
+                for script in [ConnScript::HangOnEmptyRecycleQuery, ConnScript::Healthy] {
+                    let (sock, _) = listener.accept().await.unwrap();
+                    acc_s.fetch_add(1, Ordering::SeqCst);
+                    tasks.push(tokio::spawn(serve_conn(
+                        sock,
+                        script,
+                        Arc::clone(&ep_s),
+                        Arc::clone(&wq_s),
+                    )));
+                }
+                tasks
+            });
+
+            // Warm Conn 1 cleanly, returning it idle to the pool.
+            assert!(store.contains("warm-a", &digest).await?);
+            assert_eq!(store.pool.status().size, 1);
+
+            // Conn 1 now blackholes the `Q ""` recycle probe; `check_and_record` MUST recover!
+            assert!(store.check_and_record("task-a", &digest, None).await?);
+            assert_eq!(accepted.load(Ordering::SeqCst), 2);
+            assert_eq!(empty_probes.load(Ordering::SeqCst), 1);
+            assert_eq!(write_queries.load(Ordering::SeqCst), 1);
+            assert_eq!(store.pool.status().size, 1);
+            drop(store);
+            for t in server.await.unwrap() {
+                t.abort();
+            }
+        }
+
+        // B. Multi-zombie pool storm (4 simultaneously blackholed sockets): reproduces the
+        //    production failure where every pooled connection died together across NAT / Neon
+        //    suspend. Tight `recycle_timeout` lets `deadpool`'s verified recycle loop discard
+        //    all 4 blackholed sockets and dial fresh Connection #5 on Call #1 without blanket
+        //    pool eviction!
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let store = make_store(addr, 4, Duration::from_millis(800), &digest)?;
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let empty_probes = Arc::new(AtomicUsize::new(0));
+            let write_queries = Arc::new(AtomicUsize::new(0));
+            let (acc_s, ep_s, wq_s) = (
+                Arc::clone(&accepted),
+                Arc::clone(&empty_probes),
+                Arc::clone(&write_queries),
+            );
+            let server = tokio::spawn(async move {
+                let mut tasks = Vec::new();
+                // 4 initial sockets that will all become silent zombies once idle, plus fresh #5.
+                for script in [
+                    ConnScript::HangOnEmptyRecycleQuery,
+                    ConnScript::HangOnEmptyRecycleQuery,
+                    ConnScript::HangOnEmptyRecycleQuery,
+                    ConnScript::HangOnEmptyRecycleQuery,
+                    ConnScript::Healthy,
+                ] {
+                    let (sock, _) = listener.accept().await.unwrap();
+                    acc_s.fetch_add(1, Ordering::SeqCst);
+                    tasks.push(tokio::spawn(serve_conn(
+                        sock,
+                        script,
+                        Arc::clone(&ep_s),
+                        Arc::clone(&wq_s),
+                    )));
+                }
+                tasks
+            });
+
+            // Open 4 simultaneous connections into the pool by holding 4 checked-out objects
+            // briefly, then returning them all idle so all 4 sit in `slots.vec`.
+            let c1 = store.pool.get().await?;
+            let c2 = store.pool.get().await?;
+            let c3 = store.pool.get().await?;
+            let c4 = store.pool.get().await?;
+            drop((c1, c2, c3, c4));
+            assert_eq!(store.pool.status().size, 4);
+            assert_eq!(store.pool.status().available, 4);
+
+            // All 4 idle sockets now hang forever on `Q ""`. One `check_and_record` call MUST
+            // probe-discard all 4 zombies inside `deadpool`'s recycle loop and succeed on fresh
+            // Connection #5 within `query_timeout`!
+            assert!(store.check_and_record("task-storm", &digest, None).await?);
+            assert_eq!(accepted.load(Ordering::SeqCst), 5);
+            assert_eq!(empty_probes.load(Ordering::SeqCst), 4);
+            assert_eq!(write_queries.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                store.pool.status().size,
+                1,
+                "all 4 zombie sockets must be discarded, leaving only fresh healthy connection #5"
+            );
+            drop(store);
+            for t in server.await.unwrap() {
+                t.abort();
+            }
+        }
+
+        // C. Pre-write `BEGIN` failures on a recycled connection (EOF drop, silent hang, and
+        //    Postgres `57P01` admin shutdown) MUST discard the broken socket and retry ONCE!
+        for script in [
+            ConnScript::DropOnSecondBegin,
+            ConnScript::HangOnSecondBegin,
+            ConnScript::AdminShutdownOnSecondBegin,
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let store = make_store(addr, 2, Duration::from_millis(800), &digest)?;
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let empty_probes = Arc::new(AtomicUsize::new(0));
+            let write_queries = Arc::new(AtomicUsize::new(0));
+            let (acc_s, ep_s, wq_s) = (
+                Arc::clone(&accepted),
+                Arc::clone(&empty_probes),
+                Arc::clone(&write_queries),
+            );
+            let server = tokio::spawn(async move {
+                let mut tasks = Vec::new();
+                for s in [script, ConnScript::Healthy] {
+                    let (sock, _) = listener.accept().await.unwrap();
+                    acc_s.fetch_add(1, Ordering::SeqCst);
+                    tasks.push(tokio::spawn(serve_conn(
+                        sock,
+                        s,
+                        Arc::clone(&ep_s),
+                        Arc::clone(&wq_s),
+                    )));
+                }
+                tasks
+            });
+
+            // Warm Conn 1 cleanly so the next call gets a recycled connection.
+            assert!(store.contains("warm-c", &digest).await?);
+            assert_eq!(store.pool.status().size, 1);
+
+            // Conn 1 passes `Q ""` then fails on `BEGIN`; MUST retry once on fresh Conn 2.
+            assert!(store.check_and_record("task-c", &digest, None).await?);
+            assert_eq!(accepted.load(Ordering::SeqCst), 2);
+            assert_eq!(write_queries.load(Ordering::SeqCst), 1);
+            assert_eq!(store.pool.status().size, 1);
+            drop(store);
+            for t in server.await.unwrap() {
+                t.abort();
+            }
+        }
+
+        // D. Read-only `health_check` and `contains` recover cleanly when a recycled socket drops
+        //    mid-read-only query.
+        for use_health_check in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let store = make_store(addr, 2, Duration::from_secs(2), &digest)?;
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let empty_probes = Arc::new(AtomicUsize::new(0));
+            let write_queries = Arc::new(AtomicUsize::new(0));
+            let (acc_s, ep_s, wq_s) = (
+                Arc::clone(&accepted),
+                Arc::clone(&empty_probes),
+                Arc::clone(&write_queries),
+            );
+            let server = tokio::spawn(async move {
+                let mut tasks = Vec::new();
+                for s in [ConnScript::DropOnSecondSelect, ConnScript::Healthy] {
+                    let (sock, _) = listener.accept().await.unwrap();
+                    acc_s.fetch_add(1, Ordering::SeqCst);
+                    tasks.push(tokio::spawn(serve_conn(
+                        sock,
+                        s,
+                        Arc::clone(&ep_s),
+                        Arc::clone(&wq_s),
+                    )));
+                }
+                tasks
+            });
+
+            store.health_check().await?;
+            if use_health_check {
+                store.health_check().await?;
+            } else {
+                assert!(store.contains("task-d", &digest).await?);
+            }
+            assert_eq!(accepted.load(Ordering::SeqCst), 2);
+            assert_eq!(store.pool.status().size, 1);
+            drop(store);
+            for t in server.await.unwrap() {
+                t.abort();
+            }
+        }
+
+        // E1. SECURITY INVARIANT: Quota error (`P0001 / NOLDOR_QUOTA_EXCEEDED`) MUST NEVER retry!
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let store = make_store(addr, 2, Duration::from_secs(2), &digest)?;
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let empty_probes = Arc::new(AtomicUsize::new(0));
+            let write_queries = Arc::new(AtomicUsize::new(0));
+            let (acc_s, ep_s, wq_s) = (
+                Arc::clone(&accepted),
+                Arc::clone(&empty_probes),
+                Arc::clone(&write_queries),
+            );
+            let server = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                acc_s.fetch_add(1, Ordering::SeqCst);
+                serve_conn(sock, ConnScript::QuotaExceededOnWrite, ep_s, wq_s).await;
+            });
+
+            let err = store
+                .check_and_record("task-quota", &digest, Some(&digest))
+                .await
+                .expect_err("quota exceeded must fail closed");
+            assert!(
+                format!("{err:#}").contains("per-account task capacity reached"),
+                "unexpected quota error: {err:#}"
+            );
+            assert_eq!(accepted.load(Ordering::SeqCst), 1, "quota error must never retry");
+            assert_eq!(write_queries.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                store.pool.status().size,
+                1,
+                "cleanly rolled-back quota connection returns to pool"
+            );
+            drop(store);
+            server.await.unwrap();
+        }
+
+        // E2. SECURITY INVARIANT: Transport drop AFTER `CHECK_AND_RECORD_SQL` is sent MUST NEVER
+        //     retry (fail closed and discard connection)!
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let store = make_store(addr, 2, Duration::from_secs(2), &digest)?;
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let empty_probes = Arc::new(AtomicUsize::new(0));
+            let write_queries = Arc::new(AtomicUsize::new(0));
+            let (acc_s, ep_s, wq_s) = (
+                Arc::clone(&accepted),
+                Arc::clone(&empty_probes),
+                Arc::clone(&write_queries),
+            );
+            let server = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                acc_s.fetch_add(1, Ordering::SeqCst);
+                serve_conn(sock, ConnScript::DropOnWriteQuery, ep_s, wq_s).await;
+            });
+
+            assert!(
+                store
+                    .check_and_record("task-post-write-drop", &digest, None)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                1,
+                "post-write transport drop must NEVER retry"
+            );
+            assert_eq!(write_queries.load(Ordering::SeqCst), 1);
+            assert_eq!(store.pool.status().size, 0);
+            drop(store);
+            server.await.unwrap();
+        }
+
+        // E3. Bounded retry invariant: when BOTH initial attempt and retry fail on `BEGIN`, fail
+        //     closed after at most 2 connections (no infinite retry loop).
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let store = make_store(addr, 2, Duration::from_secs(2), &digest)?;
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let empty_probes = Arc::new(AtomicUsize::new(0));
+            let write_queries = Arc::new(AtomicUsize::new(0));
+            let (acc_s, ep_s, wq_s) = (
+                Arc::clone(&accepted),
+                Arc::clone(&empty_probes),
+                Arc::clone(&write_queries),
+            );
+            let server = tokio::spawn(async move {
+                let mut tasks = Vec::new();
+                for _ in 0..2 {
+                    let (sock, _) = listener.accept().await.unwrap();
+                    acc_s.fetch_add(1, Ordering::SeqCst);
+                    tasks.push(tokio::spawn(serve_conn(
+                        sock,
+                        ConnScript::DropOnFirstBegin,
+                        Arc::clone(&ep_s),
+                        Arc::clone(&wq_s),
+                    )));
+                }
+                tasks
+            });
+
+            assert!(
+                store
+                    .check_and_record("task-double-fail", &digest, None)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                2,
+                "pre-write retry must be strictly bounded to 1 retry (2 total connections)"
+            );
+            assert_eq!(write_queries.load(Ordering::SeqCst), 0);
+            assert_eq!(store.pool.status().size, 0);
+            drop(store);
+            for t in server.await.unwrap() {
+                t.abort();
+            }
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_transient_failures_do_not_evict_healthy_idle_connections() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            sync::Notify,
+        };
+
+        async fn write_pg_msg(
+            socket: &mut tokio::net::TcpStream,
+            tag: u8,
+            body: &[u8],
+        ) -> Result<()> {
+            let len = i32::try_from(body.len() + 4)?;
+            let mut buf = Vec::with_capacity(5 + body.len());
+            buf.push(tag);
+            buf.extend_from_slice(&len.to_be_bytes());
+            buf.extend_from_slice(body);
+            socket.write_all(&buf).await?;
+            Ok(())
+        }
+
+        async fn pg_handshake(sock: &mut tokio::net::TcpStream) -> Result<()> {
+            let mut len_buf = [0u8; 4];
+            sock.read_exact(&mut len_buf).await?;
+            let startup_len = u32::from_be_bytes(len_buf) as usize;
+            let mut startup_body = vec![0u8; startup_len - 4];
+            sock.read_exact(&mut startup_body).await?;
+            write_pg_msg(sock, b'R', &0i32.to_be_bytes()).await?;
+            write_pg_msg(sock, b'Z', b"I").await?;
+            Ok(())
+        }
+
+        async fn send_text_cols(sock: &mut tokio::net::TcpStream, vals: &[&[u8]]) -> Result<()> {
+            write_pg_msg(sock, b'1', &[]).await?;
+            write_pg_msg(sock, b'2', &[]).await?;
+            let mut rd = Vec::new();
+            rd.extend_from_slice(&(vals.len() as i16).to_be_bytes());
+            for idx in 0..vals.len() {
+                rd.extend_from_slice(format!("c{idx}\0").as_bytes());
+                rd.extend_from_slice(&0i32.to_be_bytes());
+                rd.extend_from_slice(&0i16.to_be_bytes());
+                rd.extend_from_slice(&25i32.to_be_bytes());
+                rd.extend_from_slice(&(-1i16).to_be_bytes());
+                rd.extend_from_slice(&(-1i32).to_be_bytes());
+                rd.extend_from_slice(&0i16.to_be_bytes());
+            }
+            write_pg_msg(sock, b'T', &rd).await?;
+            let mut dr = Vec::new();
+            dr.extend_from_slice(&(vals.len() as i16).to_be_bytes());
+            for v in vals {
+                dr.extend_from_slice(&(v.len() as i32).to_be_bytes());
+                dr.extend_from_slice(v);
+            }
+            write_pg_msg(sock, b'D', &dr).await?;
+            write_pg_msg(sock, b'C', b"SELECT 1\0").await?;
+            write_pg_msg(sock, b'Z', b"T").await?;
+            Ok(())
+        }
+
+        #[derive(Clone)]
+        enum Mode {
+            Healthy,
+            HangOnFirstBegin,
+            HangOnStartup(Arc<Notify>),
+        }
+
+        async fn serve(
+            mut sock: tokio::net::TcpStream,
+            mode: Mode,
+            empty_probes: Arc<AtomicUsize>,
+        ) {
+            if let Mode::HangOnStartup(notify) = mode {
+                notify.notify_one();
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                return;
+            }
+            if pg_handshake(&mut sock).await.is_err() {
+                return;
+            }
+            let mut in_tx = false;
+            let mut pending: Option<String> = None;
+            loop {
+                let mut hdr = [0u8; 5];
+                if sock.read_exact(&mut hdr).await.is_err() {
+                    break;
+                }
+                let tag = hdr[0];
+                let body_len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+                let mut body = vec![0u8; body_len];
+                if sock.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                match tag {
+                    b'Q' => {
+                        let sql = String::from_utf8_lossy(
+                            body.strip_suffix(&[0]).unwrap_or(&body),
+                        )
+                        .to_string();
+                        if sql.is_empty() {
+                            empty_probes.fetch_add(1, Ordering::SeqCst);
+                            let _ = write_pg_msg(&mut sock, b'I', &[]).await;
+                            let _ = write_pg_msg(&mut sock, b'Z', b"I").await;
+                            continue;
+                        }
+                        let upper = sql.to_ascii_uppercase();
+                        if upper.starts_with("BEGIN") || upper.starts_with("START TRANSACTION") {
+                            if matches!(mode, Mode::HangOnFirstBegin) {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                break;
+                            }
+                            in_tx = true;
+                            let _ = write_pg_msg(&mut sock, b'C', b"BEGIN\0").await;
+                            let _ = write_pg_msg(&mut sock, b'Z', b"T").await;
+                        } else if upper.starts_with("COMMIT") {
+                            in_tx = false;
+                            let _ = write_pg_msg(&mut sock, b'C', b"COMMIT\0").await;
+                            let _ = write_pg_msg(&mut sock, b'Z', b"I").await;
+                        } else if upper.starts_with("ROLLBACK") {
+                            in_tx = false;
+                            let _ = write_pg_msg(&mut sock, b'C', b"ROLLBACK\0").await;
+                            let _ = write_pg_msg(&mut sock, b'Z', b"I").await;
+                        } else {
+                            let _ = write_pg_msg(&mut sock, b'C', b"SET\0").await;
+                            let _ = write_pg_msg(&mut sock, b'Z', if in_tx { b"T" } else { b"I" })
+                                .await;
+                        }
+                    }
+                    b'P' => {
+                        if let Some(first_nul) = body.iter().position(|&b| b == 0)
+                            && let Some(q_end) =
+                                body[first_nul + 1..].iter().position(|&b| b == 0)
+                        {
+                            pending = Some(
+                                String::from_utf8_lossy(
+                                    &body[first_nul + 1..first_nul + 1 + q_end],
+                                )
+                                .to_string(),
+                            );
+                        }
+                    }
+                    b'S' => {
+                        if let Some(q) = pending.take() {
+                            if q == ENSURE_DURABLE_SYNCHRONOUS_COMMIT_SQL {
+                                let _ = send_text_cols(&mut sock, &[b"local", b"on"]).await;
+                            } else {
+                                let _ = send_text_cols(&mut sock, &[b"inserted"]).await;
+                            }
+                        }
+                    }
+                    b'X' => break,
+                    _ => {}
+                }
+            }
+        }
+
+        fn make_store(
+            addr: std::net::SocketAddr,
+            max_conns: usize,
+            query_timeout: Duration,
+            digest: &str,
+        ) -> Result<PostgresNullifierStore> {
+            let mut cfg = config(&format!("postgres://fixture@{addr}/fixture?sslmode=disable"));
+            cfg.allow_insecure_tls = true;
+            cfg.max_conns = max_conns;
+            cfg.query_timeout = query_timeout;
+            let binding = cluster("ep-keep-idle", digest);
+            let (domain, _) = domain_and_epoch(&binding)?;
+            Ok(PostgresNullifierStore {
+                pool: cfg.pool()?,
+                binding,
+                domain,
+                max_account_tasks: 2,
+                query_timeout,
+            })
+        }
+
+        let digest = "bb".repeat(48);
+
+        // 1. Setup timeout on a single recycled connection discards ONLY that broken client and
+        //    keeps other healthy idle connections alive for immediate reuse (no reconnect burst).
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let store = make_store(addr, 2, Duration::from_millis(800), &digest)?;
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let empty_probes = Arc::new(AtomicUsize::new(0));
+            let (acc_s, ep_s) = (Arc::clone(&accepted), Arc::clone(&empty_probes));
+            let server = tokio::spawn(async move {
+                let mut tasks = tokio::task::JoinSet::new();
+                loop {
+                    let Ok((sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let idx = acc_s.fetch_add(1, Ordering::SeqCst);
+                    let mode = match idx {
+                        0 => Mode::Healthy,
+                        1 => Mode::HangOnFirstBegin,
+                        _ => Mode::Healthy,
+                    };
+                    tasks.spawn(serve(sock, mode, Arc::clone(&ep_s)));
+                }
+            });
+
+            // Open Conn 1 (healthy) and Conn 2 (hangs on BEGIN); drop Conn 1 then Conn 2 so LIFO
+            // hands out Conn 2 first while Conn 1 stays idle in the pool.
+            let c1 = store.pool.get().await?;
+            let c2 = store.pool.get().await?;
+            drop(c1);
+            drop(c2);
+            assert_eq!(store.pool.status().size, 2);
+            assert_eq!(store.pool.status().available, 2);
+
+            assert!(store.check_and_record("task-keep-idle-1", &digest, None).await?);
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                2,
+                "healthy idle Conn 1 must be reused on retry instead of evicted and re-dialed"
+            );
+            assert_eq!(
+                empty_probes.load(Ordering::SeqCst),
+                2,
+                "both Conn 2 (before BEGIN hang) and healthy idle Conn 1 must be verified"
+            );
+            assert_eq!(store.pool.status().size, 1);
+            assert_eq!(store.pool.status().available, 1);
+            drop(store);
+            server.abort();
+        }
+
+        // 2. A concurrent `create` checkout timeout under transient load MUST NOT evict
+        //    unrelated healthy idle connections returned by other requests.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let store = Arc::new(make_store(addr, 3, Duration::from_millis(250), &digest)?);
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let empty_probes = Arc::new(AtomicUsize::new(0));
+            let conn3_accepted = Arc::new(Notify::new());
+            let (acc_s, ep_s, notify_s) = (
+                Arc::clone(&accepted),
+                Arc::clone(&empty_probes),
+                Arc::clone(&conn3_accepted),
+            );
+            let server = tokio::spawn(async move {
+                let mut tasks = tokio::task::JoinSet::new();
+                loop {
+                    let Ok((sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let idx = acc_s.fetch_add(1, Ordering::SeqCst);
+                    let mode = match idx {
+                        0 | 1 => Mode::Healthy,
+                        2 => Mode::HangOnStartup(Arc::clone(&notify_s)),
+                        _ => Mode::Healthy,
+                    };
+                    tasks.spawn(serve(sock, mode, Arc::clone(&ep_s)));
+                }
+            });
+
+            // Hold healthy Conn 1 and Conn 2 checked out while a third request enters `try_create`
+            // for Conn 3.
+            let c1 = store.pool.get().await?;
+            let c2 = store.pool.get().await?;
+            let store_waiter = Arc::clone(&store);
+            let digest_waiter = digest.clone();
+            let slow_create = tokio::spawn(async move {
+                store_waiter
+                    .contains("task-slow-create", &digest_waiter)
+                    .await
+            });
+            conn3_accepted.notified().await;
+
+            // Return both healthy connections to the idle pool BEFORE the slow `create` times out.
+            drop((c1, c2));
+            assert_eq!(store.pool.status().size, 2);
+            assert_eq!(store.pool.status().available, 1);
+
+            let err = slow_create
+                .await
+                .unwrap()
+                .expect_err("stalled connection create must time out");
+            assert!(
+                format!("{err:#}").contains("timed out"),
+                "unexpected create timeout error: {err:#}"
+            );
+            assert_eq!(
+                store.pool.status().size,
+                2,
+                "slow create timeout MUST NOT evict healthy idle connections"
+            );
+            assert_eq!(store.pool.status().available, 2);
+
+            // Next write reuses a healthy idle connection with zero new TCP connections opened.
+            assert!(store.check_and_record("task-keep-idle-2", &digest, None).await?);
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                3,
+                "healthy idle connections must survive slow create timeout without reconnect"
+            );
+            assert_eq!(
+                empty_probes.load(Ordering::SeqCst),
+                1,
+                "an existing healthy idle connection must be recycled"
+            );
+            assert_eq!(store.pool.status().size, 2);
+            assert_eq!(store.pool.status().available, 2);
+            drop(store);
+            server.abort();
         }
 
         Ok(())

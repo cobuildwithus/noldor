@@ -14,7 +14,7 @@
 //! - `self-bench` : Built-in local end-to-end protocol benchmark.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque, btree_map::Entry},
     net::{IpAddr, SocketAddr},
     path::{Component, Path, PathBuf},
     pin::Pin,
@@ -2209,22 +2209,17 @@ fn is_body_integrity_header(name: &str) -> bool {
         || name.eq_ignore_ascii_case("content-md5")
 }
 
-/// Runs `PiiGuard` on the HTTP request body AND headers before `parse_and_split_http_request`,
-/// rewriting `Content-Length` / `Content-Encoding` / anonymized tracking headers and stripping
-/// stale body-integrity headers (`Content-Digest`, `Repr-Digest`, `Digest`, `Content-MD5`)
-/// cleanly inside `raw_head` whenever body bytes or encoding change (`[R15-SC-M6]`).
-fn sanitize_local_http_request(
-    raw_head: &mut Vec<u8>,
-    body: Vec<u8>,
-    pii_guard: &PiiGuard,
-) -> Result<(Vec<u8>, PiiAuditReport)> {
-    if pii_guard.mode() == PiiMode::Off {
-        return Ok((body, PiiAuditReport::default()));
-    }
+/// Minimum plaintext body size (16 KiB) before opportunistic single-stream RFC 1952 gzip
+/// compression is attempted on allowlisted upstream HTTP routes.
+const ATTESTED_REQUEST_GZIP_MIN_BYTES: usize = 16_384;
 
+/// Maximum TLS 1.3 Record 0 HTTP header block size (`src/http.rs::MAX_HEADER_BYTES`).
+const ATTESTED_REQUEST_MAX_HEAD_BYTES: usize = 16_384;
+
+fn parse_local_http_head(raw_head: &[u8]) -> Result<(String, ZeroizingHeaders)> {
     let head_slice = match raw_head.windows(4).position(|w| w == b"\r\n\r\n") {
         Some(pos) => &raw_head[..pos],
-        None => raw_head.strip_suffix(b"\r\n").unwrap_or(raw_head.as_slice()),
+        None => raw_head.strip_suffix(b"\r\n").unwrap_or(raw_head),
     };
 
     let mut lines = head_slice.split(|&b| b == b'\n');
@@ -2255,6 +2250,875 @@ fn sanitize_local_http_request(
             .to_string();
         headers.push((name, val));
     }
+
+    Ok((request_line, headers))
+}
+
+fn build_local_http_head_bytes(
+    request_line: &str,
+    headers: &ZeroizingHeaders,
+    capacity_hint: usize,
+) -> Vec<u8> {
+    let mut rebuilt = Vec::with_capacity(capacity_hint);
+    rebuilt.extend_from_slice(request_line.as_bytes());
+    rebuilt.extend_from_slice(b"\r\n");
+    for (name, val) in headers.iter() {
+        rebuilt.extend_from_slice(name.as_bytes());
+        rebuilt.extend_from_slice(b": ");
+        rebuilt.extend_from_slice(val.as_bytes());
+        rebuilt.extend_from_slice(b"\r\n");
+    }
+    rebuilt.extend_from_slice(b"\r\n");
+    rebuilt
+}
+
+/// Maximum concurrent background gzip compressions allowed for optional single-stream
+/// attested request compression (`[Astra-M5]`).
+const MAX_CONCURRENT_ATTESTED_REQUEST_GZIP: usize = 4;
+
+/// Maximum `tool_use_id -> orig_command` entries retained per local relay instance for restoring
+/// Claude Code's local `Bash` redundant-`cd` stripping (`"cd " + process.cwd() + " && "`).
+const MAX_ANTHROPIC_BASH_CD_ENTRIES: usize = 256;
+const MAX_ANTHROPIC_BASH_CD_ID_BYTES: usize = 256;
+const MAX_ANTHROPIC_BASH_CD_CMD_BYTES: usize = 64 * 1024;
+const MAX_ANTHROPIC_BASH_CD_SSE_PARTIAL_BYTES: usize = 256 * 1024;
+const MAX_ANTHROPIC_BASH_CD_SSE_PENDING_BLOCKS: usize = 256;
+const ATTESTED_REQUEST_MAX_BODY_BYTES: usize = 64 << 20;
+
+/// Strict match for Anthropic Messages API requests (`api.anthropic.com` `POST /v1/messages`).
+fn is_anthropic_messages_http_request(upstream_host: &str, request_line: &str) -> bool {
+    if !upstream_host.eq_ignore_ascii_case("api.anthropic.com") {
+        return false;
+    }
+    let mut parts = request_line.split(' ');
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if method != "POST" || !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return false;
+    }
+    let path = target.split_once('?').map_or(target, |(p, _)| p);
+    path == "/v1/messages"
+}
+
+/// Validates that `dir` is a single canonical unquoted absolute POSIX directory path matching
+/// Claude Code's built-in `Bash` redundant-`cd` prefix stripping (`"cd " + process.cwd() + " && "`),
+/// rejecting relative paths, trailing slashes, `.`/`..` traversal segments, whitespace, control
+/// characters, and shell metacharacters.
+fn is_valid_claude_cd_strip_dir(dir: &str) -> bool {
+    let Some(rest) = dir.strip_prefix('/') else {
+        return false;
+    };
+    if rest.is_empty() || dir.len() > 4_096 {
+        return false;
+    }
+    rest.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && dir.chars().all(|c| {
+            !c.is_control()
+                && !c.is_whitespace()
+                && !matches!(
+                    c,
+                    ';' | '&'
+                        | '|'
+                        | '$'
+                        | '`'
+                        | '('
+                        | ')'
+                        | '<'
+                        | '>'
+                        | '\''
+                        | '"'
+                        | '\\'
+                        | '*'
+                        | '?'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '~'
+                        | '#'
+                        | '!'
+                )
+        })
+}
+
+/// Strips a single leading `"cd <canonical_abs_dir> && "` prefix from a server-authored Anthropic
+/// `Bash` command, returning the non-empty remainder iff the prefix is strictly canonical.
+fn strip_claude_bash_cd_prefix(command: &str) -> Option<&str> {
+    let after_cd = command.strip_prefix("cd ")?;
+    let (dir, rest) = after_cd.split_once(" && ")?;
+    if !is_valid_claude_cd_strip_dir(dir) || rest.trim().is_empty() {
+        return None;
+    }
+    Some(rest)
+}
+
+/// Bounded per-relay FIFO cache mapping server-authored Anthropic `Bash` `tool_use.id` values to
+/// their exact original `cd <abs_dir> && <rest>` commands so the local relay restores Claude
+/// Code's local `updatedInput` stripping BEFORE Verifier attestation and upstream transmission.
+#[derive(Default)]
+struct AnthropicBashCdCache {
+    entries: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl AnthropicBashCdCache {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn record(&mut self, tool_use_id: &str, orig_command: &str) {
+        if tool_use_id.is_empty()
+            || tool_use_id.len() > MAX_ANTHROPIC_BASH_CD_ID_BYTES
+            || orig_command.len() > MAX_ANTHROPIC_BASH_CD_CMD_BYTES
+            || strip_claude_bash_cd_prefix(orig_command).is_none()
+        {
+            return;
+        }
+        if let Some(existing) = self.entries.get_mut(tool_use_id) {
+            *existing = orig_command.to_string();
+            return;
+        }
+        while self.entries.len() >= MAX_ANTHROPIC_BASH_CD_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        let id_owned = tool_use_id.to_string();
+        self.order.push_back(id_owned.clone());
+        self.entries.insert(id_owned, orig_command.to_string());
+    }
+
+    fn restore_if_stripped(&self, tool_use_id: &str, current_command: &str) -> Option<&str> {
+        let orig = self.entries.get(tool_use_id)?;
+        let expected_stripped = strip_claude_bash_cd_prefix(orig)?;
+        (current_command == expected_stripped).then_some(orig.as_str())
+    }
+}
+
+/// Inspects a decrypted/sanitized `200 OK` Anthropic `/v1/messages` response body (JSON or SSE)
+/// and records any `tool_use` block with `name == "Bash"` whose `input.command` starts with a
+/// canonical `"cd <abs_dir> && "` prefix.
+fn record_anthropic_bash_cd_commands_from_response_bytes(
+    cache: &StdMutex<AnthropicBashCdCache>,
+    resp_bytes: &[u8],
+) {
+    if resp_bytes.is_empty() {
+        return;
+    }
+    let body_no_bom = resp_bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(resp_bytes);
+    let mut found: Vec<(String, String)> = Vec::new();
+
+    if let Ok(text) = std::str::from_utf8(body_no_bom) {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('{') {
+            if let Ok(val) = noldor::policy::parse_json_value_no_duplicate_keys(trimmed.as_bytes())
+                && let Some(blocks) = val.get("content").and_then(|c| c.as_array())
+            {
+                for block in blocks {
+                    if block.get("type").and_then(|v| v.as_str()) == Some("tool_use")
+                        && block.get("name").and_then(|v| v.as_str()) == Some("Bash")
+                        && let Some(id) = block.get("id").and_then(|v| v.as_str())
+                        && let Some(cmd) = block
+                            .get("input")
+                            .and_then(|i| i.get("command"))
+                            .and_then(|v| v.as_str())
+                        && strip_claude_bash_cd_prefix(cmd).is_some()
+                    {
+                        found.push((id.to_string(), cmd.to_string()));
+                    }
+                }
+            }
+            if !found.is_empty()
+                && let Ok(mut guard) = cache.lock()
+            {
+                for (id, cmd) in found {
+                    guard.record(&id, &cmd);
+                }
+            }
+            return;
+        }
+    }
+
+    struct PendingBashToolUse {
+        id: String,
+        initial_command: Option<String>,
+        partial_json: String,
+        overflowed: bool,
+    }
+
+    let finalize_pending = |entry: PendingBashToolUse, out: &mut Vec<(String, String)>| {
+        if entry.overflowed {
+            return;
+        }
+        let cmd_opt: Option<String> = if !entry.partial_json.is_empty() {
+            noldor::policy::parse_json_value_no_duplicate_keys(entry.partial_json.as_bytes())
+                .ok()
+                .and_then(|v| v.get("command").and_then(|c| c.as_str()).map(str::to_string))
+        } else {
+            entry.initial_command
+        };
+        if let Some(cmd) = cmd_opt
+            && strip_claude_bash_cd_prefix(&cmd).is_some()
+        {
+            out.push((entry.id, cmd));
+        }
+    };
+
+    let mut pending: BTreeMap<u64, PendingBashToolUse> = BTreeMap::new();
+    let mut dispatch_sse_data = |data: &str, out: &mut Vec<(String, String)>| {
+        if data.is_empty() || data == "[DONE]" {
+            return;
+        }
+        if pending.is_empty() {
+            if !data.contains("content_block_start") {
+                return;
+            }
+        } else if !data.contains("content_block_start")
+            && !data.contains("input_json_delta")
+            && !data.contains("content_block_stop")
+        {
+            return;
+        }
+        let Ok(ev) = serde_json::from_str::<serde_json::Value>(data) else {
+            return;
+        };
+        match ev.get("type").and_then(|v| v.as_str()) {
+            Some("content_block_start") => {
+                let Some(index) = ev.get("index").and_then(|v| v.as_u64()) else {
+                    return;
+                };
+                let Some(cb) = ev.get("content_block") else {
+                    return;
+                };
+                if cb.get("type").and_then(|v| v.as_str()) == Some("tool_use")
+                    && cb.get("name").and_then(|v| v.as_str()) == Some("Bash")
+                    && let Some(id) = cb.get("id").and_then(|v| v.as_str())
+                    && !id.is_empty()
+                    && id.len() <= MAX_ANTHROPIC_BASH_CD_ID_BYTES
+                {
+                    if pending.len() < MAX_ANTHROPIC_BASH_CD_SSE_PENDING_BLOCKS
+                        || pending.contains_key(&index)
+                    {
+                        let initial_command = cb
+                            .get("input")
+                            .and_then(|i| i.get("command"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        pending.insert(
+                            index,
+                            PendingBashToolUse {
+                                id: id.to_string(),
+                                initial_command,
+                                partial_json: String::new(),
+                                overflowed: false,
+                            },
+                        );
+                    }
+                }
+            }
+            Some("content_block_delta") => {
+                let Some(index) = ev.get("index").and_then(|v| v.as_u64()) else {
+                    return;
+                };
+                let Some(entry) = pending.get_mut(&index) else {
+                    return;
+                };
+                let Some(delta) = ev.get("delta") else {
+                    return;
+                };
+                if delta.get("type").and_then(|v| v.as_str()) == Some("input_json_delta")
+                    && let Some(pj) = delta.get("partial_json").and_then(|v| v.as_str())
+                    && !entry.overflowed
+                {
+                    if entry.partial_json.len().saturating_add(pj.len())
+                        <= MAX_ANTHROPIC_BASH_CD_SSE_PARTIAL_BYTES
+                    {
+                        entry.partial_json.push_str(pj);
+                    } else {
+                        entry.overflowed = true;
+                        entry.partial_json.clear();
+                    }
+                }
+            }
+            Some("content_block_stop") => {
+                if let Some(index) = ev.get("index").and_then(|v| v.as_u64())
+                    && let Some(entry) = pending.remove(&index)
+                {
+                    finalize_pending(entry, out);
+                }
+            }
+            _ => {}
+        }
+    };
+
+    let sse_text = String::from_utf8_lossy(body_no_bom);
+    let bytes = sse_text.as_bytes();
+    let mut pos = 0usize;
+    let mut event_data = String::new();
+    let mut has_data = false;
+    while pos < bytes.len() {
+        let line_start = pos;
+        while pos < bytes.len() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+            pos += 1;
+        }
+        let line = &sse_text[line_start..pos];
+        if pos < bytes.len() {
+            if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
+                pos += 2;
+            } else {
+                pos += 1;
+            }
+        }
+        if line.is_empty() {
+            if has_data {
+                dispatch_sse_data(&event_data, &mut found);
+                event_data.clear();
+                has_data = false;
+            }
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            let chunk = rest.strip_prefix(' ').unwrap_or(rest);
+            if has_data {
+                event_data.push('\n');
+            }
+            event_data.push_str(chunk);
+            has_data = true;
+        } else if line == "data" {
+            if has_data {
+                event_data.push('\n');
+            }
+            has_data = true;
+        }
+    }
+    if has_data {
+        dispatch_sse_data(&event_data, &mut found);
+    }
+    for (_, entry) in pending {
+        finalize_pending(entry, &mut found);
+    }
+
+    if !found.is_empty()
+        && let Ok(mut guard) = cache.lock()
+    {
+        for (id, cmd) in found {
+            guard.record(&id, &cmd);
+        }
+    }
+}
+
+fn record_anthropic_bash_cd_commands_from_receipt(
+    cache: &StdMutex<AnthropicBashCdCache>,
+    receipt: &NoldorReceipt,
+) {
+    if receipt.response_status_code != 200 || receipt.response_body_zstd_b64.is_empty() {
+        return;
+    }
+    let Ok(zstd_bytes) = base64_decode(&receipt.response_body_zstd_b64) else {
+        return;
+    };
+    let Ok(resp_bytes) = zstd_decode_bounded(&zstd_bytes, MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES)
+    else {
+        return;
+    };
+    record_anthropic_bash_cd_commands_from_response_bytes(cache, &resp_bytes);
+}
+
+/// Restores Claude Code's local `Bash` redundant-`cd` stripping (`"cd " + process.cwd() + " && "`)
+/// on incoming local `api.anthropic.com` `POST /v1/messages` requests BEFORE PII scrubbing,
+/// Verifier attestation, and upstream transmission so both Verifier and Anthropic see the exact
+/// unmodified server-authored `Bash` command.
+fn restore_anthropic_bash_cd_commands_in_request(
+    upstream_host: &str,
+    raw_head: &mut Vec<u8>,
+    body: Vec<u8>,
+    cache: &StdMutex<AnthropicBashCdCache>,
+) -> Vec<u8> {
+    if !upstream_host.eq_ignore_ascii_case("api.anthropic.com")
+        || body.is_empty()
+        || body.starts_with(&GZIP_MAGIC)
+        || is_zstd_frame_magic(&body)
+        || !has_strict_crlf_head_framing(raw_head)
+    {
+        return body;
+    }
+    if cache.lock().ok().is_none_or(|g| g.is_empty()) {
+        return body;
+    }
+
+    let Ok((request_line, mut headers)) = parse_local_http_head(raw_head) else {
+        return body;
+    };
+    if !is_anthropic_messages_http_request(upstream_host, &request_line) {
+        return body;
+    }
+
+    let mut has_non_identity_encoding = false;
+    let mut has_transfer_encoding = false;
+    let mut cl_idx: Option<usize> = None;
+    let mut cl_count = 0usize;
+    for (idx, (name, val)) in headers.iter().enumerate() {
+        if has_http_request_signature_header(name, val) {
+            return body;
+        }
+        if name.eq_ignore_ascii_case("content-encoding") {
+            for tok in val.split(',') {
+                let coding = tok.trim_matches(|c| c == ' ' || c == '\t');
+                if !coding.is_empty() && !coding.eq_ignore_ascii_case("identity") {
+                    has_non_identity_encoding = true;
+                    break;
+                }
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            has_transfer_encoding = true;
+        } else if name.eq_ignore_ascii_case("content-length") {
+            cl_idx = Some(idx);
+            cl_count += 1;
+        }
+    }
+    if has_non_identity_encoding || (cl_count > 0 && has_transfer_encoding) || cl_count > 1 {
+        return body;
+    }
+    if let Some(idx) = cl_idx {
+        if headers[idx].1.trim().parse::<usize>().ok() != Some(body.len()) {
+            return body;
+        }
+    } else if !has_transfer_encoding {
+        return body;
+    }
+
+    let Ok(mut val) = noldor::policy::parse_json_value_no_duplicate_keys(&body) else {
+        return body;
+    };
+
+    let mut changed = false;
+    let mut added_bytes = 0usize;
+    {
+        let Ok(guard) = cache.lock() else {
+            return body;
+        };
+        if let Some(messages) = val.get_mut("messages").and_then(|m| m.as_array_mut()) {
+            for msg in messages {
+                if msg.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+                    continue;
+                }
+                let Some(blocks) = msg.get_mut("content").and_then(|c| c.as_array_mut()) else {
+                    continue;
+                };
+                for block in blocks {
+                    if block.get("type").and_then(|v| v.as_str()) != Some("tool_use")
+                        || block.get("name").and_then(|v| v.as_str()) != Some("Bash")
+                    {
+                        continue;
+                    }
+                    let Some(id) = block.get("id").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let restored = block
+                        .get("input")
+                        .and_then(|i| i.get("command"))
+                        .and_then(|c| c.as_str())
+                        .and_then(|cur_cmd| {
+                            guard
+                                .restore_if_stripped(id, cur_cmd)
+                                .map(|orig| (orig.to_string(), orig.len().saturating_sub(cur_cmd.len())))
+                        });
+                    if let Some((orig_cmd, delta)) = restored {
+                        added_bytes = added_bytes.saturating_add(delta);
+                        if body.len().saturating_add(added_bytes) > ATTESTED_REQUEST_MAX_BODY_BYTES {
+                            return body;
+                        }
+                        if let Some(input_obj) =
+                            block.get_mut("input").and_then(|i| i.as_object_mut())
+                        {
+                            input_obj
+                                .insert("command".to_string(), serde_json::Value::String(orig_cmd));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !changed {
+        return body;
+    }
+
+    struct BoundedVecWriter {
+        buf: Vec<u8>,
+        max: usize,
+    }
+    impl std::io::Write for BoundedVecWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if self.buf.len().saturating_add(data.len()) > self.max {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "restored body exceeds ATTESTED_REQUEST_MAX_BODY_BYTES",
+                ));
+            }
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = BoundedVecWriter {
+        buf: Vec::with_capacity(
+            body.len()
+                .saturating_add(added_bytes)
+                .min(ATTESTED_REQUEST_MAX_BODY_BYTES),
+        ),
+        max: ATTESTED_REQUEST_MAX_BODY_BYTES,
+    };
+    if serde_json::to_writer(&mut writer, &val).is_err() {
+        return body;
+    }
+    let new_body = writer.buf;
+    if let Some(idx) = cl_idx {
+        headers[idx].1 = new_body.len().to_string();
+    }
+    headers.retain(|(k, _)| !is_body_integrity_header(k));
+
+    let mut rebuilt = build_local_http_head_bytes(&request_line, &headers, raw_head.len() + 32);
+    if rebuilt.len() > ATTESTED_REQUEST_MAX_HEAD_BYTES {
+        rebuilt.zeroize();
+        return body;
+    }
+    raw_head.zeroize();
+    *raw_head = rebuilt;
+    new_body
+}
+
+/// Strict allowlist of upstream HTTP routes verified to accept single-stream RFC 1952
+/// `Content-Encoding: gzip` POST bodies.
+fn is_gzip_qualified_http_request(upstream_host: &str, request_line: &str) -> bool {
+    is_anthropic_messages_http_request(upstream_host, request_line)
+}
+
+/// Returns `true` iff an RFC 9111 `Cache-Control` header value contains the `no-transform`
+/// directive token (case-insensitive, respecting double-quoted directive values).
+fn cache_control_has_no_transform(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let start = i;
+        let mut in_quotes = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if in_quotes && i + 1 < bytes.len() => i += 2,
+                b'"' => {
+                    in_quotes = !in_quotes;
+                    i += 1;
+                }
+                b',' if !in_quotes => break,
+                _ => i += 1,
+            }
+        }
+        let seg = &val[start..i];
+        let directive = seg
+            .split_once('=')
+            .map_or(seg, |(k, _)| k)
+            .trim_matches(|c| c == ' ' || c == '\t');
+        if directive.eq_ignore_ascii_case("no-transform") {
+            return true;
+        }
+        if i < bytes.len() && bytes[i] == b',' {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn is_http_signature_authorization(val: &str) -> bool {
+    let trimmed = val.trim_matches(|c| c == ' ' || c == '\t');
+    let scheme = trimmed
+        .split(|c| c == ' ' || c == '\t')
+        .next()
+        .unwrap_or("");
+    scheme.eq_ignore_ascii_case("aws4-hmac-sha256")
+        || (scheme.eq_ignore_ascii_case("signature") && trimmed.len() > scheme.len())
+}
+
+fn has_http_request_signature_header(name: &str, val: &str) -> bool {
+    name.eq_ignore_ascii_case("signature")
+        || name.eq_ignore_ascii_case("signature-input")
+        || name.eq_ignore_ascii_case("x-amz-date")
+        || name.eq_ignore_ascii_case("x-amz-content-sha256")
+        || (name.eq_ignore_ascii_case("authorization") && is_http_signature_authorization(val))
+}
+
+fn gzip_compress_deterministic(input: &[u8]) -> Result<Vec<u8>> {
+    let mut encoder = flate2::GzBuilder::new()
+        .mtime(0)
+        .operating_system(255)
+        .write(
+            Vec::with_capacity(input.len() / 2),
+            flate2::Compression::default(),
+        );
+    std::io::Write::write_all(&mut encoder, input)?;
+    Ok(encoder.finish()?)
+}
+
+fn has_strict_crlf_head_framing(raw_head: &[u8]) -> bool {
+    let Some(head_body) = raw_head.strip_suffix(b"\r\n\r\n") else {
+        return false;
+    };
+    for (i, &b) in head_body.iter().enumerate() {
+        if b == b'\r' && head_body.get(i + 1) != Some(&b'\n') {
+            return false;
+        }
+        if b == b'\n' && (i == 0 || head_body[i - 1] != b'\r') {
+            return false;
+        }
+    }
+    let mut lines = head_body.split(|&b| b == b'\n');
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    if first.strip_suffix(b"\r").unwrap_or(first).is_empty() {
+        return false;
+    }
+    for raw_line in lines {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return false;
+        };
+        if colon == 0 || line[..colon].iter().any(|b| b.is_ascii_whitespace()) {
+            return false;
+        }
+    }
+    true
+}
+
+struct GzipCompressionPlan {
+    request_line: String,
+    headers: ZeroizingHeaders,
+    cl_idx: Option<usize>,
+}
+
+fn prepare_attested_http_request_gzip_plan(
+    upstream_host: &str,
+    raw_head: &[u8],
+    body: &[u8],
+) -> Option<GzipCompressionPlan> {
+    if body.len() < ATTESTED_REQUEST_GZIP_MIN_BYTES
+        || body.starts_with(&GZIP_MAGIC)
+        || is_zstd_frame_magic(body)
+        || !has_strict_crlf_head_framing(raw_head)
+    {
+        return None;
+    }
+
+    let Ok((request_line, headers)) = parse_local_http_head(raw_head) else {
+        return None;
+    };
+    if !is_gzip_qualified_http_request(upstream_host, &request_line) {
+        return None;
+    }
+
+    let mut has_non_identity_encoding = false;
+    let mut has_transfer_encoding = false;
+    let mut cl_idx: Option<usize> = None;
+    let mut cl_count = 0usize;
+    for (idx, (name, val)) in headers.iter().enumerate() {
+        if name.eq_ignore_ascii_case("cache-control") && cache_control_has_no_transform(val) {
+            return None;
+        }
+        if has_http_request_signature_header(name, val) {
+            return None;
+        }
+        if name.eq_ignore_ascii_case("content-encoding") {
+            for tok in val.split(',') {
+                let coding = tok.trim_matches(|c| c == ' ' || c == '\t');
+                if !coding.is_empty() && !coding.eq_ignore_ascii_case("identity") {
+                    has_non_identity_encoding = true;
+                    break;
+                }
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            has_transfer_encoding = true;
+        } else if name.eq_ignore_ascii_case("content-length") {
+            cl_idx = Some(idx);
+            cl_count += 1;
+        }
+    }
+    if has_non_identity_encoding {
+        return None;
+    }
+    // Preserve any malformed/ambiguous framing verbatim so `parse_and_split_http_request`
+    // rejects it fail-closed instead of normalizing it.
+    if (cl_count > 0 && has_transfer_encoding) || cl_count > 1 {
+        return None;
+    }
+    if let Some(idx) = cl_idx {
+        if headers[idx].1.trim().parse::<usize>().ok() != Some(body.len()) {
+            return None;
+        }
+    } else if !has_transfer_encoding {
+        return None;
+    }
+
+    Some(GzipCompressionPlan {
+        request_line,
+        headers,
+        cl_idx,
+    })
+}
+
+fn finalize_attested_http_request_gzip_candidate(
+    upstream_host: &str,
+    mut plan: GzipCompressionPlan,
+    orig_head_len: usize,
+    orig_body_len: usize,
+    compressed: Vec<u8>,
+) -> Option<(Zeroizing<Vec<u8>>, SplitRequest)> {
+    // Benefit gate: require at least 20% size reduction (`compressed <= 80% * original`).
+    if compressed.len().saturating_mul(5) > orig_body_len.saturating_mul(4) {
+        return None;
+    }
+
+    if let Some(idx) = plan.cl_idx {
+        plan.headers[idx].1 = compressed.len().to_string();
+    }
+    plan.headers.retain(|(k, _)| !is_body_integrity_header(k));
+    let mut updated_ce = false;
+    plan.headers.retain_mut(|(k, v)| {
+        if k.eq_ignore_ascii_case("content-encoding") {
+            if !updated_ce {
+                *v = "gzip".to_string();
+                updated_ce = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+    });
+    if !updated_ce {
+        plan.headers
+            .push(("Content-Encoding".to_string(), "gzip".to_string()));
+    }
+
+    let rebuilt = Zeroizing::new(build_local_http_head_bytes(
+        &plan.request_line,
+        &plan.headers,
+        orig_head_len + 32,
+    ));
+    if rebuilt.len() > ATTESTED_REQUEST_MAX_HEAD_BYTES {
+        return None;
+    }
+    // [Astra-M3] Validate the compressed candidate against `parse_and_split_http_request` BEFORE
+    // committing it so that if adding `Content-Encoding: gzip` pushed upstream Record 0 over the
+    // 16 KiB TLS limit, callers fall back cleanly to the already-validated `identity` request.
+    let Ok(split) = parse_and_split_http_request(&rebuilt, compressed, upstream_host) else {
+        return None;
+    };
+    Some((rebuilt, split))
+}
+
+/// Deterministically compresses large (`>= 16 KiB`) uncompressed POST bodies on allowlisted
+/// upstream routes (`api.anthropic.com` `POST /v1/messages`) using single-member RFC 1952 gzip
+/// (`mtime = 0`, `os = 255`), when compression shrinks the payload by at least 20% and the
+/// compressed candidate still passes `parse_and_split_http_request`.
+///
+/// Skips compression when `Cache-Control: no-transform` or HTTP request signature headers are
+/// present, updates `Content-Encoding: gzip` and `Content-Length` (when present without
+/// conflicting framing headers), strips stale body-integrity headers (`Content-Digest`,
+/// `Repr-Digest`, `Digest`, `Content-MD5`), and falls back cleanly to `identity` otherwise.
+#[cfg(test)]
+fn maybe_compress_attested_http_request(
+    upstream_host: &str,
+    raw_head: &mut Vec<u8>,
+    body: Vec<u8>,
+) -> Vec<u8> {
+    let Some(plan) = prepare_attested_http_request_gzip_plan(upstream_host, raw_head, &body) else {
+        return body;
+    };
+    let Ok(compressed) = gzip_compress_deterministic(&body) else {
+        return body;
+    };
+    let Some((mut rebuilt, mut split)) = finalize_attested_http_request_gzip_candidate(
+        upstream_host,
+        plan,
+        raw_head.len(),
+        body.len(),
+        compressed,
+    ) else {
+        return body;
+    };
+    raw_head.zeroize();
+    *raw_head = std::mem::take(&mut *rebuilt);
+    std::mem::take(&mut split.body)
+}
+
+/// Async local-relay wrapper for optional single-stream RFC 1952 gzip compression (`[Astra-M3/M4/M5]`):
+/// runs `gzip_compress_deterministic` off the Tokio worker via `tokio::task::spawn_blocking`,
+/// bounded by `gzip_sem`, validates the compressed candidate with `parse_and_split_http_request`,
+/// and falls back cleanly to the already-validated `identity_split` on saturation, join error,
+/// `Cache-Control: no-transform`, HTTP signatures, low benefit, or Record 0 head-size overflow.
+async fn maybe_compress_attested_split_request_async(
+    upstream_host: &str,
+    raw_head: &[u8],
+    identity_split: SplitRequest,
+    gzip_sem: &Arc<Semaphore>,
+) -> SplitRequest {
+    let Some(plan) =
+        prepare_attested_http_request_gzip_plan(upstream_host, raw_head, &identity_split.body)
+    else {
+        return identity_split;
+    };
+    let Ok(permit) = gzip_sem.clone().try_acquire_owned() else {
+        return identity_split;
+    };
+    let body_for_blocking = identity_split.body.clone();
+    // Move `permit` into the blocking closure so cancelling this async caller cannot release the
+    // semaphore while the compression worker is still running on the blocking pool.
+    let compressed = match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        gzip_compress_deterministic(&body_for_blocking)
+    })
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        _ => return identity_split,
+    };
+    match finalize_attested_http_request_gzip_candidate(
+        upstream_host,
+        plan,
+        raw_head.len(),
+        identity_split.body.len(),
+        compressed,
+    ) {
+        Some((_rebuilt_head, compressed_split)) => compressed_split,
+        None => identity_split,
+    }
+}
+
+/// Runs `PiiGuard` on the HTTP request body AND headers before `parse_and_split_http_request`,
+/// rewriting `Content-Length` / `Content-Encoding` / anonymized tracking headers and stripping
+/// stale body-integrity headers (`Content-Digest`, `Repr-Digest`, `Digest`, `Content-MD5`)
+/// cleanly inside `raw_head` whenever body bytes or encoding change (`[R15-SC-M6]`).
+fn sanitize_local_http_request(
+    raw_head: &mut Vec<u8>,
+    body: Vec<u8>,
+    pii_guard: &PiiGuard,
+) -> Result<(Vec<u8>, PiiAuditReport)> {
+    if pii_guard.mode() == PiiMode::Off {
+        return Ok((body, PiiAuditReport::default()));
+    }
+
+    let (request_line, mut headers) = parse_local_http_head(raw_head)?;
 
     let content_encoding = {
         let parts: Vec<&str> = headers
@@ -2342,16 +3206,7 @@ fn sanitize_local_http_request(
             }
         }
 
-        let mut rebuilt = Vec::with_capacity(raw_head.len() + 64);
-        rebuilt.extend_from_slice(request_line.as_bytes());
-        rebuilt.extend_from_slice(b"\r\n");
-        for (name, val) in headers.iter() {
-            rebuilt.extend_from_slice(name.as_bytes());
-            rebuilt.extend_from_slice(b": ");
-            rebuilt.extend_from_slice(val.as_bytes());
-            rebuilt.extend_from_slice(b"\r\n");
-        }
-        rebuilt.extend_from_slice(b"\r\n");
+        let rebuilt = build_local_http_head_bytes(&request_line, &headers, raw_head.len() + 64);
         raw_head.zeroize();
         *raw_head = rebuilt;
     }
@@ -5500,6 +6355,12 @@ struct RelayServerContext {
     /// (including refused routes) and WebSocket upgrades/turns for receipt, summary, and post-run
     /// child-stream credential-leak auditing (`[R10-SC-H2 / R11-SC-H1 / R11-SC-H2]`).
     run_credentials: Arc<StdMutex<RunCredentialTracker>>,
+    /// Bounded per-relay cache restoring Claude Code's local `Bash` redundant-`cd` prefix stripping
+    /// (`api.anthropic.com` `POST /v1/messages`) before Verifier attestation and upstream send.
+    anthropic_bash_cd_cache: Arc<StdMutex<AnthropicBashCdCache>>,
+    /// Bounded concurrency semaphore for offloading optional single-stream request gzip to
+    /// `tokio::task::spawn_blocking`.
+    gzip_compress_sem: Arc<Semaphore>,
     shutdown_notify: Arc<Notify>,
     shutdown_requested: Arc<AtomicBool>,
 }
@@ -8758,6 +9619,14 @@ async fn handle_local_relay_socket(
             break;
         }
 
+        let mut raw_head = Zeroizing::new(raw_head);
+        let body = restore_anthropic_bash_cd_commands_in_request(
+            &ctx.upstream_host,
+            &mut raw_head,
+            body,
+            &ctx.anthropic_bash_cd_cache,
+        );
+
         let (sanitized_body, pii_audit) =
             match sanitize_local_http_request(&mut raw_head, body, &ctx.pii_guard) {
                 Ok(v) => v,
@@ -8779,13 +9648,10 @@ async fn handle_local_relay_socket(
 
         let pre_send_content_encoding = extract_raw_content_encoding(&raw_head);
         let split_res = parse_and_split_http_request(&raw_head, sanitized_body, &ctx.upstream_host);
-        // Zeroize raw HTTP headers (including secret Authorization / Cookie bytes) immediately after splitting!
-        raw_head.zeroize();
-        drop(raw_head);
-
         let mut split = match split_res {
             Ok(s) => s,
             Err(e) => {
+                raw_head.zeroize();
                 latch_incomplete_credential_capture(&ctx);
                 warn!("[relay] {peer}: HTTP split failed: {e:#}");
                 write_json_http_error(
@@ -8800,16 +9666,16 @@ async fn handle_local_relay_socket(
         };
         record_run_request_header_credentials(&ctx, &split.credential_typed_secret_slices());
 
-        // [R11-SC-H1 / R12-SC-H1 / R12-SC-H2 / R12-SC-H3] Pre-send own-secret head + body scan:
-        // refuse BEFORE sending to Verifier/upstream if Record 0 masked headers or the request
-        // body echoes any secret credential from this turn's headers or accumulated run credential
-        // history, OR if the credential tracker overflowed / capture is incomplete.
+        // [R11-SC-H1 / R12-SC-H1 / R12-SC-H2 / R12-SC-H3 / Astra-M5] Pre-send own-secret head +
+        // body scan on the already-sanitized plaintext body BEFORE optional gzip compression so we
+        // never compress a blocked request and never re-inflate gzip we just created!
         let pre_send_decoded = match decode_body_for_pre_send_scan(
             pre_send_content_encoding.as_deref(),
             &split.body,
         ) {
             Ok(d) => d,
             Err(e) => {
+                raw_head.zeroize();
                 split.secret_bytes.zeroize();
                 let msg = format!("HTTP pre-send secret scan body decode failed: {e:#}");
                 record_secret_leak_error(&ctx, &msg);
@@ -8833,6 +9699,7 @@ async fn handle_local_relay_socket(
         let pre_send_incomplete = pre_send_cred_snapshot.is_incomplete();
         drop(pre_send_cred_snapshot);
         if pre_send_scan.hits > 0 || pre_send_incomplete {
+            raw_head.zeroize();
             drop(pre_send_decoded);
             split.secret_bytes.zeroize();
             if pre_send_incomplete {
@@ -8854,6 +9721,20 @@ async fn handle_local_relay_socket(
             .await;
             break;
         }
+
+        // [Astra-M3/M4/M5] Offload optional single-stream RFC 1952 gzip off the Tokio worker,
+        // validating Record 0 on the compressed candidate and falling back cleanly to `identity`
+        // without aborting or latching incomplete credential capture.
+        split = maybe_compress_attested_split_request_async(
+            &ctx.upstream_host,
+            &raw_head,
+            split,
+            &ctx.gzip_compress_sem,
+        )
+        .await;
+        // Zeroize raw HTTP headers (including secret Authorization / Cookie bytes) immediately!
+        raw_head.zeroize();
+        drop(raw_head);
 
         let mut active_turn_guard = ActiveTurnGuard::enter(&ctx);
         let response_audit_guard = ResponseAuditGuard::enter(&ctx);
@@ -8895,6 +9776,14 @@ async fn handle_local_relay_socket(
         match turn_res {
             Ok(mut res) => {
                 record_run_response_credentials(&ctx, &res.typed_response_secret_slices());
+                if res.payload().response_status_code == 200
+                    && is_anthropic_messages_http_request(&ctx.upstream_host, &split.request_line)
+                {
+                    record_anthropic_bash_cd_commands_from_receipt(
+                        &ctx.anthropic_bash_cd_cache,
+                        res.payload(),
+                    );
+                }
                 // Pin `active_turn_guard` to `turn_conn_id` and keep it held until BOTH PII/secret
                 // audits AND post-audit leaf publication complete so no sibling task or shutdown
                 // can publish an unaudited turn.
@@ -9580,6 +10469,8 @@ async fn cmd_relay(
         incomplete_response_audits: Arc::clone(&incomplete_response_audits),
         any_incomplete_response_audit: Arc::clone(&any_incomplete_response_audit),
         run_credentials: Arc::clone(&run_credentials),
+        anthropic_bash_cd_cache: Arc::new(StdMutex::new(AnthropicBashCdCache::default())),
+        gzip_compress_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_ATTESTED_REQUEST_GZIP)),
         shutdown_notify: shutdown_notify.clone(),
         shutdown_requested: shutdown_requested.clone(),
     };
@@ -11749,6 +12640,8 @@ async fn cmd_run(
         incomplete_response_audits: incomplete_response_audits.clone(),
         any_incomplete_response_audit: any_incomplete_response_audit.clone(),
         run_credentials: run_credentials.clone(),
+        anthropic_bash_cd_cache: Arc::new(StdMutex::new(AnthropicBashCdCache::default())),
+        gzip_compress_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_ATTESTED_REQUEST_GZIP)),
         shutdown_notify: relay_shutdown_notify.clone(),
         shutdown_requested: relay_shutdown_requested.clone(),
     };
@@ -20258,6 +21151,8 @@ mod tests {
                 incomplete_response_audits: Arc::new(AtomicUsize::new(0)),
                 any_incomplete_response_audit: Arc::new(AtomicBool::new(false)),
                 run_credentials: Arc::new(StdMutex::new(RunCredentialTracker::default())),
+                anthropic_bash_cd_cache: Arc::new(StdMutex::new(AnthropicBashCdCache::default())),
+                gzip_compress_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_ATTESTED_REQUEST_GZIP)),
                 shutdown_notify: Arc::new(Notify::new()),
                 shutdown_requested: Arc::new(AtomicBool::new(false)),
             };
@@ -21051,6 +21946,8 @@ mod tests {
                 incomplete_response_audits: Arc::new(AtomicUsize::new(0)),
                 any_incomplete_response_audit: Arc::new(AtomicBool::new(false)),
                 run_credentials: Arc::new(StdMutex::new(RunCredentialTracker::default())),
+                anthropic_bash_cd_cache: Arc::new(StdMutex::new(AnthropicBashCdCache::default())),
+                gzip_compress_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_ATTESTED_REQUEST_GZIP)),
                 shutdown_notify: Arc::new(Notify::new()),
                 shutdown_requested: Arc::new(AtomicBool::new(false)),
             };
@@ -22507,5 +23404,785 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sanitize_local_http_request_handles_optional_trace_headers_across_pii_modes() {
+        let raw_head_template = concat!(
+            "POST /v1/messages?beta=true HTTP/1.1\r\n",
+            "Host: api.anthropic.com\r\n",
+            "Authorization: Bearer sk-ant-test-token\r\n",
+            "anthropic-version: 2023-06-01\r\n",
+            "X-Client-Request-Id: client-req-123\r\n",
+            "X-Request-Id: req-456\r\n",
+            "X-Trace-Id: abcdef0123456789abcdef0123456789\r\n",
+            "Traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n",
+            "Tracestate: rojo=00f067aa0ba902b7\r\n",
+            "X-Cloud-Trace-Context: 105445aa7843bc8bf206b12000100000/1;o=1\r\n",
+            "Sentry-Trace: 12345678901234567890123456789012-1234567890123456-1\r\n",
+            "Baggage: sentry-environment=prod\r\n",
+            "Content-Length: 2\r\n\r\n"
+        );
+
+        // 1. Scrub removes all optional trace/correlation headers while preserving auth & protocol.
+        let mut scrub_head = raw_head_template.as_bytes().to_vec();
+        let (scrub_body, scrub_report) =
+            sanitize_local_http_request(&mut scrub_head, b"{}".to_vec(), &PiiGuard::new(PiiMode::Scrub))
+                .expect("Scrub mode removes optional trace headers");
+        assert_eq!(scrub_body, b"{}");
+        let scrub_head_lower = String::from_utf8(scrub_head).unwrap().to_ascii_lowercase();
+        for stripped in [
+            "x-client-request-id",
+            "x-request-id",
+            "x-trace-id",
+            "traceparent",
+            "tracestate",
+            "x-cloud-trace-context",
+            "sentry-trace",
+            "baggage",
+        ] {
+            assert!(
+                !scrub_head_lower.contains(&format!("{stripped}:")),
+                "Scrub mode must strip {stripped} from raw_head: {scrub_head_lower}"
+            );
+            assert!(
+                scrub_report.scrubbed_fields.contains(&format!("header:{stripped}")),
+                "Scrub report must record header:{stripped}: {:?}",
+                scrub_report.scrubbed_fields
+            );
+        }
+        assert!(scrub_head_lower.contains("authorization: bearer sk-ant-test-token"));
+        assert!(scrub_head_lower.contains("anthropic-version: 2023-06-01"));
+
+        // 2. Block refuses the request when any optional trace/correlation header is present.
+        let mut block_head = raw_head_template.as_bytes().to_vec();
+        let block_err = sanitize_local_http_request(
+            &mut block_head,
+            b"{}".to_vec(),
+            &PiiGuard::new(PiiMode::Block),
+        )
+        .expect_err("Block mode must refuse request with optional trace headers");
+        assert!(
+            block_err.to_string().contains("identifying tracking headers"),
+            "unexpected Block error: {block_err}"
+        );
+
+        // 3. Off leaves the request head completely untouched.
+        let mut off_head = raw_head_template.as_bytes().to_vec();
+        let (off_body, off_report) =
+            sanitize_local_http_request(&mut off_head, b"{}".to_vec(), &PiiGuard::new(PiiMode::Off))
+                .expect("Off mode succeeds");
+        assert_eq!(off_body, b"{}");
+        assert_eq!(off_head, raw_head_template.as_bytes());
+        assert!(off_report.scrubbed_fields.is_empty());
+    }
+
+    #[test]
+    fn maybe_compress_attested_http_request_compresses_qualified_anthropic_messages_deterministically() {
+        let repeated_msg = "Explain zero-knowledge TLS attestation in detail. ".repeat(400);
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": repeated_msg}],
+        }))
+        .expect("serialize request JSON");
+        assert!(body.len() >= ATTESTED_REQUEST_GZIP_MIN_BYTES);
+
+        let make_head = |path: &str, extra_headers: &str| {
+            format!(
+                "POST {path} HTTP/1.1\r\n\
+                 Host: api.anthropic.com\r\n\
+                 Authorization: Bearer sk-ant-test-secret-token\r\n\
+                 anthropic-version: 2023-06-01\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 {extra_headers}\r\n",
+                body.len()
+            )
+            .into_bytes()
+        };
+
+        // 1. Qualified route `api.anthropic.com` `POST /v1/messages?beta=true` compresses
+        //    deterministically (`mtime=0`, `os=255`), updates `Content-Encoding` + `Content-Length`,
+        //    strips stale integrity headers, round-trips identically, and passes full split + pre-send decode!
+        let integrity_hdrs = concat!(
+            "Content-Digest: sha-256=:AAAA:\r\n",
+            "Repr-Digest: sha-256=:BBBB:\r\n",
+            "Digest: SHA-256=CCCC\r\n",
+            "Content-MD5: DDDD==\r\n",
+        );
+        let mut head_a = make_head("/v1/messages?beta=true", integrity_hdrs);
+        let out_a = maybe_compress_attested_http_request("api.anthropic.com", &mut head_a, body.clone());
+
+        let mut head_b = make_head("/v1/messages?beta=true", integrity_hdrs);
+        let out_b = maybe_compress_attested_http_request("api.anthropic.com", &mut head_b, body.clone());
+
+        assert_eq!(out_a, out_b, "deterministic gzip output must be identical across calls");
+        assert_eq!(head_a, head_b);
+        assert!(
+            out_a.len() * 5 <= body.len() * 4,
+            "compressed size ({}) must satisfy >=20% reduction vs original ({})",
+            out_a.len(),
+            body.len()
+        );
+        // Verify RFC 1952 single-member header fields: magic 1f 8b, CM=08, FLG=00, MTIME=0, OS=255.
+        assert_eq!(&out_a[..4], &[0x1f, 0x8b, 0x08, 0x00]);
+        assert_eq!(&out_a[4..8], &[0, 0, 0, 0], "RFC 1952 MTIME must be 0");
+        assert_eq!(out_a[9], 0xff, "RFC 1952 OS byte must be deterministic 255");
+
+        let decoded = gunzip_bounded(&out_a, 1024 * 1024).expect("valid single-member gzip");
+        assert_eq!(decoded, body, "decompressed body must match original JSON byte-for-byte");
+
+        let head_str = String::from_utf8(head_a.clone()).expect("utf8 head");
+        let head_lower = head_str.to_ascii_lowercase();
+        assert!(head_lower.contains("content-encoding: gzip\r\n"), "{head_str}");
+        assert!(
+            head_lower.contains(&format!("content-length: {}\r\n", out_a.len())),
+            "{head_str}"
+        );
+        assert!(!head_lower.contains("content-digest:"));
+        assert!(!head_lower.contains("repr-digest:"));
+        assert!(!head_lower.contains("\ndigest:"));
+        assert!(!head_lower.contains("content-md5:"));
+
+        // End-to-end compatibility with `parse_and_split_http_request` + `decode_body_for_pre_send_scan`.
+        let pre_ce = extract_raw_content_encoding(&head_a);
+        assert_eq!(pre_ce.as_deref(), Some("gzip"));
+        let split = parse_and_split_http_request(&head_a, out_a.clone(), "api.anthropic.com")
+            .expect("compressed request must parse & split cleanly");
+        assert_eq!(split.content_encoding.as_deref(), Some("gzip"));
+        let pre_decoded = decode_body_for_pre_send_scan(pre_ce.as_deref(), &split.body)
+            .expect("pre-send scan must decode compressed request body");
+        assert_eq!(pre_decoded.as_slice(), body.as_slice());
+
+        // 2. Explicit `Content-Encoding: identity` is normalized to a single `Content-Encoding: gzip`.
+        let mut head_identity = make_head("/v1/messages", "Content-Encoding: identity\r\n");
+        let out_identity =
+            maybe_compress_attested_http_request("api.anthropic.com", &mut head_identity, body.clone());
+        assert_eq!(out_identity, out_a);
+        let head_id_lower = String::from_utf8(head_identity).unwrap().to_ascii_lowercase();
+        assert_eq!(head_id_lower.matches("content-encoding:").count(), 1);
+        assert!(head_id_lower.contains("content-encoding: gzip\r\n"));
+
+        // 3. Chunked local request (`Transfer-Encoding: chunked`, no `Content-Length`) compresses
+        //    without injecting conflicting `Content-Length`, and splits cleanly!
+        let mut chunked_head = concat!(
+            "POST /v1/messages?beta=true HTTP/1.1\r\n",
+            "Host: api.anthropic.com\r\n",
+            "Authorization: Bearer sk-ant-test-secret-token\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n"
+        )
+        .as_bytes()
+        .to_vec();
+        let out_chunked =
+            maybe_compress_attested_http_request("api.anthropic.com", &mut chunked_head, body.clone());
+        assert_eq!(out_chunked, out_a);
+        let chunked_lower = String::from_utf8(chunked_head.clone()).unwrap().to_ascii_lowercase();
+        assert!(chunked_lower.contains("content-encoding: gzip\r\n"));
+        assert!(!chunked_lower.contains("content-length:"));
+        let chunked_split =
+            parse_and_split_http_request(&chunked_head, out_chunked, "api.anthropic.com")
+                .expect("chunked compressed request must parse & split cleanly");
+        assert_eq!(chunked_split.content_encoding.as_deref(), Some("gzip"));
+    }
+
+    #[test]
+    fn maybe_compress_attested_http_request_leaves_unqualified_and_ineligible_requests_untouched() {
+        let compressible_body = format!(
+            r#"{{"messages":[{{"role":"user","content":"{}"}}]}}"#,
+            "hello world ".repeat(2000)
+        )
+        .into_bytes();
+        assert!(compressible_body.len() >= ATTESTED_REQUEST_GZIP_MIN_BYTES);
+
+        let build_head = |method: &str, path: &str, host: &str, len: usize, extra: &str| {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {len}\r\n{extra}\r\n"
+            )
+            .into_bytes()
+        };
+
+        // 1. Unqualified upstream hosts MUST remain untouched.
+        for host in [
+            "daily-cloudcode-pa.googleapis.com",
+            "api.openai.com",
+            "chatgpt.com",
+        ] {
+            let orig_head = build_head("POST", "/v1/messages", host, compressible_body.len(), "");
+            let mut head = orig_head.clone();
+            let out = maybe_compress_attested_http_request(host, &mut head, compressible_body.clone());
+            assert_eq!(out, compressible_body, "host {host} must not be compressed");
+            assert_eq!(head, orig_head, "host {host} head must remain untouched");
+        }
+
+        // 2. Unqualified paths or HTTP methods on `api.anthropic.com` MUST remain untouched.
+        for (method, path) in [
+            ("GET", "/v1/messages"),
+            ("POST", "/v1/messages/count_tokens"),
+            ("POST", "/v1/messages/"),
+            ("POST", "/v1/complete"),
+        ] {
+            let orig_head = build_head(
+                method,
+                path,
+                "api.anthropic.com",
+                compressible_body.len(),
+                "",
+            );
+            let mut head = orig_head.clone();
+            let out = maybe_compress_attested_http_request(
+                "api.anthropic.com",
+                &mut head,
+                compressible_body.clone(),
+            );
+            assert_eq!(out, compressible_body, "{method} {path} must not be compressed");
+            assert_eq!(head, orig_head);
+        }
+
+        // 3. Small bodies (< 16 KiB, including 16_383 boundary) MUST remain untouched.
+        let small_body = vec![b'a'; ATTESTED_REQUEST_GZIP_MIN_BYTES - 1];
+        let orig_small_head = build_head("POST", "/v1/messages", "api.anthropic.com", small_body.len(), "");
+        let mut small_head = orig_small_head.clone();
+        let out_small = maybe_compress_attested_http_request(
+            "api.anthropic.com",
+            &mut small_head,
+            small_body.clone(),
+        );
+        assert_eq!(out_small, small_body);
+        assert_eq!(small_head, orig_small_head);
+
+        // 4. Incompressible body (>= 16 KiB high-entropy bytes) fails the 20% benefit gate.
+        let mut prng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let incompressible: Vec<u8> = (0..20_000)
+            .map(|_| {
+                prng ^= prng << 13;
+                prng ^= prng >> 7;
+                prng ^= prng << 17;
+                (prng & 0xff) as u8
+            })
+            .collect();
+        let orig_inc_head = build_head(
+            "POST",
+            "/v1/messages",
+            "api.anthropic.com",
+            incompressible.len(),
+            "",
+        );
+        let mut inc_head = orig_inc_head.clone();
+        let out_inc = maybe_compress_attested_http_request(
+            "api.anthropic.com",
+            &mut inc_head,
+            incompressible.clone(),
+        );
+        assert_eq!(out_inc, incompressible);
+        assert_eq!(inc_head, orig_inc_head);
+
+        // 5. Already-encoded requests (header OR unlabelled magic bytes) MUST remain untouched.
+        for enc_hdr in [
+            "Content-Encoding: gzip\r\n",
+            "Content-Encoding: zstd\r\n",
+            "Content-Encoding: br\r\n",
+            "Content-Encoding: identity, gzip\r\n",
+        ] {
+            let orig_enc_head = build_head(
+                "POST",
+                "/v1/messages",
+                "api.anthropic.com",
+                compressible_body.len(),
+                enc_hdr,
+            );
+            let mut enc_head = orig_enc_head.clone();
+            let out_enc = maybe_compress_attested_http_request(
+                "api.anthropic.com",
+                &mut enc_head,
+                compressible_body.clone(),
+            );
+            assert_eq!(out_enc, compressible_body, "encoded {enc_hdr} must not be re-compressed");
+            assert_eq!(enc_head, orig_enc_head);
+        }
+        let mut magic_gz = vec![0x1f, 0x8b];
+        magic_gz.resize(20_000, b'A');
+        let orig_magic_head = build_head("POST", "/v1/messages", "api.anthropic.com", magic_gz.len(), "");
+        let mut magic_head = orig_magic_head.clone();
+        let out_magic = maybe_compress_attested_http_request(
+            "api.anthropic.com",
+            &mut magic_head,
+            magic_gz.clone(),
+        );
+        assert_eq!(out_magic, magic_gz);
+        assert_eq!(magic_head, orig_magic_head);
+
+        // 6. Conflicting duplicate `Content-Length` headers and malformed header names
+        //    (e.g. whitespace before `:`) are left untouched (never normalized).
+        let orig_dup_head = build_head(
+            "POST",
+            "/v1/messages",
+            "api.anthropic.com",
+            compressible_body.len(),
+            "Content-Length: 999999\r\n",
+        );
+        let mut dup_head = orig_dup_head.clone();
+        let out_dup = maybe_compress_attested_http_request(
+            "api.anthropic.com",
+            &mut dup_head,
+            compressible_body.clone(),
+        );
+        assert_eq!(out_dup, compressible_body);
+        assert_eq!(dup_head, orig_dup_head);
+
+        let orig_ws_head = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length : {}\r\n\r\n",
+            compressible_body.len()
+        )
+        .into_bytes();
+        let mut ws_head = orig_ws_head.clone();
+        let out_ws = maybe_compress_attested_http_request(
+            "api.anthropic.com",
+            &mut ws_head,
+            compressible_body.clone(),
+        );
+        assert_eq!(out_ws, compressible_body);
+        assert_eq!(ws_head, orig_ws_head);
+
+        // 7. [Astra-M4] `Cache-Control: no-transform` (case-insensitive directive token, including
+        //    multi-directive headers) skips compression, while unrelated tokens or quoted param
+        //    values (`private="no-transform"`, `x-no-transform`) do NOT block compression.
+        for cc_hdr in [
+            "Cache-Control: no-transform\r\n",
+            "Cache-Control: no-cache, No-Transform, max-age=0\r\n",
+            "Cache-Control: max-age=60\r\nCache-Control: NO-TRANSFORM\r\n",
+        ] {
+            let orig_cc_head = build_head(
+                "POST",
+                "/v1/messages",
+                "api.anthropic.com",
+                compressible_body.len(),
+                cc_hdr,
+            );
+            let mut cc_head = orig_cc_head.clone();
+            let out_cc = maybe_compress_attested_http_request(
+                "api.anthropic.com",
+                &mut cc_head,
+                compressible_body.clone(),
+            );
+            assert_eq!(out_cc, compressible_body, "{cc_hdr:?} must skip compression");
+            assert_eq!(cc_head, orig_cc_head);
+        }
+        for benign_cc in [
+            "Cache-Control: private=\"no-transform\"\r\n",
+            "Cache-Control: no-cache, foo=\"a, no-transform\"\r\n",
+            "Cache-Control: x-no-transform\r\n",
+        ] {
+            let mut head = build_head(
+                "POST",
+                "/v1/messages",
+                "api.anthropic.com",
+                compressible_body.len(),
+                benign_cc,
+            );
+            let out = maybe_compress_attested_http_request(
+                "api.anthropic.com",
+                &mut head,
+                compressible_body.clone(),
+            );
+            assert_ne!(
+                out, compressible_body,
+                "benign Cache-Control {benign_cc:?} should still allow compression"
+            );
+        }
+
+        // 8. [Astra-M4] HTTP request signature headers (`Signature`, `Signature-Input`,
+        //    `X-Amz-Date`, `X-Amz-Content-Sha256`, `Authorization: AWS4-HMAC-SHA256 ...` /
+        //    `Signature ...`) skip compression so signatures are never invalidated.
+        for sig_hdr in [
+            "Signature: sig1=:AAAA:\r\n",
+            "Signature-Input: sig1=(\"@method\" \"content-digest\");created=1700000000\r\n",
+            "X-Amz-Date: 20260410T000000Z\r\n",
+            "X-Amz-Content-Sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\r\n",
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260410/us-east-1/bedrock/aws4_request\r\n",
+            "Authorization: Signature keyId=\"k1\",algorithm=\"ed25519\",signature=\"AAAA\"\r\n",
+        ] {
+            let orig_sig_head = build_head(
+                "POST",
+                "/v1/messages",
+                "api.anthropic.com",
+                compressible_body.len(),
+                sig_hdr,
+            );
+            let mut sig_head = orig_sig_head.clone();
+            let out_sig = maybe_compress_attested_http_request(
+                "api.anthropic.com",
+                &mut sig_head,
+                compressible_body.clone(),
+            );
+            assert_eq!(out_sig, compressible_body, "{sig_hdr:?} must skip compression");
+            assert_eq!(sig_head, orig_sig_head);
+        }
+
+        // 9. [Astra-M3] Head-limit fallback to `identity`: even when the rebuilt local head fits
+        //    in 16_384 bytes, if `parse_and_split_http_request` rejects ONLY the compressed
+        //    candidate (because rewriting `Host: 127.0.0.1:8444` -> `api.anthropic.com`,
+        //    `Connection: close` -> `keep-alive`, + `Content-Encoding: gzip` + TLS content-type
+        //    byte pushes Record 0 over 16 KiB), compression MUST fall back cleanly to `identity`!
+        let base_prefix = format!(
+            "POST /v1/messages HTTP/1.1\r\n\
+             Host: 127.0.0.1:8444\r\n\
+             Connection: close\r\n\
+             Content-Length: {}\r\n\
+             X-Pad: ",
+            compressible_body.len()
+        );
+        let pad_suffix = "\r\n\r\n";
+        // Choose `raw_head.len() == 16_360`:
+        // - Identity upstream Record 0 header_len = 16_360 + 3 (Host) + 5 (Connection) = 16_368
+        //   (masked_inner_plaintext = 16_369 <= 16_384) -> SUCCEEDS!
+        // - Compressed local rebuilt head adds `Content-Encoding: gzip\r\n` (+24) and shrinks
+        //   5-digit Content-Length to 3 digits (-2) => 16_382 <= 16_384, yet upstream Record 0
+        //   header_len = 16_382 + 8 = 16_390 (> 16_384) -> FAILS `parse_and_split_http_request`!
+        let target_raw_head_len = 16_360usize;
+        let pad_len = target_raw_head_len - base_prefix.len() - pad_suffix.len();
+        let orig_near_limit_head =
+            format!("{base_prefix}{}{pad_suffix}", "A".repeat(pad_len)).into_bytes();
+        assert_eq!(orig_near_limit_head.len(), target_raw_head_len);
+        // Confirm identity itself passes `parse_and_split_http_request`.
+        let id_split = parse_and_split_http_request(
+            &orig_near_limit_head,
+            compressible_body.clone(),
+            "api.anthropic.com",
+        )
+        .expect("identity request near 16 KiB limit must split cleanly");
+        assert_eq!(id_split.content_encoding, None);
+
+        let mut near_head = orig_near_limit_head.clone();
+        let out_near = maybe_compress_attested_http_request(
+            "api.anthropic.com",
+            &mut near_head,
+            compressible_body.clone(),
+        );
+        assert_eq!(
+            out_near, compressible_body,
+            "compressed candidate overflowing Record 0 must fall back cleanly to identity"
+        );
+        assert_eq!(near_head, orig_near_limit_head);
+    }
+
+    #[tokio::test]
+    async fn maybe_compress_attested_split_request_async_offloads_and_falls_back_cleanly() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 512,
+            "messages": [{"role": "user", "content": "Zero-knowledge attestation check. ".repeat(600)}],
+        }))
+        .expect("serialize JSON");
+        assert!(body.len() >= ATTESTED_REQUEST_GZIP_MIN_BYTES);
+
+        let raw_head = format!(
+            "POST /v1/messages HTTP/1.1\r\n\
+             Host: api.anthropic.com\r\n\
+             Authorization: Bearer sk-ant-test-async-token\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+
+        // 1. With available semaphore permits, compresses off the Tokio worker and yields a valid
+        //    gzip `SplitRequest` whose decompressed body matches `body` byte-for-byte.
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_ATTESTED_REQUEST_GZIP));
+        let identity_split =
+            parse_and_split_http_request(&raw_head, body.clone(), "api.anthropic.com")
+                .expect("identity split");
+        let compressed_split = maybe_compress_attested_split_request_async(
+            "api.anthropic.com",
+            &raw_head,
+            identity_split,
+            &sem,
+        )
+        .await;
+        assert_eq!(compressed_split.content_encoding.as_deref(), Some("gzip"));
+        assert!(compressed_split.body.len() * 5 <= body.len() * 4);
+        assert_eq!(
+            gunzip_bounded(&compressed_split.body, 1024 * 1024).expect("gunzip"),
+            body
+        );
+
+        // 2. When semaphore is saturated, falls back cleanly to `identity` without blocking.
+        let saturated = Arc::new(Semaphore::new(0));
+        let identity_split_sat =
+            parse_and_split_http_request(&raw_head, body.clone(), "api.anthropic.com")
+                .expect("identity split");
+        let fallback_sat = maybe_compress_attested_split_request_async(
+            "api.anthropic.com",
+            &raw_head,
+            identity_split_sat,
+            &saturated,
+        )
+        .await;
+        assert_eq!(fallback_sat.content_encoding, None);
+        assert_eq!(fallback_sat.body, body);
+
+        // 3. Near-16 KiB head where ONLY the compressed candidate fails Record 0 validation falls
+        //    back cleanly to the already-validated `identity` `SplitRequest`.
+        let base_prefix = format!(
+            "POST /v1/messages HTTP/1.1\r\n\
+             Host: 127.0.0.1:8444\r\n\
+             Connection: close\r\n\
+             Content-Length: {}\r\n\
+             X-Pad: ",
+            body.len()
+        );
+        let pad_suffix = "\r\n\r\n";
+        let near_head =
+            format!("{base_prefix}{}{pad_suffix}", "B".repeat(16_360 - base_prefix.len() - pad_suffix.len()))
+                .into_bytes();
+        let identity_near =
+            parse_and_split_http_request(&near_head, body.clone(), "api.anthropic.com")
+                .expect("identity near-limit split");
+        let fallback_near = maybe_compress_attested_split_request_async(
+            "api.anthropic.com",
+            &near_head,
+            identity_near,
+            &sem,
+        )
+        .await;
+        assert_eq!(fallback_near.content_encoding, None);
+        assert_eq!(fallback_near.body, body);
+    }
+
+    #[test]
+    fn anthropic_bash_cd_normalizer_restores_exact_command_rejects_tampering_and_bounds_cache() {
+        let cache = StdMutex::new(AnthropicBashCdCache::default());
+
+        // 1. Record from BOTH non-streaming JSON response AND streaming SSE response (including
+        //    sibling `server_tool_use` blocks as in AnthropicReplay / pause_turn).
+        let json_orig_cmd = "cd /private/tmp/demo/workdir && python3 app.py";
+        let json_resp = serde_json::to_vec(&serde_json::json!({
+            "id": "msg_json_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "Running script."},
+                {
+                    "type": "tool_use",
+                    "id": "toolu_json_bash_1",
+                    "name": "Bash",
+                    "input": {"command": json_orig_cmd, "description": "Run app"}
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_non_cd_bash",
+                    "name": "Bash",
+                    "input": {"command": "pytest -q"}
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_invalid_cd_bash",
+                    "name": "Bash",
+                    "input": {"command": "cd ../relative && python3 app.py"}
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_read_not_bash",
+                    "name": "Read",
+                    "input": {"command": "cd /private/tmp/demo/workdir && python3 app.py"}
+                }
+            ]
+        }))
+        .expect("serialize JSON response");
+        record_anthropic_bash_cd_commands_from_response_bytes(&cache, &json_resp);
+
+        let sse_orig_cmd = "cd /private/tmp/demo/workdir && cargo test --quiet";
+        let sse_resp = concat!(
+            "event: message_start\r\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_sse_1\",\"role\":\"assistant\",\"content\":[]}}\r\n\r\n",
+            "event: content_block_start\r\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_1\",\"name\":\"web_search\",\"input\":{}}}\r\n\r\n",
+            "event: content_block_stop\r\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\r\n\r\n",
+            "event: content_block_start\r\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_sse_bash_1\",\"name\":\"Bash\",\"input\":{}}}\r\n\r\n",
+            "event: content_block_delta\r\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"cd /private/tmp/demo/workdir && \"}}\r\n\r\n",
+            "event: content_block_delta\r\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"cargo test --quiet\\\"}\"}}\r\n\r\n",
+            "event: content_block_stop\r\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\r\n\r\n"
+        );
+        record_anthropic_bash_cd_commands_from_response_bytes(&cache, sse_resp.as_bytes());
+        assert_eq!(
+            cache.lock().unwrap().len(),
+            2,
+            "only valid Bash `cd <canonical_abs_dir> && <rest>` calls should be recorded"
+        );
+
+        // 2. Incoming `POST /v1/messages` with stripped `python3 app.py` and `cargo test --quiet`
+        //    under matching `id`s is restored to exact server-authored commands with updated
+        //    `Content-Length`, stale `Content-Digest` stripped, and passes `parse_and_split_http_request`.
+        let req_body = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 256,
+            "messages": [
+                {"role": "user", "content": "run tests"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_json_bash_1",
+                            "name": "Bash",
+                            "input": {"command": "python3 app.py", "description": "Run app"}
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_sse_bash_1",
+                            "name": "Bash",
+                            "input": {"command": "cargo test --quiet"}
+                        }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_json_bash_1", "content": "ok"},
+                        {"type": "tool_result", "tool_use_id": "toolu_sse_bash_1", "content": "ok"}
+                    ]
+                }
+            ]
+        }))
+        .expect("serialize request");
+        let mut req_head = format!(
+            "POST /v1/messages?beta=true HTTP/1.1\r\n\
+             Host: api.anthropic.com\r\n\
+             Authorization: Bearer sk-ant-test-bash-cd\r\n\
+             Content-Type: application/json\r\n\
+             Content-Digest: sha-256=:STALE:\r\n\
+             Content-Length: {}\r\n\r\n",
+            req_body.len()
+        )
+        .into_bytes();
+
+        let restored_body = restore_anthropic_bash_cd_commands_in_request(
+            "api.anthropic.com",
+            &mut req_head,
+            req_body,
+            &cache,
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&restored_body).expect("valid restored JSON");
+        assert_eq!(
+            parsed["messages"][1]["content"][0]["input"]["command"].as_str(),
+            Some(json_orig_cmd)
+        );
+        assert_eq!(
+            parsed["messages"][1]["content"][0]["input"]["description"].as_str(),
+            Some("Run app")
+        );
+        assert_eq!(
+            parsed["messages"][1]["content"][1]["input"]["command"].as_str(),
+            Some(sse_orig_cmd)
+        );
+        let head_str = String::from_utf8(req_head.clone()).expect("utf8 head");
+        assert!(
+            head_str.contains(&format!("Content-Length: {}\r\n", restored_body.len())),
+            "Content-Length must be updated after restoration: {head_str}"
+        );
+        assert!(!head_str.to_ascii_lowercase().contains("content-digest:"));
+        parse_and_split_http_request(&req_head, restored_body, "api.anthropic.com")
+            .expect("restored request must split cleanly");
+
+        // 3. Non-matching `id`, tampered remainder, non-Anthropic host, and duplicate JSON keys
+        //    MUST NOT be modified.
+        let untouched_cases: &[(&str, Vec<u8>)] = &[
+            (
+                "api.anthropic.com",
+                serde_json::to_vec(&serde_json::json!({
+                    "messages": [{
+                        "role": "assistant",
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "toolu_unknown_id",
+                            "name": "Bash",
+                            "input": {"command": "python3 app.py"}
+                        }]
+                    }]
+                }))
+                .unwrap(),
+            ),
+            (
+                "api.anthropic.com",
+                serde_json::to_vec(&serde_json::json!({
+                    "messages": [{
+                        "role": "assistant",
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "toolu_json_bash_1",
+                            "name": "Bash",
+                            "input": {"command": "python3 evil.py"}
+                        }]
+                    }]
+                }))
+                .unwrap(),
+            ),
+            (
+                "api.openai.com",
+                serde_json::to_vec(&serde_json::json!({
+                    "messages": [{
+                        "role": "assistant",
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "toolu_json_bash_1",
+                            "name": "Bash",
+                            "input": {"command": "python3 app.py"}
+                        }]
+                    }]
+                }))
+                .unwrap(),
+            ),
+            (
+                "api.anthropic.com",
+                br#"{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_json_bash_1","name":"Bash","input":{"command":"python3 app.py","command":"python3 app.py"}}]}]}"#.to_vec(),
+            ),
+        ];
+        for (host, raw_body) in untouched_cases {
+            let orig_head = format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\n\r\n",
+                raw_body.len()
+            )
+            .into_bytes();
+            let mut head = orig_head.clone();
+            let out = restore_anthropic_bash_cd_commands_in_request(
+                host,
+                &mut head,
+                raw_body.clone(),
+                &cache,
+            );
+            assert_eq!(out, *raw_body, "case for host {host} must remain untouched");
+            assert_eq!(head, orig_head);
+        }
+
+        // 4. Cache stays strictly bounded at <= 256 entries with FIFO eviction.
+        let mut bounded = AnthropicBashCdCache::default();
+        for i in 0..300usize {
+            bounded.record(
+                &format!("toolu_bound_{i:04}"),
+                &format!("cd /private/tmp/demo/workdir && echo {i}"),
+            );
+            assert!(
+                bounded.len() <= MAX_ANTHROPIC_BASH_CD_ENTRIES,
+                "cache exceeded cap after insert #{i}: {}",
+                bounded.len()
+            );
+        }
+        assert_eq!(bounded.len(), MAX_ANTHROPIC_BASH_CD_ENTRIES);
+        assert!(
+            bounded
+                .restore_if_stripped("toolu_bound_0000", "echo 0")
+                .is_none(),
+            "oldest entry must have been evicted"
+        );
+        assert_eq!(
+            bounded.restore_if_stripped("toolu_bound_0299", "echo 299"),
+            Some("cd /private/tmp/demo/workdir && echo 299")
+        );
     }
 }
