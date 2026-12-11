@@ -8817,10 +8817,17 @@ fn normalize_posix_abs_path(base: Option<&str>, target: &str) -> Option<String> 
 ///   committed if no subsequent command follows that list (so `is_error != true` guarantees the
 ///   `&&`-list exited 0 and the `cd` actually executed; e.g. `mkdir -p sub && cd sub` works while
 ///   `false && cd sub; echo ok` fails closed).
-/// - Fails closed immediately (discarding uncommitted targets) on backticks `` ` ``,
-///   unquoted/double-quoted `$` expansions, subshells `(`/`)`, brace groups `{`/`}`, `||` branch
-///   lists, heredocs `<<`, shell control-flow/function keywords (`if`/`for`/`while`/`case`/etc.),
-///   unclosed quotes, or malformed/overlong redirections.
+/// - Allows quoted/unquoted POSIX heredocs (`<<DELIM`, `<<'DELIM'`, `<<"DELIM"`, `<<-DELIM`),
+///   herestrings (`<<<word`), and strictly read-only `$VAR` / `${VAR}` parameter expansions on
+///   already-known non-`cd` / non-control commands (validating heredoc closure at `\n` before
+///   committing line targets and rejecting unquoted heredoc command/arithmetic/assignment
+///   expansions, line-continuation `\<nl>`, and CR delimiter desyncs).
+/// - Fails closed immediately (discarding uncommitted targets) on backticks `` ` ``, command or
+///   arithmetic substitutions (`$(...)`, `$((...))`, `$[...]`), non-simple `${...}` expansions,
+///   `$'`/`$"` outside double quotes, ANY `$` or heredoc/herestring on `cd`/`pushd`/`popd` or
+///   before the command word is known, subshells `(`/`)`, brace groups `{`/`}`, `||` branch lists,
+///   shell control-flow/function keywords (`if`/`for`/`while`/`case`/etc.), unclosed quotes or
+///   heredocs, or malformed/overlong redirections/delimiters.
 /// - Ignores `cd` inside pipelines (`|`) and supports `-L`/`-P`/`-e`/`--`, POSIX single/double
 ///   quoting, `..`, chained `cd`, and macOS `/tmp -> /private/tmp` aliasing.
 fn resolve_bash_cd_targets_from_command(old_cwd: &str, command: &str) -> Vec<String> {
@@ -8832,6 +8839,11 @@ fn resolve_bash_cd_targets_from_command(old_cwd: &str, command: &str) -> Vec<Str
         "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac",
         "select", "function", "exit", "exec", "return", "eval", "source", ".", "builtin",
         "command", "break", "continue", "trap",
+    ];
+    const NON_CD_DISALLOWED_BUILTINS: &[&str] = &[
+        "cd", "pushd", "popd", "read", "mapfile", "readarray", "declare", "typeset", "export",
+        "local", "readonly", "set", "shopt", "unset", "alias", "unalias", "enable", "let", "time",
+        "coproc",
     ];
 
     fn push_unique_target(targets: &mut Vec<String>, old_cwd: &str, candidate: String) {
@@ -8913,6 +8925,15 @@ fn resolve_bash_cd_targets_from_command(old_cwd: &str, command: &str) -> Vec<Str
                     .map_or(self.truncated, |w| CONTROL_KEYWORDS.contains(&w))
         }
 
+        fn is_non_cd_known_cmd(&self) -> bool {
+            !self.cmd_word_unknown
+                && self.first_cmd_word().is_some_and(|w| {
+                    !CONTROL_KEYWORDS.contains(&w)
+                        && !NON_CD_DISALLOWED_BUILTINS.contains(&w)
+                        && !w.contains(['{', '}'])
+                })
+        }
+
         fn clear(&mut self) {
             self.words.clear();
             self.cur_word.clear();
@@ -8923,12 +8944,132 @@ fn resolve_bash_cd_targets_from_command(old_cwd: &str, command: &str) -> Vec<Str
         }
     }
 
+    struct PendingHeredoc {
+        delim: String,
+        strip_tabs: bool,
+        quoted: bool,
+    }
+
+    // Consumes one strictly read-only POSIX/Bash `$` occurrence starting at `bytes[*i] == b'$'`.
+    // Accepts plain `$VAR`, positional/special params (`$1`, `$?`, `$$`, `$#`, `$!`, `$-`, `$*`,
+    // `$@`), strictly read-only braced `${VAR}` / `${#VAR}` / `${DIGIT+}` / `${?}` etc., and
+    // literal `$` followed by ordinary non-syntactic bytes (e.g. `sed "s/foo$/bar/"`).
+    // Fails closed on `$(` (command/arithmetic substitution), `$[` (arithmetic), `` $` ``, `$\`
+    // (prevents `$\<nl>(` splicing), `$'`/`$"` outside double quotes (ANSI-C / locale quoting),
+    // and any non-simple `${...}` expansion (which can assign `CDPATH=...`, exit on `?`, or embed
+    // quotes/command substitutions).
+    fn consume_simple_dollar(bytes: &[u8], i: &mut usize, in_double_quotes: bool) -> bool {
+        debug_assert_eq!(bytes.get(*i), Some(&b'$'));
+        match bytes.get(*i + 1) {
+            Some(b'(' | b'[' | b'`' | b'\\') => false,
+            Some(b'\'' | b'"') if !in_double_quotes => false,
+            Some(b'{') => {
+                let start = *i + 2;
+                let mut k = start;
+                if k >= bytes.len() {
+                    return false;
+                }
+                if matches!(bytes[k], b'?' | b'#' | b'$' | b'!' | b'-' | b'*' | b'@')
+                    && bytes.get(k + 1) == Some(&b'}')
+                {
+                    *i = k + 2;
+                    return true;
+                }
+                if bytes[k] == b'#' {
+                    k += 1;
+                    if k >= bytes.len() || !(bytes[k].is_ascii_alphabetic() || bytes[k] == b'_') {
+                        return false;
+                    }
+                    k += 1;
+                    while k < bytes.len()
+                        && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_')
+                        && k - start <= 128
+                    {
+                        k += 1;
+                    }
+                } else if bytes[k].is_ascii_alphabetic() || bytes[k] == b'_' {
+                    k += 1;
+                    while k < bytes.len()
+                        && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_')
+                        && k - start <= 128
+                    {
+                        k += 1;
+                    }
+                } else if bytes[k].is_ascii_digit() {
+                    while k < bytes.len() && bytes[k].is_ascii_digit() && k - start <= 16 {
+                        k += 1;
+                    }
+                } else {
+                    return false;
+                }
+                if bytes.get(k) != Some(&b'}') {
+                    return false;
+                }
+                *i = k + 1;
+                true
+            }
+            Some(b) if b.is_ascii_alphabetic() || *b == b'_' => {
+                let mut k = *i + 2;
+                while k < bytes.len() && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
+                    k += 1;
+                }
+                *i = k;
+                true
+            }
+            Some(b)
+                if b.is_ascii_digit()
+                    || matches!(*b, b'?' | b'#' | b'$' | b'!' | b'-' | b'*' | b'@') =>
+            {
+                *i += 2;
+                true
+            }
+            _ => {
+                *i += 1;
+                true
+            }
+        }
+    }
+
+    // Validates one body line inside an UNQUOTED heredoc (`<<EOF` / `<<-EOF`).
+    // Rejects unescaped trailing `\` (Bash line-continuation can swallow the next line's closing
+    // delimiter or splice `$\<nl>(`), unescaped backticks, and any non-read-only `$` expansion.
+    fn is_safe_unquoted_heredoc_line(line: &str) -> bool {
+        let b = line.as_bytes();
+        let mut k = 0usize;
+        while k < b.len() {
+            match b[k] {
+                b'\\' => {
+                    if k + 1 >= b.len() {
+                        return false;
+                    }
+                    if matches!(b[k + 1], b'$' | b'`' | b'\\') {
+                        k += 2;
+                    } else {
+                        k += 1;
+                    }
+                }
+                b'`' => return false,
+                b'$' => {
+                    if !consume_simple_dollar(b, &mut k, true) {
+                        return false;
+                    }
+                }
+                _ => {
+                    k += 1;
+                }
+            }
+        }
+        true
+    }
+
     let bytes = command.as_bytes();
     let len = bytes.len();
     let mut committed_targets: Vec<String> = Vec::new();
+    let mut heredoc_staged_targets: Vec<String> = Vec::new();
     let mut pending_targets: Vec<String> = Vec::new();
     let mut pending_and_targets: Vec<String> = Vec::new();
     let mut final_and_targets: Vec<String> = Vec::new();
+    let mut pending_heredocs: Vec<PendingHeredoc> = Vec::new();
     let mut committed_cwd: Option<String> = Some(old_cwd.to_string());
     let mut cur_cwd: Option<String> = Some(old_cwd.to_string());
     let mut cmd = CmdWords::default();
@@ -8940,9 +9081,9 @@ fn resolve_bash_cd_targets_from_command(old_cwd: &str, command: &str) -> Vec<Str
     let mut final_and_changed_cwd = false;
     let mut i = 0usize;
 
-    // Skips one simple redirection target word (bounded <= 256 B; fails closed on `$`, `` ` ``,
-    // unclosed quotes, or overflow).
-    let skip_simple_redir_word = |i: &mut usize| -> bool {
+    // Skips one simple redirection/herestring target word (bounded <= 256 B; fails closed on
+    // `` ` ``, disallowed `$` forms, unclosed quotes, or overflow).
+    let skip_simple_redir_word = |i: &mut usize, allow_simple_dollar: bool| -> bool {
         while *i < len && matches!(bytes[*i], b' ' | b'\t') {
             *i += 1;
         }
@@ -8956,10 +9097,24 @@ fn resolve_bash_cd_targets_from_command(old_cwd: &str, command: &str) -> Vec<Str
         };
         while *i < len {
             match bytes[*i] {
-                b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>' => {
+                b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>' => {
                     return has_target;
                 }
+                // In Unix Bash, `\r` is NOT whitespace; failing closed avoids `\r# <<'EOF'`
+                // word-splitting differentials where `#` does not start a comment in Bash.
+                b'\r' => return false,
                 b'#' if !has_target => return false,
+                b'$' if allow_simple_dollar => {
+                    has_target = true;
+                    let start = *i;
+                    if !consume_simple_dollar(bytes, i, false) {
+                        return false;
+                    }
+                    rlen += *i - start;
+                    if rlen > 256 {
+                        return false;
+                    }
+                }
                 b'$' | b'`' => return false,
                 b'\'' => {
                     has_target = true;
@@ -8989,6 +9144,16 @@ fn resolve_bash_cd_targets_from_command(old_cwd: &str, command: &str) -> Vec<Str
                                 *i += 1;
                                 closed = true;
                                 break;
+                            }
+                            b'$' if allow_simple_dollar => {
+                                let start = *i;
+                                if !consume_simple_dollar(bytes, i, true) {
+                                    return false;
+                                }
+                                rlen += *i - start;
+                                if rlen > 256 {
+                                    return false;
+                                }
                             }
                             b'$' | b'`' => return false,
                             b'\\' if *i + 1 < len => {
@@ -9034,6 +9199,177 @@ fn resolve_bash_cd_targets_from_command(old_cwd: &str, command: &str) -> Vec<Str
         }
         has_target
     };
+
+    // Parses one POSIX heredoc delimiter word after `<<` or `<<-` (bounded <= 256 B).
+    // Performs quote removal and sets `quoted = true` if any character/part was quoted.
+    // Fails closed on missing/empty/overlong delimiter, unclosed quotes, `$`/`` ` ``/`\r`/`\n`/`\0`,
+    // or trailing backslash.
+    let parse_heredoc_delim = |i: &mut usize, strip_tabs: bool| -> Option<PendingHeredoc> {
+        while *i < len && matches!(bytes[*i], b' ' | b'\t') {
+            *i += 1;
+        }
+        let mut delim = String::new();
+        let mut has_token = false;
+        let mut quoted = false;
+        let push_delim_char = |delim: &mut String, ch: char| -> bool {
+            if matches!(ch, '\n' | '\r' | '\0') || delim.len() + ch.len_utf8() > 256 {
+                return false;
+            }
+            delim.push(ch);
+            true
+        };
+        while *i < len {
+            match bytes[*i] {
+                b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>' => {
+                    break;
+                }
+                // Reject `\r` adjacent to a heredoc delimiter: in Unix Bash `\r` is NOT
+                // whitespace, so `<<'EOF'\r\n` makes `"EOF\r"` the delimiter (desyncing against
+                // an `"EOF"` line).
+                b'\r' | b'\0' | b'$' | b'`' => return None,
+                b'#' if !has_token => return None,
+                b'\'' => {
+                    has_token = true;
+                    quoted = true;
+                    *i += 1;
+                    let mut closed = false;
+                    while *i < len {
+                        if bytes[*i] == b'\'' {
+                            *i += 1;
+                            closed = true;
+                            break;
+                        }
+                        let ch = command[*i..].chars().next()?;
+                        if !push_delim_char(&mut delim, ch) {
+                            return None;
+                        }
+                        *i += ch.len_utf8();
+                    }
+                    if !closed {
+                        return None;
+                    }
+                }
+                b'"' => {
+                    has_token = true;
+                    quoted = true;
+                    *i += 1;
+                    let mut closed = false;
+                    while *i < len {
+                        match bytes[*i] {
+                            b'"' => {
+                                *i += 1;
+                                closed = true;
+                                break;
+                            }
+                            b'$' | b'`' | b'\n' | b'\r' | b'\0' => return None,
+                            b'\\' if *i + 1 < len => match bytes[*i + 1] {
+                                b'"' | b'\\' => {
+                                    if !push_delim_char(&mut delim, bytes[*i + 1] as char) {
+                                        return None;
+                                    }
+                                    *i += 2;
+                                }
+                                b'\n' | b'\r' | b'\0' | b'$' | b'`' => return None,
+                                _ => {
+                                    if !push_delim_char(&mut delim, '\\') {
+                                        return None;
+                                    }
+                                    *i += 1;
+                                    let ch = command[*i..].chars().next()?;
+                                    if !push_delim_char(&mut delim, ch) {
+                                        return None;
+                                    }
+                                    *i += ch.len_utf8();
+                                }
+                            },
+                            b'\\' => return None,
+                            _ => {
+                                let ch = command[*i..].chars().next()?;
+                                if !push_delim_char(&mut delim, ch) {
+                                    return None;
+                                }
+                                *i += ch.len_utf8();
+                            }
+                        }
+                    }
+                    if !closed {
+                        return None;
+                    }
+                }
+                b'\\' if *i + 1 < len => {
+                    if matches!(bytes[*i + 1], b'\n' | b'\r' | b'\0' | b'$' | b'`') {
+                        return None;
+                    }
+                    has_token = true;
+                    quoted = true;
+                    *i += 1;
+                    let ch = command[*i..].chars().next()?;
+                    if !push_delim_char(&mut delim, ch) {
+                        return None;
+                    }
+                    *i += ch.len_utf8();
+                }
+                b'\\' => return None,
+                _ => {
+                    has_token = true;
+                    let ch = command[*i..].chars().next()?;
+                    if !push_delim_char(&mut delim, ch) {
+                        return None;
+                    }
+                    *i += ch.len_utf8();
+                }
+            }
+        }
+        if delim.is_empty() {
+            return None;
+        }
+        Some(PendingHeredoc {
+            delim,
+            strip_tabs,
+            quoted,
+        })
+    };
+
+    // Consumes all heredoc bodies queued on the just-terminated line starting at `*i` (the first
+    // byte after `\n`). Fails closed if EOF is reached before closing every queued heredoc, if a
+    // line only matches the delimiter after stripping trailing `\r` (preventing Unix Bash
+    // `EOF\r\ncd /etc\nEOF` delimiter-desync forgeries), or if an unquoted heredoc body contains
+    // disallowed expansions or line-continuation `\`.
+    let consume_pending_heredocs =
+        |i: &mut usize, pending_heredocs: &mut Vec<PendingHeredoc>| -> bool {
+            for hd in pending_heredocs.iter() {
+                let mut closed = false;
+                while *i < len {
+                    let line_start = *i;
+                    let mut line_end = line_start;
+                    while line_end < len && bytes[line_end] != b'\n' {
+                        line_end += 1;
+                    }
+                    let line = &command[line_start..line_end];
+                    *i = if line_end < len { line_end + 1 } else { len };
+                    let candidate = if hd.strip_tabs {
+                        line.trim_start_matches('\t')
+                    } else {
+                        line
+                    };
+                    if candidate == hd.delim {
+                        closed = true;
+                        break;
+                    }
+                    if candidate.strip_suffix('\r') == Some(hd.delim.as_str()) {
+                        return false;
+                    }
+                    if !hd.quoted && !is_safe_unquoted_heredoc_line(line) {
+                        return false;
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            pending_heredocs.clear();
+            true
+        };
 
     // Evaluates one simple command; returns `false` to abort parsing fail-closed (discarding
     // uncommitted targets from the current list).
@@ -9117,7 +9453,7 @@ fn resolve_bash_cd_targets_from_command(old_cwd: &str, command: &str) -> Vec<Str
     let mut aborted = false;
     while i < len {
         match bytes[i] {
-            b' ' | b'\t' | b'\r' => {
+            b' ' | b'\t' => {
                 cmd.flush();
                 i += 1;
             }
@@ -9127,16 +9463,38 @@ fn resolve_bash_cd_targets_from_command(old_cwd: &str, command: &str) -> Vec<Str
                 }
             }
             b'\n' if awaiting_rhs => {
-                // POSIX shell treats newlines after `&&` or `|` as continuations, NOT list terminators.
+                // POSIX shell treats newlines after `&&` or `|` as continuations, NOT list
+                // terminators, while any heredocs queued on this line still start right after `\n`.
+                // Keep `heredoc_staged_targets` staged until the list completes with `!awaiting_rhs`.
                 i += 1;
+                if !pending_heredocs.is_empty()
+                    && !consume_pending_heredocs(&mut i, &mut pending_heredocs)
+                {
+                    aborted = true;
+                    break;
+                }
             }
             b';' | b'\n' => {
-                if bytes[i] == b';' && !list_has_cmd {
+                let is_newline = bytes[i] == b'\n';
+                if !is_newline && !list_has_cmd {
                     aborted = true;
                     break;
                 }
                 if !list_has_cmd {
                     i += 1;
+                    if is_newline {
+                        if !pending_heredocs.is_empty()
+                            && !consume_pending_heredocs(&mut i, &mut pending_heredocs)
+                        {
+                            aborted = true;
+                            break;
+                        }
+                        if pending_heredocs.is_empty() {
+                            for cand in heredoc_staged_targets.drain(..) {
+                                push_unique_target(&mut committed_targets, old_cwd, cand);
+                            }
+                        }
+                    }
                     continue;
                 }
                 if awaiting_rhs
@@ -9153,8 +9511,25 @@ fn resolve_bash_cd_targets_from_command(old_cwd: &str, command: &str) -> Vec<Str
                     aborted = true;
                     break;
                 }
-                for cand in pending_targets.drain(..) {
-                    push_unique_target(&mut committed_targets, old_cwd, cand);
+                i += 1;
+                if is_newline
+                    && !pending_heredocs.is_empty()
+                    && !consume_pending_heredocs(&mut i, &mut pending_heredocs)
+                {
+                    aborted = true;
+                    break;
+                }
+                if pending_heredocs.is_empty() {
+                    for cand in heredoc_staged_targets
+                        .drain(..)
+                        .chain(pending_targets.drain(..))
+                    {
+                        push_unique_target(&mut committed_targets, old_cwd, cand);
+                    }
+                } else {
+                    for cand in pending_targets.drain(..) {
+                        push_unique_target(&mut heredoc_staged_targets, old_cwd, cand);
+                    }
                 }
                 final_and_targets = std::mem::take(&mut pending_and_targets);
                 final_and_changed_cwd = pending_and_changed_cwd;
@@ -9162,7 +9537,6 @@ fn resolve_bash_cd_targets_from_command(old_cwd: &str, command: &str) -> Vec<Str
                 saw_and_in_list = false;
                 pending_and_changed_cwd = false;
                 list_has_cmd = false;
-                i += 1;
             }
             b'&' if bytes.get(i + 1) == Some(&b'&') => {
                 if !list_has_cmd
@@ -9193,9 +9567,14 @@ fn resolve_bash_cd_targets_from_command(old_cwd: &str, command: &str) -> Vec<Str
                     &mut cur_cwd,
                 );
                 awaiting_rhs = false;
+                if cmd.in_word && cmd.cur_word.starts_with('{') {
+                    aborted = true;
+                    break;
+                }
                 cmd.flush();
+                let allow_simple_dollar = cmd.is_non_cd_known_cmd();
                 i += if bytes.get(i + 2) == Some(&b'>') { 3 } else { 2 };
-                if !skip_simple_redir_word(&mut i) {
+                if !skip_simple_redir_word(&mut i, allow_simple_dollar) {
                     aborted = true;
                     break;
                 }
@@ -9239,9 +9618,25 @@ fn resolve_bash_cd_targets_from_command(old_cwd: &str, command: &str) -> Vec<Str
                 awaiting_rhs = true;
                 i += 1;
             }
-            b'(' | b')' | b'$' | b'`' => {
+            b'(' | b')' | b'`' | b'\r' => {
                 aborted = true;
                 break;
+            }
+            b'$' => {
+                if !cmd.is_non_cd_known_cmd() || !consume_simple_dollar(bytes, &mut i, false) {
+                    aborted = true;
+                    break;
+                }
+                mark_list_cmd_started(
+                    &mut list_has_cmd,
+                    &mut final_and_targets,
+                    &mut final_and_changed_cwd,
+                    &mut committed_cwd,
+                    &mut cur_cwd,
+                );
+                awaiting_rhs = false;
+                cmd.in_word = true;
+                cmd.push_char('$');
             }
             b'{' | b'}'
                 if !cmd.in_word
@@ -9265,8 +9660,9 @@ fn resolve_bash_cd_targets_from_command(old_cwd: &str, command: &str) -> Vec<Str
                     &mut cur_cwd,
                 );
                 awaiting_rhs = false;
-                if bytes[i] == b'<' && bytes.get(i + 1) == Some(&b'<') {
-                    // Fail closed on heredocs / herestrings (`<<` / `<<<`).
+                if cmd.in_word && cmd.cur_word.starts_with('{') {
+                    // Fail closed on Bash `{varname}>` / `{varname}<<` fd-allocation redirections
+                    // (which can precede the real command word).
                     aborted = true;
                     break;
                 }
@@ -9280,17 +9676,46 @@ fn resolve_bash_cd_targets_from_command(old_cwd: &str, command: &str) -> Vec<Str
                 } else {
                     cmd.flush();
                 }
-                i += if matches!(
-                    (bytes[i], bytes.get(i + 1)),
-                    (b'>', Some(b'>' | b'&' | b'|')) | (b'<', Some(b'&' | b'>'))
-                ) {
-                    2
+                if bytes[i] == b'<' && bytes.get(i + 1) == Some(&b'<') {
+                    if !cmd.is_non_cd_known_cmd() {
+                        aborted = true;
+                        break;
+                    }
+                    if bytes.get(i + 2) == Some(&b'<') {
+                        // Herestring (`<<<word`) on a known non-`cd` command.
+                        i += 3;
+                        if !skip_simple_redir_word(&mut i, true) {
+                            aborted = true;
+                            break;
+                        }
+                    } else {
+                        // Heredoc (`<<DELIM` / `<<-DELIM`) on a known non-`cd` command.
+                        let strip_tabs = bytes.get(i + 2) == Some(&b'-');
+                        i += if strip_tabs { 3 } else { 2 };
+                        let Some(hd) = parse_heredoc_delim(&mut i, strip_tabs) else {
+                            aborted = true;
+                            break;
+                        };
+                        if pending_heredocs.len() >= 16 {
+                            aborted = true;
+                            break;
+                        }
+                        pending_heredocs.push(hd);
+                    }
                 } else {
-                    1
-                };
-                if !skip_simple_redir_word(&mut i) {
-                    aborted = true;
-                    break;
+                    let allow_simple_dollar = cmd.is_non_cd_known_cmd();
+                    i += if matches!(
+                        (bytes[i], bytes.get(i + 1)),
+                        (b'>', Some(b'>' | b'&' | b'|')) | (b'<', Some(b'&' | b'>'))
+                    ) {
+                        2
+                    } else {
+                        1
+                    };
+                    if !skip_simple_redir_word(&mut i, allow_simple_dollar) {
+                        aborted = true;
+                        break;
+                    }
                 }
             }
             b'\'' => {
@@ -9339,7 +9764,16 @@ fn resolve_bash_cd_targets_from_command(old_cwd: &str, command: &str) -> Vec<Str
                             closed = true;
                             break;
                         }
-                        b'$' | b'`' => {
+                        b'$' => {
+                            if !cmd.is_non_cd_known_cmd()
+                                || !consume_simple_dollar(bytes, &mut i, true)
+                            {
+                                aborted = true;
+                                break;
+                            }
+                            cmd.push_char('$');
+                        }
+                        b'`' => {
                             aborted = true;
                             break;
                         }
@@ -9416,8 +9850,12 @@ fn resolve_bash_cd_targets_from_command(old_cwd: &str, command: &str) -> Vec<Str
         }
     }
 
+    if awaiting_rhs || !pending_heredocs.is_empty() {
+        // Incomplete trailing `&&` / `|` or unclosed heredoc at EOF is a Bash parse error
+        // (Bash refuses to execute the entire command), so discard all targets fail-closed.
+        return Vec::new();
+    }
     if !aborted
-        && !awaiting_rhs
         && finish_simple_cmd(
             &mut cmd,
             &mut in_pipeline,
@@ -9428,8 +9866,9 @@ fn resolve_bash_cd_targets_from_command(old_cwd: &str, command: &str) -> Vec<Str
             &mut pending_and_changed_cwd,
         )
     {
-        for cand in pending_targets
+        for cand in heredoc_staged_targets
             .drain(..)
+            .chain(pending_targets.drain(..))
             .chain(pending_and_targets.drain(..))
             .chain(final_and_targets.drain(..))
         {
@@ -70948,6 +71387,292 @@ Content-Length: 2\r\n\r\n";
                 )
                 .is_empty(),
                 "backslash before ordinary letter inside double quotes MUST be preserved (NOT stripped to `sub`)"
+            );
+            // Heredocs (`<<` / `<<-`), herestrings (`<<<`), and read-only `$VAR` / `${VAR}`
+            // parameter expansions in known non-`cd` commands:
+            let synth_root = "/private/tmp/w-test/root";
+            let synth_sub = "/private/tmp/w-test/root/sub";
+            assert_eq!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub && python3 - <<'EOF'\nprint(\"hi\")\nEOF\necho done",
+                ),
+                vec![synth_sub.to_string()],
+                "cd followed by quoted heredoc and trailing command MUST resolve /sub"
+            );
+            assert_eq!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub && python3 - <<'EOF'\np='run.py'; s=open(p).read()\nprint(s)\nEOF\nsed -e 's/a/b/' run.py > /tmp/synth_scripts/run_local.py && python3 -I /tmp/synth_scripts/run_local.py",
+                ),
+                vec![synth_sub.to_string()],
+                "cd + python3 quoted heredoc + sed redirect + python3 chain MUST resolve /sub"
+            );
+            assert_eq!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub && cat <<- 'END'\n\tline\n\tEND",
+                ),
+                vec![synth_sub.to_string()],
+                "tab-stripped quoted heredoc (`<<- 'END'`) closing at EOF without trailing newline MUST resolve /sub"
+            );
+            assert_eq!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub && cat <<EOF\nhello $USER ${HOME}\nEOF\n",
+                ),
+                vec![synth_sub.to_string()],
+                "unquoted heredoc with read-only `$VAR` / `${{VAR}}` MUST resolve /sub"
+            );
+            assert_eq!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub && echo \"$FOO\" && ls $BAR && sed \"s/$A/${B}/\" run.py",
+                ),
+                vec![synth_sub.to_string()],
+                "plain `$VAR` / `${{VAR}}` in non-`cd` commands MUST resolve /sub"
+            );
+            assert_eq!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub && cat <<< \"hello $FOO\" && grep foo <<< 'bar'",
+                ),
+                vec![synth_sub.to_string()],
+                "herestrings (`<<<word`) on known non-`cd` commands MUST resolve /sub"
+            );
+            assert_eq!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub && cat <<'A' && cat <<'B'\ncd /etc\nA\ncd /var\nB\necho ok",
+                ),
+                vec![synth_sub.to_string()],
+                "multiple queued heredocs on one line MUST skip both bodies without emitting /etc or /var"
+            );
+            assert_eq!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "python3 - <<'EOF' &&\nprint(\"ok\")\nEOF\ncd /private/tmp/w-test/root/sub",
+                ),
+                vec![synth_sub.to_string()],
+                "heredoc body immediately after `&&\\n` continuation MUST consume body before parsing RHS `cd`"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub && cat <<'EOF'\nno closing marker",
+                )
+                .is_empty(),
+                "unclosed heredoc MUST fail closed and discard uncommitted cd target"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub && cat <<'EOF'",
+                )
+                .is_empty(),
+                "heredoc opened with no newline before EOF MUST fail closed"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub && cat <<EOF\n$(cd /etc)\nEOF",
+                )
+                .is_empty(),
+                "unquoted heredoc containing `$(cd /etc)` MUST fail closed"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub && cat <<EOF\n`cd /etc`\nEOF",
+                )
+                .is_empty(),
+                "unquoted heredoc containing backticks MUST fail closed"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub && read x <<EOF\n${CDPATH=/etc}\nEOF",
+                )
+                .is_empty(),
+                "unquoted heredoc containing parameter assignment `${{CDPATH=/etc}}` MUST fail closed"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cat <<EOF\nfoo \\\nEOF\ncd /etc\nEOF\n",
+                )
+                .is_empty(),
+                "unquoted heredoc trailing backslash line-continuation MUST fail closed (prevents delimiter swallowing)"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cat <<'EOF'\nEOF\r\ncd /etc\nEOF\n",
+                )
+                .is_empty(),
+                "CR-suffixed delimiter line `EOF\\r` MUST fail closed (prevents Unix Bash heredoc desync)"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cat <<'EOF'\r\nEOF\ncd /etc\nEOF\r\n",
+                )
+                .is_empty(),
+                "CR immediately after heredoc delimiter `<<'EOF'\\r` MUST fail closed"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cat <<'EOF'\ncd /etc\nEOF",
+                )
+                .is_empty(),
+                "heredoc body containing `cd /etc` MUST NOT emit /etc"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cat <<'EOF';\ncd /etc\nEOF\n",
+                )
+                .is_empty(),
+                "heredoc followed by `;\\n` MUST still consume body and NOT emit /etc"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cat <<'EOF' &\ncd /etc\nEOF\n",
+                )
+                .is_empty(),
+                "backgrounded heredoc followed by `&\\n` MUST still consume body and NOT emit /etc"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub <<'EOF'\nEOF",
+                )
+                .is_empty(),
+                "heredoc attached to `cd` itself MUST fail closed"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub <<< 'hi'",
+                )
+                .is_empty(),
+                "herestring attached to `cd` itself MUST fail closed"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "<<'EOF' cd /private/tmp/w-test/root/sub\nEOF",
+                )
+                .is_empty(),
+                "heredoc before command word is known MUST fail closed"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub && cat <<''\n\n",
+                )
+                .is_empty(),
+                "empty heredoc delimiter `<<''` MUST fail closed"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd $DIR",
+                )
+                .is_empty(),
+                "`cd $DIR` MUST fail closed"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd \"$DIR\"",
+                )
+                .is_empty(),
+                "`cd \"$DIR\"` MUST fail closed"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "FOO=$BAR exit 0; cd /private/tmp/w-test/root/sub",
+                )
+                .is_empty(),
+                "`$` before command word (`FOO=$BAR exit 0`) MUST fail closed"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub && echo ${CDPATH=/etc}",
+                )
+                .is_empty(),
+                "non-read-only `${{CDPATH=/etc}}` parameter assignment MUST fail closed"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub && echo $'hi\\' && cd /etc'",
+                )
+                .is_empty(),
+                "ANSI-C `$'...'` quoting MUST fail closed"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub && echo $\\\n(cd /etc)",
+                )
+                .is_empty(),
+                "backslash-newline spliced `$\\<nl>(` MUST fail closed"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub && echo \"$(cd /etc)\"",
+                )
+                .is_empty(),
+                "command substitution `\"$(cd /etc)\"` MUST fail closed"
+            );
+            // Astra audit tightenings: CR in herestring/unquoted word, `{fd}` redirection prefix,
+            // state-mutating builtins (`read CDPATH <<< /etc`), and EOF `awaiting_rhs` parse error.
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cat <<<foo\r# <<'EOF'\ncd /etc\nEOF\n",
+                )
+                .is_empty(),
+                "CR inside herestring word (`<<<foo\\r# <<'EOF'`) MUST fail closed and NOT emit /etc"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "{fd}<<'EOF' cd /private/tmp/w-test/root/sub\nEOF\n",
+                )
+                .is_empty(),
+                "Bash `{{fd}}<<` redirection prefix before command word MUST fail closed"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "read CDPATH <<< /etc; cd sub",
+                )
+                .is_empty(),
+                "state-mutating builtin `read CDPATH <<< /etc` MUST fail closed before subsequent `cd`"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    "cd /private/tmp/w-test/root/sub; : <<'TAG' &&\ntext\nTAG\n",
+                )
+                .is_empty(),
+                "EOF with trailing `&&` (`awaiting_rhs`) after heredoc is a Bash parse error and MUST return empty"
+            );
+            assert!(
+                resolve_bash_cd_targets_from_command(
+                    synth_root,
+                    ": <<'TAG'; cd /private/tmp/w-test/root/sub; : <<'TAG2' &&\nbody1\nTAG\nbody2\nTAG2\n",
+                )
+                .is_empty(),
+                "staged heredoc-line targets MUST NOT commit while `awaiting_rhs` is unresolved at EOF"
             );
         }
 
