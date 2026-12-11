@@ -13,6 +13,16 @@
 #      with 4m lifecycle heartbeats) before calling CompleteLifecycleAction(CONTINUE).
 #   4. With `--canary`, AWS rolls in staged checkpoints ([50, 100] on 2 nodes or [25, 50, 100] on 4+)
 #      with a bake window between batches so you can verify health before rolling the rest.
+# Emergency escape hatch (bypass graceful drain immediately):
+#   aws autoscaling delete-lifecycle-hook \
+#     --lifecycle-hook-name westmarch-verifier-graceful-drain \
+#     --auto-scaling-group-name westmarch-verifier-asg --region us-east-1
+#
+# Safety invariants (cannot brick upgrades):
+#   - MinHealthyPercentage=100 + AutoRollback=true: broken LT versions never replace healthy nodes.
+#   - Lifecycle hook uses DefaultResult=CONTINUE + HeartbeatTimeout=600s: if the drain watcher ever
+#     crashes, AWS automatically proceeds after 10m; hard cap is 30-55m even if a zombie TCP client
+#     holds :9444 open.
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
@@ -59,11 +69,11 @@ if [[ "$CANARY" == "true" ]]; then
     CHECKPOINTS="[50, 100]"
   fi
   PREFS=$(cat <<JSON
-{"MinHealthyPercentage": 100, "MaxHealthyPercentage": 150, "InstanceWarmup": 60, "SkipMatching": true, "CheckpointPercentages": ${CHECKPOINTS}, "CheckpointDelay": ${CHECKPOINT_DELAY}}
+{"MinHealthyPercentage": 100, "MaxHealthyPercentage": 150, "InstanceWarmup": 60, "SkipMatching": true, "AutoRollback": true, "CheckpointPercentages": ${CHECKPOINTS}, "CheckpointDelay": ${CHECKPOINT_DELAY}}
 JSON
 )
 else
-  PREFS='{"MinHealthyPercentage": 100, "MaxHealthyPercentage": 150, "InstanceWarmup": 60, "SkipMatching": true}'
+  PREFS='{"MinHealthyPercentage": 100, "MaxHealthyPercentage": 150, "InstanceWarmup": 60, "SkipMatching": true, "AutoRollback": true}'
 fi
 
 echo "Starting zero-downtime rollout of ${LT_NAME} v${LT_VERSION} on ${ASG_NAME} (desired=${DESIRED}, canary=${CANARY})..."
