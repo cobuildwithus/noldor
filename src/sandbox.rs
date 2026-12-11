@@ -5328,24 +5328,24 @@ impl PiiGuard {
             push_unique(warnings, "userEmail_marker");
         }
 
-        // 3. `CLAUDE.md` / `AGENTS.md` / `GEMINI.md` / `MEMORY.md` / `.cursorrules` / `<RULE[` markers.
-        if contains_instruction_injection_marker(text) {
-            push_unique(warnings, "instruction_file_leak");
-        }
-
-        // 4. Residual `<user_rules>` / `<user_information>` / `<skills>` / `<artifacts>` tags
-        //    and `/.agents/skills/` paths.
-        if contains_user_rules_or_info_tag(text) {
-            push_unique(warnings, "user_rules_block");
-        }
-        if contains_skills_tag_or_path(text) {
-            push_unique(warnings, "skills_block");
-        }
-        if contains_artifacts_tag(text) {
-            push_unique(warnings, "artifacts_block");
-        }
-
         if self.enforces_local_paths() {
+            // 3. `CLAUDE.md` / `AGENTS.md` / `GEMINI.md` / `MEMORY.md` / `.cursorrules` / `<RULE[` markers.
+            if contains_instruction_injection_marker(text) {
+                push_unique(warnings, "instruction_file_leak");
+            }
+
+            // 4. Residual `<user_rules>` / `<user_information>` / `<skills>` / `<artifacts>` tags
+            //    and `/.agents/skills/` paths.
+            if contains_user_rules_or_info_tag(text) {
+                push_unique(warnings, "user_rules_block");
+            }
+            if contains_skills_tag_or_path(text) {
+                push_unique(warnings, "skills_block");
+            }
+            if contains_artifacts_tag(text) {
+                push_unique(warnings, "artifacts_block");
+            }
+
             // 5. Personal `$HOME` path (raw + canonicalized, case-insensitive, plain / JSON-escaped /
             //    URL-encoded) AND generic `/Users/<name>`, `/home/<name>`, `C:\Users\<name>` paths.
             if self
@@ -5382,19 +5382,19 @@ impl PiiGuard {
             if contains_user_email_marker(&decoded) {
                 push_unique(warnings, "userEmail_marker");
             }
-            if contains_instruction_injection_marker(&decoded) {
-                push_unique(warnings, "instruction_file_leak");
-            }
-            if contains_user_rules_or_info_tag(&decoded) {
-                push_unique(warnings, "user_rules_block");
-            }
-            if contains_skills_tag_or_path(&decoded) {
-                push_unique(warnings, "skills_block");
-            }
-            if contains_artifacts_tag(&decoded) {
-                push_unique(warnings, "artifacts_block");
-            }
             if self.enforces_local_paths() {
+                if contains_instruction_injection_marker(&decoded) {
+                    push_unique(warnings, "instruction_file_leak");
+                }
+                if contains_user_rules_or_info_tag(&decoded) {
+                    push_unique(warnings, "user_rules_block");
+                }
+                if contains_skills_tag_or_path(&decoded) {
+                    push_unique(warnings, "skills_block");
+                }
+                if contains_artifacts_tag(&decoded) {
+                    push_unique(warnings, "artifacts_block");
+                }
                 if self
                     .home_dir_prefixes
                     .iter()
@@ -25078,7 +25078,30 @@ mod tests {
         assert!(!headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-anthropic-billing-header")));
         assert!(headers.iter().any(|(k, v)| k == "oai-device-id" && v == preserve_scrub.ephemeral_device_id()));
 
-        // 3. Explicit `--forbid-pii` literals and embedded secrets STILL fail closed!
+        // 3. Explicit `--forbid-pii` literals and embedded secrets STILL fail closed,
+        //    while local harness/repo paths (`MEMORY.md`, `/.agents/skills/`) pass when
+        //    `scrub_local_paths=false` and remain blocked when `scrub_local_paths=true`.
+        let memory_tool_body = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "messages": [{
+                "role": "user",
+                "content": "Touch /Users/alice/.claude/projects/demo/memory/MEMORY.md and /.agents/skills/demo/SKILL.md"
+            }]
+        })
+        .to_string();
+        assert!(
+            preserve_scrub
+                .sanitize_request_body(memory_tool_body.as_bytes(), None)
+                .is_ok(),
+            "tool-using scrub_local_paths=false must allow MEMORY.md and /.agents/skills/ paths"
+        );
+        assert!(
+            default_scrub
+                .sanitize_request_body(memory_tool_body.as_bytes(), None)
+                .is_err(),
+            "strict scrub_local_paths=true must still reject MEMORY.md / /.agents/skills/ markers"
+        );
+
         let forbid_body = serde_json::json!({
             "model": "gpt-6.2-astra",
             "input": [{ "role": "user", "content": "Run /Users/alice/repo/run.py with canary-secret-token" }]
