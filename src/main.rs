@@ -3105,20 +3105,125 @@ async fn maybe_compress_attested_split_request_async(
     }
 }
 
+/// Returns true iff an RFC 9110 `Accept-Encoding` parameter list explicitly specifies `q=0`
+/// (e.g. `q=0`, `q=0.0`, `q=0.00`, `q=0.000`), excluding that coding rather than requesting it.
+fn accept_encoding_has_zero_q(params: &str) -> bool {
+    params.split(';').any(|p| {
+        let Some((k, v)) = p.split_once('=') else {
+            return false;
+        };
+        if !k.trim().eq_ignore_ascii_case("q") {
+            return false;
+        }
+        let qv = v.trim();
+        matches!(qv, "0" | "0." | "0.0" | "0.00" | "0.000")
+    })
+}
+
+/// Strips HTTP response encodings unsupported by Noldor's verifier (`br`, `deflate`, `*`, etc.)
+/// across all `Accept-Encoding` header lines combined (RFC 9110 §5.3), preserving explicit `q=0`
+/// exclusions (e.g. `*;q=0`) and leaving signed HTTP requests (`Signature-Input`, `Signature`,
+/// AWS SigV4, `Authorization: Signature`) untouched. When `insert_if_absent` is true (unsigned
+/// non-WS `Scrub`-mode requests), inserts `Accept-Encoding: gzip, zstd, identity` if absent.
+fn sanitize_supported_accept_encoding_headers(
+    request_line: &str,
+    headers: &mut Vec<(String, String)>,
+    insert_if_absent: bool,
+) -> bool {
+    let req_lower = request_line.to_ascii_lowercase();
+    if req_lower.contains("x-amz-signature=")
+        || req_lower.contains("x-amz-signedheaders=")
+        || headers
+            .iter()
+            .any(|(k, v)| has_http_request_signature_header(k, v))
+    {
+        return false;
+    }
+    let mut saw_accept_encoding = false;
+    let mut kept: Vec<String> = Vec::new();
+    let mut dropped_any = false;
+    let mut has_zero_wildcard_or_identity = false;
+    for (k, v) in headers.iter() {
+        if !k.eq_ignore_ascii_case("accept-encoding") {
+            continue;
+        }
+        saw_accept_encoding = true;
+        for part in v.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (coding_raw, params) = trimmed
+                .split_once(';')
+                .map_or((trimmed, ""), |(c, p)| (c.trim(), p));
+            let coding = coding_raw.to_ascii_lowercase();
+            let is_zero_q = accept_encoding_has_zero_q(params);
+            if is_zero_q && matches!(coding.as_str(), "*" | "identity") {
+                has_zero_wildcard_or_identity = true;
+            }
+            if is_zero_q || matches!(coding.as_str(), "gzip" | "x-gzip" | "zstd" | "identity") {
+                kept.push(trimmed.to_string());
+            } else {
+                dropped_any = true;
+            }
+        }
+    }
+    if dropped_any {
+        let replacement = if kept.is_empty() {
+            if has_zero_wildcard_or_identity {
+                "*;q=0".to_string()
+            } else {
+                "identity".to_string()
+            }
+        } else {
+            kept.join(", ")
+        };
+        let mut updated_first = false;
+        headers.retain_mut(|(k, v)| {
+            if k.eq_ignore_ascii_case("accept-encoding") {
+                if !updated_first {
+                    *v = replacement.clone();
+                    updated_first = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        });
+        return true;
+    }
+    if !saw_accept_encoding && insert_if_absent {
+        headers.push((
+            "Accept-Encoding".to_string(),
+            "gzip, zstd, identity".to_string(),
+        ));
+        return true;
+    }
+    false
+}
+
 /// Runs `PiiGuard` on the HTTP request body AND headers before `parse_and_split_http_request`,
-/// rewriting `Content-Length` / `Content-Encoding` / anonymized tracking headers and stripping
-/// stale body-integrity headers (`Content-Digest`, `Repr-Digest`, `Digest`, `Content-MD5`)
-/// cleanly inside `raw_head` whenever body bytes or encoding change (`[R15-SC-M6]`).
+/// rewriting `Content-Length` / `Content-Encoding` / `Accept-Encoding` / anonymized tracking
+/// headers and stripping stale body-integrity headers (`Content-Digest`, `Repr-Digest`, `Digest`,
+/// `Content-MD5`) cleanly inside `raw_head` whenever body bytes or encoding change (`[R15-SC-M6]`).
 fn sanitize_local_http_request(
     raw_head: &mut Vec<u8>,
     body: Vec<u8>,
     pii_guard: &PiiGuard,
 ) -> Result<(Vec<u8>, PiiAuditReport)> {
+    let is_ws_upgrade = is_websocket_upgrade_request(raw_head);
+    let (request_line, mut headers) = parse_local_http_head(raw_head)?;
+
     if pii_guard.mode() == PiiMode::Off {
+        if sanitize_supported_accept_encoding_headers(&request_line, &mut headers, false) {
+            let rebuilt = build_local_http_head_bytes(&request_line, &headers, raw_head.len() + 64);
+            raw_head.zeroize();
+            *raw_head = rebuilt;
+        }
         return Ok((body, PiiAuditReport::default()));
     }
-
-    let (request_line, mut headers) = parse_local_http_head(raw_head)?;
 
     let content_encoding = {
         let parts: Vec<&str> = headers
@@ -3158,6 +3263,14 @@ fn sanitize_local_http_request(
         }
     }
 
+    // Rewrite/negotiate `Accept-Encoding` ONLY AFTER `audit_request_head` so Block mode and
+    // forbidden-literal checks always inspect the original header bytes first.
+    let accept_encoding_changed = sanitize_supported_accept_encoding_headers(
+        &request_line,
+        &mut headers,
+        pii_guard.mode() == PiiMode::Scrub && !is_ws_upgrade,
+    );
+
     let body_bytes_changed = new_body.as_slice() != body.as_slice();
     let body_len_changed = new_body.len() != body.len();
     let encoding_changed = new_encoding != content_encoding;
@@ -3170,6 +3283,7 @@ fn sanitize_local_http_request(
     if body_len_changed
         || encoding_changed
         || stripped_integrity_headers
+        || accept_encoding_changed
         || !sanitized_headers.is_empty()
     {
         if body_len_changed {
@@ -3792,7 +3906,10 @@ fn local_request_has_origin_header(raw_head: &[u8]) -> bool {
 /// (merged with user `--refuse-path` flags).
 fn default_refuse_paths_for_host(host: &str) -> Vec<String> {
     match host.to_ascii_lowercase().as_str() {
-        "api.anthropic.com" => vec!["/api/event_logging".to_string()],
+        "api.anthropic.com" => vec![
+            "/api/event_logging".to_string(),
+            "/api/hello".to_string(),
+        ],
         "chatgpt.com" => vec![
             "/backend-api/codex/models".to_string(),
             "/backend-api/codex/usage".to_string(),
@@ -4028,40 +4145,84 @@ fn audit_receipt_response_before_write_with_typed_secrets(
     (hard_blocks, soft_warnings)
 }
 
-/// Resolves `--verifier <host:port | IP:port>` to `(resolved_addr, is_literal_loopback)`.
-///
-/// Only literal loopback `SocketAddr` arguments (e.g. `127.0.0.1:7443`, `[::1]:7443`) set
-/// `is_literal_loopback = true`; DNS hostnames always return `is_literal_loopback = false` even
-/// if they resolve to loopback, preventing DNS-rebinding bypass of `--verifier-pubkey` pinning.
-async fn resolve_verifier_endpoint(raw: &str) -> Result<(SocketAddr, bool)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VerifierEndpointSpec {
+    Literal(SocketAddr),
+    Hostname(String, u16),
+}
+
+impl VerifierEndpointSpec {
+    fn is_literal_loopback(&self) -> bool {
+        matches!(self, Self::Literal(addr) if addr.ip().is_loopback())
+    }
+}
+
+/// Synchronously validates `--verifier <host:port | IP:port>` syntax (rejecting port `0`,
+/// whitespace, missing ports, and unbracketed IPv6) BEFORE any pinning check or DNS lookup.
+fn parse_verifier_endpoint_spec(raw: &str) -> Result<VerifierEndpointSpec> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         bail!("invalid --verifier address {raw:?}: expected <host:port> or <IP:port>");
     }
     if let Ok(addr) = trimmed.parse::<SocketAddr>() {
-        return Ok((addr, addr.ip().is_loopback()));
+        if addr.port() == 0 {
+            bail!("invalid --verifier address {raw:?}: port must be 1..=65535 (got 0)");
+        }
+        return Ok(VerifierEndpointSpec::Literal(addr));
     }
     let (host, port_str) = trimmed.rsplit_once(':').ok_or_else(|| {
         anyhow::anyhow!("invalid --verifier address {raw:?}: missing :port (expected <host:port>)")
     })?;
-    if host.is_empty() || host.contains(':') || port_str.parse::<u16>().is_err() {
+    let port = port_str.parse::<u16>().map_err(|_| {
+        anyhow::anyhow!(
+            "invalid --verifier address {raw:?}: expected <host:port> or <[ipv6]:port> with valid u16 port"
+        )
+    })?;
+    if host.is_empty() || host.contains(':') {
         bail!("invalid --verifier address {raw:?}: expected <host:port> or <[ipv6]:port> with valid u16 port");
     }
-    let resolved: Vec<SocketAddr> = timeout(
-        Duration::from_secs(10),
-        tokio::net::lookup_host(trimmed),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("DNS resolution timed out for --verifier {trimmed:?}"))?
-    .with_context(|| format!("resolve --verifier hostname {trimmed:?}"))?
-    .collect();
-    let addr = resolved
-        .iter()
-        .copied()
-        .find(SocketAddr::is_ipv4)
-        .or_else(|| resolved.first().copied())
-        .ok_or_else(|| anyhow::anyhow!("DNS resolution returned no addresses for --verifier {trimmed:?}"))?;
-    Ok((addr, false))
+    if port == 0 {
+        bail!("invalid --verifier address {raw:?}: port must be 1..=65535 (got 0)");
+    }
+    Ok(VerifierEndpointSpec::Hostname(host.to_string(), port))
+}
+
+async fn resolve_verifier_endpoint_spec(spec: &VerifierEndpointSpec) -> Result<SocketAddr> {
+    match spec {
+        VerifierEndpointSpec::Literal(addr) => Ok(*addr),
+        VerifierEndpointSpec::Hostname(host, port) => {
+            let target = format!("{host}:{port}");
+            let resolved: Vec<SocketAddr> =
+                timeout(Duration::from_secs(10), tokio::net::lookup_host(&target))
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!("DNS resolution timed out for --verifier {target:?}")
+                    })?
+                    .with_context(|| format!("resolve --verifier hostname {target:?}"))?
+                    .collect();
+            resolved
+                .iter()
+                .copied()
+                .find(SocketAddr::is_ipv4)
+                .or_else(|| resolved.first().copied())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("DNS resolution returned no addresses for --verifier {target:?}")
+                })
+        }
+    }
+}
+
+/// Resolves `--verifier <host:port | IP:port>` to `(resolved_addr, is_literal_loopback)`.
+///
+/// Only literal loopback `SocketAddr` arguments (e.g. `127.0.0.1:7443`, `[::1]:7443`) set
+/// `is_literal_loopback = true`; DNS hostnames always return `is_literal_loopback = false` even
+/// if they resolve to loopback, preventing DNS-rebinding bypass of `--verifier-pubkey` pinning.
+#[cfg(test)]
+async fn resolve_verifier_endpoint(raw: &str) -> Result<(SocketAddr, bool)> {
+    let spec = parse_verifier_endpoint_spec(raw)?;
+    let is_literal_loopback = spec.is_literal_loopback();
+    let addr = resolve_verifier_endpoint_spec(&spec).await?;
+    Ok((addr, is_literal_loopback))
 }
 
 fn validate_verifier_pinning(
@@ -5811,10 +5972,83 @@ async fn read_and_capture_local_http_request_with_expect<
     .await
 }
 
+/// Returns true iff `raw_head` is a bodyless `HEAD` probe (e.g. Claude Code's startup
+/// `HEAD /api/hello HTTP/1.1`) whose canonical path is explicitly listed in `normalized_refuse_paths`,
+/// with no `Transfer-Encoding` and no non-zero `Content-Length`. Such probes are answered locally
+/// with `404 Not Found` (or `403` if carrying a browser `Origin`) without opening an upstream
+/// connection and without latching `run_credential_capture_incomplete`.
+fn is_refused_bodyless_head_request(raw_head: &[u8], normalized_refuse_paths: &[String]) -> bool {
+    if normalized_refuse_paths.is_empty() {
+        return false;
+    }
+    let head_slice = match raw_head.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(pos) => &raw_head[..pos],
+        None => return false,
+    };
+    let mut lines = head_slice.split(|&b| b == b'\n');
+    let Some(first_line) = lines.next() else {
+        return false;
+    };
+    let first_line = first_line.strip_suffix(b"\r").unwrap_or(first_line);
+    let Ok(req_line) = std::str::from_utf8(first_line) else {
+        return false;
+    };
+    let mut parts = req_line.split(' ');
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if method != "HEAD" || !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return false;
+    }
+    if !target.starts_with('/')
+        || target.contains('#')
+        || !target.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    {
+        return false;
+    }
+    let target_path = target.split_once('?').map_or(target, |(p, _)| p);
+    if target_path.contains("//")
+        || target_path.contains('\\')
+        || target_path.contains(';')
+        || target_path.contains('%')
+        || target_path.split('/').any(|seg| seg == "." || seg == "..")
+    {
+        return false;
+    }
+    if local_request_has_transfer_encoding(raw_head) {
+        return false;
+    }
+    let mut seen_content_length = false;
+    for line in lines {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return false;
+        };
+        let name = line[..colon].trim_ascii();
+        let val = line[colon + 1..].trim_ascii();
+        if name.eq_ignore_ascii_case(b"content-length") {
+            if seen_content_length || val.is_empty() || !val.iter().all(|&b| b == b'0') {
+                return false;
+            }
+            seen_content_length = true;
+        } else if name.eq_ignore_ascii_case(b"expect") {
+            return false;
+        }
+    }
+    let req_path = local_request_path(raw_head);
+    path_matches_refuse_list(&req_path, normalized_refuse_paths)
+}
+
 /// Like [`read_and_capture_local_http_request_with_expect`], additionally enforcing an absolute
 /// wall-clock deadline (`body_complete_timeout`) across the entire request body and chunked
 /// trailer phase alongside the renewable per-read `idle_read_timeout` so slow trickle bodies
 /// cannot hold local relay connection permits indefinitely (`[R15-SC-M5]`).
+#[cfg(test)]
 async fn read_and_capture_local_http_request_with_expect_and_body_timeout<
     S: tokio::io::AsyncRead + AsyncWrite + Unpin,
 >(
@@ -5822,6 +6056,32 @@ async fn read_and_capture_local_http_request_with_expect_and_body_timeout<
     partial_head: &mut Zeroizing<Vec<u8>>,
     tracker: &StdMutex<RunCredentialTracker>,
     any_incomplete: &AtomicBool,
+    idle_read_timeout: Option<Duration>,
+    interim_write_timeout: Option<Duration>,
+    body_complete_timeout: Option<Duration>,
+) -> std::result::Result<Option<(Vec<u8>, Vec<u8>)>, HttpRequestReadError> {
+    read_and_capture_local_http_request_with_refuse_paths(
+        stream,
+        partial_head,
+        tracker,
+        any_incomplete,
+        &[],
+        idle_read_timeout,
+        interim_write_timeout,
+        body_complete_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_and_capture_local_http_request_with_refuse_paths<
+    S: tokio::io::AsyncRead + AsyncWrite + Unpin,
+>(
+    stream: &mut S,
+    partial_head: &mut Zeroizing<Vec<u8>>,
+    tracker: &StdMutex<RunCredentialTracker>,
+    any_incomplete: &AtomicBool,
+    normalized_refuse_paths: &[String],
     idle_read_timeout: Option<Duration>,
     interim_write_timeout: Option<Duration>,
     body_complete_timeout: Option<Duration>,
@@ -5847,7 +6107,10 @@ async fn read_and_capture_local_http_request_with_expect_and_body_timeout<
     // Immediately record request credentials from the arrived head BEFORE reading any body bytes!
     capture_request_head_credentials_into(tracker, any_incomplete, partial_head.as_slice());
 
-    let raw_head = Zeroizing::new(std::mem::take(&mut **partial_head));
+    let mut raw_head = Zeroizing::new(std::mem::take(&mut **partial_head));
+    if is_refused_bodyless_head_request(&raw_head, normalized_refuse_paths) {
+        return Ok(Some((std::mem::take(&mut *raw_head), Vec::new())));
+    }
     let mut chunked_cancel_guard = ChunkedTrailerCancelGuard {
         active: local_request_has_transfer_encoding(&raw_head),
         tracker,
@@ -9591,11 +9854,12 @@ async fn handle_local_relay_socket(
                 let _ = local_sock.shutdown().await;
                 break;
             }
-            req_res = read_and_capture_local_http_request_with_expect_and_body_timeout(
+            req_res = read_and_capture_local_http_request_with_refuse_paths(
                 &mut local_sock,
                 &mut partial_head,
                 &ctx.run_credentials,
                 &ctx.any_incomplete_response_audit,
+                &ctx.normalized_refuse_paths,
                 Some(LOCAL_RELAY_HTTP_IDLE_READ_TIMEOUT),
                 Some(LOCAL_RELAY_HTTP_INTERIM_WRITE_TIMEOUT),
                 Some(LOCAL_RELAY_HTTP_BODY_COMPLETE_TIMEOUT),
@@ -9631,15 +9895,23 @@ async fn handle_local_relay_socket(
 
         // Reject cross-site browser requests (CSWSH / DNS rebinding) carrying an `Origin` header.
         if local_request_has_origin_header(&raw_head) {
+            let is_head_method = raw_head.starts_with(b"HEAD ");
             raw_head.zeroize();
             warn!("[relay] {peer}: rejecting local HTTP/WS request with browser Origin header");
-            write_json_http_error(
-                &mut local_sock,
-                "403 Forbidden",
-                "browser_origin_rejected",
-                "local noldor relay rejects requests carrying a browser Origin header",
-            )
-            .await;
+            if is_head_method {
+                let _ = local_sock
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+                let _ = local_sock.shutdown().await;
+            } else {
+                write_json_http_error(
+                    &mut local_sock,
+                    "403 Forbidden",
+                    "browser_origin_rejected",
+                    "local noldor relay rejects requests carrying a browser Origin header",
+                )
+                .await;
+            }
             break;
         }
 
@@ -10400,14 +10672,15 @@ async fn cmd_relay(
     // until every in-flight blocking filesystem write completes even on shutdown timeout.
     let out_dir_lock = Arc::new(acquire_out_dir_exclusive_lock(&out_dir)?);
 
-    let (verifier_addr, verifier_is_literal_loopback) = resolve_verifier_endpoint(&verifier).await?;
+    let verifier_spec = parse_verifier_endpoint_spec(&verifier)?;
     let pinned_vk = validate_verifier_pinning(
         &verifier,
-        verifier_is_literal_loopback,
+        verifier_spec.is_literal_loopback(),
         verifier_pubkey_path.as_deref(),
         allow_unpinned_verifier,
         "relay",
     )?;
+    let verifier_addr = resolve_verifier_endpoint_spec(&verifier_spec).await?;
 
     let summary_only = resolve_effective_summary_only_mode(summary_only, &signing);
     let mut relay_cfg = RelayConfig::production(
@@ -10973,28 +11246,65 @@ fn audit_child_streams_after_run_with_capture_status(
     }
 
     let typed_creds = tracked_credentials.typed_slices();
-    let stdout_hard_tags: Vec<String> = if !stdout_bytes.is_empty() {
-        pii_guard
-            .audit_response_for_receipt_with_typed_secrets(stdout_bytes, &[], &typed_creds)
-            .into_iter()
-            .filter(|tag| is_hard_block_response_audit_tag(tag))
-            .collect()
+    let stdout_all_tags: Vec<String> = if !stdout_bytes.is_empty() {
+        pii_guard.audit_response_for_receipt_with_typed_secrets(stdout_bytes, &[], &typed_creds)
     } else {
         Vec::new()
     };
-    let stderr_hard_tags: Vec<String> = if !stderr_was_empty {
-        pii_guard
-            .audit_response_for_receipt_with_typed_secrets(stderr_bytes, &[], &typed_creds)
-            .into_iter()
-            .filter(|tag| is_hard_block_response_audit_tag(tag))
-            .collect()
+    let stderr_all_tags: Vec<String> = if !stderr_was_empty {
+        pii_guard.audit_response_for_receipt_with_typed_secrets(stderr_bytes, &[], &typed_creds)
     } else {
         Vec::new()
     };
     drop(typed_creds);
+    let stdout_hard_tags: Vec<String> = stdout_all_tags
+        .iter()
+        .filter(|tag| is_hard_block_response_audit_tag(tag))
+        .cloned()
+        .collect();
+    let stderr_hard_tags: Vec<String> = stderr_all_tags
+        .iter()
+        .filter(|tag| is_hard_block_response_audit_tag(tag))
+        .cloned()
+        .collect();
 
     let overflow_blocked = tracked_credentials.is_overflowed();
     let incomplete_capture_blocked = tracked_credentials.is_incomplete_capture();
+    // In `Scrub` mode, if child `stdout` has ZERO audit findings (neither hard nor soft) and local
+    // `stderr` contains ONLY benign OS/workspace path tags (`personal_home_path` / `macos_temp_hash`,
+    // e.g. Codex macOS startup logs) with zero secrets, soft warnings, or forbidden literals, omit
+    // & zeroize `stderr` without failing the verified run. `Block` mode, any secret/forbidden-literal
+    // hit, or any stdout finding still fails closed and suppresses BOTH streams.
+    let stderr_only_benign_local_paths = pii_guard.mode() == PiiMode::Scrub
+        && stdout_all_tags.is_empty()
+        && !stderr_all_tags.is_empty()
+        && stderr_all_tags
+            .iter()
+            .all(|t| matches!(t.as_str(), "personal_home_path" | "macos_temp_hash"))
+        && !overflow_blocked
+        && !incomplete_capture_blocked
+        && !capture_incomplete;
+    if stderr_only_benign_local_paths {
+        let cli_output = String::from_utf8_lossy(stdout_bytes).into_owned();
+        stdout_bytes.zeroize();
+        stdout_bytes.clear();
+        stderr_bytes.zeroize();
+        stderr_bytes.clear();
+        return AuditedChildOutputs {
+            cli_output: Some(cli_output),
+            cli_output_redacted: false,
+            filtered_stderr: None,
+            stderr_omitted_reason: Some(format!(
+                "omitted local path metadata in child stderr: {stderr_hard_tags:?}"
+            )),
+            child_secret_leak_error: None,
+            child_pii_error: None,
+            credential_tracker_overflow_blocked: false,
+            stream_capture_incomplete_blocked: false,
+            stream_capture_incomplete_reason: None,
+        };
+    }
+
     let has_child_block = !stdout_hard_tags.is_empty()
         || !stderr_hard_tags.is_empty()
         || overflow_blocked
@@ -12448,7 +12758,15 @@ async fn cmd_run(
     let mut verifier_stop_guard = StopNotifyOnDrop(None);
     let (verifier_addr, pinned_vk, saved_vk_path, ephemeral_verifier_task) = match verifier {
         Some(raw_verifier) => {
-            let (addr, is_literal_loopback) = resolve_verifier_endpoint(&raw_verifier).await?;
+            let spec = parse_verifier_endpoint_spec(&raw_verifier)?;
+            let vk = validate_verifier_pinning(
+                &raw_verifier,
+                spec.is_literal_loopback(),
+                verifier_pubkey_path.as_deref(),
+                allow_unpinned_verifier,
+                "run",
+            )?;
+            let addr = resolve_verifier_endpoint_spec(&spec).await?;
             if enforce_unique_task_nullifier
                 || allow_shared_google_consumer_project
                 || require_commit_before_decrypt
@@ -12464,13 +12782,6 @@ async fn cmd_run(
                     format_model_policy(model_policy.as_ref())
                 );
             }
-            let vk = validate_verifier_pinning(
-                &raw_verifier,
-                is_literal_loopback,
-                verifier_pubkey_path.as_deref(),
-                allow_unpinned_verifier,
-                "run",
-            )?;
             let vk_path_str = verifier_pubkey_path
                 .as_ref()
                 .map(|p| p.display().to_string())
@@ -12558,7 +12869,7 @@ async fn cmd_run(
             (
                 "api.anthropic.com".to_string(),
                 base_url,
-                vec!["/api/event_logging".to_string()],
+                default_refuse_paths_for_host("api.anthropic.com"),
                 ws,
             )
         }
@@ -12572,10 +12883,7 @@ async fn cmd_run(
             (
                 DEFAULT_AGY_UPSTREAM_HOST.to_string(),
                 base_url,
-                vec![
-                    "/v1internal:recordTrajectoryAnalytics".to_string(),
-                    "/v1internal:recordCodeAssistMetrics".to_string(),
-                ],
+                default_refuse_paths_for_host(DEFAULT_AGY_UPSTREAM_HOST),
                 ws,
             )
         }
@@ -15550,7 +15858,10 @@ mod tests {
         // 2. Provider default telemetry refuse paths.
         assert_eq!(
             default_refuse_paths_for_host("api.anthropic.com"),
-            vec!["/api/event_logging".to_string()]
+            vec![
+                "/api/event_logging".to_string(),
+                "/api/hello".to_string(),
+            ]
         );
         let codex_refuse = default_refuse_paths_for_host("chatgpt.com");
         assert!(codex_refuse.contains(&"/backend-api/codex/models".to_string()));
@@ -24294,6 +24605,9 @@ mod tests {
             "",
             "verifier.westmarch.org",
             "verifier.westmarch.org:abc",
+            "verifier.westmarch.org:0",
+            "127.0.0.1:0",
+            "[::1]:0",
             "bad host:9444",
             "2001:db8::1:9444",
         ] {
@@ -24301,6 +24615,239 @@ mod tests {
                 resolve_verifier_endpoint(bad).await.is_err(),
                 "invalid verifier spec {bad:?} must fail closed"
             );
+        }
+
+        // Pinning fails closed BEFORE DNS resolution on unresolvable hostnames without pubkey.
+        let unresolvable_spec = parse_verifier_endpoint_spec("nonexistent.invalid:9444")
+            .expect("syntax valid before pinning");
+        assert!(!unresolvable_spec.is_literal_loopback());
+        assert!(
+            validate_verifier_pinning(
+                "nonexistent.invalid:9444",
+                unresolvable_spec.is_literal_loopback(),
+                None,
+                false,
+                "relay",
+            )
+            .is_err(),
+            "missing --verifier-pubkey must fail closed before DNS resolution"
+        );
+
+        // `Accept-Encoding` strips unsupported `br`/`deflate`/`*` across all PII modes, preserves
+        // `*;q=0`, audits BEFORE stripping (so forbidden literals in dropped tokens fail closed),
+        // and respects RFC 8941 `Signature-Input` coverage.
+        {
+            let guard_scrub = PiiGuard::new(PiiMode::Scrub);
+            let mut head = b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nContent-Length: 2\r\n\r\n".to_vec();
+            let (_body, report) = sanitize_local_http_request(&mut head, b"{}".to_vec(), &guard_scrub)
+                .expect("scrub strips unsupported Accept-Encoding tokens");
+            let head_str = String::from_utf8(head).unwrap();
+            assert!(head_str.contains("Accept-Encoding: gzip, zstd\r\n"), "got: {head_str}");
+            assert!(!head_str.contains("br") && !head_str.contains("deflate"));
+            assert!(report.scrubbed_fields.is_empty());
+
+            // Preserves explicit `*;q=0` exclusion so identity is not silently re-enabled.
+            let mut h_q0 = b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nAccept-Encoding: gzip, br, *;q=0\r\nContent-Length: 2\r\n\r\n".to_vec();
+            sanitize_local_http_request(&mut h_q0, b"{}".to_vec(), &guard_scrub)
+                .expect("scrub preserves *;q=0");
+            let h_q0_str = String::from_utf8(h_q0).unwrap();
+            assert!(h_q0_str.contains("Accept-Encoding: gzip, *;q=0\r\n"), "got: {h_q0_str}");
+
+            // Absent `Accept-Encoding` in Scrub mode adds explicit safe encodings.
+            let mut h_absent = b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: 2\r\n\r\n".to_vec();
+            sanitize_local_http_request(&mut h_absent, b"{}".to_vec(), &guard_scrub)
+                .expect("scrub inserts safe Accept-Encoding when absent");
+            let h_absent_str = String::from_utf8(h_absent).unwrap();
+            assert!(h_absent_str.contains("Accept-Encoding: gzip, zstd, identity\r\n"), "got: {h_absent_str}");
+
+            // Preserves explicit `*;q=0` exclusion even when split across repeated headers.
+            let mut h_split = b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nAccept-Encoding: br\r\nAccept-Encoding: *;q=0\r\nContent-Length: 2\r\n\r\n".to_vec();
+            sanitize_local_http_request(&mut h_split, b"{}".to_vec(), &guard_scrub)
+                .expect("repeated Accept-Encoding headers combine before filtering");
+            let h_split_str = String::from_utf8(h_split).unwrap();
+            assert!(h_split_str.contains("Accept-Encoding: *;q=0\r\n"), "got: {h_split_str}");
+            assert!(!h_split_str.contains("identity"), "must not re-enable identity over *;q=0: {h_split_str}");
+
+            // Signed HTTP requests (RFC 9421 Signature-Input, AWS SigV4, Authorization: Signature)
+            // are NOT mutated (neither filtered nor inserted).
+            let mut h_sig = b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nSignature-Input: sig1=(\"accept-encoding\")\r\nAccept-Encoding: gzip, br\r\nContent-Length: 2\r\n\r\n".to_vec();
+            sanitize_local_http_request(&mut h_sig, b"{}".to_vec(), &guard_scrub)
+                .expect("signed accept-encoding preserved");
+            let h_sig_str = String::from_utf8(h_sig).unwrap();
+            assert!(h_sig_str.contains("Accept-Encoding: gzip, br\r\n"), "got: {h_sig_str}");
+
+            let mut h_sigv4 = b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nAuthorization: AWS4-HMAC-SHA256 Credential=AKIA/20261211/us-east-1/bedrock/aws4_request\r\nX-Amz-Date: 20261211T000000Z\r\nContent-Length: 2\r\n\r\n".to_vec();
+            sanitize_local_http_request(&mut h_sigv4, b"{}".to_vec(), &guard_scrub)
+                .expect("SigV4 request untouched");
+            let h_sigv4_str = String::from_utf8(h_sigv4).unwrap();
+            assert!(!h_sigv4_str.to_ascii_lowercase().contains("accept-encoding:"), "must not insert Accept-Encoding on SigV4: {h_sigv4_str}");
+
+            let mut h_qs_sigv4 = b"POST /v1/messages?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-SignedHeaders=accept-encoding;host&X-Amz-Signature=deadbeef HTTP/1.1\r\nHost: api.anthropic.com\r\nAccept-Encoding: gzip, br\r\nContent-Length: 2\r\n\r\n".to_vec();
+            sanitize_local_http_request(&mut h_qs_sigv4, b"{}".to_vec(), &guard_scrub)
+                .expect("query-signed SigV4 request untouched");
+            let h_qs_sigv4_str = String::from_utf8(h_qs_sigv4).unwrap();
+            assert!(h_qs_sigv4_str.contains("Accept-Encoding: gzip, br\r\n"), "must not mutate query-signed SigV4 Accept-Encoding: {h_qs_sigv4_str}");
+
+            // Block mode audits raw `Accept-Encoding` BEFORE dropping unsupported tokens.
+            let guard_block_lit = PiiGuard::new(PiiMode::Block)
+                .with_forbidden_literals(vec!["canary-encoding".to_string()]);
+            let mut h_forbid = b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nAccept-Encoding: gzip, canary-encoding\r\nContent-Length: 2\r\n\r\n".to_vec();
+            assert!(
+                sanitize_local_http_request(&mut h_forbid, b"{}".to_vec(), &guard_block_lit).is_err(),
+                "forbidden literal inside dropped Accept-Encoding token MUST fail closed in Block mode"
+            );
+
+            // Also works in Block mode (transport negotiation is not PII) and Off mode!
+            for mode in [PiiMode::Block, PiiMode::Off] {
+                let guard = PiiGuard::new(mode);
+                let mut h = b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nAccept-Encoding: br, *\r\nContent-Length: 2\r\n\r\n".to_vec();
+                sanitize_local_http_request(&mut h, b"{}".to_vec(), &guard)
+                    .expect("Accept-Encoding filter must not trip Block or Off mode");
+                let hs = String::from_utf8(h).unwrap();
+                assert!(hs.contains("Accept-Encoding: identity\r\n"), "got: {hs}");
+            }
+        }
+
+        // Refused bodyless `HEAD /api/hello` (using shared Claude host defaults) does NOT latch
+        // incomplete credential capture, accepts `Content-Length: 00`, rejects duplicate
+        // `Content-Length: 0`, and non-refused `HEAD /v1/messages` STILL fails closed!
+        {
+            let refuse: Vec<String> = default_refuse_paths_for_host("api.anthropic.com")
+                .iter()
+                .map(|p| normalize_url_path(p))
+                .collect();
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                let _ = client
+                    .write_all(b"HEAD /api/hello HTTP/1.1\r\nHost: 127.0.0.1:8443\r\nContent-Length: 00\r\nUser-Agent: claude-code\r\n\r\n")
+                    .await;
+                let _ = client.shutdown().await;
+            });
+            let tracker = StdMutex::new(RunCredentialTracker::default());
+            let any_incomplete = AtomicBool::new(false);
+            let mut partial = Zeroizing::new(Vec::new());
+            let (head, body) = read_and_capture_local_http_request_with_refuse_paths(
+                &mut server,
+                &mut partial,
+                &tracker,
+                &any_incomplete,
+                &refuse,
+                Some(Duration::from_secs(2)),
+                Some(Duration::from_secs(2)),
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .expect("refused HEAD /api/hello with Content-Length: 00 must read cleanly")
+            .expect("must return head");
+            assert!(body.is_empty());
+            assert_eq!(local_request_path(&head), "/api/hello");
+            assert!(!any_incomplete.load(Ordering::SeqCst));
+            assert!(!tracker.lock().unwrap().is_incomplete());
+
+            // Duplicate Content-Length on HEAD /api/hello MUST NOT use the refused-HEAD shortcut.
+            assert!(!is_refused_bodyless_head_request(
+                b"HEAD /api/hello HTTP/1.1\r\nHost: 127.0.0.1:8443\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+                &refuse,
+            ));
+
+            // Non-refused `HEAD /v1/messages` MUST still fail closed and latch incomplete capture!
+            let (mut c2, mut s2) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                let _ = c2
+                    .write_all(b"HEAD /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:8443\r\n\r\n")
+                    .await;
+                let _ = c2.shutdown().await;
+            });
+            let mut partial2 = Zeroizing::new(Vec::new());
+            let err = read_and_capture_local_http_request_with_refuse_paths(
+                &mut s2,
+                &mut partial2,
+                &tracker,
+                &any_incomplete,
+                &refuse,
+                Some(Duration::from_secs(2)),
+                Some(Duration::from_secs(2)),
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .expect_err("non-refused HEAD /v1/messages must fail closed");
+            assert!(matches!(err, HttpRequestReadError::Malformed(_)));
+            assert!(any_incomplete.load(Ordering::SeqCst));
+        }
+
+        // Benign local path tags ONLY in child stderr (Scrub mode) omit & zeroize stderr without
+        // failing a clean run, while Block mode, stdout soft/hard tags, forbidden literals, or
+        // tracked credentials still fail closed!
+        {
+            let guard_scrub = PiiGuard::new(PiiMode::Scrub)
+                .with_forbidden_literals(vec!["canary-stderr-secret".to_string()]);
+            let empty_tracker = RunCredentialTracker::default();
+            let mut ok_stdout = b"Audit summary: 120 rows verified.\n".to_vec();
+            let mut path_stderr = b"warn: temp dir /var/folders/ab/cdef1234567890ghij/T/codex\n".to_vec();
+            let audited = audit_child_streams_after_run(
+                &guard_scrub,
+                &empty_tracker,
+                &mut ok_stdout,
+                &mut path_stderr,
+                false,
+                false,
+                false,
+            );
+            assert_eq!(
+                audited.cli_output.as_deref(),
+                Some("Audit summary: 120 rows verified.\n")
+            );
+            assert!(!audited.cli_output_redacted);
+            assert!(audited.filtered_stderr.is_none());
+            assert!(audited.stderr_omitted_reason.is_some());
+            assert!(audited.child_pii_error.is_none());
+            assert!(path_stderr.is_empty());
+
+            // Soft `generic_home_path` in stdout combined with stderr path MUST still fail closed!
+            let mut soft_stdout = b"Check /Users/someoneelse/file.txt\n".to_vec();
+            let mut path_stderr_soft = b"warn: temp dir /var/folders/ab/cdef1234567890ghij/T/codex\n".to_vec();
+            let audited_soft = audit_child_streams_after_run(
+                &guard_scrub,
+                &empty_tracker,
+                &mut soft_stdout,
+                &mut path_stderr_soft,
+                false,
+                false,
+                false,
+            );
+            assert!(audited_soft.cli_output.is_none());
+            assert!(audited_soft.child_pii_error.is_some());
+
+            // Forbidden literal combined with stderr path MUST still fail closed!
+            let mut ok_stdout_lit = b"Clean stdout.\n".to_vec();
+            let mut lit_stderr = b"warn: /var/folders/ab/cdef1234567890ghij/T/codex canary-stderr-secret\n".to_vec();
+            let audited_lit = audit_child_streams_after_run(
+                &guard_scrub,
+                &empty_tracker,
+                &mut ok_stdout_lit,
+                &mut lit_stderr,
+                false,
+                false,
+                false,
+            );
+            assert!(audited_lit.cli_output.is_none());
+            assert!(audited_lit.child_pii_error.is_some());
+
+            // In Block mode, the exact same stderr MUST still suppress both streams & fail closed!
+            let guard_block = PiiGuard::new(PiiMode::Block);
+            let mut ok_stdout2 = b"Audit summary.\n".to_vec();
+            let mut path_stderr2 = b"warn: temp dir /var/folders/ab/cdef1234567890ghij/T/codex\n".to_vec();
+            let audited_block = audit_child_streams_after_run(
+                &guard_block,
+                &empty_tracker,
+                &mut ok_stdout2,
+                &mut path_stderr2,
+                false,
+                false,
+                false,
+            );
+            assert!(audited_block.cli_output.is_none());
+            assert!(audited_block.child_pii_error.is_some());
         }
 
         // CLI parser accepts DNS host:port for both `relay` and `run`.

@@ -8148,23 +8148,45 @@ fn parse_anthropic_harness_cwd_update(text: &str) -> Option<(&str, &str)> {
     .then_some((new_path, old_path))
 }
 
+fn valid_output_config(v: &Value) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    obj.len() == 1
+        && obj.get("effort").and_then(Value::as_str).is_some_and(|e| {
+            !e.is_empty()
+                && e.len() <= 32
+                && e.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        })
+}
+
 /// Extracts text from an Anthropic `role: "system"` transcript item iff its JSON object shape
 /// strictly matches the Claude Code harness system-message envelope (exact `"role": "system"`,
-/// allowlisted keys `role | content | cache_control`, optional valid `cache_control`, and either
-/// a plain string `"content"` or a 1-element `[{"type":"text","text":..., optional cache_control}]`).
-fn extract_anthropic_harness_system_item_text(item: &Value) -> Option<&str> {
+/// allowlisted keys `role | content | cache_control` plus optional valid `output_config` ONLY
+/// when `allow_output_config` is true for attested Turn 1 `# Environment` items, and either a
+/// plain string `"content"` or a 1-element `[{"type":"text","text":..., optional cache_control}]`).
+fn extract_anthropic_harness_system_item_text(
+    item: &Value,
+    allow_output_config: bool,
+) -> Option<&str> {
     let obj = item.as_object()?;
     if obj.get("role").and_then(Value::as_str) != Some("system") {
         return None;
     }
-    if !obj
-        .keys()
-        .all(|k| matches!(k.as_str(), "role" | "content" | "cache_control"))
-    {
+    if !obj.keys().all(|k| {
+        matches!(k.as_str(), "role" | "content" | "cache_control")
+            || (allow_output_config && k == "output_config")
+    }) {
         return None;
     }
     if let Some(cc) = obj.get("cache_control")
         && !valid_cache_control(cc)
+    {
+        return None;
+    }
+    if let Some(oc) = obj.get("output_config")
+        && !valid_output_config(oc)
     {
         return None;
     }
@@ -8196,7 +8218,7 @@ fn extract_anthropic_harness_system_item_text(item: &Value) -> Option<&str> {
 /// `messages[]` transcript by scanning `role: "system"` items in reverse order.
 fn extract_latest_attested_primary_cwd(messages: &[Value]) -> Option<String> {
     for item in messages.iter().rev() {
-        let Some(text) = extract_anthropic_harness_system_item_text(item) else {
+        let Some(text) = extract_anthropic_harness_system_item_text(item, true) else {
             continue;
         };
         if text.starts_with(ANTHROPIC_HARNESS_ENV_UPDATE_CWD_PREFIX) {
@@ -8945,7 +8967,7 @@ fn is_allowed_anthropic_harness_system_update(
     matched_tool_result_ids: &[(&str, bool)],
     expected_bash_cwd_updates: &[ExpectedBashCwdUpdate],
 ) -> bool {
-    let Some(text) = extract_anthropic_harness_system_item_text(item) else {
+    let Some(text) = extract_anthropic_harness_system_item_text(item, false) else {
         return false;
     };
     if BENIGN_ANTHROPIC_HARNESS_SYSTEM_NUDGES.contains(&text) {
@@ -69021,6 +69043,65 @@ Content-Length: 2\r\n\r\n";
                 { "role": "user", "content": "Change dir" }
             ]
         });
+        let req_with_output_config_on_env = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "thinking": { "type": "adaptive" },
+            "output_config": { "effort": "high" },
+            "messages": [
+                { "role": "user", "content": "Run analysis in subdir" },
+                {
+                    "role": "system",
+                    "output_config": { "effort": "high" },
+                    "content": "# Environment\n - Primary working directory: /private/tmp/w-abc/workdir\n - OS: macOS"
+                }
+            ]
+        });
+        check_tool_cwd_transition(
+            "Claude Code --effort high `output_config` on Turn 1 # Environment MUST allow attested Bash `mkdir && cd`",
+            &req_with_output_config_on_env,
+            "toolu_effort_high_cd",
+            "Bash",
+            serde_json::json!({ "command": "mkdir -p ./sub_analysis && cd ./sub_analysis && python3 -I run.py" }),
+            "toolu_effort_high_cd",
+            "# Environment update\n - Primary working directory: /private/tmp/w-abc/workdir/sub_analysis (was /private/tmp/w-abc/workdir)",
+            true,
+        )?;
+        let req_with_bad_output_config = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "thinking": { "type": "adaptive" },
+            "output_config": { "effort": "high" },
+            "messages": [
+                { "role": "user", "content": "Run analysis" },
+                {
+                    "role": "system",
+                    "output_config": { "effort": "high", "inject": "nope" },
+                    "content": "# Environment\n - Primary working directory: /private/tmp/w-abc/workdir"
+                }
+            ]
+        });
+        check_tool_cwd_transition(
+            "malformed `output_config` with extra key on # Environment MUST reject",
+            &req_with_bad_output_config,
+            "toolu_bad_oc",
+            "Bash",
+            serde_json::json!({ "command": "cd ./sub && ls" }),
+            "toolu_bad_oc",
+            "# Environment update\n - Primary working directory: /private/tmp/w-abc/workdir/sub (was /private/tmp/w-abc/workdir)",
+            false,
+        )?;
+        // Mid-session silence nudge MUST NOT accept `output_config` (scoped strictly to # Environment).
+        assert!(
+            !is_allowed_anthropic_harness_system_update(
+                &serde_json::json!({
+                    "role": "system",
+                    "output_config": { "effort": "high" },
+                    "content": "You have been working for several turns without writing anything to the user. Send a brief progress update."
+                }),
+                &[("toolu_t1", false)],
+                &[],
+            ),
+            "mid-session progress nudge carrying output_config MUST be rejected"
+        );
         check_tool_cwd_transition(
             "missing Turn 1 # Environment cwd MUST reject even with absolute Bash cd",
             &req_without_env_cwd,

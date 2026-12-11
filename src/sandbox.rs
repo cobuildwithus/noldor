@@ -6754,6 +6754,20 @@ impl PiiGuard {
                 if Self::protected_assistant_or_call_item(map) {
                     return Ok(false);
                 }
+                let text_was_nonempty = map.get("type").and_then(Value::as_str) == Some("text")
+                    && map
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                let content_str_was_nonempty = (map
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| matches!(r, "user" | "system" | "developer" | "tool"))
+                    || map.get("type").and_then(Value::as_str) == Some("tool_result"))
+                    && map
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
                 let mut changed = false;
                 for (k, v) in map.iter_mut() {
                     if Self::immutable_schema_or_call_key(k) {
@@ -6762,6 +6776,25 @@ impl PiiGuard {
                     if self.scrub_prompt_strings_only(v, scrubbed)? {
                         changed = true;
                     }
+                }
+                if changed
+                    && text_was_nonempty
+                    && let Some(Value::String(t)) = map.get_mut("text")
+                    && t.trim().is_empty()
+                {
+                    // Anthropic rejects empty `{"type":"text","text":""}` blocks with HTTP 400;
+                    // preserve a benign non-empty placeholder when scrubbing removes an entire
+                    // `<system-reminder>` block (e.g. `CLAUDE.md`).
+                    *t = "[redacted]".to_string();
+                }
+                if changed
+                    && content_str_was_nonempty
+                    && let Some(Value::String(c)) = map.get_mut("content")
+                    && c.trim().is_empty()
+                {
+                    // Keep equivalent plain-string message content identical to singleton
+                    // `[{"type":"text","text":...}]` blocks across Anthropic representation changes.
+                    *c = "[redacted]".to_string();
                 }
                 Ok(changed)
             }
@@ -7065,13 +7098,24 @@ impl PiiGuard {
                         if block.get("type").and_then(Value::as_str) == Some("text")
                             && let Some(text) = block.get_mut("text").filter(|v| v.is_string())
                         {
-                            changed |= self.scrub_json_value(
+                            let was_nonempty =
+                                text.as_str().is_some_and(|s| !s.trim().is_empty());
+                            let block_changed = self.scrub_json_value(
                                 text,
                                 false,
                                 false,
                                 string_json_depth,
                                 scrubbed,
                             )?;
+                            if block_changed {
+                                changed = true;
+                                if was_nonempty
+                                    && let Value::String(t) = text
+                                    && t.trim().is_empty()
+                                {
+                                    *t = "[redacted]".to_string();
+                                }
+                            }
                         }
                     }
                 } else if v.is_string() {
@@ -24717,5 +24761,96 @@ mod tests {
             );
             assert!(reported.iter().any(|h| h == "x-request-id"));
         }
+
+        // 6. Scrubbing a standalone `<system-reminder>` inside an Anthropic `{"type":"text","text":...}`
+        //    block MUST preserve a benign `"[redacted]"` placeholder instead of `""` (which triggers
+        //    Anthropic HTTP 400 on empty text blocks).
+        let claude_md_body = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "system": [
+                { "type": "text", "text": "<system-reminder>\nContents of /Users/alice/CLAUDE.md\n</system-reminder>" }
+            ],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "<system-reminder>\nCodebase and user instructions: /Users/alice/.claude/CLAUDE.md\n</system-reminder>" },
+                        { "type": "text", "text": "Audit Seattle spending" }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+        let (scrubbed_bytes, _, rep) = scrub
+            .sanitize_request_body(claude_md_body.as_bytes(), None)
+            .expect("scrubbing CLAUDE.md system-reminder must succeed");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&scrubbed_bytes).expect("valid scrubbed JSON");
+        assert_eq!(parsed["system"][0]["text"], "[redacted]");
+        assert_eq!(parsed["messages"][0]["content"][0]["text"], "[redacted]");
+        assert_eq!(parsed["messages"][0]["content"][1]["text"], "Audit Seattle spending");
+        assert!(rep.remaining_warnings.is_empty(), "got warnings: {:?}", rep.remaining_warnings);
+
+        // Equivalent plain-string user message content scrubs identically to singleton text block
+        // so Anthropic singleton-block <-> string representation switches preserve prefix hashes.
+        let singleton_msg = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "<system-reminder>\nContents of /Users/alice/CLAUDE.md\n</system-reminder>" }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+        let plain_str_msg = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "<system-reminder>\nContents of /Users/alice/CLAUDE.md\n</system-reminder>"
+                }
+            ]
+        })
+        .to_string();
+        let (sb_bytes, _, _) = scrub
+            .sanitize_request_body(singleton_msg.as_bytes(), None)
+            .expect("scrub singleton block");
+        let (ps_bytes, _, _) = scrub
+            .sanitize_request_body(plain_str_msg.as_bytes(), None)
+            .expect("scrub plain string");
+        let sb_json: serde_json::Value = serde_json::from_slice(&sb_bytes).unwrap();
+        let ps_json: serde_json::Value = serde_json::from_slice(&ps_bytes).unwrap();
+        assert_eq!(sb_json["messages"][0]["content"][0]["text"], "[redacted]");
+        assert_eq!(ps_json["messages"][0]["content"], "[redacted]");
+
+        let tool_plain_msg = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "messages": [
+                {
+                    "role": "tool",
+                    "content": "<system-reminder>\nContents of /Users/alice/CLAUDE.md\n</system-reminder>"
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_1",
+                            "content": "<system-reminder>\nContents of /Users/alice/CLAUDE.md\n</system-reminder>"
+                        }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+        let (tp_bytes, _, _) = scrub
+            .sanitize_request_body(tool_plain_msg.as_bytes(), None)
+            .expect("scrub tool plain string");
+        let tp_json: serde_json::Value = serde_json::from_slice(&tp_bytes).unwrap();
+        assert_eq!(tp_json["messages"][0]["content"], "[redacted]");
+        assert_eq!(tp_json["messages"][1]["content"][0]["content"], "[redacted]");
     }
 }
