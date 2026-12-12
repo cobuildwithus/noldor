@@ -31,8 +31,10 @@ use std::os::unix::{
 
 use crate::http::{
     MAX_CONTENT_ENCODING_LAYERS, MIN_SECRET_SLICE_LEN, TypedSecretLeakMatcher, TypedSecretSlice,
-    content_encoding_tokens, hex_nibble, split_sse_lines,
+    content_encoding_tokens, hex_nibble,
 };
+use crate::policy::{ReasoningEffort, canonicalize_model_id, strip_context_bracket_suffix};
+use crate::response_stream::SseLines;
 use anyhow::{Context, Result, bail};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
@@ -6002,7 +6004,7 @@ impl PiiGuard {
                         // per WHATWG SSE with zero upfront line-table allocation (`[R8-SC-M4]`:
                         // dispatch ONLY on strictly empty lines `line.is_empty()` and compare
                         // SSE field names literally without trimming leading whitespace).
-                        for line in split_sse_lines(text) {
+                        for line in SseLines::new(text) {
                             if line.is_empty() {
                                 if sse_event_over_budget {
                                     sse_event_over_budget = false;
@@ -8741,53 +8743,7 @@ fn extract_jwt_claim_pii_hints(claims: &Value, hints: &mut Vec<String>) {
 }
 
 fn base64_decode_loose(input: &str) -> Option<Vec<u8>> {
-    let trimmed = input.trim().as_bytes();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let no_pad = trimmed
-        .strip_suffix(b"==")
-        .or_else(|| trimmed.strip_suffix(b"="))
-        .unwrap_or(trimmed);
-    if no_pad.is_empty() || no_pad.len() % 4 == 1 {
-        return None;
-    }
-    let mut vals = Vec::with_capacity(no_pad.len());
-    for &b in no_pad {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return None,
-        };
-        vals.push(v);
-    }
-    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
-    let mut i = 0;
-    while i + 4 <= vals.len() {
-        let n = ((vals[i] as u32) << 18)
-            | ((vals[i + 1] as u32) << 12)
-            | ((vals[i + 2] as u32) << 6)
-            | (vals[i + 3] as u32);
-        out.push((n >> 16) as u8);
-        out.push((n >> 8) as u8);
-        out.push(n as u8);
-        i += 4;
-    }
-    let rem = vals.len() - i;
-    if rem == 2 {
-        let n = ((vals[i] as u32) << 18) | ((vals[i + 1] as u32) << 12);
-        out.push((n >> 16) as u8);
-    } else if rem == 3 {
-        let n = ((vals[i] as u32) << 18)
-            | ((vals[i + 1] as u32) << 12)
-            | ((vals[i + 2] as u32) << 6);
-        out.push((n >> 16) as u8);
-        out.push((n >> 8) as u8);
-    }
-    Some(out)
+    crate::base64::decode_flexible(input.trim().as_bytes())
 }
 
 /// Internal runner options for constructing isolated provider CLI commands while keeping
@@ -8796,7 +8752,7 @@ fn base64_decode_loose(input: &str) -> Option<Vec<u8>> {
 pub struct CommandRunOptions<'a> {
     pub task_id: Option<&'a str>,
     pub allow_tools: bool,
-    pub reasoning_effort: Option<crate::policy::ReasoningEffort>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub allow_unsafe_extra_args: bool,
 }
 
@@ -8877,7 +8833,6 @@ pub fn build_claude_command_with_options(
 
 /// Builds a `tokio::process::Command` to launch Claude Code (`claude`) with explicit runner options,
 /// keeping internally generated `--effort` arguments separate from validated user `extra_args`.
-
 pub fn build_claude_command_with_run_options(
     workspace: &CleanWorkspace,
     relay_base_url: &str,
@@ -9408,6 +9363,110 @@ pub fn build_agy_command_with_options(
     )
 }
 
+struct AgyFlags<'a> {
+    model: Option<Cow<'a, str>>,
+    effort: Option<ReasoningEffort>,
+    has_settings: bool,
+}
+
+// AGY accepts both -flag and --flag, with the last value winning. Resolve generated
+// flags and check every explicit value, including repeated flags, before launch.
+fn resolve_agy_flags<'a>(
+    model: Option<&'a str>,
+    requested: Option<ReasoningEffort>,
+    extra_args: &[String],
+) -> Result<AgyFlags<'a>> {
+    let mut flags = AgyFlags {
+        model: model.map(Cow::Borrowed),
+        effort: requested,
+        has_settings: false,
+    };
+    let mut agreed_effort = None;
+    let mut check_effort = |effort: ReasoningEffort, source: &'static str| -> Result<()> {
+        let (previous, first) = agreed_effort.get_or_insert((effort, source));
+        if *previous != effort {
+            bail!(
+                "conflicting AGY reasoning effort: {first} specifies {:?} while {source} requests {:?}",
+                previous.as_str(),
+                effort.as_str()
+            );
+        }
+        Ok(())
+    };
+
+    if let Some(m) = model {
+        let (canonical, tier) = canonicalize_model_id(m);
+        if let Some(tier) = tier {
+            check_effort(tier, "model")?;
+        }
+        // Only use the canonical name to recognize the family. Preserve the caller's
+        // spelling, provider prefix and trailing context tag in the actual argument.
+        if !canonical.starts_with("claude-") && !canonical.starts_with("claude ") {
+            flags.effort = None;
+            if let (Some(effort), None) = (requested, tier) {
+                let base = strip_context_bracket_suffix(m);
+                let context = &m[base.len()..];
+                flags.model = Some(Cow::Owned(format!("{base}-{effort}{context}")));
+            }
+        }
+    }
+    if let Some(effort) = requested {
+        check_effort(effort, "reasoning_effort")?;
+    }
+
+    let mut agreed_model = flags.model.as_deref().map(|m| (m, "effective model"));
+    let mut args = extra_args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        let Some(name) = flag.strip_prefix("--").or_else(|| flag.strip_prefix('-')) else {
+            continue;
+        };
+        let mut value = || {
+            inline
+                .or_else(|| args.next())
+                .ok_or_else(|| anyhow::anyhow!("missing value for AGY extra CLI option {flag:?}"))
+        };
+        match name {
+            "model" => {
+                let m = value()?;
+                validate_cli_model_arg(m).context(
+                    "invalid CLI model argument in extra_args passed to build_agy_command",
+                )?;
+                if let Some(tier) = canonicalize_model_id(m).1 {
+                    check_effort(tier, "extra_args model")?;
+                }
+                let (previous, first) = agreed_model.get_or_insert((m, "extra_args --model"));
+                if !previous.trim().eq_ignore_ascii_case(m.trim()) {
+                    bail!(
+                        "conflicting AGY model: {first} specifies {previous:?} while extra_args specifies {m:?}"
+                    );
+                }
+            }
+            "effort" => {
+                let effort = value()?.parse().map_err(|_| {
+                    anyhow::anyhow!(
+                        "invalid AGY reasoning effort for extra CLI option {flag:?}; expected one of: none, minimal, low, medium, high, xhigh, max, ultra"
+                    )
+                })?;
+                check_effort(effort, "extra_args --effort")?;
+            }
+            "settings" | "output-format" | "input-format" | "print-timeout" => {
+                flags.has_settings |= name == "settings";
+                if inline.is_none() {
+                    args.next();
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(flags)
+}
+
 /// Builds a `tokio::process::Command` to launch Antigravity CLI (`agy`) with explicit runner
 /// options. Claude and the default model take an explicit effort flag. Other models
 /// retain AGY's model-suffix convention.
@@ -9426,172 +9485,18 @@ pub fn build_agy_command_with_run_options(
     if !options.allow_unsafe_extra_args {
         validate_extra_args("agy", extra_args)?;
     }
+    // Match AGY model comparisons, but keep control characters visible to validation.
+    let model = model.map(|m| m.trim_matches(' '));
     if let Some(m) = model {
         validate_cli_model_arg(m)
             .context("invalid CLI model argument passed to build_agy_command")?;
     }
 
-    // [R13-SC-L1] Normalize and inspect ALL `--model` / `-model` and `--effort` / `-effort`
-    // flags inside `extra_args` together with structured `model` and `options.reasoning_effort`
-    // BEFORE launching the child so extra arguments can never smuggle conflicting models or
-    // reasoning efforts (or silently override structured effort settings via Go's last-flag-wins).
-    // Also track explicit caller `--settings` / `-settings` overrides (permitted under
-    // `allow_unsafe_extra_args`) so `allow_tools` does not emit a duplicate `--settings` flag.
-    let mut extra_models: Vec<&str> = Vec::new();
-    let mut extra_efforts: Vec<crate::policy::ReasoningEffort> = Vec::new();
-    let mut extra_has_settings = false;
-    {
-        let mut idx = 0usize;
-        while idx < extra_args.len() {
-            let arg = extra_args[idx].as_str();
-            if arg == "--" {
-                break;
-            }
-            if arg != "-"
-                && let Some(raw_rest) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))
-                && !raw_rest.is_empty()
-                && !raw_rest.starts_with('-')
-            {
-                let (raw_flag_name, inline_val) = match arg.split_once('=') {
-                    Some((k, v)) => (k, Some(v)),
-                    None => (arg, None),
-                };
-                let norm_name = raw_flag_name
-                    .strip_prefix("--")
-                    .or_else(|| raw_flag_name.strip_prefix('-'))
-                    .unwrap_or("");
-                match norm_name {
-                    "model" => {
-                        let val = match inline_val {
-                            Some(v) => v,
-                            None => {
-                                idx += 1;
-                                extra_args.get(idx).map(String::as_str).ok_or_else(|| {
-                                    anyhow::anyhow!(
-                                        "missing value for AGY extra CLI option {raw_flag_name:?}"
-                                    )
-                                })?
-                            }
-                        };
-                        validate_cli_model_arg(val).context(
-                            "invalid CLI model argument in extra_args passed to build_agy_command",
-                        )?;
-                        extra_models.push(val);
-                    }
-                    "effort" => {
-                        let val = match inline_val {
-                            Some(v) => v,
-                            None => {
-                                idx += 1;
-                                extra_args.get(idx).map(String::as_str).ok_or_else(|| {
-                                    anyhow::anyhow!(
-                                        "missing value for AGY extra CLI option {raw_flag_name:?}"
-                                    )
-                                })?
-                            }
-                        };
-                        let eff = crate::policy::ReasoningEffort::from_str(val).map_err(|_| {
-                            anyhow::anyhow!(
-                                "invalid AGY reasoning effort for extra CLI option {raw_flag_name:?}; expected one of: none, minimal, low, medium, high, xhigh, max, ultra"
-                            )
-                        })?;
-                        extra_efforts.push(eff);
-                    }
-                    "settings" => {
-                        extra_has_settings = true;
-                        if inline_val.is_none() {
-                            idx += 1;
-                        }
-                    }
-                    "output-format" | "input-format" | "print-timeout" if inline_val.is_none() => {
-                        idx += 1;
-                    }
-                    _ => {}
-                }
-            }
-            idx += 1;
-        }
-    }
-
-    if !options.allow_tools && extra_has_settings {
+    let flags = resolve_agy_flags(model, options.reasoning_effort, extra_args)?;
+    if !options.allow_tools && flags.has_settings {
         bail!(
             "conflicting AGY settings: --settings/-settings in extra_args cannot override no-tools mode (pass --allow-tools to customize AGY settings)"
         );
-    }
-
-    let mut reconciled_effort: Option<(crate::policy::ReasoningEffort, String)> = None;
-    let mut check_effort =
-        |effort: crate::policy::ReasoningEffort, source: String| -> Result<()> {
-            if let Some((prev_effort, ref prev_source)) = reconciled_effort {
-                if prev_effort != effort {
-                    bail!(
-                        "conflicting AGY reasoning effort: {prev_source} specifies {:?} while {source} requests {:?}",
-                        prev_effort.as_str(),
-                        effort.as_str()
-                    );
-                }
-            } else {
-                reconciled_effort = Some((effort, source));
-            }
-            Ok(())
-        };
-
-    if let Some(m) = model
-        && let Some(model_effort) = crate::policy::canonicalize_model_id(m).1
-    {
-        check_effort(model_effort, format!("model {m:?}"))?;
-    }
-    if let Some(req_effort) = options.reasoning_effort {
-        check_effort(req_effort, "reasoning_effort".to_string())?;
-    }
-    for &extra_m in &extra_models {
-        if let Some(extra_model_effort) = crate::policy::canonicalize_model_id(extra_m).1 {
-            check_effort(extra_model_effort, format!("extra_args model {extra_m:?}"))?;
-        }
-    }
-    for &extra_eff in &extra_efforts {
-        check_effort(extra_eff, "extra_args --effort".to_string())?;
-    }
-
-    // [R11-SC-L13 / R12-SC-L4 / R13-SC-L1] Pass AGY's independent `--effort=<level>` flag whenever
-    // `reasoning_effort` is requested for Claude models or when `model` is left at default. For
-    // other models, suffix the model if it has no effort tier; if it already carries an effort
-    // tier suffix, any conflict across structured options and `extra_args` was already rejected
-    // above, and duplicate `--effort` is omitted when both agree.
-    let (effective_model, effort_flag): (Option<String>, Option<crate::policy::ReasoningEffort>) =
-        match (model, options.reasoning_effort) {
-            (Some(m), Some(req_effort)) if m.starts_with("claude-") => {
-                (Some(m.to_owned()), Some(req_effort))
-            }
-            (Some(m), Some(req_effort)) => match crate::policy::canonicalize_model_id(m).1 {
-                None => (Some(format!("{m}-{}", req_effort.as_str())), None),
-                Some(_) => (Some(m.to_string()), None),
-            },
-            (Some(m), None) => (Some(m.to_string()), None),
-            (None, Some(effort)) => (None, Some(effort)),
-            (None, None) => (None, None),
-        };
-    if let Some(ref m) = effective_model {
-        validate_cli_model_arg(m)
-            .context("invalid CLI model argument passed to build_agy_command")?;
-    }
-
-    // Reject any conflicting effective model across structured options and `extra_args` (including
-    // duplicate conflicting `--model` flags inside `extra_args` or an unsuffixed `--model` in
-    // `extra_args` that would override a suffixed structured `effective_model`).
-    let mut reconciled_model: Option<(&str, &str)> = effective_model
-        .as_deref()
-        .map(|m| (m, "effective model"));
-    for &extra_m in &extra_models {
-        if let Some((prev_m, prev_src)) = reconciled_model {
-            if !prev_m.trim().eq_ignore_ascii_case(extra_m.trim()) {
-                bail!(
-                    "conflicting AGY model: {prev_src} specifies {prev_m:?} while extra_args specifies {extra_m:?}"
-                );
-            }
-        } else {
-            reconciled_model = Some((extra_m, "extra_args --model"));
-        }
     }
 
     workspace.verify_root_integrity()?;
@@ -9611,7 +9516,7 @@ pub fn build_agy_command_with_run_options(
     if !options.allow_tools {
         cmd.arg("--sandbox");
         cmd.arg(format!("--settings={AGY_NO_TOOLS_SETTINGS}"));
-    } else if !extra_has_settings {
+    } else if !flags.has_settings {
         let default_settings = if prompt.is_some() {
             AGY_HEADLESS_ALLOW_TOOLS_SETTINGS
         } else {
@@ -9620,12 +9525,12 @@ pub fn build_agy_command_with_run_options(
         cmd.arg(format!("--settings={default_settings}"));
     }
 
-    if let Some(ref m) = effective_model {
+    if let Some(m) = flags.model {
         cmd.arg(format!("--model={m}"));
     }
 
-    if let Some(effort) = effort_flag {
-        cmd.arg(format!("--effort={}", effort.as_str()));
+    if let Some(effort) = flags.effort {
+        cmd.arg(format!("--effort={effort}"));
     }
 
     if let Some(p) = prompt {
@@ -14388,17 +14293,59 @@ mod tests {
     }
 
     #[test]
-    fn v041_large_prompt_launch_and_provider_flags() {
+    fn v041_large_prompt_launch_and_provider_flags() -> Result<()> {
         use std::ffi::OsStr;
-        let ws = CleanWorkspace::prepare_agy().unwrap();
+
+        let ws = CleanWorkspace::prepare_empty()?;
         let big = "p".repeat(PROMPT_STDIN_THRESHOLD + 1);
-        let claude = build_claude_command(&ws, "http://localhost", None, Some(&big), &[]).unwrap();
-        let codex = build_codex_command(&ws, "http://localhost", None, Some(&big), &[]).unwrap();
+        let options = CommandRunOptions {
+            reasoning_effort: Some(crate::policy::ReasoningEffort::High),
+            ..Default::default()
+        };
+        let claude = build_claude_command_with_run_options(
+            &ws,
+            "http://localhost",
+            Some("claude-sample"),
+            Some(&big),
+            &["--verbose".into()],
+            options,
+        )?;
+        let codex = build_codex_command_with_run_options(
+            &ws,
+            "http://localhost",
+            Some("gpt-sample"),
+            Some(&big),
+            &["--color".into(), "never".into()],
+            options,
+        )?;
         assert!(claude.as_std().get_args().any(|a| a == "-p"));
-        for cmd in [&claude, &codex] {
-            assert!(!cmd.as_std().get_args().any(|a| a == OsStr::new(&big)));
+        for (cmd, tail) in [
+            (
+                &claude,
+                &["--model=claude-sample", "--effort", "high", "--verbose"][..],
+            ),
+            (
+                &codex,
+                &[
+                    "-c",
+                    r#"model_reasoning_effort="high""#,
+                    "-m",
+                    "gpt-sample",
+                    "--color",
+                    "never",
+                    "--",
+                    "-",
+                ],
+            ),
+        ] {
+            let args: Vec<_> = cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_str().unwrap())
+                .collect();
+            assert!(!args.contains(&big.as_str()));
+            assert!(args.ends_with(tail), "unexpected arguments: {args:?}");
         }
-        assert_eq!(codex.as_std().get_args().last(), Some(OsStr::new("-")));
         for (k, v) in [
             ("ENABLE_TOOL_SEARCH", "false"),
             ("CLAUDE_CODE_DISABLE_FAST_MODE", "1"),
@@ -14416,25 +14363,7 @@ mod tests {
                     .any(|(key, val)| key == k && val == Some(OsStr::new(v)))
             );
         }
-        let agy = build_agy_command_with_run_options(
-            &ws,
-            "http://localhost",
-            Path::new("fixture.pem"),
-            Some("claude-opus-5-5"),
-            None,
-            &[],
-            CommandRunOptions {
-                reasoning_effort: Some(crate::policy::ReasoningEffort::High),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert!(agy.as_std().get_args().any(|a| a == "--effort=high"));
-        assert!(
-            agy.as_std()
-                .get_args()
-                .any(|a| a == "--model=claude-opus-5-5")
-        );
+        Ok(())
     }
 
     #[test]
@@ -19145,7 +19074,7 @@ mod tests {
 
         // [R6-S-M13] Shared SSE iterator matches CR, LF, and CRLF boundaries accurately.
         let sse_sample = "data: a\r\ndata: b\rdata: c\n\r\ndata: d";
-        let lines: Vec<&str> = split_sse_lines(sse_sample).collect();
+        let lines: Vec<&str> = SseLines::new(sse_sample).collect();
         assert_eq!(lines, vec!["data: a", "data: b", "data: c", "", "data: d"]);
 
         // [R6-S-L3] Timezone normalization converts parsed offset to exact UTC instant (including date rollover).
@@ -20734,141 +20663,82 @@ mod tests {
     }
 
     #[test]
-    fn test_r11_l13_build_agy_command_passes_effort_without_model() {
-        let agy_ws = CleanWorkspace::prepare_agy().expect("prepare_agy");
-        let proxy_url = "http://127.0.0.1:18999";
-        let ca_bundle = agy_ws.cert_dir().expect("cert_dir").join("ca-bundle.pem");
+    fn agy_command_model_and_effort_flags() -> Result<()> {
+        use crate::policy::ReasoningEffort::{High, XHigh};
 
-        // 1. `model: None`, `reasoning_effort: Some(High)` -> passes `--effort=high` with no `--model`.
-        let cmd_effort_only = build_agy_command_with_run_options(
-            &agy_ws,
-            proxy_url,
-            &ca_bundle,
-            None,
-            Some("hello"),
-            &[],
-            CommandRunOptions {
-                allow_tools: false,
-                reasoning_effort: Some(crate::policy::ReasoningEffort::High),
-                ..Default::default()
-            },
-        )
-        .expect("build_agy_command effort without model");
-        let args_effort_only: Vec<String> = cmd_effort_only
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            args_effort_only,
-            vec![
-                "--disable-slash-commands".to_string(),
-                "--sandbox".to_string(),
-                format!("--settings={AGY_NO_TOOLS_SETTINGS}"),
-                "--effort=high".to_string(),
-                "-p=hello".to_string(),
-            ]
-        );
-
-        // 2. `model: None`, `reasoning_effort: None` -> emits neither `--model` nor `--effort`.
-        let cmd_defaults = build_agy_command_with_run_options(
-            &agy_ws,
-            proxy_url,
-            &ca_bundle,
-            None,
-            Some("hello"),
-            &[],
-            CommandRunOptions::default(),
-        )
-        .expect("build_agy_command defaults");
-        let args_defaults: Vec<String> = cmd_defaults
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(!args_defaults.iter().any(|a| a.starts_with("--model")));
-        assert!(!args_defaults.iter().any(|a| a.starts_with("--effort")));
-
-        // 3. `model: Some(...)`, `reasoning_effort: Some(High)` -> suffixes `--model` with NO duplicate `--effort`.
-        let cmd_model_and_effort = build_agy_command_with_run_options(
-            &agy_ws,
-            proxy_url,
-            &ca_bundle,
-            Some("gemini-3.1-pro"),
-            Some("hello"),
-            &[],
-            CommandRunOptions {
-                allow_tools: false,
-                reasoning_effort: Some(crate::policy::ReasoningEffort::High),
-                ..Default::default()
-            },
-        )
-        .expect("build_agy_command model + effort");
-        let args_model_and_effort: Vec<String> = cmd_model_and_effort
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            args_model_and_effort,
-            vec![
-                "--disable-slash-commands".to_string(),
-                "--sandbox".to_string(),
-                format!("--settings={AGY_NO_TOOLS_SETTINGS}"),
-                "--model=gemini-3.1-pro-high".to_string(),
-                "-p=hello".to_string(),
-            ]
-        );
-
-        // 4. `model` already carries a matching effort tier suffix -> preserves model and emits NO
-        //    duplicate `--effort`; a conflicting effort tier is rejected (`[R12-SC-L4]`).
-        let cmd_suffixed = build_agy_command_with_run_options(
-            &agy_ws,
-            proxy_url,
-            &ca_bundle,
-            Some("gemini-3.1-pro-xhigh"),
-            Some("hello"),
-            &[],
-            CommandRunOptions {
-                allow_tools: false,
-                reasoning_effort: Some(crate::policy::ReasoningEffort::XHigh),
-                ..Default::default()
-            },
-        )
-        .expect("build_agy_command already-suffixed model + matching effort");
-        let args_suffixed: Vec<String> = cmd_suffixed
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            args_suffixed,
-            vec![
-                "--disable-slash-commands".to_string(),
-                "--sandbox".to_string(),
-                format!("--settings={AGY_NO_TOOLS_SETTINGS}"),
-                "--model=gemini-3.1-pro-xhigh".to_string(),
-                "-p=hello".to_string(),
-            ]
-        );
-        let conflict_err = build_agy_command_with_run_options(
-            &agy_ws,
-            proxy_url,
-            &ca_bundle,
-            Some("gemini-3.1-pro-xhigh"),
-            Some("hello"),
-            &[],
-            CommandRunOptions {
-                allow_tools: false,
-                reasoning_effort: Some(crate::policy::ReasoningEffort::High),
-                ..Default::default()
-            },
-        )
-        .expect_err("conflicting model effort suffix and reasoning_effort MUST fail");
+        let ws = CleanWorkspace::prepare_empty()?;
+        let build = |model, reasoning_effort| {
+            build_agy_command_with_run_options(
+                &ws,
+                "http://localhost",
+                Path::new("fixture.pem"),
+                model,
+                Some("outline"),
+                &[],
+                CommandRunOptions {
+                    reasoning_effort,
+                    ..Default::default()
+                },
+            )
+        };
+        let settings = format!("--settings={AGY_NO_TOOLS_SETTINGS}");
+        for (model, effort, flags) in [
+            (None, None, &[][..]),
+            (None, Some(High), &["--effort=high"]),
+            (
+                Some("gemini-test"),
+                Some(High),
+                &["--model=gemini-test-high"],
+            ),
+            (
+                Some("gemini-test-xhigh"),
+                Some(XHigh),
+                &["--model=gemini-test-xhigh"],
+            ),
+            (
+                Some("gemini-test[64K]"),
+                Some(High),
+                &["--model=gemini-test-high[64K]"],
+            ),
+            (
+                Some(" gemini-test[1m] "),
+                Some(High),
+                &["--model=gemini-test-high[1m]"],
+            ),
+            (
+                Some("claude-sample"),
+                Some(High),
+                &["--model=claude-sample", "--effort=high"],
+            ),
+            (
+                Some(" Claude Sample "),
+                Some(High),
+                &["--model=Claude Sample", "--effort=high"],
+            ),
+            (
+                Some("models/Claude-sample[1m]"),
+                Some(High),
+                &["--model=models/Claude-sample[1m]", "--effort=high"],
+            ),
+        ] {
+            let cmd = build(model, effort)?;
+            let args: Vec<_> = cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_str().unwrap())
+                .collect();
+            let mut expected = vec!["--disable-slash-commands", "--sandbox", &settings];
+            expected.extend_from_slice(flags);
+            expected.push("-p=outline");
+            assert_eq!(args, expected, "model={model:?}, effort={effort:?}");
+        }
+        let conflict = build(Some("gemini-test-xhigh"), Some(High)).unwrap_err();
         assert!(
-            conflict_err.to_string().contains("conflicting AGY reasoning effort"),
-            "unexpected conflict error: {conflict_err}"
+            conflict
+                .to_string()
+                .contains("conflicting AGY reasoning effort")
         );
+        Ok(())
     }
 
     #[test]

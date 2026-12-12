@@ -344,347 +344,363 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the persistent Post-Quantum Verifier daemon (`ML-DSA-87 + SLH-DSA-SHA2-256f`).
-    Verifier {
-        #[command(flatten)]
-        fleet: FleetOptions,
-        /// TCP listen address for Relay daemon connections.
-        #[arg(long, default_value = "127.0.0.1:7443")]
-        listen: SocketAddr,
-        /// Path to persistent Dual-PQ signing keypair JSON (created if missing; unused when `--ephemeral-key` is set).
-        #[arg(long, default_value = "verifier.pqkey.json")]
-        key_file: PathBuf,
-        /// Generate an ephemeral Dual-PQ signing keypair strictly in RAM (never reads or writes `--key-file`).
-        #[arg(long, conflicts_with = "key_file")]
-        ephemeral_key: bool,
-        /// Optional path to write the Verifier's public verifying key JSON (useful with `--ephemeral-key`).
-        #[arg(long)]
-        pubkey_out: Option<PathBuf>,
-        /// Zero-retention RAM mode: wipe every turn body immediately after policy/continuity checks (paired with `NoldorSummaryReceipt`).
-        #[arg(long)]
-        summary_only: bool,
-        /// Omit plaintext `initial_prompt_text` and `final_output_text` from signed `NoldorSummaryReceipt`s (sign SHA-384 hashes only).
-        #[arg(long)]
-        redact_summary_text: bool,
-        /// Allow deterministic output-forcing parameters (`logit_bias`, `responseSchema`/`text.format`, `stop_sequences`, small `max_tokens`) under `--policy-preset`.
-        #[arg(long)]
-        allow_output_forcing: bool,
-        /// Instruct connecting Relay daemons to pre-warm Dual-Ferret RCOTs at startup.
-        #[arg(long)]
-        prewarm: bool,
-        /// Epoch label used to derive the Verifier's keyed anti-Sybil account nullifier key.
-        #[arg(long, default_value = "default-epoch-v1")]
-        nullifier_epoch: String,
-        /// Optional JSON file path for persistent per-task anti-Sybil nullifier uniqueness storage (auto-enables uniqueness enforcement).
-        #[arg(long)]
-        nullifier_db: Option<PathBuf>,
-        /// Reject duplicate `(task_id, account_nullifier_sha384)` attestations and non-monotonic prompt resets.
-        #[arg(long)]
-        enforce_unique_task_nullifier: bool,
-        /// Allow shared Google consumer project `"aicode-consumers"` under `--enforce-unique-task-nullifier` (weakens per-user Sybil uniqueness; default false).
-        #[arg(long)]
-        allow_shared_google_consumer_project: bool,
-        /// Require `commit_before_decrypt=true` on primary HTTP/WS turns when `task_id` is set.
-        #[arg(long)]
-        require_commit_before_decrypt: bool,
-        #[command(flatten)]
-        model_policy: ModelPolicyOptions,
-    },
+    Verifier(VerifierArgs),
 
     /// Run the local HTTP/1.1 & WebSocket Relay for Claude Code / Codex / Antigravity with persistent upstream TLS 1.3 pooling.
-    Relay {
-        /// Local plain-HTTP listen address (`ANTHROPIC_BASE_URL` / `openai_base_url`).
-        #[arg(long, default_value = "127.0.0.1:8443")]
-        listen: SocketAddr,
-        /// Explicitly allow binding `--listen` on a non-loopback address (DANGEROUS: exposes plain-HTTP relay to the network).
-        #[arg(long)]
-        allow_non_loopback_listen: bool,
-        /// Upstream HTTPS API hostname (dialed directly from user's own IP).
-        #[arg(long, default_value = "api.anthropic.com")]
-        upstream_host: String,
-        /// Upstream HTTPS port (default 443).
-        #[arg(long, default_value_t = 443)]
-        upstream_port: u16,
-        /// Verifier daemon TCP address (`host:port` or `IP:port`).
-        #[arg(long, default_value = "127.0.0.1:7443")]
-        verifier: String,
-        /// Pinned Verifier Dual-PQ public key JSON (`verifier.pqpub.json`). Required for non-loopback `--verifier` unless `--allow-unpinned-verifier` is set.
-        #[arg(long)]
-        verifier_pubkey: Option<PathBuf>,
-        /// Explicitly allow unpinned TOFU connection to a non-loopback `--verifier` (insecure against MITM).
-        #[arg(long)]
-        allow_unpinned_verifier: bool,
-        /// Output directory for `wire-NNN.receipt.json` and `wire-NNN.meta.json`.
-        #[arg(long, default_value = "./receipts")]
-        out_dir: PathBuf,
-        /// Output filename prefix (default `"wire"` -> `wire-001.receipt.json`).
-        #[arg(long, default_value = "wire")]
-        prefix: String,
-        /// Prove every HTTP request body record inside QS-1 before sending (100% preventive).
-        #[arg(long)]
-        strict_body_zk: bool,
-        /// Prefer `TLS_AES_128_GCM_SHA256` instead of NSA CNSA 2.0 `TLS_AES_256_GCM_SHA384`.
-        #[arg(long)]
-        prefer_aes128: bool,
-        /// Disable persistent upstream TLS 1.3 keep-alive pooling (close & audit after every turn).
-        #[arg(long)]
-        no_keep_alive: bool,
-        /// Optional local request path prefixes to answer 404 locally without hitting upstream.
-        #[arg(long = "refuse-path")]
-        refuse_paths: Vec<String>,
-        /// Pre-transmission PII protection policy (`scrub`, `block`, or `off`; default `scrub`).
-        #[arg(long, value_enum, default_value_t = PiiMode::Scrub)]
-        pii_mode: PiiMode,
-        /// Rewrite local filesystem paths (`$HOME`, `/Users/<user>`, `/home/<user>`, macOS `/var/folders/...`) to `/workspace` in `scrub` mode (off by default on `relay` so tool-using agents can access real local paths).
-        #[arg(long)]
-        scrub_home_paths: bool,
-        /// Exact case-insensitive literal that MUST NEVER appear in transmitted payloads (repeatable).
-        #[arg(long = "forbid-pii")]
-        forbid_pii: Vec<String>,
-        /// Optional anti-Sybil task identifier bound into attested receipts and per-task account nullifiers.
-        #[arg(long)]
-        task_id: Option<String>,
-        /// Hold decrypted response plaintext on Verifier until nullifier checks and Dual-PQ signing succeed.
-        #[arg(long)]
-        commit_before_decrypt: bool,
-        /// Zero-retention summary mode: write `conn-NNN.summary.receipt.json` + local `0o600` encrypted `conn-NNN.audit.enc`/`.key` instead of raw per-turn receipts.
-        #[arg(long)]
-        summary_only: bool,
-        #[command(flatten)]
-        signing: SigningOptions,
-        /// Omit plaintext `initial_prompt_text` and `final_output_text` from `NoldorSummaryReceipt` (hashes only).
-        #[arg(long)]
-        redact_summary_text: bool,
-        /// Optional pinned repository commit SHA or OCI digest (for `pinned-sandbox` assurance tier).
-        #[arg(long)]
-        repo_commit_sha: Option<String>,
-        /// Optional pinned 96-hex SHA-384 hardware TEE measurement (TDX MRTD / SEV-SNP / Nitro PCR0); fails closed if Verifier lacks matching attestation.
-        #[arg(long)]
-        tee_measurement: Option<String>,
-        /// Optional expected hardware TEE backend (`intel-tdx`, `amd-sev-snp`, or `aws-nitro`) paired with `--tee-measurement`.
-        #[arg(long, value_enum)]
-        tee_backend: Option<TeeBackend>,
-    },
+    Relay(RelayArgs),
 
     /// Run `claude`, `codex`, or `agy` inside an ephemeral clean sandbox with PII guard, local relay, and full receipt verification.
     #[command(mut_arg("policy_preset", |a| a.help("Built-in model + reasoning effort policy preset (e.g. `frontier-high`), enforced live on ephemeral Verifier and offline on receipts")))]
-    Run {
-        /// CLI provider to launch (`claude`, `codex`, or `agy`).
-        #[arg(long, value_enum)]
-        provider: RunProvider,
-        /// Prompt text to send to the provider CLI, or - to read standard input.
-        #[arg(
-            long,
-            required_unless_present = "prompt_file",
-            conflicts_with = "prompt_file"
-        )]
-        prompt: Option<String>,
-        /// Read the UTF-8 prompt from a file.
-        #[arg(long)]
-        prompt_file: Option<PathBuf>,
-        /// Wall-clock limit for the provider CLI in seconds.
-        #[arg(long)]
-        timeout: Option<u64>,
-        /// Output directory for attested receipts, metadata, audits, and verifier public key.
-        #[arg(long)]
-        out_dir: PathBuf,
-        /// External verifier (host:port). The default local verifier produces test receipts that Westmarch cannot accept.
-        #[arg(long)]
-        verifier: Option<String>,
-        /// Use verifier.westmarch.org:9444 with this trusted public key and --task-id.
-        /// Enables redacted summaries, home path scrubbing, commit-before-decrypt and high effort by default.
-        /// Tool access still requires --allow-tools. This does not upload the receipt.
-        #[arg(
-            long,
-            value_name = "PUBLIC_KEY_FILE",
-            requires = "task_id",
-            conflicts_with_all = ["verifier", "verifier_pubkey", "allow_unpinned_verifier"]
-        )]
-        westmarch: Option<PathBuf>,
-        /// Optional pinned Verifier Dual-PQ public key JSON (used with external `--verifier`).
-        #[arg(long, requires = "verifier")]
-        verifier_pubkey: Option<PathBuf>,
-        /// Explicitly allow unpinned TOFU connection to a non-loopback external `--verifier`.
-        #[arg(long)]
-        allow_unpinned_verifier: bool,
-        /// Optional source profile directory (`CLAUDE_CONFIG_DIR` or `CODEX_HOME`) to read credentials from.
-        #[arg(long)]
-        source_profile: Option<PathBuf>,
-        /// Optional model override passed to `claude --model`, `codex -m`, or `agy --model=...`.
-        #[arg(long)]
-        model: Option<String>,
-        /// Reasoning effort level passed to the launched provider CLI (`none|minimal|low|medium|high|xhigh|max|ultra`).
-        #[arg(long, value_name = "LEVEL")]
-        reasoning_effort: Option<ReasoningEffort>,
-        /// Pre-transmission PII protection policy (`scrub`, `block`, or `off`; default `scrub`).
-        #[arg(long, value_enum, default_value_t = PiiMode::Scrub)]
-        pii_mode: PiiMode,
-        /// Rewrite local filesystem paths (`$HOME`, `/Users/<user>`, `/home/<user>`, macOS `/var/folders/...`) to `/workspace` in `scrub` mode even when `--allow-tools` is enabled (always enabled by default when `--allow-tools` is off).
-        #[arg(long)]
-        scrub_home_paths: bool,
-        /// Exact case-insensitive literal that MUST NEVER appear in transmitted payloads (repeatable).
-        #[arg(long = "forbid-pii")]
-        forbid_pii: Vec<String>,
-        /// Prove every HTTP request body record inside QS-1 before sending (100% preventive).
-        #[arg(long)]
-        strict_body_zk: bool,
-        /// Prefer `TLS_AES_128_GCM_SHA256` instead of NSA CNSA 2.0 `TLS_AES_256_GCM_SHA384`.
-        #[arg(long)]
-        prefer_aes128: bool,
-        /// Extra arguments forwarded verbatim to `claude`, `codex`, or `agy` (repeatable).
-        #[arg(long = "extra-arg")]
-        extra_args: Vec<String>,
-        /// Enable tool execution for the launched provider CLI (`claude`: omits `--tools ""` and passes `--permission-mode bypassPermissions` in headless mode; `codex`: replaces `-s read-only` with `-s workspace-write`, workspace network access, and `approval_policy="never"` in headless mode; `agy`: omits `--sandbox` and enables headless tool permissions in `--settings`); restricted by default for isolation.
-        #[arg(long)]
-        allow_tools: bool,
-        /// Allow dangerous `--extra-arg` overrides (`--mcp-config`, `--add-dir`, `--dangerously-skip-permissions`, etc.).
-        #[arg(long)]
-        unsafe_extra_args: bool,
-        /// Optional anti-Sybil task identifier bound into attested receipts and per-task account nullifiers.
-        #[arg(long)]
-        task_id: Option<String>,
-        /// Hold decrypted response plaintext on Verifier until nullifier checks and Dual-PQ signing succeed.
-        #[arg(long)]
-        commit_before_decrypt: bool,
-        /// Epoch label for the ephemeral in-process Verifier's keyed anti-Sybil account nullifier key.
-        #[arg(long, default_value = "default-epoch-v1")]
-        nullifier_epoch: String,
-        /// Unsupported on `noldor run` (always rejected; pass `--nullifier-db` to a persistent `noldor verifier` daemon instead).
-        #[arg(long)]
-        nullifier_db: Option<PathBuf>,
-        /// Enforce unique `(task_id, account_nullifier_sha384)` on the ephemeral in-process Verifier.
-        #[arg(long)]
-        enforce_unique_task_nullifier: bool,
-        /// Allow shared Google consumer project `"aicode-consumers"` under `--enforce-unique-task-nullifier` on the ephemeral in-process Verifier (default false).
-        #[arg(long)]
-        allow_shared_google_consumer_project: bool,
-        /// Require `commit_before_decrypt=true` on primary HTTP/WS turns when `task_id` is set (ephemeral in-process Verifier).
-        #[arg(long)]
-        require_commit_before_decrypt: bool,
-        #[command(flatten)]
-        model_policy: ModelPolicyOptions,
-        /// Zero-retention summary mode: write `conn-NNN.summary.receipt.json` + local `0o600` encrypted `conn-NNN.audit.enc`/`.key` instead of raw per-turn receipts.
-        #[arg(long)]
-        summary_only: bool,
-        #[command(flatten)]
-        signing: SigningOptions,
-        /// Omit plaintext `initial_prompt_text` and `final_output_text` from `NoldorSummaryReceipt` (hashes only).
-        #[arg(long)]
-        redact_summary_text: bool,
-        /// Optional pinned repository commit SHA or OCI digest (for `pinned-sandbox` assurance tier).
-        #[arg(long)]
-        repo_commit_sha: Option<String>,
-        /// Allow deterministic output-forcing parameters under active model policy.
-        #[arg(long)]
-        allow_output_forcing: bool,
-        /// Optional pinned 96-hex SHA-384 hardware TEE measurement; fails closed if external Verifier lacks matching attestation.
-        #[arg(long)]
-        tee_measurement: Option<String>,
-        /// Optional expected hardware TEE backend (`intel-tdx`, `amd-sev-snp`, or `aws-nitro`) paired with `--tee-measurement`.
-        #[arg(long, value_enum)]
-        tee_backend: Option<TeeBackend>,
-    },
+    Run(RunArgs),
 
     /// Offline verification of a Dual-PQ signed receipt, multi-turn prefix chain, summary receipt, or selective reveal bundle.
-    Verify {
-        /// Path to a saved `wire-NNN.receipt.json` file.
-        #[arg(long, required_unless_present_any = ["chain", "summary_receipt"])]
-        receipt: Option<PathBuf>,
-        /// Path to a saved `conn-NNN.summary.receipt.json` (`noldor-cnsa2-summary-v1`) file.
-        #[arg(long)]
-        summary_receipt: Option<PathBuf>,
-        /// Optional selective-reveal bundle JSON (`noldor reveal`) verified against `--summary-receipt`'s Merkle root.
-        #[arg(long, requires = "summary_receipt")]
-        revealed: Option<PathBuf>,
-        /// Minimum required assurance tier for `--summary-receipt` (`api-provenance`, `pinned-sandbox`, or `pure-inference`).
-        #[arg(long, value_enum, requires = "summary_receipt")]
-        require_tier: Option<AssuranceTier>,
-        /// Require preventive QS-1 body ZK across every turn (`strict_body_zk_all_turns == Some(true)` and `anti_body_tamper_mode == Some("preventive-zk")`) for `--summary-receipt`.
-        #[arg(long, requires = "summary_receipt")]
-        require_strict_body_zk: bool,
-        /// Optional expected pinned Git commit SHA or OCI digest for `--summary-receipt` (`pinned-sandbox` verification).
-        #[arg(long, requires = "summary_receipt")]
-        expected_repo_commit_sha: Option<String>,
-        /// Optional pinned 96-hex SHA-384 hardware TEE measurement (fails closed if summary receipt lacks matching verified TEE attestation).
-        #[arg(long)]
-        tee_measurement: Option<String>,
-        /// Optional expected hardware TEE backend (`intel-tdx`, `amd-sev-snp`, or `aws-nitro`) paired with `--tee-measurement`.
-        #[arg(long, value_enum)]
-        tee_backend: Option<TeeBackend>,
-        /// Optional nullifier epoch bound into `--tee-measurement` verification (default `"default-epoch-v1"`).
-        #[arg(long, default_value = "default-epoch-v1")]
-        nullifier_epoch: String,
-        /// Pinned Verifier Dual-PQ public key JSON (`verifier.pqpub.json`). Required unless `--allow-unpinned-verifier` is set.
-        #[arg(long)]
-        verifier_pubkey: Option<PathBuf>,
-        /// Explicitly allow insecure unpinned self-signed verification without `--verifier-pubkey`.
-        #[arg(long)]
-        allow_unpinned_verifier: bool,
-        /// Optional chronological sequence of receipt JSON files for multi-turn prefix-chain check.
-        #[arg(long, num_args = 1..)]
-        chain: Vec<PathBuf>,
-        /// Optional path to write the JSON verification summary.
-        #[arg(long)]
-        summary: Option<PathBuf>,
-        /// Optional path to export the verified decoded request body of `--receipt`.
-        #[arg(long, requires = "receipt")]
-        request_body_out: Option<PathBuf>,
-        #[command(flatten)]
-        model_policy: ModelPolicyOptions,
-        /// Allow deterministic output-forcing parameters under active model policy.
-        #[arg(long)]
-        allow_output_forcing: bool,
-    },
+    Verify(VerifyArgs),
 
     /// Decrypt selected turns from a local `0o600` encrypted audit archive (`audit.enc`) and emit a Merkle-verified reveal bundle.
-    Reveal {
-        /// Path to the signed `NoldorSummaryReceipt` JSON (`conn-NNN.summary.receipt.json`).
-        #[arg(long)]
-        summary_receipt: PathBuf,
-        /// Path to the local encrypted audit archive (`conn-NNN.audit.enc`).
-        #[arg(long)]
-        audit_log: PathBuf,
-        /// Path to the local `0o600` AES-256-GCM audit key (`conn-NNN.audit.key`).
-        #[arg(long)]
-        audit_key: PathBuf,
-        /// Comma-separated or repeatable turn indices, or "all" (the default).
-        #[arg(long = "turns", value_delimiter = ',')]
-        turns: Vec<String>,
-        /// Output path for the Merkle-verified `RevealedTurnsBundle` JSON (`0o600`).
-        #[arg(long)]
-        out: PathBuf,
-    },
+    Reveal(RevealArgs),
 
     /// Built-in local end-to-end protocol benchmark (PQ transport + PQ Base OT + X25519MLKEM768 + Dual-PQ receipts).
-    SelfBench {
-        #[arg(long)]
-        summary_only: bool,
-        #[arg(long, default_value_t = 0)]
-        simulated_rtt_ms: u64,
-        #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=256))]
-        window_records: u32,
-        /// Number of sequential multi-turn LLM requests to benchmark.
-        #[arg(long, default_value_t = 5)]
-        turns: usize,
-        /// Benchmark `TLS_AES_128_GCM_SHA256` instead of default CNSA 2.0 `TLS_AES_256_GCM_SHA384`.
-        #[arg(long)]
-        prefer_aes128: bool,
-        /// Enable `--strict-body-zk` preventive body record proofs.
-        #[arg(long)]
-        strict_body_zk: bool,
-        /// Disable persistent upstream TLS 1.3 keep-alive pooling.
-        #[arg(long)]
-        no_keep_alive: bool,
-        /// Pre-warm Dual-Ferret pool at daemon boot before Turn 1.
-        #[arg(long)]
-        prewarm: bool,
-    },
+    SelfBench(SelfBenchArgs),
+}
+
+#[derive(clap::Args)]
+struct VerifierArgs {
+    #[command(flatten)]
+    fleet: FleetOptions,
+    /// TCP listen address for Relay daemon connections.
+    #[arg(long, default_value = "127.0.0.1:7443")]
+    listen: SocketAddr,
+    /// Path to persistent Dual-PQ signing keypair JSON (created if missing; unused when `--ephemeral-key` is set).
+    #[arg(long, default_value = "verifier.pqkey.json")]
+    key_file: PathBuf,
+    /// Generate an ephemeral Dual-PQ signing keypair strictly in RAM (never reads or writes `--key-file`).
+    #[arg(long, conflicts_with = "key_file")]
+    ephemeral_key: bool,
+    /// Optional path to write the Verifier's public verifying key JSON (useful with `--ephemeral-key`).
+    #[arg(long)]
+    pubkey_out: Option<PathBuf>,
+    /// Zero-retention RAM mode: wipe every turn body immediately after policy/continuity checks (paired with `NoldorSummaryReceipt`).
+    #[arg(long)]
+    summary_only: bool,
+    /// Omit plaintext `initial_prompt_text` and `final_output_text` from signed `NoldorSummaryReceipt`s (sign SHA-384 hashes only).
+    #[arg(long)]
+    redact_summary_text: bool,
+    /// Allow deterministic output-forcing parameters (`logit_bias`, `responseSchema`/`text.format`, `stop_sequences`, small `max_tokens`) under `--policy-preset`.
+    #[arg(long)]
+    allow_output_forcing: bool,
+    /// Instruct connecting Relay daemons to pre-warm Dual-Ferret RCOTs at startup.
+    #[arg(long)]
+    prewarm: bool,
+    /// Epoch label used to derive the Verifier's keyed anti-Sybil account nullifier key.
+    #[arg(long, default_value = "default-epoch-v1")]
+    nullifier_epoch: String,
+    /// Optional JSON file path for persistent per-task anti-Sybil nullifier uniqueness storage (auto-enables uniqueness enforcement).
+    #[arg(long)]
+    nullifier_db: Option<PathBuf>,
+    /// Reject duplicate `(task_id, account_nullifier_sha384)` attestations and non-monotonic prompt resets.
+    #[arg(long)]
+    enforce_unique_task_nullifier: bool,
+    /// Allow shared Google consumer project `"aicode-consumers"` under `--enforce-unique-task-nullifier` (weakens per-user Sybil uniqueness; default false).
+    #[arg(long)]
+    allow_shared_google_consumer_project: bool,
+    /// Require `commit_before_decrypt=true` on primary HTTP/WS turns when `task_id` is set.
+    #[arg(long)]
+    require_commit_before_decrypt: bool,
+    #[command(flatten)]
+    model_policy: ModelPolicyOptions,
+}
+
+#[derive(clap::Args)]
+struct RelayArgs {
+    /// Local plain-HTTP listen address (`ANTHROPIC_BASE_URL` / `openai_base_url`).
+    #[arg(long, default_value = "127.0.0.1:8443")]
+    listen: SocketAddr,
+    /// Explicitly allow binding `--listen` on a non-loopback address (DANGEROUS: exposes plain-HTTP relay to the network).
+    #[arg(long)]
+    allow_non_loopback_listen: bool,
+    /// Upstream HTTPS API hostname (dialed directly from user's own IP).
+    #[arg(long, default_value = "api.anthropic.com")]
+    upstream_host: String,
+    /// Upstream HTTPS port (default 443).
+    #[arg(long, default_value_t = 443)]
+    upstream_port: u16,
+    /// Verifier daemon TCP address (`host:port` or `IP:port`).
+    #[arg(long, default_value = "127.0.0.1:7443")]
+    verifier: String,
+    /// Pinned Verifier Dual-PQ public key JSON (`verifier.pqpub.json`). Required for non-loopback `--verifier` unless `--allow-unpinned-verifier` is set.
+    #[arg(long)]
+    verifier_pubkey: Option<PathBuf>,
+    /// Explicitly allow unpinned TOFU connection to a non-loopback `--verifier` (insecure against MITM).
+    #[arg(long)]
+    allow_unpinned_verifier: bool,
+    /// Output directory for `wire-NNN.receipt.json` and `wire-NNN.meta.json`.
+    #[arg(long, default_value = "./receipts")]
+    out_dir: PathBuf,
+    /// Output filename prefix (default `"wire"` -> `wire-001.receipt.json`).
+    #[arg(long, default_value = "wire")]
+    prefix: String,
+    /// Prove every HTTP request body record inside QS-1 before sending (100% preventive).
+    #[arg(long)]
+    strict_body_zk: bool,
+    /// Prefer `TLS_AES_128_GCM_SHA256` instead of NSA CNSA 2.0 `TLS_AES_256_GCM_SHA384`.
+    #[arg(long)]
+    prefer_aes128: bool,
+    /// Disable persistent upstream TLS 1.3 keep-alive pooling (close & audit after every turn).
+    #[arg(long)]
+    no_keep_alive: bool,
+    /// Optional local request path prefixes to answer 404 locally without hitting upstream.
+    #[arg(long = "refuse-path")]
+    refuse_paths: Vec<String>,
+    /// Pre-transmission PII protection policy (`scrub`, `block`, or `off`; default `scrub`).
+    #[arg(long, value_enum, default_value_t = PiiMode::Scrub)]
+    pii_mode: PiiMode,
+    /// Rewrite local filesystem paths (`$HOME`, `/Users/<user>`, `/home/<user>`, macOS `/var/folders/...`) to `/workspace` in `scrub` mode (off by default on `relay` so tool-using agents can access real local paths).
+    #[arg(long)]
+    scrub_home_paths: bool,
+    /// Exact case-insensitive literal that MUST NEVER appear in transmitted payloads (repeatable).
+    #[arg(long = "forbid-pii")]
+    forbid_pii: Vec<String>,
+    /// Optional anti-Sybil task identifier bound into attested receipts and per-task account nullifiers.
+    #[arg(long)]
+    task_id: Option<String>,
+    /// Hold decrypted response plaintext on Verifier until nullifier checks and Dual-PQ signing succeed.
+    #[arg(long)]
+    commit_before_decrypt: bool,
+    /// Zero-retention summary mode: write `conn-NNN.summary.receipt.json` + local `0o600` encrypted `conn-NNN.audit.enc`/`.key` instead of raw per-turn receipts.
+    #[arg(long)]
+    summary_only: bool,
+    #[command(flatten)]
+    signing: SigningOptions,
+    /// Omit plaintext `initial_prompt_text` and `final_output_text` from `NoldorSummaryReceipt` (hashes only).
+    #[arg(long)]
+    redact_summary_text: bool,
+    /// Optional pinned repository commit SHA or OCI digest (for `pinned-sandbox` assurance tier).
+    #[arg(long)]
+    repo_commit_sha: Option<String>,
+    /// Optional pinned 96-hex SHA-384 hardware TEE measurement (TDX MRTD / SEV-SNP / Nitro PCR0); fails closed if Verifier lacks matching attestation.
+    #[arg(long)]
+    tee_measurement: Option<String>,
+    /// Optional expected hardware TEE backend (`intel-tdx`, `amd-sev-snp`, or `aws-nitro`) paired with `--tee-measurement`.
+    #[arg(long, value_enum)]
+    tee_backend: Option<TeeBackend>,
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
+    /// CLI provider to launch (`claude`, `codex`, or `agy`).
+    #[arg(long, value_enum)]
+    provider: RunProvider,
+    /// Prompt text to send to the provider CLI, or - to read standard input.
+    #[arg(
+        long,
+        required_unless_present = "prompt_file",
+        conflicts_with = "prompt_file"
+    )]
+    prompt: Option<String>,
+    /// Read the UTF-8 prompt from a file.
+    #[arg(long)]
+    prompt_file: Option<PathBuf>,
+    /// Wall-clock limit for the provider CLI in seconds.
+    #[arg(long)]
+    timeout: Option<u64>,
+    /// Output directory for attested receipts, metadata, audits, and verifier public key.
+    #[arg(long)]
+    out_dir: PathBuf,
+    /// External verifier (host:port). The default local verifier produces test receipts that Westmarch cannot accept.
+    #[arg(long)]
+    verifier: Option<String>,
+    /// Use verifier.westmarch.org:9444 with this trusted public key and --task-id.
+    /// Enables redacted summaries, home path scrubbing, commit-before-decrypt and high effort by default.
+    /// Tool access still requires --allow-tools. This does not upload the receipt.
+    #[arg(
+        long,
+        value_name = "PUBLIC_KEY_FILE",
+        requires = "task_id",
+        conflicts_with_all = ["verifier", "verifier_pubkey", "allow_unpinned_verifier"]
+    )]
+    westmarch: Option<PathBuf>,
+    /// Optional pinned Verifier Dual-PQ public key JSON (used with external `--verifier`).
+    #[arg(long, requires = "verifier")]
+    verifier_pubkey: Option<PathBuf>,
+    /// Explicitly allow unpinned TOFU connection to a non-loopback external `--verifier`.
+    #[arg(long)]
+    allow_unpinned_verifier: bool,
+    /// Optional source profile directory (`CLAUDE_CONFIG_DIR` or `CODEX_HOME`) to read credentials from.
+    #[arg(long)]
+    source_profile: Option<PathBuf>,
+    /// Optional model override passed to `claude --model`, `codex -m`, or `agy --model=...`.
+    #[arg(long)]
+    model: Option<String>,
+    /// Reasoning effort level passed to the launched provider CLI (`none|minimal|low|medium|high|xhigh|max|ultra`).
+    #[arg(long, value_name = "LEVEL")]
+    reasoning_effort: Option<ReasoningEffort>,
+    /// Pre-transmission PII protection policy (`scrub`, `block`, or `off`; default `scrub`).
+    #[arg(long, value_enum, default_value_t = PiiMode::Scrub)]
+    pii_mode: PiiMode,
+    /// Rewrite local filesystem paths (`$HOME`, `/Users/<user>`, `/home/<user>`, macOS `/var/folders/...`) to `/workspace` in `scrub` mode even when `--allow-tools` is enabled (always enabled by default when `--allow-tools` is off).
+    #[arg(long)]
+    scrub_home_paths: bool,
+    /// Exact case-insensitive literal that MUST NEVER appear in transmitted payloads (repeatable).
+    #[arg(long = "forbid-pii")]
+    forbid_pii: Vec<String>,
+    /// Prove every HTTP request body record inside QS-1 before sending (100% preventive).
+    #[arg(long)]
+    strict_body_zk: bool,
+    /// Prefer `TLS_AES_128_GCM_SHA256` instead of NSA CNSA 2.0 `TLS_AES_256_GCM_SHA384`.
+    #[arg(long)]
+    prefer_aes128: bool,
+    /// Extra arguments forwarded verbatim to `claude`, `codex`, or `agy` (repeatable).
+    #[arg(long = "extra-arg", allow_hyphen_values = true)]
+    extra_args: Vec<String>,
+    /// Enable tool execution for the launched provider CLI (`claude`: omits `--tools ""` and passes `--permission-mode bypassPermissions` in headless mode; `codex`: replaces `-s read-only` with `-s workspace-write`, workspace network access, and `approval_policy="never"` in headless mode; `agy`: omits `--sandbox` and enables headless tool permissions in `--settings`); restricted by default for isolation.
+    #[arg(long)]
+    allow_tools: bool,
+    /// Allow dangerous `--extra-arg` overrides (`--mcp-config`, `--add-dir`, `--dangerously-skip-permissions`, etc.).
+    #[arg(long)]
+    unsafe_extra_args: bool,
+    /// Optional anti-Sybil task identifier bound into attested receipts and per-task account nullifiers.
+    #[arg(long)]
+    task_id: Option<String>,
+    /// Hold decrypted response plaintext on Verifier until nullifier checks and Dual-PQ signing succeed.
+    #[arg(long)]
+    commit_before_decrypt: bool,
+    /// Epoch label for the ephemeral in-process Verifier's keyed anti-Sybil account nullifier key.
+    #[arg(long, default_value = "default-epoch-v1")]
+    nullifier_epoch: String,
+    /// Unsupported on `noldor run` (always rejected; pass `--nullifier-db` to a persistent `noldor verifier` daemon instead).
+    #[arg(long)]
+    nullifier_db: Option<PathBuf>,
+    /// Enforce unique `(task_id, account_nullifier_sha384)` on the ephemeral in-process Verifier.
+    #[arg(long)]
+    enforce_unique_task_nullifier: bool,
+    /// Allow shared Google consumer project `"aicode-consumers"` under `--enforce-unique-task-nullifier` on the ephemeral in-process Verifier (default false).
+    #[arg(long)]
+    allow_shared_google_consumer_project: bool,
+    /// Require `commit_before_decrypt=true` on primary HTTP/WS turns when `task_id` is set (ephemeral in-process Verifier).
+    #[arg(long)]
+    require_commit_before_decrypt: bool,
+    #[command(flatten)]
+    model_policy: ModelPolicyOptions,
+    /// Zero-retention summary mode: write `conn-NNN.summary.receipt.json` + local `0o600` encrypted `conn-NNN.audit.enc`/`.key` instead of raw per-turn receipts.
+    #[arg(long)]
+    summary_only: bool,
+    #[command(flatten)]
+    signing: SigningOptions,
+    /// Omit plaintext `initial_prompt_text` and `final_output_text` from `NoldorSummaryReceipt` (hashes only).
+    #[arg(long)]
+    redact_summary_text: bool,
+    /// Optional pinned repository commit SHA or OCI digest (for `pinned-sandbox` assurance tier).
+    #[arg(long)]
+    repo_commit_sha: Option<String>,
+    /// Allow deterministic output-forcing parameters under active model policy.
+    #[arg(long)]
+    allow_output_forcing: bool,
+    /// Optional pinned 96-hex SHA-384 hardware TEE measurement; fails closed if external Verifier lacks matching attestation.
+    #[arg(long)]
+    tee_measurement: Option<String>,
+    /// Optional expected hardware TEE backend (`intel-tdx`, `amd-sev-snp`, or `aws-nitro`) paired with `--tee-measurement`.
+    #[arg(long, value_enum)]
+    tee_backend: Option<TeeBackend>,
+}
+
+#[derive(clap::Args)]
+#[cfg_attr(test, derive(Default))]
+struct VerifyArgs {
+    /// Path to a saved `wire-NNN.receipt.json` file.
+    #[arg(long, required_unless_present_any = ["chain", "summary_receipt"])]
+    receipt: Option<PathBuf>,
+    /// Path to a saved `conn-NNN.summary.receipt.json` (`noldor-cnsa2-summary-v1`) file.
+    #[arg(long)]
+    summary_receipt: Option<PathBuf>,
+    /// Optional selective-reveal bundle JSON (`noldor reveal`) verified against `--summary-receipt`'s Merkle root.
+    #[arg(long, requires = "summary_receipt")]
+    revealed: Option<PathBuf>,
+    /// Minimum required assurance tier for `--summary-receipt` (`api-provenance`, `pinned-sandbox`, or `pure-inference`).
+    #[arg(long, value_enum, requires = "summary_receipt")]
+    require_tier: Option<AssuranceTier>,
+    /// Require preventive QS-1 body ZK across every turn (`strict_body_zk_all_turns == Some(true)` and `anti_body_tamper_mode == Some("preventive-zk")`) for `--summary-receipt`.
+    #[arg(long, requires = "summary_receipt")]
+    require_strict_body_zk: bool,
+    /// Optional expected pinned Git commit SHA or OCI digest for `--summary-receipt` (`pinned-sandbox` verification).
+    #[arg(long, requires = "summary_receipt")]
+    expected_repo_commit_sha: Option<String>,
+    /// Optional pinned 96-hex SHA-384 hardware TEE measurement (fails closed if summary receipt lacks matching verified TEE attestation).
+    #[arg(long)]
+    tee_measurement: Option<String>,
+    /// Optional expected hardware TEE backend (`intel-tdx`, `amd-sev-snp`, or `aws-nitro`) paired with `--tee-measurement`.
+    #[arg(long, value_enum)]
+    tee_backend: Option<TeeBackend>,
+    /// Optional nullifier epoch bound into `--tee-measurement` verification (default `"default-epoch-v1"`).
+    #[arg(long, default_value = "default-epoch-v1")]
+    nullifier_epoch: String,
+    /// Pinned Verifier Dual-PQ public key JSON (`verifier.pqpub.json`). Required unless `--allow-unpinned-verifier` is set.
+    #[arg(long)]
+    verifier_pubkey: Option<PathBuf>,
+    /// Explicitly allow insecure unpinned self-signed verification without `--verifier-pubkey`.
+    #[arg(long)]
+    allow_unpinned_verifier: bool,
+    /// Optional chronological sequence of receipt JSON files for multi-turn prefix-chain check.
+    #[arg(long, num_args = 1..)]
+    chain: Vec<PathBuf>,
+    /// Optional path to write the JSON verification summary.
+    #[arg(long)]
+    summary: Option<PathBuf>,
+    /// Optional path to export the verified decoded request body of `--receipt`.
+    #[arg(long, requires = "receipt")]
+    request_body_out: Option<PathBuf>,
+    #[command(flatten)]
+    model_policy: ModelPolicyOptions,
+    /// Allow deterministic output-forcing parameters under active model policy.
+    #[arg(long)]
+    allow_output_forcing: bool,
+}
+
+#[derive(clap::Args)]
+struct RevealArgs {
+    /// Path to the signed `NoldorSummaryReceipt` JSON (`conn-NNN.summary.receipt.json`).
+    #[arg(long)]
+    summary_receipt: PathBuf,
+    /// Path to the local encrypted audit archive (`conn-NNN.audit.enc`).
+    #[arg(long)]
+    audit_log: PathBuf,
+    /// Path to the local `0o600` AES-256-GCM audit key (`conn-NNN.audit.key`).
+    #[arg(long)]
+    audit_key: PathBuf,
+    /// Comma-separated or repeatable turn indices, or "all" (the default).
+    #[arg(long = "turns", value_delimiter = ',')]
+    turns: Vec<String>,
+    /// Output path for the Merkle-verified `RevealedTurnsBundle` JSON (`0o600`).
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(clap::Args)]
+struct SelfBenchArgs {
+    #[arg(long)]
+    summary_only: bool,
+    #[arg(long, default_value_t = 0)]
+    simulated_rtt_ms: u64,
+    #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=256))]
+    window_records: u32,
+    /// Number of sequential multi-turn LLM requests to benchmark.
+    #[arg(long, default_value_t = 5)]
+    turns: usize,
+    /// Benchmark `TLS_AES_128_GCM_SHA256` instead of default CNSA 2.0 `TLS_AES_256_GCM_SHA384`.
+    #[arg(long)]
+    prefer_aes128: bool,
+    /// Enable `--strict-body-zk` preventive body record proofs.
+    #[arg(long)]
+    strict_body_zk: bool,
+    /// Disable persistent upstream TLS 1.3 keep-alive pooling.
+    #[arg(long)]
+    no_keep_alive: bool,
+    /// Pre-warm Dual-Ferret pool at daemon boot before Turn 1.
+    #[arg(long)]
+    prewarm: bool,
 }
 
 fn command_uses_graceful_shutdown_handler(cmd: &Cmd) -> bool {
-    matches!(
-        cmd,
-        Cmd::Verifier { .. } | Cmd::Relay { .. }
-    )
+    matches!(cmd, Cmd::Verifier(_) | Cmd::Relay(_))
 }
 
 // One CLI process has one output directory. Keep at most one bundle in the
@@ -734,297 +750,19 @@ async fn run_cli() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let mut cli = Cli::parse();
-    cli.cmd.apply_westmarch_preset();
+    let cli = Cli::parse();
     // Keep default signal handling until synchronous runner prompt reads finish.
     if command_uses_graceful_shutdown_handler(&cli.cmd) {
         install_signal_handlers();
     }
 
     match cli.cmd {
-        Cmd::Verifier {
-            fleet,
-            listen,
-            key_file,
-            ephemeral_key,
-            pubkey_out,
-            summary_only,
-            redact_summary_text,
-            allow_output_forcing,
-            prewarm,
-            nullifier_epoch,
-            nullifier_db,
-            enforce_unique_task_nullifier,
-            allow_shared_google_consumer_project,
-            require_commit_before_decrypt,
-            model_policy,
-        } => {
-            cmd_verifier(
-                fleet,
-                listen,
-                key_file,
-                ephemeral_key,
-                pubkey_out,
-                summary_only,
-                redact_summary_text,
-                allow_output_forcing,
-                prewarm,
-                nullifier_epoch,
-                nullifier_db,
-                enforce_unique_task_nullifier,
-                allow_shared_google_consumer_project,
-                require_commit_before_decrypt,
-                model_policy,
-            )
-            .await
-        }
-        Cmd::Relay {
-            listen,
-            allow_non_loopback_listen,
-            upstream_host,
-            upstream_port,
-            verifier,
-            verifier_pubkey,
-            allow_unpinned_verifier,
-            out_dir,
-            prefix,
-            strict_body_zk,
-            prefer_aes128,
-            no_keep_alive,
-            refuse_paths,
-            pii_mode,
-            scrub_home_paths,
-            forbid_pii,
-            task_id,
-            commit_before_decrypt,
-            summary_only,
-            signing,
-            redact_summary_text,
-            repo_commit_sha,
-            tee_measurement,
-            tee_backend,
-        } => {
-            cmd_relay(
-                listen,
-                allow_non_loopback_listen,
-                upstream_host,
-                upstream_port,
-                verifier,
-                verifier_pubkey,
-                allow_unpinned_verifier,
-                out_dir,
-                prefix,
-                strict_body_zk,
-                prefer_aes128,
-                no_keep_alive,
-                refuse_paths,
-                pii_mode,
-                scrub_home_paths,
-                forbid_pii,
-                task_id,
-                commit_before_decrypt,
-                summary_only,
-                signing,
-                redact_summary_text,
-                repo_commit_sha,
-                tee_measurement,
-                tee_backend,
-            )
-            .await
-        }
-        Cmd::Run {
-            provider,
-            prompt,
-            prompt_file,
-            timeout,
-            out_dir,
-            verifier,
-            westmarch,
-            verifier_pubkey,
-            allow_unpinned_verifier,
-            source_profile,
-            model,
-            reasoning_effort,
-            pii_mode,
-            scrub_home_paths,
-            forbid_pii,
-            strict_body_zk,
-            prefer_aes128,
-            extra_args,
-            allow_tools,
-            unsafe_extra_args,
-            task_id,
-            commit_before_decrypt,
-            nullifier_epoch,
-            nullifier_db,
-            enforce_unique_task_nullifier,
-            allow_shared_google_consumer_project,
-            require_commit_before_decrypt,
-            model_policy,
-            summary_only,
-            signing,
-            redact_summary_text,
-            repo_commit_sha,
-            allow_output_forcing,
-            tee_measurement,
-            tee_backend,
-        } => {
-            let mut summary_written = false;
-            let result = async {
-                if task_id.as_deref().is_some_and(|id| id.trim().is_empty()) {
-                    bail!("--task-id must be nonempty");
-                }
-                if verifier.is_none() && task_id.is_some() {
-                    eprintln!(
-                        "[run] Local verifier only. Westmarch cannot accept this receipt. For hosted research use --westmarch <PUBLIC_KEY_FILE> with --task-id."
-                    );
-                }
-                if westmarch.is_some() && !allow_tools {
-                    eprintln!(
-                        "[run] Tools are disabled. Westmarch research attestation requires multiple turns and actual tool calls. Use --allow-tools only in a trusted workspace."
-                    );
-                }
-                let prompt = read_run_prompt(provider, prompt, prompt_file)?;
-                install_signal_handlers();
-                cmd_run(
-                    provider,
-                    prompt,
-                    timeout,
-                    out_dir,
-                    verifier,
-                    verifier_pubkey,
-                    allow_unpinned_verifier,
-                    source_profile,
-                    model,
-                    reasoning_effort,
-                    pii_mode,
-                    scrub_home_paths,
-                    forbid_pii,
-                    strict_body_zk,
-                    prefer_aes128,
-                    extra_args,
-                    allow_tools,
-                    unsafe_extra_args,
-                    task_id,
-                    commit_before_decrypt,
-                    nullifier_epoch,
-                    nullifier_db,
-                    enforce_unique_task_nullifier,
-                    allow_shared_google_consumer_project,
-                    require_commit_before_decrypt,
-                    model_policy,
-                    summary_only,
-                    signing,
-                    redact_summary_text,
-                    repo_commit_sha,
-                    allow_output_forcing,
-                    tee_measurement,
-                    tee_backend,
-                    &mut summary_written,
-                )
-                .await
-            }
-            .await;
-            if let Err(err) = &result
-                && !summary_written
-            {
-                let (code, reason, hint) = if err.is::<AgyPromptTooLong>() {
-                    (
-                        "agy_prompt_too_long",
-                        AgyPromptTooLong::REASON,
-                        AgyPromptTooLong::REMEDIATION,
-                    )
-                } else if err.is::<InvalidWestmarchPin>() {
-                    (
-                        "invalid_westmarch_pin",
-                        "could not read a valid Westmarch verifier public key",
-                        "Use a readable, trusted verifier.pqpub.json from Westmarch with --westmarch or --verifier-pubkey.",
-                    )
-                } else {
-                    (
-                        "run_failed",
-                        "run ended before the session summary was available",
-                        diagnostic_for("run_failed").1,
-                    )
-                };
-                eprintln!("[run] {code}. {hint}");
-                println!(
-                    "{}",
-                    serde_json::json!({"error_code":code,"error_reason":reason,"remediation":hint})
-                );
-            }
-            result
-        }
-        Cmd::Verify {
-            receipt,
-            summary_receipt,
-            revealed,
-            require_tier,
-            require_strict_body_zk,
-            expected_repo_commit_sha,
-            tee_measurement,
-            tee_backend,
-            nullifier_epoch,
-            verifier_pubkey,
-            allow_unpinned_verifier,
-            chain,
-            summary,
-            request_body_out,
-            model_policy,
-            allow_output_forcing,
-        } => cmd_verify(
-            receipt,
-            summary_receipt,
-            revealed,
-            require_tier,
-            require_strict_body_zk,
-            expected_repo_commit_sha,
-            tee_measurement,
-            tee_backend,
-            nullifier_epoch,
-            verifier_pubkey,
-            allow_unpinned_verifier,
-            chain,
-            summary,
-            request_body_out,
-            model_policy,
-            allow_output_forcing,
-        ),
-        Cmd::Reveal {
-            summary_receipt,
-            audit_log,
-            audit_key,
-            turns,
-            out,
-        } => cmd_reveal(
-            summary_receipt,
-            audit_log,
-            audit_key,
-            parse_reveal_turns(&turns)?,
-            out,
-        ),
-        Cmd::SelfBench {
-            summary_only,
-            simulated_rtt_ms,
-            window_records,
-            turns,
-            prefer_aes128,
-            strict_body_zk,
-            no_keep_alive,
-            prewarm,
-        } => {
-            cmd_self_bench(
-                turns,
-                prefer_aes128,
-                strict_body_zk,
-                !no_keep_alive,
-                prewarm,
-                summary_only,
-                simulated_rtt_ms,
-                window_records,
-            )
-            .await
-        }
+        Cmd::Verifier(args) => cmd_verifier(args).await,
+        Cmd::Relay(args) => cmd_relay(args).await,
+        Cmd::Run(args) => cmd_run(args).await,
+        Cmd::Verify(args) => cmd_verify(args),
+        Cmd::Reveal(args) => cmd_reveal(args),
+        Cmd::SelfBench(args) => cmd_self_bench(args).await,
     }
 }
 
@@ -1803,24 +1541,24 @@ impl Drop for PerIpConnGuard {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn cmd_verifier(
-    mut fleet: FleetOptions,
-    listen: SocketAddr,
-    key_file: PathBuf,
-    ephemeral_key: bool,
-    pubkey_out: Option<PathBuf>,
-    summary_only: bool,
-    redact_summary_text: bool,
-    allow_output_forcing: bool,
-    prewarm: bool,
-    nullifier_epoch: String,
-    nullifier_db: Option<PathBuf>,
-    enforce_unique_task_nullifier: bool,
-    allow_shared_google_consumer_project: bool,
-    require_commit_before_decrypt: bool,
-    model_policy: ModelPolicyOptions,
-) -> Result<()> {
+async fn cmd_verifier(args: VerifierArgs) -> Result<()> {
+    let VerifierArgs {
+        mut fleet,
+        listen,
+        key_file,
+        ephemeral_key,
+        pubkey_out,
+        summary_only,
+        redact_summary_text,
+        allow_output_forcing,
+        prewarm,
+        nullifier_epoch,
+        nullifier_db,
+        enforce_unique_task_nullifier,
+        allow_shared_google_consumer_project,
+        require_commit_before_decrypt,
+        model_policy,
+    } = args;
     let model_policy = model_policy.resolve(allow_output_forcing)?;
 
     let max_conns = fleet.max_conns;
@@ -8982,9 +8720,17 @@ async fn handle_local_ws_socket(
                         }
                     }
                 }
-                WsLoopEvent::Local(Ok(Some(msg @ (WsMessage::Ping(_) | WsMessage::Pong(_))))) => {
-                    let payload = match &msg {
-                        WsMessage::Ping(p) | WsMessage::Pong(p) => p.as_slice(),
+                WsLoopEvent::Local(Ok(Some(
+                    msg @ (WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Close(..)),
+                ))) => {
+                    let closing = matches!(msg, WsMessage::Close(..));
+                    let (payload_label, payload, description) = match &msg {
+                        WsMessage::Ping(bytes) | WsMessage::Pong(bytes) => {
+                            ("ws_control_payload", bytes.as_slice(), "control frame")
+                        }
+                        WsMessage::Close(_, reason) => {
+                            ("ws_close_reason", reason.as_bytes(), "Close reason")
+                        }
                         _ => unreachable!(),
                     };
                     let upgrade_resp_secrets_owned: Vec<(String, Zeroizing<Vec<u8>>)> = ws_session
@@ -8992,20 +8738,19 @@ async fn handle_local_ws_socket(
                         .into_iter()
                         .map(|s| (s.header_name.to_string(), Zeroizing::new(s.value.to_vec())))
                         .collect();
+                    let upgrade_resp_slices: Vec<TypedSecretSlice<'_>> = upgrade_resp_secrets_owned
+                        .iter()
+                        .map(|(h, v)| TypedSecretSlice {
+                            header_name: h.as_str(),
+                            value: v.as_slice(),
+                        })
+                        .collect();
                     let pre_check = {
-                        let upgrade_resp_slices: Vec<TypedSecretSlice<'_>> =
-                            upgrade_resp_secrets_owned
-                                .iter()
-                                .map(|(h, v)| TypedSecretSlice {
-                                    header_name: h.as_str(),
-                                    value: v.as_slice(),
-                                })
-                                .collect();
                         let cred_snapshot = snapshot_run_credentials(&ctx);
                         let res = check_ws_control_payload_pre_send(
                             &ctx.pii_guard,
                             &split,
-                            "ws_control_payload",
+                            payload_label,
                             payload,
                             &upgrade_resp_slices,
                             &cred_snapshot,
@@ -9020,7 +8765,7 @@ async fn handle_local_ws_socket(
                             record_pii_error(&ctx, &err_msg);
                             taint_summary_conn(&ctx, ws_conn_id, &err_msg);
                             warn!(
-                                "[relay ws conn={ws_conn_id}] {peer}: PII guard refused WS control frame: {err_msg}"
+                                "[relay ws conn={ws_conn_id}] {peer}: PII guard refused WS {description}: {err_msg}"
                             );
                             let _ = send_upstream_ws_close_if_audit_complete(
                                 &ctx,
@@ -9058,33 +8803,26 @@ async fn handle_local_ws_socket(
                             break;
                         }
                     }
-                    // [R14-SC-H1] Revalidate the actual client control frame AFTER acquiring the
-                    // daemon lock immediately BEFORE transmitting upstream.
+                    // [R14-SC-H1] Revalidate the client control frame AFTER acquiring the daemon
+                    // lock immediately BEFORE transmitting upstream.
                     let mut post_lock_block: Option<WsControlPreSendBlock> = None;
                     let send_res = ctx
                         .daemon
                         .send_ws_control_frame_with_guard(&mut ws_session, &msg, || {
-                            let upgrade_resp_slices: Vec<TypedSecretSlice<'_>> =
-                                upgrade_resp_secrets_owned
-                                    .iter()
-                                    .map(|(h, v)| TypedSecretSlice {
-                                        header_name: h.as_str(),
-                                        value: v.as_slice(),
-                                    })
-                                    .collect();
                             match revalidate_admitted_ws_control_pre_send(
                                 &ctx,
                                 &split,
                                 ws_conn_id,
-                                "ws_control_payload",
+                                payload_label,
                                 payload,
                                 &upgrade_resp_slices,
                             ) {
                                 Ok(()) => Ok(()),
                                 Err(block) => {
                                     post_lock_block = Some(block);
+                                    let kind = if closing { "Close" } else { "control" };
                                     bail!(
-                                        "{ADMITTED_PRE_SEND_BLOCK_MARKER} WS control frame blocked post-lock"
+                                        "{ADMITTED_PRE_SEND_BLOCK_MARKER} WS {kind} frame blocked post-lock"
                                     );
                                 }
                             }
@@ -9095,157 +8833,7 @@ async fn handle_local_ws_socket(
                         match post_lock_block {
                             Some(WsControlPreSendBlock::Pii(err_msg)) => {
                                 warn!(
-                                    "[relay ws conn={ws_conn_id}] {peer}: post-lock PII guard refused WS control frame: {err_msg}"
-                                );
-                                let _ = send_upstream_ws_close_if_audit_complete(
-                                    &ctx,
-                                    &mut ws_session,
-                                    1008,
-                                    "pii_guard_blocked",
-                                )
-                                .await;
-                                send_local_ws_close(&mut local_sock, 1008, "pii_guard_blocked")
-                                    .await;
-                            }
-                            Some(WsControlPreSendBlock::SecretLeak {
-                                message,
-                                tracker_overflowed,
-                            }) => {
-                                warn!("[relay ws conn={ws_conn_id}] {peer}: {message}");
-                                if !tracker_overflowed {
-                                    let _ = send_upstream_ws_close_if_audit_complete(
-                                        &ctx,
-                                        &mut ws_session,
-                                        1008,
-                                        "secret_leak_blocked",
-                                    )
-                                    .await;
-                                }
-                                send_local_ws_close(&mut local_sock, 1008, "secret_leak_blocked")
-                                    .await;
-                            }
-                            None => {
-                                warn!(
-                                    "[relay ws conn={ws_conn_id}] {peer}: forward WS control frame failed: {e:#}"
-                                );
-                            }
-                        }
-                        break;
-                    }
-                }
-                WsLoopEvent::Local(Ok(Some(msg @ WsMessage::Close(_, _)))) => {
-                    let WsMessage::Close(_, ref reason) = msg else {
-                        unreachable!();
-                    };
-                    let upgrade_resp_secrets_owned: Vec<(String, Zeroizing<Vec<u8>>)> = ws_session
-                        .upgrade_response_typed_secret_slices()
-                        .into_iter()
-                        .map(|s| (s.header_name.to_string(), Zeroizing::new(s.value.to_vec())))
-                        .collect();
-                    let pre_check = {
-                        let upgrade_resp_slices: Vec<TypedSecretSlice<'_>> =
-                            upgrade_resp_secrets_owned
-                                .iter()
-                                .map(|(h, v)| TypedSecretSlice {
-                                    header_name: h.as_str(),
-                                    value: v.as_slice(),
-                                })
-                                .collect();
-                        let cred_snapshot = snapshot_run_credentials(&ctx);
-                        let res = check_ws_control_payload_pre_send(
-                            &ctx.pii_guard,
-                            &split,
-                            "ws_close_reason",
-                            reason.as_bytes(),
-                            &upgrade_resp_slices,
-                            &cred_snapshot,
-                        );
-                        drop(cred_snapshot);
-                        res
-                    };
-                    match pre_check {
-                        Ok(()) => {}
-                        Err(WsControlPreSendBlock::Pii(err_msg)) => {
-                            drop(upgrade_resp_secrets_owned);
-                            record_pii_error(&ctx, &err_msg);
-                            taint_summary_conn(&ctx, ws_conn_id, &err_msg);
-                            warn!(
-                                "[relay ws conn={ws_conn_id}] {peer}: PII guard refused WS Close reason: {err_msg}"
-                            );
-                            let _ = send_upstream_ws_close_if_audit_complete(
-                                &ctx,
-                                &mut ws_session,
-                                1008,
-                                "pii_guard_blocked",
-                            )
-                            .await;
-                            send_local_ws_close(&mut local_sock, 1008, "pii_guard_blocked").await;
-                            break;
-                        }
-                        Err(WsControlPreSendBlock::SecretLeak {
-                            message,
-                            tracker_overflowed,
-                        }) => {
-                            drop(upgrade_resp_secrets_owned);
-                            if tracker_overflowed {
-                                ctx.any_incomplete_response_audit
-                                    .store(true, Ordering::SeqCst);
-                            }
-                            let msg = format!("WS conn={ws_conn_id} {message}");
-                            record_secret_leak_error(&ctx, &msg);
-                            taint_summary_conn(&ctx, ws_conn_id, &msg);
-                            warn!("[relay ws conn={ws_conn_id}] {peer}: {msg}");
-                            if !tracker_overflowed {
-                                let _ = send_upstream_ws_close_if_audit_complete(
-                                    &ctx,
-                                    &mut ws_session,
-                                    1008,
-                                    "secret_leak_blocked",
-                                )
-                                .await;
-                            }
-                            send_local_ws_close(&mut local_sock, 1008, "secret_leak_blocked").await;
-                            break;
-                        }
-                    }
-                    // [R14-SC-H1] Revalidate the client Close frame AFTER acquiring the daemon
-                    // lock immediately BEFORE transmitting upstream.
-                    let mut post_lock_block: Option<WsControlPreSendBlock> = None;
-                    let send_res = ctx
-                        .daemon
-                        .send_ws_control_frame_with_guard(&mut ws_session, &msg, || {
-                            let upgrade_resp_slices: Vec<TypedSecretSlice<'_>> =
-                                upgrade_resp_secrets_owned
-                                    .iter()
-                                    .map(|(h, v)| TypedSecretSlice {
-                                        header_name: h.as_str(),
-                                        value: v.as_slice(),
-                                    })
-                                    .collect();
-                            match revalidate_admitted_ws_control_pre_send(
-                                &ctx,
-                                &split,
-                                ws_conn_id,
-                                "ws_close_reason",
-                                reason.as_bytes(),
-                                &upgrade_resp_slices,
-                            ) {
-                                Ok(()) => Ok(()),
-                                Err(block) => {
-                                    post_lock_block = Some(block);
-                                    bail!(
-                                        "{ADMITTED_PRE_SEND_BLOCK_MARKER} WS Close frame blocked post-lock"
-                                    );
-                                }
-                            }
-                        })
-                        .await;
-                    drop(upgrade_resp_secrets_owned);
-                    if send_res.is_err() {
-                        match post_lock_block {
-                            Some(WsControlPreSendBlock::Pii(err_msg)) => {
-                                warn!(
-                                    "[relay ws conn={ws_conn_id}] {peer}: post-lock PII guard refused WS Close reason: {err_msg}"
+                                    "[relay ws conn={ws_conn_id}] {peer}: post-lock PII guard refused WS {description}: {err_msg}"
                                 );
                                 let _ = send_upstream_ws_close_if_audit_complete(
                                     &ctx,
@@ -9274,13 +8862,21 @@ async fn handle_local_ws_socket(
                                 }
                                 send_local_ws_close(&mut local_sock, 1008, "secret_leak_blocked")
                                     .await;
+                                break;
+                            }
+                            None if !closing => {
+                                warn!(
+                                    "[relay ws conn={ws_conn_id}] {peer}: forward WS control frame failed: {e:#}"
+                                );
                                 break;
                             }
                             None => {}
                         }
                     }
-                    let _ = local_sock.shutdown().await;
-                    break;
+                    if closing {
+                        let _ = local_sock.shutdown().await;
+                        break;
+                    }
                 }
                 WsLoopEvent::Local(Ok(Some(WsMessage::Text(other_text)))) => {
                     warn!(
@@ -10479,33 +10075,33 @@ async fn reap_finished_conn_handles(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn cmd_relay(
-    listen: SocketAddr,
-    allow_non_loopback_listen: bool,
-    upstream_host: String,
-    upstream_port: u16,
-    verifier: String,
-    verifier_pubkey_path: Option<PathBuf>,
-    allow_unpinned_verifier: bool,
-    out_dir: PathBuf,
-    prefix: String,
-    strict_body_zk: bool,
-    prefer_aes128: bool,
-    no_keep_alive: bool,
-    refuse_paths: Vec<String>,
-    pii_mode: PiiMode,
-    scrub_home_paths: bool,
-    forbid_pii: Vec<String>,
-    task_id: Option<String>,
-    commit_before_decrypt: bool,
-    summary_only: bool,
-    signing: SigningOptions,
-    redact_summary_text: bool,
-    repo_commit_sha: Option<String>,
-    tee_measurement: Option<String>,
-    tee_backend: Option<TeeBackend>,
-) -> Result<()> {
+async fn cmd_relay(args: RelayArgs) -> Result<()> {
+    let RelayArgs {
+        listen,
+        allow_non_loopback_listen,
+        upstream_host,
+        upstream_port,
+        verifier,
+        verifier_pubkey: verifier_pubkey_path,
+        allow_unpinned_verifier,
+        out_dir,
+        prefix,
+        strict_body_zk,
+        prefer_aes128,
+        no_keep_alive,
+        refuse_paths,
+        pii_mode,
+        scrub_home_paths,
+        forbid_pii,
+        task_id,
+        commit_before_decrypt,
+        summary_only,
+        signing,
+        redact_summary_text,
+        repo_commit_sha,
+        tee_measurement,
+        tee_backend,
+    } = args;
     if !listen.ip().is_loopback() && !allow_non_loopback_listen {
         bail!(
             "[relay] refusing to bind plain-HTTP local relay on non-loopback address {listen} (use 127.0.0.1 / [::1], or explicitly pass --allow-non-loopback-listen)"
@@ -11356,43 +10952,6 @@ where
         let _ = h.await;
     }
     had_problem
-}
-
-#[cfg(test)]
-fn resolve_provider_model_and_extra_args(
-    provider: RunProvider,
-    model: Option<String>,
-    reasoning_effort: Option<ReasoningEffort>,
-    extra_args: Vec<String>,
-) -> (Option<String>, Vec<String>) {
-    let Some(effort) = reasoning_effort else {
-        return (model, extra_args);
-    };
-    match provider {
-        RunProvider::Claude => {
-            let mut args = vec!["--effort".to_string(), effort.as_str().to_string()];
-            args.extend(extra_args);
-            (model, args)
-        }
-        RunProvider::Codex => {
-            let mut args = vec![
-                "-c".to_string(),
-                format!("model_reasoning_effort=\"{}\"", effort.as_str()),
-            ];
-            args.extend(extra_args);
-            (model, args)
-        }
-        RunProvider::Agy => {
-            let effective_model = model.map(|m| {
-                if canonicalize_model_id(&m).1.is_none() {
-                    format!("{m}-{}", effort.as_str())
-                } else {
-                    m
-                }
-            });
-            (effective_model, extra_args)
-        }
-    }
 }
 
 fn zeroize_json_value_main(val: &mut serde_json::Value) {
@@ -12572,31 +12131,19 @@ fn effective_run_scrub_local_paths(scrub_home_paths: bool, allow_tools: bool) ->
 
 const WESTMARCH_VERIFIER: &str = "verifier.westmarch.org:9444";
 
-impl Cmd {
+impl RunArgs {
     fn apply_westmarch_preset(&mut self) {
-        let Self::Run {
-            westmarch: Some(pin),
-            verifier,
-            verifier_pubkey,
-            summary_only,
-            redact_summary_text,
-            commit_before_decrypt,
-            scrub_home_paths,
-            reasoning_effort,
-            model_policy,
-            ..
-        } = self
-        else {
+        let Some(pin) = self.westmarch.take() else {
             return;
         };
-        *verifier = Some(WESTMARCH_VERIFIER.to_owned());
-        *verifier_pubkey = Some(pin.clone());
-        *summary_only = true;
-        *redact_summary_text = true;
-        *commit_before_decrypt = true;
-        *scrub_home_paths = true;
-        if reasoning_effort.is_none() && model_policy.min_reasoning_effort.is_none() {
-            *reasoning_effort = Some(ReasoningEffort::High);
+        self.verifier = Some(WESTMARCH_VERIFIER.to_owned());
+        self.verifier_pubkey = Some(pin);
+        self.summary_only = true;
+        self.redact_summary_text = true;
+        self.commit_before_decrypt = true;
+        self.scrub_home_paths = true;
+        if self.reasoning_effort.is_none() && self.model_policy.min_reasoning_effort.is_none() {
+            self.reasoning_effort = Some(ReasoningEffort::High);
         }
     }
 }
@@ -12612,43 +12159,96 @@ impl std::fmt::Display for InvalidWestmarchPin {
 
 impl std::error::Error for InvalidWestmarchPin {}
 
-#[allow(clippy::too_many_arguments)]
-async fn cmd_run(
-    provider: RunProvider,
-    prompt: String,
-    timeout_secs: Option<u64>,
-    out_dir: PathBuf,
-    verifier: Option<String>,
-    verifier_pubkey_path: Option<PathBuf>,
-    allow_unpinned_verifier: bool,
-    source_profile: Option<PathBuf>,
-    model: Option<String>,
-    reasoning_effort: Option<ReasoningEffort>,
-    pii_mode: PiiMode,
-    scrub_home_paths: bool,
-    forbid_pii: Vec<String>,
-    strict_body_zk: bool,
-    prefer_aes128: bool,
-    extra_args: Vec<String>,
-    allow_tools: bool,
-    unsafe_extra_args: bool,
-    task_id: Option<String>,
-    commit_before_decrypt: bool,
-    nullifier_epoch: String,
-    nullifier_db: Option<PathBuf>,
-    enforce_unique_task_nullifier: bool,
-    allow_shared_google_consumer_project: bool,
-    require_commit_before_decrypt: bool,
-    model_policy: ModelPolicyOptions,
-    summary_only: bool,
-    signing: SigningOptions,
-    redact_summary_text: bool,
-    repo_commit_sha: Option<String>,
-    allow_output_forcing: bool,
-    tee_measurement: Option<String>,
-    tee_backend: Option<TeeBackend>,
-    summary_written: &mut bool,
-) -> Result<()> {
+async fn cmd_run(args: RunArgs) -> Result<()> {
+    let mut summary_written = false;
+    let result = run_session(args, &mut summary_written).await;
+    if let Err(err) = &result
+        && !summary_written
+    {
+        let (code, reason, hint) = if err.is::<AgyPromptTooLong>() {
+            (
+                "agy_prompt_too_long",
+                AgyPromptTooLong::REASON,
+                AgyPromptTooLong::REMEDIATION,
+            )
+        } else if err.is::<InvalidWestmarchPin>() {
+            (
+                "invalid_westmarch_pin",
+                "could not read a valid Westmarch verifier public key",
+                "Pass --westmarch a readable, trusted verifier.pqpub.json file from Westmarch.",
+            )
+        } else {
+            (
+                "run_failed",
+                "run ended before the session summary was available",
+                diagnostic_for("run_failed").1,
+            )
+        };
+        eprintln!("[run] {code}. {hint}");
+        println!(
+            "{}",
+            serde_json::json!({"error_code":code,"error_reason":reason,"remediation":hint})
+        );
+    }
+    result
+}
+
+async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()> {
+    let westmarch = args.westmarch.is_some();
+    args.apply_westmarch_preset();
+    let RunArgs {
+        provider,
+        prompt,
+        prompt_file,
+        timeout: timeout_secs,
+        out_dir,
+        verifier,
+        westmarch: _,
+        verifier_pubkey: verifier_pubkey_path,
+        allow_unpinned_verifier,
+        source_profile,
+        model,
+        reasoning_effort,
+        pii_mode,
+        scrub_home_paths,
+        forbid_pii,
+        strict_body_zk,
+        prefer_aes128,
+        extra_args,
+        allow_tools,
+        unsafe_extra_args,
+        task_id,
+        commit_before_decrypt,
+        nullifier_epoch,
+        nullifier_db,
+        enforce_unique_task_nullifier,
+        allow_shared_google_consumer_project,
+        require_commit_before_decrypt,
+        model_policy,
+        summary_only,
+        signing,
+        redact_summary_text,
+        repo_commit_sha,
+        allow_output_forcing,
+        tee_measurement,
+        tee_backend,
+    } = args;
+    if task_id.as_deref().is_some_and(|id| id.trim().is_empty()) {
+        bail!("--task-id must be nonempty");
+    }
+    if verifier.is_none() && task_id.is_some() {
+        eprintln!(
+            "[run] Local verifier only. Westmarch cannot accept this receipt. For hosted research use --westmarch <PUBLIC_KEY_FILE> with --task-id."
+        );
+    }
+    if westmarch && !allow_tools {
+        eprintln!(
+            "[run] Tools are disabled. Westmarch research attestation requires multiple turns and actual tool calls. Use --allow-tools only in a trusted workspace."
+        );
+    }
+    let prompt = read_run_prompt(provider, prompt, prompt_file)?;
+    install_signal_handlers();
+
     if let Some(ref m) = model {
         validate_cli_model_arg(m).context("validate --model argument")?;
     }
@@ -13661,22 +13261,21 @@ async fn cmd_run(
     }
 
     let duplicate_task = *duplicate_task_rx.borrow();
-    let failed = timed_out
-        || duplicate_task
-        || prompt_write_failed
-        || exit_code != 0
-        || !produced_any
-        || !anti_body_tamper_ok
-        || !audit_errors.is_empty()
-        || !chain_ok
-        || !sybil_errs.is_empty()
-        || !policy_errs.is_empty()
-        || !secret_leak_errs.is_empty()
-        || !pii_errs.is_empty()
-        || !summary_errs.is_empty()
-        || !receipt_write_errs.is_empty()
-        || has_incomplete_response_audit
-        || policy_verified == Some(false);
+    let all_receipts_verified = produced_any
+        && !prompt_write_failed
+        && !timed_out
+        && !duplicate_task
+        && sybil_errs.is_empty()
+        && policy_errs.is_empty()
+        && secret_leak_errs.is_empty()
+        && pii_errs.is_empty()
+        && summary_errs.is_empty()
+        && receipt_write_errs.is_empty()
+        && !has_incomplete_response_audit
+        && chain_ok
+        && anti_body_tamper_ok
+        && policy_verified != Some(false);
+    let failed = !all_receipts_verified || exit_code != 0;
     let diagnostic = failed.then(|| {
         let (code, reason) = if duplicate_task {
             ("task_id_already_used", "verifier rejected the turn")
@@ -13699,7 +13298,7 @@ async fn cmd_run(
             && anti_body_tamper_ok
             && !produced_any
             && sybil_errs.is_empty()
-            && policy_errs.samples.is_empty()
+            && policy_errs.is_empty()
         {
             (
                 "upstream_retryable",
@@ -13747,20 +13346,7 @@ async fn cmd_run(
         receipt_files,
         summary_receipt_files,
         audit_archive_files,
-        all_receipts_verified: produced_any
-            && !prompt_write_failed
-            && !timed_out
-            && !duplicate_task
-            && sybil_errs.is_empty()
-            && policy_errs.is_empty()
-            && secret_leak_errs.is_empty()
-            && pii_errs.is_empty()
-            && summary_errs.is_empty()
-            && receipt_write_errs.is_empty()
-            && !has_incomplete_response_audit
-            && chain_ok
-            && anti_body_tamper_ok
-            && policy_verified != Some(false),
+        all_receipts_verified,
         policy_verified,
         chain: chain_report,
         audits,
@@ -14126,25 +13712,25 @@ fn verify_offline_chain_streaming(
     Ok((report, verified_in_chain))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn cmd_verify(
-    receipt_path: Option<PathBuf>,
-    summary_receipt_path: Option<PathBuf>,
-    revealed_path: Option<PathBuf>,
-    require_tier: Option<AssuranceTier>,
-    require_strict_body_zk: bool,
-    expected_repo_commit_sha: Option<String>,
-    tee_measurement: Option<String>,
-    tee_backend: Option<TeeBackend>,
-    nullifier_epoch: String,
-    verifier_pubkey_path: Option<PathBuf>,
-    allow_unpinned_verifier: bool,
-    chain_paths: Vec<PathBuf>,
-    summary_out: Option<PathBuf>,
-    request_body_out: Option<PathBuf>,
-    model_policy: ModelPolicyOptions,
-    allow_output_forcing: bool,
-) -> Result<()> {
+fn cmd_verify(args: VerifyArgs) -> Result<()> {
+    let VerifyArgs {
+        receipt: receipt_path,
+        summary_receipt: summary_receipt_path,
+        revealed: revealed_path,
+        require_tier,
+        require_strict_body_zk,
+        expected_repo_commit_sha,
+        tee_measurement,
+        tee_backend,
+        nullifier_epoch,
+        verifier_pubkey: verifier_pubkey_path,
+        allow_unpinned_verifier,
+        chain: chain_paths,
+        summary: summary_out,
+        request_body_out,
+        model_policy,
+        allow_output_forcing,
+    } = args;
     if receipt_path.is_none() && chain_paths.is_empty() && summary_receipt_path.is_none() {
         bail!("at least one of --receipt, --chain, or --summary-receipt is required");
     }
@@ -14518,13 +14104,16 @@ fn parse_reveal_turns(turns: &[String]) -> Result<Vec<u64>> {
         .collect()
 }
 
-fn cmd_reveal(
-    summary_receipt_path: PathBuf,
-    audit_log_path: PathBuf,
-    audit_key_path: PathBuf,
-    turns: Vec<u64>,
-    out_path: PathBuf,
-) -> Result<()> {
+fn cmd_reveal(args: RevealArgs) -> Result<()> {
+    let RevealArgs {
+        summary_receipt: summary_receipt_path,
+        audit_log: audit_log_path,
+        audit_key: audit_key_path,
+        turns,
+        out: out_path,
+    } = args;
+    let turns = parse_reveal_turns(&turns)?;
+
     // [R9-SC-M9 / R13-M4 / R13-SC-M5] Fail fast if `--out` targets the reserved `.noldor-run.lock`
     // filename (directory case-sensitivity aware AND `(dev, ino)` identity checked).
     ensure_not_reserved_run_lock_target(&out_path, "--out reveal bundle")?;
@@ -14656,25 +14245,16 @@ fn cmd_reveal(
 // Subcommand: self-bench
 // ============================================================================
 
-async fn cmd_self_bench(
-    turns: usize,
-    prefer_aes128: bool,
-    strict_body_zk: bool,
-    keep_alive: bool,
-    prewarm: bool,
-    summary_only: bool,
-    simulated_rtt_ms: u64,
-    window_records: u32,
-) -> Result<()> {
+async fn cmd_self_bench(args: SelfBenchArgs) -> Result<()> {
     let report = run_self_bench(SelfBenchConfig {
-        turns,
-        prefer_aes128,
-        strict_body_zk,
-        keep_alive,
-        prewarm,
-        summary_only,
-        simulated_rtt_ms,
-        window_records,
+        turns: args.turns,
+        prefer_aes128: args.prefer_aes128,
+        strict_body_zk: args.strict_body_zk,
+        keep_alive: !args.no_keep_alive,
+        prewarm: args.prewarm,
+        summary_only: args.summary_only,
+        simulated_rtt_ms: args.simulated_rtt_ms,
+        window_records: args.window_records,
     })
     .await?;
 
@@ -14899,12 +14479,12 @@ mod tests {
         ];
         assert!(matches!(
             Cli::try_parse_from(args)?.cmd,
-            Cmd::Run {
+            Cmd::Run(RunArgs {
                 prompt: None,
                 prompt_file: Some(_),
                 timeout: Some(9),
                 ..
-            }
+            })
         ));
         assert!(Cli::try_parse_from(args.into_iter().chain(["--prompt", "extra"])).is_err());
         assert_eq!(
@@ -15025,12 +14605,12 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.cmd,
-            Cmd::SelfBench {
+            Cmd::SelfBench(SelfBenchArgs {
                 summary_only: true,
                 window_records: 1,
                 simulated_rtt_ms: 40,
                 ..
-            }
+            })
         ));
     }
 
@@ -15088,7 +14668,7 @@ mod tests {
             "--max-conns",
             "77",
         ])?;
-        let Cmd::Verifier { fleet, .. } = cli.cmd else {
+        let Cmd::Verifier(VerifierArgs { fleet, .. }) = cli.cmd else {
             unreachable!()
         };
         assert_eq!(fleet.max_conns, 77);
@@ -15250,7 +14830,7 @@ mod tests {
         ])
         .expect("parse verifier flags");
         match cli_v.cmd {
-            Cmd::Verifier {
+            Cmd::Verifier(VerifierArgs {
                 nullifier_epoch,
                 nullifier_db,
                 enforce_unique_task_nullifier,
@@ -15262,7 +14842,7 @@ mod tests {
                         min_reasoning_effort,
                     },
                 ..
-            } => {
+            }) => {
                 assert_eq!(nullifier_epoch, "epoch-2026");
                 assert_eq!(nullifier_db, Some(PathBuf::from("/tmp/nullifiers.json")));
                 assert!(enforce_unique_task_nullifier);
@@ -15301,11 +14881,11 @@ mod tests {
         ])
         .expect("parse relay flags");
         match cli_r.cmd {
-            Cmd::Relay {
+            Cmd::Relay(RelayArgs {
                 task_id,
                 commit_before_decrypt,
                 ..
-            } => {
+            }) => {
                 assert_eq!(task_id.as_deref(), Some("task-42"));
                 assert!(commit_before_decrypt);
             }
@@ -15343,7 +14923,7 @@ mod tests {
         ])
         .expect("parse run --provider agy flags");
         match cli_run.cmd {
-            Cmd::Run {
+            Cmd::Run(RunArgs {
                 provider,
                 model,
                 reasoning_effort,
@@ -15360,7 +14940,7 @@ mod tests {
                         min_reasoning_effort,
                     },
                 ..
-            } => {
+            }) => {
                 assert_eq!(provider, RunProvider::Agy);
                 assert_eq!(model.as_deref(), Some("gemini-4-neon"));
                 assert_eq!(reasoning_effort, Some(ReasoningEffort::High));
@@ -15392,7 +14972,7 @@ mod tests {
         ])
         .expect("parse verify policy flags");
         match cli_verify.cmd {
-            Cmd::Verify {
+            Cmd::Verify(VerifyArgs {
                 receipt,
                 allow_unpinned_verifier,
                 model_policy:
@@ -15402,7 +14982,7 @@ mod tests {
                         min_reasoning_effort,
                     },
                 ..
-            } => {
+            }) => {
                 assert_eq!(receipt, Some(PathBuf::from("/tmp/wire-001.receipt.json")));
                 assert!(allow_unpinned_verifier);
                 assert_eq!(policy_preset, Some(PolicyPreset::FrontierHigh));
@@ -15414,52 +14994,28 @@ mod tests {
     }
 
     #[test]
-    fn resolve_provider_reasoning_effort_formats_args_and_model() {
-        let (m_claude, args_claude) = resolve_provider_model_and_extra_args(
-            RunProvider::Claude,
-            Some("claude-opus-5-5".into()),
-            Some(ReasoningEffort::High),
-            vec!["--verbose".into()],
-        );
-        assert_eq!(m_claude.as_deref(), Some("claude-opus-5-5"));
-        assert_eq!(
-            args_claude,
-            vec!["--effort", "high", "--verbose"]
-        );
-
-        let (m_codex, args_codex) = resolve_provider_model_and_extra_args(
-            RunProvider::Codex,
-            Some("gpt-6.3-astra".into()),
-            Some(ReasoningEffort::High),
-            vec!["--color".into(), "never".into()],
-        );
-        assert_eq!(m_codex.as_deref(), Some("gpt-6.3-astra"));
-        assert_eq!(
-            args_codex,
-            vec![
-                "-c",
-                "model_reasoning_effort=\"high\"",
-                "--color",
-                "never",
-            ]
-        );
-
-        let (m_agy_plain, args_agy_plain) = resolve_provider_model_and_extra_args(
-            RunProvider::Agy,
-            Some("gemini-4-neon".into()),
-            Some(ReasoningEffort::High),
-            vec!["--foo".into()],
-        );
-        assert_eq!(m_agy_plain.as_deref(), Some("gemini-4-neon-high"));
-        assert_eq!(args_agy_plain, vec!["--foo"]);
-
-        let (m_agy_suffixed, _) = resolve_provider_model_and_extra_args(
-            RunProvider::Agy,
-            Some("gemini-4-neon-xhigh".into()),
-            Some(ReasoningEffort::High),
-            Vec::new(),
-        );
-        assert_eq!(m_agy_suffixed.as_deref(), Some("gemini-4-neon-xhigh"));
+    fn run_forwards_each_extra_arg_verbatim() -> Result<()> {
+        let cli = Cli::try_parse_from([
+            "noldor",
+            "run",
+            "--provider",
+            "codex",
+            "--out-dir",
+            "output",
+            "--prompt",
+            "-",
+            "--extra-arg",
+            "--color",
+            "--extra-arg=never",
+            "--timeout",
+            "15",
+        ])?;
+        let Cmd::Run(args) = cli.cmd else {
+            unreachable!()
+        };
+        assert_eq!(args.extra_args, ["--color", "never"]);
+        assert_eq!(args.timeout, Some(15));
+        Ok(())
     }
 
     fn make_test_receipt_with_host(
@@ -15842,24 +15398,11 @@ mod tests {
         .expect("write vk1");
 
         // 1. Omitting --verifier-pubkey without --allow-unpinned-verifier MUST fail closed!
-        let err_unpinned = cmd_verify(
-            Some(r1_path.clone()),
-            None,
-            None,
-            None,
-            false,
-            None,
-            None,
-            None,
-            "v1".to_string(),
-            None,
-            false,
-            Vec::new(),
-            None,
-            None,
-            ModelPolicyOptions::default(),
-            false,
-        )
+        let err_unpinned = cmd_verify(VerifyArgs {
+            receipt: Some(r1_path.clone()),
+            nullifier_epoch: "v1".to_string(),
+            ..Default::default()
+        })
         .expect_err("omitting --verifier-pubkey without --allow-unpinned-verifier MUST fail");
         assert!(
             err_unpinned
@@ -15868,67 +15411,33 @@ mod tests {
         );
 
         // 2. Explicitly passing --allow-unpinned-verifier succeeds for a valid self-signed receipt.
-        cmd_verify(
-            Some(r1_path.clone()),
-            None,
-            None,
-            None,
-            false,
-            None,
-            None,
-            None,
-            "v1".to_string(),
-            None,
-            true,
-            Vec::new(),
-            None,
-            None,
-            ModelPolicyOptions::default(),
-            false,
-        )
+        cmd_verify(VerifyArgs {
+            receipt: Some(r1_path.clone()),
+            nullifier_epoch: "v1".to_string(),
+            allow_unpinned_verifier: true,
+            ..Default::default()
+        })
         .expect("explicit --allow-unpinned-verifier should succeed");
 
         // 3. Pinned --verifier-pubkey succeeds without --allow-unpinned-verifier.
-        cmd_verify(
-            Some(r1_path.clone()),
-            None,
-            None,
-            None,
-            false,
-            None,
-            None,
-            None,
-            "v1".to_string(),
-            Some(vk1_path),
-            false,
-            vec![r1_path.clone()],
-            None,
-            None,
-            ModelPolicyOptions::default(),
-            false,
-        )
+        cmd_verify(VerifyArgs {
+            receipt: Some(r1_path.clone()),
+            nullifier_epoch: "v1".to_string(),
+            verifier_pubkey: Some(vk1_path),
+            chain: vec![r1_path.clone()],
+            ..Default::default()
+        })
         .expect("pinned --verifier-pubkey should succeed");
 
         // 4. Mismatched verifier pubkey between --receipt (kp1) and --chain (kp2) MUST fail closed
         //    even when --allow-unpinned-verifier is explicitly set!
-        let err_mismatch = cmd_verify(
-            Some(r1_path),
-            None,
-            None,
-            None,
-            false,
-            None,
-            None,
-            None,
-            "v1".to_string(),
-            None,
-            true,
-            vec![r2_path],
-            None,
-            None,
-            ModelPolicyOptions::default(),
-            false,
-        )
+        let err_mismatch = cmd_verify(VerifyArgs {
+            receipt: Some(r1_path),
+            nullifier_epoch: "v1".to_string(),
+            allow_unpinned_verifier: true,
+            chain: vec![r2_path],
+            ..Default::default()
+        })
         .expect_err("mismatched verifier pubkeys between --receipt and --chain MUST fail closed");
         assert!(
             err_mismatch
@@ -16054,10 +15563,10 @@ mod tests {
         ])
         .expect("parse relay --allow-non-loopback-listen");
         match cli_relay.cmd {
-            Cmd::Relay {
+            Cmd::Relay(RelayArgs {
                 allow_non_loopback_listen,
                 ..
-            } => assert!(allow_non_loopback_listen),
+            }) => assert!(allow_non_loopback_listen),
             _ => panic!("expected Cmd::Relay"),
         }
 
@@ -16075,11 +15584,11 @@ mod tests {
         ])
         .expect("parse run --allow-tools --unsafe-extra-args");
         match cli_run.cmd {
-            Cmd::Run {
+            Cmd::Run(RunArgs {
                 allow_tools,
                 unsafe_extra_args,
                 ..
-            } => {
+            }) => {
                 assert!(allow_tools);
                 assert!(unsafe_extra_args);
             }
@@ -16128,34 +15637,14 @@ mod tests {
 
     #[tokio::test]
     async fn cmd_relay_rejects_non_loopback_listen_by_default() {
-        let err = cmd_relay(
-            "0.0.0.0:8443".parse().unwrap(),
-            false,
-            "api.anthropic.com".to_string(),
-            443,
-            "127.0.0.1:7443".to_string(),
-            None,
-            false,
-            std::env::temp_dir().join("noldor-non-loopback-test"),
-            "wire".to_string(),
-            false,
-            false,
-            false,
-            Vec::new(),
-            PiiMode::Scrub,
-            false,
-            Vec::new(),
-            None,
-            false,
-            false,
-            SigningOptions::default(),
-            false,
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect_err("non-loopback --listen without --allow-non-loopback-listen MUST fail closed");
+        let cli = Cli::try_parse_from(["noldor", "relay", "--listen", "0.0.0.0:8443"]).unwrap();
+        let Cmd::Relay(mut args) = cli.cmd else {
+            unreachable!()
+        };
+        args.out_dir = std::env::temp_dir().join("noldor-non-loopback-test");
+        let err = cmd_relay(args).await.expect_err(
+            "non-loopback --listen without --allow-non-loopback-listen MUST fail closed",
+        );
         assert!(
             err.to_string()
                 .contains("refusing to bind plain-HTTP local relay on non-loopback address")
@@ -16175,13 +15664,13 @@ mod tests {
         ])
         .expect("parse verifier v0.2.0 flags");
         match cli_ver.cmd {
-            Cmd::Verifier {
+            Cmd::Verifier(VerifierArgs {
                 ephemeral_key,
                 summary_only,
                 redact_summary_text,
                 allow_output_forcing,
                 ..
-            } => {
+            }) => {
                 assert!(ephemeral_key);
                 assert!(summary_only);
                 assert!(redact_summary_text);
@@ -16207,7 +15696,7 @@ mod tests {
         ])
         .expect("parse reveal subcommand");
         match cli_rev.cmd {
-            Cmd::Reveal { turns, .. } => {
+            Cmd::Reveal(RevealArgs { turns, .. }) => {
                 assert_eq!(parse_reveal_turns(&turns).unwrap(), vec![1, 3])
             }
             _ => panic!("expected Cmd::Reveal"),
@@ -16233,12 +15722,12 @@ mod tests {
         ])
         .expect("parse verify v0.2.0 flags");
         match cli_verify.cmd {
-            Cmd::Verify {
+            Cmd::Verify(VerifyArgs {
                 require_tier,
                 tee_backend,
                 tee_measurement,
                 ..
-            } => {
+            }) => {
                 assert_eq!(require_tier, Some(AssuranceTier::PureInference));
                 assert_eq!(tee_backend, Some(TeeBackend::IntelTdx));
                 assert_eq!(tee_measurement.as_deref(), Some(meas_hex.as_str()));
@@ -16437,112 +15926,73 @@ mod tests {
             .expect("write encrypted audit files");
 
         // 0. cmd_reveal MUST refuse to overwrite audit.key / audit.enc / summary receipt!
-        cmd_reveal(
-            sum_path.clone(),
-            enc_path.clone(),
-            key_path.clone(),
-            vec![1],
-            key_path.clone(),
-        )
+        cmd_reveal(RevealArgs {
+            summary_receipt: sum_path.clone(),
+            audit_log: enc_path.clone(),
+            audit_key: key_path.clone(),
+            turns: vec!["1".into()],
+            out: key_path.clone(),
+        })
         .expect_err("cmd_reveal MUST refuse to overwrite audit_key_path");
 
         // 1. Selectively reveal turns 1 and 3 from local encrypted archive.
-        cmd_reveal(
-            sum_path.clone(),
-            enc_path,
-            key_path,
-            vec![1, 3],
-            rev_path.clone(),
-        )
+        cmd_reveal(RevealArgs {
+            summary_receipt: sum_path.clone(),
+            audit_log: enc_path,
+            audit_key: key_path,
+            turns: vec!["1".into(), "3".into()],
+            out: rev_path.clone(),
+        })
         .expect("cmd_reveal turns 1,3 should succeed");
 
         // 2. Verify summary receipt + revealed turns + frontier-high policy + pinned-sandbox tier + expected commit.
-        cmd_verify(
-            None,
-            Some(sum_path.clone()),
-            Some(rev_path.clone()),
-            Some(AssuranceTier::PinnedSandbox),
-            false,
-            Some(valid_commit),
-            None,
-            None,
-            "v1".to_string(),
-            Some(vk_path.clone()),
-            false,
-            Vec::new(),
-            None,
-            None,
-            ModelPolicyOptions {
+        cmd_verify(VerifyArgs {
+            summary_receipt: Some(sum_path.clone()),
+            revealed: Some(rev_path.clone()),
+            require_tier: Some(AssuranceTier::PinnedSandbox),
+            expected_repo_commit_sha: Some(valid_commit),
+            nullifier_epoch: "v1".to_string(),
+            verifier_pubkey: Some(vk_path.clone()),
+            model_policy: ModelPolicyOptions {
                 policy_preset: Some(PolicyPreset::FrontierHigh),
                 ..Default::default()
             },
-            false,
-        )
+            ..Default::default()
+        })
         .expect("verify summary + revealed + pinned-sandbox + frontier-high should succeed");
 
         // 2b. Wrong --expected-repo-commit-sha MUST fail closed!
-        let err_commit = cmd_verify(
-            None,
-            Some(sum_path.clone()),
-            None,
-            Some(AssuranceTier::PinnedSandbox),
-            false,
-            Some("b".repeat(40)),
-            None,
-            None,
-            "v1".to_string(),
-            Some(vk_path.clone()),
-            false,
-            Vec::new(),
-            None,
-            None,
-            ModelPolicyOptions::default(),
-            false,
-        )
+        let err_commit = cmd_verify(VerifyArgs {
+            summary_receipt: Some(sum_path.clone()),
+            require_tier: Some(AssuranceTier::PinnedSandbox),
+            expected_repo_commit_sha: Some("b".repeat(40)),
+            nullifier_epoch: "v1".to_string(),
+            verifier_pubkey: Some(vk_path.clone()),
+            ..Default::default()
+        })
         .expect_err("wrong --expected-repo-commit-sha MUST fail closed");
         assert!(err_commit.to_string().contains("REPO_COMMIT_MISMATCH"));
 
         // 3. Requiring PureInference on a PinnedSandbox receipt MUST fail closed!
-        let err_tier = cmd_verify(
-            None,
-            Some(sum_path.clone()),
-            None,
-            Some(AssuranceTier::PureInference),
-            false,
-            None,
-            None,
-            None,
-            "v1".to_string(),
-            Some(vk_path.clone()),
-            false,
-            Vec::new(),
-            None,
-            None,
-            ModelPolicyOptions::default(),
-            false,
-        )
+        let err_tier = cmd_verify(VerifyArgs {
+            summary_receipt: Some(sum_path.clone()),
+            require_tier: Some(AssuranceTier::PureInference),
+            nullifier_epoch: "v1".to_string(),
+            verifier_pubkey: Some(vk_path.clone()),
+            ..Default::default()
+        })
         .expect_err("PinnedSandbox MUST be rejected when PureInference is required");
         assert!(err_tier.to_string().contains("ASSURANCE_TIER_REJECTED"));
 
         // 4. Pinning --tee-measurement against a non-TEE summary receipt MUST fail closed!
-        let err_tee = cmd_verify(
-            None,
-            Some(sum_path.clone()),
-            None,
-            None,
-            false,
-            None,
-            Some("a".repeat(96)),
-            Some(TeeBackend::IntelTdx),
-            "v1".to_string(),
-            Some(vk_path.clone()),
-            false,
-            Vec::new(),
-            None,
-            None,
-            ModelPolicyOptions::default(),
-            false,
-        )
+        let err_tee = cmd_verify(VerifyArgs {
+            summary_receipt: Some(sum_path.clone()),
+            tee_measurement: Some("a".repeat(96)),
+            tee_backend: Some(TeeBackend::IntelTdx),
+            nullifier_epoch: "v1".to_string(),
+            verifier_pubkey: Some(vk_path.clone()),
+            ..Default::default()
+        })
         .expect_err("--tee-measurement without TEE attestation MUST fail closed");
         assert!(err_tee.to_string().contains("TEE_ATTESTATION_MISSING"));
 
@@ -16557,24 +16007,13 @@ mod tests {
             serde_json::to_vec(&tampered).expect("ser tampered"),
         )
         .expect("write tampered");
-        cmd_verify(
-            None,
-            Some(sum_path.clone()),
-            Some(tampered_path),
-            None,
-            false,
-            None,
-            None,
-            None,
-            "v1".to_string(),
-            Some(vk_path.clone()),
-            false,
-            Vec::new(),
-            None,
-            None,
-            ModelPolicyOptions::default(),
-            false,
-        )
+        cmd_verify(VerifyArgs {
+            summary_receipt: Some(sum_path.clone()),
+            revealed: Some(tampered_path),
+            nullifier_epoch: "v1".to_string(),
+            verifier_pubkey: Some(vk_path.clone()),
+            ..Default::default()
+        })
         .expect_err("tampered revealed turn body MUST fail Merkle verification");
 
         // 6. Audit regression: spoofed host (`evil.example` returning `claude-opus-5-5`) and
@@ -16607,48 +16046,26 @@ mod tests {
         let signed_pii_sum = SignedSummaryReceipt::sign(pii_summary, &kp).expect("sign pii sum");
         let blocks = audit_summary_receipt_text_before_write(&guard, &signed_pii_sum);
         assert!(
-            blocks.iter().any(|b| b.contains("final_output_text:forbidden_literal")),
+            blocks
+                .iter()
+                .any(|b| b.contains("final_output_text:forbidden_literal")),
             "reassembled forbidden literal in final_output_text MUST be hard-blocked: {blocks:?}"
         );
 
         // 8. Audit regression: `--allow-output-forcing` without active policy and empty inputs fail closed!
-        cmd_verify(
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
-            None,
-            None,
-            "v1".to_string(),
-            Some(vk_path.clone()),
-            false,
-            Vec::new(),
-            None,
-            None,
-            ModelPolicyOptions::default(),
-            false,
-        )
+        cmd_verify(VerifyArgs {
+            nullifier_epoch: "v1".to_string(),
+            verifier_pubkey: Some(vk_path.clone()),
+            ..Default::default()
+        })
         .expect_err("cmd_verify with no receipt/chain/summary MUST fail closed");
-        cmd_verify(
-            None,
-            Some(sum_path),
-            None,
-            None,
-            false,
-            None,
-            None,
-            None,
-            "v1".to_string(),
-            Some(vk_path),
-            false,
-            Vec::new(),
-            None,
-            None,
-            ModelPolicyOptions::default(),
-            true,
-        )
+        cmd_verify(VerifyArgs {
+            summary_receipt: Some(sum_path),
+            nullifier_epoch: "v1".to_string(),
+            verifier_pubkey: Some(vk_path),
+            allow_output_forcing: true,
+            ..Default::default()
+        })
         .expect_err("--allow-output-forcing without active policy MUST fail closed");
     }
 
@@ -16926,24 +16343,14 @@ mod tests {
         let rcpt_path = base.join("wire-001.receipt.json");
         let out_a = base.join("out.json");
         let out_b = base.join(".").join("out.json");
-        let verify_err = cmd_verify(
-            Some(rcpt_path),
-            None,
-            None,
-            None,
-            false,
-            None,
-            None,
-            None,
-            "default-epoch-v1".to_string(),
-            None,
-            true,
-            Vec::new(),
-            Some(out_a),
-            Some(out_b),
-            ModelPolicyOptions::default(),
-            false,
-        )
+        let verify_err = cmd_verify(VerifyArgs {
+            receipt: Some(rcpt_path),
+            nullifier_epoch: "default-epoch-v1".to_string(),
+            allow_unpinned_verifier: true,
+            summary: Some(out_a),
+            request_body_out: Some(out_b),
+            ..Default::default()
+        })
         .expect_err("--summary aliasing --request-body-out must fail closed");
         assert!(
             verify_err.to_string().contains("--summary")
@@ -17436,27 +16843,16 @@ mod tests {
         );
         let prefill_path = base.join("prefill.receipt.json");
         std::fs::write(&prefill_path, serde_json::to_vec(&prefill_rcpt).unwrap()).unwrap();
-        let prefill_err = cmd_verify(
-            Some(prefill_path),
-            None,
-            None,
-            None,
-            false,
-            None,
-            None,
-            None,
-            "v1".to_string(),
-            Some(vk1_path.clone()),
-            false,
-            Vec::new(),
-            None,
-            None,
-            ModelPolicyOptions {
+        let prefill_err = cmd_verify(VerifyArgs {
+            receipt: Some(prefill_path),
+            nullifier_epoch: "v1".to_string(),
+            verifier_pubkey: Some(vk1_path.clone()),
+            model_policy: ModelPolicyOptions {
                 policy_preset: Some(PolicyPreset::FrontierHigh),
                 ..Default::default()
             },
-            false,
-        )
+            ..Default::default()
+        })
         .expect_err("standalone --receipt MUST reject Turn-1 assistant prefill under policy");
         let _ = prefill_err;
 
@@ -17487,24 +16883,14 @@ mod tests {
         std::fs::write(&r2_path, serde_json::to_vec(&bad_chain_r2).unwrap()).unwrap();
         std::fs::write(&body_out, b"PREVIOUS_EXPORT_MUST_SURVIVE").unwrap();
         assert!(
-            cmd_verify(
-                Some(r1_path),
-                None,
-                None,
-                None,
-                false,
-                None,
-                None,
-                None,
-                "v1".to_string(),
-                Some(vk1_path),
-                false,
-                vec![r2_path],
-                None,
-                Some(body_out.clone()),
-                ModelPolicyOptions::default(),
-                false,
-            )
+            cmd_verify(VerifyArgs {
+                receipt: Some(r1_path),
+                nullifier_epoch: "v1".to_string(),
+                verifier_pubkey: Some(vk1_path),
+                chain: vec![r2_path],
+                request_body_out: Some(body_out.clone()),
+                ..Default::default()
+            })
             .is_err(),
             "mismatched chain key must fail cmd_verify"
         );
@@ -17690,10 +17076,10 @@ mod tests {
         ])
         .expect("CLI must accept --require-strict-body-zk");
         match parsed_cli.cmd {
-            Cmd::Verify {
+            Cmd::Verify(VerifyArgs {
                 require_strict_body_zk,
                 ..
-            } => assert!(require_strict_body_zk),
+            }) => assert!(require_strict_body_zk),
             _ => panic!("expected Verify subcommand"),
         }
 
@@ -17747,63 +17133,30 @@ mod tests {
         let relay_attested_path =
             make_strict_sum(Some(false), Some("relay-attested-close-audit"));
         let legacy_no_mode_path = make_strict_sum(Some(true), None);
-        cmd_verify(
-            None,
-            Some(strict_ok_path),
-            None,
-            None,
-            true,
-            None,
-            None,
-            None,
-            "v1".to_string(),
-            Some(vk_path.clone()),
-            false,
-            Vec::new(),
-            None,
-            None,
-            ModelPolicyOptions::default(),
-            false,
-        )
+        cmd_verify(VerifyArgs {
+            summary_receipt: Some(strict_ok_path),
+            require_strict_body_zk: true,
+            nullifier_epoch: "v1".to_string(),
+            verifier_pubkey: Some(vk_path.clone()),
+            ..Default::default()
+        })
         .expect("preventive-zk + strict_body_zk_all_turns=Some(true) must pass --require-strict-body-zk");
-        let err_mode = cmd_verify(
-            None,
-            Some(relay_attested_path),
-            None,
-            None,
-            true,
-            None,
-            None,
-            None,
-            "v1".to_string(),
-            Some(vk_path.clone()),
-            false,
-            Vec::new(),
-            None,
-            None,
-            ModelPolicyOptions::default(),
-            false,
-        )
+        let err_mode = cmd_verify(VerifyArgs {
+            summary_receipt: Some(relay_attested_path),
+            require_strict_body_zk: true,
+            nullifier_epoch: "v1".to_string(),
+            verifier_pubkey: Some(vk_path.clone()),
+            ..Default::default()
+        })
         .expect_err("relay-attested-close-audit summary MUST fail --require-strict-body-zk");
         assert!(err_mode.to_string().contains("STRICT_BODY_ZK_REQUIRED"));
-        let err_legacy = cmd_verify(
-            None,
-            Some(legacy_no_mode_path),
-            None,
-            None,
-            true,
-            None,
-            None,
-            None,
-            "v1".to_string(),
-            Some(vk_path),
-            false,
-            Vec::new(),
-            None,
-            None,
-            ModelPolicyOptions::default(),
-            false,
-        )
+        let err_legacy = cmd_verify(VerifyArgs {
+            summary_receipt: Some(legacy_no_mode_path),
+            require_strict_body_zk: true,
+            nullifier_epoch: "v1".to_string(),
+            verifier_pubkey: Some(vk_path),
+            ..Default::default()
+        })
         .expect_err("legacy summary missing anti_body_tamper_mode MUST fail --require-strict-body-zk");
         assert!(err_legacy.to_string().contains("STRICT_BODY_ZK_REQUIRED"));
 
@@ -18320,13 +17673,13 @@ mod tests {
             assert!(manifest_path.is_file(), "generation manifest must exist");
             let manifest_before = std::fs::read(&manifest_path).expect("read manifest");
 
-            cmd_reveal(
-                sum_path.clone(),
-                enc_path.clone(),
-                key_path.clone(),
-                vec![1],
-                manifest_path.clone(),
-            )
+            cmd_reveal(RevealArgs {
+                summary_receipt: sum_path.clone(),
+                audit_log: enc_path.clone(),
+                audit_key: key_path.clone(),
+                turns: vec!["1".into()],
+                out: manifest_path.clone(),
+            })
             .expect_err("cmd_reveal MUST refuse to overwrite generation manifest");
             assert_eq!(
                 std::fs::read(&manifest_path).expect("re-read manifest"),
@@ -18334,17 +17687,23 @@ mod tests {
                 "generation manifest must remain untouched"
             );
 
-            cmd_reveal(
-                sum_path.clone(),
-                enc_path.clone(),
-                key_path.clone(),
-                vec![1],
-                lock_path,
-            )
+            cmd_reveal(RevealArgs {
+                summary_receipt: sum_path.clone(),
+                audit_log: enc_path.clone(),
+                audit_key: key_path.clone(),
+                turns: vec!["1".into()],
+                out: lock_path,
+            })
             .expect_err("cmd_reveal MUST refuse to overwrite writer lockfile");
 
             let out_ok = rev_dir.join("revealed.ok.json");
-            cmd_reveal(sum_path, enc_path, key_path, vec![1], out_ok.clone())
+            cmd_reveal(RevealArgs {
+                summary_receipt: sum_path,
+                audit_log: enc_path,
+                audit_key: key_path,
+                turns: vec!["1".into()],
+                out: out_ok.clone(),
+            })
                 .expect("cmd_reveal to distinct output path must succeed");
             assert!(out_ok.is_file());
         }
@@ -19079,13 +18438,13 @@ mod tests {
 
             // [R9-SC-M9] `cmd_reveal --out <dir>/.noldor-run.lock` MUST be rejected!
             let _run_lock = acquire_out_dir_exclusive_lock(&gen_dir).expect("acquire run lock");
-            cmd_reveal(
-                sum_path,
-                enc_path,
-                key_path,
-                vec![1],
-                gen_dir.join(RUN_LOCK_FILENAME),
-            )
+            cmd_reveal(RevealArgs {
+                summary_receipt: sum_path,
+                audit_log: enc_path,
+                audit_key: key_path,
+                turns: vec!["1".into()],
+                out: gen_dir.join(RUN_LOCK_FILENAME),
+            })
             .expect_err("cmd_reveal MUST refuse --out targeting .noldor-run.lock");
         }
 
@@ -19483,24 +18842,13 @@ mod tests {
             );
 
             // `--summary` pointing at the manifest-resolved generation path MUST fail!
-            cmd_verify(
-                None,
-                Some(sum_path.clone()),
-                None,
-                None,
-                false,
-                None,
-                None,
-                None,
-                "default-epoch-v1".to_string(),
-                Some(vk_path.clone()),
-                false,
-                Vec::new(),
-                Some(resolved_sum_path.clone()),
-                None,
-                ModelPolicyOptions::default(),
-                false,
-            )
+            cmd_verify(VerifyArgs {
+                summary_receipt: Some(sum_path.clone()),
+                nullifier_epoch: "default-epoch-v1".to_string(),
+                verifier_pubkey: Some(vk_path.clone()),
+                summary: Some(resolved_sum_path.clone()),
+                ..Default::default()
+            })
             .expect_err("cmd_verify MUST refuse overwriting manifest-resolved summary via --summary");
 
             // `--request-body-out` pointing at the manifest-resolved generation path MUST also fail!
@@ -19516,24 +18864,14 @@ mod tests {
             let single_path = gen_dir.join("wire-001.receipt.json");
             write_private_output_file(&single_path, &serde_json::to_vec(&single_rcpt).unwrap())
                 .unwrap();
-            cmd_verify(
-                Some(single_path),
-                Some(sum_path.clone()),
-                None,
-                None,
-                false,
-                None,
-                None,
-                None,
-                "default-epoch-v1".to_string(),
-                Some(vk_path),
-                false,
-                Vec::new(),
-                None,
-                Some(resolved_sum_path.clone()),
-                ModelPolicyOptions::default(),
-                false,
-            )
+            cmd_verify(VerifyArgs {
+                receipt: Some(single_path),
+                summary_receipt: Some(sum_path.clone()),
+                nullifier_epoch: "default-epoch-v1".to_string(),
+                verifier_pubkey: Some(vk_path),
+                request_body_out: Some(resolved_sum_path.clone()),
+                ..Default::default()
+            })
             .expect_err(
                 "cmd_verify MUST refuse overwriting manifest-resolved summary via --request-body-out",
             );
@@ -20226,48 +19564,27 @@ mod tests {
                 .unwrap();
 
             for protected_sibling in [&gen_enc, &gen_key] {
-                let err_sum = cmd_verify(
-                    None,
-                    Some(sum_path.clone()),
-                    None,
-                    None,
-                    false,
-                    None,
-                    None,
-                    None,
-                    "default-epoch-v1".to_string(),
-                    Some(vk_path.clone()),
-                    false,
-                    Vec::new(),
-                    Some(protected_sibling.clone()),
-                    None,
-                    ModelPolicyOptions::default(),
-                    false,
-                )
+                let err_sum = cmd_verify(VerifyArgs {
+                    summary_receipt: Some(sum_path.clone()),
+                    nullifier_epoch: "default-epoch-v1".to_string(),
+                    verifier_pubkey: Some(vk_path.clone()),
+                    summary: Some(protected_sibling.clone()),
+                    ..Default::default()
+                })
                 .expect_err("cmd_verify MUST refuse overwriting active-generation sibling via --summary");
                 assert!(
                     err_sum.to_string().contains("refusing to overwrite"),
                     "expected protected-path overwrite refusal, got: {err_sum:#}"
                 );
 
-                let err_req = cmd_verify(
-                    Some(single_path.clone()),
-                    Some(sum_path.clone()),
-                    None,
-                    None,
-                    false,
-                    None,
-                    None,
-                    None,
-                    "default-epoch-v1".to_string(),
-                    Some(vk_path.clone()),
-                    false,
-                    Vec::new(),
-                    None,
-                    Some(protected_sibling.clone()),
-                    ModelPolicyOptions::default(),
-                    false,
-                )
+                let err_req = cmd_verify(VerifyArgs {
+                    receipt: Some(single_path.clone()),
+                    summary_receipt: Some(sum_path.clone()),
+                    nullifier_epoch: "default-epoch-v1".to_string(),
+                    verifier_pubkey: Some(vk_path.clone()),
+                    request_body_out: Some(protected_sibling.clone()),
+                    ..Default::default()
+                })
                 .expect_err("cmd_verify MUST refuse overwriting active-generation sibling via --request-body-out");
                 assert!(
                     err_req.to_string().contains("refusing to overwrite"),
@@ -20290,13 +19607,13 @@ mod tests {
             let st_tx = standalone_audit_tx_path(&st_enc).unwrap();
 
             for protected_sidecar in [&st_lock, &st_tx] {
-                let err_rev = cmd_reveal(
-                    st_sum.clone(),
-                    st_enc.clone(),
-                    st_key.clone(),
-                    vec![1],
-                    protected_sidecar.clone(),
-                )
+                let err_rev = cmd_reveal(RevealArgs {
+                    summary_receipt: st_sum.clone(),
+                    audit_log: st_enc.clone(),
+                    audit_key: st_key.clone(),
+                    turns: vec!["1".into()],
+                    out: protected_sidecar.clone(),
+                })
                 .expect_err("cmd_reveal MUST refuse overwriting standalone .lock/.tx.json sidecar");
                 assert!(
                     err_rev.to_string().contains("refusing to overwrite"),
@@ -20305,12 +19622,24 @@ mod tests {
             }
 
             let st_reveal_out = standalone_dir.join("revealed_standalone.json");
-            cmd_reveal(st_sum, st_enc, st_key, vec![1], st_reveal_out.clone())
+            cmd_reveal(RevealArgs {
+                summary_receipt: st_sum,
+                audit_log: st_enc,
+                audit_key: st_key,
+                turns: vec!["1".into()],
+                out: st_reveal_out.clone(),
+            })
                 .expect("standalone cmd_reveal to distinct output path must succeed");
             assert!(st_reveal_out.exists());
 
             let ok_reveal_out = gen_dir.join("revealed.json");
-            cmd_reveal(sum_path, enc_path, key_path, vec![1], ok_reveal_out.clone())
+            cmd_reveal(RevealArgs {
+                summary_receipt: sum_path,
+                audit_log: enc_path,
+                audit_key: key_path,
+                turns: vec!["1".into()],
+                out: ok_reveal_out.clone(),
+            })
                 .expect("cmd_reveal to distinct output path must succeed");
             assert!(ok_reveal_out.exists());
         }
@@ -20442,51 +19771,31 @@ mod tests {
             write_private_output_file(&p_out, &serde_json::to_vec(&outsider_t2).unwrap()).unwrap();
 
             // Turn-2 receipt present inside `--chain [p1, p2]` MUST pass under FrontierHigh!
-            cmd_verify(
-                Some(p2.clone()),
-                None,
-                None,
-                None,
-                false,
-                None,
-                None,
-                None,
-                "default-epoch-v1".to_string(),
-                Some(vk_path.clone()),
-                false,
-                vec![p1.clone(), p2.clone()],
-                None,
-                None,
-                ModelPolicyOptions {
+            cmd_verify(VerifyArgs {
+                receipt: Some(p2.clone()),
+                nullifier_epoch: "default-epoch-v1".to_string(),
+                verifier_pubkey: Some(vk_path.clone()),
+                chain: vec![p1.clone(), p2.clone()],
+                model_policy: ModelPolicyOptions {
                     policy_preset: Some(PolicyPreset::FrontierHigh),
                     ..Default::default()
                 },
-                false,
-            )
+                ..Default::default()
+            })
             .expect("streaming --chain + matching Turn-2 --receipt must pass under policy");
 
             // Outsider Turn-2 receipt NOT in `--chain [p1, p2]` MUST fail first-turn policy!
-            cmd_verify(
-                Some(p_out),
-                None,
-                None,
-                None,
-                false,
-                None,
-                None,
-                None,
-                "default-epoch-v1".to_string(),
-                Some(vk_path),
-                false,
-                vec![p1, p2],
-                None,
-                None,
-                ModelPolicyOptions {
+            cmd_verify(VerifyArgs {
+                receipt: Some(p_out),
+                nullifier_epoch: "default-epoch-v1".to_string(),
+                verifier_pubkey: Some(vk_path),
+                chain: vec![p1, p2],
+                model_policy: ModelPolicyOptions {
                     policy_preset: Some(PolicyPreset::FrontierHigh),
                     ..Default::default()
                 },
-                false,
-            )
+                ..Default::default()
+            })
             .expect_err("outsider Turn-2 --receipt not in streaming --chain MUST fail policy");
         }
 
@@ -21178,24 +20487,13 @@ mod tests {
             // (a) Top-level layout: `cmd_verify` MUST protect top-level compatibility `audit.enc`
             //     and `audit.key` (previously missed!) as well as manifest/lock/gen siblings!
             for target in [&top_enc, &top_key, &parent_manifest, &parent_lock, &gen_enc, &gen_key] {
-                let err = cmd_verify(
-                    None,
-                    Some(top_sum.clone()),
-                    None,
-                    None,
-                    false,
-                    None,
-                    None,
-                    None,
-                    "default-epoch-v1".to_string(),
-                    Some(vk_path.clone()),
-                    false,
-                    Vec::new(),
-                    Some(target.clone()),
-                    None,
-                    ModelPolicyOptions::default(),
-                    false,
-                )
+                let err = cmd_verify(VerifyArgs {
+                    summary_receipt: Some(top_sum.clone()),
+                    nullifier_epoch: "default-epoch-v1".to_string(),
+                    verifier_pubkey: Some(vk_path.clone()),
+                    summary: Some(target.clone()),
+                    ..Default::default()
+                })
                 .expect_err("cmd_verify (top-level) MUST protect all bundle files");
                 assert!(
                     err.to_string().contains("refusing to overwrite"),
@@ -21207,24 +20505,13 @@ mod tests {
             // (b) Direct-generation layout: BOTH `cmd_verify` AND `cmd_reveal` MUST protect parent
             //     `.gen.json` manifest and `.gen.lock` sidecars (previously missed!) and gen files!
             for target in [&parent_manifest, &parent_lock, &gen_enc, &gen_key, &top_enc, &top_key] {
-                let err_v = cmd_verify(
-                    None,
-                    Some(direct_gen_sum.clone()),
-                    None,
-                    None,
-                    false,
-                    None,
-                    None,
-                    None,
-                    "default-epoch-v1".to_string(),
-                    Some(vk_path.clone()),
-                    false,
-                    Vec::new(),
-                    Some(target.clone()),
-                    None,
-                    ModelPolicyOptions::default(),
-                    false,
-                )
+                let err_v = cmd_verify(VerifyArgs {
+                    summary_receipt: Some(direct_gen_sum.clone()),
+                    nullifier_epoch: "default-epoch-v1".to_string(),
+                    verifier_pubkey: Some(vk_path.clone()),
+                    summary: Some(target.clone()),
+                    ..Default::default()
+                })
                 .expect_err("cmd_verify (direct-gen) MUST protect parent manifest/lock and bundle files");
                 assert!(
                     err_v.to_string().contains("refusing to overwrite"),
@@ -21232,13 +20519,13 @@ mod tests {
                     target.display()
                 );
 
-                let err_r = cmd_reveal(
-                    direct_gen_sum.clone(),
-                    gen_enc.clone(),
-                    gen_key.clone(),
-                    vec![1],
-                    target.clone(),
-                )
+                let err_r = cmd_reveal(RevealArgs {
+                    summary_receipt: direct_gen_sum.clone(),
+                    audit_log: gen_enc.clone(),
+                    audit_key: gen_key.clone(),
+                    turns: vec!["1".into()],
+                    out: target.clone(),
+                })
                 .expect_err("cmd_reveal (direct-gen) MUST protect parent manifest/lock and bundle files");
                 assert!(
                     err_r.to_string().contains("refusing to overwrite"),
@@ -21252,24 +20539,13 @@ mod tests {
             if !dir_is_case_sensitive_for_path(gen_dir) {
                 let upper_gen_sum = gen_dir.join("SUMMARY.RECEIPT.JSON");
                 for target in [&gen_key, &gen_enc, &parent_manifest, &parent_lock] {
-                    let err_alias = cmd_verify(
-                        None,
-                        Some(upper_gen_sum.clone()),
-                        None,
-                        None,
-                        false,
-                        None,
-                        None,
-                        None,
-                        "default-epoch-v1".to_string(),
-                        Some(vk_path.clone()),
-                        false,
-                        Vec::new(),
-                        Some(target.clone()),
-                        None,
-                        ModelPolicyOptions::default(),
-                        false,
-                    )
+                    let err_alias = cmd_verify(VerifyArgs {
+                        summary_receipt: Some(upper_gen_sum.clone()),
+                        nullifier_epoch: "default-epoch-v1".to_string(),
+                        verifier_pubkey: Some(vk_path.clone()),
+                        summary: Some(target.clone()),
+                        ..Default::default()
+                    })
                     .expect_err("case-aliased direct-gen summary MUST protect siblings & parent sidecars");
                     assert!(
                         err_alias.to_string().contains("refusing to overwrite"),
@@ -21959,7 +21235,7 @@ mod tests {
                 "2",
             ])
             .expect("parse explicit --max-conns-per-ip");
-            let Cmd::Verifier { fleet, .. } = cli_explicit.cmd else {
+            let Cmd::Verifier(VerifierArgs { fleet, .. }) = cli_explicit.cmd else {
                 unreachable!()
             };
             assert_eq!(fleet.max_conns_per_ip, Some(2));
@@ -22220,7 +21496,7 @@ mod tests {
                     pg_file.to_str().unwrap(),
                 ])
                 .expect("parse --nullifier-postgres-url-file");
-                let Cmd::Verifier { fleet, .. } = cli_file.cmd else {
+                let Cmd::Verifier(VerifierArgs { fleet, .. }) = cli_file.cmd else {
                     unreachable!()
                 };
                 assert_eq!(fleet.nullifier_postgres_url_file.as_deref(), Some(pg_file.as_path()));
@@ -24981,7 +24257,7 @@ mod tests {
         ])
         .expect("noldor run accepts DNS host:port for --verifier");
         match parsed_run.cmd {
-            Cmd::Run { verifier, .. } => {
+            Cmd::Run(RunArgs { verifier, .. }) => {
                 assert_eq!(verifier.as_deref(), Some("verifier.westmarch.org:9444"));
             }
             _ => panic!("expected Run command"),
@@ -25000,11 +24276,8 @@ mod tests {
             "--prompt",
             "Compare the orbital periods.",
         ];
-        let parse = |flags: &[&str]| -> Result<Cmd> {
-            let mut cmd = Cli::try_parse_from(base.into_iter().chain(flags.iter().copied()))?.cmd;
-            cmd.apply_westmarch_preset();
-            Ok(cmd)
-        };
+        let parse =
+            |flags: &[&str]| Cli::try_parse_from(base.into_iter().chain(flags.iter().copied()));
         let task = ["--task-id", "orbit-study"];
         let hosted = ["--westmarch", "pin.json"];
         assert!(parse(&hosted).is_err());
@@ -25016,47 +24289,32 @@ mod tests {
         ] {
             assert!(parse(&[args.as_slice(), conflict].concat()).is_err());
         }
-        assert!(matches!(
-            parse(&task)?,
-            Cmd::Run {
-                verifier: None,
-                verifier_pubkey: None,
-                summary_only: false,
-                commit_before_decrypt: false,
-                reasoning_effort: None,
-                ..
-            }
-        ));
-        let Cmd::Run {
-            verifier,
-            verifier_pubkey,
-            summary_only: true,
-            redact_summary_text: true,
-            scrub_home_paths: true,
-            commit_before_decrypt: true,
-            require_commit_before_decrypt: false,
-            allow_tools: false,
-            allow_unpinned_verifier: false,
-            unsafe_extra_args: false,
-            reasoning_effort: Some(ReasoningEffort::High),
-            ..
-        } = parse(&args)?
-        else {
-            panic!("unexpected preset defaults")
+        let Cmd::Run(mut local) = parse(&task)?.cmd else {
+            unreachable!()
         };
-        assert_eq!(verifier.as_deref(), Some("verifier.westmarch.org:9444"));
-        assert_eq!(verifier_pubkey.as_deref(), Some(Path::new("pin.json")));
+        local.apply_westmarch_preset();
+        assert!(local.verifier.is_none() && local.verifier_pubkey.is_none());
+        assert!(!local.summary_only && !local.commit_before_decrypt);
+        assert_eq!(local.reasoning_effort, None);
+
+        let Cmd::Run(mut run) = parse(&args)?.cmd else {
+            unreachable!()
+        };
+        run.apply_westmarch_preset();
+        assert_eq!(run.verifier.as_deref(), Some("verifier.westmarch.org:9444"));
+        assert_eq!(run.verifier_pubkey.as_deref(), Some(Path::new("pin.json")));
+        assert!(run.summary_only && run.redact_summary_text && run.scrub_home_paths);
+        assert!(run.commit_before_decrypt && !run.require_commit_before_decrypt);
+        assert!(!run.allow_tools && !run.allow_unpinned_verifier && !run.unsafe_extra_args);
+        assert_eq!(run.reasoning_effort, Some(ReasoningEffort::High));
         let mut explicit = args;
         explicit.extend(["--allow-tools", "--reasoning-effort", "xhigh"]);
-        assert!(matches!(
-            parse(&explicit)?,
-            Cmd::Run {
-                allow_tools: true,
-                scrub_home_paths: true,
-                reasoning_effort: Some(ReasoningEffort::XHigh),
-                ..
-            }
-        ));
+        let Cmd::Run(mut run) = parse(&explicit)?.cmd else {
+            unreachable!()
+        };
+        run.apply_westmarch_preset();
+        assert!(run.allow_tools && run.scrub_home_paths);
+        assert_eq!(run.reasoning_effort, Some(ReasoningEffort::XHigh));
         Ok(())
     }
 
@@ -25066,11 +24324,11 @@ mod tests {
         let relay_default = Cli::try_parse_from(["noldor", "relay"])
             .expect("parse default noldor relay");
         match relay_default.cmd {
-            Cmd::Relay {
+            Cmd::Relay(RelayArgs {
                 pii_mode,
                 scrub_home_paths,
                 ..
-            } => {
+            }) => {
                 assert_eq!(pii_mode, PiiMode::Scrub);
                 assert!(!scrub_home_paths);
             }
@@ -25081,9 +24339,9 @@ mod tests {
         let relay_opt_in = Cli::try_parse_from(["noldor", "relay", "--scrub-home-paths"])
             .expect("parse noldor relay --scrub-home-paths");
         match relay_opt_in.cmd {
-            Cmd::Relay {
+            Cmd::Relay(RelayArgs {
                 scrub_home_paths, ..
-            } => assert!(scrub_home_paths),
+            }) => assert!(scrub_home_paths),
             _ => panic!("expected Relay command"),
         }
 
@@ -25101,11 +24359,11 @@ mod tests {
         ])
         .expect("parse tool-less noldor run");
         match run_toolless.cmd {
-            Cmd::Run {
+            Cmd::Run(RunArgs {
                 allow_tools,
                 scrub_home_paths,
                 ..
-            } => {
+            }) => {
                 assert!(!allow_tools);
                 assert!(!scrub_home_paths);
                 assert!(effective_run_scrub_local_paths(scrub_home_paths, allow_tools));
@@ -25127,11 +24385,11 @@ mod tests {
         ])
         .expect("parse noldor run --allow-tools");
         match run_tools.cmd {
-            Cmd::Run {
+            Cmd::Run(RunArgs {
                 allow_tools,
                 scrub_home_paths,
                 ..
-            } => {
+            }) => {
                 assert!(allow_tools);
                 assert!(!scrub_home_paths);
                 assert!(!effective_run_scrub_local_paths(scrub_home_paths, allow_tools));
@@ -25154,11 +24412,11 @@ mod tests {
         ])
         .expect("parse noldor run --allow-tools --scrub-home-paths");
         match run_tools_scrub.cmd {
-            Cmd::Run {
+            Cmd::Run(RunArgs {
                 allow_tools,
                 scrub_home_paths,
                 ..
-            } => {
+            }) => {
                 assert!(allow_tools);
                 assert!(scrub_home_paths);
                 assert!(effective_run_scrub_local_paths(scrub_home_paths, allow_tools));

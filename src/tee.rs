@@ -452,18 +452,6 @@ fn decode_sha384_hex(s: &str, field_name: &str) -> Result<[u8; SHA384_DIGEST_BYT
     Ok(arr)
 }
 
-#[inline]
-fn decode_std_b64_char(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
 /// Validates an RFC 4648 §4 standard Base64 payload (no whitespace, canonical zero padding
 /// bits, length bounded to [`MAX_TEE_PAYLOAD_BYTES`]).
 fn strict_base64_decoded_len(input: &str, field_name: &str) -> Result<usize> {
@@ -491,7 +479,7 @@ fn strict_base64_decoded_len(input: &str, field_name: &str) -> Result<usize> {
     };
     let mut last = 0;
     for &byte in &bytes[..bytes.len() - padding] {
-        last = decode_std_b64_char(byte).ok_or_else(|| {
+        last = crate::base64::decode_char(byte).ok_or_else(|| {
             anyhow!("TEE attestation {field_name} contains invalid base64 byte 0x{byte:02x}")
         })?;
     }
@@ -510,41 +498,7 @@ fn strict_base64_decoded_len(input: &str, field_name: &str) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn encode_std_b64(input: &[u8]) -> String {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
-        let mut i = 0usize;
-        while i + 3 <= input.len() {
-            let n = ((input[i] as u32) << 16)
-                | ((input[i + 1] as u32) << 8)
-                | (input[i + 2] as u32);
-            out.push(TABLE[((n >> 18) & 0x3f) as usize]);
-            out.push(TABLE[((n >> 12) & 0x3f) as usize]);
-            out.push(TABLE[((n >> 6) & 0x3f) as usize]);
-            out.push(TABLE[(n & 0x3f) as usize]);
-            i += 3;
-        }
-        match input.len() - i {
-            1 => {
-                let n = (input[i] as u32) << 16;
-                out.push(TABLE[((n >> 18) & 0x3f) as usize]);
-                out.push(TABLE[((n >> 12) & 0x3f) as usize]);
-                out.push(b'=');
-                out.push(b'=');
-            }
-            2 => {
-                let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
-                out.push(TABLE[((n >> 18) & 0x3f) as usize]);
-                out.push(TABLE[((n >> 12) & 0x3f) as usize]);
-                out.push(TABLE[((n >> 6) & 0x3f) as usize]);
-                out.push(b'=');
-            }
-            _ => {}
-        }
-        String::from_utf8(out).expect("base64 output is ASCII")
-    }
+    use crate::base64::encode as base64_encode;
 
     fn sample_hex(byte: u8) -> String {
         hex::encode([byte; 48])
@@ -711,7 +665,7 @@ mod tests {
     fn tee_attestation_bundle_validation_and_serde_round_trip() {
         let meas = sample_hex(0x11);
         let bind = sample_hex(0x22);
-        let payload_b64 = encode_std_b64(b"synthetic-tdx-quote-payload");
+        let payload_b64 = base64_encode(b"synthetic-tdx-quote-payload");
 
         let tdx = TeeAttestationBundle::IntelTdx {
             quote_b64: payload_b64.clone(),
@@ -731,7 +685,7 @@ mod tests {
         assert_eq!(tdx_back, tdx);
 
         let sev = TeeAttestationBundle::AmdSevSnp {
-            report_b64: encode_std_b64(&[0x42u8; 1184]),
+            report_b64: base64_encode(&[0x42u8; 1184]),
             cert_chain_pem: Some("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----".into()),
             measurement_hex: meas.clone(),
             binding_sha384_hex: bind.clone(),
@@ -743,7 +697,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<TeeAttestationBundle>(&sev_json).unwrap(), sev);
 
         let nitro = TeeAttestationBundle::AwsNitro {
-            cose_sign1_b64: encode_std_b64(&[0x99u8; 64]),
+            cose_sign1_b64: base64_encode(&[0x99u8; 64]),
             pcr0_hex: meas.clone(),
             binding_sha384_hex: bind.clone(),
         };
@@ -756,14 +710,14 @@ mod tests {
 
         // Exact 256 KiB payload MUST succeed; 256 KiB + 1 byte MUST fail.
         let exact_max = TeeAttestationBundle::AwsNitro {
-            cose_sign1_b64: encode_std_b64(&vec![0x07u8; MAX_TEE_PAYLOAD_BYTES]),
+            cose_sign1_b64: base64_encode(&vec![0x07u8; MAX_TEE_PAYLOAD_BYTES]),
             pcr0_hex: meas.clone(),
             binding_sha384_hex: bind.clone(),
         };
         exact_max.validate_well_formed().unwrap();
 
         let over_max = TeeAttestationBundle::AwsNitro {
-            cose_sign1_b64: encode_std_b64(&vec![0x07u8; MAX_TEE_PAYLOAD_BYTES + 1]),
+            cose_sign1_b64: base64_encode(&vec![0x07u8; MAX_TEE_PAYLOAD_BYTES + 1]),
             pcr0_hex: meas.clone(),
             binding_sha384_hex: bind.clone(),
         };
@@ -872,7 +826,7 @@ mod tests {
         assert!(err_missing.contains(&meas));
 
         let matching_tdx = TeeAttestationBundle::IntelTdx {
-            quote_b64: encode_std_b64(b"fake-unverified-tdx-quote"),
+            quote_b64: base64_encode(b"fake-unverified-tdx-quote"),
             collateral_json: Some(r#"{"version":4}"#.into()),
             measurement_hex: meas.to_uppercase(), // uppercase must match case-insensitively
             binding_sha384_hex: binding.to_uppercase(),
@@ -904,7 +858,7 @@ mod tests {
         // Verify the same fail-closed guarantee for AMD SEV-SNP and AWS Nitro as well.
         let pin_any = TeePolicyPin::parse_measurement(&meas, None).unwrap();
         let matching_sev = TeeAttestationBundle::AmdSevSnp {
-            report_b64: encode_std_b64(b"fake-unverified-sev-snp-report"),
+            report_b64: base64_encode(b"fake-unverified-sev-snp-report"),
             cert_chain_pem: None,
             measurement_hex: meas.clone(),
             binding_sha384_hex: binding.clone(),
@@ -919,7 +873,7 @@ mod tests {
         assert!(!err_sev.contains("tee-sev-snp"));
 
         let matching_nitro = TeeAttestationBundle::AwsNitro {
-            cose_sign1_b64: encode_std_b64(b"fake-unverified-nitro-cose"),
+            cose_sign1_b64: base64_encode(b"fake-unverified-nitro-cose"),
             pcr0_hex: meas.clone(),
             binding_sha384_hex: binding.clone(),
         };
@@ -943,7 +897,7 @@ mod tests {
 
         // 5. Wrong measurement MUST fail with TEE_MEASUREMENT_MISMATCH.
         let wrong_meas_bundle = TeeAttestationBundle::IntelTdx {
-            quote_b64: encode_std_b64(b"quote"),
+            quote_b64: base64_encode(b"quote"),
             collateral_json: None,
             measurement_hex: sample_hex(0x99),
             binding_sha384_hex: binding.clone(),
@@ -958,7 +912,7 @@ mod tests {
 
         // 6. Wrong key binding MUST fail with TEE_BINDING_MISMATCH.
         let wrong_bind_bundle = TeeAttestationBundle::IntelTdx {
-            quote_b64: encode_std_b64(b"quote"),
+            quote_b64: base64_encode(b"quote"),
             collateral_json: None,
             measurement_hex: meas,
             binding_sha384_hex: sample_hex(0xee),

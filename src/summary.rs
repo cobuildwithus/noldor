@@ -2748,6 +2748,29 @@ fn validate_turn_leaf_record(leaf: &TurnLeafRecord) -> Result<()> {
     Ok(())
 }
 
+impl LocalAuditArchive {
+    /// Apply the reader's metadata limits even when the archive was built in memory.
+    fn validate_metadata(&self) -> Result<()> {
+        if self.version != LOCAL_AUDIT_ARCHIVE_VERSION {
+            bail!(
+                "unsupported LocalAuditArchive version {} (expected {})",
+                self.version,
+                LOCAL_AUDIT_ARCHIVE_VERSION
+            );
+        }
+        if self.turns.len() > MAX_SUMMARY_TURNS {
+            bail!(
+                "LocalAuditArchive turn count {} exceeds maximum allowed ({MAX_SUMMARY_TURNS})",
+                self.turns.len()
+            );
+        }
+        for entry in &self.turns {
+            validate_turn_leaf_record(&entry.leaf)?;
+        }
+        Ok(())
+    }
+}
+
 /// Encrypts `archive` into `AUDIT_ENC_MAGIC || nonce_12B || AES-256-GCM(key, nonce, zstd(json), aad=AUDIT_ENC_AAD)`.
 ///
 /// [R7-N-M8 + R7-N-M9 + R9-NS-L2] Validates every [`TurnLeafRecord`] field against the exact same
@@ -2755,28 +2778,7 @@ fn validate_turn_leaf_record(leaf: &TurnLeafRecord) -> Result<()> {
 /// [`CappedVecWriter`] bounded by [`MAX_AUDIT_ARCHIVE_PLAINTEXT_BYTES`] (128 MiB) so oversized
 /// archives fail immediately without allocating an unbounded intermediate buffer.
 pub fn encrypt_audit_archive(archive: &LocalAuditArchive, key: &[u8; 32]) -> Result<Vec<u8>> {
-    if archive.version != LOCAL_AUDIT_ARCHIVE_VERSION {
-        bail!(
-            "unsupported LocalAuditArchive version {} (expected {})",
-            archive.version,
-            LOCAL_AUDIT_ARCHIVE_VERSION
-        );
-    }
-    if archive.turns.len() > MAX_SUMMARY_TURNS {
-        bail!(
-            "LocalAuditArchive turn count {} exceeds maximum allowed ({MAX_SUMMARY_TURNS})",
-            archive.turns.len()
-        );
-    }
-    for entry in &archive.turns {
-        validate_turn_leaf_record(&entry.leaf).with_context(|| {
-            format!(
-                "LocalAuditArchive turn_index {} failed leaf validation",
-                entry.leaf.turn_index
-            )
-        })?;
-    }
-
+    archive.validate_metadata()?;
     let json = serialize_archive_json_capped(archive, MAX_AUDIT_ARCHIVE_PLAINTEXT_BYTES)?;
     let compressed = Zeroizing::new(
         zstd::encode_all(json.as_slice(), 3).context("zstd compress LocalAuditArchive")?,
@@ -2872,21 +2874,7 @@ pub fn decrypt_audit_archive(ciphertext: &[u8], key: &[u8; 32]) -> Result<LocalA
 
     let archive: LocalAuditArchive = serde_json::from_slice(json.as_slice())
         .context("deserialize LocalAuditArchive JSON")?;
-    if archive.version != LOCAL_AUDIT_ARCHIVE_VERSION {
-        bail!(
-            "unsupported LocalAuditArchive version {} (expected {})",
-            archive.version,
-            LOCAL_AUDIT_ARCHIVE_VERSION
-        );
-    }
-    for entry in &archive.turns {
-        validate_turn_leaf_record(&entry.leaf).with_context(|| {
-            format!(
-                "LocalAuditArchive turn_index {} failed leaf validation after decryption",
-                entry.leaf.turn_index
-            )
-        })?;
-    }
+    archive.validate_metadata()?;
     Ok(archive)
 }
 
@@ -3396,18 +3384,23 @@ pub fn verify_archive_merkle_root(
     summary: &SignedSummaryReceipt,
     archive: &LocalAuditArchive,
 ) -> Result<()> {
-    verified_archive_levels(summary, archive).map(drop)
+    verified_archive_index(summary, archive).map(drop)
 }
 
-fn verified_archive_levels(
+struct ArchiveIndex {
+    levels: Vec<Vec<[u8; 48]>>,
+    positions: HashMap<u64, usize>,
+}
+
+fn verified_archive_index(
     summary: &SignedSummaryReceipt,
     archive: &LocalAuditArchive,
-) -> Result<Vec<Vec<[u8; 48]>>> {
-    let expected_root = validate_archive_metadata(summary, archive)?;
-    let mut seen_turn_indices = HashSet::with_capacity(archive.turns.len());
+) -> Result<ArchiveIndex> {
+    let expected_root = expected_archive_root(summary, archive)?;
+    let mut positions = HashMap::with_capacity(archive.turns.len());
     let mut leaves = Vec::with_capacity(archive.turns.len());
-    for entry in &archive.turns {
-        if !seen_turn_indices.insert(entry.leaf.turn_index) {
+    for (pos, entry) in archive.turns.iter().enumerate() {
+        if positions.insert(entry.leaf.turn_index, pos).is_some() {
             bail!(
                 "duplicate turn_index {} in LocalAuditArchive",
                 entry.leaf.turn_index
@@ -3424,10 +3417,10 @@ fn verified_archive_levels(
             summary.payload.transcript_merkle_root_sha384
         );
     }
-    Ok(levels)
+    Ok(ArchiveIndex { levels, positions })
 }
 
-fn validate_archive_metadata(
+fn expected_archive_root(
     summary: &SignedSummaryReceipt,
     archive: &LocalAuditArchive,
 ) -> Result<[u8; 48]> {
@@ -3438,13 +3431,7 @@ fn validate_archive_metadata(
             SUMMARY_RECEIPT_PROTOCOL
         );
     }
-    if archive.version != LOCAL_AUDIT_ARCHIVE_VERSION {
-        bail!(
-            "unsupported LocalAuditArchive version {} (expected {})",
-            archive.version,
-            LOCAL_AUDIT_ARCHIVE_VERSION
-        );
-    }
+    archive.validate_metadata()?;
     if archive.conn_id != summary.payload.conn_id {
         bail!(
             "LocalAuditArchive conn_id {} does not match summary receipt conn_id {}",
@@ -3468,12 +3455,6 @@ fn validate_archive_metadata(
             summary.payload.turns_count
         );
     }
-    if archive.turns.len() > MAX_SUMMARY_TURNS {
-        bail!(
-            "LocalAuditArchive turn count {} exceeds maximum allowed ({MAX_SUMMARY_TURNS})",
-            archive.turns.len()
-        );
-    }
     if archive.turns.len() != summary.payload.turns_count {
         bail!(
             "LocalAuditArchive turn count {} does not match summary receipt turns_count {}",
@@ -3486,14 +3467,14 @@ fn validate_archive_metadata(
         .context("invalid transcript_merkle_root_sha384 in summary receipt")
 }
 
-fn decode_archive_body(
+fn reveal_body(
     label: &str,
     encoded: &str,
     expected_sha: &str,
     pos: usize,
     turn_index: u64,
     total_body_bytes: &mut usize,
-) -> Result<Zeroizing<Vec<u8>>> {
+) -> Result<(String, Option<String>)> {
     let zstd_len = base64_decoded_len_no_alloc(encoded).with_context(|| {
         format!(
             "validate base64 length of {label}_body_zstd_b64 for turn_index {}",
@@ -3528,6 +3509,7 @@ fn decode_archive_body(
             turn_index
         )
     })?);
+    drop(zstd);
     *total_body_bytes = total_body_bytes.saturating_add(bytes.len());
     if *total_body_bytes > MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES {
         bail!(
@@ -3544,7 +3526,8 @@ fn decode_archive_body(
             expected_sha
         );
     }
-    Ok(bytes)
+    let utf8 = std::str::from_utf8(&bytes).ok().map(str::to_owned);
+    Ok((base64_encode(&bytes), utf8))
 }
 
 /// Selectively reveals turns from a decrypted [`LocalAuditArchive`] with Merkle inclusion proofs
@@ -3567,18 +3550,14 @@ pub fn reveal_turns_with_json(
     archive: &LocalAuditArchive,
     turn_indices: &[u64],
 ) -> Result<(RevealedTurnsBundle, Zeroizing<Vec<u8>>)> {
-    let merkle_levels = verified_archive_levels(summary, archive)?;
+    let index = verified_archive_index(summary, archive)?;
     let selected_positions: Vec<usize> = if turn_indices.is_empty() {
         (0..archive.turns.len()).collect()
     } else {
-        let mut pos_by_turn_idx: HashMap<u64, usize> = HashMap::with_capacity(archive.turns.len());
-        for (pos, entry) in archive.turns.iter().enumerate() {
-            pos_by_turn_idx.insert(entry.leaf.turn_index, pos);
-        }
-        let mut seen = HashSet::with_capacity(turn_indices.len().min(MAX_SUMMARY_TURNS));
-        let mut positions = Vec::with_capacity(turn_indices.len().min(MAX_SUMMARY_TURNS));
+        let mut selected = vec![false; archive.turns.len()];
+        let mut positions = Vec::with_capacity(turn_indices.len().min(archive.turns.len()));
         for &req_turn_idx in turn_indices {
-            let Some(&pos) = pos_by_turn_idx.get(&req_turn_idx) else {
+            let Some(&pos) = index.positions.get(&req_turn_idx) else {
                 let available: Vec<_> = archive
                     .turns
                     .iter()
@@ -3588,26 +3567,20 @@ pub fn reveal_turns_with_json(
                     "requested turn_index {req_turn_idx} not found in LocalAuditArchive (available turn indices: {available:?})"
                 );
             };
-            if seen.insert(pos) {
-                if positions.len() >= MAX_SUMMARY_TURNS {
-                    bail!(
-                        "selected turn count exceeds maximum allowed ({MAX_SUMMARY_TURNS})"
-                    );
-                }
+            if !selected[pos] {
+                selected[pos] = true;
                 positions.push(pos);
             }
         }
         positions
     };
 
-    let computed_root_hex = summary.payload.transcript_merkle_root_sha384.clone();
-
     let mut total_body_bytes: usize = 0;
     let mut revealed_turns = Vec::with_capacity(selected_positions.len());
     for pos in selected_positions {
         let entry = &archive.turns[pos];
 
-        let req_bytes = decode_archive_body(
+        let (request_body_b64, request_body_utf8) = reveal_body(
             "request",
             &entry.request_body_zstd_b64,
             &entry.leaf.request_body_sha384,
@@ -3615,7 +3588,7 @@ pub fn reveal_turns_with_json(
             entry.leaf.turn_index,
             &mut total_body_bytes,
         )?;
-        let resp_bytes = decode_archive_body(
+        let (response_body_b64, response_body_utf8) = reveal_body(
             "response",
             &entry.response_body_zstd_b64,
             &entry.leaf.response_body_sha384,
@@ -3624,19 +3597,9 @@ pub fn reveal_turns_with_json(
             &mut total_body_bytes,
         )?;
 
-        let merkle_proof = merkle_proof_from_levels(&merkle_levels, pos)?;
-        let request_body_b64 = base64_encode(req_bytes.as_slice());
-        let response_body_b64 = base64_encode(resp_bytes.as_slice());
-        let request_body_utf8 = std::str::from_utf8(req_bytes.as_slice())
-            .ok()
-            .map(str::to_owned);
-        let response_body_utf8 = std::str::from_utf8(resp_bytes.as_slice())
-            .ok()
-            .map(str::to_owned);
-
         revealed_turns.push(RevealedTurn {
             leaf: entry.leaf.clone(),
-            merkle_proof,
+            merkle_proof: merkle_proof_from_levels(&index.levels, pos)?,
             request_body_b64,
             response_body_b64,
             request_body_utf8,
@@ -3646,7 +3609,7 @@ pub fn reveal_turns_with_json(
 
     let mut bundle = RevealedTurnsBundle {
         protocol: REVEAL_BUNDLE_PROTOCOL.to_string(),
-        summary_merkle_root_sha384: computed_root_hex,
+        summary_merkle_root_sha384: summary.payload.transcript_merkle_root_sha384.clone(),
         revealed_turns,
     };
     let bytes =
@@ -3912,7 +3875,7 @@ fn verify_turns_against_summary(
         if summary.payload.tool_calls_seen == Some(false) {
             // Leaves commit the wire bodies but carry no encoding or framing headers.
             let mut decoded = req_bytes;
-            for _ in 0..4 {
+            for _ in 0..crate::http::MAX_CONTENT_ENCODING_LAYERS {
                 let remaining = MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES - total_decoded_body_bytes;
                 let limit = remaining.min(MAX_TURN_BODY_DECOMPRESSED_BYTES);
                 decoded = if crate::sandbox::is_zstd_frame_magic(&decoded) {
@@ -4986,6 +4949,8 @@ impl<'de> DeserializeSeed<'de> for RevealedTurnSeed<'_> {
     where
         D: Deserializer<'de>,
     {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
         enum TurnField {
             Leaf,
             MerkleProof,
@@ -4993,37 +4958,8 @@ impl<'de> DeserializeSeed<'de> for RevealedTurnSeed<'_> {
             ResponseBodyB64,
             RequestBodyUtf8,
             ResponseBodyUtf8,
+            #[serde(other)]
             Ignore,
-        }
-
-        impl<'de> Deserialize<'de> for TurnField {
-            fn deserialize<D2>(deserializer: D2) -> std::result::Result<Self, D2::Error>
-            where
-                D2: Deserializer<'de>,
-            {
-                struct FieldVisitor;
-                impl Visitor<'_> for FieldVisitor {
-                    type Value = TurnField;
-                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str("a RevealedTurn field identifier")
-                    }
-                    fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E>
-                    where
-                        E: de::Error,
-                    {
-                        Ok(match v {
-                            "leaf" => TurnField::Leaf,
-                            "merkle_proof" => TurnField::MerkleProof,
-                            "request_body_b64" => TurnField::RequestBodyB64,
-                            "response_body_b64" => TurnField::ResponseBodyB64,
-                            "request_body_utf8" => TurnField::RequestBodyUtf8,
-                            "response_body_utf8" => TurnField::ResponseBodyUtf8,
-                            _ => TurnField::Ignore,
-                        })
-                    }
-                }
-                deserializer.deserialize_identifier(FieldVisitor)
-            }
         }
 
         struct TurnMapVisitor<'a> {
@@ -5268,45 +5204,25 @@ where
 /// Computes the exact decoded byte length of a strict non-whitespace standard base64 string
 /// WITHOUT heap allocation (`[R7-N-M7]`: strictly rejects ASCII whitespace).
 fn base64_decoded_len_no_alloc(input: &str) -> Result<usize> {
-    let bytes = input.as_bytes();
-    if bytes.iter().any(u8::is_ascii_whitespace) {
+    if input.as_bytes().iter().any(u8::is_ascii_whitespace) {
         bail!("base64 input must not contain ASCII whitespace");
     }
-    if bytes.is_empty() {
-        return Ok(0);
+    if !input.len().is_multiple_of(4) {
+        bail!("invalid base64 length {}", input.len());
     }
-    if bytes.len() % 4 != 0 {
-        bail!("invalid base64 length {}", bytes.len());
-    }
-    let last1 = bytes[bytes.len() - 1];
-    let last2 = bytes[bytes.len() - 2];
-    let pad = if last1 == b'=' {
-        if last2 == b'=' { 2 } else { 1 }
-    } else {
-        0
-    };
-    Ok((bytes.len() / 4).saturating_mul(3).saturating_sub(pad))
+    Ok(base64_decoded_len_upper_bound(input))
 }
 
-/// Non-failing upper bound on the decoded byte length of a base64 string (counts raw string length
-/// so whitespace never contributes zero budget; exact for valid non-whitespace base64).
+/// Callers have already rejected whitespace. Count padding without rescanning the body.
 fn base64_decoded_len_upper_bound(input: &str) -> usize {
-    let bytes = input.as_bytes();
-    if bytes.is_empty() {
-        return 0;
-    }
-    if bytes.len() % 4 == 0 && !bytes.iter().any(u8::is_ascii_whitespace) {
-        let last1 = bytes[bytes.len() - 1];
-        let last2 = bytes[bytes.len() - 2];
-        let pad = if last1 == b'=' {
-            if last2 == b'=' { 2 } else { 1 }
-        } else {
-            0
-        };
-        (bytes.len() / 4).saturating_mul(3).saturating_sub(pad)
+    let padding = if !input.len().is_multiple_of(4) {
+        0
+    } else if input.ends_with("==") {
+        2
     } else {
-        bytes.len().div_ceil(4).saturating_mul(3)
-    }
+        usize::from(input.ends_with('='))
+    };
+    input.len().div_ceil(4) * 3 - padding
 }
 
 /// Parses an RFC 8878 §3.1.1.1 Zstandard frame header (if present) and returns its declared
@@ -5363,12 +5279,8 @@ fn decode_sha384_hex(s: &str) -> Result<[u8; 48]> {
     if !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         bail!("SHA-384 hex digest must be canonical lowercase [0-9a-f]");
     }
-    let decoded = hex::decode(s).map_err(|e| anyhow!("SHA-384 hex decode failed: {e}"))?;
-    if decoded.len() != 48 {
-        bail!("expected 48 decoded SHA-384 bytes, got {}", decoded.len());
-    }
     let mut out = [0u8; 48];
-    out.copy_from_slice(&decoded);
+    hex::decode_to_slice(s, &mut out).context("SHA-384 hex decode failed")?;
     Ok(out)
 }
 
@@ -15428,6 +15340,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reveal_checks_leaf_limits_even_for_in_memory_archives() -> Result<()> {
+        let key = PqDualKeypair::generate()?;
+        let export = |len| {
+            let mut entry = make_turn_entry(17, b"{}", b"[]");
+            entry.leaf.canonical_model = "m".repeat(len);
+            let root = compute_merkle_root_sha384(&[compute_turn_leaf_sha384(&entry.leaf)]);
+            let mut payload = make_sample_summary(1, root, None, None);
+            payload.models_used = vec![entry.leaf.canonical_model.clone()];
+            let archive = LocalAuditArchive {
+                version: LOCAL_AUDIT_ARCHIVE_VERSION,
+                host: payload.host.clone(),
+                conn_id: payload.conn_id,
+                turns: vec![entry],
+            };
+            let signed = SignedSummaryReceipt::sign(payload, &key)?;
+            reveal_turns_with_json(&signed, &archive, &[])
+        };
+
+        let (bundle, bytes) = export(MAX_CANONICAL_MODEL_FIELD_LEN)?;
+        assert_eq!(parse_revealed_turns_bundle_bounded(&bytes)?, bundle);
+        let error = export(MAX_CANONICAL_MODEL_FIELD_LEN + 1).unwrap_err();
+        assert!(error.to_string().contains("canonical_model"));
+        Ok(())
+    }
+
+    #[test]
     fn test_reveal_turns_and_verify_selective_all_and_forgeries() {
         let kp = PqDualKeypair::generate().expect("generate keypair");
         let vk = kp.verifying_key();
@@ -15477,6 +15415,13 @@ pub(crate) mod tests {
         assert_eq!(
             verify_revealed_turns(&summary, &selective, Some(&vk)).expect("verify selective"),
             2
+        );
+        let reordered = reveal_turns_from_archive(&summary, &archive, &[5, 2, 5, 2]).unwrap();
+        assert!(
+            reordered
+                .revealed_turns
+                .iter()
+                .eq(selective.revealed_turns.iter().rev())
         );
 
         // 2. Reveal ALL turns when `turn_indices` is empty.
