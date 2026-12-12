@@ -2,6 +2,7 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod agy_proxy;
+mod base64;
 pub mod cnsa2_circuits;
 pub mod http;
 pub mod http_sidecar;
@@ -12,6 +13,7 @@ pub mod postgres_nullifier;
 pub mod pq;
 pub mod proxy_protocol;
 pub mod protocol;
+mod response_stream;
 pub mod sandbox;
 pub mod summary;
 pub mod tee;

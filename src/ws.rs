@@ -1,8 +1,7 @@
 //! RFC 6455 WebSocket upgrade validation/splitting, wire frame codec, and Codex Responses
 //! WebSocket turn tracker for `noldor`.
 //!
-//! Zero extra crate dependencies: includes a pure-Rust RFC 3174 SHA-1 + standard Base64
-//! implementation for `Sec-WebSocket-Key` validation and `Sec-WebSocket-Accept` verification.
+//! Uses RFC 3174 SHA-1 and the shared standard Base64 codec for the WebSocket handshake.
 
 use std::{
     collections::{HashSet, VecDeque},
@@ -18,9 +17,13 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
+    base64,
     http::{
-        SplitRequest, check_no_sensitive_query_params, is_http_tchar, is_secret_request_header,
-        parse_host_port, trim_ascii_ows_bytes, trim_http_ows, validate_request_target,
+        PREVIEW_MAX_CHARS, SplitRequest, append_preview_bounded, check_no_sensitive_query_params,
+        find_sub, is_http_tchar, is_secret_request_header, parse_host_port,
+        parse_strict_content_length, response_error_message, split_strict_crlf_lines,
+        trim_ascii_ows_bytes, trim_http_ows, truncate_chars, validate_request_target,
+        visible_response_text_parts,
     },
     types::{Record0Layout, SecretSpan},
 };
@@ -46,9 +49,6 @@ const MAX_WS_INTERIM_RESPONSES: usize = 16;
 
 /// Maximum total canonical NDJSON bytes accumulated for one Codex WebSocket turn (`64 MiB`).
 const MAX_CODEX_TURN_NDJSON_BYTES: usize = 64 * 1024 * 1024;
-
-/// Maximum preview length (in Unicode scalar values) for Codex WebSocket turn response summaries.
-const PREVIEW_MAX_CHARS: usize = 240;
 
 /// Maximum byte length of a server-attested `response.id` retained for `previous_response_id`
 /// continuity anchoring (bounds Verifier RAM in `TurnContinuityAnchor` and `CodexWsTurnTracker`).
@@ -132,50 +132,6 @@ fn sha1_digest(input: &[u8]) -> [u8; 20] {
     out
 }
 
-/// Encodes `input` using RFC 4648 standard Base64 with `=` padding.
-fn base64_encode_standard(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i + 3 <= input.len() {
-        let n = ((input[i] as u32) << 16)
-            | ((input[i + 1] as u32) << 8)
-            | (input[i + 2] as u32);
-        out.push(TABLE[((n >> 18) & 0x3f) as usize]);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize]);
-        out.push(TABLE[((n >> 6) & 0x3f) as usize]);
-        out.push(TABLE[(n & 0x3f) as usize]);
-        i += 3;
-    }
-    let rem = input.len() - i;
-    if rem == 1 {
-        let n = (input[i] as u32) << 16;
-        out.push(TABLE[((n >> 18) & 0x3f) as usize]);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize]);
-        out.push(b'=');
-        out.push(b'=');
-    } else if rem == 2 {
-        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
-        out.push(TABLE[((n >> 18) & 0x3f) as usize]);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize]);
-        out.push(TABLE[((n >> 6) & 0x3f) as usize]);
-        out.push(b'=');
-    }
-    String::from_utf8(out).expect("ASCII Base64 output")
-}
-
-fn base64_decode_char(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
 /// Strictly validates an RFC 6455 §4.1 `Sec-WebSocket-Key`:
 /// must be an exact 24-character canonical RFC 4648 standard Base64 encoding of 16 bytes.
 fn validate_sec_websocket_key(key: &str) -> Result<[u8; 16]> {
@@ -191,7 +147,7 @@ fn validate_sec_websocket_key(key: &str) -> Result<[u8; 16]> {
     }
     let mut vals = [0u8; 22];
     for (i, &b) in bytes[..22].iter().enumerate() {
-        vals[i] = base64_decode_char(b)
+        vals[i] = base64::decode_char(b)
             .ok_or_else(|| anyhow!("invalid Base64 character in Sec-WebSocket-Key at index {i}"))?;
     }
     // Canonical Base64 check: for 16 bytes (128 bits = 21*6 + 2), the low 4 bits of vals[21] must be 0.
@@ -223,55 +179,12 @@ pub fn compute_ws_accept_key(sec_websocket_key: &str) -> String {
     material.extend_from_slice(trimmed.as_bytes());
     material.extend_from_slice(WS_ACCEPT_GUID.as_bytes());
     let digest = sha1_digest(&material);
-    base64_encode_standard(&digest)
+    base64::encode(&digest)
 }
 
 // ============================================================================
-// 2. Shared Strict HTTP Header Helpers (matching `src/http.rs` semantics 100%)
+// 2. WebSocket Upgrade Headers
 // ============================================================================
-
-fn find_sub(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if from > hay.len() || needle.is_empty() {
-        return None;
-    }
-    hay[from..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|p| p + from)
-}
-
-/// Splits `bytes` strictly on `\r\n`, rejecting any bare `\r` or bare `\n`.
-fn split_strict_crlf_lines(bytes: &[u8]) -> Result<Vec<(usize, usize)>> {
-    let mut lines = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                lines.push((start, i));
-                i += 2;
-                start = i;
-            } else {
-                bail!("HTTP header block contains bare CR at offset {i}");
-            }
-        } else if bytes[i] == b'\n' {
-            bail!("HTTP header block contains bare LF at offset {i}");
-        } else {
-            i += 1;
-        }
-    }
-    lines.push((start, bytes.len()));
-    Ok(lines)
-}
-
-/// Parses a strict RFC 9110 `Content-Length` value: non-empty ASCII digits ONLY.
-fn parse_strict_content_length(val: &str) -> Result<usize> {
-    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-        bail!("invalid Content-Length (must be strict ASCII digits)");
-    }
-    val.parse::<usize>()
-        .map_err(|_| anyhow!("Content-Length overflow"))
-}
 
 /// Validates a WebSocket `Connection` header value, permitting ONLY `upgrade`, `keep-alive`,
 /// and `close` tokens (preventing hop-by-hop smuggling such as `Connection: Upgrade, Host`).
@@ -2372,49 +2285,13 @@ pub(crate) fn parse_codex_ws_turn_request(json_text: &str) -> Option<Value> {
     .then_some(val)
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
-}
-
-fn append_preview_bounded(preview: &mut String, preview_chars: &mut usize, s: &str) {
-    if *preview_chars >= PREVIEW_MAX_CHARS {
-        return;
-    }
-    let remaining = PREVIEW_MAX_CHARS - *preview_chars;
-    for ch in s.chars().take(remaining) {
-        preview.push(ch);
-        *preview_chars += 1;
-    }
-}
-
 fn extract_response_output_text(ev: &Value) -> Option<String> {
-    let resp = ev.get("response").unwrap_or(ev);
-    if let Some(s) = resp.get("output_text").and_then(Value::as_str)
-        && !s.is_empty()
-    {
-        return Some(truncate_chars(s, PREVIEW_MAX_CHARS));
-    }
-    let output = resp.get("output").and_then(Value::as_array)?;
-    let mut text = String::new();
-    let mut text_chars = 0usize;
-    for item in output {
-        if text_chars >= PREVIEW_MAX_CHARS {
-            break;
-        }
-        if let Some(parts) = item.get("content").and_then(Value::as_array) {
-            for part in parts {
-                if text_chars >= PREVIEW_MAX_CHARS {
-                    break;
-                }
-                if let Some(s) = part.get("text").and_then(Value::as_str) {
-                    append_preview_bounded(&mut text, &mut text_chars, s);
-                }
-            }
-        } else if let Some(s) = item.get("text").and_then(Value::as_str) {
-            append_preview_bounded(&mut text, &mut text_chars, s);
-        }
-    }
-    if text.is_empty() { None } else { Some(text) }
+    let response = ev.get("response").unwrap_or(ev);
+    let text: String = visible_response_text_parts(response)
+        .flat_map(str::chars)
+        .take(PREVIEW_MAX_CHARS)
+        .collect();
+    (!text.is_empty()).then_some(text)
 }
 
 /// Returns `true` iff `ev_type` is an authoritative OpenAI Responses lifecycle event whose
@@ -2867,12 +2744,7 @@ impl CodexWsTurnTracker {
                             }
                         }
                         "response.failed" | "error" => {
-                            if let Some(msg) = val
-                                .pointer("/response/error/message")
-                                .or_else(|| val.pointer("/error/message"))
-                                .or_else(|| val.get("message"))
-                                .and_then(Value::as_str)
-                            {
+                            if let Some(msg) = response_error_message(&val) {
                                 let max_err_chars =
                                     PREVIEW_MAX_CHARS.saturating_sub("[error] ".len());
                                 self.error_message = Some(truncate_chars(msg, max_err_chars));
@@ -2926,19 +2798,18 @@ impl CodexWsTurnTracker {
     }
 
     pub fn response_text_preview(&self) -> String {
+        // Each buffer is already bounded as events arrive.
         if !self.delta_text.is_empty() {
-            return truncate_chars(&self.delta_text, PREVIEW_MAX_CHARS);
+            return self.delta_text.clone();
         }
-        if let Some(ref out) = self.final_output_text
-            && !out.is_empty()
-        {
-            return truncate_chars(out, PREVIEW_MAX_CHARS);
+        if let Some(out) = &self.final_output_text {
+            return out.clone();
         }
         if !self.done_text.is_empty() {
-            return truncate_chars(&self.done_text, PREVIEW_MAX_CHARS);
+            return self.done_text.clone();
         }
-        if let Some(ref err) = self.error_message {
-            return truncate_chars(&format!("[error] {err}"), PREVIEW_MAX_CHARS);
+        if let Some(err) = &self.error_message {
+            return format!("[error] {err}");
         }
         String::new()
     }
@@ -3430,6 +3301,24 @@ mod tests {
         assert!(!dec.has_pending_messages());
         assert!(!dec.has_buffered_incomplete());
         assert_eq!(dec.read_next_message(&mut reader).await.unwrap(), None);
+    }
+
+    #[test]
+    fn turn_preview_matches_visible_assistant_output() {
+        let mut tracker = CodexWsTurnTracker::new();
+        let terminal = serde_json::json!({
+            "type":"response.completed",
+            "response":{
+                "output_text":"",
+                "output":[
+                    {"type":"reasoning","content":[{"text":"violet"}]},
+                    {"type":"message","content":[{"thought":true,"text":"amber"},{"text":"jade"}]},
+                    {"type":"message","content":" green"}
+                ]
+            }
+        });
+        assert!(tracker.feed_server_text(&terminal.to_string()).unwrap());
+        assert_eq!(tracker.response_text_preview(), "jade green");
     }
 
     #[test]

@@ -406,6 +406,8 @@ where
 /// after cancellation/poisoning are explicitly drained and zeroized before heap release.
 struct RcotPoisonState {
     poisoned: AtomicBool,
+    #[cfg(test)]
+    poison_at_record_end: AtomicBool,
     next_waiter_id: AtomicU64,
     wakers: StdMutex<HashMap<u64, Waker>>,
     abandoned: StdMutex<Vec<Box<dyn AbandonedRcotEntry>>>,
@@ -415,6 +417,8 @@ impl RcotPoisonState {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             poisoned: AtomicBool::new(false),
+            #[cfg(test)]
+            poison_at_record_end: AtomicBool::new(false),
             next_waiter_id: AtomicU64::new(1),
             wakers: StdMutex::new(HashMap::new()),
             abandoned: StdMutex::new(Vec::new()),
@@ -748,6 +752,24 @@ impl PoisonGuard {
             poisoned: poisoned.clone(),
             armed: true,
         }
+    }
+
+    /// A successful exchange can still have lost its shared pool while awaiting the peer.
+    fn finish_record(self, error: &'static str) -> Result<()> {
+        #[cfg(test)]
+        if self
+            .poisoned
+            .poison_at_record_end
+            .swap(false, Ordering::Relaxed)
+        {
+            self.poisoned.poison();
+        }
+
+        if self.poisoned.is_poisoned() {
+            bail!(error);
+        }
+        self.disarm();
+        Ok(())
     }
 
     fn disarm(mut self) {
@@ -2821,6 +2843,9 @@ impl Drop for Qs1ServerState {
 }
 
 impl Qs1ServerState {
+    const POISONED: &'static str =
+        "QS-1 server: DualFerretServer pool is poisoned and cannot be reused";
+
     /// Runs Connection Init once per TLS 1.3 connection supporting BOTH NSA CNSA 2.0
     /// (`TLS_AES_256_GCM_SHA384` + 64-byte `X25519MLKEM768` or 32-byte `Z`) and
     /// `TLS_AES_128_GCM_SHA256` (32-byte or 64-byte `Z`), proving knowledge of `z`
@@ -2832,7 +2857,7 @@ impl Qs1ServerState {
         params: &HandshakeParams,
     ) -> Result<Self> {
         if dual.is_poisoned() {
-            bail!("QS-1 server: DualFerretServer pool is poisoned and cannot be reused");
+            bail!(Self::POISONED);
         }
         let z_len = z.len();
         if z_len != 32 && z_len != 64 {
@@ -2934,7 +2959,7 @@ impl Qs1ServerState {
         let init_blocks = init_vm_bits.div_ceil(128).max(expected_init_blocks);
 
         if dual.is_poisoned() {
-            bail!("QS-1 server: DualFerretServer pool is poisoned and cannot be reused");
+            bail!(Self::POISONED);
         }
         guard.disarm();
         Ok(Self {
@@ -3066,7 +3091,7 @@ impl Qs1ServerState {
         jwt_nullifier: Option<(&JwtNullifierSpec, [u8; 32])>,
     ) -> Result<ServerRecord0Out> {
         if self.is_poisoned() {
-            bail!("QS-1 server: DualFerretServer pool is poisoned and cannot be reused");
+            bail!(Self::POISONED);
         }
         layout.validate()?;
         if layout.header_len == 0 || layout.header_len > MAX_TLS_PLAINTEXT {
@@ -3102,10 +3127,7 @@ impl Qs1ServerState {
                 jwt_nullifier,
             )
             .await?;
-        if self.is_poisoned() {
-            bail!("QS-1 server: DualFerretServer pool is poisoned and cannot be reused");
-        }
-        guard.disarm();
+        guard.finish_record(Self::POISONED)?;
         Ok(out)
     }
 
@@ -3441,7 +3463,7 @@ impl Qs1ServerState {
         sid: [u8; 32],
     ) -> Result<RawRecord> {
         if self.is_poisoned() {
-            bail!("QS-1 server: DualFerretServer pool is poisoned and cannot be reused");
+            bail!(Self::POISONED);
         }
         let inner_len = inner_plaintext.len();
         if inner_len == 0 || inner_len > MAX_TLS_PLAINTEXT + 1 {
@@ -3464,10 +3486,7 @@ impl Qs1ServerState {
         let rec = self
             .prove_plaintext_record_inner(ctx, record_seq, inner_plaintext, sid, inner_len, m)
             .await?;
-        if self.is_poisoned() {
-            bail!("QS-1 server: DualFerretServer pool is poisoned and cannot be reused");
-        }
-        guard.disarm();
+        guard.finish_record(Self::POISONED)?;
         Ok(rec)
     }
 
@@ -3641,6 +3660,9 @@ impl Drop for Qs1ClientState {
 }
 
 impl Qs1ClientState {
+    const POISONED: &'static str =
+        "QS-1 client: DualFerretClient pool is poisoned and cannot be reused";
+
     /// Runs Connection Init once per TLS 1.3 connection supporting BOTH NSA CNSA 2.0
     /// (`TLS_AES_256_GCM_SHA384` + 64-byte `X25519MLKEM768` or 32-byte `Z`) and
     /// `TLS_AES_128_GCM_SHA256` (32-byte or 64-byte `Z`), verifying that Verifier's
@@ -3652,7 +3674,7 @@ impl Qs1ClientState {
         params: &HandshakeParams,
     ) -> Result<Self> {
         if dual.is_poisoned() {
-            bail!("QS-1 client: DualFerretClient pool is poisoned and cannot be reused");
+            bail!(Self::POISONED);
         }
         if z_len != 32 && z_len != 64 {
             bail!(
@@ -3727,7 +3749,7 @@ impl Qs1ClientState {
         let init_blocks = init_vm_bits.div_ceil(128).max(expected_init_blocks);
 
         if dual.is_poisoned() {
-            bail!("QS-1 client: DualFerretClient pool is poisoned and cannot be reused");
+            bail!(Self::POISONED);
         }
         guard.disarm();
         Ok(Self {
@@ -3807,7 +3829,7 @@ impl Qs1ClientState {
         jwt_nullifier: Option<(&JwtNullifierSpec, [u8; 32])>,
     ) -> Result<(RawRecord, Option<[u8; 32]>)> {
         if self.is_poisoned() {
-            bail!("QS-1 client: DualFerretClient pool is poisoned and cannot be reused");
+            bail!(Self::POISONED);
         }
         layout.validate()?;
         if layout.header_len == 0 || layout.header_len > MAX_TLS_PLAINTEXT {
@@ -3852,10 +3874,7 @@ impl Qs1ClientState {
                 jwt_nullifier,
             )
             .await?;
-        if self.is_poisoned() {
-            bail!("QS-1 client: DualFerretClient pool is poisoned and cannot be reused");
-        }
-        guard.disarm();
+        guard.finish_record(Self::POISONED)?;
         Ok(out)
     }
 
@@ -4197,7 +4216,7 @@ impl Qs1ClientState {
         sid: [u8; 32],
     ) -> Result<RawRecord> {
         if self.is_poisoned() {
-            bail!("QS-1 client: DualFerretClient pool is poisoned and cannot be reused");
+            bail!(Self::POISONED);
         }
         let inner_len = inner_plaintext.len();
         if inner_len == 0 || inner_len > MAX_TLS_PLAINTEXT + 1 {
@@ -4220,10 +4239,7 @@ impl Qs1ClientState {
         let rec = self
             .verify_plaintext_record_inner(ctx, record_seq, inner_plaintext, sid, inner_len, m)
             .await?;
-        if self.is_poisoned() {
-            bail!("QS-1 client: DualFerretClient pool is poisoned and cannot be reused");
-        }
-        guard.disarm();
+        guard.finish_record(Self::POISONED)?;
         Ok(rec)
     }
 
@@ -4575,7 +4591,6 @@ mod tests {
         v_session: MpzSession,
         p_tx: Arc<AtomicUsize>,
         v_tx: Arc<AtomicUsize>,
-        p_poison_trigger: Arc<StdMutex<Option<(usize, Arc<RcotPoisonState>)>>>,
         v_poison_trigger: Arc<StdMutex<Option<(usize, Arc<RcotPoisonState>)>>>,
         close_p: Arc<AtomicBool>,
         waker_p: Arc<Mutex<Option<Waker>>>,
@@ -4599,14 +4614,13 @@ mod tests {
             let p_rx = Arc::new(AtomicUsize::new(0));
             let v_tx = Arc::new(AtomicUsize::new(0));
             let v_rx = Arc::new(AtomicUsize::new(0));
-            let p_poison_trigger = Arc::new(StdMutex::new(None));
             let v_poison_trigger = Arc::new(StdMutex::new(None));
 
             let ca = CountingStream {
                 inner: a,
                 bytes_written: p_tx.clone(),
                 bytes_read: p_rx,
-                poison_trigger: p_poison_trigger.clone(),
+                poison_trigger: Default::default(),
             };
             let cb = CountingStream {
                 inner: b,
@@ -4656,7 +4670,6 @@ mod tests {
                 v_session,
                 p_tx,
                 v_tx,
-                p_poison_trigger,
                 v_poison_trigger,
                 close_p: cp,
                 waker_p: wp,
@@ -7947,170 +7960,51 @@ mod tests {
             b"Content-Length: 2\r\n\r\n",
         );
 
-        // 1. `Qs1ServerState::prove_plaintext_record`: poison server pool during client's final
-        //    `quad_challenge` send (after `execute_all` has completed). Inner proof completes and
-        //    client returns `Ok`, while server MUST recheck poison before disarming and fail!
-        {
-            let (wire, mut ctx_p, mut ctx_v, mut qs1_p, mut qs1_v) = setup_pair().await?;
-            let (p0, _) = wire.snapshot();
-            let (r_p0, r_v0) = tokio::join!(
-                qs1_p.verify_plaintext_record(&mut ctx_p, 0, body_inner, [0xA0u8; 32]),
-                qs1_v.prove_plaintext_record(&mut ctx_v, 0, body_inner, [0xA0u8; 32]),
-            );
-            r_p0?;
-            r_v0?;
-            let (p1, _) = wire.snapshot();
-            let p_delta = p1 - p0;
+        // Multiplexing can change the wire byte count between otherwise identical records.
+        // Inject the failure after the real exchange, immediately before the final pool check.
+        for record0 in [false, true] {
+            for poison_client in [false, true] {
+                let (wire, mut ctx_p, mut ctx_v, mut client, mut server) = setup_pair().await?;
+                let target = if poison_client {
+                    client.poisoned.clone()
+                } else {
+                    server.poisoned.clone()
+                };
+                target.poison_at_record_end.store(true, Ordering::Relaxed);
 
-            *wire.p_poison_trigger.lock().unwrap() =
-                Some((p1 + p_delta - 24, qs1_v.poisoned.clone()));
-            let (r_p1, r_v1) = tokio::join!(
-                qs1_p.verify_plaintext_record(&mut ctx_p, 1, body_inner, [0xA1u8; 32]),
-                qs1_v.prove_plaintext_record(&mut ctx_v, 1, body_inner, [0xA1u8; 32]),
-            );
-            assert!(
-                wire.p_poison_trigger.lock().unwrap().is_none(),
-                "poison trigger must fire during final plaintext exchange"
-            );
-            r_p1.expect("unpoisoned client verify_plaintext_record proves inner exchange succeeded");
-            let err_v = r_v1.expect_err(
-                "prove_plaintext_record MUST recheck poison flag before disarming guard",
-            );
-            assert!(err_v.to_string().contains("poisoned"), "got: {err_v}");
-            assert!(qs1_v.is_poisoned());
-            wire.close().await;
-        }
+                let sid = [0x71; 32];
+                let (client_result, server_result) = if record0 {
+                    let (c, s) = tokio::join!(
+                        client.verify_record0_with_nullifier(
+                            &mut ctx_p,
+                            0,
+                            &layout,
+                            &secret_bytes,
+                            sid,
+                            None,
+                        ),
+                        server.prove_record0_with_nullifier(&mut ctx_v, 0, &layout, sid, None),
+                    );
+                    (c.map(drop), s.map(drop))
+                } else {
+                    let (c, s) = tokio::join!(
+                        client.verify_plaintext_record(&mut ctx_p, 0, body_inner, sid),
+                        server.prove_plaintext_record(&mut ctx_v, 0, body_inner, sid),
+                    );
+                    (c.map(drop), s.map(drop))
+                };
+                wire.close().await;
 
-        // 2. `Qs1ClientState::verify_plaintext_record`: poison client pool during server's final
-        //    `TpubOpenMsg` send (after `execute_all`). Server returns `Ok`; client MUST fail!
-        {
-            let (wire, mut ctx_p, mut ctx_v, mut qs1_p, mut qs1_v) = setup_pair().await?;
-            let (_, v0) = wire.snapshot();
-            let (r_p0, r_v0) = tokio::join!(
-                qs1_p.verify_plaintext_record(&mut ctx_p, 0, body_inner, [0xB0u8; 32]),
-                qs1_v.prove_plaintext_record(&mut ctx_v, 0, body_inner, [0xB0u8; 32]),
-            );
-            r_p0?;
-            r_v0?;
-            let (_, v1) = wire.snapshot();
-            let v_delta = v1 - v0;
-
-            *wire.v_poison_trigger.lock().unwrap() =
-                Some((v1 + v_delta - 24, qs1_p.poisoned.clone()));
-            let (r_p1, r_v1) = tokio::join!(
-                qs1_p.verify_plaintext_record(&mut ctx_p, 1, body_inner, [0xB1u8; 32]),
-                qs1_v.prove_plaintext_record(&mut ctx_v, 1, body_inner, [0xB1u8; 32]),
-            );
-            assert!(
-                wire.v_poison_trigger.lock().unwrap().is_none(),
-                "poison trigger must fire during final TpubOpenMsg send"
-            );
-            r_v1.expect("unpoisoned server prove_plaintext_record proves inner exchange succeeded");
-            let err_p = r_p1.expect_err(
-                "verify_plaintext_record MUST recheck poison flag before disarming guard",
-            );
-            assert!(err_p.to_string().contains("poisoned"), "got: {err_p}");
-            assert!(qs1_p.is_poisoned());
-            wire.close().await;
-        }
-
-        // 3. `Qs1ServerState::prove_record0_with_nullifier`: poison server pool during client's
-        //    final `MascotOleP1Msg` send (after all QS-1, QS-2, and MASCOT OLE RCOT draws).
-        //    Client returns `Ok`; server MUST recheck poison before disarming and fail!
-        {
-            let (wire, mut ctx_p, mut ctx_v, mut qs1_p, mut qs1_v) = setup_pair().await?;
-            let (p0, _) = wire.snapshot();
-            let (r_p0, r_v0) = tokio::join!(
-                qs1_p.verify_record0_with_nullifier(
-                    &mut ctx_p,
-                    0,
-                    &layout,
-                    &secret_bytes,
-                    [0xC0u8; 32],
-                    None,
-                ),
-                qs1_v.prove_record0_with_nullifier(&mut ctx_v, 0, &layout, [0xC0u8; 32], None),
-            );
-            r_p0?;
-            r_v0?;
-            let (p1, _) = wire.snapshot();
-            let p_delta = p1 - p0;
-
-            *wire.p_poison_trigger.lock().unwrap() =
-                Some((p1 + p_delta - 24, qs1_v.poisoned.clone()));
-            let (r_p1, r_v1) = tokio::join!(
-                qs1_p.verify_record0_with_nullifier(
-                    &mut ctx_p,
-                    1,
-                    &layout,
-                    &secret_bytes,
-                    [0xC1u8; 32],
-                    None,
-                ),
-                qs1_v.prove_record0_with_nullifier(&mut ctx_v, 1, &layout, [0xC1u8; 32], None),
-            );
-            assert!(
-                wire.p_poison_trigger.lock().unwrap().is_none(),
-                "poison trigger must fire during final MascotOleP1Msg send"
-            );
-            r_p1.expect(
-                "unpoisoned client verify_record0_with_nullifier proves inner exchange succeeded",
-            );
-            let err_v = r_v1.expect_err(
-                "prove_record0_with_nullifier MUST recheck poison flag before disarming guard",
-            );
-            assert!(err_v.to_string().contains("poisoned"), "got: {err_v}");
-            assert!(qs1_v.is_poisoned());
-            wire.close().await;
-        }
-
-        // 4. `Qs1ClientState::verify_record0_with_nullifier`: poison client pool during server's
-        //    final `MascotOleV2Msg` send (after all RCOT draws). Server returns `Ok`; client MUST fail!
-        {
-            let (wire, mut ctx_p, mut ctx_v, mut qs1_p, mut qs1_v) = setup_pair().await?;
-            let (_, v0) = wire.snapshot();
-            let (r_p0, r_v0) = tokio::join!(
-                qs1_p.verify_record0_with_nullifier(
-                    &mut ctx_p,
-                    0,
-                    &layout,
-                    &secret_bytes,
-                    [0xD0u8; 32],
-                    None,
-                ),
-                qs1_v.prove_record0_with_nullifier(&mut ctx_v, 0, &layout, [0xD0u8; 32], None),
-            );
-            r_p0?;
-            r_v0?;
-            let (_, v1) = wire.snapshot();
-            let v_delta = v1 - v0;
-
-            *wire.v_poison_trigger.lock().unwrap() =
-                Some((v1 + v_delta - 24, qs1_p.poisoned.clone()));
-            let (r_p1, r_v1) = tokio::join!(
-                qs1_p.verify_record0_with_nullifier(
-                    &mut ctx_p,
-                    1,
-                    &layout,
-                    &secret_bytes,
-                    [0xD1u8; 32],
-                    None,
-                ),
-                qs1_v.prove_record0_with_nullifier(&mut ctx_v, 1, &layout, [0xD1u8; 32], None),
-            );
-            assert!(
-                wire.v_poison_trigger.lock().unwrap().is_none(),
-                "poison trigger must fire during final MascotOleV2Msg send"
-            );
-            r_v1.expect(
-                "unpoisoned server prove_record0_with_nullifier proves inner exchange succeeded",
-            );
-            let err_p = r_p1.expect_err(
-                "verify_record0_with_nullifier MUST recheck poison flag before disarming guard",
-            );
-            assert!(err_p.to_string().contains("poisoned"), "got: {err_p}");
-            assert!(qs1_p.is_poisoned());
-            wire.close().await;
+                let (blocked, peer, expected) = if poison_client {
+                    (client_result, server_result, Qs1ClientState::POISONED)
+                } else {
+                    (server_result, client_result, Qs1ServerState::POISONED)
+                };
+                peer?;
+                assert!(!target.poison_at_record_end.load(Ordering::Relaxed));
+                assert_eq!(blocked.unwrap_err().to_string(), expected);
+                assert!(target.is_poisoned());
+            }
         }
 
         Ok(())

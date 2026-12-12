@@ -8,6 +8,10 @@
 //! above reasoning effort.
 
 use crate::http::hex_nibble;
+pub use crate::response_stream::{
+    MAX_JSON_SEQ_RECORDS, MAX_SSE_EVENT_BYTES, MAX_SSE_EVENT_DATA_LINES, ResponseBodyFraming,
+};
+use crate::response_stream::{SseFrames, SseLines, StreamFrame, trim_json_whitespace};
 use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
@@ -25,17 +29,6 @@ use sha2::{Digest as _, Sha384};
 /// Maximum number of JSON values/nodes permitted in a single parsed JSON document to guard
 /// against unbounded flat-array / flat-object memory exhaustion DoS.
 pub const MAX_JSON_NODES: usize = 250_000;
-
-/// Maximum number of `data:` lines buffered within a single SSE event block before failing closed.
-pub const MAX_SSE_EVENT_DATA_LINES: usize = 4_096;
-
-/// Maximum cumulative payload bytes buffered across `data:` lines within a single SSE event block
-/// before failing closed (guards against memory exhaustion prior to joining/parsing).
-pub const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
-
-/// Maximum number of RFC 7464 `application/json-seq` records inspected in a single response body
-/// before failing closed (matching `http.rs` `MAX_SUMMARY_EVENTS`).
-pub const MAX_JSON_SEQ_RECORDS: usize = 16_384;
 
 /// Maximum number of finalized `response.output_text.done` part digests retained per response
 /// for terminal snapshot consistency verification (`[R14-Pol-M3]`).
@@ -180,26 +173,19 @@ const RESPONSE_EFFORT_ROOTS: &[&str] = &[
     "request",
 ];
 
-/// JSON pointers where upstream responses may explicitly null/disable reasoning or thinking
-/// (including all mixed camelCase/snake_case Google containers at root, `/response`, and `/request`,
-/// `[R12-Pol-M6]`).
+/// Non-Google fields that explicitly disable thinking. Google containers are checked alongside these.
 const RESPONSE_DISABLED_OBJECT_POINTERS: &[&str] = &[
     "/response/reasoning",
     "/reasoning",
     "/message/thinking",
     "/thinking",
-    "/thinkingConfig",
-    "/thinking_config",
-    "/generationConfig/thinkingConfig",
-    "/generation_config/thinking_config",
-    "/generationConfig/thinking_config",
-    "/generation_config/thinkingConfig",
-    "/response/thinkingConfig",
-    "/response/thinking_config",
-    "/response/generationConfig/thinkingConfig",
-    "/response/generation_config/thinking_config",
-    "/response/generationConfig/thinking_config",
-    "/response/generation_config/thinkingConfig",
+];
+
+const GOOGLE_LEVEL_KEYS: [&str; 2] = ["thinkingLevel", "thinking_level"];
+const GOOGLE_BUDGET_KEYS: [&str; 2] = ["thinkingBudget", "thinking_budget"];
+
+/// Fields echoed under request are inspected but never authoritative.
+const GOOGLE_REQUEST_THINKING_CONFIG_POINTERS: &[&str] = &[
     "/request/thinkingConfig",
     "/request/thinking_config",
     "/request/generationConfig/thinkingConfig",
@@ -208,162 +194,35 @@ const RESPONSE_DISABLED_OBJECT_POINTERS: &[&str] = &[
     "/request/generation_config/thinkingConfig",
 ];
 
+fn google_response_configs() -> impl Iterator<Item = &'static str> {
+    GOOGLE_TOP_LEVEL_THINKING_CONFIG_POINTERS
+        .iter()
+        .chain(GOOGLE_NESTED_RESPONSE_THINKING_CONFIG_POINTERS)
+        .chain(GOOGLE_REQUEST_THINKING_CONFIG_POINTERS)
+        .copied()
+}
+
+/// Resolve each container once per field family. Build a diagnostic path only
+/// for keys that actually occur, preserving container and alias order.
+fn google_response_fields<'a>(
+    response: &'a Value,
+    keys: [&'static str; 2],
+) -> impl Iterator<Item = (&'static str, String, &'a Value)> {
+    google_response_configs().flat_map(move |path| {
+        let config = policy_field(response, path);
+        keys.into_iter().filter_map(move |key| {
+            let value = config?.get(key)?;
+            Some((path, format!("{path}/{key}"), value))
+        })
+    })
+}
+
 /// JSON pointers where upstream responses may echo Anthropic `thinking.type`.
 const RESPONSE_THINKING_TYPE_POINTERS: &[&str] = &["/message/thinking/type", "/thinking/type"];
 
 /// JSON pointers where upstream responses may echo Anthropic `thinking.budget_tokens`.
 const RESPONSE_THINKING_BUDGET_POINTERS: &[&str] =
     &["/message/thinking/budget_tokens", "/thinking/budget_tokens"];
-
-/// Root Google `thinkingLevel` / `thinking_level` pointers across all mixed container spellings.
-const GOOGLE_TOP_LEVEL_THINKING_LEVEL_POINTERS: &[&str] = &[
-    "/thinkingConfig/thinkingLevel",
-    "/thinkingConfig/thinking_level",
-    "/thinking_config/thinkingLevel",
-    "/thinking_config/thinking_level",
-    "/generationConfig/thinkingConfig/thinkingLevel",
-    "/generationConfig/thinkingConfig/thinking_level",
-    "/generation_config/thinking_config/thinkingLevel",
-    "/generation_config/thinking_config/thinking_level",
-    "/generationConfig/thinking_config/thinkingLevel",
-    "/generationConfig/thinking_config/thinking_level",
-    "/generation_config/thinkingConfig/thinkingLevel",
-    "/generation_config/thinkingConfig/thinking_level",
-];
-
-/// Wrapped `/response` Google `thinkingLevel` / `thinking_level` pointers across all mixed
-/// container spellings.
-const GOOGLE_NESTED_RESPONSE_THINKING_LEVEL_POINTERS: &[&str] = &[
-    "/response/thinkingConfig/thinkingLevel",
-    "/response/thinkingConfig/thinking_level",
-    "/response/thinking_config/thinkingLevel",
-    "/response/thinking_config/thinking_level",
-    "/response/generationConfig/thinkingConfig/thinkingLevel",
-    "/response/generationConfig/thinkingConfig/thinking_level",
-    "/response/generation_config/thinking_config/thinkingLevel",
-    "/response/generation_config/thinking_config/thinking_level",
-    "/response/generationConfig/thinking_config/thinkingLevel",
-    "/response/generationConfig/thinking_config/thinking_level",
-    "/response/generation_config/thinkingConfig/thinkingLevel",
-    "/response/generation_config/thinkingConfig/thinking_level",
-];
-
-/// JSON pointers where upstream Google / Cloud Code responses may echo `thinkingLevel` /
-/// `thinking_level` (all mixed camelCase/snake_case container & field combinations at root,
-/// `/response`, and `/request`, `[R12-Pol-M6]`).
-const RESPONSE_GOOGLE_THINKING_LEVEL_POINTERS: &[&str] = &[
-    "/thinkingConfig/thinkingLevel",
-    "/thinkingConfig/thinking_level",
-    "/thinking_config/thinkingLevel",
-    "/thinking_config/thinking_level",
-    "/generationConfig/thinkingConfig/thinkingLevel",
-    "/generationConfig/thinkingConfig/thinking_level",
-    "/generation_config/thinking_config/thinkingLevel",
-    "/generation_config/thinking_config/thinking_level",
-    "/generationConfig/thinking_config/thinkingLevel",
-    "/generationConfig/thinking_config/thinking_level",
-    "/generation_config/thinkingConfig/thinkingLevel",
-    "/generation_config/thinkingConfig/thinking_level",
-    "/response/thinkingConfig/thinkingLevel",
-    "/response/thinkingConfig/thinking_level",
-    "/response/thinking_config/thinkingLevel",
-    "/response/thinking_config/thinking_level",
-    "/response/generationConfig/thinkingConfig/thinkingLevel",
-    "/response/generationConfig/thinkingConfig/thinking_level",
-    "/response/generation_config/thinking_config/thinkingLevel",
-    "/response/generation_config/thinking_config/thinking_level",
-    "/response/generationConfig/thinking_config/thinkingLevel",
-    "/response/generationConfig/thinking_config/thinking_level",
-    "/response/generation_config/thinkingConfig/thinkingLevel",
-    "/response/generation_config/thinkingConfig/thinking_level",
-    "/request/thinkingConfig/thinkingLevel",
-    "/request/thinkingConfig/thinking_level",
-    "/request/thinking_config/thinkingLevel",
-    "/request/thinking_config/thinking_level",
-    "/request/generationConfig/thinkingConfig/thinkingLevel",
-    "/request/generationConfig/thinkingConfig/thinking_level",
-    "/request/generation_config/thinking_config/thinkingLevel",
-    "/request/generation_config/thinking_config/thinking_level",
-    "/request/generationConfig/thinking_config/thinkingLevel",
-    "/request/generationConfig/thinking_config/thinking_level",
-    "/request/generation_config/thinkingConfig/thinkingLevel",
-    "/request/generation_config/thinkingConfig/thinking_level",
-];
-
-/// Root Google `thinkingBudget` / `thinking_budget` pointers across all mixed container spellings.
-const GOOGLE_TOP_LEVEL_THINKING_BUDGET_POINTERS: &[&str] = &[
-    "/thinkingConfig/thinkingBudget",
-    "/thinkingConfig/thinking_budget",
-    "/thinking_config/thinkingBudget",
-    "/thinking_config/thinking_budget",
-    "/generationConfig/thinkingConfig/thinkingBudget",
-    "/generationConfig/thinkingConfig/thinking_budget",
-    "/generation_config/thinking_config/thinkingBudget",
-    "/generation_config/thinking_config/thinking_budget",
-    "/generationConfig/thinking_config/thinkingBudget",
-    "/generationConfig/thinking_config/thinking_budget",
-    "/generation_config/thinkingConfig/thinkingBudget",
-    "/generation_config/thinkingConfig/thinking_budget",
-];
-
-/// Wrapped `/response` Google `thinkingBudget` / `thinking_budget` pointers across all mixed
-/// container spellings.
-const GOOGLE_NESTED_RESPONSE_THINKING_BUDGET_POINTERS: &[&str] = &[
-    "/response/thinkingConfig/thinkingBudget",
-    "/response/thinkingConfig/thinking_budget",
-    "/response/thinking_config/thinkingBudget",
-    "/response/thinking_config/thinking_budget",
-    "/response/generationConfig/thinkingConfig/thinkingBudget",
-    "/response/generationConfig/thinkingConfig/thinking_budget",
-    "/response/generation_config/thinking_config/thinkingBudget",
-    "/response/generation_config/thinking_config/thinking_budget",
-    "/response/generationConfig/thinking_config/thinkingBudget",
-    "/response/generationConfig/thinking_config/thinking_budget",
-    "/response/generation_config/thinkingConfig/thinkingBudget",
-    "/response/generation_config/thinkingConfig/thinking_budget",
-];
-
-/// JSON pointers where upstream Google / Cloud Code responses may echo `thinkingBudget` /
-/// `thinking_budget` (all mixed camelCase/snake_case container & field combinations at root,
-/// `/response`, and `/request`, `[R12-Pol-M6]`).
-const RESPONSE_GOOGLE_THINKING_BUDGET_POINTERS: &[&str] = &[
-    "/thinkingConfig/thinkingBudget",
-    "/thinkingConfig/thinking_budget",
-    "/thinking_config/thinkingBudget",
-    "/thinking_config/thinking_budget",
-    "/generationConfig/thinkingConfig/thinkingBudget",
-    "/generationConfig/thinkingConfig/thinking_budget",
-    "/generation_config/thinking_config/thinkingBudget",
-    "/generation_config/thinking_config/thinking_budget",
-    "/generationConfig/thinking_config/thinkingBudget",
-    "/generationConfig/thinking_config/thinking_budget",
-    "/generation_config/thinkingConfig/thinkingBudget",
-    "/generation_config/thinkingConfig/thinking_budget",
-    "/response/thinkingConfig/thinkingBudget",
-    "/response/thinkingConfig/thinking_budget",
-    "/response/thinking_config/thinkingBudget",
-    "/response/thinking_config/thinking_budget",
-    "/response/generationConfig/thinkingConfig/thinkingBudget",
-    "/response/generationConfig/thinkingConfig/thinking_budget",
-    "/response/generation_config/thinking_config/thinkingBudget",
-    "/response/generation_config/thinking_config/thinking_budget",
-    "/response/generationConfig/thinking_config/thinkingBudget",
-    "/response/generationConfig/thinking_config/thinking_budget",
-    "/response/generation_config/thinkingConfig/thinkingBudget",
-    "/response/generation_config/thinkingConfig/thinking_budget",
-    "/request/thinkingConfig/thinkingBudget",
-    "/request/thinkingConfig/thinking_budget",
-    "/request/thinking_config/thinkingBudget",
-    "/request/thinking_config/thinking_budget",
-    "/request/generationConfig/thinkingConfig/thinkingBudget",
-    "/request/generationConfig/thinkingConfig/thinking_budget",
-    "/request/generation_config/thinking_config/thinkingBudget",
-    "/request/generation_config/thinking_config/thinking_budget",
-    "/request/generationConfig/thinking_config/thinkingBudget",
-    "/request/generationConfig/thinking_config/thinking_budget",
-    "/request/generation_config/thinkingConfig/thinkingBudget",
-    "/request/generation_config/thinkingConfig/thinking_budget",
-];
 
 struct StrictJsonValueSeed<'a> {
     nodes: &'a mut usize,
@@ -610,16 +469,6 @@ pub struct ModelPolicy {
     pub min_reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub allow_output_forcing: bool,
-}
-
-/// Explicit wire framing of an upstream HTTP/WebSocket response body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResponseBodyFraming {
-    Auto,
-    Json,
-    Sse,
-    Ndjson,
-    JsonSeq,
 }
 
 /// Resolved event metadata yielded alongside each parsed JSON object by
@@ -1307,7 +1156,7 @@ pub fn canonicalize_model_id(raw: &str) -> (String, Option<ReasoningEffort>) {
     (s.to_string(), tier_effort)
 }
 
-fn strip_context_bracket_suffix(s: &str) -> &str {
+pub(crate) fn strip_context_bracket_suffix(s: &str) -> &str {
     if !s.ends_with(']') {
         return s;
     }
@@ -1321,7 +1170,7 @@ fn strip_context_bracket_suffix(s: &str) -> &str {
     let bytes = inner.as_bytes();
     if bytes.len() >= 2
         && bytes[..bytes.len() - 1].iter().all(|b| b.is_ascii_digit())
-        && matches!(bytes[bytes.len() - 1], b'k' | b'm')
+        && matches!(bytes[bytes.len() - 1], b'k' | b'K' | b'm' | b'M')
     {
         &s[..open]
     } else {
@@ -2261,199 +2110,73 @@ fn is_anthropic_manual_budget_model(canonical_model: Option<&str>) -> bool {
     )
 }
 
+/// Native and OpenAI-compatible requests share the thinking and output_config fields.
+/// The compatibility endpoint only accepts standalone manual budgets on supported models.
 fn extract_anthropic_effort(
     val: &Value,
     canonical_model: Option<&str>,
+    scope: RequestProviderScope,
     effort_signals: &mut Vec<(String, ReasoningEffort)>,
 ) -> Result<()> {
     check_anthropic_per_message_effort_overrides(val)?;
 
-    let mut thinking_active = false;
-    let mut thinking_is_manual_enabled = false;
-    let mut thinking_budget_tier: Option<ReasoningEffort> = None;
-
-    if let Some(thinking) = val.get("thinking") {
-        match thinking {
-            Value::Null | Value::Bool(false) => {
-                effort_signals.push(("thinking".to_string(), ReasoningEffort::None));
-            }
-            Value::Object(map) => {
-                let Some(type_val) = map.get("type") else {
-                    bail!("thinking object missing required \"type\" field");
-                };
-                let Some(type_str) = type_val.as_str() else {
-                    bail!("invalid non-string thinking.type: {type_val}");
-                };
-                match type_str.trim().to_ascii_lowercase().as_str() {
-                    "disabled" => {
-                        effort_signals.push((
-                            "thinking.type=disabled".to_string(),
-                            ReasoningEffort::None,
-                        ));
-                    }
-                    "enabled" => {
-                        if !map.contains_key("budget_tokens") {
-                            bail!("thinking.type=enabled missing required budget_tokens");
-                        }
-                        thinking_active = true;
-                        thinking_is_manual_enabled = true;
-                    }
-                    "adaptive" => {
-                        // Do NOT fabricate an effort level from `adaptive` alone (or from a manual
-                        // `budget_tokens` attached to adaptive thinking); callers must supply an
-                        // explicit supported `output_config.effort`.
-                        thinking_active = true;
-                    }
-                    other => bail!("unknown thinking.type {:?}", other),
-                }
-
-                // Always parse `thinking.budget_tokens` when present so invalid types fail closed;
-                // credit it as positive effort proof ONLY when `thinking.type == "enabled"` (while
-                // still applying it as a downgrade check alongside `output_config.effort` or when
-                // budget <= 0 / null).
-                if let Some(budget_val) = map.get("budget_tokens") {
-                    let tier = parse_budget_value(budget_val, "thinking.budget_tokens")?;
-                    thinking_budget_tier = Some(tier);
-                }
-            }
-            other => bail!("invalid thinking field: {other}"),
+    let compat = scope == RequestProviderScope::AnthropicOpenAiCompat;
+    let thinking = val.get("thinking");
+    let mut standalone_budget = false;
+    let mut budget = None;
+    match thinking {
+        None => {}
+        Some(Value::Null | Value::Bool(false)) => {
+            effort_signals.push(("thinking".to_string(), ReasoningEffort::None));
         }
+        Some(Value::Object(map)) => {
+            let Some(type_val) = map.get("type") else {
+                bail!("thinking object missing required \"type\" field");
+            };
+            let Some(type_str) = type_val.as_str() else {
+                bail!("invalid non-string thinking.type: {type_val}");
+            };
+            match type_str.trim().to_ascii_lowercase().as_str() {
+                "disabled" => effort_signals
+                    .push(("thinking.type=disabled".to_string(), ReasoningEffort::None)),
+                "enabled" => {
+                    if !map.contains_key("budget_tokens") {
+                        bail!("thinking.type=enabled missing required budget_tokens");
+                    }
+                    standalone_budget =
+                        !compat || is_anthropic_manual_budget_model(canonical_model);
+                }
+                "adaptive" => {}
+                other => bail!("unknown thinking.type {:?}", other),
+            }
+            // Validate every budget, even when it can only lower the effective effort.
+            if let Some(value) = map.get("budget_tokens") {
+                budget = Some(parse_budget_value(value, "thinking.budget_tokens")?);
+            }
+        }
+        Some(other) => bail!("invalid thinking field: {other}"),
     }
 
-    let mut has_output_config_effort = false;
-    if let Some(output_config) = val.get("output_config") {
-        match output_config {
-            Value::Null => {}
-            Value::Object(oc_map) => {
-                if let Some(oc_eff) = oc_map.get("effort") {
-                    let eff =
-                        parse_anthropic_output_config_effort(oc_eff, "output_config.effort")?;
-                    effort_signals.push(("output_config.effort".to_string(), eff));
-                    has_output_config_effort = true;
-                    if !thinking_active
-                        && val.get("thinking").is_none()
-                        && !is_anthropic_default_on_adaptive_model(canonical_model)
-                    {
-                        // For models whose thinking defaults to off, `output_config.effort` alone
-                        // (without an active `thinking` object) MUST NOT satisfy
-                        // `min_reasoning_effort >= Minimal`. Default-on adaptive models
-                        // (`claude-opus-5`, `claude-sonnet-5`, `claude-opus-5-5`,
-                        // `claude-fable-5-2`, `claude-sonnet-5-5`, `claude-haiku-5-5`) enable
-                        // adaptive thinking when `thinking` is omitted (while explicit
-                        // `disabled`/`null`/`false` still pushes `ReasoningEffort::None` above).
-                        effort_signals
-                            .push(("thinking.absent".to_string(), ReasoningEffort::None));
-                    }
-                }
-            }
-            other => bail!("invalid output_config field: {other}"),
+    let effort = match val.get("output_config") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(config)) => config.get("effort"),
+        Some(other) => bail!("invalid output_config field: {other}"),
+    };
+    if let Some(value) = effort {
+        let tier = parse_anthropic_output_config_effort(value, "output_config.effort")?;
+        effort_signals.push(("output_config.effort".to_string(), tier));
+        if thinking.is_none() && !is_anthropic_default_on_adaptive_model(canonical_model) {
+            effort_signals.push(("thinking.absent".to_string(), ReasoningEffort::None));
         }
     }
-
-    if let Some(tier) = thinking_budget_tier
-        && (thinking_is_manual_enabled
-            || has_output_config_effort
-            || tier == ReasoningEffort::None)
+    if let Some(tier) = budget
+        && (standalone_budget || effort.is_some() || tier == ReasoningEffort::None)
     {
         effort_signals.push(("thinking.budget_tokens".to_string(), tier));
     }
 
-    Ok(())
-}
-
-/// Effort extraction for Anthropic's OpenAI Chat Completions compatibility endpoint
-/// (`api.anthropic.com/v1/chat/completions` / `/chat/completions`).
-///
-/// - Does NOT credit `reasoning_effort` as positive effort proof (Anthropic documents that this
-///   endpoint ignores `reasoning_effort`), while still validating its type and treating it as a
-///   downgrade check when valid positive effort is present.
-/// - Accepts supported `output_config.effort` levels (`low`..=`max`, model-aware regarding omitted
-///   `thinking`) as positive proof.
-/// - Credits `thinking.budget_tokens` standalone ONLY when `thinking.type == "enabled"` AND the
-///   model is allowlisted in [`is_anthropic_manual_budget_model`], while still inspecting
-///   `thinking` (and `reasoning`) for `disabled` / `null` / `false` / low-budget downgrades and
-///   rejecting per-message effort overrides.
-fn extract_anthropic_openai_compat_effort(
-    val: &Value,
-    canonical_model: Option<&str>,
-    effort_signals: &mut Vec<(String, ReasoningEffort)>,
-) -> Result<()> {
-    check_anthropic_per_message_effort_overrides(val)?;
-
-    let mut thinking_active = false;
-    let mut thinking_is_manual_enabled = false;
-    let mut thinking_budget_tier: Option<ReasoningEffort> = None;
-
-    if let Some(thinking) = val.get("thinking") {
-        match thinking {
-            Value::Null | Value::Bool(false) => {
-                effort_signals.push(("thinking".to_string(), ReasoningEffort::None));
-            }
-            Value::Object(map) => {
-                let Some(type_val) = map.get("type") else {
-                    bail!("thinking object missing required \"type\" field");
-                };
-                let Some(type_str) = type_val.as_str() else {
-                    bail!("invalid non-string thinking.type: {type_val}");
-                };
-                match type_str.trim().to_ascii_lowercase().as_str() {
-                    "disabled" => {
-                        effort_signals.push((
-                            "thinking.type=disabled".to_string(),
-                            ReasoningEffort::None,
-                        ));
-                    }
-                    "enabled" => {
-                        if !map.contains_key("budget_tokens") {
-                            bail!("thinking.type=enabled missing required budget_tokens");
-                        }
-                        thinking_active = true;
-                        thinking_is_manual_enabled = true;
-                    }
-                    "adaptive" => {
-                        thinking_active = true;
-                    }
-                    other => bail!("unknown thinking.type {:?}", other),
-                }
-
-                if let Some(budget_val) = map.get("budget_tokens") {
-                    let tier = parse_budget_value(budget_val, "thinking.budget_tokens")?;
-                    thinking_budget_tier = Some(tier);
-                }
-            }
-            other => bail!("invalid thinking field: {other}"),
-        }
-    }
-
-    let mut has_output_config_effort = false;
-    if let Some(output_config) = val.get("output_config") {
-        match output_config {
-            Value::Null => {}
-            Value::Object(oc_map) => {
-                if let Some(oc_eff) = oc_map.get("effort") {
-                    let eff =
-                        parse_anthropic_output_config_effort(oc_eff, "output_config.effort")?;
-                    effort_signals.push(("output_config.effort".to_string(), eff));
-                    has_output_config_effort = true;
-                    if !thinking_active
-                        && val.get("thinking").is_none()
-                        && !is_anthropic_default_on_adaptive_model(canonical_model)
-                    {
-                        effort_signals
-                            .push(("thinking.absent".to_string(), ReasoningEffort::None));
-                    }
-                }
-            }
-            other => bail!("invalid output_config field: {other}"),
-        }
-    }
-
-    if let Some(tier) = thinking_budget_tier
-        && ((thinking_is_manual_enabled && is_anthropic_manual_budget_model(canonical_model))
-            || has_output_config_effort
-            || tier == ReasoningEffort::None)
-    {
-        effort_signals.push(("thinking.budget_tokens".to_string(), tier));
+    if !compat {
+        return Ok(());
     }
 
     // `reasoning_effort` is ignored by Anthropic's OpenAI-compat endpoint and MUST NEVER serve
@@ -2493,7 +2216,7 @@ fn extract_google_thinking_config(
             Value::Object(map) => {
                 let mut had_level_or_budget = false;
 
-                for key in ["thinkingLevel", "thinking_level"] {
+                for key in GOOGLE_LEVEL_KEYS {
                     if let Some(lvl_val) = map.get(key) {
                         let eff = parse_google_thinking_level(
                             lvl_val,
@@ -2505,7 +2228,7 @@ fn extract_google_thinking_config(
                     }
                 }
 
-                for key in ["thinkingBudget", "thinking_budget"] {
+                for key in GOOGLE_BUDGET_KEYS {
                     if let Some(budget_val) = map.get(key) {
                         let tier =
                             parse_budget_value(budget_val, "thinkingConfig.thinkingBudget")?;
@@ -3210,13 +2933,11 @@ pub(crate) fn extract_request_model_and_effort_from_value(
     // of scope or model prefix.
     if !is_legacy_completion_path {
         match scope {
-            RequestProviderScope::Anthropic => {
-                extract_anthropic_effort(val, canonical_model.as_deref(), &mut effort_signals)?;
-            }
-            RequestProviderScope::AnthropicOpenAiCompat => {
-                extract_anthropic_openai_compat_effort(
+            RequestProviderScope::Anthropic | RequestProviderScope::AnthropicOpenAiCompat => {
+                extract_anthropic_effort(
                     val,
                     canonical_model.as_deref(),
+                    scope,
                     &mut effort_signals,
                 )?;
             }
@@ -3266,6 +2987,7 @@ pub(crate) fn extract_request_model_and_effort_from_value(
                         extract_anthropic_effort(
                             val,
                             canonical_model.as_deref(),
+                            scope,
                             &mut effort_signals,
                         )?;
                         if let Some(req_obj) = val.get("request")
@@ -3274,6 +2996,7 @@ pub(crate) fn extract_request_model_and_effort_from_value(
                             extract_anthropic_effort(
                                 req_obj,
                                 canonical_model.as_deref(),
+                                scope,
                                 &mut effort_signals,
                             )?;
                         }
@@ -3305,7 +3028,12 @@ pub(crate) fn extract_request_model_and_effort_from_value(
             RequestProviderScope::Unknown => {
                 extract_openai_reasoning(val, &mut effort_signals)?;
                 extract_openai_reasoning_effort(val, &mut effort_signals)?;
-                extract_anthropic_effort(val, canonical_model.as_deref(), &mut effort_signals)?;
+                extract_anthropic_effort(
+                    val,
+                    canonical_model.as_deref(),
+                    scope,
+                    &mut effort_signals,
+                )?;
                 extract_google_thinking_config(
                     val,
                     GOOGLE_THINKING_CONFIG_POINTERS,
@@ -6370,61 +6098,6 @@ impl ResponseScanState {
     }
 }
 
-/// WHATWG EventSource-compliant line splitter handling `\r\n`, `\n`, and lone `\r`
-/// (consuming `\r\n` as a single line terminator).
-struct SseLines<'a> {
-    rest: &'a str,
-}
-
-impl<'a> SseLines<'a> {
-    fn new(s: &'a str) -> Self {
-        Self { rest: s }
-    }
-}
-
-impl<'a> Iterator for SseLines<'a> {
-    type Item = &'a str;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.rest.is_empty() {
-            return None;
-        }
-        let bytes = self.rest.as_bytes();
-        for (i, &b) in bytes.iter().enumerate() {
-            if b == b'\r' {
-                let line = &self.rest[..i];
-                if bytes.get(i + 1) == Some(&b'\n') {
-                    self.rest = &self.rest[i + 2..];
-                } else {
-                    self.rest = &self.rest[i + 1..];
-                }
-                return Some(line);
-            }
-            if b == b'\n' {
-                let line = &self.rest[..i];
-                self.rest = &self.rest[i + 1..];
-                return Some(line);
-            }
-        }
-        let line = self.rest;
-        self.rest = "";
-        Some(line)
-    }
-}
-
-/// Strict NDJSON line splitter (`[R9-Pol-M7]`): splits strictly on `\n` and strips a single
-/// optional preceding `\r` ONLY when paired with `\n` (`\r\n`), NEVER treating a bare `\r` as
-/// a record boundary per the NDJSON specification.
-fn ndjson_lines(s: &str) -> impl Iterator<Item = &str> {
-    s.split_inclusive('\n').map(|segment| {
-        if let Some(without_lf) = segment.strip_suffix('\n') {
-            without_lf.strip_suffix('\r').unwrap_or(without_lf)
-        } else {
-            segment
-        }
-    })
-}
-
 /// Shared WHATWG EventSource (SSE) framing detector recognizing standard SSE preambles:
 /// - Strips at most one optional leading UTF-8 BOM (`\u{feff}`).
 /// - Skips leading blank lines.
@@ -6449,16 +6122,16 @@ pub fn looks_like_sse_stream_text(text: &str) -> bool {
     false
 }
 
-struct ResolvedEventDiscriminator {
-    resolved_event_type: Option<String>,
-    contradictory_event_type: bool,
+pub(crate) struct ResolvedEventDiscriminator {
+    pub(crate) resolved_event_type: Option<String>,
+    pub(crate) contradictory_event_type: bool,
     error_reason: Option<String>,
 }
 
 /// Resolves ONE authoritative event discriminator per event from the literal WHATWG SSE `event:`
 /// name and JSON `"type"` field, rejecting contradictory explicit discriminators AND malformed
 /// explicit JSON `"type"` values (non-string, null, or blank) before untyped shape recognition.
-fn resolve_single_event_discriminator(
+pub(crate) fn resolve_single_event_discriminator(
     val: &Value,
     sse_event_name: Option<&str>,
 ) -> ResolvedEventDiscriminator {
@@ -6574,113 +6247,6 @@ pub(crate) fn emit_json_object_or_array_with_meta<F: FnMut(&PolicyEventMeta, &Va
     }
 }
 
-fn push_sse_data_line<'a>(
-    sse_data_lines: &mut Vec<&'a str>,
-    sse_event_bytes: &mut usize,
-    data_val: &'a str,
-) -> Result<()> {
-    if sse_data_lines.len() >= MAX_SSE_EVENT_DATA_LINES {
-        bail!(
-            "POLICY_REJECTED: SSE event exceeds maximum buffered data line limit ({MAX_SSE_EVENT_DATA_LINES})"
-        );
-    }
-    let sep = usize::from(!sse_data_lines.is_empty());
-    *sse_event_bytes = sse_event_bytes
-        .saturating_add(data_val.len())
-        .saturating_add(sep);
-    if *sse_event_bytes > MAX_SSE_EVENT_BYTES {
-        bail!(
-            "POLICY_REJECTED: SSE event exceeds maximum buffered byte limit ({MAX_SSE_EVENT_BYTES})"
-        );
-    }
-    sse_data_lines.push(data_val);
-    Ok(())
-}
-
-enum StreamFrame<'a> {
-    Sse {
-        name: Option<&'a str>,
-        data: Cow<'a, str>,
-        dispatched: bool,
-    },
-    Ndjson {
-        malformed_prefix: bool,
-    },
-}
-
-/// WHATWG dispatch uses only empty lines. Auto selection becomes sticky at
-/// the first SSE field, even a comment. EOF data is visible only to inspection.
-struct SseFrames<'a> {
-    lines: SseLines<'a>,
-    data: Vec<&'a str>,
-    saw_sse: bool,
-}
-
-impl<'a> SseFrames<'a> {
-    fn new(text: &'a str, framing: ResponseBodyFraming) -> Self {
-        Self {
-            lines: SseLines::new(text),
-            data: Vec::new(),
-            saw_sse: framing == ResponseBodyFraming::Sse,
-        }
-    }
-}
-
-impl<'a> Iterator for SseFrames<'a> {
-    type Item = Result<StreamFrame<'a>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.data.clear();
-        let mut bytes = 0;
-        let mut name = None;
-        let mut malformed_prefix = false;
-        let mut dispatched = false;
-        for line in self.lines.by_ref() {
-            if line.is_empty() {
-                if !self.data.is_empty() {
-                    dispatched = true;
-                    break;
-                }
-                name = None;
-                continue;
-            }
-            let (field, value) = line.split_once(':').unwrap_or((line, ""));
-            let value = value.strip_prefix(' ').unwrap_or(value);
-            match field {
-                "event" => name = (!value.is_empty()).then_some(value),
-                "data" => {
-                    self.saw_sse = true;
-                    if let Err(err) = push_sse_data_line(&mut self.data, &mut bytes, value) {
-                        return Some(Err(err));
-                    }
-                }
-                "" | "id" | "retry" => {}
-                _ => {
-                    if !self.saw_sse {
-                        let trimmed = trim_json_whitespace(line);
-                        if trimmed.starts_with(['{', '[']) {
-                            return Some(Ok(StreamFrame::Ndjson { malformed_prefix }));
-                        }
-                        malformed_prefix |= !trimmed.is_empty();
-                    }
-                    continue;
-                }
-            }
-            self.saw_sse = true;
-        }
-        let data = match self.data.as_slice() {
-            [] => return None,
-            [one] => Cow::Borrowed(*one),
-            lines => Cow::Owned(lines.join("\n")),
-        };
-        Some(Ok(StreamFrame::Sse {
-            name,
-            data,
-            dispatched,
-        }))
-    }
-}
-
 // SSE permits replacement characters. Keep a borrowed string for valid input
 // so an auto-detected NDJSON stream can still require strict UTF-8.
 fn stream_text<'a>(body: &'a [u8], strict: Option<&'a str>) -> Cow<'a, str> {
@@ -6731,7 +6297,7 @@ fn scan_policy_ndjson_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
     allow_empty_warmup_output: bool,
     f: &mut F,
 ) {
-    for raw_line in ndjson_lines(strict_text) {
+    for raw_line in strict_text.lines() {
         if raw_line.contains('\r') {
             continue;
         }
@@ -6952,14 +6518,6 @@ fn check_sse_refusal_json(val: &Value, sse_event_name: Option<&str>) -> Option<S
     None
 }
 
-fn is_json_whitespace(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\r' | '\n')
-}
-
-fn trim_json_whitespace(s: &str) -> &str {
-    s.trim_matches(is_json_whitespace)
-}
-
 fn extract_non_empty_json_str(v: Option<&Value>) -> Option<&str> {
     // [R13-Pol-M9 / R14-Pol-M5] Reject blank/whitespace-only strings while preserving verbatim
     // original wire ID bytes (no `.trim()`) so padded/whitespace-variant IDs never match trimmed
@@ -7147,103 +6705,75 @@ fn is_non_empty_text_item_or_array(v: &Value) -> bool {
     }
 }
 
-/// Returns `true` iff `part` is a structurally valid content part inside an OpenAI Responses
-/// `message` item (`[R11-Pol-H2 / R12-Pol-H3]`). Validates EVERY part eligible for extraction
-/// (allowing well-typed empty-string `output_text`/`text`/`refusal` parts alongside a non-empty
-/// sibling) while rejecting malformed, untyped non-text, input-type (`input_text`), non-string
-/// `type`, or explicit non-assistant-role parts.
-fn is_structurally_valid_openai_response_message_content_part(part: &Value) -> bool {
-    let Some(obj) = part.as_object() else {
-        return false;
-    };
-    if obj.is_empty() || has_explicit_non_assistant_role(obj) {
-        return false;
-    }
-    match obj.get("type") {
-        None | Some(Value::Null) => obj.get("text").is_some_and(Value::is_string),
-        Some(Value::String(ty)) => match ty.trim().to_ascii_lowercase().as_str() {
-            "output_text" | "text" => obj.get("text").is_some_and(Value::is_string),
-            "refusal" => obj.get("refusal").is_some_and(Value::is_string),
-            "output_audio" | "audio" => {
-                is_non_empty_trimmed_str_field(obj, "data")
-                    || is_non_empty_trimmed_str_field(obj, "transcript")
-                    || obj.get("audio").and_then(Value::as_object).is_some_and(|a| {
-                        is_non_empty_trimmed_str_field(a, "data")
-                            || is_non_empty_trimmed_str_field(a, "transcript")
-                            || is_non_empty_trimmed_str_field(a, "id")
-                    })
-            }
-            "output_image" | "image" | "image_url" => {
-                is_non_empty_trimmed_str_field(obj, "image_url")
-                    || is_non_empty_trimmed_str_field(obj, "url")
-                    || is_non_empty_trimmed_str_field(obj, "data")
-                    || is_non_empty_trimmed_str_field(obj, "file_id")
-                    || obj
-                        .get("image_url")
-                        .and_then(Value::as_object)
-                        .is_some_and(|im| is_non_empty_trimmed_str_field(im, "url"))
-            }
-            "output_file" | "file" => {
-                is_non_empty_trimmed_str_field(obj, "file_id")
-                    || is_non_empty_trimmed_str_field(obj, "file_data")
-                    || is_non_empty_trimmed_str_field(obj, "filename")
-                    || is_non_empty_trimmed_str_field(obj, "url")
-            }
-            _ => false,
-        },
-        Some(_) => false,
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MessageContent {
+    Invalid,
+    Empty,
+    Present,
 }
 
-/// Returns `true` iff `part` is a structurally valid, non-empty content part inside an OpenAI
-/// Responses `message` item (`[R11-Pol-H2 / R12-Pol-H3]`). Rejects empty `{}` and blank-payload parts.
-fn is_valid_openai_response_message_content_part(part: &Value) -> bool {
-    let Some(obj) = part.as_object() else {
-        return false;
-    };
-    if obj.is_empty() || has_explicit_non_assistant_role(obj) {
-        return false;
-    }
-    match obj.get("type") {
-        None | Some(Value::Null) => obj
-            .get("text")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty()),
-        Some(Value::String(ty)) => match ty.trim().to_ascii_lowercase().as_str() {
-            "output_text" | "text" => obj
-                .get("text")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty()),
-            "refusal" => is_non_empty_trimmed_str_field(obj, "refusal"),
+/// Check every part, including siblings after the first payload. Empty text and
+/// refusal strings are valid alongside another payload. Media always needs data.
+fn openai_message_content(parts: &[Value]) -> MessageContent {
+    let mut content = MessageContent::Empty;
+    for part in parts {
+        let Some(obj) = part.as_object() else {
+            return MessageContent::Invalid;
+        };
+        if has_explicit_non_assistant_role(obj) {
+            return MessageContent::Invalid;
+        }
+        let kind = match obj.get("type") {
+            None | Some(Value::Null) => "text".to_string(),
+            Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
+            Some(_) => return MessageContent::Invalid,
+        };
+        let has = |key| is_non_empty_trimmed_str_field(obj, key);
+        let valid = match kind.as_str() {
+            "output_text" | "text" | "refusal" => {
+                let refusal = kind == "refusal";
+                let field = if refusal { "refusal" } else { "text" };
+                let Some(value) = obj.get(field).and_then(Value::as_str) else {
+                    return MessageContent::Invalid;
+                };
+                if value.is_empty() || (refusal && value.trim().is_empty()) {
+                    continue;
+                }
+                true
+            }
             "output_audio" | "audio" => {
-                is_non_empty_trimmed_str_field(obj, "data")
-                    || is_non_empty_trimmed_str_field(obj, "transcript")
-                    || obj.get("audio").and_then(Value::as_object).is_some_and(|a| {
-                        is_non_empty_trimmed_str_field(a, "data")
-                            || is_non_empty_trimmed_str_field(a, "transcript")
-                            || is_non_empty_trimmed_str_field(a, "id")
-                    })
+                has("data")
+                    || has("transcript")
+                    || obj
+                        .get("audio")
+                        .and_then(Value::as_object)
+                        .is_some_and(|a| {
+                            is_non_empty_trimmed_str_field(a, "data")
+                                || is_non_empty_trimmed_str_field(a, "transcript")
+                                || is_non_empty_trimmed_str_field(a, "id")
+                        })
             }
             "output_image" | "image" | "image_url" => {
-                is_non_empty_trimmed_str_field(obj, "image_url")
-                    || is_non_empty_trimmed_str_field(obj, "url")
-                    || is_non_empty_trimmed_str_field(obj, "data")
-                    || is_non_empty_trimmed_str_field(obj, "file_id")
+                has("image_url")
+                    || has("url")
+                    || has("data")
+                    || has("file_id")
                     || obj
                         .get("image_url")
                         .and_then(Value::as_object)
                         .is_some_and(|im| is_non_empty_trimmed_str_field(im, "url"))
             }
             "output_file" | "file" => {
-                is_non_empty_trimmed_str_field(obj, "file_id")
-                    || is_non_empty_trimmed_str_field(obj, "file_data")
-                    || is_non_empty_trimmed_str_field(obj, "filename")
-                    || is_non_empty_trimmed_str_field(obj, "url")
+                has("file_id") || has("file_data") || has("filename") || has("url")
             }
             _ => false,
-        },
-        Some(_) => false,
+        };
+        if !valid {
+            return MessageContent::Invalid;
+        }
+        content = MessageContent::Present;
     }
+    content
 }
 
 /// Validates a single `code_interpreter_call.outputs[*]` record as either a typed `"logs"` object
@@ -7286,7 +6816,7 @@ fn is_declared_openai_tool_item_type(ty_lower: &str) -> bool {
 /// (`[R12-Pol-H3 / R13-Pol-M2]`):
 /// - Must be a non-empty JSON object without an explicit non-assistant `role` or non-string `type`.
 /// - Any `type == "message"` item must carry structurally valid `content` (every content part in
-///   an array must satisfy [`is_structurally_valid_openai_response_message_content_part`]).
+///   an array must pass [`openai_message_content`]).
 /// - Every declared tool call item must satisfy its full required-field validation via
 ///   [`is_valid_openai_response_output_item`] (so no valid sibling masks a malformed tool item)
 ///   and must not carry extractable non-null `content` or `text`.
@@ -7311,9 +6841,7 @@ fn openai_response_output_item_is_structurally_acceptable_sibling(item: &Value) 
         .map(|s| s.trim().to_ascii_lowercase());
     match ty_lower.as_deref() {
         Some("message") => match obj.get("content") {
-            Some(Value::Array(parts)) => parts
-                .iter()
-                .all(is_structurally_valid_openai_response_message_content_part),
+            Some(Value::Array(parts)) => openai_message_content(parts) != MessageContent::Invalid,
             Some(Value::String(_)) => true,
             _ => false,
         },
@@ -7352,9 +6880,7 @@ fn openai_response_in_progress_output_item_is_valid(item: &Value) -> bool {
     match ty_lower.as_str() {
         "message" => match obj.get("content") {
             None | Some(Value::Null) | Some(Value::String(_)) => true,
-            Some(Value::Array(parts)) => parts
-                .iter()
-                .all(is_structurally_valid_openai_response_message_content_part),
+            Some(Value::Array(parts)) => openai_message_content(parts) != MessageContent::Invalid,
             Some(_) => false,
         },
         "reasoning" => {
@@ -7532,11 +7058,7 @@ fn is_valid_openai_response_output_item(item: &Value) -> bool {
             }
             match obj.get("content") {
                 Some(Value::Array(parts)) => {
-                    !parts.is_empty()
-                        && parts
-                            .iter()
-                            .all(is_structurally_valid_openai_response_message_content_part)
-                        && parts.iter().any(is_valid_openai_response_message_content_part)
+                    openai_message_content(parts) == MessageContent::Present
                 }
                 Some(Value::String(s)) => !s.is_empty(),
                 _ => false,
@@ -7654,7 +7176,7 @@ fn openai_response_object_has_valid_terminal_status(
 
 /// Returns `true` iff `obj` carries an explicit non-null `"role"` field whose value is NOT
 /// `"assistant"` (e.g. `"user"`, `"system"`, blank string, or non-string) (`[R10-Pol-H6]`).
-fn has_explicit_non_assistant_role(obj: &serde_json::Map<String, Value>) -> bool {
+pub(crate) fn has_explicit_non_assistant_role(obj: &serde_json::Map<String, Value>) -> bool {
     match obj.get("role") {
         None | Some(Value::Null) => false,
         Some(Value::String(s)) => !s.trim().eq_ignore_ascii_case("assistant"),
@@ -7683,7 +7205,7 @@ fn has_explicit_non_model_role(obj: &serde_json::Map<String, Value>) -> bool {
 /// Returns `true` iff a Gemini candidate carries an explicit non-`"model"` `role` (or non-string
 /// `role`, or non-object/non-null `content`) at `/content/role` or directly at `/role`
 /// (`[R12-Pol-H4]`). Omitted or `null` `content` / `role` remains valid.
-fn gemini_candidate_has_invalid_role(cand_obj: &serde_json::Map<String, Value>) -> bool {
+pub(crate) fn gemini_candidate_has_invalid_role(cand_obj: &serde_json::Map<String, Value>) -> bool {
     if has_explicit_non_model_role(cand_obj) {
         return true;
     }
@@ -7739,7 +7261,7 @@ fn choice_matches_openai_completion_family(
 
 /// Returns `true` iff a Chat Completions choice carries a malformed `message`/`delta` field or an
 /// explicit non-assistant `role` (`[R11-Pol-M2]`). Omitted or `null` `role` remains valid.
-fn chat_choice_has_invalid_role(choice_obj: &serde_json::Map<String, Value>) -> bool {
+pub(crate) fn chat_choice_has_invalid_role(choice_obj: &serde_json::Map<String, Value>) -> bool {
     for field in ["message", "delta"] {
         if let Some(sub_val) = choice_obj.get(field) {
             match sub_val {
@@ -7756,7 +7278,7 @@ fn chat_choice_has_invalid_role(choice_obj: &serde_json::Map<String, Value>) -> 
     false
 }
 
-fn is_valid_anthropic_legacy_completion_envelope(
+pub(crate) fn is_valid_anthropic_legacy_completion_envelope(
     obj: &serde_json::Map<String, Value>,
     is_sse_event: bool,
 ) -> bool {
@@ -7783,6 +7305,24 @@ fn assistant_output_message(item: &Value) -> Option<&serde_json::Map<String, Val
         .then_some(obj)
 }
 
+/// Visible text from an assistant message block, including explicitly empty text.
+pub(crate) fn visible_assistant_block_text(block: &Value) -> Option<&str> {
+    let obj = block.as_object()?;
+    if has_explicit_non_assistant_role(obj)
+        || obj.get("thought").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    match obj.get("type") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(t))
+            if t.trim().eq_ignore_ascii_case("text")
+                || t.trim().eq_ignore_ascii_case("output_text") => {}
+        _ => return None,
+    }
+    obj.get("text")?.as_str()
+}
+
 /// Assistant message text in wire order, including explicitly empty parts.
 /// The locators also identify the unique eligible part for unindexed deltas.
 fn openai_output_text_parts(items: &[Value]) -> impl Iterator<Item = (usize, usize, &str)> {
@@ -7798,20 +7338,7 @@ fn openai_output_text_parts(items: &[Value]) -> impl Iterator<Item = (usize, usi
                 .flatten()
                 .enumerate()
                 .filter_map(move |(ci, block)| {
-                    let obj = block.as_object()?;
-                    if has_explicit_non_assistant_role(obj)
-                        || obj.get("thought").and_then(Value::as_bool) == Some(true)
-                    {
-                        return None;
-                    }
-                    match obj.get("type") {
-                        None | Some(Value::Null) => {}
-                        Some(Value::String(t))
-                            if t.trim().eq_ignore_ascii_case("text")
-                                || t.trim().eq_ignore_ascii_case("output_text") => {}
-                        _ => return None,
-                    }
-                    Some((oi, ci, obj.get("text")?.as_str()?))
+                    Some((oi, ci, visible_assistant_block_text(block)?))
                 });
             text.into_iter().chain(blocks)
         })
@@ -8432,11 +7959,9 @@ fn is_untyped_anthropic_messages_shape(obj: &serde_json::Map<String, Value>) -> 
 #[derive(Clone, Copy, Default)]
 struct AuthoritativeEffortPointers {
     effort: &'static [&'static str],
-    disabled_object: &'static [&'static str],
+    containers: &'static [&'static str],
     thinking_type: &'static [&'static str],
     thinking_budget: &'static [&'static str],
-    google_thinking_level: &'static [&'static str],
-    google_thinking_budget: &'static [&'static str],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8499,87 +8024,48 @@ impl RecognizedEnvelopeKind {
     }
 
     fn authoritative_effort_pointers(self) -> AuthoritativeEffortPointers {
-        const EMPTY: AuthoritativeEffortPointers = AuthoritativeEffortPointers {
-            effort: &[],
-            disabled_object: &[],
-            thinking_type: &[],
-            thinking_budget: &[],
-            google_thinking_level: &[],
-            google_thinking_budget: &[],
-        };
-        const OPENAI_RESPONSES_NESTED: AuthoritativeEffortPointers = AuthoritativeEffortPointers {
-            effort: &["/response/reasoning/effort"],
-            disabled_object: &["/response/reasoning"],
-            thinking_type: &[],
-            thinking_budget: &[],
-            google_thinking_level: &[],
-            google_thinking_budget: &[],
-        };
-        const OPENAI_RESPONSES_TOP_LEVEL: AuthoritativeEffortPointers =
-            AuthoritativeEffortPointers {
-                effort: &["/reasoning/effort"],
-                disabled_object: &["/reasoning"],
-                thinking_type: &[],
-                thinking_budget: &[],
-                google_thinking_level: &[],
-                google_thinking_budget: &[],
-            };
-        const OPENAI_CHAT_COMPLETIONS: AuthoritativeEffortPointers = AuthoritativeEffortPointers {
-            effort: &["/reasoning_effort"],
-            disabled_object: &[],
-            thinking_type: &[],
-            thinking_budget: &[],
-            google_thinking_level: &[],
-            google_thinking_budget: &[],
-        };
-        const ANTHROPIC_MESSAGE_START: AuthoritativeEffortPointers = AuthoritativeEffortPointers {
-            effort: &["/message/output_config/effort"],
-            disabled_object: &["/message/thinking"],
-            thinking_type: &["/message/thinking/type"],
-            thinking_budget: &["/message/thinking/budget_tokens"],
-            google_thinking_level: &[],
-            google_thinking_budget: &[],
-        };
-        const ANTHROPIC_TOP_LEVEL: AuthoritativeEffortPointers = AuthoritativeEffortPointers {
-            effort: &["/output_config/effort"],
-            disabled_object: &["/thinking"],
-            thinking_type: &["/thinking/type"],
-            thinking_budget: &["/thinking/budget_tokens"],
-            google_thinking_level: &[],
-            google_thinking_budget: &[],
-        };
-        const GOOGLE_TOP_LEVEL: AuthoritativeEffortPointers = AuthoritativeEffortPointers {
-            effort: &[],
-            disabled_object: GOOGLE_TOP_LEVEL_THINKING_CONFIG_POINTERS,
-            thinking_type: &[],
-            thinking_budget: &[],
-            google_thinking_level: GOOGLE_TOP_LEVEL_THINKING_LEVEL_POINTERS,
-            google_thinking_budget: GOOGLE_TOP_LEVEL_THINKING_BUDGET_POINTERS,
-        };
-        const GOOGLE_NESTED_RESPONSE: AuthoritativeEffortPointers = AuthoritativeEffortPointers {
-            effort: &[],
-            disabled_object: GOOGLE_NESTED_RESPONSE_THINKING_CONFIG_POINTERS,
-            thinking_type: &[],
-            thinking_budget: &[],
-            google_thinking_level: GOOGLE_NESTED_RESPONSE_THINKING_LEVEL_POINTERS,
-            google_thinking_budget: GOOGLE_NESTED_RESPONSE_THINKING_BUDGET_POINTERS,
-        };
-
         match self {
-            Self::AnthropicMessageStart => ANTHROPIC_MESSAGE_START,
-            Self::AnthropicMessagesTopLevel => ANTHROPIC_TOP_LEVEL,
+            Self::AnthropicMessageStart => AuthoritativeEffortPointers {
+                effort: &["/message/output_config/effort"],
+                containers: &["/message/thinking"],
+                thinking_type: &["/message/thinking/type"],
+                thinking_budget: &["/message/thinking/budget_tokens"],
+            },
+            Self::AnthropicMessagesTopLevel => AuthoritativeEffortPointers {
+                effort: &["/output_config/effort"],
+                containers: &["/thinking"],
+                thinking_type: &["/thinking/type"],
+                thinking_budget: &["/thinking/budget_tokens"],
+            },
             Self::OpenAiResponsesNonTerminalLifecycle
             | Self::OpenAiResponsesCompletedLifecycle
-            | Self::OpenAiResponsesStandaloneNested => OPENAI_RESPONSES_NESTED,
-            Self::OpenAiResponsesStandaloneRoot => OPENAI_RESPONSES_TOP_LEVEL,
-            Self::OpenAiChatCompletions => OPENAI_CHAT_COMPLETIONS,
-            Self::GoogleGenerateContentTopLevel => GOOGLE_TOP_LEVEL,
-            Self::GoogleGenerateContentNestedResponse => GOOGLE_NESTED_RESPONSE,
+            | Self::OpenAiResponsesStandaloneNested => AuthoritativeEffortPointers {
+                effort: &["/response/reasoning/effort"],
+                containers: &["/response/reasoning"],
+                ..Default::default()
+            },
+            Self::OpenAiResponsesStandaloneRoot => AuthoritativeEffortPointers {
+                effort: &["/reasoning/effort"],
+                containers: &["/reasoning"],
+                ..Default::default()
+            },
+            Self::OpenAiChatCompletions => AuthoritativeEffortPointers {
+                effort: &["/reasoning_effort"],
+                ..Default::default()
+            },
+            Self::GoogleGenerateContentTopLevel => AuthoritativeEffortPointers {
+                containers: GOOGLE_TOP_LEVEL_THINKING_CONFIG_POINTERS,
+                ..Default::default()
+            },
+            Self::GoogleGenerateContentNestedResponse => AuthoritativeEffortPointers {
+                containers: GOOGLE_NESTED_RESPONSE_THINKING_CONFIG_POINTERS,
+                ..Default::default()
+            },
             Self::AnthropicMessagesStreamingOther
             | Self::AnthropicMessagesSyntheticContentOnly
             | Self::AnthropicLegacyComplete
             | Self::OpenAiResponsesStreamingOther
-            | Self::OpenAiTextCompletions => EMPTY,
+            | Self::OpenAiTextCompletions => AuthoritativeEffortPointers::default(),
         }
     }
 }
@@ -9851,8 +9337,8 @@ fn inspect_response_value(
     // `STOP` terminal credit strictly from the SINGLE target selected by `classify_generation_envelope`
     // while still scanning all candidate arrays for negative evidence!
     let has_root_candidates = policy_field(val, "/candidates").is_some_and(|v| !v.is_null());
-    let has_nested_candidates = policy_field(val, "/response/candidates")
-        .is_some_and(|v| !v.is_null());
+    let has_nested_candidates =
+        policy_field(val, "/response/candidates").is_some_and(|v| !v.is_null());
     if has_root_candidates && has_nested_candidates && state.error_event.is_none() {
         state.error_event = Some(
             "competing root /candidates and nested /response/candidates in a single Google response event"
@@ -10748,7 +10234,11 @@ fn inspect_response_value(
             }
         };
 
-    for &ptr in RESPONSE_DISABLED_OBJECT_POINTERS {
+    for ptr in RESPONSE_DISABLED_OBJECT_POINTERS
+        .iter()
+        .copied()
+        .chain(google_response_configs())
+    {
         if matches!(
             policy_field(val, ptr),
             Some(Value::Null | Value::Bool(false))
@@ -10756,7 +10246,7 @@ fn inspect_response_value(
             record_observed_effort(
                 state,
                 ReasoningEffort::None,
-                auth_effort_ptrs.disabled_object.contains(&ptr),
+                auth_effort_ptrs.containers.contains(&ptr),
             );
         }
     }
@@ -10834,37 +10324,24 @@ fn inspect_response_value(
         .first_canonical_model
         .as_deref()
         .is_some_and(|m| !m.starts_with("gemini-"));
-    for &ptr in RESPONSE_GOOGLE_THINKING_LEVEL_POINTERS {
-        let Some(lvl_val) = policy_field(val, ptr) else {
-            continue;
-        };
+    for (container, ptr, value) in google_response_fields(val, GOOGLE_LEVEL_KEYS) {
+        let authoritative = auth_effort_ptrs.containers.contains(&container);
         let allow_numeric_100 = state.allow_cloudcode_numeric_thinking_level
             && !observed_model_is_non_gemini
             && classified_envelope
                 == Some(RecognizedEnvelopeKind::GoogleGenerateContentNestedResponse)
-            && GOOGLE_NESTED_RESPONSE_THINKING_LEVEL_POINTERS.contains(&ptr);
-        let eff = parse_google_thinking_level(lvl_val, ptr, allow_numeric_100).map_err(|err| {
+            && authoritative;
+        let eff = parse_google_thinking_level(value, &ptr, allow_numeric_100).map_err(|err| {
             anyhow::anyhow!("POLICY_REJECTED: unrecognized echoed reasoning effort {err:#}")
         })?;
-        record_observed_effort(
-            state,
-            eff,
-            auth_effort_ptrs.google_thinking_level.contains(&ptr),
-        );
+        record_observed_effort(state, eff, authoritative);
     }
 
-    for &ptr in RESPONSE_GOOGLE_THINKING_BUDGET_POINTERS {
-        let Some(budget_val) = policy_field(val, ptr) else {
-            continue;
-        };
-        let eff = parse_budget_value(budget_val, ptr).map_err(|err| {
+    for (container, ptr, value) in google_response_fields(val, GOOGLE_BUDGET_KEYS) {
+        let eff = parse_budget_value(value, &ptr).map_err(|err| {
             anyhow::anyhow!("POLICY_REJECTED: unrecognized echoed reasoning effort {err:#}")
         })?;
-        record_observed_effort(
-            state,
-            eff,
-            auth_effort_ptrs.google_thinking_budget.contains(&ptr),
-        );
+        record_observed_effort(state, eff, auth_effort_ptrs.containers.contains(&container));
     }
 
     Ok(())
@@ -11208,7 +10685,7 @@ fn inspect_ndjson_body(
     allow_empty_warmup_output: bool,
     err_prefix: &str,
 ) -> Result<()> {
-    for raw_line in ndjson_lines(strict_text) {
+    for raw_line in strict_text.lines() {
         if raw_line.contains('\r') {
             if state.error_event.is_none() {
                 state.error_event =
@@ -12025,12 +11502,11 @@ mod tests {
             RESPONSE_THINKING_TYPE_POINTERS,
             RESPONSE_THINKING_BUDGET_POINTERS,
             RESPONSE_EFFORT_POINTERS,
-            RESPONSE_GOOGLE_THINKING_LEVEL_POINTERS,
-            RESPONSE_GOOGLE_THINKING_BUDGET_POINTERS,
         ]
         .into_iter()
         .flatten()
-        .copied();
+        .copied()
+        .chain(google_response_configs());
         let mut roots = std::collections::BTreeSet::new();
         for path in paths {
             let root = path.strip_prefix('/').unwrap().split('/').next().unwrap();
@@ -12049,14 +11525,21 @@ mod tests {
             "~": {"": {"1": true}},
             "": {"": "leaf"},
         });
+        for keys in [GOOGLE_LEVEL_KEYS, GOOGLE_BUDGET_KEYS] {
+            for (container, path, value) in google_response_fields(&event, keys) {
+                assert!(path.starts_with(container));
+                assert_eq!(event.pointer(&path), Some(value));
+            }
+        }
         for paths in [
             RESPONSE_MODEL_POINTERS,
             RESPONSE_DISABLED_OBJECT_POINTERS,
             RESPONSE_THINKING_TYPE_POINTERS,
             RESPONSE_THINKING_BUDGET_POINTERS,
             RESPONSE_EFFORT_POINTERS,
-            RESPONSE_GOOGLE_THINKING_LEVEL_POINTERS,
-            RESPONSE_GOOGLE_THINKING_BUDGET_POINTERS,
+            GOOGLE_TOP_LEVEL_THINKING_CONFIG_POINTERS,
+            GOOGLE_NESTED_RESPONSE_THINKING_CONFIG_POINTERS,
+            GOOGLE_REQUEST_THINKING_CONFIG_POINTERS,
             &[
                 "",
                 "/",
