@@ -8793,7 +8793,8 @@ fn base64_decode_loose(input: &str) -> Option<Vec<u8>> {
 /// Internal runner options for constructing isolated provider CLI commands while keeping
 /// runner-generated flags (`reasoning_effort`) cleanly separated from caller-supplied `extra_args`.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct CommandRunOptions {
+pub struct CommandRunOptions<'a> {
+    pub task_id: Option<&'a str>,
     pub allow_tools: bool,
     pub reasoning_effort: Option<crate::policy::ReasoningEffort>,
     pub allow_unsafe_extra_args: bool,
@@ -8869,8 +8870,7 @@ pub fn build_claude_command_with_options(
         extra_args,
         CommandRunOptions {
             allow_tools,
-            reasoning_effort: None,
-            allow_unsafe_extra_args: false,
+            ..Default::default()
         },
     )
 }
@@ -8884,7 +8884,7 @@ pub fn build_claude_command_with_run_options(
     model: Option<&str>,
     prompt: Option<&str>,
     extra_args: &[String],
-    options: CommandRunOptions,
+    options: CommandRunOptions<'_>,
 ) -> Result<tokio::process::Command> {
     build_claude_command_with_options_inner(
         workspace,
@@ -8958,7 +8958,7 @@ fn build_claude_command_with_options_inner(
     model: Option<&str>,
     prompt: Option<&str>,
     extra_args: &[String],
-    options: CommandRunOptions,
+    options: CommandRunOptions<'_>,
     has_anthropic_api_key: bool,
 ) -> Result<tokio::process::Command> {
     if !options.allow_unsafe_extra_args {
@@ -8999,6 +8999,7 @@ fn build_claude_command_with_options_inner(
         "claude",
         preserve_real_home,
         extra_env_keys,
+        options.task_id,
     )?;
 
     cmd.env("ANTHROPIC_BASE_URL", relay_base_url);
@@ -9111,8 +9112,7 @@ pub fn build_codex_command_with_options(
         extra_args,
         CommandRunOptions {
             allow_tools,
-            reasoning_effort: None,
-            allow_unsafe_extra_args: false,
+            ..Default::default()
         },
     )
 }
@@ -9248,7 +9248,7 @@ pub fn build_codex_command_with_run_options(
     model: Option<&str>,
     prompt: Option<&str>,
     extra_args: &[String],
-    options: CommandRunOptions,
+    options: CommandRunOptions<'_>,
 ) -> Result<tokio::process::Command> {
     if !options.allow_unsafe_extra_args {
         validate_extra_args("codex", extra_args)?;
@@ -9275,7 +9275,14 @@ pub fn build_codex_command_with_run_options(
     } else {
         &["OPENAI_API_KEY"]
     };
-    configure_allowlisted_sandbox_env(&mut cmd, workspace, "codex", false, extra_env_keys)?;
+    configure_allowlisted_sandbox_env(
+        &mut cmd,
+        workspace,
+        "codex",
+        false,
+        extra_env_keys,
+        options.task_id,
+    )?;
 
     cmd.env("OPENAI_BASE_URL", relay_base_url);
     cmd.env("NO_PROXY", "127.0.0.1,localhost");
@@ -9398,8 +9405,7 @@ pub fn build_agy_command_with_options(
         extra_args,
         CommandRunOptions {
             allow_tools,
-            reasoning_effort: None,
-            allow_unsafe_extra_args: false,
+            ..Default::default()
         },
     )
 }
@@ -9414,7 +9420,7 @@ pub fn build_agy_command_with_run_options(
     model: Option<&str>,
     prompt: Option<&str>,
     extra_args: &[String],
-    options: CommandRunOptions,
+    options: CommandRunOptions<'_>,
 ) -> Result<tokio::process::Command> {
     if let Some(prompt) = prompt {
         AgyPromptTooLong::check(prompt.len())?;
@@ -9595,7 +9601,7 @@ pub fn build_agy_command_with_run_options(
     let mut cmd = tokio::process::Command::new("agy");
     cmd.current_dir(workspace.workdir());
 
-    configure_allowlisted_sandbox_env(&mut cmd, workspace, "agy", false, &[])?;
+    configure_allowlisted_sandbox_env(&mut cmd, workspace, "agy", false, &[], options.task_id)?;
 
     cmd.env("HTTPS_PROXY", proxy_url);
     cmd.env("HTTP_PROXY", proxy_url);
@@ -9735,6 +9741,7 @@ fn configure_allowlisted_sandbox_env(
     tool_binary: &str,
     preserve_real_home: bool,
     extra_env_keys: &[&str],
+    task_id: Option<&str>,
 ) -> Result<()> {
     let bin_dir = workspace.root().join("bin");
     let tmp_dir = workspace.root().join("tmp");
@@ -9799,6 +9806,11 @@ fn configure_allowlisted_sandbox_env(
     let fallback_path = std::env::var_os("PATH");
 
     cmd.env_clear();
+    // Only the explicit run option may set this value, never the parent's environment.
+    if let Some(id) = task_id {
+        crate::summary::validate_task_id(id)?;
+        cmd.env("NOLDOR_TASK_ID", id);
+    }
 
     #[cfg(unix)]
     cmd.env(
@@ -19205,7 +19217,7 @@ mod tests {
             CommandRunOptions {
                 allow_tools: false,
                 reasoning_effort: Some(crate::policy::ReasoningEffort::High),
-                allow_unsafe_extra_args: false,
+                ..Default::default()
             },
         )
         .expect("internal reasoning_effort must be allowed via CommandRunOptions");
@@ -20740,7 +20752,7 @@ mod tests {
             CommandRunOptions {
                 allow_tools: false,
                 reasoning_effort: Some(crate::policy::ReasoningEffort::High),
-                allow_unsafe_extra_args: false,
+                ..Default::default()
             },
         )
         .expect("build_agy_command effort without model");
@@ -20790,7 +20802,7 @@ mod tests {
             CommandRunOptions {
                 allow_tools: false,
                 reasoning_effort: Some(crate::policy::ReasoningEffort::High),
-                allow_unsafe_extra_args: false,
+                ..Default::default()
             },
         )
         .expect("build_agy_command model + effort");
@@ -20822,7 +20834,7 @@ mod tests {
             CommandRunOptions {
                 allow_tools: false,
                 reasoning_effort: Some(crate::policy::ReasoningEffort::XHigh),
-                allow_unsafe_extra_args: false,
+                ..Default::default()
             },
         )
         .expect("build_agy_command already-suffixed model + matching effort");
@@ -20851,7 +20863,7 @@ mod tests {
             CommandRunOptions {
                 allow_tools: false,
                 reasoning_effort: Some(crate::policy::ReasoningEffort::High),
-                allow_unsafe_extra_args: false,
+                ..Default::default()
             },
         )
         .expect_err("conflicting model effort suffix and reasoning_effort MUST fail");
@@ -21302,7 +21314,7 @@ mod tests {
                 CommandRunOptions {
                     allow_tools: false,
                     reasoning_effort: Some(req_effort),
-                    allow_unsafe_extra_args: false,
+                    ..Default::default()
                 },
             )
             .expect_err(&format!(
@@ -21335,7 +21347,7 @@ mod tests {
                 CommandRunOptions {
                     allow_tools: false,
                     reasoning_effort: Some(req_effort),
-                    allow_unsafe_extra_args: false,
+                    ..Default::default()
                 },
             )
             .expect(&format!(
@@ -21369,7 +21381,7 @@ mod tests {
             CommandRunOptions {
                 allow_tools: false,
                 reasoning_effort: Some(ReasoningEffort::Low),
-                allow_unsafe_extra_args: false,
+                ..Default::default()
             },
         )
         .expect_err("flag-like model must be rejected");
@@ -21740,7 +21752,7 @@ mod tests {
                 CommandRunOptions {
                     allow_tools: false,
                     reasoning_effort: effort,
-                    allow_unsafe_extra_args: false,
+                    ..Default::default()
                 },
             )
             .expect_err(&format!(
@@ -21795,7 +21807,7 @@ mod tests {
                 CommandRunOptions {
                     allow_tools: false,
                     reasoning_effort: effort,
-                    allow_unsafe_extra_args: false,
+                    ..Default::default()
                 },
             )
             .expect_err(&format!(
@@ -21869,7 +21881,7 @@ mod tests {
                 CommandRunOptions {
                     allow_tools: false,
                     reasoning_effort: effort,
-                    allow_unsafe_extra_args: false,
+                    ..Default::default()
                 },
             )
             .expect(&format!(
@@ -23132,6 +23144,43 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_task_id_is_explicit_and_validated_for_all_providers() -> Result<()> {
+        let ws = CleanWorkspace::prepare_empty()?;
+        let url = "http://127.0.0.1:8181";
+        for task_id in [None, Some("build-47"), Some("invalid id")] {
+            let options = CommandRunOptions {
+                task_id,
+                ..Default::default()
+            };
+            for command in [
+                build_claude_command_with_run_options(&ws, url, None, None, &[], options),
+                build_codex_command_with_run_options(&ws, url, None, None, &[], options),
+                build_agy_command_with_run_options(
+                    &ws,
+                    url,
+                    &ws.root().join("ca.pem"),
+                    None,
+                    None,
+                    &[],
+                    options,
+                ),
+            ] {
+                if task_id == Some("invalid id") {
+                    assert!(command.unwrap_err().to_string().contains("invalid task_id"));
+                    continue;
+                }
+                let cmd = command?;
+                let child_id = cmd
+                    .as_std()
+                    .get_envs()
+                    .find_map(|(key, value)| (key == "NOLDOR_TASK_ID").then_some(value));
+                assert_eq!(child_id, task_id.map(|id| Some(std::ffi::OsStr::new(id))));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_codex_v0175_disables_reasoning_effort_override_and_allows_idempotent_extra_arg() {
         let ws = CleanWorkspace::prepare_empty().expect("prepare_empty");
         let relay_url = "http://127.0.0.1:8444/backend-api/codex";
@@ -23146,7 +23195,7 @@ mod tests {
                 CommandRunOptions {
                     allow_tools: false,
                     reasoning_effort: Some(crate::policy::ReasoningEffort::High),
-                    allow_unsafe_extra_args: false,
+                    ..Default::default()
                 },
             ),
             (
@@ -23154,7 +23203,7 @@ mod tests {
                 CommandRunOptions {
                     allow_tools: true,
                     reasoning_effort: None,
-                    allow_unsafe_extra_args: false,
+                    ..Default::default()
                 },
             ),
             (
@@ -23162,7 +23211,7 @@ mod tests {
                 CommandRunOptions {
                     allow_tools: false,
                     reasoning_effort: None,
-                    allow_unsafe_extra_args: false,
+                    ..Default::default()
                 },
             ),
         ];
@@ -23284,7 +23333,7 @@ mod tests {
             CommandRunOptions {
                 allow_tools: false,
                 reasoning_effort: Some(crate::policy::ReasoningEffort::High),
-                allow_unsafe_extra_args: false,
+                ..Default::default()
             },
         )
         .expect("agy allow_tools=false");
@@ -23316,7 +23365,7 @@ mod tests {
             CommandRunOptions {
                 allow_tools: true,
                 reasoning_effort: Some(crate::policy::ReasoningEffort::High),
-                allow_unsafe_extra_args: false,
+                ..Default::default()
             },
         )
         .expect("agy allow_tools=true");
@@ -23359,7 +23408,7 @@ mod tests {
                     CommandRunOptions {
                         allow_tools: true,
                         reasoning_effort: None,
-                        allow_unsafe_extra_args: false,
+                        ..Default::default()
                     },
                 )
                 .is_err(),
@@ -23389,6 +23438,7 @@ mod tests {
                     allow_tools: true,
                     reasoning_effort: None,
                     allow_unsafe_extra_args: true,
+                    ..Default::default()
                 },
             )
             .expect("agy allow_tools=true with caller --settings override");
@@ -23435,6 +23485,7 @@ mod tests {
                     allow_tools: true,
                     reasoning_effort: None,
                     allow_unsafe_extra_args: true,
+                    ..Default::default()
                 },
             )
             .expect("non-flag --settings token");
@@ -23465,6 +23516,7 @@ mod tests {
                     allow_tools: false,
                     reasoning_effort: None,
                     allow_unsafe_extra_args: true,
+                    ..Default::default()
                 },
             )
             .expect_err(&format!(
@@ -23485,7 +23537,7 @@ mod tests {
             CommandRunOptions {
                 allow_tools: false,
                 reasoning_effort: None,
-                allow_unsafe_extra_args: false,
+                ..Default::default()
             },
         )
         .expect("allow_tools=false with validated extra_args");
@@ -23559,7 +23611,7 @@ mod tests {
                 CommandRunOptions {
                     allow_tools: true,
                     reasoning_effort: None,
-                    allow_unsafe_extra_args: false,
+                    ..Default::default()
                 },
             )
             .expect("claude headless allow_tools=true");
@@ -23588,7 +23640,7 @@ mod tests {
                 CommandRunOptions {
                     allow_tools: false,
                     reasoning_effort: None,
-                    allow_unsafe_extra_args: false,
+                    ..Default::default()
                 },
             )
             .expect("claude allow_tools=false");
@@ -23610,7 +23662,7 @@ mod tests {
             CommandRunOptions {
                 allow_tools: true,
                 reasoning_effort: None,
-                allow_unsafe_extra_args: false,
+                ..Default::default()
             },
         )
         .expect("claude interactive allow_tools=true");
@@ -23646,7 +23698,7 @@ mod tests {
                     CommandRunOptions {
                         allow_tools: true,
                         reasoning_effort: None,
-                        allow_unsafe_extra_args: false,
+                        ..Default::default()
                     },
                 )
                 .is_err(),
@@ -23665,6 +23717,7 @@ mod tests {
                     allow_tools: true,
                     reasoning_effort: None,
                     allow_unsafe_extra_args: true,
+                    ..Default::default()
                 },
             )
             .expect("claude allow_tools=true with caller permission override");
@@ -23707,6 +23760,7 @@ mod tests {
                     allow_tools: true,
                     reasoning_effort: None,
                     allow_unsafe_extra_args: true,
+                    ..Default::default()
                 },
             )
             .expect("claude non-flag permission token");
@@ -23733,7 +23787,7 @@ mod tests {
                 CommandRunOptions {
                     allow_tools: true,
                     reasoning_effort: None,
-                    allow_unsafe_extra_args: false,
+                    ..Default::default()
                 },
             )
             .expect("codex headless allow_tools=true");
@@ -23771,7 +23825,7 @@ mod tests {
                 CommandRunOptions {
                     allow_tools: false,
                     reasoning_effort: None,
-                    allow_unsafe_extra_args: false,
+                    ..Default::default()
                 },
             )
             .expect("codex allow_tools=false");
@@ -23798,7 +23852,7 @@ mod tests {
             CommandRunOptions {
                 allow_tools: true,
                 reasoning_effort: None,
-                allow_unsafe_extra_args: false,
+                ..Default::default()
             },
         )
         .expect("codex interactive allow_tools=true");
@@ -23906,7 +23960,7 @@ mod tests {
                     CommandRunOptions {
                         allow_tools: true,
                         reasoning_effort: None,
-                        allow_unsafe_extra_args: false,
+                        ..Default::default()
                     },
                 )
                 .is_err(),
@@ -23923,6 +23977,7 @@ mod tests {
                     allow_tools: true,
                     reasoning_effort: None,
                     allow_unsafe_extra_args: true,
+                    ..Default::default()
                 },
             )
             .expect("codex allow_tools=true with caller override");
@@ -23974,6 +24029,7 @@ mod tests {
                     allow_tools: true,
                     reasoning_effort: None,
                     allow_unsafe_extra_args: true,
+                    ..Default::default()
                 },
             )
             .expect("codex non-flag override tokens");

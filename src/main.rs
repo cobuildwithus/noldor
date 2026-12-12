@@ -12947,6 +12947,7 @@ async fn cmd_run(
 
     // 4. Launch isolated `claude`, `codex`, or `agy` child CLI and await exit.
     let run_opts = CommandRunOptions {
+        task_id: task_id.as_deref(),
         allow_tools,
         reasoning_effort,
         allow_unsafe_extra_args: unsafe_extra_args,

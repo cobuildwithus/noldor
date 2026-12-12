@@ -2163,8 +2163,13 @@ async fn handle_client(
     }
 
     // Route 3: Reject all other hosts/ports/IPs to prevent SSRF or arbitrary LAN tunneling.
-    debug!(%peer_addr, host = %req.host, port = req.port, "rejected disallowed CONNECT target");
-    write_error_and_close(&mut client_tcp, HttpError::Forbidden).await;
+    const REASON: &str = "agy_proxy intentionally blocks non-allowlisted CONNECT hosts in attested mode (use noldor relay or local allowlisted tooling if general outbound HTTPS is required)";
+    warn!(%peer_addr, port = req.port, "{REASON}");
+    let response = format!(
+        "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{REASON}",
+        REASON.len()
+    );
+    write_error_response_and_close(&mut client_tcp, response.as_bytes()).await;
     Ok(())
 }
 
@@ -2178,11 +2183,11 @@ async fn write_http_response(stream: &mut TcpStream, bytes: &[u8]) -> io::Result
 }
 
 async fn write_error_and_close(stream: &mut TcpStream, err: HttpError) {
-    let _ = timeout(
-        ERROR_WRITE_TIMEOUT,
-        write_http_response(stream, err.response_bytes()),
-    )
-    .await;
+    write_error_response_and_close(stream, err.response_bytes()).await;
+}
+
+async fn write_error_response_and_close(stream: &mut TcpStream, response: &[u8]) {
+    let _ = timeout(ERROR_WRITE_TIMEOUT, write_http_response(stream, response)).await;
     let _ = timeout(ERROR_WRITE_TIMEOUT, stream.shutdown()).await;
     // Drain any already-buffered unread request bytes (e.g. tail of an oversized >16 KiB header)
     // so closing the socket does not emit a TCP RST that truncates the HTTP error response.
@@ -6625,6 +6630,21 @@ mod tests {
             temp_dir.path(),
         )
         .await?;
+
+        let mut blocked = TcpStream::connect(proxy.proxy_addr()).await?;
+        blocked
+            .write_all(b"CONNECT assets.invalid:443 HTTP/1.1\r\nHost: assets.invalid:443\r\n\r\n")
+            .await?;
+        let headers = read_http_headers(&mut blocked).await?;
+        assert!(headers.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+        let mut body = String::new();
+        timeout(Duration::from_secs(5), blocked.read_to_string(&mut body)).await??;
+        assert!(headers.contains(&format!("Content-Length: {}\r\n", body.len())));
+        assert!(
+            body.contains("intentionally blocks non-allowlisted CONNECT hosts in attested mode")
+        );
+        assert!(body.contains("use noldor relay or local allowlisted tooling"));
+        assert!(!body.contains("assets.invalid"));
 
         // Cloud metadata SSRF on port 80 -> 403 Forbidden.
         let status = send_raw_and_read_status_line(
