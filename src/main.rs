@@ -487,9 +487,19 @@ enum Cmd {
         /// Output directory for attested receipts, metadata, audits, and verifier public key.
         #[arg(long)]
         out_dir: PathBuf,
-        /// Optional external Verifier daemon TCP address (`host:port` or `IP:port`; if omitted, starts an ephemeral in-process Verifier on `127.0.0.1:0` and pins its pubkey).
+        /// External verifier (host:port). The default local verifier produces test receipts that Westmarch cannot accept.
         #[arg(long)]
         verifier: Option<String>,
+        /// Use verifier.westmarch.org:9444 with this trusted public key and --task-id.
+        /// Enables redacted summaries, home path scrubbing, commit-before-decrypt and high effort by default.
+        /// Tool access still requires --allow-tools. This does not upload the receipt.
+        #[arg(
+            long,
+            value_name = "PUBLIC_KEY_FILE",
+            requires = "task_id",
+            conflicts_with_all = ["verifier", "verifier_pubkey", "allow_unpinned_verifier"]
+        )]
+        westmarch: Option<PathBuf>,
         /// Optional pinned Verifier Dual-PQ public key JSON (used with external `--verifier`).
         #[arg(long, requires = "verifier")]
         verifier_pubkey: Option<PathBuf>,
@@ -724,7 +734,8 @@ async fn run_cli() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    cli.cmd.apply_westmarch_preset();
     // Keep default signal handling until synchronous runner prompt reads finish.
     if command_uses_graceful_shutdown_handler(&cli.cmd) {
         install_signal_handlers();
@@ -828,6 +839,7 @@ async fn run_cli() -> Result<()> {
             timeout,
             out_dir,
             verifier,
+            westmarch,
             verifier_pubkey,
             allow_unpinned_verifier,
             source_profile,
@@ -859,6 +871,19 @@ async fn run_cli() -> Result<()> {
         } => {
             let mut summary_written = false;
             let result = async {
+                if task_id.as_deref().is_some_and(|id| id.trim().is_empty()) {
+                    bail!("--task-id must be nonempty");
+                }
+                if verifier.is_none() && task_id.is_some() {
+                    eprintln!(
+                        "[run] Local verifier only. Westmarch cannot accept this receipt. For hosted research use --westmarch <PUBLIC_KEY_FILE> with --task-id."
+                    );
+                }
+                if westmarch.is_some() && !allow_tools {
+                    eprintln!(
+                        "[run] Tools are disabled. Westmarch research attestation requires multiple turns and actual tool calls. Use --allow-tools only in a trusted workspace."
+                    );
+                }
                 let prompt = read_run_prompt(provider, prompt, prompt_file)?;
                 install_signal_handlers();
                 cmd_run(
@@ -908,6 +933,12 @@ async fn run_cli() -> Result<()> {
                         "agy_prompt_too_long",
                         AgyPromptTooLong::REASON,
                         AgyPromptTooLong::REMEDIATION,
+                    )
+                } else if err.is::<InvalidWestmarchPin>() {
+                    (
+                        "invalid_westmarch_pin",
+                        "could not read a valid Westmarch verifier public key",
+                        "Use a readable, trusted verifier.pqpub.json from Westmarch with --westmarch or --verifier-pubkey.",
                     )
                 } else {
                     (
@@ -6445,7 +6476,7 @@ struct RelayServerContext {
     recorded_summaries: Option<Arc<StdMutex<Vec<(u64, PathBuf, PathBuf, PathBuf)>>>>,
     recorded_audits: Option<Arc<StdMutex<BoundedAuditTracker>>>,
     local_ws_audit_failures: Option<Arc<StdMutex<BoundedAuditTracker>>>,
-    sybil_errors: Option<Arc<StdMutex<BoundedErrorLog>>>,
+    sybil_errors: Option<Arc<RunSybilErrors>>,
     policy_errors: Option<Arc<StdMutex<BoundedErrorLog>>>,
     saw_retryable: Arc<AtomicBool>,
     secret_leak_errors: Option<Arc<StdMutex<BoundedErrorLog>>>,
@@ -6702,11 +6733,27 @@ impl RelayServerContext {
     }
 }
 
+struct RunSybilErrors {
+    log: StdMutex<BoundedErrorLog>,
+    duplicate_task: tokio::sync::watch::Sender<bool>,
+}
+
+impl RunSybilErrors {
+    fn record(&self, message: &str) {
+        if let Ok(mut log) = self.log.lock() {
+            log.record(message);
+        }
+        // A fresh provider retry cannot resume a consumed task. Keep this signal
+        // independent of the bounded samples, including during provider startup.
+        if message.contains("SYBIL_DUPLICATE: task_id_already_used.") {
+            self.duplicate_task.send_replace(true);
+        }
+    }
+}
+
 fn record_sybil_error(ctx: &RelayServerContext, message: &str) {
-    if let Some(sybil_list) = &ctx.sybil_errors
-        && let Ok(mut g) = sybil_list.lock()
-    {
-        g.record(message);
+    if let Some(errors) = &ctx.sybil_errors {
+        errors.record(message);
     }
 }
 
@@ -10907,6 +10954,8 @@ struct RunSummaryOutput {
     out_dir: String,
     exit_code: i32,
     receipts_count: usize,
+    summary_receipts_count: usize,
+    summary_turns_count: usize,
     receipt_files: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     summary_receipt_files: Vec<String>,
@@ -12336,9 +12385,47 @@ fn is_summary_eligible_primary_receipt(rcpt: &NoldorReceipt) -> bool {
     }
 }
 
+// Inspect only the audited stream. Keep provider text out of the structured diagnostic.
+fn codex_login_failed(
+    provider: RunProvider,
+    exit_code: i32,
+    completed_turn: bool,
+    stderr: Option<&[u8]>,
+) -> bool {
+    provider == RunProvider::Codex
+        && exit_code != 0
+        && !completed_turn
+        && stderr.is_some_and(|bytes| {
+            bytes.split(|&b| b == b'\n').any(|line| {
+                let Ok(line) = std::str::from_utf8(line) else {
+                    return false;
+                };
+                (line.contains("codex_login::auth")
+                    && line.contains("refresh")
+                    && line.contains("status=401"))
+                    || (line.starts_with("ERROR:")
+                        && line.contains("token")
+                        && line.contains("refresh")
+                        && line.contains("sign in"))
+            })
+        })
+}
+
 fn diagnostic_for(text: &str) -> (&'static str, &'static str) {
+    if text == "codex_login_failed" {
+        return (
+            "codex_login_failed",
+            "Run `codex login` for the intended profile or pass --source-profile with a signed-in Codex profile directory.",
+        );
+    }
     let words = text.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
     for word in words {
+        if word == "task_id_already_used" {
+            return (
+                "task_id_already_used",
+                "Recover the receipt from the original run's --out-dir. If unavailable, contact the task issuer before starting another run.",
+            );
+        }
         if let Some(&entry) = noldor::protocol::RUN_REMEDIATIONS
             .iter()
             .find(|(code, _)| *code == word)
@@ -12375,6 +12462,7 @@ fn ensure_runner_active(shutdown: &AtomicBool) -> Result<()> {
 enum StopReason {
     Signal,
     Timeout,
+    DuplicateTask,
 }
 
 impl StopReason {
@@ -12382,6 +12470,7 @@ impl StopReason {
         match self {
             Self::Signal => "shutdown signal received",
             Self::Timeout => "provider CLI wall-clock timeout expired",
+            Self::DuplicateTask => "verifier rejected the run: task_id_already_used",
         }
     }
 }
@@ -12481,6 +12570,48 @@ fn effective_run_scrub_local_paths(scrub_home_paths: bool, allow_tools: bool) ->
     scrub_home_paths || !allow_tools
 }
 
+const WESTMARCH_VERIFIER: &str = "verifier.westmarch.org:9444";
+
+impl Cmd {
+    fn apply_westmarch_preset(&mut self) {
+        let Self::Run {
+            westmarch: Some(pin),
+            verifier,
+            verifier_pubkey,
+            summary_only,
+            redact_summary_text,
+            commit_before_decrypt,
+            scrub_home_paths,
+            reasoning_effort,
+            model_policy,
+            ..
+        } = self
+        else {
+            return;
+        };
+        *verifier = Some(WESTMARCH_VERIFIER.to_owned());
+        *verifier_pubkey = Some(pin.clone());
+        *summary_only = true;
+        *redact_summary_text = true;
+        *commit_before_decrypt = true;
+        *scrub_home_paths = true;
+        if reasoning_effort.is_none() && model_policy.min_reasoning_effort.is_none() {
+            *reasoning_effort = Some(ReasoningEffort::High);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct InvalidWestmarchPin;
+
+impl std::fmt::Display for InvalidWestmarchPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("could not read a valid Westmarch verifier public key")
+    }
+}
+
+impl std::error::Error for InvalidWestmarchPin {}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_run(
     provider: RunProvider,
@@ -12571,7 +12702,14 @@ async fn cmd_run(
                 verifier_pubkey_path.as_deref(),
                 allow_unpinned_verifier,
                 "run",
-            )?;
+            )
+            .map_err(|err| {
+                if raw_verifier == WESTMARCH_VERIFIER && verifier_pubkey_path.is_some() {
+                    InvalidWestmarchPin.into()
+                } else {
+                    err
+                }
+            })?;
             let addr = resolve_verifier_endpoint_spec(&spec).await?;
             if enforce_unique_task_nullifier
                 || allow_shared_google_consumer_project
@@ -12751,8 +12889,11 @@ async fn cmd_run(
         Arc::new(StdMutex::new(BoundedAuditTracker::unbounded()));
     let local_ws_audit_failures: Arc<StdMutex<BoundedAuditTracker>> =
         Arc::new(StdMutex::new(BoundedAuditTracker::unbounded()));
-    let recorded_sybil_errors: Arc<StdMutex<BoundedErrorLog>> =
-        Arc::new(StdMutex::new(BoundedErrorLog::default()));
+    let (duplicate_task, mut duplicate_task_rx) = tokio::sync::watch::channel(false);
+    let recorded_sybil_errors = Arc::new(RunSybilErrors {
+        log: StdMutex::default(),
+        duplicate_task,
+    });
     let saw_retryable = Arc::new(AtomicBool::new(false));
     let recorded_policy_errors: Arc<StdMutex<BoundedErrorLog>> =
         Arc::new(StdMutex::new(BoundedErrorLog::default()));
@@ -13018,7 +13159,11 @@ async fn cmd_run(
     });
     let mut timed_out = false;
     let stop = async {
-        let reason = child_stop_requested(timeout_secs, wait_for_shutdown_signal()).await;
+        let reason = tokio::select! {
+            biased;
+            Ok(()) = duplicate_task_rx.changed() => StopReason::DuplicateTask,
+            reason = child_stop_requested(timeout_secs, wait_for_shutdown_signal()) => reason,
+        };
         timed_out = reason == StopReason::Timeout;
         reason
     };
@@ -13337,6 +13482,7 @@ async fn cmd_run(
     drop(workspace);
 
     let sybil_errs = recorded_sybil_errors
+        .log
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
@@ -13498,6 +13644,12 @@ async fn cmd_run(
     let final_cli_output = audited_child.cli_output;
     let cli_output_redacted = audited_child.cli_output_redacted;
 
+    let login_failed = codex_login_failed(
+        provider,
+        exit_code,
+        produced_any || audits.iter().any(|audit| audit.turns_completed > 0),
+        audited_child.filtered_stderr.as_deref(),
+    );
     if let Some(mut clean_stderr) = audited_child.filtered_stderr {
         let mut stderr_lock = std::io::stderr().lock();
         let _ = std::io::Write::write_all(&mut stderr_lock, &clean_stderr);
@@ -13508,7 +13660,9 @@ async fn cmd_run(
         eprintln!("[run] child CLI stderr omitted ({reason})");
     }
 
+    let duplicate_task = *duplicate_task_rx.borrow();
     let failed = timed_out
+        || duplicate_task
         || prompt_write_failed
         || exit_code != 0
         || !produced_any
@@ -13524,7 +13678,9 @@ async fn cmd_run(
         || has_incomplete_response_audit
         || policy_verified == Some(false);
     let diagnostic = failed.then(|| {
-        let (code, reason) = if timed_out {
+        let (code, reason) = if duplicate_task {
+            ("task_id_already_used", "verifier rejected the turn")
+        } else if timed_out {
             (
                 "child_timeout",
                 "provider CLI exceeded its wall-clock limit",
@@ -13537,6 +13693,8 @@ async fn cmd_run(
             .find(|(code, _)| *code != "run_failed")
         {
             (code, "verifier rejected the turn")
+        } else if login_failed && sybil_errs.is_empty() && policy_errs.is_empty() {
+            ("codex_login_failed", "Codex could not refresh its sign-in")
         } else if saw_retryable.load(Ordering::Relaxed)
             && anti_body_tamper_ok
             && !produced_any
@@ -13554,6 +13712,18 @@ async fn cmd_run(
         eprintln!("[run] {code}. {hint}");
         (code, reason, hint)
     });
+    if effective_summary_only && produced_any {
+        eprintln!(
+            "[run] Summary receipt files: {}. Turns covered: {}. {}",
+            sum_verify.summaries_count,
+            sum_verify.total_turns_count,
+            if ephemeral_verifier {
+                "Signed locally for testing."
+            } else {
+                "Signed by the external verifier. No receipt has been uploaded."
+            }
+        );
+    }
     let summary = RunSummaryOutput {
         error_code: diagnostic.map(|d| d.0),
         error_reason: diagnostic.map(|d| d.1),
@@ -13572,12 +13742,15 @@ async fn cmd_run(
         out_dir: out_dir.display().to_string(),
         exit_code,
         receipts_count,
+        summary_receipts_count: sum_verify.summaries_count,
+        summary_turns_count: sum_verify.total_turns_count,
         receipt_files,
         summary_receipt_files,
         audit_archive_files,
         all_receipts_verified: produced_any
             && !prompt_write_failed
             && !timed_out
+            && !duplicate_task
             && sybil_errs.is_empty()
             && policy_errs.is_empty()
             && secret_leak_errs.is_empty()
@@ -13603,6 +13776,10 @@ async fn cmd_run(
 
     println!("{}", serde_json::to_string_pretty(&summary)?);
     *summary_written = true;
+    if duplicate_task {
+        let (code, hint) = diagnostic_for("task_id_already_used");
+        bail!("{code}. {hint}");
+    }
     if timed_out {
         bail!("child_timeout. Provider CLI exceeded its wall-clock limit");
     }
@@ -13653,6 +13830,9 @@ async fn cmd_run(
             "SYBIL_DUPLICATE: anti-Sybil nullifier check rejected run: {}",
             sybil_errs.format_joined()
         );
+    }
+    if let Some(("codex_login_failed", reason, hint)) = diagnostic {
+        bail!("codex_login_failed. {reason}. {hint}");
     }
     if !policy_errs.is_empty() || policy_verified == Some(false) {
         bail!(
@@ -14765,6 +14945,57 @@ mod tests {
         );
         assert_eq!(RETRYABLE_HTTP_RESPONSE, b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         Ok(())
+    }
+
+    #[test]
+    fn codex_login_failure_requires_a_failed_run_before_the_first_turn() {
+        let stderr = Some(&b"codex_login::auth refresh rejected status=401 fixture_marker"[..]);
+        assert!(codex_login_failed(RunProvider::Codex, 1, false, stderr));
+        assert!(!codex_login_failed(RunProvider::Claude, 1, false, stderr));
+        assert!(!codex_login_failed(RunProvider::Codex, 0, false, stderr));
+        assert!(!codex_login_failed(RunProvider::Codex, 1, true, stderr));
+        assert!(!codex_login_failed(RunProvider::Codex, 1, false, None));
+        assert!(!codex_login_failed(
+            RunProvider::Codex,
+            1,
+            false,
+            Some(b"unrelated status=401")
+        ));
+        let (code, hint) = diagnostic_for("codex_login_failed");
+        assert_eq!(code, "codex_login_failed");
+        assert!(hint.contains("codex login") && hint.contains("--source-profile"));
+        assert!(!hint.contains("fixture_marker"));
+    }
+
+    #[tokio::test]
+    async fn duplicate_task_stops_provider_even_when_error_samples_are_full() {
+        assert!(
+            diagnostic_for("task_id_already_used")
+                .1
+                .contains("--out-dir")
+        );
+        let (duplicate_task, mut rx) = tokio::sync::watch::channel(false);
+        let errors = RunSybilErrors {
+            log: StdMutex::default(),
+            duplicate_task,
+        };
+        for _ in 0..MAX_RECORDED_DAEMON_ERRORS {
+            errors.record("SYBIL_DUPLICATE: assistant_turn_mismatch.");
+        }
+        assert!(!rx.has_changed().unwrap());
+        errors.record("PRE_SEND_REJECTED SYBIL_DUPLICATE: task_id_already_used.");
+        assert!(rx.has_changed().unwrap());
+        rx.changed().await.unwrap();
+        assert!(*rx.borrow());
+        assert_eq!(
+            errors.log.lock().unwrap().total,
+            MAX_RECORDED_DAEMON_ERRORS + 1
+        );
+        assert!(
+            StopReason::DuplicateTask
+                .diagnostic()
+                .contains("task_id_already_used")
+        );
     }
 
     #[test]
@@ -24755,6 +24986,78 @@ mod tests {
             }
             _ => panic!("expected Run command"),
         }
+    }
+
+    #[test]
+    fn westmarch_research_is_explicit_pinned_and_tool_access_is_opt_in() -> Result<()> {
+        let base = [
+            "noldor",
+            "run",
+            "--provider",
+            "codex",
+            "--out-dir",
+            "output",
+            "--prompt",
+            "Compare the orbital periods.",
+        ];
+        let parse = |flags: &[&str]| -> Result<Cmd> {
+            let mut cmd = Cli::try_parse_from(base.into_iter().chain(flags.iter().copied()))?.cmd;
+            cmd.apply_westmarch_preset();
+            Ok(cmd)
+        };
+        let task = ["--task-id", "orbit-study"];
+        let hosted = ["--westmarch", "pin.json"];
+        assert!(parse(&hosted).is_err());
+        let args = [task, hosted].concat();
+        for conflict in [
+            &["--verifier", "127.0.0.1:7443"][..],
+            &["--verifier-pubkey", "other.json"],
+            &["--allow-unpinned-verifier"],
+        ] {
+            assert!(parse(&[args.as_slice(), conflict].concat()).is_err());
+        }
+        assert!(matches!(
+            parse(&task)?,
+            Cmd::Run {
+                verifier: None,
+                verifier_pubkey: None,
+                summary_only: false,
+                commit_before_decrypt: false,
+                reasoning_effort: None,
+                ..
+            }
+        ));
+        let Cmd::Run {
+            verifier,
+            verifier_pubkey,
+            summary_only: true,
+            redact_summary_text: true,
+            scrub_home_paths: true,
+            commit_before_decrypt: true,
+            require_commit_before_decrypt: false,
+            allow_tools: false,
+            allow_unpinned_verifier: false,
+            unsafe_extra_args: false,
+            reasoning_effort: Some(ReasoningEffort::High),
+            ..
+        } = parse(&args)?
+        else {
+            panic!("unexpected preset defaults")
+        };
+        assert_eq!(verifier.as_deref(), Some("verifier.westmarch.org:9444"));
+        assert_eq!(verifier_pubkey.as_deref(), Some(Path::new("pin.json")));
+        let mut explicit = args;
+        explicit.extend(["--allow-tools", "--reasoning-effort", "xhigh"]);
+        assert!(matches!(
+            parse(&explicit)?,
+            Cmd::Run {
+                allow_tools: true,
+                scrub_home_paths: true,
+                reasoning_effort: Some(ReasoningEffort::XHigh),
+                ..
+            }
+        ));
+        Ok(())
     }
 
     #[test]

@@ -769,7 +769,7 @@ fn linux_read_xattr_bytes(
         let err = io::Error::last_os_error();
         if matches!(
             err.raw_os_error(),
-            Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+            Some(e) if e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP
         ) {
             return Ok(None);
         }
@@ -804,7 +804,7 @@ fn linux_read_xattr_bytes(
         let err = io::Error::last_os_error();
         if matches!(
             err.raw_os_error(),
-            Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+            Some(e) if e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP
         ) {
             return Ok(None);
         }
@@ -919,7 +919,7 @@ fn clear_and_verify_no_unsafe_acl_on_fd(
             let err = io::Error::last_os_error();
             if !matches!(
                 err.raw_os_error(),
-                Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+                Some(e) if e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP
             ) {
                 return Err(err).with_context(|| {
                     format!(
@@ -21222,7 +21222,8 @@ pub(crate) mod tests {
             let target = dir.path().join("inode-pin.key");
             let staged = stage_private_temp_file(&target, valid_key_v1, "audit key").unwrap();
             let tmp_path = staged.tmp_path.clone();
-            fs::remove_file(&tmp_path).unwrap();
+            // Keep the first inode allocated so the replacement always has a distinct identity.
+            fs::rename(&tmp_path, dir.path().join("original-stage")).unwrap();
             fs::write(&tmp_path, b"attacker-replacement-bytes").unwrap();
             fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).unwrap();
             let replace_err = staged

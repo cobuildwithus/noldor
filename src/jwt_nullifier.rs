@@ -3320,7 +3320,7 @@ fn linux_read_posix_acl_xattr(
         let err = std::io::Error::last_os_error();
         if matches!(
             err.raw_os_error(),
-            Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+            Some(e) if e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP
         ) {
             return Ok(None);
         }
@@ -3356,7 +3356,7 @@ fn linux_read_posix_acl_xattr(
         let err = std::io::Error::last_os_error();
         if matches!(
             err.raw_os_error(),
-            Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+            Some(e) if e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP
         ) {
             return Ok(None);
         }
@@ -3583,7 +3583,7 @@ fn clear_and_verify_no_unsafe_acl_on_fd(
             let err = std::io::Error::last_os_error();
             if !matches!(
                 err.raw_os_error(),
-                Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+                Some(e) if e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP
             ) {
                 return Err(err).with_context(|| {
                     format!(
