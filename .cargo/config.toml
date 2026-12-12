@@ -1,0 +1,7 @@
+# The pinned RustCrypto crates opt in to runtime detection on AArch64.
+[target.'cfg(all(target_arch = "aarch64", target_os = "macos"))']
+rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8"]
+
+# Keep generic Linux binaries usable on AES-only cores without PMULL.
+[target.'cfg(all(target_arch = "aarch64", target_os = "linux"))']
+rustflags = ["--cfg", "aes_armv8"]

@@ -2360,13 +2360,16 @@ impl WsStreamDecoder {
 /// Returns `true` if `json_text` is a client Codex WebSocket turn-initiating JSON event
 /// (`"type"` is `"response.create"` or `"response.append"`).
 pub fn is_codex_ws_turn_request(json_text: &str) -> bool {
-    let Ok(val) = crate::policy::parse_json_str_no_duplicate_keys(json_text) else {
-        return false;
-    };
+    parse_codex_ws_turn_request(json_text).is_some()
+}
+
+pub(crate) fn parse_codex_ws_turn_request(json_text: &str) -> Option<Value> {
+    let val = crate::policy::parse_json_str_no_duplicate_keys(json_text).ok()?;
     matches!(
         val.get("type").and_then(Value::as_str),
         Some("response.create" | "response.append")
     )
+    .then_some(val)
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {

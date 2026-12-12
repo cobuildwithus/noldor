@@ -1,6 +1,6 @@
 [package]
 name = "noldor"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -11,6 +11,13 @@ keywords = ["zktls", "post-quantum", "cnsa2", "attestation", "llm"]
 categories = ["cryptography", "command-line-utilities", "network-programming"]
 
 [workspace]
+members = ["crates/clmul", "crates/mpz-fields"]
+
+# Use stable PMULL for MPZ's block products and Ferret's GF(2^128) inner products.
+# The pinned clmul backend needs nightly and mpz-fields uses scalar arithmetic on ARM.
+[patch."https://github.com/tlsnotary/mpz2"]
+clmul = { path = "crates/clmul" }
+mpz-fields = { path = "crates/mpz-fields" }
 
 [features]
 postgres = ["dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:deadpool-postgres", "dep:rustls", "dep:webpki-roots", "dep:rustls-pemfile"]
@@ -69,6 +76,12 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = { version = "1.8", features = ["zeroize_derive"] }
 zstd = "0.13"
+
+# Enable runtime-detected hashes for the signing dependencies. The pinned
+# Linux detector treats SHA3 and SHA512 as a pair. Only opt in for compatible CPUs.
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", all(target_os = "linux", noldor_arm_hashes))))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+sha3 = { version = "0.10", features = ["asm"] }
 
 [dev-dependencies]
 mpz-common = { git = "https://github.com/tlsnotary/mpz2", rev = "23e2cc08ed11ae86d71f72fb968f1273d70c9e88", features = ["test-utils"] }

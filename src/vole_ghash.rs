@@ -143,6 +143,23 @@ pub fn ghash_mul_bytes(a: &[u8; 16], b: &[u8; 16]) -> [u8; 16] {
     ghash_block_to_bytes(bytes_to_ghash_block(a).gfmul(bytes_to_ghash_block(b)))
 }
 
+/// Multiply by X in mpz's little-endian polynomial representation. A carry
+/// reduces X^128 to X^7 + X^2 + X + 1 without branching on secret data.
+#[inline]
+fn mul_x(x: u128) -> u128 {
+    (x << 1) ^ (0x87 & (x >> 127).wrapping_neg())
+}
+
+/// Evaluate sum_i element(i) * X^i in Horner order. The fixed monomials
+/// need neither general field multiplications nor a permuted scratch array.
+#[inline]
+fn pack_monomials(element: impl Fn(usize) -> Block) -> Block {
+    let packed = (0..128).rev().fold(0, |acc, i| {
+        mul_x(acc) ^ u128::from_le_bytes(element(i).to_bytes())
+    });
+    Block::new(packed.to_le_bytes())
+}
+
 /// Packs 128 per-bit `mpz_zk` MACs for an `Array<U8, 16>` into a single $\mathbb{F}_{2^{128}}$
 /// VOLE MAC in GHASH (`Block::gfmul`) representation.
 ///
@@ -160,12 +177,7 @@ pub fn macs_to_ghash_vole(macs: &[Mac]) -> Block {
     );
     // `Array<U8, 16>` stores bytes 0..16 with each byte's bits in Lsb0 order (bit 0..7).
     // GHASH bit `k = 8*q + r` corresponds to byte `q`, bit `(7 - r)` = index `8*q + (7 - r) = k ^ 7`.
-    let mut permuted: [Block; 128] = std::array::from_fn(|k| *macs[k ^ 7].as_block());
-    let result = Block::inn_prdt_red(&permuted, &Block::MONOMIAL);
-    for blk in &mut permuted {
-        zeroize_block(blk);
-    }
-    result
+    pack_monomials(|k| *macs[k ^ 7].as_block())
 }
 
 /// Packs 128 per-bit `mpz_zk` Keys for an `Array<U8, 16>` into a single $\mathbb{F}_{2^{128}}$
@@ -183,18 +195,13 @@ pub fn keys_to_ghash_vole(keys: &[Key]) -> Block {
         "keys_to_ghash_vole requires exactly 128 keys, got {}",
         keys.len()
     );
-    let mut permuted: [Block; 128] = std::array::from_fn(|k| *keys[k ^ 7].as_block());
-    let result = Block::inn_prdt_red(&permuted, &Block::MONOMIAL);
-    for blk in &mut permuted {
-        zeroize_block(blk);
-    }
-    result
+    pack_monomials(|k| *keys[k ^ 7].as_block())
 }
 
 /// Packs 128 RCOT sender keys into a single extension-field VOLE key in $\mathbb{F}_{2^{128}}$.
 #[inline]
 pub fn pack_rcot_block_sender(keys: &[Block; 128]) -> Block {
-    Block::inn_prdt_red(keys, &Block::MONOMIAL)
+    pack_monomials(|i| keys[i])
 }
 
 /// Packs 128 RCOT receiver `(choices, msgs)` into `(val, mac)` in $\mathbb{F}_{2^{128}}$
@@ -206,7 +213,7 @@ pub fn pack_rcot_block_receiver(choices: &[bool; 128], msgs: &[Block; 128]) -> (
         bytes[i / 8] |= u8::from(choice) << (i % 8);
     }
     let val = Block::new(bytes);
-    let mac = Block::inn_prdt_red(msgs, &Block::MONOMIAL);
+    let mac = pack_monomials(|i| msgs[i]);
     (val, mac)
 }
 
@@ -454,13 +461,49 @@ pub fn compute_t_pub_verifier(
 // 4. Malicious-Sender-Secure (tau = 3) + QS-2-Bound Authenticated OLE-GHASH
 // ============================================================================
 
+// MPZ's pinned serio codec uses bincode 1 with fixed-width little-endian
+// integers. Each correction block is exactly one u128 on that wire. Keep
+// the vector length in blocks and preserve arrays in human-readable formats.
+mod wire_blocks {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(blocks: &[[u8; 16]], s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            blocks.serialize(s)
+        } else {
+            s.collect_seq(blocks.iter().copied().map(u128::from_le_bytes))
+        }
+    }
+
+    // Use the same layout as the destination so collecting can reuse the
+    // allocation. Serde's Vec decoder still bounds preallocation on bad input.
+    #[repr(transparent)]
+    struct Word([u8; 16]);
+
+    impl<'de> Deserialize<'de> for Word {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            u128::deserialize(d).map(|n| Self(n.to_le_bytes()))
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<[u8; 16]>, D::Error> {
+        if d.is_human_readable() {
+            return Vec::deserialize(d);
+        }
+        let words = Vec::<Word>::deserialize(d)?;
+        Ok(words.into_iter().map(|word| word.0).collect())
+    }
+}
+
 /// Round-1 Verifier -> Prover message carrying a fresh Verifier-chosen `ole_nonce`
-/// (ensuring `tcr_hash` tweak uniqueness under long-lived `delta_v`) and COPE correlation
+/// (ensuring `tcr_pads` tweak uniqueness under long-lived `delta_v`) and COPE correlation
 /// corrections for both the GHASH power values `P_t` and their QS-2 MACs `M_{P_t}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MascotOleV1Msg {
     pub ole_nonce: [u8; 32],
+    #[serde(with = "wire_blocks")]
     pub corr_p: Vec<[u8; 16]>,
+    #[serde(with = "wire_blocks")]
     pub corr_m: Vec<[u8; 16]>,
 }
 
@@ -483,7 +526,9 @@ pub struct MascotOleCheckResp {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MascotOleP1Msg {
     pub r_seed: [u8; 32],
+    #[serde(with = "wire_blocks")]
     pub eps: Vec<[u8; 16]>,
+    #[serde(with = "wire_blocks")]
     pub m_eps: Vec<[u8; 16]>,
 }
 
@@ -650,20 +695,28 @@ impl Drop for MascotProverState {
     }
 }
 
-/// Tweakable correlation-robust hash built from BLAKE3 with explicit domain & tweak separation.
+/// Hash the two domain-separated pads for one OT key. Their inputs differ
+/// by one byte. Wipe one fixed transcript instead of initializing and
+/// scrubbing a full incremental BLAKE3 tree for each short hash.
 #[inline]
-fn tcr_hash(sid: &[u8; 32], t: u32, j: u8, i: u8, is_mac: u8, mut x: Block) -> Block {
-    let mut hasher = ZeroizeRawGuard::new(Hasher::new());
-    hasher.update(MASCOT_TCR_DOMAIN);
-    hasher.update(sid);
-    hasher.update(&t.to_le_bytes());
-    hasher.update(&[j, i, is_mac]);
-    hasher.update(x.as_bytes());
+fn tcr_pads(sid: &[u8; 32], t: u32, j: u8, i: u8, mut x: Block) -> (Block, Block) {
+    const SID: usize = MASCOT_TCR_DOMAIN.len();
+    const T: usize = SID + 32;
+    const J: usize = T + 4;
+    const MAC: usize = J + 2;
+    let mut input = Zeroizing::new([0u8; MAC + 1 + 16]);
+    input[..SID].copy_from_slice(MASCOT_TCR_DOMAIN);
+    input[SID..T].copy_from_slice(sid);
+    input[T..J].copy_from_slice(&t.to_le_bytes());
+    input[J..MAC].copy_from_slice(&[j, i]);
+    input[MAC + 1..].copy_from_slice(x.as_bytes());
     zeroize_block(&mut x);
-    let digest = ZeroizeRawGuard::new(hasher.finalize());
-    let mut out = Zeroizing::new([0u8; 16]);
-    out.copy_from_slice(&digest.as_bytes()[..16]);
-    Block::new(*out)
+    let mut pad = |is_mac| {
+        input[MAC] = is_mac;
+        let digest = ZeroizeRawGuard::new(blake3::hash(&*input));
+        Block::new(digest.as_bytes()[..16].try_into().unwrap())
+    };
+    (pad(0), pad(1))
 }
 
 /// Expands `(r_seed, ole_nonce, effective_sid)` into `k * MASCOT_TAU` non-zero
@@ -775,10 +828,14 @@ pub fn mascot_ole_verifier_round1(
         let mut u_m_t = [Block::ZERO; MASCOT_TAU];
 
         // The products are independent of the repetition. Keep corrections in (t, j, i) order.
-        let mut products = ZeroizeRawGuard::new([(Block::ZERO, Block::ZERO); 128]);
-        for (i, product) in products.iter_mut().enumerate() {
-            let mono = Block::MONOMIAL[i];
-            *product = (p_elem.val.gfmul(mono), p_elem.mac.gfmul(mono));
+        let mut products = ZeroizeRawGuard::new([(0u128, 0u128); 128]);
+        products[0] = (
+            u128::from_le_bytes(p_elem.val.to_bytes()),
+            u128::from_le_bytes(p_elem.mac.to_bytes()),
+        );
+        for i in 1..128 {
+            let (val, mac) = products[i - 1];
+            products[i] = (mul_x(val), mul_x(mac));
         }
 
         for j in 0..MASCOT_TAU {
@@ -795,13 +852,11 @@ pub fn mascot_ole_verifier_round1(
                 let key0 = keys_slice[i];
                 let key1 = key0 ^ delta_v;
 
-                let pad0_p = tcr_hash(&effective_sid, t as u32, j as u8, i as u8, 0, key0);
-                let pad1_p = tcr_hash(&effective_sid, t as u32, j as u8, i as u8, 0, key1);
-                let pad0_m = tcr_hash(&effective_sid, t as u32, j as u8, i as u8, 1, key0);
-                let pad1_m = tcr_hash(&effective_sid, t as u32, j as u8, i as u8, 1, key1);
+                let (pad0_p, pad0_m) = tcr_pads(&effective_sid, t as u32, j as u8, i as u8, key0);
+                let (pad1_p, pad1_m) = tcr_pads(&effective_sid, t as u32, j as u8, i as u8, key1);
 
-                let cp = pad0_p ^ pad1_p ^ products[i].0;
-                let cm = pad0_m ^ pad1_m ^ products[i].1;
+                let cp = pad0_p ^ pad1_p ^ Block::new(products[i].0.to_le_bytes());
+                let cm = pad0_m ^ pad1_m ^ Block::new(products[i].1.to_le_bytes());
 
                 corr_p.push(cp.to_bytes());
                 corr_m.push(cm.to_bytes());
@@ -964,8 +1019,7 @@ pub fn mascot_ole_prover_prepare_check(
                 let choice_ct = Choice::from(u8::from(choices_slice[i]));
                 let msg = msgs_slice[i];
 
-                let pad_b_p = tcr_hash(&effective_sid, t as u32, j as u8, i as u8, 0, msg);
-                let pad_b_m = tcr_hash(&effective_sid, t as u32, j as u8, i as u8, 1, msg);
+                let (pad_b_p, pad_b_m) = tcr_pads(&effective_sid, t as u32, j as u8, i as u8, msg);
 
                 let corr_p_raw = corr_p_slice[i];
                 let corr_m_raw = corr_m_slice[i];
@@ -2096,7 +2150,7 @@ mod tests {
                 &bad_nonce_resp,
             )
             .is_err(),
-            "prover_verify_check must reject mismatched ole_nonce (tcr_hash & s_seed weights diverge)"
+            "prover_verify_check must reject mismatched ole_nonce (tcr_pads & s_seed weights diverge)"
         );
 
         // --- Edge case: k = 0 secret blocks ---
@@ -2263,6 +2317,113 @@ mod tests {
     }
 
     #[test]
+    fn carryless_products_match_polynomial_basis_and_independent_field() {
+        use mpz_fields::gf2_128::Gf2_128;
+
+        // Check both halves before reduction, including every lane boundary.
+        for i in 0..128 {
+            for j in 0..128 {
+                let (lo, hi) = Block::MONOMIAL[i].clmul(Block::MONOMIAL[j]);
+                let bit = Block::MONOMIAL[(i + j) % 128];
+                let expected = if i + j < 128 {
+                    (bit, Block::ZERO)
+                } else {
+                    (Block::ZERO, bit)
+                };
+                assert_eq!((lo, hi), expected);
+            }
+        }
+
+        // MPZ fields uses a separate GF(2^128) implementation from MPZ core.
+        let mut rng = StdRng::seed_from_u64(0xf141_c08b);
+        for _ in 0..4096 {
+            let a = Block::random(&mut rng);
+            let b = Block::random(&mut rng);
+            let expected = Gf2_128::from(a) * Gf2_128::from(b);
+            assert_eq!(a.gfmul(b), Block::from(expected));
+        }
+    }
+
+    #[test]
+    fn ferret_inner_products_match_individual_field_operations() {
+        use mpz_fields::{Field, gf2_128::Gf2_128};
+
+        let mut rng = StdRng::seed_from_u64(0xe81b_19aa);
+        for n in [0, 1, 3, 127, 128, 129, 1023, 1024, 1025, 4097] {
+            let mut sample = || {
+                (0..n)
+                    .map(|_| Gf2_128::from(Block::random(&mut rng)))
+                    .collect::<Vec<_>>()
+            };
+            let a = sample();
+            let b = sample();
+            let expected = a
+                .iter()
+                .zip(&b)
+                .fold(Gf2_128::new(0), |acc, (&x, &y)| acc + x * y);
+            assert_eq!(Gf2_128::inner_product(&a, &b), expected);
+        }
+    }
+
+    #[test]
+    fn correction_blocks_keep_existing_ole_wire_and_json() -> Result<()> {
+        let mut rng = StdRng::seed_from_u64(0x3f9a_7ea1);
+        for n in [0, 1, 127, 384, 4096] {
+            let mut blocks = || (0..n).map(|_| rng.random::<[u8; 16]>()).collect::<Vec<_>>();
+            let (a, b) = (blocks(), blocks());
+            let seed = [0x3a; 32];
+            let legacy = bincode::serialize(&(seed, &a, &b))?;
+            let v: MascotOleV1Msg = bincode::deserialize(&legacy)?;
+            let p: MascotOleP1Msg = bincode::deserialize(&legacy)?;
+            assert_eq!((&v.ole_nonce, &v.corr_p, &v.corr_m), (&seed, &a, &b));
+            assert_eq!((&p.r_seed, &p.eps, &p.m_eps), (&seed, &a, &b));
+            assert_eq!(bincode::serialize(&v)?, legacy);
+            assert_eq!(bincode::serialize(&p)?, legacy);
+            assert!(bincode::deserialize::<MascotOleV1Msg>(&legacy[..legacy.len() - 1]).is_err());
+            if n == 1 {
+                let json = serde_json::json!({"ole_nonce": seed, "corr_p": a, "corr_m": b});
+                assert_eq!(serde_json::to_value(&v)?, json);
+                let decoded: MascotOleV1Msg = serde_json::from_value(json)?;
+                assert_eq!(bincode::serialize(&decoded)?, legacy);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_monomials_match_general_field_products() {
+        let mut rng = StdRng::seed_from_u64(0x5eed_781d);
+        for value in [
+            Block::ZERO,
+            Block::ONE,
+            Block::ONES,
+            Block::random(&mut rng),
+        ] {
+            let mut power = u128::from_le_bytes(value.to_bytes());
+            for mono in Block::MONOMIAL {
+                assert_eq!(power.to_le_bytes(), value.gfmul(mono).to_bytes());
+                power = mul_x(power);
+            }
+        }
+
+        let blocks = Block::random_array::<128, _>(&mut rng);
+        let direct = Block::inn_prdt_red(&blocks, &Block::MONOMIAL);
+        assert_eq!(pack_rcot_block_sender(&blocks), direct);
+        assert_eq!(pack_rcot_block_receiver(&[false; 128], &blocks).1, direct);
+
+        let reversed: [Block; 128] = std::array::from_fn(|i| blocks[i ^ 7]);
+        let expected = Block::inn_prdt_red(&reversed, &Block::MONOMIAL);
+        assert_eq!(
+            macs_to_ghash_vole(&Mac::from_blocks(blocks.to_vec())),
+            expected
+        );
+        assert_eq!(
+            keys_to_ghash_vole(&Key::from_blocks(blocks.to_vec())),
+            expected
+        );
+    }
+
+    #[test]
     fn test_constant_time_pack_rcot_block_roundtrip() {
         let mut rng = StdRng::seed_from_u64(0x5eed_c700);
         let delta = Delta::random(&mut rng).into_inner();
@@ -2320,8 +2481,7 @@ mod tests {
     }
 
     #[test]
-    fn test_zeroize_raw_guard_scrubs_inline_bytes_and_tcr_hash_matches_blake3() {
-        // 1. Verify ZeroizeRawGuard::drop overwrites every byte of its inline storage.
+    fn test_zeroize_raw_guard_scrubs_inline_bytes() {
         let mut slot = std::mem::MaybeUninit::new(ZeroizeRawGuard::new([0xA5u8; 64]));
         assert_eq!(&**unsafe { slot.assume_init_ref() }, &[0xA5u8; 64]);
         unsafe {
@@ -2335,18 +2495,28 @@ mod tests {
                 "ZeroizeRawGuard::drop must scrub all inline bytes"
             );
         }
+    }
 
-        // 2. Verify guarded tcr_hash produces the exact reference BLAKE3 digest prefix.
-        let sid = [0x33u8; 32];
-        let x = Block::new([0x7Au8; 16]);
-        let got = tcr_hash(&sid, 7, 2, 19, 1, x);
-        let mut ref_h = Hasher::new();
-        ref_h.update(MASCOT_TCR_DOMAIN);
-        ref_h.update(&sid);
-        ref_h.update(&7u32.to_le_bytes());
-        ref_h.update(&[2u8, 19, 1]);
-        ref_h.update(x.as_bytes());
-        let expected: [u8; 16] = ref_h.finalize().as_bytes()[..16].try_into().unwrap();
-        assert_eq!(got.to_bytes(), expected);
+    #[test]
+    fn paired_pads_match_incremental_blake3_transcripts() {
+        let mut rng = StdRng::seed_from_u64(0x5eed_00b3);
+        for t in [0, 0x0123_4567, u32::MAX] {
+            let sid = rng.random();
+            for j in 0..MASCOT_TAU as u8 {
+                for i in [0, 19, 127] {
+                    let key = Block::random(&mut rng);
+                    let (value, mac) = tcr_pads(&sid, t, j, i, key);
+                    for (selector, pad) in [(0, value), (1, mac)] {
+                        let mut reference = Hasher::new();
+                        reference.update(b"noldor/mascot-tcr-v1");
+                        reference.update(&sid);
+                        reference.update(&t.to_le_bytes());
+                        reference.update(&[j, i, selector]);
+                        reference.update(key.as_bytes());
+                        assert_eq!(pad.as_bytes(), &reference.finalize().as_bytes()[..16]);
+                    }
+                }
+            }
+        }
     }
 }

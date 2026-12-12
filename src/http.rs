@@ -3234,8 +3234,10 @@ async fn read_chunked_body_exact<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<
 /// Decompresses a zstd payload while enforcing strict caps on both decoder window memory
 /// (`2^25 = 32 MiB`) and decompressed output size (`max_bytes`), preventing decompression bombs.
 pub fn zstd_decode_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
-    let mut decoder =
-        zstd::stream::read::Decoder::new(input).context("initialize zstd stream decoder")?;
+    // The bounded input slice already implements BufRead. A second reader
+    // would allocate and copy compressed bytes before every decode.
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(input)
+        .context("initialize zstd stream decoder")?;
     decoder
         .window_log_max(ZSTD_WINDOW_LOG_MAX)
         .context("configure zstd window_log_max")?;
@@ -3264,9 +3266,11 @@ pub fn zstd_decode_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
 /// (computed first when `prev_body` is available), `ZstdFull`, and `Raw`.
 pub fn encode_body_delta(prev_body: Option<&[u8]>, new_body: &[u8]) -> BodyPayload {
     const MIN_SAVINGS: usize = 32;
-    let raw = BodyPayload::Raw(new_body.to_vec());
-    let mut best_size = payload_wire_size(&raw);
-    let mut best = raw;
+    // Bincode's fixed-width length prefix costs the same for every raw
+    // body. Copy the input only when neither compressed representation wins.
+    let mut best_size =
+        payload_wire_size(&BodyPayload::Raw(Vec::new())).saturating_add(new_body.len() as u64);
+    let mut best = None;
     let mut skip_zstd_full = false;
 
     if let Some(prev) = prev_body {
@@ -3303,7 +3307,7 @@ pub fn encode_body_delta(prev_body: Option<&[u8]>, new_body: &[u8]) -> BodyPaylo
             let delta_size = payload_wire_size(&delta);
             if delta_size < best_size {
                 best_size = delta_size;
-                best = delta;
+                best = Some(delta);
             }
 
             // When the delta already reuses at least half of `new_body` and shrunk the payload
@@ -3319,11 +3323,26 @@ pub fn encode_body_delta(prev_body: Option<&[u8]>, new_body: &[u8]) -> BodyPaylo
         let zstd_full = BodyPayload::ZstdFull(zstd_full_bytes);
         let zstd_size = payload_wire_size(&zstd_full);
         if zstd_size < best_size {
-            best = zstd_full;
+            best = Some(zstd_full);
         }
     }
 
-    best
+    best.unwrap_or_else(|| BodyPayload::Raw(new_body.to_vec()))
+}
+
+/// The daemon owns its inbound payload. Move raw data directly into the
+/// guarded request buffer and scrub encoded inputs as soon as decoding ends.
+pub(crate) fn decode_body_delta_owned(
+    prev_body: Option<&[u8]>,
+    payload: BodyPayload,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let mut payload = Zeroizing::new(payload);
+    if let BodyPayload::Raw(bytes) = &mut *payload
+        && bytes.len() <= MAX_BODY_BYTES
+    {
+        return Ok(Zeroizing::new(std::mem::take(bytes)));
+    }
+    decode_body_delta(prev_body, &payload).map(Zeroizing::new)
 }
 
 /// Decodes a `BodyPayload` back into the exact byte-for-byte request body.
@@ -3472,6 +3491,38 @@ pub struct ParsedHttpResponse {
     pub response_model_conflict: bool,
     pub response_text_preview: String,
     pub keep_alive: bool,
+}
+
+/// A completed response can use the wire buffer directly unless dechunking
+/// or decompression produced a separate body. Both are scrubbed on drop.
+pub(crate) enum CompletedHttpBody {
+    InWire {
+        wire: Zeroizing<Vec<u8>>,
+        range: std::ops::Range<usize>,
+    },
+    Decoded {
+        wire: Zeroizing<Vec<u8>>,
+        body: Zeroizing<Vec<u8>>,
+    },
+}
+
+impl std::ops::Deref for CompletedHttpBody {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::InWire { wire, range } => &wire[range.clone()],
+            Self::Decoded { body, .. } => body,
+        }
+    }
+}
+
+impl CompletedHttpBody {
+    pub(crate) fn into_wire(self) -> Zeroizing<Vec<u8>> {
+        match self {
+            Self::InWire { wire, .. } | Self::Decoded { wire, .. } => wire,
+        }
+    }
 }
 
 impl ParsedHttpResponse {
@@ -4120,6 +4171,14 @@ impl HttpResponseStreamTracker {
     /// Produces a structured `ParsedHttpResponse` (dechunked and decompressed if `gzip`/`zstd`)
     /// once the response is complete. Propagates decompression errors instead of swallowing them.
     pub fn parsed_summary(&self) -> Result<ParsedHttpResponse> {
+        let (mut summary, body) = self.summary_and_body()?;
+        summary.body = body.into_owned();
+        Ok(summary)
+    }
+
+    /// Return the body separately from the metadata so the caller can
+    /// either borrow it or transfer the original allocation.
+    fn summary_and_body(&self) -> Result<(ParsedHttpResponse, Cow<'_, [u8]>)> {
         if self.framing_only {
             bail!("HTTP response stream tracker is in framing-only mode (summary unavailable)");
         }
@@ -4185,19 +4244,48 @@ impl HttpResponseStreamTracker {
             }
         }
 
-        Ok(ParsedHttpResponse {
+        let metadata = ParsedHttpResponse {
             status_line,
             status_code,
             headers: self.headers.clone(),
             raw_final_secret_headers: self.final_secret_headers.clone(),
             extra_secret_header_values,
             extra_secret_headers: self.accumulated_extra_secret_headers.clone(),
-            body: decoded_body.into_owned(),
+            body: Vec::new(),
             response_model: summary.model,
             response_model_conflict: summary.model_conflict,
             response_text_preview,
             keep_alive: self.keep_alive,
-        })
+        };
+        Ok((metadata, decoded_body))
+    }
+
+    /// Validate framing and content decoding before handing off any bytes.
+    /// Keep a second, original wire buffer only for a deferred release.
+    pub(crate) fn into_summary_and_body(
+        mut self,
+        keep_wire: bool,
+    ) -> Result<(ParsedHttpResponse, CompletedHttpBody)> {
+        let (metadata, decoded) = self.summary_and_body()?;
+        let body = match decoded {
+            Cow::Owned(bytes) => Zeroizing::new(bytes),
+            Cow::Borrowed(bytes) => {
+                let len = bytes.len();
+                if let ResponseFraming::Chunked(st) = &mut self.framing {
+                    Zeroizing::new(std::mem::take(&mut st.decoded_body))
+                } else {
+                    let range = self.body_start..self.body_start + len;
+                    let wire = Zeroizing::new(std::mem::take(&mut self.raw));
+                    return Ok((metadata, CompletedHttpBody::InWire { wire, range }));
+                }
+            }
+        };
+        let wire = if keep_wire {
+            Zeroizing::new(std::mem::take(&mut self.raw))
+        } else {
+            Zeroizing::default()
+        };
+        Ok((metadata, CompletedHttpBody::Decoded { wire, body }))
     }
 
     fn parse_response_headers(&mut self, head_end: usize) -> Result<()> {
@@ -4695,13 +4783,16 @@ pub fn parse_request_model_and_summary(
     let Ok(val) = crate::policy::parse_json_value_no_duplicate_keys(trimmed_json) else {
         return (None, String::new());
     };
+    request_model_and_summary_from_value(&val)
+}
 
+pub(crate) fn request_model_and_summary_from_value(val: &Value) -> (Option<String>, String) {
     let model = val
         .get("model")
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    let prompt = extract_request_prompt_text(&val)
+    let prompt = extract_request_prompt_text(val)
         .map(|s| truncate_chars(s.trim(), PREVIEW_MAX_CHARS))
         .unwrap_or_default();
 
@@ -8062,6 +8153,28 @@ mod tests {
     }
 
     #[test]
+    fn owned_body_delta_moves_raw_and_checks_encoded_payloads() -> Result<()> {
+        let raw = vec![0x7a; 4096];
+        let ptr = raw.as_ptr();
+        let moved = decode_body_delta_owned(None, BodyPayload::Raw(raw))?;
+        assert_eq!(moved.as_ptr(), ptr);
+        let compressed = BodyPayload::ZstdFull(zstd::encode_all(moved.as_slice(), 1)?);
+        assert_eq!(*decode_body_delta_owned(None, compressed)?, *moved);
+        let delta = BodyPayload::PrefixSuffixDelta {
+            prev_body_sha256: Sha256::digest(moved.as_slice()).into(),
+            prefix_len: 12,
+            suffix_len: 4,
+            middle_zstd: false,
+            middle: vec![0x71; 3],
+        };
+        assert!(decode_body_delta_owned(None, delta.clone()).is_err());
+        assert!(decode_body_delta_owned(Some(b"mismatch"), delta.clone()).is_err());
+        let expected = decode_body_delta(Some(&moved), &delta)?;
+        assert_eq!(*decode_body_delta_owned(Some(&moved), delta)?, expected);
+        Ok(())
+    }
+
+    #[test]
     fn test_delta_codec_anthropic_growth_and_sha_mismatch() {
         // Build a ~50 KB Turn-1 Anthropic JSON prompt with realistic, varied conversation turns.
         let mut turn1 = String::from(
@@ -8191,6 +8304,90 @@ mod tests {
         }
         assert!(tracker2.is_complete());
         assert_eq!(tracker2.parsed_summary().unwrap().body, summary.body);
+    }
+
+    #[test]
+    fn response_summary_transfers_only_complete_validated_wire() -> Result<()> {
+        let wire = b"HTTP/1.1 103 Early Hints\r\n\r\n\
+                     HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                     2;x=y\r\n{}\r\n0\r\nX-Result: ready\r\n\r\n";
+        let mut tracker = HttpResponseStreamTracker::new();
+        for (i, part) in wire.chunks(3).enumerate() {
+            tracker.feed(part)?;
+            assert_eq!(tracker.total_wire_bytes(), i * 3 + part.len());
+        }
+        assert_eq!(tracker.parsed_summary()?.body, b"{}");
+
+        let allocation = tracker.raw_bytes().as_ptr();
+        let ResponseFraming::Chunked(st) = &tracker.framing else {
+            panic!("expected chunked response");
+        };
+        let body_allocation = st.decoded_body.as_ptr();
+        let (_, immediate) = tracker.clone().into_summary_and_body(false)?;
+        assert_eq!(&*immediate, b"{}");
+        assert!(immediate.into_wire().is_empty());
+        let (_, body) = tracker.into_summary_and_body(true)?;
+        assert_eq!(body.as_ptr(), body_allocation);
+        assert_eq!(&*body, b"{}");
+        let retained = body.into_wire();
+        assert_eq!(retained.as_ptr(), allocation);
+        assert_eq!(retained.as_slice(), wire);
+
+        let mut partial = HttpResponseStreamTracker::new();
+        partial.feed(&wire[..wire.len() - 1])?;
+        assert!(partial.clone().into_summary_and_body(true).is_err());
+        assert!(partial.feed(b"\nextra").is_err());
+        assert!(partial.into_summary_and_body(true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn response_summary_borrows_fixed_and_eof_wire_bodies() -> Result<()> {
+        for framing in ["Content-Length: 2", "Connection: close"] {
+            let wire =
+                format!("HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\n{framing}\r\n\r\n{{}}");
+            let mut tracker = HttpResponseStreamTracker::new();
+            tracker.feed(wire.as_bytes())?;
+            if !tracker.is_complete() {
+                tracker.mark_eof();
+            }
+            let ptr = tracker.raw_bytes()[wire.len() - 2..].as_ptr();
+            let (metadata, body) = tracker.into_summary_and_body(true)?;
+            assert_eq!(metadata.status_code, 200);
+            assert!(metadata.body.is_empty());
+            assert_eq!(body.as_ptr(), ptr);
+            assert_eq!(&*body, b"{}");
+            assert_eq!(body.into_wire().as_slice(), wire.as_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn response_summary_decodes_chunked_body_before_releasing_wire() -> Result<()> {
+        let compressed = zstd::encode_all(&b"{}"[..], 1)?;
+        let mut wire = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: zstd\r\n\r\n{:x}\r\n",
+            compressed.len()
+        )
+        .into_bytes();
+        let data_start = wire.len();
+        wire.extend_from_slice(&compressed);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+        let mut tracker = HttpResponseStreamTracker::new();
+        tracker.feed(&wire)?;
+        let (_, immediate) = tracker.clone().into_summary_and_body(false)?;
+        assert_eq!(&*immediate, b"{}");
+        assert!(immediate.into_wire().is_empty());
+        let (_, body) = tracker.into_summary_and_body(true)?;
+        assert_eq!(&*body, b"{}");
+        assert_eq!(body.into_wire().as_slice(), wire);
+
+        wire[data_start] ^= 1;
+        let mut malformed = HttpResponseStreamTracker::new();
+        malformed.feed(&wire)?;
+        assert!(malformed.parsed_summary().is_err());
+        assert!(malformed.into_summary_and_body(true).is_err());
+        Ok(())
     }
 
     #[test]
@@ -8460,6 +8657,20 @@ mod tests {
             let l = make_layout(bad_req, vec![]);
             assert!(verifier_validate_record0_layout(&l, "api.anthropic.com", 0).is_err());
         }
+    }
+
+    #[test]
+    fn bounded_zstd_checks_all_frames_in_the_input_slice() -> Result<()> {
+        let first = vec![0x1a; 16_385];
+        let last = vec![0x3b; 16_383];
+        let mut encoded = zstd::encode_all(first.as_slice(), 1)?;
+        encoded.extend(zstd::encode_all(last.as_slice(), 1)?);
+        let expected = [first, last].concat();
+        assert_eq!(zstd_decode_bounded(&encoded, expected.len())?, expected);
+        assert!(zstd_decode_bounded(&encoded, expected.len() - 1).is_err());
+        encoded.pop();
+        assert!(zstd_decode_bounded(&encoded, expected.len()).is_err());
+        Ok(())
     }
 
     #[test]

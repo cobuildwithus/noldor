@@ -2,7 +2,13 @@
 //! AES-128-GCM / CTR / GHASH primitives, and Mozilla WebPKI handshake verification
 //! for `noldor` (Approach A: Wire-Identical Verifier-Owned ECDHE).
 
-use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit, aead::AeadInPlace};
+use aes_gcm::{
+    Aes128Gcm, Aes256Gcm, KeyInit,
+    aead::{
+        AeadInPlace, KeySizeUser,
+        consts::{U12, U16},
+    },
+};
 use anyhow::{Context, Result, anyhow, bail};
 use hmac::{Hmac, Mac};
 use ring::agreement::{self, EphemeralPrivateKey, UnparsedPublicKey, X25519};
@@ -10,6 +16,7 @@ use ring::rand::SystemRandom;
 use subtle::ConstantTimeEq as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha384, compress256};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
@@ -164,6 +171,7 @@ impl EphemeralX25519 {
 pub struct RawRecord {
     pub typ: u8,
     pub version: [u8; 2],
+    #[serde(with = "crate::types::wire_bytes")]
     pub payload: Vec<u8>,
 }
 
@@ -2502,6 +2510,143 @@ fn validate_tls13_inner_plaintext(inner_type: u8, plaintext_len: usize) -> Resul
     Ok(())
 }
 
+/// One expanded traffic key. The guard scrubs the AES schedule and GHASH
+/// subkey together when a key update replaces the cipher or the session ends.
+pub(crate) struct TlsRecordCipher<C> {
+    aead: ZeroizeRawGuard<C>,
+}
+
+impl TlsRecordCipher<Aes128Gcm> {
+    pub(crate) fn aes128(key: &[u8; 16]) -> Self {
+        Self {
+            aead: ZeroizeRawGuard::new(Aes128Gcm::new(key.into())),
+        }
+    }
+}
+
+impl TlsRecordCipher<Aes256Gcm> {
+    pub(crate) fn aes256(key: &[u8; 32]) -> Self {
+        Self {
+            aead: ZeroizeRawGuard::new(Aes256Gcm::new(key.into())),
+        }
+    }
+}
+
+impl<C: AeadInPlace<NonceSize = U12, TagSize = U16> + KeySizeUser> TlsRecordCipher<C> {
+    pub(crate) fn encrypt_app_records(
+        &self,
+        iv: &[u8; 12],
+        seq: &mut u64,
+        body: &[u8],
+    ) -> Result<Vec<RawRecord>> {
+        let mut records = Vec::with_capacity(body.len().div_ceil(MAX_TLS_PLAINTEXT));
+        for chunk in body.chunks(MAX_TLS_PLAINTEXT) {
+            let current = *seq;
+            *seq = current
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("TLS client sequence number overflow"))?;
+            records.push(self.encrypt(iv, current, CONTENT_APPLICATION_DATA, chunk)?);
+        }
+        Ok(records)
+    }
+
+    pub(crate) fn decrypt_next(
+        &self,
+        iv: &[u8; 12],
+        seq: &mut u64,
+        rec: Cow<'_, RawRecord>,
+    ) -> Result<(u8, Vec<u8>)> {
+        let next_seq = seq
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("TLS 1.3 server sequence number overflow (u64::MAX)"))?;
+        let res = self.decrypt(iv, *seq, rec)?;
+        *seq = next_seq;
+        Ok(res)
+    }
+
+    fn encrypt(
+        &self,
+        iv: &[u8; 12],
+        seq: u64,
+        inner_type: u8,
+        plaintext: &[u8],
+    ) -> Result<RawRecord> {
+        check_record_sequence(seq)?;
+        validate_tls13_inner_plaintext(inner_type, plaintext.len())?;
+        let total_len = plaintext.len() + 1 + 16;
+        let aad = tls13_record_aad(total_len);
+        let nonce = gcm_nonce(iv, seq);
+        let mut buf = Vec::with_capacity(total_len);
+        buf.extend_from_slice(plaintext);
+        buf.push(inner_type);
+        let tag = self
+            .aead
+            .encrypt_in_place_detached((&nonce).into(), &aad, &mut buf)
+            .map_err(|_| anyhow!("AES-{}-GCM encrypt failed", C::key_size() * 8))?;
+        buf.extend_from_slice(tag.as_slice());
+        Ok(RawRecord {
+            typ: CONTENT_APPLICATION_DATA,
+            version: [0x03, 0x03],
+            payload: buf,
+        })
+    }
+
+    fn decrypt(&self, iv: &[u8; 12], seq: u64, rec: Cow<'_, RawRecord>) -> Result<(u8, Vec<u8>)> {
+        check_record_sequence(seq)?;
+        validate_app_record_bounds(&rec)?;
+        let aad = rec.try_header()?;
+        let nonce = gcm_nonce(iv, seq);
+        // Live records can be opened in place. Replay keeps its ciphertext
+        // for auditing, so only the borrowed path needs a copy.
+        let mut pt = Zeroizing::new(rec.into_owned().payload);
+        let ct_len = pt.len() - 16;
+        let (data, tag) = pt.split_at_mut(ct_len);
+        let tag = aes_gcm::Tag::from_slice(tag);
+        self.aead
+            .decrypt_in_place_detached((&nonce).into(), &aad, data, tag)
+            .map_err(|_| {
+                anyhow!(
+                    "TLS 1.3 AES-{}-GCM tag verification failed at seq={seq}",
+                    C::key_size() * 8
+                )
+            })?;
+        pt.truncate(ct_len);
+        if pt.len() > MAX_TLS_PLAINTEXT + 1 {
+            bail!(
+                "decrypted TLS 1.3 inner plaintext ({} bytes) exceeds maximum {} bytes (RFC 8446 §5.4)",
+                pt.len(),
+                MAX_TLS_PLAINTEXT + 1
+            );
+        }
+        // Strip trailing zero padding per RFC 8446 §5.4 to locate the inner ContentType byte.
+        while pt.last() == Some(&0) {
+            pt.pop();
+        }
+        let inner_type = match pt.last_mut() {
+            Some(last) => {
+                let ty = *last;
+                *last = 0;
+                pt.pop();
+                ty
+            }
+            None => {
+                bail!("TLS 1.3 record contained only zero padding (no inner content type)");
+            }
+        };
+        validate_tls13_inner_plaintext(inner_type, pt.len())?;
+        Ok((inner_type, std::mem::take(&mut *pt)))
+    }
+}
+
+fn check_record_sequence(seq: u64) -> Result<()> {
+    if seq >= MAX_TLS13_RECORDS_PER_KEY {
+        bail!(
+            "TLS 1.3 per-key record sequence limit reached (seq={seq} >= {MAX_TLS13_RECORDS_PER_KEY})"
+        );
+    }
+    Ok(())
+}
+
 /// Encrypts one TLS 1.3 `ApplicationData` record using AES-128-GCM.
 pub fn encrypt_tls13_record(
     key: &[u8; 16],
@@ -2510,28 +2655,7 @@ pub fn encrypt_tls13_record(
     inner_type: u8,
     plaintext: &[u8],
 ) -> Result<RawRecord> {
-    if seq >= MAX_TLS13_RECORDS_PER_KEY {
-        bail!(
-            "TLS 1.3 per-key record sequence limit reached (seq={seq} >= {MAX_TLS13_RECORDS_PER_KEY})"
-        );
-    }
-    validate_tls13_inner_plaintext(inner_type, plaintext.len())?;
-    let total_len = plaintext.len() + 1 + 16;
-    let aad = tls13_record_aad(total_len);
-    let nonce = gcm_nonce(iv, seq);
-    let mut buf = Vec::with_capacity(total_len);
-    buf.extend_from_slice(plaintext);
-    buf.push(inner_type);
-    let cipher = ZeroizeRawGuard::new(Aes128Gcm::new(key.into()));
-    let tag = cipher
-        .encrypt_in_place_detached((&nonce).into(), &aad, &mut buf)
-        .map_err(|_| anyhow!("AES-128-GCM encrypt failed"))?;
-    buf.extend_from_slice(tag.as_slice());
-    Ok(RawRecord {
-        typ: CONTENT_APPLICATION_DATA,
-        version: [0x03, 0x03],
-        payload: buf,
-    })
+    TlsRecordCipher::aes128(key).encrypt(iv, seq, inner_type, plaintext)
 }
 
 /// Decrypts one TLS 1.3 `ApplicationData` record using AES-128-GCM,
@@ -2542,45 +2666,7 @@ pub fn decrypt_tls13_record(
     seq: u64,
     rec: &RawRecord,
 ) -> Result<(u8, Vec<u8>)> {
-    if seq >= MAX_TLS13_RECORDS_PER_KEY {
-        bail!(
-            "TLS 1.3 per-key record sequence limit reached (seq={seq} >= {MAX_TLS13_RECORDS_PER_KEY})"
-        );
-    }
-    validate_app_record_bounds(rec)?;
-    let aad = rec.try_header()?;
-    let nonce = gcm_nonce(iv, seq);
-    let ct_len = rec.payload.len() - 16;
-    let mut pt = Zeroizing::new(rec.payload[..ct_len].to_vec());
-    let tag = &rec.payload[ct_len..];
-    let cipher = ZeroizeRawGuard::new(Aes128Gcm::new(key.into()));
-    cipher
-        .decrypt_in_place_detached((&nonce).into(), &aad, pt.as_mut_slice(), tag.into())
-        .map_err(|_| anyhow!("TLS 1.3 AES-128-GCM tag verification failed at seq={seq}"))?;
-    if pt.len() > MAX_TLS_PLAINTEXT + 1 {
-        bail!(
-            "decrypted TLS 1.3 inner plaintext ({} bytes) exceeds maximum {} bytes (RFC 8446 §5.4)",
-            pt.len(),
-            MAX_TLS_PLAINTEXT + 1
-        );
-    }
-    // Strip trailing zero padding per RFC 8446 §5.4 to locate the inner ContentType byte.
-    while pt.last() == Some(&0) {
-        pt.pop();
-    }
-    let inner_type = match pt.last_mut() {
-        Some(last) => {
-            let ty = *last;
-            *last = 0;
-            pt.pop();
-            ty
-        }
-        None => {
-            bail!("TLS 1.3 record contained only zero padding (no inner content type)");
-        }
-    };
-    validate_tls13_inner_plaintext(inner_type, pt.len())?;
-    Ok((inner_type, std::mem::take(&mut *pt)))
+    TlsRecordCipher::aes128(key).decrypt(iv, seq, Cow::Borrowed(rec))
 }
 
 /// Builds an encrypted TLS 1.3 `close_notify` alert record (`level=1 warning, desc=0 close_notify`).
@@ -2596,28 +2682,7 @@ pub fn encrypt_tls13_record_256(
     inner_type: u8,
     plaintext: &[u8],
 ) -> Result<RawRecord> {
-    if seq >= MAX_TLS13_RECORDS_PER_KEY {
-        bail!(
-            "TLS 1.3 per-key record sequence limit reached (seq={seq} >= {MAX_TLS13_RECORDS_PER_KEY})"
-        );
-    }
-    validate_tls13_inner_plaintext(inner_type, plaintext.len())?;
-    let total_len = plaintext.len() + 1 + 16;
-    let aad = tls13_record_aad(total_len);
-    let nonce = gcm_nonce(iv, seq);
-    let mut buf = Vec::with_capacity(total_len);
-    buf.extend_from_slice(plaintext);
-    buf.push(inner_type);
-    let cipher = ZeroizeRawGuard::new(Aes256Gcm::new(key.into()));
-    let tag = cipher
-        .encrypt_in_place_detached((&nonce).into(), &aad, &mut buf)
-        .map_err(|_| anyhow!("AES-256-GCM encrypt failed"))?;
-    buf.extend_from_slice(tag.as_slice());
-    Ok(RawRecord {
-        typ: CONTENT_APPLICATION_DATA,
-        version: [0x03, 0x03],
-        payload: buf,
-    })
+    TlsRecordCipher::aes256(key).encrypt(iv, seq, inner_type, plaintext)
 }
 
 /// Decrypts one TLS 1.3 `ApplicationData` record using AES-256-GCM,
@@ -2628,45 +2693,7 @@ pub fn decrypt_tls13_record_256(
     seq: u64,
     rec: &RawRecord,
 ) -> Result<(u8, Vec<u8>)> {
-    if seq >= MAX_TLS13_RECORDS_PER_KEY {
-        bail!(
-            "TLS 1.3 per-key record sequence limit reached (seq={seq} >= {MAX_TLS13_RECORDS_PER_KEY})"
-        );
-    }
-    validate_app_record_bounds(rec)?;
-    let aad = rec.try_header()?;
-    let nonce = gcm_nonce(iv, seq);
-    let ct_len = rec.payload.len() - 16;
-    let mut pt = Zeroizing::new(rec.payload[..ct_len].to_vec());
-    let tag = &rec.payload[ct_len..];
-    let cipher = ZeroizeRawGuard::new(Aes256Gcm::new(key.into()));
-    cipher
-        .decrypt_in_place_detached((&nonce).into(), &aad, pt.as_mut_slice(), tag.into())
-        .map_err(|_| anyhow!("TLS 1.3 AES-256-GCM tag verification failed at seq={seq}"))?;
-    if pt.len() > MAX_TLS_PLAINTEXT + 1 {
-        bail!(
-            "decrypted TLS 1.3 inner plaintext ({} bytes) exceeds maximum {} bytes (RFC 8446 §5.4)",
-            pt.len(),
-            MAX_TLS_PLAINTEXT + 1
-        );
-    }
-    // Strip trailing zero padding per RFC 8446 §5.4 to locate the inner ContentType byte.
-    while pt.last() == Some(&0) {
-        pt.pop();
-    }
-    let inner_type = match pt.last_mut() {
-        Some(last) => {
-            let ty = *last;
-            *last = 0;
-            pt.pop();
-            ty
-        }
-        None => {
-            bail!("TLS 1.3 record contained only zero padding (no inner content type)");
-        }
-    };
-    validate_tls13_inner_plaintext(inner_type, pt.len())?;
-    Ok((inner_type, std::mem::take(&mut *pt)))
+    TlsRecordCipher::aes256(key).decrypt(iv, seq, Cow::Borrowed(rec))
 }
 
 /// Builds an encrypted AES-256-GCM TLS 1.3 `close_notify` alert record (`level=1 warning, desc=0 close_notify`).

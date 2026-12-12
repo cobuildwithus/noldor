@@ -550,33 +550,53 @@ async fn prepare_write_tx<'a>(
             "Postgres nullifier transaction start timed out",
         )
         .await?;
-    setup
-        .run(
-            tx.batch_execute(&setup.statement_timeout()),
+    // tokio-postgres sends requests in first-poll order. Pipeline both setup
+    // requests on this transaction, keeping SET first and registration separate.
+    let timeout_sql = setup.statement_timeout();
+    let (timeout, durability) = tokio::join!(
+        biased;
+        setup.run(
+            tx.batch_execute(&timeout_sql),
             "Postgres nullifier statement_timeout setup timed out",
-        )
-        .await?;
-    setup
-        .run(
+        ),
+        setup.run(
             ensure_durable_synchronous_commit(&tx),
             "Postgres nullifier synchronous_commit setup timed out",
-        )
-        .await?;
+        ),
+    );
+    timeout?;
+    durability?;
     Ok(tx)
 }
 
-async fn prepare_readonly_tx<'a>(
-    guard: &'a mut PooledClientGuard,
+async fn run_readonly_tx(
+    guard: &mut PooledClientGuard,
     setup: &TxSetup,
-) -> Result<deadpool_postgres::Transaction<'a>, PreWriteError> {
+    sql: &str,
+    params: &[(&(dyn ToSql + Sync), Type)],
+) -> Result<Vec<Row>, PreWriteError> {
     const TIMEOUT: &str = "Postgres nullifier query timed out";
     let tx = setup.run(guard.client_mut().transaction(), TIMEOUT).await?;
-    let sql = format!(
+    let settings = format!(
         "SET LOCAL TRANSACTION READ ONLY; {}",
         setup.statement_timeout()
     );
-    setup.run(tx.batch_execute(&sql), TIMEOUT).await?;
-    Ok(tx)
+    // Only setup gets the short deadline for recycled clients. The SELECT and
+    // COMMIT keep the full deadline and retry only on a broken connection.
+    let read = TxSetup {
+        setup_deadline: setup.deadline,
+        retry_timeout: false,
+        ..*setup
+    };
+    // First-poll order puts SET first. A rejected SET aborts the transaction,
+    // and a setup failure drops the outstanding read and discards the client.
+    let (_, rows) = tokio::try_join!(
+        biased;
+        setup.run(tx.batch_execute(&settings), TIMEOUT),
+        read.run(tx.query_typed(sql, params), TIMEOUT),
+    )?;
+    read.run(tx.commit(), TIMEOUT).await?;
+    Ok(rows)
 }
 
 async fn ensure_durable_synchronous_commit(tx: &Transaction<'_>) -> Result<()> {
@@ -681,19 +701,29 @@ impl PostgresNullifierStore {
                 .await?;
             ensure_durable_synchronous_commit(&tx).await?;
             tx.batch_execute(SCHEMA).await?;
-            verify_permanent_table(&tx, "noldor_epochs").await?;
-            verify_permanent_table(&tx, "noldor_nullifiers").await?;
-            verify_permanent_table(&tx, "noldor_account_quotas").await?;
-            verify_unique_index(&tx, "noldor_epochs", &["epoch"]).await?;
-            verify_unique_index(&tx, "noldor_epochs", &["domain_id"]).await?;
-            verify_unique_index(
-                &tx,
-                "noldor_nullifiers",
-                &["account_nullifier", "domain_id", "task_id"],
-            )
-            .await?;
-            verify_unique_index(&tx, "noldor_account_quotas", &["account_quota_key", "domain_id"])
-                .await?;
+            // Pipeline the reads within each phase under the advisory lock.
+            // All tables must pass before checking indexes or writing the epoch.
+            tokio::try_join!(
+                biased;
+                verify_permanent_table(&tx, "noldor_epochs"),
+                verify_permanent_table(&tx, "noldor_nullifiers"),
+                verify_permanent_table(&tx, "noldor_account_quotas"),
+            )?;
+            tokio::try_join!(
+                biased;
+                verify_unique_index(&tx, "noldor_epochs", &["epoch"]),
+                verify_unique_index(&tx, "noldor_epochs", &["domain_id"]),
+                verify_unique_index(
+                    &tx,
+                    "noldor_nullifiers",
+                    &["account_nullifier", "domain_id", "task_id"],
+                ),
+                verify_unique_index(
+                    &tx,
+                    "noldor_account_quotas",
+                    &["account_quota_key", "domain_id"],
+                ),
+            )?;
             tx.query_typed(
                 UPSERT_EPOCH_SQL,
                 &[
@@ -808,57 +838,24 @@ impl PostgresNullifierStore {
                 .checkout_client(deadline, budget, "Postgres nullifier query timed out")
                 .await?;
             let setup = TxSetup::new(deadline, budget, attempt, was_recycled);
-            let tx = match prepare_readonly_tx(&mut guard, &setup).await {
-                Ok(tx) => tx,
+            match run_readonly_tx(&mut guard, &setup, sql, params).await {
+                Ok(rows) => {
+                    guard.mark_reusable();
+                    return Ok(rows);
+                }
                 Err(PreWriteError::Retryable(err)) => {
-                    // `guard` remains unmarked and drops at `continue`/`return`, discarding only
-                    // this broken/stale connection via `Object::take` without evicting healthy
-                    // idle connections from the pool.
+                    // Dropping the unmarked guard discards only this connection.
                     if Instant::now() >= deadline {
                         return Err(err);
                     }
                     tracing::warn!(
                         error = %err,
                         was_recycled,
-                        "Postgres nullifier read-only setup failed on stale/broken connection; retrying once with a new checkout"
+                        "Postgres nullifier read-only transaction failed on stale/broken connection; retrying once with a new checkout"
                     );
                     attempt += 1;
-                    continue;
                 }
-                Err(PreWriteError::Fatal(err)) => {
-                    return Err(err);
-                }
-            };
-            match timeout_at(deadline, async {
-                let rows = tx.query_typed(sql, params).await?;
-                tx.commit().await?;
-                Ok::<_, tokio_postgres::Error>(rows)
-            })
-            .await
-            {
-                Ok(Ok(rows)) => {
-                    guard.mark_reusable();
-                    drop(guard);
-                    return Ok(rows);
-                }
-                Ok(Err(err)) => {
-                    let retryable = setup.can_retry && is_stale_or_broken_pg_error(&err);
-                    drop(guard);
-                    if retryable && Instant::now() < deadline {
-                        tracing::warn!(
-                            error = %err,
-                            was_recycled,
-                            "Postgres nullifier read-only query failed on broken connection; retrying once with a new checkout"
-                        );
-                        attempt += 1;
-                        continue;
-                    }
-                    return Err(err.into());
-                }
-                Err(_) => {
-                    drop(guard);
-                    bail!("Postgres nullifier query timed out");
-                }
+                Err(PreWriteError::Fatal(err)) => return Err(err),
             }
         }
     }
@@ -1050,6 +1047,58 @@ impl AsyncNullifierStore for PostgresNullifierStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn write_pg_msg(socket: &mut tokio::net::TcpStream, tag: u8, body: &[u8]) -> Result<()> {
+        let len = i32::try_from(body.len() + 4)?;
+        let mut buf = Vec::with_capacity(5 + body.len());
+        buf.push(tag);
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(body);
+        socket.write_all(&buf).await?;
+        Ok(())
+    }
+
+    async fn pg_handshake(sock: &mut tokio::net::TcpStream) -> Result<()> {
+        // Mock responses span several small writes. Keep Linux delayed ACKs
+        // from consuming the short deadlines meant for deliberate stalls.
+        sock.set_nodelay(true)?;
+        let mut len_buf = [0u8; 4];
+        sock.read_exact(&mut len_buf).await?;
+        let startup_len = u32::from_be_bytes(len_buf) as usize;
+        let mut startup_body = vec![0u8; startup_len - 4];
+        sock.read_exact(&mut startup_body).await?;
+        write_pg_msg(sock, b'R', &0i32.to_be_bytes()).await?;
+        write_pg_msg(sock, b'Z', b"I").await?;
+        Ok(())
+    }
+
+    async fn send_text_cols(sock: &mut tokio::net::TcpStream, vals: &[&[u8]]) -> Result<()> {
+        write_pg_msg(sock, b'1', &[]).await?;
+        write_pg_msg(sock, b'2', &[]).await?;
+        let mut rd = Vec::new();
+        rd.extend_from_slice(&(vals.len() as i16).to_be_bytes());
+        for idx in 0..vals.len() {
+            rd.extend_from_slice(format!("c{idx}\0").as_bytes());
+            rd.extend_from_slice(&0i32.to_be_bytes());
+            rd.extend_from_slice(&0i16.to_be_bytes());
+            rd.extend_from_slice(&25i32.to_be_bytes());
+            rd.extend_from_slice(&(-1i16).to_be_bytes());
+            rd.extend_from_slice(&(-1i32).to_be_bytes());
+            rd.extend_from_slice(&0i16.to_be_bytes());
+        }
+        write_pg_msg(sock, b'T', &rd).await?;
+        let mut dr = Vec::new();
+        dr.extend_from_slice(&(vals.len() as i16).to_be_bytes());
+        for v in vals {
+            dr.extend_from_slice(&(v.len() as i32).to_be_bytes());
+            dr.extend_from_slice(v);
+        }
+        write_pg_msg(sock, b'D', &dr).await?;
+        write_pg_msg(sock, b'C', b"SELECT 1\0").await?;
+        write_pg_msg(sock, b'Z', b"T").await?;
+        Ok(())
+    }
 
     fn config(url: &str) -> PostgresNullifierConfig {
         PostgresNullifierConfig {
@@ -1102,7 +1151,6 @@ mod tests {
 
     #[tokio::test]
     async fn fleet_postgres_refuses_plaintext_fallback() -> Result<()> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let cfg = config(&format!(
             "postgres://fixture@{}/fixture?sslmode=prefer",
@@ -1400,8 +1448,6 @@ mod tests {
 
     #[tokio::test]
     async fn r13_m1_explicit_tx_statement_timeout_and_indeterminate_commit() -> Result<()> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         #[derive(Clone, Copy)]
         enum MockBehavior {
             CommitOk,
@@ -1409,20 +1455,6 @@ mod tests {
             CommitHang,
             SelectHang,
             DuplicateRollback,
-        }
-
-        async fn write_pg_msg(
-            socket: &mut tokio::net::TcpStream,
-            tag: u8,
-            body: &[u8],
-        ) -> Result<()> {
-            let len = i32::try_from(body.len() + 4)?;
-            let mut buf = Vec::with_capacity(5 + body.len());
-            buf.push(tag);
-            buf.extend_from_slice(&len.to_be_bytes());
-            buf.extend_from_slice(body);
-            socket.write_all(&buf).await?;
-            Ok(())
         }
 
         async fn run_mock_case(
@@ -1448,17 +1480,10 @@ mod tests {
             let server = tokio::spawn(async move {
                 let mut observed_sql: Vec<String> = Vec::new();
                 let (mut sock, _) = listener.accept().await.unwrap();
-                // Read startup packet (length-prefixed, no tag).
-                let mut len_buf = [0u8; 4];
-                sock.read_exact(&mut len_buf).await.unwrap();
-                let startup_len = u32::from_be_bytes(len_buf) as usize;
-                let mut startup_body = vec![0u8; startup_len - 4];
-                sock.read_exact(&mut startup_body).await.unwrap();
-                // AuthenticationOk + ReadyForQuery('I')
-                write_pg_msg(&mut sock, b'R', &0i32.to_be_bytes()).await.unwrap();
-                write_pg_msg(&mut sock, b'Z', b"I").await.unwrap();
+                pg_handshake(&mut sock).await.unwrap();
 
                 let mut in_tx = false;
+                let mut pending_timeout_ack = false;
                 let mut pending_query: Option<String> = None;
                 loop {
                     let mut hdr = [0u8; 5];
@@ -1484,8 +1509,9 @@ mod tests {
                                 write_pg_msg(&mut sock, b'C', b"BEGIN\0").await.unwrap();
                                 write_pg_msg(&mut sock, b'Z', b"T").await.unwrap();
                             } else if upper.starts_with("SET LOCAL STATEMENT_TIMEOUT") {
-                                write_pg_msg(&mut sock, b'C', b"SET\0").await.unwrap();
-                                write_pg_msg(&mut sock, b'Z', b"T").await.unwrap();
+                                // Hold the SET response until the durability query arrives.
+                                // A client that waits a round trip between them cannot proceed.
+                                pending_timeout_ack = true;
                             } else if upper.starts_with("COMMIT") {
                                 match behavior {
                                     MockBehavior::CommitOk => {
@@ -1534,6 +1560,12 @@ mod tests {
                         }
                         b'S' => {
                             if let Some(q) = pending_query.take() {
+                                if pending_timeout_ack {
+                                    assert_eq!(q, ENSURE_DURABLE_SYNCHRONOUS_COMMIT_SQL);
+                                    write_pg_msg(&mut sock, b'C', b"SET\0").await.unwrap();
+                                    write_pg_msg(&mut sock, b'Z', b"T").await.unwrap();
+                                    pending_timeout_ack = false;
+                                }
                                 if q == CHECK_AND_RECORD_SQL
                                     && matches!(behavior, MockBehavior::SelectHang)
                                 {
@@ -1666,8 +1698,6 @@ mod tests {
     #[tokio::test]
     async fn r14_h1_h2_m5_m6_persistence_indimmediate_sync_commit_and_timeout_discard() -> Result<()>
     {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         // 1. [R14-H1 + M5] Static catalog query assertions: permanent table + recursive partition
         //    persistence check + immediate non-deferrable unique index (`indimmediate`) +
         //    durable `synchronous_commit` floor preserving stronger settings.
@@ -1704,31 +1734,6 @@ mod tests {
         }
         for bad in ["off", "false", "0", "no", ""] {
             assert!(!is_durable_synchronous_commit(bad));
-        }
-
-        async fn write_pg_msg(
-            socket: &mut tokio::net::TcpStream,
-            tag: u8,
-            body: &[u8],
-        ) -> Result<()> {
-            let len = i32::try_from(body.len() + 4)?;
-            let mut buf = Vec::with_capacity(5 + body.len());
-            buf.push(tag);
-            buf.extend_from_slice(&len.to_be_bytes());
-            buf.extend_from_slice(body);
-            socket.write_all(&buf).await?;
-            Ok(())
-        }
-
-        async fn pg_handshake(sock: &mut tokio::net::TcpStream) -> Result<()> {
-            let mut len_buf = [0u8; 4];
-            sock.read_exact(&mut len_buf).await?;
-            let startup_len = u32::from_be_bytes(len_buf) as usize;
-            let mut startup_body = vec![0u8; startup_len - 4];
-            sock.read_exact(&mut startup_body).await?;
-            write_pg_msg(sock, b'R', &0i32.to_be_bytes()).await?;
-            write_pg_msg(sock, b'Z', b"I").await?;
-            Ok(())
         }
 
         async fn send_single_col_row(
@@ -1825,7 +1830,8 @@ mod tests {
                                 body.strip_suffix(&[0]).unwrap_or(&body),
                             )
                             .to_ascii_uppercase();
-                            let z = if sql.starts_with("COMMIT") || sql.starts_with("ROLLBACK") {
+                            assert!(!sql.starts_with("COMMIT"), "schema failure must roll back");
+                            let z = if sql.starts_with("ROLLBACK") {
                                 b"I"
                             } else {
                                 b"T"
@@ -1850,20 +1856,34 @@ mod tests {
                             if let Some(q) = pending_query.take() {
                                 if q == ENSURE_DURABLE_SYNCHRONOUS_COMMIT_SQL {
                                     send_two_text_col_row(&mut sock, b"on", b"on").await.unwrap();
-                                } else if q == VERIFY_TABLE_PERSISTENCE_SQL {
+                                    continue;
+                                }
+                                // Hold responses until the entire phase is queued. After a
+                                // failing result, never reply to the last outstanding read.
+                                let results: &[u8] = if q == VERIFY_TABLE_PERSISTENCE_SQL {
                                     persistence_queries += 1;
-                                    // Fail on the 2nd table (`noldor_nullifiers`) when testing H1.
-                                    let ok = !(fail_on_persistence && persistence_queries == 2);
-                                    let bval = if ok { b"\x01".as_slice() } else { b"\x00" };
-                                    send_single_col_row(&mut sock, 16, 1, bval).await.unwrap();
-                                } else if q == VERIFY_UNIQUE_INDEX_SQL {
-                                    unique_queries += 1;
-                                    let bval = if !fail_on_persistence && unique_queries == 3 {
-                                        b"\x00".as_slice()
+                                    if persistence_queries < 3 {
+                                        continue;
+                                    }
+                                    if fail_on_persistence {
+                                        &[1, 0]
                                     } else {
-                                        b"\x01"
-                                    };
-                                    send_single_col_row(&mut sock, 16, 1, bval).await.unwrap();
+                                        &[1, 1, 1]
+                                    }
+                                } else if q == VERIFY_UNIQUE_INDEX_SQL {
+                                    assert!(!fail_on_persistence);
+                                    unique_queries += 1;
+                                    if unique_queries < 4 {
+                                        continue;
+                                    }
+                                    &[1, 1, 0]
+                                } else {
+                                    panic!("unexpected query before all schema checks passed");
+                                };
+                                for &result in results {
+                                    send_single_col_row(&mut sock, 16, 1, &[result])
+                                        .await
+                                        .unwrap();
                                 }
                             }
                         }
@@ -1879,21 +1899,19 @@ mod tests {
                 .err()
                 .expect("unlogged table or deferrable unique index MUST fail startup");
             let (p_cnt, u_cnt) = server.await.unwrap();
-            if fail_on_persistence {
-                assert_eq!(p_cnt, 2, "must fail immediately on unlogged noldor_nullifiers");
+            assert_eq!(p_cnt, 3, "must pipeline all three table checks");
+            let expected = if fail_on_persistence {
                 assert_eq!(u_cnt, 0);
-                assert!(
-                    format!("{err:#}").contains("relpersistence='p'"),
-                    "unexpected error: {err:#}"
-                );
+                "relpersistence='p'"
             } else {
-                assert_eq!(p_cnt, 3, "must verify permanence on all 3 tables first");
-                assert_eq!(u_cnt, 3, "must fail on deferrable unique index for noldor_nullifiers");
-                assert!(
-                    format!("{err:#}").contains("immediate"),
-                    "unexpected error: {err:#}"
-                );
-            }
+                assert_eq!(u_cnt, 4, "must pipeline all four index checks");
+                "immediate"
+            };
+            let message = format!("{err:#}");
+            assert!(
+                message.contains(expected) && message.contains("public.noldor_nullifiers"),
+                "unexpected error: {message}"
+            );
         }
 
         // 3. [R14-H2] `check_and_record` fails closed and NEVER registers or commits if the
@@ -2113,8 +2131,6 @@ mod tests {
 
     #[tokio::test]
     async fn r15_h1_m1_m2_m3_inheritance_fsync_deferrable_and_cancel_discard() -> Result<()> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         // 1. [R15-H1] Ordinary PostgreSQL table inheritance edges (parent `relkind <> 'p'` or
         //    child `NOT relispartition`, covering both parent-to-child and ancestors) MUST be
         //    rejected across the verified table tree in both catalog checks.
@@ -2160,58 +2176,6 @@ mod tests {
         assert!(is_durable_fsync("on"));
         for bad_fsync in ["off", "false", "0", "no", "ON", ""] {
             assert!(!is_durable_fsync(bad_fsync));
-        }
-
-        async fn write_pg_msg(
-            socket: &mut tokio::net::TcpStream,
-            tag: u8,
-            body: &[u8],
-        ) -> Result<()> {
-            let len = i32::try_from(body.len() + 4)?;
-            let mut buf = Vec::with_capacity(5 + body.len());
-            buf.push(tag);
-            buf.extend_from_slice(&len.to_be_bytes());
-            buf.extend_from_slice(body);
-            socket.write_all(&buf).await?;
-            Ok(())
-        }
-
-        async fn pg_handshake(sock: &mut tokio::net::TcpStream) -> Result<()> {
-            let mut len_buf = [0u8; 4];
-            sock.read_exact(&mut len_buf).await?;
-            let startup_len = u32::from_be_bytes(len_buf) as usize;
-            let mut startup_body = vec![0u8; startup_len - 4];
-            sock.read_exact(&mut startup_body).await?;
-            write_pg_msg(sock, b'R', &0i32.to_be_bytes()).await?;
-            write_pg_msg(sock, b'Z', b"I").await?;
-            Ok(())
-        }
-
-        async fn send_text_cols(sock: &mut tokio::net::TcpStream, vals: &[&[u8]]) -> Result<()> {
-            write_pg_msg(sock, b'1', &[]).await?;
-            write_pg_msg(sock, b'2', &[]).await?;
-            let mut rd = Vec::new();
-            rd.extend_from_slice(&(vals.len() as i16).to_be_bytes());
-            for idx in 0..vals.len() {
-                rd.extend_from_slice(format!("c{idx}\0").as_bytes());
-                rd.extend_from_slice(&0i32.to_be_bytes());
-                rd.extend_from_slice(&0i16.to_be_bytes());
-                rd.extend_from_slice(&25i32.to_be_bytes());
-                rd.extend_from_slice(&(-1i16).to_be_bytes());
-                rd.extend_from_slice(&(-1i32).to_be_bytes());
-                rd.extend_from_slice(&0i16.to_be_bytes());
-            }
-            write_pg_msg(sock, b'T', &rd).await?;
-            let mut dr = Vec::new();
-            dr.extend_from_slice(&(vals.len() as i16).to_be_bytes());
-            for v in vals {
-                dr.extend_from_slice(&(v.len() as i32).to_be_bytes());
-                dr.extend_from_slice(v);
-            }
-            write_pg_msg(sock, b'D', &dr).await?;
-            write_pg_msg(sock, b'C', b"SELECT 1\0").await?;
-            write_pg_msg(sock, b'Z', b"T").await?;
-            Ok(())
         }
 
         // 3a. [R15-M1] `connect_and_verify` and `check_and_record` MUST fail closed when
@@ -2580,21 +2544,6 @@ mod tests {
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        async fn write_pg_msg(
-            socket: &mut tokio::net::TcpStream,
-            tag: u8,
-            body: &[u8],
-        ) -> Result<()> {
-            let len = i32::try_from(body.len() + 4)?;
-            let mut buf = Vec::with_capacity(5 + body.len());
-            buf.push(tag);
-            buf.extend_from_slice(&len.to_be_bytes());
-            buf.extend_from_slice(body);
-            socket.write_all(&buf).await?;
-            Ok(())
-        }
 
         async fn write_pg_error(
             socket: &mut tokio::net::TcpStream,
@@ -2618,44 +2567,6 @@ mod tests {
             if let Some(status) = ready_status {
                 write_pg_msg(socket, b'Z', &[status]).await?;
             }
-            Ok(())
-        }
-
-        async fn pg_handshake(sock: &mut tokio::net::TcpStream) -> Result<()> {
-            let mut len_buf = [0u8; 4];
-            sock.read_exact(&mut len_buf).await?;
-            let startup_len = u32::from_be_bytes(len_buf) as usize;
-            let mut startup_body = vec![0u8; startup_len - 4];
-            sock.read_exact(&mut startup_body).await?;
-            write_pg_msg(sock, b'R', &0i32.to_be_bytes()).await?;
-            write_pg_msg(sock, b'Z', b"I").await?;
-            Ok(())
-        }
-
-        async fn send_text_cols(sock: &mut tokio::net::TcpStream, vals: &[&[u8]]) -> Result<()> {
-            write_pg_msg(sock, b'1', &[]).await?;
-            write_pg_msg(sock, b'2', &[]).await?;
-            let mut rd = Vec::new();
-            rd.extend_from_slice(&(vals.len() as i16).to_be_bytes());
-            for idx in 0..vals.len() {
-                rd.extend_from_slice(format!("c{idx}\0").as_bytes());
-                rd.extend_from_slice(&0i32.to_be_bytes());
-                rd.extend_from_slice(&0i16.to_be_bytes());
-                rd.extend_from_slice(&25i32.to_be_bytes());
-                rd.extend_from_slice(&(-1i16).to_be_bytes());
-                rd.extend_from_slice(&(-1i32).to_be_bytes());
-                rd.extend_from_slice(&0i16.to_be_bytes());
-            }
-            write_pg_msg(sock, b'T', &rd).await?;
-            let mut dr = Vec::new();
-            dr.extend_from_slice(&(vals.len() as i16).to_be_bytes());
-            for v in vals {
-                dr.extend_from_slice(&(v.len() as i32).to_be_bytes());
-                dr.extend_from_slice(v);
-            }
-            write_pg_msg(sock, b'D', &dr).await?;
-            write_pg_msg(sock, b'C', b"SELECT 1\0").await?;
-            write_pg_msg(sock, b'Z', b"T").await?;
             Ok(())
         }
 
@@ -2690,6 +2601,7 @@ mod tests {
             HangOnSecondBegin,
             AdminShutdownOnSecondBegin,
             DropOnSecondSelect,
+            HangOnSecondReadSetup,
             QuotaExceededOnWrite,
             DropOnWriteQuery,
             DropOnFirstBegin,
@@ -2706,6 +2618,7 @@ mod tests {
             }
             let mut begin_count = 0usize;
             let mut select_count = 0usize;
+            let mut read_setup_pending = false;
             let mut in_tx = false;
             let mut pending_query: Option<String> = None;
             loop {
@@ -2770,7 +2683,13 @@ mod tests {
                             in_tx = true;
                             let _ = write_pg_msg(&mut sock, b'C', b"BEGIN\0").await;
                             let _ = write_pg_msg(&mut sock, b'Z', b"T").await;
+                        } else if upper.starts_with("SET LOCAL TRANSACTION READ ONLY") {
+                            // Wait for the typed SELECT before replying to SET. Serial
+                            // reads would never make progress against this peer.
+                            assert!(in_tx && !read_setup_pending);
+                            read_setup_pending = true;
                         } else if upper.starts_with("COMMIT") {
+                            assert!(!read_setup_pending);
                             in_tx = false;
                             let _ = write_pg_msg(&mut sock, b'C', b"COMMIT\0").await;
                             let _ = write_pg_msg(&mut sock, b'Z', b"I").await;
@@ -2824,6 +2743,18 @@ mod tests {
                                 }
                             } else {
                                 select_count += 1;
+                                assert!(read_setup_pending);
+                                read_setup_pending = false;
+                                if matches!(script, ConnScript::HangOnSecondReadSetup)
+                                    && select_count == 2
+                                {
+                                    // Neither SET nor SELECT receives a response. The short
+                                    // setup deadline must leave room for the fresh checkout.
+                                    tokio::time::sleep(Duration::from_secs(5)).await;
+                                    break;
+                                }
+                                let _ = write_pg_msg(&mut sock, b'C', b"SET\0").await;
+                                let _ = write_pg_msg(&mut sock, b'Z', b"T").await;
                                 if matches!(script, ConnScript::DropOnSecondSelect)
                                     && select_count == 2
                                 {
@@ -3024,9 +2955,12 @@ mod tests {
             }
         }
 
-        // D. Read-only `health_check` and `contains` recover cleanly when a recycled socket drops
-        //    mid-read-only query.
-        for use_health_check in [true, false] {
+        // D. Recycled reads recover after a dropped SELECT or a stalled SET.
+        for (failure, use_health_check) in [
+            (ConnScript::DropOnSecondSelect, true),
+            (ConnScript::DropOnSecondSelect, false),
+            (ConnScript::HangOnSecondReadSetup, false),
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
             let store = make_store(addr, 2, Duration::from_secs(2), &digest)?;
@@ -3040,7 +2974,7 @@ mod tests {
             );
             let server = tokio::spawn(async move {
                 let mut tasks = Vec::new();
-                for s in [ConnScript::DropOnSecondSelect, ConnScript::Healthy] {
+                for s in [failure, ConnScript::Healthy] {
                     let (sock, _) = listener.accept().await.unwrap();
                     acc_s.fetch_add(1, Ordering::SeqCst);
                     tasks.push(tokio::spawn(serve_conn(
@@ -3199,62 +3133,7 @@ mod tests {
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            sync::Notify,
-        };
-
-        async fn write_pg_msg(
-            socket: &mut tokio::net::TcpStream,
-            tag: u8,
-            body: &[u8],
-        ) -> Result<()> {
-            let len = i32::try_from(body.len() + 4)?;
-            let mut buf = Vec::with_capacity(5 + body.len());
-            buf.push(tag);
-            buf.extend_from_slice(&len.to_be_bytes());
-            buf.extend_from_slice(body);
-            socket.write_all(&buf).await?;
-            Ok(())
-        }
-
-        async fn pg_handshake(sock: &mut tokio::net::TcpStream) -> Result<()> {
-            let mut len_buf = [0u8; 4];
-            sock.read_exact(&mut len_buf).await?;
-            let startup_len = u32::from_be_bytes(len_buf) as usize;
-            let mut startup_body = vec![0u8; startup_len - 4];
-            sock.read_exact(&mut startup_body).await?;
-            write_pg_msg(sock, b'R', &0i32.to_be_bytes()).await?;
-            write_pg_msg(sock, b'Z', b"I").await?;
-            Ok(())
-        }
-
-        async fn send_text_cols(sock: &mut tokio::net::TcpStream, vals: &[&[u8]]) -> Result<()> {
-            write_pg_msg(sock, b'1', &[]).await?;
-            write_pg_msg(sock, b'2', &[]).await?;
-            let mut rd = Vec::new();
-            rd.extend_from_slice(&(vals.len() as i16).to_be_bytes());
-            for idx in 0..vals.len() {
-                rd.extend_from_slice(format!("c{idx}\0").as_bytes());
-                rd.extend_from_slice(&0i32.to_be_bytes());
-                rd.extend_from_slice(&0i16.to_be_bytes());
-                rd.extend_from_slice(&25i32.to_be_bytes());
-                rd.extend_from_slice(&(-1i16).to_be_bytes());
-                rd.extend_from_slice(&(-1i32).to_be_bytes());
-                rd.extend_from_slice(&0i16.to_be_bytes());
-            }
-            write_pg_msg(sock, b'T', &rd).await?;
-            let mut dr = Vec::new();
-            dr.extend_from_slice(&(vals.len() as i16).to_be_bytes());
-            for v in vals {
-                dr.extend_from_slice(&(v.len() as i32).to_be_bytes());
-                dr.extend_from_slice(v);
-            }
-            write_pg_msg(sock, b'D', &dr).await?;
-            write_pg_msg(sock, b'C', b"SELECT 1\0").await?;
-            write_pg_msg(sock, b'Z', b"T").await?;
-            Ok(())
-        }
+        use tokio::sync::Notify;
 
         #[derive(Clone)]
         enum Mode {

@@ -11799,12 +11799,11 @@ mod tests {
                     let Ok(mut tls) = acc.accept(tcp).await else {
                         return;
                     };
-                    while let Ok(Some((_h, _b))) = read_http_request(&mut tls).await {
+                    if let Ok(Some(_)) = read_http_request(&mut tls).await {
                         hits.fetch_add(1, Ordering::SeqCst);
                         let resp = b"HTTP/1.1 200 OK\r\nSet-Cookie: cp_sess=opaque-cp-cookie-111; HttpOnly\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
                         let _ = tls.write_all(resp).await;
                         let _ = tls.shutdown().await;
-                        break;
                     }
                 });
             }
@@ -11822,12 +11821,11 @@ mod tests {
                     let Ok(mut tls) = acc.accept(tcp).await else {
                         return;
                     };
-                    while let Ok(Some((_h, _b))) = read_http_request(&mut tls).await {
+                    if let Ok(Some(_)) = read_http_request(&mut tls).await {
                         hits.fetch_add(1, Ordering::SeqCst);
                         let resp = b"HTTP/1.1 200 OK\r\nSet-Cookie: oauth_sess=opaque-oauth-cookie-222; Secure\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
                         let _ = tls.write_all(resp).await;
                         let _ = tls.shutdown().await;
-                        break;
                     }
                 });
             }
@@ -11841,12 +11839,11 @@ mod tests {
             while let Ok((mut tcp, _)) = relay_listener.accept().await {
                 let hits = Arc::clone(&relay_hits_srv);
                 tokio::spawn(async move {
-                    while let Ok(Some((_h, _b))) = read_http_request(&mut tcp).await {
+                    if let Ok(Some(_)) = read_http_request(&mut tcp).await {
                         hits.fetch_add(1, Ordering::SeqCst);
                         let resp = b"HTTP/1.1 200 OK\r\nSet-Cookie: relay_sess=opaque-relay-cookie-333\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
                         let _ = tcp.write_all(resp).await;
                         let _ = tcp.shutdown().await;
-                        break;
                     }
                 });
             }
