@@ -24,7 +24,11 @@ use tokio::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::types::{BodyPayload, Record0Layout, SecretSpan};
+use crate::{
+    base64::encode_bytes as base64_encode_standard,
+    response_stream::{ResponseBodyFraming, SseFrames, StreamFrame, trim_json_whitespace},
+    types::{BodyPayload, Record0Layout, SecretSpan},
+};
 
 /// TLS 1.3 inner content type byte for ApplicationData (`0x17`).
 const CONTENT_APPLICATION_DATA: u8 = 0x17;
@@ -116,7 +120,7 @@ const MAX_DEFLATE_BLOCKS: usize = 1_000_000;
 pub(crate) const MAX_EMPTY_DEFLATE_BLOCKS: usize = 262_144;
 
 /// Maximum preview length (in Unicode scalar values) for request/response text summaries.
-const PREVIEW_MAX_CHARS: usize = 240;
+pub(crate) const PREVIEW_MAX_CHARS: usize = 240;
 
 // ============================================================================
 // 1. Secret header classification
@@ -643,7 +647,7 @@ pub struct ValidatedRequestHead {
     pub secret_header_names: Vec<String>,
 }
 
-fn find_sub(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+pub(crate) fn find_sub(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     if from > hay.len() || needle.is_empty() {
         return None;
     }
@@ -681,7 +685,7 @@ pub(crate) fn trim_http_ows(s: &str) -> &str {
 }
 
 /// Splits `bytes` strictly on `\r\n`, rejecting any bare `\r` or bare `\n`.
-fn split_strict_crlf_lines(bytes: &[u8]) -> Result<Vec<(usize, usize)>> {
+pub(crate) fn split_strict_crlf_lines(bytes: &[u8]) -> Result<Vec<(usize, usize)>> {
     let mut lines = Vec::new();
     let mut start = 0usize;
     let mut i = 0usize;
@@ -705,7 +709,7 @@ fn split_strict_crlf_lines(bytes: &[u8]) -> Result<Vec<(usize, usize)>> {
 }
 
 /// Parses a strict RFC 9110 `Content-Length` value: non-empty ASCII digits ONLY (no `+`, `-`, spaces).
-fn parse_strict_content_length(val: &str) -> Result<usize> {
+pub(crate) fn parse_strict_content_length(val: &str) -> Result<usize> {
     if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
         bail!("invalid Content-Length (must be strict ASCII digits)");
     }
@@ -4162,18 +4166,10 @@ impl HttpResponseStreamTracker {
         let decoded_body = decode_content_encoding(dechunked, content_encoding_joined.as_deref())
             .context("failed to decode HTTP response Content-Encoding")?;
 
-        let content_type = self
-            .headers
-            .iter()
-            .rev()
-            .find(|(k, v)| {
-                k.eq_ignore_ascii_case("content-type")
-                    && !v.split(';').next().unwrap_or(v).trim().is_empty()
-            })
-            .map(|(_, v)| v.as_str())
-            .unwrap_or("");
-        let summary = summarize_response_body(content_type, &decoded_body);
-        let response_text_preview = truncate_chars(&summary.text, PREVIEW_MAX_CHARS);
+        let summary = summarize_response(
+            ResponseBodyFraming::from_headers(&self.headers),
+            &decoded_body,
+        );
 
         let mut extra_secret_header_values: Vec<Vec<u8>> =
             Vec::with_capacity(self.accumulated_extra_secret_headers.len());
@@ -4195,7 +4191,7 @@ impl HttpResponseStreamTracker {
             body: decoded_body.into_owned(),
             response_model: summary.model,
             response_model_conflict: summary.model_conflict,
-            response_text_preview,
+            response_text_preview: summary.text,
             keep_alive: self.keep_alive,
         })
     }
@@ -4668,7 +4664,7 @@ impl HttpResponseStreamTracker {
 // ============================================================================
 
 /// Extracts `(model, user_prompt_preview)` from a raw, gzip-compressed, or zstd-compressed
-/// LLM API JSON request body. Supports both Anthropic `messages` and OpenAI/Codex `input`.
+/// LLM API JSON request body. Supports `messages`, `input`, Gemini `contents` and legacy `prompt`.
 pub fn parse_request_model_and_summary(
     body: &[u8],
     content_encoding: Option<&str>,
@@ -4701,11 +4697,7 @@ pub fn parse_request_model_and_summary(
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    let prompt = extract_request_prompt_text(&val)
-        .map(|s| truncate_chars(s.trim(), PREVIEW_MAX_CHARS))
-        .unwrap_or_default();
-
-    (model, prompt)
+    (model, extract_request_prompt_text(&val).unwrap_or_default())
 }
 
 fn is_metadata_boilerplate_block(trimmed: &str) -> bool {
@@ -4719,117 +4711,72 @@ fn is_metadata_boilerplate_block(trimmed: &str) -> bool {
         || starts_ci("<user_info>")
 }
 
-fn extract_request_prompt_text(val: &Value) -> Option<String> {
-    // 1. Anthropic / OpenAI Chat Completions `messages` array (prefer latest `user` message).
-    if let Some(messages) = val.get("messages").and_then(Value::as_array) {
-        if let Some(text) = messages
-            .iter()
-            .rev()
-            .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
-            .find_map(extract_content_field)
-        {
-            return Some(text);
-        }
-        if let Some(text) = messages.iter().rev().find_map(extract_content_field) {
-            return Some(text);
-        }
-    }
-
-    // 2. OpenAI / Codex Responses API `input` (string or array of message/input items).
-    if let Some(input) = val.get("input") {
-        if let Some(s) = input.as_str() {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() && !is_metadata_boilerplate_block(trimmed) {
-                return Some(s.to_string());
-            }
-        }
-        if let Some(items) = input.as_array() {
-            if let Some(text) = items
-                .iter()
-                .rev()
-                .filter(|item| item.get("role").and_then(Value::as_str) == Some("user"))
-                .find_map(extract_content_field)
-            {
-                return Some(text);
-            }
-            if let Some(text) = items.iter().rev().find_map(|item| {
-                if let Some(s) = item.as_str() {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() && !is_metadata_boilerplate_block(trimmed) {
-                        return Some(s.to_string());
-                    }
-                    return None;
-                }
-                extract_content_field(item)
-            }) {
-                return Some(text);
-            }
-        }
-    }
-
-    // 3. Gemini `contents` fallback.
-    if let Some(contents) = val.get("contents").and_then(Value::as_array)
-        && let Some(text) = contents.iter().rev().find_map(|c| {
-            let parts = c.get("parts").and_then(Value::as_array)?;
-            let joined: Vec<&str> = parts
-                .iter()
-                .filter_map(|p| p.get("text").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !is_metadata_boilerplate_block(s))
-                .collect();
-            if joined.is_empty() {
-                None
-            } else {
-                Some(joined.join(" "))
-            }
-        })
-    {
-        return Some(text);
-    }
-
-    // 4. Legacy `prompt` string fallback.
-    val.get("prompt")
-        .and_then(Value::as_str)
-        .filter(|s| {
-            let trimmed = s.trim();
-            !trimmed.is_empty() && !is_metadata_boilerplate_block(trimmed)
-        })
-        .map(str::to_string)
+fn prompt_text(value: &Value) -> Option<&str> {
+    let text = value.as_str()?.trim();
+    (!text.is_empty() && !is_metadata_boilerplate_block(text)).then_some(text)
 }
 
-fn extract_content_field(item: &Value) -> Option<String> {
+fn plain_prompt(value: &Value) -> Option<String> {
+    prompt_text(value).map(|text| truncate_chars(text, PREVIEW_MAX_CHARS))
+}
+
+/// Concatenate visible parts only until the Unicode preview limit is reached.
+fn prompt_parts(parts: &[Value]) -> Option<String> {
+    let mut text = String::new();
+    let mut chars = 0;
+    for part in parts.iter().filter_map(|p| prompt_text(p.get("text")?)) {
+        if !text.is_empty() {
+            append_preview_bounded(&mut text, &mut chars, " ");
+        }
+        append_preview_bounded(&mut text, &mut chars, part);
+        if chars >= PREVIEW_MAX_CHARS {
+            break;
+        }
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+fn message_prompt(item: &Value) -> Option<String> {
     let content = item.get("content")?;
-    if let Some(s) = content.as_str() {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() && !is_metadata_boilerplate_block(trimmed) {
-            return Some(trimmed.to_string());
-        }
-        return None;
-    }
-    if let Some(blocks) = content.as_array() {
-        let mut texts: Vec<&str> = Vec::new();
-        for blk in blocks {
-            if let Some(t) = blk.get("text").and_then(Value::as_str) {
-                let trimmed = t.trim();
-                if !trimmed.is_empty() && !is_metadata_boilerplate_block(trimmed) {
-                    texts.push(trimmed);
-                }
-            }
-        }
-        if !texts.is_empty() {
-            return Some(texts.join(" "));
-        }
-        // Fallback: tool_result blocks containing string `content`.
-        for blk in blocks.iter().rev() {
-            if let Some(t) = blk.get("content").and_then(Value::as_str) {
-                let trimmed = t.trim();
-                if !trimmed.is_empty() && !is_metadata_boilerplate_block(trimmed) {
-                    return Some(trimmed.to_string());
-                }
-            }
-        }
-    }
-    None
+    let Some(blocks) = content.as_array() else {
+        return plain_prompt(content);
+    };
+    // A tool result can carry its text in a nested content field.
+    prompt_parts(blocks).or_else(|| {
+        blocks
+            .iter()
+            .rev()
+            .find_map(|b| plain_prompt(b.get("content")?))
+    })
+}
+
+fn latest_prompt(items: &Value, extract: impl Fn(&Value) -> Option<String>) -> Option<String> {
+    let items = items.as_array()?;
+    items
+        .iter()
+        .rev()
+        .filter(|item| item.get("role").and_then(Value::as_str) == Some("user"))
+        .find_map(&extract)
+        .or_else(|| items.iter().rev().find_map(extract))
+}
+
+fn extract_request_prompt_text(val: &Value) -> Option<String> {
+    val.get("messages")
+        .and_then(|items| latest_prompt(items, message_prompt))
+        .or_else(|| {
+            let input = val.get("input")?;
+            plain_prompt(input).or_else(|| {
+                latest_prompt(input, |item| {
+                    plain_prompt(item).or_else(|| message_prompt(item))
+                })
+            })
+        })
+        .or_else(|| {
+            latest_prompt(val.get("contents")?, |item| {
+                prompt_parts(item.get("parts")?.as_array()?)
+            })
+        })
+        .or_else(|| plain_prompt(val.get("prompt")?))
 }
 
 /// Strict allowlist of benign response headers whose values may appear unredacted in shareable
@@ -5272,53 +5219,7 @@ fn push_encoded_needle(
 }
 
 fn base64_decode_flexible(input: &[u8]) -> Option<Vec<u8>> {
-    let trimmed = trim_ascii_ows_bytes(input);
-    if trimmed.is_empty() {
-        return None;
-    }
-    let no_pad = trimmed
-        .strip_suffix(b"==")
-        .or_else(|| trimmed.strip_suffix(b"="))
-        .unwrap_or(trimmed);
-    if no_pad.is_empty() || no_pad.len() % 4 == 1 {
-        return None;
-    }
-    let mut vals = Vec::with_capacity(no_pad.len());
-    for &b in no_pad {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return None,
-        };
-        vals.push(v);
-    }
-    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
-    let mut i = 0;
-    while i + 4 <= vals.len() {
-        let n = ((vals[i] as u32) << 18)
-            | ((vals[i + 1] as u32) << 12)
-            | ((vals[i + 2] as u32) << 6)
-            | (vals[i + 3] as u32);
-        out.push((n >> 16) as u8);
-        out.push((n >> 8) as u8);
-        out.push(n as u8);
-        i += 4;
-    }
-    let rem = vals.len() - i;
-    if rem == 2 {
-        let n = ((vals[i] as u32) << 18) | ((vals[i + 1] as u32) << 12);
-        out.push((n >> 16) as u8);
-    } else if rem == 3 {
-        let n = ((vals[i] as u32) << 18)
-            | ((vals[i + 1] as u32) << 12)
-            | ((vals[i + 2] as u32) << 6);
-        out.push((n >> 16) as u8);
-        out.push((n >> 8) as u8);
-    }
-    Some(out)
+    crate::base64::decode_flexible(trim_ascii_ows_bytes(input))
 }
 
 fn is_set_cookie_attr_name(name: &[u8]) -> bool {
@@ -6404,47 +6305,15 @@ fn base64_invariant_core(secret: &[u8], shift: usize) -> Vec<u8> {
     full[start..end].to_vec()
 }
 
-fn base64_encode_standard(input: &[u8]) -> Vec<u8> {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i + 3 <= input.len() {
-        let n = ((input[i] as u32) << 16)
-            | ((input[i + 1] as u32) << 8)
-            | (input[i + 2] as u32);
-        out.push(TABLE[((n >> 18) & 0x3f) as usize]);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize]);
-        out.push(TABLE[((n >> 6) & 0x3f) as usize]);
-        out.push(TABLE[(n & 0x3f) as usize]);
-        i += 3;
-    }
-    let rem = input.len() - i;
-    if rem == 1 {
-        let n = (input[i] as u32) << 16;
-        out.push(TABLE[((n >> 18) & 0x3f) as usize]);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize]);
-        out.push(b'=');
-        out.push(b'=');
-    } else if rem == 2 {
-        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
-        out.push(TABLE[((n >> 18) & 0x3f) as usize]);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize]);
-        out.push(TABLE[((n >> 6) & 0x3f) as usize]);
-        out.push(b'=');
-    }
-    out
-}
-
 // ============================================================================
 // Internal response SSE / JSON summary extraction
 // ============================================================================
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
-fn append_preview_bounded(preview: &mut String, preview_chars: &mut usize, s: &str) {
+pub(crate) fn append_preview_bounded(preview: &mut String, preview_chars: &mut usize, s: &str) {
     if *preview_chars >= PREVIEW_MAX_CHARS {
         return;
     }
@@ -6455,282 +6324,269 @@ fn append_preview_bounded(preview: &mut String, preview_chars: &mut usize, s: &s
     }
 }
 
-/// Splits an SSE text stream on CRLF (`\r\n`), LF (`\n`), and standalone CR (`\r`) per WHATWG SSE.
-pub(crate) fn split_sse_lines(mut text: &str) -> impl Iterator<Item = &str> {
-    std::iter::from_fn(move || {
-        if text.is_empty() {
-            return None;
-        }
-        let Some(end) = text.find(['\r', '\n']) else {
-            return Some(std::mem::take(&mut text));
-        };
-        let (line, rest) = text.split_at(end);
-        text = rest.strip_prefix("\r\n").unwrap_or(&rest[1..]);
-        Some(line)
-    })
-}
-
-fn is_json_whitespace(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\r' | '\n')
-}
-
-fn trim_json_whitespace(s: &str) -> &str {
-    s.trim_matches(is_json_whitespace)
-}
-
-/// Strict NDJSON line splitter (`[R10-HTTP-M5]`): splits strictly on `\n` and strips a single
-/// optional preceding `\r` ONLY when paired with `\n` (`\r\n`), NEVER treating a bare `\r` as
-/// a record boundary.
-fn split_ndjson_lines(s: &str) -> impl Iterator<Item = &str> {
-    s.split_inclusive('\n').map(|segment| {
-        if let Some(without_lf) = segment.strip_suffix('\n') {
-            without_lf.strip_suffix('\r').unwrap_or(without_lf)
-        } else {
-            segment
-        }
-    })
-}
-
-/// Mirror the protocol's primary model candidate selection without building an unbounded string.
-fn append_gemini_preview(value: &Value, text: &mut String, chars: &mut usize) -> bool {
-    let Some(candidates) = value
-        .get("candidates")
-        .and_then(Value::as_array)
-        .or_else(|| {
-            value
-                .pointer("/response/candidates")
-                .and_then(Value::as_array)
-        })
-    else {
-        return false;
-    };
-    let Some((_, candidate)) = candidates.iter().enumerate().find(|(pos, candidate)| {
-        candidate
+/// Chooses index zero even if a provider reorders alternatives across chunks.
+fn primary_candidate(candidates: &[Value]) -> Option<&Value> {
+    candidates.iter().enumerate().find_map(|(pos, candidate)| {
+        let index = candidate
             .get("index")
             .and_then(Value::as_u64)
-            .unwrap_or(*pos as u64)
-            == 0
-    }) else {
-        return false;
+            .unwrap_or(pos as u64);
+        (index == 0).then_some(candidate)
+    })
+}
+
+fn primary_chat_text(value: &Value) -> Option<&str> {
+    let choice = primary_candidate(value.get("choices")?.as_array()?)?;
+    if crate::policy::chat_choice_has_invalid_role(choice.as_object()?) {
+        return None;
+    }
+    choice
+        .pointer("/delta/content")
+        .and_then(Value::as_str)
+        .or_else(|| choice.pointer("/message/content").and_then(Value::as_str))
+        .or_else(|| choice.get("text").and_then(Value::as_str))
+}
+
+/// Stream a Responses message's text without allocating the whole response for a preview.
+pub(crate) fn visible_response_item_text_parts(
+    item: &serde_json::Map<String, Value>,
+) -> impl Iterator<Item = &str> {
+    let kind = item.get("type").and_then(Value::as_str);
+    let content = if crate::policy::has_explicit_non_assistant_role(item)
+        || kind.is_some_and(|t| !t.trim().eq_ignore_ascii_case("message"))
+    {
+        None
+    } else {
+        match item.get("content") {
+            Some(content @ (Value::Array(_) | Value::String(_))) => Some(content),
+            _ if kind.is_none() && item.get("thought").and_then(Value::as_bool) != Some(true) => {
+                item.get("text").filter(|t| t.is_string())
+            }
+            _ => None,
+        }
     };
-    for role in [candidate.get("role"), candidate.pointer("/content/role")]
+    let blocks = content
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
-    {
-        if !role.is_null()
-            && !role
-                .as_str()
-                .is_some_and(|s| s.trim().eq_ignore_ascii_case("model"))
-        {
-            return false;
-        }
-    }
-    let Some(parts) = candidate
-        .pointer("/content/parts")
+        .filter_map(crate::policy::visible_assistant_block_text);
+    content.and_then(Value::as_str).into_iter().chain(blocks)
+}
+
+/// Use the aggregate only when no visible message parts supplied text.
+pub(crate) fn visible_response_text_parts(response: &Value) -> impl Iterator<Item = &str> {
+    let mut parts = response
+        .get("output")
         .and_then(Value::as_array)
-    else {
-        return false;
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .flat_map(visible_response_item_text_parts)
+        .filter(|text| !text.is_empty())
+        .peekable();
+    let fallback = if parts.peek().is_none() {
+        response.get("output_text").and_then(Value::as_str)
+    } else {
+        None
     };
-    let before = *chars;
-    for part in parts {
-        if *chars >= PREVIEW_MAX_CHARS {
-            break;
+    parts.chain(fallback)
+}
+
+pub(crate) fn response_error_message(event: &Value) -> Option<&str> {
+    event
+        .pointer("/response/error/message")
+        .or_else(|| event.pointer("/error/message"))
+        .or_else(|| event.get("message"))
+        .and_then(Value::as_str)
+}
+
+#[derive(Default)]
+struct ResponsePreview {
+    text: String,
+    chars: usize,
+    done: String,
+    done_chars: usize,
+    error: Option<String>,
+}
+
+impl ResponsePreview {
+    fn push(&mut self, text: &str) {
+        append_preview_bounded(&mut self.text, &mut self.chars, text);
+    }
+
+    fn finish(self) -> String {
+        if !self.text.is_empty() {
+            self.text
+        } else if !self.done.is_empty() {
+            self.done
+        } else {
+            self.error.unwrap_or_default()
         }
-        if part.get("thought").and_then(Value::as_bool) != Some(true)
-            && let Some(s) = part.get("text").and_then(Value::as_str)
+    }
+
+    fn remember_error(&mut self, message: &str) {
+        self.error.get_or_insert_with(|| {
+            "[error] "
+                .chars()
+                .chain(message.chars())
+                .take(PREVIEW_MAX_CHARS)
+                .collect()
+        });
+    }
+
+    fn push_parts<'a>(&mut self, parts: impl Iterator<Item = &'a str>) {
+        for text in parts {
+            self.push(text);
+            if self.chars >= PREVIEW_MAX_CHARS {
+                break;
+            }
+        }
+    }
+
+    fn push_snapshot(&mut self, value: &Value) {
+        let before = self.chars;
+        self.push_parts(visible_response_text_parts(value));
+        if self.chars == before
+            && let Some(response) = value.get("response")
         {
-            append_preview_bounded(text, chars, s);
+            self.push_parts(visible_response_text_parts(response));
         }
     }
-    *chars > before
-}
 
-/// Extracts bounded preview text (or error fallback) from one SSE / NDJSON JSON object event while
-/// strictly honoring literal WHATWG SSE `event:` names (no silent trimming/lowercasing override
-/// when the literal SSE event name and JSON `"type"` disagree, matching `policy.rs` `[R10-HTTP-H1]`).
-fn apply_sse_summary_event(
-    ev: &Value,
-    sse_event_name: Option<&str>,
-    text: &mut String,
-    text_chars: &mut usize,
-    err_msg: &mut Option<String>,
-) {
-    let explicit_sse_event = sse_event_name.filter(|&name| !name.is_empty() && name != "message");
-    let json_type_field = ev.get("type").filter(|v| !v.is_null());
-    let resolved_ev: Option<&str> = match (explicit_sse_event, json_type_field) {
-        (Some(sse_ev), Some(json_ty_val)) => {
-            let matches_literal = json_ty_val
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_some_and(|s| s == sse_ev);
-            if !matches_literal {
-                return;
-            }
-            Some(sse_ev)
+    fn push_gemini(&mut self, value: &Value) {
+        let Some(candidates) = value
+            .get("candidates")
+            .and_then(Value::as_array)
+            .or_else(|| {
+                value
+                    .pointer("/response/candidates")
+                    .and_then(Value::as_array)
+            })
+        else {
+            return;
+        };
+        let Some(candidate) = primary_candidate(candidates) else {
+            return;
+        };
+        if candidate
+            .as_object()
+            .is_none_or(crate::policy::gemini_candidate_has_invalid_role)
+        {
+            return;
         }
-        (Some(sse_ev), None) => Some(sse_ev),
-        (None, Some(json_ty_val)) => {
-            let Some(s) = json_ty_val
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return;
-            };
-            Some(s)
-        }
-        (None, None) => None,
-    };
+        let Some(parts) = candidate
+            .pointer("/content/parts")
+            .and_then(Value::as_array)
+        else {
+            return;
+        };
+        self.push_parts(
+            parts
+                .iter()
+                .filter(|part| part.get("thought").and_then(Value::as_bool) != Some(true))
+                .filter_map(|part| part.get("text")?.as_str()),
+        );
+    }
 
-    match resolved_ev {
-        Some("content_block_delta") => {
-            if let Some(s) = ev.pointer("/delta/text").and_then(Value::as_str) {
-                append_preview_bounded(text, text_chars, s);
-            }
+    fn push_event(&mut self, ev: &Value, event_name: Option<&str>, streaming: bool) {
+        if self.chars >= PREVIEW_MAX_CHARS {
+            return;
         }
-        Some("response.output_text.delta") => {
-            if let Some(s) = ev.get("delta").and_then(Value::as_str) {
-                append_preview_bounded(text, text_chars, s);
-            }
+        let event = crate::policy::resolve_single_event_discriminator(ev, event_name);
+        if event.contradictory_event_type {
+            return;
         }
-        Some("response.completed" | "response.done") => {
-            if text.is_empty() {
-                if let Some(s) = ev.pointer("/response/output_text").and_then(Value::as_str) {
-                    append_preview_bounded(text, text_chars, s);
-                } else if let Some(output) = ev.pointer("/response/output").and_then(Value::as_array)
+        match event.resolved_event_type.as_deref() {
+            Some("content_block_delta") => {
+                if let Some(s) = ev.pointer("/delta/text").and_then(Value::as_str) {
+                    self.push(s);
+                }
+            }
+            Some("response.output_text.delta") => {
+                if let Some(s) = ev.get("delta").and_then(Value::as_str) {
+                    self.push(s);
+                }
+            }
+            Some("response.output_text.done") => {
+                // A done event repeats a part's deltas. Keep it only as a fallback
+                // when neither deltas nor a final snapshot supplied text.
+                if self.text.is_empty()
+                    && let Some(part) = ev.get("text").and_then(Value::as_str)
                 {
-                    for item in output {
-                        if let Some(parts) = item.get("content").and_then(Value::as_array) {
-                            for part in parts {
-                                if let Some(s) = part.get("text").and_then(Value::as_str) {
-                                    append_preview_bounded(text, text_chars, s);
-                                }
-                            }
-                        }
-                    }
+                    append_preview_bounded(&mut self.done, &mut self.done_chars, part);
                 }
             }
-        }
-        Some("message") => {
-            if let Some(content) = ev.get("content").and_then(Value::as_array) {
-                for blk in content {
-                    if blk.get("type").and_then(Value::as_str) == Some("text")
-                        && let Some(s) = blk.get("text").and_then(Value::as_str)
-                    {
-                        append_preview_bounded(text, text_chars, s);
-                    }
+            Some("response.completed" | "response.done" | "response.incomplete") => {
+                if self.text.is_empty()
+                    && let Some(response) = ev.get("response")
+                {
+                    self.push_parts(visible_response_text_parts(response));
                 }
             }
-        }
-        Some("error") => {
-            if err_msg.is_none()
-                && let Some(e) = ev.pointer("/error/message").and_then(Value::as_str)
-            {
-                *err_msg = Some(truncate_chars(&format!("[error] {e}"), PREVIEW_MAX_CHARS));
-            }
-        }
-        None => {
-            if let Some(s) = ev
-                .pointer("/choices/0/delta/content")
-                .and_then(Value::as_str)
-            {
-                append_preview_bounded(text, text_chars, s);
-            } else if let Some(s) = ev
-                .pointer("/choices/0/message/content")
-                .and_then(Value::as_str)
-            {
-                append_preview_bounded(text, text_chars, s);
-            } else if append_gemini_preview(ev, text, text_chars) {
-                return;
-            } else if let Some(s) = ev.get("output_text").and_then(Value::as_str) {
-                append_preview_bounded(text, text_chars, s);
-            } else if let Some(output) = ev.get("output").and_then(Value::as_array) {
-                for item in output {
-                    if let Some(parts) = item.get("content").and_then(Value::as_array) {
-                        for part in parts {
-                            if let Some(s) = part.get("text").and_then(Value::as_str) {
-                                append_preview_bounded(text, text_chars, s);
-                            }
-                        }
-                    }
+            Some("message") => {
+                if let Some(message) = ev.as_object() {
+                    self.push_parts(visible_response_item_text_parts(message));
                 }
-            } else if err_msg.is_none()
-                && let Some(e) = ev.pointer("/error/message").and_then(Value::as_str)
-            {
-                *err_msg = Some(truncate_chars(&format!("[error] {e}"), PREVIEW_MAX_CHARS));
             }
+            Some("completion") => {
+                if let Some(obj) = ev.as_object()
+                    && crate::policy::is_valid_anthropic_legacy_completion_envelope(obj, streaming)
+                    && let Some(text) = obj.get("completion").and_then(Value::as_str)
+                {
+                    self.push(text);
+                }
+            }
+            Some("error" | "response.failed") => {
+                if let Some(e) = response_error_message(ev) {
+                    self.remember_error(e);
+                }
+            }
+            None => {
+                if let Some(s) = primary_chat_text(ev) {
+                    self.push(s);
+                    return;
+                }
+                let before = self.chars;
+                self.push_gemini(ev);
+                if self.chars == before {
+                    self.push_snapshot(ev);
+                }
+                if self.chars == before
+                    && let Some(e) = ev.pointer("/error/message").and_then(Value::as_str)
+                {
+                    self.remember_error(e);
+                }
+            }
+            Some(_) => {}
         }
-        Some(_) => {}
     }
-}
 
-/// Extracts bounded preview text (or error fallback) from a parsed JSON object or JSON array.
-fn extract_json_value_preview(
-    v: &Value,
-    text: &mut String,
-    text_chars: &mut usize,
-    err_msg: &mut Option<String>,
-    visited_events: &mut usize,
-) {
-    if *text_chars >= PREVIEW_MAX_CHARS || *visited_events >= MAX_SUMMARY_EVENTS {
-        return;
-    }
-    match v {
-        Value::Array(items) => {
-            for item in items {
-                if *text_chars >= PREVIEW_MAX_CHARS || *visited_events >= MAX_SUMMARY_EVENTS {
-                    break;
-                }
-                extract_json_value_preview(item, text, text_chars, err_msg, visited_events);
-            }
-        }
-        Value::Object(_) => {
-            *visited_events += 1;
-            if let Some(e) = v.pointer("/error/message").and_then(Value::as_str) {
-                if err_msg.is_none() {
-                    *err_msg = Some(truncate_chars(&format!("[error] {e}"), PREVIEW_MAX_CHARS));
-                }
-            } else if matches!(
-                v.get("type").and_then(Value::as_str),
-                Some("content_block_delta" | "response.output_text.delta" | "response.completed" | "response.done")
-            ) {
-                apply_sse_summary_event(v, None, text, text_chars, err_msg);
-            } else if let Some(content) = v.get("content").and_then(Value::as_array) {
-                for blk in content {
-                    if blk.get("type").and_then(Value::as_str) == Some("text")
-                        && let Some(s) = blk.get("text").and_then(Value::as_str)
-                    {
-                        append_preview_bounded(text, text_chars, s);
+    fn push_json(&mut self, value: &Value, visited: &mut usize) {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    if self.chars >= PREVIEW_MAX_CHARS || *visited >= MAX_SUMMARY_EVENTS {
+                        break;
                     }
+                    self.push_json(item, visited);
                 }
-            } else if let Some(s) = v.get("output_text").and_then(Value::as_str) {
-                append_preview_bounded(text, text_chars, s);
-            } else if let Some(output) = v.get("output").and_then(Value::as_array) {
-                for item in output {
-                    if let Some(parts) = item.get("content").and_then(Value::as_array) {
-                        for part in parts {
-                            if let Some(s) = part.get("text").and_then(Value::as_str) {
-                                append_preview_bounded(text, text_chars, s);
-                            }
-                        }
-                    }
-                }
-            } else if let Some(s) = v
-                .pointer("/choices/0/message/content")
-                .and_then(Value::as_str)
-            {
-                append_preview_bounded(text, text_chars, s);
-            } else if let Some(s) = v
-                .pointer("/choices/0/delta/content")
-                .and_then(Value::as_str)
-            {
-                append_preview_bounded(text, text_chars, s);
-            } else {
-                append_gemini_preview(v, text, text_chars);
             }
+            Value::Object(obj) => {
+                *visited += 1;
+                if let Some(e) = value.pointer("/error/message").and_then(Value::as_str) {
+                    self.remember_error(e);
+                } else if obj.get("content").is_some_and(Value::is_array) {
+                    self.push_parts(visible_response_item_text_parts(obj));
+                } else if value.get("output_text").is_some_and(Value::is_string)
+                    || value.get("output").is_some_and(Value::is_array)
+                {
+                    self.push_snapshot(value);
+                } else {
+                    self.push_event(value, None, false);
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -6741,353 +6597,135 @@ struct ResponseSummary {
     text: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SummaryFraming {
-    Sse,
-    Ndjson,
-    JsonSeq,
-    Json,
-    Auto,
-}
+/// Keep counting dispatched events after `[DONE]` for the summary budget, but never
+/// display trailing data. Model attribution uses the full policy scan below.
+fn parse_sse_preview(raw_text: &str) -> (String, bool) {
+    let mut preview = ResponsePreview::default();
+    let mut event_count = 0;
+    let mut done = false;
 
-/// Selects the response summary parser from the declared `Content-Type` media type (`[R9-HTTP-M7]`
-/// / `[R10-HTTP-M6]`), giving RFC 7464 `application/json-seq` its own record-separator framing.
-fn summary_framing_from_content_type(content_type: &str) -> SummaryFraming {
-    let media = content_type.split(';').next().unwrap_or(content_type).trim();
-    if media.eq_ignore_ascii_case("text/event-stream") {
-        SummaryFraming::Sse
-    } else if media.eq_ignore_ascii_case("application/json-seq") {
-        SummaryFraming::JsonSeq
-    } else if media.eq_ignore_ascii_case("application/x-ndjson")
-        || media.eq_ignore_ascii_case("application/ndjson")
-        || media.eq_ignore_ascii_case("application/jsonl")
-    {
-        SummaryFraming::Ndjson
-    } else if media.eq_ignore_ascii_case("application/json")
-        || media.to_ascii_lowercase().ends_with("+json")
-    {
-        SummaryFraming::Json
-    } else {
-        SummaryFraming::Auto
-    }
-}
-
-/// Appends one SSE `data:` line to the preview event buffer using the exact same per-event line
-/// and byte caps as `crate::policy` (`MAX_SSE_EVENT_DATA_LINES` and `MAX_SSE_EVENT_BYTES`,
-/// `[R12-HTTP-M3]`). Returns `false` if either limit would be exceeded, clearing the buffered
-/// event so a policy-rejected event is never joined, parsed, or displayed.
-fn push_preview_sse_data_line<'a>(
-    data_lines: &mut Vec<&'a str>,
-    event_bytes: &mut usize,
-    data_val: &'a str,
-) -> bool {
-    if data_lines.len() >= crate::policy::MAX_SSE_EVENT_DATA_LINES {
-        data_lines.clear();
-        *event_bytes = 0;
-        return false;
-    }
-    let sep = usize::from(!data_lines.is_empty());
-    let next_bytes = event_bytes
-        .saturating_add(data_val.len())
-        .saturating_add(sep);
-    if next_bytes > crate::policy::MAX_SSE_EVENT_BYTES {
-        data_lines.clear();
-        *event_bytes = 0;
-        return false;
-    }
-    *event_bytes = next_bytes;
-    data_lines.push(data_val);
-    true
-}
-
-/// Extracts bounded SSE preview text and reports whether event-cap or per-event policy line/byte
-/// cap truncation occurred (`truncation_conflict`), while model attribution & model-conflict
-/// detection come authoritatively from `crate::policy::extract_response_model_and_effort_with_options`.
-fn parse_sse_preview(body_no_bom: &[u8]) -> (String, bool) {
-    let mut text = String::new();
-    let mut text_chars = 0usize;
-    let mut err_msg: Option<String> = None;
-    let raw_text = String::from_utf8_lossy(body_no_bom);
-    let mut sse_event_name: Option<&str> = None;
-    let mut data_lines: Vec<&str> = Vec::new();
-    let mut event_bytes = 0usize;
-    let mut truncation_conflict = false;
-    let mut event_count = 0usize;
-
-    let flush_event = |event_name: Option<&str>,
-                       data_lines: &mut Vec<&str>,
-                       event_bytes: &mut usize,
-                       truncation_conflict: &mut bool,
-                       event_count: &mut usize,
-                       text: &mut String,
-                       text_chars: &mut usize,
-                       err_msg: &mut Option<String>|
-     -> bool {
-        if data_lines.is_empty() {
-            *event_bytes = 0;
-            return false;
+    for frame in SseFrames::new(raw_text, ResponseBodyFraming::Sse) {
+        let (name, data) = match frame {
+            Ok(StreamFrame::Sse {
+                name,
+                data,
+                dispatched: true,
+            }) => (name, data),
+            Ok(_) => break, // An unterminated event at EOF is never dispatched.
+            Err(_) => return (preview.finish(), true),
+        };
+        let payload = trim_json_whitespace(&data);
+        if payload.is_empty() {
+            continue;
         }
-        if data_lines.len() > crate::policy::MAX_SSE_EVENT_DATA_LINES
-            || *event_bytes > crate::policy::MAX_SSE_EVENT_BYTES
+        if payload == "[DONE]" && matches!(name, None | Some("message")) {
+            done = true;
+            continue;
+        }
+        if event_count >= MAX_SUMMARY_EVENTS {
+            return (preview.finish(), true);
+        }
+        event_count += 1;
+        if !done
+            && preview.chars < PREVIEW_MAX_CHARS
+            && let Ok(ev) = crate::policy::parse_json_str_no_duplicate_keys(payload)
+            && ev.is_object()
         {
-            // [R12-HTTP-M3] Defense-in-depth guard: never join, parse, or display an event that
-            // violates policy's per-event line or byte limits.
-            *truncation_conflict = true;
-            data_lines.clear();
-            *event_bytes = 0;
-            return true;
-        }
-        let is_ordinary_sse_message_event = matches!(event_name, None | Some("") | Some("message"));
-        if *event_count >= MAX_SUMMARY_EVENTS {
-            // Check without allocating whether a real dispatched event (non-empty and not `[DONE]`)
-            // fell past `MAX_SUMMARY_EVENTS` and therefore remained unexamined.
-            let has_unexamined_payload = if data_lines.len() == 1 {
-                let p = trim_json_whitespace(data_lines[0]);
-                !p.is_empty() && !(is_ordinary_sse_message_event && p == "[DONE]")
-            } else {
-                let mut non_ws_lines = 0usize;
-                let mut is_done_only = false;
-                for &l in data_lines.iter() {
-                    let t = trim_json_whitespace(l);
-                    if !t.is_empty() {
-                        non_ws_lines += 1;
-                        is_done_only =
-                            is_ordinary_sse_message_event && non_ws_lines == 1 && t == "[DONE]";
-                    }
-                }
-                non_ws_lines > 0 && !is_done_only
-            };
-            data_lines.clear();
-            *event_bytes = 0;
-            if has_unexamined_payload {
-                // [R9-HTTP-M5] At least one dispatched SSE event fell past MAX_SUMMARY_EVENTS;
-                // invalidate model attribution and stop scanning while keeping bounded preview.
-                *truncation_conflict = true;
-                return true;
-            }
-            return false;
-        }
-        let joined = if data_lines.len() == 1 {
-            None
-        } else {
-            Some(data_lines.join("\n"))
-        };
-        let payload = match joined.as_deref() {
-            Some(s) => trim_json_whitespace(s),
-            None => trim_json_whitespace(data_lines[0]),
-        };
-        if !payload.is_empty() && !(is_ordinary_sse_message_event && payload == "[DONE]") {
-            *event_count += 1;
-            // [R9-HTTP-M4] Parse each dispatched SSE payload ONCE as JSON (no per-line fallback)
-            // and require a JSON object matching `policy.rs`.
-            if let Ok(ev) = crate::policy::parse_json_str_no_duplicate_keys(payload)
-                && ev.is_object()
-            {
-                apply_sse_summary_event(&ev, event_name, text, text_chars, err_msg);
-            }
-        }
-        data_lines.clear();
-        *event_bytes = 0;
-        false
-    };
-
-    for line in split_sse_lines(&raw_text) {
-        if line.is_empty() {
-            let dispatched_event = sse_event_name.take();
-            if flush_event(
-                dispatched_event,
-                &mut data_lines,
-                &mut event_bytes,
-                &mut truncation_conflict,
-                &mut event_count,
-                &mut text,
-                &mut text_chars,
-                &mut err_msg,
-            ) {
-                break;
-            }
-        } else if let Some(rest) = line.strip_prefix("event:") {
-            sse_event_name = Some(rest.strip_prefix(' ').unwrap_or(rest));
-        } else if line == "event" {
-            sse_event_name = None;
-        } else if let Some(rest) = line.strip_prefix("data:") {
-            let data_val = rest.strip_prefix(' ').unwrap_or(rest);
-            if !push_preview_sse_data_line(&mut data_lines, &mut event_bytes, data_val) {
-                // [R12-HTTP-M3] Match `policy.rs`: reject immediately once an event exceeds
-                // `MAX_SSE_EVENT_DATA_LINES` or `MAX_SSE_EVENT_BYTES` before joining or parsing.
-                truncation_conflict = true;
-                break;
-            }
-        } else if line == "data" {
-            if !push_preview_sse_data_line(&mut data_lines, &mut event_bytes, "") {
-                truncation_conflict = true;
-                break;
-            }
+            preview.push_event(&ev, name, true);
         }
     }
-    // [R8-Pol-H1] Per WHATWG SSE dispatch rules, NEVER flush a pending `data:` buffer at EOF
-    // when no terminating blank line arrived.
-
-    if text.is_empty()
-        && let Some(err) = err_msg
-    {
-        text = err;
-    }
-    (text, truncation_conflict)
+    (preview.finish(), false)
 }
 
 fn parse_json_preview(body_no_bom: &[u8]) -> Option<String> {
-    let v = crate::policy::parse_json_value_no_duplicate_keys(body_no_bom).ok()?;
-    let mut text = String::new();
-    let mut text_chars = 0usize;
-    let mut err_msg: Option<String> = None;
-    let mut visited_events = 0usize;
-    extract_json_value_preview(
-        &v,
-        &mut text,
-        &mut text_chars,
-        &mut err_msg,
-        &mut visited_events,
-    );
-    if text.is_empty()
-        && let Some(err) = err_msg
-    {
-        text = err;
-    }
-    Some(text)
+    let value = crate::policy::parse_json_value_no_duplicate_keys(body_no_bom).ok()?;
+    let mut preview = ResponsePreview::default();
+    let mut visited = 0;
+    preview.push_json(&value, &mut visited);
+    Some(preview.finish())
 }
 
-/// Strictly inspects an NDJSON body using LF / CRLF line framing (`[R10-HTTP-M5]`), rejecting bare
-/// CR (`\r`) and trimming ONLY RFC 8259 ASCII JSON whitespace. Returns
-/// `(preview_text, truncation_conflict, all_valid)`.
+/// NDJSON requires every nonblank record to be a JSON object delimited by LF or CRLF.
+/// Returns `(preview_text, truncation_conflict, all_valid)`.
 fn parse_ndjson_preview(body_no_bom: &[u8]) -> (String, bool, bool) {
     let Ok(raw_text) = std::str::from_utf8(body_no_bom) else {
         return (String::new(), false, false);
     };
-    let mut err_msg: Option<String> = None;
-    let mut ndjson_text = String::new();
-    let mut ndjson_chars = 0usize;
-    let mut event_count = 0usize;
-    let mut truncation_conflict = false;
-    let mut all_valid = true;
-
-    for raw_line in split_ndjson_lines(raw_text) {
+    let mut preview = ResponsePreview::default();
+    let mut event_count = 0;
+    for raw_line in raw_text.lines() {
         if raw_line.contains('\r') {
-            all_valid = false;
-            break;
+            return (String::new(), false, false);
         }
         let trimmed = trim_json_whitespace(raw_line);
         if trimmed.is_empty() {
             continue;
         }
         if event_count >= MAX_SUMMARY_EVENTS {
-            // [R9-HTTP-M5] At least one non-empty NDJSON record fell past MAX_SUMMARY_EVENTS
-            // and remained unexamined; invalidate model attribution while keeping bounded preview.
-            truncation_conflict = true;
-            break;
+            return (preview.finish(), true, true);
         }
         event_count += 1;
         match crate::policy::parse_json_str_no_duplicate_keys(trimmed) {
-            Ok(ev) if ev.is_object() => {
-                apply_sse_summary_event(
-                    &ev,
-                    None,
-                    &mut ndjson_text,
-                    &mut ndjson_chars,
-                    &mut err_msg,
-                );
-            }
-            _ => {
-                all_valid = false;
-                break;
-            }
+            Ok(ev) if ev.is_object() => preview.push_event(&ev, None, true),
+            _ => return (String::new(), false, false),
         }
     }
-
-    if all_valid && event_count > 0 {
-        let text = if ndjson_text.is_empty() {
-            err_msg.unwrap_or_default()
-        } else {
-            ndjson_text
-        };
-        (text, truncation_conflict, true)
-    } else {
-        (String::new(), truncation_conflict, false)
-    }
+    (preview.finish(), false, event_count > 0)
 }
 
-/// Extracts bounded preview text and truncation status from an RFC 7464 §2
-/// `application/json-seq` response body (`RS = 0x1E`, `LF = 0x0A`) under [`MAX_SUMMARY_EVENTS`].
-/// Authoritative model attribution, conflict detection, and recursive nested-array inspection are
-/// delegated directly to [`crate::policy::extract_response_model_and_effort_with_options`] with
-/// [`crate::policy::ResponseBodyFraming::JsonSeq`] (`[R10-HTTP-M6 / R11-HTTP-M2 / R11-HTTP-M3]`).
+/// RFC 7464 records begin with RS and end with LF. Count even incomplete records
+/// against the same budget as the policy parser, but only preview complete values.
 fn parse_json_seq_preview(body_no_bom: &[u8]) -> (String, bool) {
     let Ok(raw_text) = std::str::from_utf8(body_no_bom) else {
         return (String::new(), false);
     };
-    let Some(first_rs) = raw_text.find('\x1e') else {
+    let Some(records) = raw_text.strip_prefix('\x1e') else {
         return (String::new(), false);
     };
-    let mut text = String::new();
-    let mut text_chars = 0usize;
-    let mut err_msg: Option<String> = None;
-    let mut event_count = 0usize;
-    let mut truncation_conflict = false;
-
-    for segment in raw_text[first_rs + 1..].split('\x1e') {
-        // RFC 7464 §2 / §2.2: every complete JSON-seq record ends with ASCII LF (`\n`).
-        // Truncated records lacking a terminating LF are ignored.
-        let Some(without_lf) = segment.strip_suffix('\n') else {
+    let mut preview = ResponsePreview::default();
+    for (index, segment) in records.split('\x1e').filter(|s| !s.is_empty()).enumerate() {
+        if index >= crate::response_stream::MAX_JSON_SEQ_RECORDS {
+            return (preview.finish(), true);
+        }
+        let Some(record) = segment.strip_suffix('\n').map(trim_json_whitespace) else {
             continue;
         };
-        let trimmed = trim_json_whitespace(without_lf);
-        if trimmed.is_empty() {
-            continue;
-        }
-        if event_count >= MAX_SUMMARY_EVENTS {
-            truncation_conflict = true;
-            break;
-        }
-        event_count += 1;
-        if let Ok(ev) = crate::policy::parse_json_str_no_duplicate_keys(trimmed) {
-            let mut visited = 0usize;
-            extract_json_value_preview(&ev, &mut text, &mut text_chars, &mut err_msg, &mut visited);
+        if !record.is_empty()
+            && preview.chars < PREVIEW_MAX_CHARS
+            && let Ok(ev) = crate::policy::parse_json_str_no_duplicate_keys(record)
+        {
+            let mut visited = 0;
+            preview.push_json(&ev, &mut visited);
         }
     }
-
-    if text.is_empty()
-        && let Some(err) = err_msg
-    {
-        text = err;
-    }
-    (text, truncation_conflict)
+    (preview.finish(), false)
 }
 
-fn summarize_response_body(content_type: &str, body: &[u8]) -> ResponseSummary {
+fn summarize_response(framing: ResponseBodyFraming, body: &[u8]) -> ResponseSummary {
     let body_no_bom = body.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(body);
-    let framing = summary_framing_from_content_type(content_type);
 
     let (text, truncation_conflict, all_valid) = match framing {
-        SummaryFraming::Sse => {
-            let (text, trunc) = parse_sse_preview(body_no_bom);
+        ResponseBodyFraming::Sse => {
+            let (text, trunc) = parse_sse_preview(&String::from_utf8_lossy(body_no_bom));
             (text, trunc, true)
         }
-        SummaryFraming::Ndjson => parse_ndjson_preview(body_no_bom),
-        SummaryFraming::JsonSeq => {
+        ResponseBodyFraming::Ndjson => parse_ndjson_preview(body_no_bom),
+        ResponseBodyFraming::JsonSeq => {
             let (text, trunc) = parse_json_seq_preview(body_no_bom);
             (text, trunc, true)
         }
-        SummaryFraming::Json => (parse_json_preview(body_no_bom).unwrap_or_default(), false, true),
-        SummaryFraming::Auto => {
-            let stream_cow = match std::str::from_utf8(body_no_bom) {
-                Ok(s) => Cow::Borrowed(s),
-                Err(_) => String::from_utf8_lossy(body_no_bom),
-            };
+        ResponseBodyFraming::Json => (
+            parse_json_preview(body_no_bom).unwrap_or_default(),
+            false,
+            true,
+        ),
+        ResponseBodyFraming::Auto => {
+            let stream = String::from_utf8_lossy(body_no_bom);
             // [R10-HTTP-M4] Share the policy parser's SSE preamble detection (comments `:`, blank
             // lines, `id:`, `retry:`, `event:`, `data:`) so valid SSE streams with preambles still
             // populate previews and run the event-cap truncation check.
-            if crate::policy::looks_like_sse_stream_text(stream_cow.as_ref()) {
-                let (text, trunc) = parse_sse_preview(body_no_bom);
+            if crate::policy::looks_like_sse_stream_text(&stream) {
+                let (text, trunc) = parse_sse_preview(&stream);
                 (text, trunc, true)
             } else if let Some(text) = parse_json_preview(body_no_bom) {
                 (text, false, true)
@@ -7117,15 +6755,8 @@ fn summarize_response_body(content_type: &str, body: &[u8]) -> ResponseSummary {
     // [R10-HTTP-H1 / M3 / R11-HTTP-M2 / M3] Derive `response_model` and `response_model_conflict`
     // strictly from the authoritative policy parser (including shared `ResponseBodyFraming::JsonSeq`
     // with recursive nested-array inspection) combined with the bounded summary truncation flag.
-    let policy_framing = match framing {
-        SummaryFraming::Sse => crate::policy::ResponseBodyFraming::Sse,
-        SummaryFraming::Ndjson => crate::policy::ResponseBodyFraming::Ndjson,
-        SummaryFraming::JsonSeq => crate::policy::ResponseBodyFraming::JsonSeq,
-        SummaryFraming::Json => crate::policy::ResponseBodyFraming::Json,
-        SummaryFraming::Auto => crate::policy::ResponseBodyFraming::Auto,
-    };
     let policy_info =
-        crate::policy::extract_response_model_and_effort_with_options(body, policy_framing, false);
+        crate::policy::extract_response_model_and_effort_with_options(body, framing, false);
     let model_conflict = policy_info.model_conflict.is_some();
     let model = if model_conflict || !all_valid {
         None
@@ -7137,6 +6768,12 @@ fn summarize_response_body(content_type: &str, body: &[u8]) -> ResponseSummary {
         model_conflict,
         text,
     }
+}
+
+#[cfg(test)]
+fn summarize_response_body(content_type: &str, body: &[u8]) -> ResponseSummary {
+    let headers = [("Content-Type".into(), content_type.into())];
+    summarize_response(ResponseBodyFraming::from_headers(&headers), body)
 }
 
 #[cfg(test)]
@@ -7748,6 +7385,171 @@ mod tests {
     }
 
     #[test]
+    fn chat_preview_uses_only_the_primary_choice_across_records() {
+        let reordered = r#"{"choices":[{"index":2,"message":{"content":"slate"}},{"index":0,"message":{"content":"quartz"}}]}"#;
+        let secondary = r#"{"choices":[{"index":1,"delta":{"content":"pebble"}}]}"#;
+        let primary = r#"{"choices":[{"index":0,"delta":{"content":"chalk"}}]}"#;
+        assert_eq!(
+            response_model_text("application/json", reordered.as_bytes()).1,
+            "quartz"
+        );
+        for (media, stream) in [
+            (
+                "text/event-stream",
+                format!("data: {secondary}\n\ndata: {primary}\n\n"),
+            ),
+            ("application/ndjson", format!("{secondary}\n{primary}\n")),
+            (
+                "application/json-seq",
+                format!("\x1e{secondary}\n\x1e{primary}\n"),
+            ),
+        ] {
+            assert_eq!(
+                response_model_text(media, stream.as_bytes()).1,
+                "chalk",
+                "{media}"
+            );
+        }
+        let legacy = br#"{"object":"text_completion","choices":[{"text":"ochre"}]}"#;
+        assert_eq!(response_model_text("application/json", legacy).1, "ochre");
+        let echoed = br#"{"choices":[{"message":{"role":"user","content":"sand"}}]}"#;
+        assert!(response_model_text("application/json", echoed).1.is_empty());
+    }
+
+    #[test]
+    fn sse_preview_stops_at_a_dispatched_message_done() {
+        let body = concat!(
+            "event: progress\rdata: [DONE]\r\r",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"cobalt\"}}]}\r\r",
+            "event: message\rdata: [DONE]\r\r",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"oxide\"}}]}\r\r",
+        );
+        for media in ["", "text/event-stream"] {
+            assert_eq!(response_model_text(media, body.as_bytes()).1, "cobalt");
+        }
+    }
+
+    #[test]
+    fn preview_uses_literal_event_names_and_partial_terminal_text() {
+        let body = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta \",\"delta\":\"stray\"}\n\n",
+            "event: response.incomplete\n",
+            "data: {\"response\":{\"output_text\":\"pearl\"}}\n\n",
+        );
+        assert_eq!(
+            response_model_text("text/event-stream", body.as_bytes()).1,
+            "pearl"
+        );
+        let unnamed = "data: {\"type\":\"RESPONSE.OUTPUT_TEXT.DELTA\",\"delta\":\"ruby\"}\n\n";
+        assert_eq!(
+            response_model_text("text/event-stream", unnamed.as_bytes()).1,
+            "ruby"
+        );
+    }
+
+    #[test]
+    fn preview_prefers_visible_assistant_parts_to_empty_aggregate() {
+        let response = r#"{"output_text":"","output":[
+            {"type":"reasoning","content":[{"text":"moss"}]},
+            {"type":"message","role":"user","content":"moss"},
+            {"type":"message","content":[
+                {"type":"output_text","text":"cedar"},
+                {"type":"refusal","text":"moss"},
+                {"thought":true,"text":"moss"},
+                {"role":"user","text":"moss"}
+            ]},
+            {"type":"message","content":" grove"}
+        ]}"#;
+        assert_eq!(
+            response_model_text("application/json", response.as_bytes()).1,
+            "cedar grove"
+        );
+        let fallback = br#"{"output_text":"spruce","output":[{"type":"message","content":[]}]}"#;
+        assert_eq!(
+            response_model_text("application/json", fallback).1,
+            "spruce"
+        );
+        let wrapped =
+            r#"{"response":{"object":"response","status":"completed","output_text":"fern"}}"#;
+        assert_eq!(
+            response_model_text("application/json", wrapped.as_bytes()).1,
+            "fern"
+        );
+        let stream = format!("data: {wrapped}\n\n");
+        assert_eq!(
+            response_model_text("text/event-stream", stream.as_bytes()).1,
+            "fern"
+        );
+    }
+
+    #[test]
+    fn preview_filters_non_assistant_messages_before_reading_their_blocks() {
+        let prompt = r#"{"type":"message","role":"user","content":[{"text":"cobalt"}]}"#;
+        let reply = r#"{"type":"message","role":"assistant","content":[{"text":"umber"}]}"#;
+        let json = format!("[{prompt},{reply}]");
+        let events = format!("data: {prompt}\n\ndata: {reply}\n\n");
+        assert_eq!(
+            response_model_text("application/json", json.as_bytes()).1,
+            "umber"
+        );
+        assert_eq!(
+            response_model_text("text/event-stream", events.as_bytes()).1,
+            "umber"
+        );
+    }
+
+    #[test]
+    fn preview_uses_completed_text_only_when_the_stream_omits_deltas_and_snapshot() {
+        let done = r#"{"type":"response.output_text.done","text":"plum"}"#;
+        let delta = r#"{"type":"response.output_text.delta","delta":"ink"}"#;
+        let final_event = r#"{"type":"response.completed","response":{"output_text":"gold"}}"#;
+        let failed = r#"{"type":"response.failed","response":{"error":{"message":"pale"}}}"#;
+        for (events, expected) in [
+            (vec![done], "plum"),
+            (vec![delta, done], "ink"),
+            (vec![done, final_event], "gold"),
+            (vec![failed], "[error] pale"),
+        ] {
+            let stream = format!("data: {}\n\n", events.join("\n\ndata: "));
+            assert_eq!(parse_sse_preview(&stream), (expected.to_string(), false));
+            let records = events.join("\n");
+            assert_eq!(parse_ndjson_preview(records.as_bytes()).0, expected);
+        }
+    }
+
+    #[test]
+    fn legacy_completion_preview_requires_the_matching_envelope() {
+        let stream = "event: completion\ndata: {\"completion\":\"sienna\"}\n\n";
+        assert_eq!(parse_sse_preview(stream).0, "sienna");
+        assert_eq!(
+            parse_sse_preview(&stream.replace("completion\n", "ping\n")).0,
+            ""
+        );
+        let valid = br#"{"type":"completion","completion":"ocher","stop_reason":"stop_sequence"}"#;
+        let unfinished = br#"{"type":"completion","completion":"och"}"#;
+        assert_eq!(parse_json_preview(valid).as_deref(), Some("ocher"));
+        assert_eq!(parse_json_preview(unfinished).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn json_seq_preview_uses_the_same_record_boundaries_as_replay() {
+        let record = "\x1e{\"output_text\":\"ivory\"}\n";
+        let prefixed = format!("preamble{record}");
+        assert!(
+            response_model_text("application/json-seq", prefixed.as_bytes())
+                .1
+                .is_empty()
+        );
+        for segment in ["\x1e \n", "\x1e{}"] {
+            let body = segment.repeat(crate::response_stream::MAX_JSON_SEQ_RECORDS) + record;
+            let summary = summarize_response_body("application/json-seq", body.as_bytes());
+            assert!(summary.text.is_empty());
+            assert!(summary.model_conflict);
+        }
+    }
+
+    #[test]
     fn gemini_preview_uses_visible_parts_of_primary_model_candidate() {
         let response = r#"{"candidates":[{"content":{"parts":[{},{"text":"pine"},{"thought":true,"text":"skip"},{"text":"cone"}]}},{"content":{"parts":[{"text":"other"}]}}]}"#;
         let wrapped = format!(r#"{{"response":{response}}}"#);
@@ -8250,6 +8052,28 @@ mod tests {
             .unwrap();
         assert!(t_close.is_complete());
         assert!(!t_close.is_keep_alive());
+    }
+
+    #[test]
+    fn request_preview_prefers_latest_user_and_bounds_multibyte_parts() {
+        let request = serde_json::json!({"contents": [
+            {"role":"user", "parts":[{"text":"chalk"}]},
+            {"role":"user", "parts":[{"text":"  sand "},{"text":" stone"}]},
+            {"role":"model", "parts":[{"text":"granite"}]},
+        ]});
+        assert_eq!(
+            parse_request_model_and_summary(&serde_json::to_vec(&request).unwrap(), None).1,
+            "sand stone"
+        );
+
+        let head = "ø".repeat(PREVIEW_MAX_CHARS - 1);
+        let long = serde_json::json!({"messages":[{"role":"user","content":[
+            {"text":head},{"text":"salt"}
+        ]}]});
+        assert_eq!(
+            parse_request_model_and_summary(&serde_json::to_vec(&long).unwrap(), None).1,
+            format!("{head} ")
+        );
     }
 
     #[test]
@@ -12067,8 +11891,15 @@ mod tests {
 
         // 6. [R10-HTTP-M6] Dedicated RFC 7464 `application/json-seq` (`\x1e ... \n`) framing.
         assert_eq!(
-            summary_framing_from_content_type("application/json-seq; charset=utf-8"),
-            SummaryFraming::JsonSeq
+            ResponseBodyFraming::from_headers(&[
+                ("Content-Type".into(), "application/json".into()),
+                (
+                    "content-type".into(),
+                    "application/json-seq; charset=utf-8".into()
+                ),
+                ("Content-Type".into(), " ; charset=utf-8".into()),
+            ]),
+            ResponseBodyFraming::JsonSeq
         );
         let json_seq_ok = concat!(
             "\x1e{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\"}}\n",
@@ -12547,7 +12378,7 @@ mod tests {
             exact_lines_sse.push_str("data:\n");
         }
         exact_lines_sse.push('\n');
-        let (exact_preview, exact_trunc) = parse_sse_preview(exact_lines_sse.as_bytes());
+        let (exact_preview, exact_trunc) = parse_sse_preview(&exact_lines_sse);
         assert!(!exact_trunc, "R12-HTTP-M3: exactly 4,096 data lines must be accepted");
         assert_eq!(exact_preview, "at-line-limit");
 

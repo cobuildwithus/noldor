@@ -5,6 +5,14 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.5] - 2026-12-12
+
+- Fixed response previews that could echo user text, lose completed output or display output from a failed stream.
+- Corrected WebSocket upgrade and startup byte counts and Linux peak memory reporting.
+- Preserved context tags and provider-specific effort settings when building provider commands.
+- Applied the same metadata limits to in-memory audit archives and exported bundles.
+- Consolidated stream parsing, CLI options and reply handling. Signed receipt layouts and daemon protocol version 6 are unchanged.
+
 ## [0.4.4] - 2026-12-12
 
 - Added `noldor run --westmarch <PUBLIC_KEY_FILE>` for hosted research. Tool access remains opt-in. Task-bound runs warn when the signer is local.
