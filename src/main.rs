@@ -681,13 +681,34 @@ fn command_uses_graceful_shutdown_handler(cmd: &Cmd) -> bool {
 // blocking pool, including work detached by cancellation of a connection.
 static SUMMARY_WRITE_SLOT: Semaphore = Semaphore::const_new(1);
 
+// Tracks active blocking persistence writes (audit reports and shutdown bundles) so `main()`
+// never hangs indefinitely waiting on Tokio's blocking pool when a filesystem stalls.
+static ACTIVE_BLOCKING_PERSIST_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+struct BlockingPersistGuard;
+
+impl BlockingPersistGuard {
+    fn acquire() -> Self {
+        ACTIVE_BLOCKING_PERSIST_WRITES.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for BlockingPersistGuard {
+    fn drop(&mut self) {
+        ACTIVE_BLOCKING_PERSIST_WRITES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn main() -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let result = runtime.block_on(run_cli());
     // Tokio normally waits indefinitely for blocking tasks on runtime drop.
-    if SUMMARY_WRITE_SLOT.available_permits() == 0 {
+    if SUMMARY_WRITE_SLOT.available_permits() == 0
+        || ACTIVE_BLOCKING_PERSIST_WRITES.load(Ordering::SeqCst) > 0
+    {
         eprintln!(
-            "[relay summary] exiting with an unfinished write, bundle publication is unconfirmed"
+            "[relay] exiting with unfinished blocking persistence write(s); output publication is unconfirmed"
         );
         runtime.shutdown_background();
     }
@@ -6993,12 +7014,57 @@ fn persist_daemon_audit_reports(
     }
 }
 
-fn persist_shutdown_audit_reports(
+async fn persist_shutdown_audit_reports_bounded(
     ctx: &RelayServerContext,
-    shutdown_audit: Option<&ConnectionAuditReport>,
-    daemon_audits: &[ConnectionAuditReport],
+    shutdown_audit: Option<ConnectionAuditReport>,
+    daemon_audits: Vec<ConnectionAuditReport>,
+    audit_errors: &mut Vec<String>,
 ) {
-    persist_daemon_audit_reports(ctx, shutdown_audit, daemon_audits, "shutdown");
+    let out_dir = ctx.out_dir.clone();
+    let protected = Arc::clone(&ctx.protected_input_paths);
+    let lock_guard = Arc::clone(&ctx.out_dir_lock);
+    let persist_guard = BlockingPersistGuard::acquire();
+    let res = timeout(
+        Duration::from_secs(30),
+        tokio::task::spawn_blocking(move || {
+            let _out_dir_lock = lock_guard;
+            let _persist_guard = persist_guard;
+            persist_daemon_audit_reports_collecting_errors(
+                &out_dir,
+                &protected,
+                shutdown_audit.as_ref(),
+                &daemon_audits,
+                "shutdown",
+            )
+        }),
+    )
+    .await;
+    match res {
+        Ok(Ok(errors)) => {
+            for msg in errors {
+                record_receipt_write_error(ctx, &msg);
+                eprintln!("[relay] {msg}");
+            }
+        }
+        Ok(Err(join_err)) => {
+            let msg = format!("shutdown audit persistence blocking worker panicked: {join_err}");
+            record_receipt_write_error(ctx, &msg);
+            audit_errors.push(msg.clone());
+            ctx.any_incomplete_response_audit
+                .store(true, Ordering::SeqCst);
+            eprintln!("[relay] {msg}");
+        }
+        Err(_) => {
+            let msg =
+                "shutdown close-time audit persistence timed out after 30s before finishing writes"
+                    .to_string();
+            record_receipt_write_error(ctx, &msg);
+            audit_errors.push(msg.clone());
+            ctx.any_incomplete_response_audit
+                .store(true, Ordering::SeqCst);
+            eprintln!("[relay] {msg}");
+        }
+    }
 }
 
 fn persist_and_track_drained_audits(
@@ -7104,10 +7170,12 @@ impl AuditPersistWorker {
                 // receiver task, the blocking filesystem write continues holding the directory lock
                 // until completion.
                 let lock_guard = Arc::clone(&out_dir_lock);
+                let persist_guard = BlockingPersistGuard::acquire();
                 #[cfg(test)]
                 let hook_c = before_write_hook.clone();
                 let write_res = tokio::task::spawn_blocking(move || {
                     let _out_dir_lock = lock_guard;
+                    let _persist_guard = persist_guard;
                     #[cfg(test)]
                     if let Some(ref hook) = hook_c {
                         hook();
@@ -13230,11 +13298,13 @@ async fn cmd_run(
             "shutdown close-time anti-body-tamper audit timed out after 30s".to_string(),
         ),
     }
-    persist_shutdown_audit_reports(
+    persist_shutdown_audit_reports_bounded(
         &relay_ctx_for_finalize,
-        shutdown_audit_opt.as_ref(),
-        &daemon_audits,
-    );
+        shutdown_audit_opt.clone(),
+        daemon_audits.clone(),
+        &mut audit_errors,
+    )
+    .await;
     let audits = if let Ok(mut g) = recorded_audits.lock() {
         let shutdown_in_drained = shutdown_audit_opt
             .as_ref()
@@ -14981,7 +15051,7 @@ mod tests {
                 )
                 .expect("build verifier policy")
                 .expect("policy must be active");
-                assert!(built.allows_canonical_model("gpt-6.2-astra"));
+                assert!(built.allows_canonical_model("gpt-6.3-astra"));
                 assert!(built.allows_canonical_model("custom-model-1"));
                 assert!(built.allows_canonical_model("custom-model-2"));
                 assert!(built.allows_canonical_model("custom-model-3"));
@@ -15127,11 +15197,11 @@ mod tests {
 
         let (m_codex, args_codex) = resolve_provider_model_and_extra_args(
             RunProvider::Codex,
-            Some("gpt-6.2-astra".into()),
+            Some("gpt-6.3-astra".into()),
             Some(ReasoningEffort::High),
             vec!["--color".into(), "never".into()],
         );
-        assert_eq!(m_codex.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(m_codex.as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(
             args_codex,
             vec![

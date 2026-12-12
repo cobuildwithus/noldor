@@ -5,6 +5,20 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] - 2026-12-11
+
+- **Frontier Policy Update (`src/policy.rs`):** Updated `PolicyPreset::FrontierHigh` (`FRONTIER_HIGH_MODELS`) from `gpt-6.2-astra` to `gpt-6.3-astra`.
+- **Protocol & Continuity (`src/protocol.rs`, `src/protocol/window.rs`, `src/ws.rs`, `src/postgres_nullifier.rs`, `src/types.rs`):**
+  - Handle Gemini empty-response SSE metadata trailers and Claude MCP disconnect system notices; support POSIX heredocs, herestrings, and read-only `$VAR` expansions on known non-`cd` Bash commands.
+  - Preserve first local delivery I/O errors and disable keep-alive on partial write/flush failure without discarding valid verification/audit results; propagate negotiated `self-bench` window sizes and manage benchmark tasks via `JoinSet`; fix WS upgrade Ferret-reset metrics, WS receipt timer boundaries, and `WsStreamDecoder::has_pending_messages()` vs `has_buffered_incomplete()`.
+  - Borrow transcript arrays (`Cow`), reuse validated prefix digests, consolidate 6-pass `TurnContinuityAnchor` response extraction into one pass, offload close-time audit replay to `spawn_blocking`, eliminate windowed `ServerRecord` payload clones, share zeroizing retained WS request buffers, combine PostgreSQL WS admission reads into one transaction, and unify HTTP/WS verifier turn finalization, Record-0 prep, post-handshake processing, streamed tool accumulation, continuity comparison, daemon recovery, and `Record0Layout` validation.
+- **Crypto, ZK, PQ, TLS, TEE & Nullifier (`src/zk_engine.rs`, `src/cnsa2_circuits.rs`, `src/vole_ghash.rs`, `src/pq.rs`, `src/tls13.rs`, `src/tee.rs`, `src/jwt_nullifier.rs`):**
+  - Enforce distinct `account_quota_counts` cardinality (`<= 250,000`) on nullifier persistence and canonical Base64URL padding validation; centralize channel poisoning and restrictive umask recovery; consolidate TLS 1.3 SHA-256/SHA-384 handshake/ClientHello/HKDF paths; cache XOR circuits & HMAC states, use `sha2::compress512`, hoist GHASH invariants, and add incremental TLS transcript hashing.
+- **HTTP, Sandbox, AGY Proxy, Policy, Summary & CLI (`src/http.rs`, `src/http_sidecar.rs`, `src/sandbox.rs`, `src/agy_proxy.rs`, `src/policy.rs`, `src/summary.rs`, `src/main.rs`, `scripts/deploy-verifier.sh`, `Dockerfile`):**
+  - Consolidate the two independent gzip/DEFLATE decoders into one shared bounded decoder in `src/http.rs`, unify shared HTTP lexical primitives and SSE framing, isolate `#[cfg(test)]` fault-injection hooks in `src/summary.rs`, unify generation-bundle readers and verified dirfd traversal, flatten `ModelPolicyOptions` across CLI subcommands, and unify HTTP/WS turn persistence & logging.
+  - Response-scoped Aho-Corasick secret matcher reuse, digest-indexed candidate dedup, borrowed `Cow` body decoding, zero-copy `verify_next_policy_authenticated`, single Merkle tree build and single Dual-PQ signature verification on `cmd_verify`/`cmd_reveal`, single-pass capped reveal serialization, `BTreeMap` audit coverage lookup, and bounded blocking shutdown persistence.
+  - Fix runner cancellation ordering, verifier forced-shutdown drain timeout reporting, `StopReason { Signal, Timeout }`, multipart Gemini previews, literal `"-"` Codex stdin transport, AWS `AutoRollback` target preservation and `--delay-secs` validation in `scripts/deploy-verifier.sh`, and BuildKit Cargo cache mounts in `Dockerfile`.
+
 ## [0.4.2] - 2026-12-10
 
 - Six-domain defensive security hardening across Rounds 12–15 (`686/686` `--all-features` release tests, `20/20` live 3-lab smoke + forensic `0 leaks`):

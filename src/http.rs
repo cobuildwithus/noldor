@@ -13,6 +13,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use hmac::{Hmac, Mac as _};
+use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -4882,13 +4884,42 @@ pub(crate) fn trim_ascii_ows_bytes(mut s: &[u8]) -> &[u8] {
     s
 }
 
-#[derive(Default)]
+fn fresh_secret_dedup_key() -> Zeroizing<[u8; 32]> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    if SystemRandom::new().fill(&mut *key).is_err() {
+        rand::fill(&mut *key);
+    }
+    key
+}
+
+fn keyed_secret_dedup_digest(key: &[u8; 32], val: &[u8]) -> [u8; 32] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC-SHA256 accepts any key length");
+    mac.update(b"noldor/secret-dedup/v1\0");
+    mac.update(&(val.len() as u64).to_le_bytes());
+    mac.update(val);
+    mac.finalize().into_bytes().into()
+}
+
 struct SecretCandidateSet {
     items: Vec<Vec<u8>>,
+    dedup_key: Zeroizing<[u8; 32]>,
     by_digest: HashMap<[u8; 32], Vec<usize>>,
     total_bytes: usize,
     budget_exceeded: bool,
     incomplete_inspection: bool,
+}
+
+impl Default for SecretCandidateSet {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            dedup_key: fresh_secret_dedup_key(),
+            by_digest: HashMap::new(),
+            total_bytes: 0,
+            budget_exceeded: false,
+            incomplete_inspection: false,
+        }
+    }
 }
 
 impl Drop for SecretCandidateSet {
@@ -4907,7 +4938,7 @@ impl SecretCandidateSet {
         if self.budget_exceeded {
             return false;
         }
-        let digest = Sha256::digest(val).into();
+        let digest = keyed_secret_dedup_digest(&self.dedup_key, val);
         let indices = self.by_digest.entry(digest).or_default();
         if indices.iter().any(|&i| self.items[i] == val) {
             return true;
@@ -6013,6 +6044,7 @@ fn compile_secret_patterns(secrets: &[TypedSecretSlice<'_>]) -> Result<SecretAho
     // Keep typed extraction independent. Identical slices share one automaton terminal
     // per encoding while every originating header retains its own diagnostic tag.
     let mut unique: Vec<(Zeroizing<Vec<u8>>, Vec<usize>)> = Vec::new();
+    let dedup_key = fresh_secret_dedup_key();
     let mut unique_by_digest: HashMap<[u8; 32], Vec<usize>> = HashMap::new();
     let mut raw_bytes = 0usize;
     let mut associations = 0usize;
@@ -6036,7 +6068,7 @@ fn compile_secret_patterns(secrets: &[TypedSecretSlice<'_>]) -> Result<SecretAho
             if associations > MAX_SCANNER_TAGS {
                 return Err("secret scan association budget exceeded (fail-closed)".into());
             }
-            let digest: [u8; 32] = Sha256::digest(raw.as_slice()).into();
+            let digest = keyed_secret_dedup_digest(&dedup_key, raw.as_slice());
             let indices = unique_by_digest.entry(digest).or_default();
             if let Some(&u_idx) = indices
                 .iter()

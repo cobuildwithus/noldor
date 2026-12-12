@@ -74,7 +74,7 @@ const SAMPLING_CONTAINER_PREFIXES: &[&str] = &[
 /// Latest frontier models across OpenAI (Astra, Sol), Anthropic (Fable, Opus),
 /// and Google (Neon) enforced by [`PolicyPreset::FrontierHigh`].
 pub const FRONTIER_HIGH_MODELS: &[&str] = &[
-    "gpt-6.2-astra",
+    "gpt-6.3-astra",
     "gpt-6.2-sol",
     "claude-fable-5-2",
     "claude-opus-5-5",
@@ -538,7 +538,7 @@ impl FromStr for ReasoningEffort {
 pub enum PolicyPreset {
     /// Latest frontier models across OpenAI (Astra, Sol), Anthropic (Fable, Opus), and Google (Neon)
     /// all at `high` or above reasoning effort:
-    /// - `gpt-6.2-astra`
+    /// - `gpt-6.3-astra`
     /// - `gpt-6.2-sol`
     /// - `claude-fable-5-2`
     /// - `claude-opus-5-5`
@@ -11833,7 +11833,7 @@ mod tests {
         // Preset + extra models extends & deduplicates, and min_effort overrides.
         let extended = ModelPolicy::from_parts(
             Some(PolicyPreset::FrontierHigh),
-            &["custom-frontier-1, gpt-6.2-astra, models/gemini-4-neon-high".to_string()],
+            &["custom-frontier-1, gpt-6.3-astra, models/gemini-4-neon-high".to_string()],
             Some(ReasoningEffort::XHigh),
         )
         .unwrap()
@@ -11865,8 +11865,8 @@ mod tests {
 
         // Invalid extra model entries rejected.
         assert!(ModelPolicy::from_parts(None, &["".to_string()], None).is_err());
-        assert!(ModelPolicy::from_parts(None, &["gpt-6.2-astra,".to_string()], None).is_err());
-        assert!(ModelPolicy::from_parts(None, &["gpt-6.2-astra\n".to_string()], None).is_err());
+        assert!(ModelPolicy::from_parts(None, &["gpt-6.3-astra,".to_string()], None).is_err());
+        assert!(ModelPolicy::from_parts(None, &["gpt-6.3-astra\n".to_string()], None).is_err());
         assert!(ModelPolicy::from_parts(None, &["gpt-6.2-astr\u{0430}".to_string()], None).is_err());
         assert!(ModelPolicy::from_parts(None, &["models/".to_string()], None).is_err());
     }
@@ -11921,8 +11921,8 @@ mod tests {
 
         // Non-date `-v1` or invalid date MUST NOT be stripped.
         assert_eq!(
-            canonicalize_model_id("gpt-6.2-astra-v1"),
-            ("gpt-6.2-astra-v1".to_string(), None)
+            canonicalize_model_id("gpt-6.3-astra-v1"),
+            ("gpt-6.3-astra-v1".to_string(), None)
         );
         assert_eq!(
             canonicalize_model_id("claude-opus-5-5-19991231"),
@@ -11935,20 +11935,21 @@ mod tests {
 
         // Non-context bracket payload MUST NOT be stripped.
         assert_eq!(
-            canonicalize_model_id("gpt-6.2-astra[evil]"),
-            ("gpt-6.2-astra[evil]".to_string(), None)
+            canonicalize_model_id("gpt-6.3-astra[evil]"),
+            ("gpt-6.3-astra[evil]".to_string(), None)
         );
 
         // CRITICAL: Version numbers & sub-variants are NEVER stripped!
         let non_frontier = [
             "gpt-6-astra",
+            "gpt-6.2-astra",
             "gpt-6.1-sol",
             "claude-fable-5-1",
             "claude-opus-5",
             "claude-opus-4-8",
             "gemini-4-hydrogen-high",
             "claude-haiku-5-5",
-            "gpt-6.2-astra-mini",
+            "gpt-6.3-astra-mini",
             "gemini-4-neon-lite",
             "gemini-4-neon-flash",
             "gemini-4-neon-tiered",
@@ -11968,13 +11969,13 @@ mod tests {
     fn test_frontier_high_accepts_all_five_provider_wire_formats() {
         let policy = PolicyPreset::FrontierHigh.to_policy();
 
-        // 1. Codex HTTP & WebSocket `gpt-6.2-astra` at high / xhigh / max / ultra.
+        // 1. Codex HTTP & WebSocket `gpt-6.3-astra` at high / xhigh / max / ultra.
         for effort in ["high", "xhigh", "max", "ultra"] {
             let req = format!(
-                r#"{{"type":"response.create","model":"gpt-6.2-astra","reasoning":{{"effort":"{effort}"}},"input":"hello"}}"#
+                r#"{{"type":"response.create","model":"gpt-6.3-astra","reasoning":{{"effort":"{effort}"}},"input":"hello"}}"#
             );
             let req_info = policy.validate_request(req.as_bytes()).unwrap();
-            assert_eq!(req_info.canonical_model.as_deref(), Some("gpt-6.2-astra"));
+            assert_eq!(req_info.canonical_model.as_deref(), Some("gpt-6.3-astra"));
             assert_eq!(
                 req_info.effective_effort,
                 Some(ReasoningEffort::from_str(effort).unwrap())
@@ -11982,13 +11983,13 @@ mod tests {
 
             // Codex WebSocket NDJSON response.
             let ws_resp = format!(
-                "{{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"reasoning\":{{\"effort\":\"{effort}\"}}}}}}\n\
-                 {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"reasoning\":{{\"effort\":\"{effort}\"}},\"output_text\":\"ok\"}}}}\n"
+                "{{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"reasoning\":{{\"effort\":\"{effort}\"}}}}}}\n\
+                 {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"reasoning\":{{\"effort\":\"{effort}\"}},\"output_text\":\"ok\"}}}}\n"
             );
             let resp_info = policy
                 .validate_response(&req_info, ws_resp.as_bytes(), None)
                 .unwrap();
-            assert_eq!(resp_info.canonical_model.as_deref(), Some("gpt-6.2-astra"));
+            assert_eq!(resp_info.canonical_model.as_deref(), Some("gpt-6.3-astra"));
             assert_eq!(
                 resp_info.echoed_effort,
                 Some(ReasoningEffort::from_str(effort).unwrap())
@@ -12130,13 +12131,14 @@ mod tests {
         let policy = PolicyPreset::FrontierHigh.to_policy();
         let bad_models = [
             "gpt-6-astra",
+            "gpt-6.2-astra",
             "gpt-6.1-sol",
             "claude-fable-5-1",
             "claude-opus-5",
             "claude-opus-4-8",
             "gemini-4-hydrogen-high",
             "claude-haiku-5-5",
-            "gpt-6.2-astra-mini",
+            "gpt-6.3-astra-mini",
             "gemini-4-neon-flash",
             "gemini-4-neon-lite",
         ];
@@ -12161,14 +12163,14 @@ mod tests {
 
         let bad_requests: &[&[u8]] = &[
             // Medium / low / minimal / none / null effort
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"medium"}}"#,
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"low"}}"#,
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"minimal"}}"#,
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"none"}}"#,
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":null}}"#,
-            br#"{"model":"gpt-6.2-astra","reasoning":null}"#,
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"medium"}}"#,
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"low"}}"#,
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"minimal"}}"#,
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"none"}}"#,
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":null}}"#,
+            br#"{"model":"gpt-6.3-astra","reasoning":null}"#,
             // Omitted effort completely
-            br#"{"model":"gpt-6.2-astra","input":"hello"}"#,
+            br#"{"model":"gpt-6.3-astra","input":"hello"}"#,
             // Anthropic adaptive thinking WITHOUT output_config.effort MUST fail closed
             br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"}}"#,
             // Anthropic enabled thinking with low/medium budget_tokens (< 16000)
@@ -12178,7 +12180,7 @@ mod tests {
             // Google thinkingConfig with only includeThoughts=false (no level/budget)
             br#"{"model":"gemini-4-neon","request":{"generationConfig":{"thinkingConfig":{"includeThoughts":false}}}}"#,
             // Unknown effort string fails closed
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"super-duper"}}"#,
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"super-duper"}}"#,
             // Invalid JSON fails closed
             b"not-valid-json",
         ];
@@ -12237,7 +12239,7 @@ mod tests {
         assert!(err.to_string().contains("POLICY_REJECTED"));
 
         // 6. OpenAI `reasoning.effort = "high"` + `reasoning_effort = "low"` -> min wins (`Low`) -> REJECTED.
-        let conflict_openai = br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"reasoning_effort":"low"}"#;
+        let conflict_openai = br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"reasoning_effort":"low"}"#;
         let info_o = extract_request_model_and_effort(conflict_openai).unwrap();
         assert_eq!(info_o.effective_effort, Some(ReasoningEffort::Low));
         let err = policy.validate_request(conflict_openai).unwrap_err();
@@ -12270,16 +12272,16 @@ mod tests {
         assert!(err.to_string().contains("POLICY_REJECTED"));
 
         // 3. Server-side effort downgrade: Codex request `effort: "high"`, response `effort: "low"`.
-        let codex_req = br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#;
+        let codex_req = br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#;
         let codex_req_info = policy.validate_request(codex_req).unwrap();
-        let codex_effort_downgrade = br#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","reasoning":{"effort":"low"}}}"#;
+        let codex_effort_downgrade = br#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","reasoning":{"effort":"low"}}}"#;
         let err = policy
             .validate_response(&codex_req_info, codex_effort_downgrade, None)
             .unwrap_err();
         assert!(err.to_string().contains("POLICY_REJECTED"));
 
         // Server-side effort downgraded to null.
-        let codex_effort_null = br#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","reasoning":{"effort":null}}}"#;
+        let codex_effort_null = br#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","reasoning":{"effort":null}}}"#;
         let err = policy
             .validate_response(&codex_req_info, codex_effort_null, None)
             .unwrap_err();
@@ -12287,8 +12289,8 @@ mod tests {
 
         // Multi-event NDJSON where `response.created` says high/astra, `response.completed` downgrades effort to low.
         let ndjson_effort_downgrade = concat!(
-            "{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n",
-            "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"low\"}}}\n"
+            "{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+            "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"low\"}}}\n"
         );
         let err = policy
             .validate_response(&codex_req_info, ndjson_effort_downgrade.as_bytes(), None)
@@ -12298,7 +12300,7 @@ mod tests {
         // Multi-event NDJSON where an earlier event reports a disallowed model.
         let ndjson_model_swap = concat!(
             "{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n",
-            "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n"
+            "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n"
         );
         let err = policy
             .validate_response(&codex_req_info, ndjson_model_swap.as_bytes(), None)
@@ -12316,7 +12318,7 @@ mod tests {
         //    when the response body omits authoritative model evidence, and a conflicting hint
         //    against an authoritative body model is rejected!
         let err = policy
-            .validate_response(&codex_req_info, missing_model_resp, Some("gpt-6.2-astra"))
+            .validate_response(&codex_req_info, missing_model_resp, Some("gpt-6.3-astra"))
             .unwrap_err();
         assert!(err.to_string().contains("POLICY_REJECTED"));
 
@@ -12353,8 +12355,8 @@ mod tests {
 
         // Duplicate keys at top level, nested objects, Unicode-escaped keys, and objects inside arrays.
         let duplicate_cases = [
-            r#"{"model":"gpt-5-mini","model":"gpt-6.2-astra"}"#,
-            r#"{"model":"gpt-5-mini","\u006dodel":"gpt-6.2-astra"}"#,
+            r#"{"model":"gpt-5-mini","model":"gpt-6.3-astra"}"#,
+            r#"{"model":"gpt-5-mini","\u006dodel":"gpt-6.3-astra"}"#,
             r#"{"reasoning":{"effort":"low","effort":"high"}}"#,
             r#"{"a":{"b":1,"b":2}}"#,
             r#"{"items":[{"k":1,"k":2}]}"#,
@@ -12371,9 +12373,9 @@ mod tests {
         // Duplicate keys in requests are rejected by validate_request with POLICY_REJECTED.
         let policy = PolicyPreset::FrontierHigh.to_policy();
         for case in [
-            r#"{"model":"gpt-5-mini","model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#,
-            r#"{"model":"gpt-6.2-astra","reasoning":{"effort":"low","effort":"high"}}"#,
-            r#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"meta":{"x":1,"x":2}}"#,
+            r#"{"model":"gpt-5-mini","model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#,
+            r#"{"model":"gpt-6.3-astra","reasoning":{"effort":"low","effort":"high"}}"#,
+            r#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"meta":{"x":1,"x":2}}"#,
         ] {
             let err = policy.validate_request(case.as_bytes()).unwrap_err();
             let msg = format!("{err:#}");
@@ -12514,7 +12516,7 @@ mod tests {
 
         // 1. Phantom top-level `"effort": "high"` MUST be rejected on every provider and unknown models.
         for req in [
-            br#"{"model":"gpt-6.2-astra","effort":"high"}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","effort":"high"}"#.as_slice(),
             br#"{"model":"claude-opus-5-5","effort":"high"}"#.as_slice(),
             br#"{"model":"gemini-4-neon","effort":"high"}"#.as_slice(),
         ] {
@@ -12533,16 +12535,16 @@ mod tests {
 
         // 2. Cross-provider spoofing blocked even with host=None (inferred from model prefix).
         for spoof in [
-            br#"{"model":"gpt-6.2-astra","output_config":{"effort":"high"},"thinking":{"type":"adaptive"}}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","thinking":{"type":"enabled","budget_tokens":16000}}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","request":{"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","output_config":{"effort":"high"},"thinking":{"type":"adaptive"}}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","thinking":{"type":"enabled","budget_tokens":16000}}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","request":{"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}"#.as_slice(),
             br#"{"model":"claude-opus-5-5","reasoning":{"effort":"high"}}"#.as_slice(),
             br#"{"model":"claude-opus-5-5","reasoning_effort":"high"}"#.as_slice(),
             br#"{"model":"claude-opus-5-5","request":{"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}"#.as_slice(),
             br#"{"model":"gemini-4-neon","reasoning":{"effort":"high"}}"#.as_slice(),
             br#"{"model":"gemini-4-neon","thinking":{"type":"enabled","budget_tokens":32000}}"#.as_slice(),
             // Model tier suffix alone must NOT satisfy OpenAI or Anthropic!
-            br#"{"model":"gpt-6.2-astra-high"}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra-high"}"#.as_slice(),
             br#"{"model":"claude-opus-5-5-high"}"#.as_slice(),
         ] {
             let info = extract_request_model_and_effort(spoof).unwrap();
@@ -12556,7 +12558,7 @@ mod tests {
         }
 
         // 3. Endpoint-scoped checks for OpenAI `/responses` vs `/chat/completions`.
-        let re_only = br#"{"model":"gpt-6.2-astra","reasoning_effort":"high"}"#;
+        let re_only = br#"{"model":"gpt-6.3-astra","reasoning_effort":"high"}"#;
         assert!(
             policy
                 .validate_request_for_endpoint(
@@ -12585,7 +12587,7 @@ mod tests {
                 .is_ok()
         );
 
-        let responses_only = br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#;
+        let responses_only = br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#;
         assert!(
             policy
                 .validate_request_for_endpoint(
@@ -12606,7 +12608,7 @@ mod tests {
         );
         // On `/chat/completions`, `reasoning_effort: "high"` + `reasoning: {"effort":"low"}` -> min wins (`Low`) -> REJECTED.
         let chat_conflict =
-            br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","reasoning":{"effort":"low"}}"#;
+            br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","reasoning":{"effort":"low"}}"#;
         assert!(
             policy
                 .validate_request_for_endpoint(
@@ -12618,7 +12620,7 @@ mod tests {
         );
 
         // 4. Empty `reasoning: {}` yields `None` instead of being silently skipped.
-        let empty_reasoning = br#"{"model":"gpt-6.2-astra","reasoning":{}}"#;
+        let empty_reasoning = br#"{"model":"gpt-6.3-astra","reasoning":{}}"#;
         let er_info = extract_request_model_and_effort(empty_reasoning).unwrap();
         assert_eq!(er_info.effective_effort, Some(ReasoningEffort::None));
         assert!(policy.validate_request(empty_reasoning).is_err());
@@ -12681,16 +12683,16 @@ mod tests {
     #[test]
     fn test_response_validation_hardening_and_status_checks() {
         let policy = PolicyPreset::FrontierHigh.to_policy();
-        let codex_req = br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#;
+        let codex_req = br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#;
         let codex_req_info = policy.validate_request(codex_req).unwrap();
         let claude_req = br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#;
         let claude_req_info = policy.validate_request(claude_req).unwrap();
 
         // 1. `"reasoning": null` / `"reasoning": false` MUST record None and fail >= Minimal/High!
         for resp in [
-            br#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","reasoning":null}}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning":null}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning":false}"#.as_slice(),
+            br#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","reasoning":null}}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":null}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":false}"#.as_slice(),
         ] {
             let err = policy.validate_response(&codex_req_info, resp, None).unwrap_err();
             assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
@@ -12709,9 +12711,9 @@ mod tests {
 
         // 3. Unrecognized or non-string echoed effort values MUST fail closed!
         for resp in [
-            br#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","reasoning":{"effort":"auto"}}}"#.as_slice(),
-            br#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","reasoning":{"effort":123}}}"#.as_slice(),
-            br#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","reasoning":{"effort":true}}}"#.as_slice(),
+            br#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","reasoning":{"effort":"auto"}}}"#.as_slice(),
+            br#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","reasoning":{"effort":123}}}"#.as_slice(),
+            br#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","reasoning":{"effort":true}}}"#.as_slice(),
         ] {
             let err = policy.validate_response(&codex_req_info, resp, None).unwrap_err();
             let msg = format!("{err:#}");
@@ -12726,17 +12728,17 @@ mod tests {
         let msg_oc_low = br#"{"type":"message_start","message":{"model":"claude-opus-5-5","output_config":{"effort":"low"}}}"#;
         assert!(policy.validate_response(&claude_req_info, msg_oc_low, None).is_err());
 
-        let resp_re_low = br#"{"response":{"model":"gpt-6.2-astra","reasoning_effort":"medium"}}"#;
+        let resp_re_low = br#"{"response":{"model":"gpt-6.3-astra","reasoning_effort":"medium"}}"#;
         assert!(policy.validate_response(&codex_req_info, resp_re_low, None).is_err());
 
-        let top_re_low = br#"{"model":"gpt-6.2-astra","reasoning_effort":"low"}"#;
+        let top_re_low = br#"{"model":"gpt-6.3-astra","reasoning_effort":"low"}"#;
         assert!(policy.validate_response(&codex_req_info, top_re_low, None).is_err());
 
         // 5. Whole-document JSON array `[{...}]` unwrapping catches both effort downgrades and
         //    model swaps while accepting valid whole-document JSON arrays; SSE `data: [{...}]`
         //    array payloads fail closed (`[R9-Pol-M4]`).
         let sse_array_downgrade =
-            "data: [{\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"low\"}}}]\n\n";
+            "data: [{\"response\":{\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"low\"}}}]\n\n";
         let err = policy
             .validate_response(&codex_req_info, sse_array_downgrade.as_bytes(), None)
             .unwrap_err();
@@ -12750,7 +12752,7 @@ mod tests {
         assert!(err.to_string().contains("POLICY_REJECTED"));
 
         let sse_array_rejected =
-            "data: [{\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}]\n\n";
+            "data: [{\"response\":{\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}]\n\n";
         assert!(
             policy
                 .validate_response(&codex_req_info, sse_array_rejected.as_bytes(), None)
@@ -12759,7 +12761,7 @@ mod tests {
         );
 
         let json_array_downgrade =
-            br#"[{"response":{"model":"gpt-6.2-astra","reasoning":{"effort":"low"},"output_text":"ok"}}]"#;
+            br#"[{"response":{"model":"gpt-6.3-astra","reasoning":{"effort":"low"},"output_text":"ok"}}]"#;
         assert!(
             policy
                 .validate_response(&codex_req_info, json_array_downgrade, None)
@@ -12773,21 +12775,21 @@ mod tests {
                 .is_err()
         );
         let json_array_ok =
-            br#"[{"response":{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"output_text":"ok"}}]"#;
+            br#"[{"response":{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"output_text":"ok"}}]"#;
         let ok = policy
             .validate_response(&codex_req_info, json_array_ok, None)
             .unwrap();
-        assert_eq!(ok.canonical_model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(ok.canonical_model.as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(ok.echoed_effort, Some(ReasoningEffort::High));
 
         // 5b. Duplicate JSON keys in response bodies (single JSON or SSE) MUST fail closed!
-        let dup_resp = br#"{"model":"gpt-5-mini","model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#;
+        let dup_resp = br#"{"model":"gpt-5-mini","model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#;
         let err = policy.validate_response(&codex_req_info, dup_resp, None).unwrap_err();
         assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
         assert!(err.to_string().contains("duplicate JSON key"), "got: {err:#}");
 
         let dup_sse_resp =
-            "data: {\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"low\",\"effort\":\"high\"}}}\n\n";
+            "data: {\"response\":{\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"low\",\"effort\":\"high\"}}}\n\n";
         let err = policy
             .validate_response(&codex_req_info, dup_sse_resp.as_bytes(), None)
             .unwrap_err();
@@ -12795,7 +12797,7 @@ mod tests {
         assert!(err.to_string().contains("duplicate JSON key"), "got: {err:#}");
 
         // 6. `validate_response_with_status`: HTTP non-2xx and WS failed/incomplete/error rejected!
-        let valid_resp = br#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"output_text":"ok"}}"#;
+        let valid_resp = br#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"output_text":"ok"}}"#;
         assert!(
             policy
                 .validate_response_with_status(
@@ -12867,33 +12869,33 @@ mod tests {
 
         // Serde backwards compatibility: JSON without `allow_output_forcing` defaults to `false`.
         let deserialized: ModelPolicy = serde_json::from_str(
-            r#"{"allowed_models":["gpt-6.2-astra"],"min_reasoning_effort":"high"}"#,
+            r#"{"allowed_models":["gpt-6.3-astra"],"min_reasoning_effort":"high"}"#,
         )
         .unwrap();
         assert!(!deserialized.allow_output_forcing);
 
         // 1. `logit_bias`: non-empty rejected (top-level & `/request/logit_bias`), null/{} allowed.
         for bad in [
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"logit_bias":{"50256":100}}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"logit_bias":{"50256":100}}"#.as_slice(),
             br#"{"model":"gemini-4-neon-high","request":{"logit_bias":{"1":-100},"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"logit_bias":"bad"}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"logit_bias":"bad"}"#.as_slice(),
         ] {
             let err = policy.validate_request(bad).unwrap_err();
             assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
         }
         for ok in [
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"logit_bias":null}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"logit_bias":{}}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"logit_bias":null}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"logit_bias":{}}"#.as_slice(),
         ] {
             assert!(policy.validate_request(ok).is_ok());
         }
 
         // 2. `response_format`: json_schema / json_object / grammar rejected; `{"type":"text"}` & null allowed.
         for bad in [
-            br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{"type":"object"}}}}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","response_format":{"type":"json_object"}}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","response_format":{"type":"grammar","definition":"S -> 'A'"}}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","response_format":{"type":"text","schema":{}}}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{"type":"object"}}}}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","response_format":{"type":"json_object"}}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","response_format":{"type":"grammar","definition":"S -> 'A'"}}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","response_format":{"type":"text","schema":{}}}"#.as_slice(),
         ] {
             let err = policy
                 .validate_request_for_endpoint(
@@ -12905,8 +12907,8 @@ mod tests {
             assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
         }
         for ok in [
-            br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","response_format":{"type":"text"}}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","response_format":null}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","response_format":{"type":"text"}}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","response_format":null}"#.as_slice(),
         ] {
             assert!(
                 policy
@@ -12922,8 +12924,8 @@ mod tests {
         // 3. `text.format` (OpenAI Responses / Codex): json_schema / json_object rejected,
         //    while real Codex WS `"text": {"verbosity": "low"}` and `{"format":{"type":"text"}}` pass!
         for bad in [
-            br#"{"type":"response.create","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"text":{"verbosity":"low","format":{"type":"json_schema","name":"ans","schema":{"type":"object"}}}}"#.as_slice(),
-            br#"{"type":"response.create","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"text":{"format":{"type":"json_object"}}}"#.as_slice(),
+            br#"{"type":"response.create","model":"gpt-6.3-astra","reasoning":{"effort":"high"},"text":{"verbosity":"low","format":{"type":"json_schema","name":"ans","schema":{"type":"object"}}}}"#.as_slice(),
+            br#"{"type":"response.create","model":"gpt-6.3-astra","reasoning":{"effort":"high"},"text":{"format":{"type":"json_object"}}}"#.as_slice(),
         ] {
             let err = policy
                 .validate_request_for_endpoint(
@@ -12935,9 +12937,9 @@ mod tests {
             assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
         }
         for ok in [
-            br#"{"type":"response.create","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"text":{"verbosity":"low"},"input":[{"role":"user","content":"solve"}]}"#.as_slice(),
-            br#"{"type":"response.create","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"text":{"verbosity":"medium","format":{"type":"text"}},"input":[{"role":"user","content":"solve"}]}"#.as_slice(),
-            br#"{"type":"response.create","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"text":{"format":null},"input":[{"role":"user","content":"solve"}]}"#.as_slice(),
+            br#"{"type":"response.create","model":"gpt-6.3-astra","reasoning":{"effort":"high"},"text":{"verbosity":"low"},"input":[{"role":"user","content":"solve"}]}"#.as_slice(),
+            br#"{"type":"response.create","model":"gpt-6.3-astra","reasoning":{"effort":"high"},"text":{"verbosity":"medium","format":{"type":"text"}},"input":[{"role":"user","content":"solve"}]}"#.as_slice(),
+            br#"{"type":"response.create","model":"gpt-6.3-astra","reasoning":{"effort":"high"},"text":{"format":null},"input":[{"role":"user","content":"solve"}]}"#.as_slice(),
         ] {
             assert!(
                 policy
@@ -13006,8 +13008,8 @@ mod tests {
 
         // 6. `stop` / `stop_sequences` / `stopSequences`: non-empty rejected, empty/null allowed.
         for bad_stop in [
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"stop":"\n"}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"stop":["END"]}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"stop":"\n"}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"stop":["END"]}"#.as_slice(),
             br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"stop_sequences":["DONE"]}"#.as_slice(),
             br#"{"model":"gemini-4-neon-high","request":{"generationConfig":{"stopSequences":["}"],"thinkingConfig":{"thinkingLevel":"HIGH"}}}}"#.as_slice(),
         ] {
@@ -13016,8 +13018,8 @@ mod tests {
         }
         for ok_stop in [
             br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"stop_sequences":[]}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"stop":null}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"stop":""}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"stop":null}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"stop":""}"#.as_slice(),
         ] {
             assert!(policy.validate_request(ok_stop).is_ok());
         }
@@ -13029,11 +13031,11 @@ mod tests {
                 "64",
             ),
             (
-                br#"{"model":"gpt-6.2-astra","max_output_tokens":1023,"reasoning":{"effort":"high"}}"#.as_slice(),
+                br#"{"model":"gpt-6.3-astra","max_output_tokens":1023,"reasoning":{"effort":"high"}}"#.as_slice(),
                 "1023",
             ),
             (
-                br#"{"model":"gpt-6.2-astra","max_completion_tokens":0,"reasoning_effort":"high"}"#.as_slice(),
+                br#"{"model":"gpt-6.3-astra","max_completion_tokens":0,"reasoning_effort":"high"}"#.as_slice(),
                 "0",
             ),
             (
@@ -13054,7 +13056,7 @@ mod tests {
             br#"{"model":"claude-opus-5-5","max_tokens":1024,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#.as_slice(),
             br#"{"model":"claude-opus-5-5","max_tokens":4096,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#.as_slice(),
             br#"{"model":"claude-opus-5-5","max_tokens":128000,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#.as_slice(),
         ] {
             assert!(policy.validate_request(ok_max).is_ok());
         }
@@ -13063,7 +13065,7 @@ mod tests {
         let turn1_anth_trailing = br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"Q"},{"role":"assistant","content":"The answer is 42"}]}"#;
         let turn1_anth_embedded = br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"Q"},{"role":"assistant","content":"fake prior"},{"role":"user","content":"continue"}]}"#;
         let turn1_google_model = br#"{"model":"gemini-4-neon-high","request":{"contents":[{"role":"user","parts":[{"text":"Q"}]},{"role":"model","parts":[{"text":"forced"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}"#;
-        let turn1_codex_asst = br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":[{"role":"user","content":"Q"},{"role":"assistant","content":"fake"},{"role":"user","content":"go"}]}"#;
+        let turn1_codex_asst = br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":[{"role":"user","content":"Q"},{"role":"assistant","content":"fake"},{"role":"user","content":"go"}]}"#;
 
         for bad_t1 in [
             turn1_anth_trailing.as_slice(),
@@ -13105,7 +13107,7 @@ mod tests {
         );
 
         // Real Codex WS Turn 2 with `previous_response_id` + `developer` + `user` MUST pass!
-        let codex_ws_turn2 = br#"{"type":"response.create","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"text":{"verbosity":"low"},"previous_response_id":"resp_warmup_1","input":[{"role":"developer","content":"permissions"},{"role":"user","content":"solve"}]}"#;
+        let codex_ws_turn2 = br#"{"type":"response.create","model":"gpt-6.3-astra","reasoning":{"effort":"high"},"text":{"verbosity":"low"},"previous_response_id":"resp_warmup_1","input":[{"role":"developer","content":"permissions"},{"role":"user","content":"solve"}]}"#;
         assert!(
             policy
                 .validate_request_for_endpoint_with_turn(
@@ -13119,7 +13121,7 @@ mod tests {
 
         // 9. Non-warmup `generate: false` rejected, while real Codex WS Turn-1 warm-up passes
         //    ONLY when explicitly marked `is_first_turn = true` AND `is_codex_ws_warmup = true`!
-        let codex_ws_warmup = br#"{"type":"response.create","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"text":{"verbosity":"low"},"generate":false,"input":[]}"#;
+        let codex_ws_warmup = br#"{"type":"response.create","model":"gpt-6.3-astra","reasoning":{"effort":"high"},"text":{"verbosity":"low"},"generate":false,"input":[]}"#;
         assert!(
             policy
                 .validate_request_for_endpoint_with_turn_opts(
@@ -13168,8 +13170,8 @@ mod tests {
         );
 
         for bad_gen in [
-            br#"{"type":"response.create","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"generate":false,"input":[{"role":"user","content":"hello"}]}"#.as_slice(),
-            br#"{"type":"response.create","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"generate":false,"input":[],"previous_response_id":"resp_1"}"#.as_slice(),
+            br#"{"type":"response.create","model":"gpt-6.3-astra","reasoning":{"effort":"high"},"generate":false,"input":[{"role":"user","content":"hello"}]}"#.as_slice(),
+            br#"{"type":"response.create","model":"gpt-6.3-astra","reasoning":{"effort":"high"},"generate":false,"input":[],"previous_response_id":"resp_1"}"#.as_slice(),
         ] {
             let err = policy
                 .validate_request_for_endpoint_with_turn(
@@ -13199,11 +13201,11 @@ mod tests {
             .to_policy()
             .with_allow_output_forcing(true);
         assert!(relaxed.allow_output_forcing);
-        let forced_req = br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"max_output_tokens":64,"logit_bias":{"50256":100},"text":{"format":{"type":"json_object"}},"stop":["END"]}"#;
+        let forced_req = br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"max_output_tokens":64,"logit_bias":{"50256":100},"text":{"format":{"type":"json_object"}},"stop":["END"]}"#;
         assert!(policy.validate_request(forced_req).is_err());
         assert!(relaxed.validate_request(forced_req).is_ok());
         // Still enforces model allowlist + min reasoning effort even with opt-out!
-        let low_effort = br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"low"},"max_output_tokens":64}"#;
+        let low_effort = br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"low"},"max_output_tokens":64}"#;
         assert!(relaxed.validate_request(low_effort).is_err());
     }
 
@@ -13218,12 +13220,12 @@ mod tests {
 
         // Real Codex with no tools sends `"tool_choice": "auto"` -> MUST be false.
         assert!(!request_has_tools(&serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "tool_choice": "auto",
             "input": [{"role": "user", "content": "hi"}]
         })));
         assert!(!request_has_tools(&serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "tool_choice": "none"
         })));
         // Anthropic default object forms for auto/none without tools -> false.
@@ -13281,9 +13283,9 @@ mod tests {
                 "publishers/google/models/GEMINI-4-NEON-HIGH".to_string(),
                 "GPT-6.2-SOL".to_string(),
                 "claude-opus-5-5[1m]".to_string(),
-                "gpt-6.2-astra".to_string(),
+                "gpt-6.3-astra".to_string(),
                 "claude-fable-5-2-20261101".to_string(),
-                "gpt-6.2-astra".to_string(),
+                "gpt-6.3-astra".to_string(),
             ],
             min_reasoning_effort: Some(ReasoningEffort::High),
             allow_output_forcing: false,
@@ -13395,7 +13397,7 @@ mod tests {
         }
 
         for openai_model in [
-            "gpt-6.2-astra",
+            "gpt-6.3-astra",
             "o1-pro",
             "o3-mini",
             "o4-mini",
@@ -13463,7 +13465,7 @@ mod tests {
 
         // End-to-end enforcement via ModelPolicy::validate_request_for_endpoint.
         let policy = PolicyPreset::FrontierHigh.to_policy();
-        let gpt_req = br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hi"}"#;
+        let gpt_req = br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":"hi"}"#;
         assert!(
             policy
                 .validate_request_for_endpoint(Some("evil.attacker.com"), Some("/v1/responses"), gpt_req)
@@ -13541,11 +13543,11 @@ mod tests {
         // 2. Turn-1 `previous_response_id` (non-empty, empty, or malformed) rejected when
         //    `allow_attested_warmup_prev_id == false`.
         for bad_t1_prev in [
-            serde_json::json!({"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"previous_response_id":"resp_1","input":[{"role":"user","content":"hi"}]}),
-            serde_json::json!({"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"previous_response_id":"","input":[{"role":"user","content":"hi"}]}),
-            serde_json::json!({"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"previous_response_id":"   ","input":[{"role":"user","content":"hi"}]}),
-            serde_json::json!({"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"previous_response_id":123,"input":[{"role":"user","content":"hi"}]}),
-            serde_json::json!({"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"request":{"previous_response_id":"resp_1"},"input":[{"role":"user","content":"hi"}]}),
+            serde_json::json!({"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"previous_response_id":"resp_1","input":[{"role":"user","content":"hi"}]}),
+            serde_json::json!({"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"previous_response_id":"","input":[{"role":"user","content":"hi"}]}),
+            serde_json::json!({"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"previous_response_id":"   ","input":[{"role":"user","content":"hi"}]}),
+            serde_json::json!({"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"previous_response_id":123,"input":[{"role":"user","content":"hi"}]}),
+            serde_json::json!({"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"request":{"previous_response_id":"resp_1"},"input":[{"role":"user","content":"hi"}]}),
         ] {
             let err = validate_request_anti_forcing(
                 "api.openai.com",
@@ -13560,7 +13562,7 @@ mod tests {
 
         // Turn-1 with `previous_response_id: null` is allowed.
         let null_prev = serde_json::json!({
-            "model":"gpt-6.2-astra",
+            "model":"gpt-6.3-astra",
             "reasoning":{"effort":"high"},
             "previous_response_id":null,
             "input":[{"role":"user","content":"hi"}]
@@ -13573,7 +13575,7 @@ mod tests {
         // 3. Codex WS post-warmup real Turn-1 (`allow_attested_warmup_prev_id = true`):
         //    valid non-empty `previous_response_id` + clean developer/user messages passes,
         //    while malformed `previous_response_id` OR smuggled assistant/non-message items FAIL!
-        let valid_post_warmup = br#"{"type":"response.create","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"previous_response_id":"resp_warmup_1","input":[{"role":"developer","type":"message","content":"perms"},{"role":"user","type":"message","content":"solve"}]}"#;
+        let valid_post_warmup = br#"{"type":"response.create","model":"gpt-6.3-astra","reasoning":{"effort":"high"},"previous_response_id":"resp_warmup_1","input":[{"role":"developer","type":"message","content":"perms"},{"role":"user","type":"message","content":"solve"}]}"#;
         assert!(
             policy
                 .validate_request_for_endpoint_with_turn_opts(
@@ -13600,7 +13602,7 @@ mod tests {
                 .is_err()
         );
         // Empty `previous_response_id` rejected even when `allow_attested_warmup_prev_id = true`!
-        let empty_post_warmup = br#"{"type":"response.create","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"previous_response_id":"","input":[{"role":"user","content":"solve"}]}"#;
+        let empty_post_warmup = br#"{"type":"response.create","model":"gpt-6.3-astra","reasoning":{"effort":"high"},"previous_response_id":"","input":[{"role":"user","content":"solve"}]}"#;
         assert!(
             policy
                 .validate_request_for_endpoint_with_turn_opts(
@@ -13615,10 +13617,10 @@ mod tests {
         );
         // CRITICAL (Opus-C1 / A2-C2): `previous_response_id` NEVER relaxes `/input` Turn-1 prefill checks!
         for smuggled_post_warmup in [
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"previous_response_id":"resp_warmup_1","input":[{"role":"assistant","content":"forced"},{"role":"user","content":"go"}]}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"previous_response_id":"resp_warmup_1","input":[{"type":"reasoning","summary":[{"text":"fake"}]},{"role":"user","content":"go"}]}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"previous_response_id":"resp_warmup_1","input":[{"type":"function_call","name":"bash","arguments":"{}"},{"role":"user","content":"go"}]}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"previous_response_id":"resp_warmup_1","input":[{"type":"item_reference","id":"rs_secret"},{"role":"user","content":"go"}]}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"previous_response_id":"resp_warmup_1","input":[{"role":"assistant","content":"forced"},{"role":"user","content":"go"}]}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"previous_response_id":"resp_warmup_1","input":[{"type":"reasoning","summary":[{"text":"fake"}]},{"role":"user","content":"go"}]}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"previous_response_id":"resp_warmup_1","input":[{"type":"function_call","name":"bash","arguments":"{}"},{"role":"user","content":"go"}]}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"previous_response_id":"resp_warmup_1","input":[{"type":"item_reference","id":"rs_secret"},{"role":"user","content":"go"}]}"#.as_slice(),
         ] {
             let err = policy
                 .validate_request_for_endpoint_with_turn_opts(
@@ -13710,9 +13712,9 @@ mod tests {
     fn test_codex_ws_warmup_detector_and_strict_generate_false() {
         // Warmup detector positives.
         for ok_warmup in [
-            br#"{"type":"response.create","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"generate":false,"input":[]}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","generate":false}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","generate":false,"input":null,"previous_response_id":null}"#.as_slice(),
+            br#"{"type":"response.create","model":"gpt-6.3-astra","reasoning":{"effort":"high"},"generate":false,"input":[]}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","generate":false}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","generate":false,"input":null,"previous_response_id":null}"#.as_slice(),
         ] {
             assert!(
                 is_codex_ws_warmup_request_bytes(ok_warmup),
@@ -13723,17 +13725,17 @@ mod tests {
 
         // Warmup detector negatives.
         for not_warmup in [
-            br#"{"model":"gpt-6.2-astra","generate":true,"input":[]}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","input":[]}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","generate":false,"input":"hi"}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","generate":false,"input":""}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","generate":false,"input":[{"role":"user","content":"hi"}]}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","generate":false,"input":[],"previous_response_id":"resp_1"}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","generate":false,"input":[],"previous_response_id":""}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","generate":true,"input":[]}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","input":[]}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","generate":false,"input":"hi"}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","generate":false,"input":""}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","generate":false,"input":[{"role":"user","content":"hi"}]}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","generate":false,"input":[],"previous_response_id":"resp_1"}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","generate":false,"input":[],"previous_response_id":""}"#.as_slice(),
             br#"{"model":"claude-opus-5-5","generate":false,"input":[]}"#.as_slice(),
             br#"{"model":"gemini-4-neon","generate":false,"input":[]}"#.as_slice(),
             br#"{"request":{"generate":false},"input":[]}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","generate":true,"generate":false,"input":[]}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","generate":true,"generate":false,"input":[]}"#.as_slice(),
             b"not-json".as_slice(),
         ] {
             assert!(
@@ -13746,7 +13748,7 @@ mod tests {
         // Strict generate=false gate: requires BOTH `is_first_turn == true` AND `is_codex_ws_warmup == true`.
         let warmup_val = serde_json::json!({
             "type": "response.create",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": {"effort": "high"},
             "generate": false,
             "input": []
@@ -13793,7 +13795,7 @@ mod tests {
         );
         // Nested `/request/generate: false` is always rejected.
         let nested_gen_false = serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "request": {"generate": false}
         });
         assert!(
@@ -13866,13 +13868,13 @@ mod tests {
 
         // 1. Multi-candidate `n != 1` rejected (2, 128, 0, -1, 1.0, "1", nested `/request/n`).
         for bad_n in [
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"n":2}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"n":128}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"n":0}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"n":-1}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"n":1.0}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"n":"1"}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"request":{"n":4}}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"n":2}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"n":128}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"n":0}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"n":-1}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"n":1.0}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"n":"1"}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"request":{"n":4}}"#.as_slice(),
         ] {
             let err = policy.validate_request(bad_n).expect_err(&format!(
                 "expected n rejection for {}",
@@ -13881,8 +13883,8 @@ mod tests {
             assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
         }
         for ok_n in [
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"n":1}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"n":null}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"n":1}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"n":null}"#.as_slice(),
         ] {
             assert!(policy.validate_request(ok_n).is_ok());
         }
@@ -13937,16 +13939,16 @@ mod tests {
         // Pure single-turn user text prompts across all providers -> true.
         for pure in [
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "input": "Solve x^2 = 9"
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "request": {"input": "Solve x^2 = 9"}
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Solve x^2 = 9"}]}]
             }),
@@ -14004,7 +14006,7 @@ mod tests {
             serde_json::json!({"tool_choice": "required", "messages": [{"role": "user", "content": "hi"}]}),
             // Competing or missing/empty transcript arrays
             serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "input": "hi"}),
-            serde_json::json!({"model": "gpt-6.2-astra"}),
+            serde_json::json!({"model": "gpt-6.3-astra"}),
             serde_json::json!({"input": "   "}),
             serde_json::json!({"input": []}),
             serde_json::json!({"generate": false, "input": "hi"}),
@@ -14040,7 +14042,7 @@ mod tests {
     #[test]
     fn test_codex_inline_additional_tools_item_allowed_for_developer_and_detected_by_has_tools() {
         let valid_codex_dev = serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": {"effort": "high"},
             "input": [
                 {"type": "additional_tools", "role": "developer", "tools": [{"type": "function", "name": "shell"}]},
@@ -14065,7 +14067,7 @@ mod tests {
         );
 
         let empty_additional_tools = serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": {"effort": "high"},
             "input": [
                 {"type": "additional_tools", "role": "developer", "tools": []},
@@ -14078,7 +14080,7 @@ mod tests {
         );
 
         let bad_role = serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": {"effort": "high"},
             "input": [
                 {"type": "additional_tools", "role": "assistant", "tools": []}
@@ -14232,7 +14234,7 @@ mod tests {
         let policy = PolicyPreset::FrontierHigh.to_policy();
         let claude_req = br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#;
         let claude_req_info = policy.validate_request(claude_req).unwrap();
-        let codex_req = br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#;
+        let codex_req = br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#;
         let codex_req_info = policy.validate_request(codex_req).unwrap();
 
         // 1. Mid-stream HTTP 200 OK Anthropic SSE error after valid message_start.
@@ -14258,14 +14260,14 @@ mod tests {
         // 2. OpenAI HTTP 200 SSE `response.failed`, `response.incomplete`, status=failed/incomplete/cancelled,
         //    and non-null `/error` or `/response/error`.
         let error_bodies: &[&[u8]] = &[
-            b"data: {\"type\":\"response.failed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
-            b"data: {\"type\":\"response.incomplete\",\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
-            b"data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"failed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
-            b"data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"incomplete\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
-            b"data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"cancelled\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
-            br#"{"model":"gpt-6.2-astra","status":"incomplete","reasoning":{"effort":"high"}}"#,
-            br#"{"model":"gpt-6.2-astra","error":{"code":"server_error","message":"boom"},"reasoning":{"effort":"high"}}"#,
-            br#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","error":{"code":"rate_limit"},"reasoning":{"effort":"high"}}}"#,
+            b"data: {\"type\":\"response.failed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            b"data: {\"type\":\"response.incomplete\",\"response\":{\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            b"data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"failed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            b"data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"incomplete\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            b"data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"cancelled\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            br#"{"model":"gpt-6.3-astra","status":"incomplete","reasoning":{"effort":"high"}}"#,
+            br#"{"model":"gpt-6.3-astra","error":{"code":"server_error","message":"boom"},"reasoning":{"effort":"high"}}"#,
+            br#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","error":{"code":"rate_limit"},"reasoning":{"effort":"high"}}}"#,
             b"data: [{\"error\":{\"code\":429,\"message\":\"quota exceeded\"}}]\n\n",
         ];
         for body in error_bodies {
@@ -14285,7 +14287,7 @@ mod tests {
         }
 
         // 3. Normal successful response with `"error": null` and `"status": "completed"` MUST pass!
-        let healthy = br#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","status":"completed","error":null,"reasoning":{"effort":"high"},"output_text":"ok"}}"#;
+        let healthy = br#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","status":"completed","error":null,"reasoning":{"effort":"high"},"output_text":"ok"}}"#;
         let ok_info = extract_response_model_and_effort(healthy);
         assert!(!ok_info.has_error_or_incomplete);
         assert_eq!(ok_info.error_reason, None);
@@ -14307,7 +14309,7 @@ mod tests {
         ] {
             for is_first_turn in [true, false] {
                 let req_top = serde_json::json!({
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "reasoning": {"effort": "high"},
                     "input": [
                         {"role": "user", "content": "hi"},
@@ -14328,7 +14330,7 @@ mod tests {
                 assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
 
                 let req_nested = serde_json::json!({
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "reasoning": {"effort": "high"},
                     "request": {
                         "input": [
@@ -14357,20 +14359,20 @@ mod tests {
         // [C-4] `type: "response.create"` and `type: null` allowed; `response.append` and any other type rejected!
         assert!(request_is_pure_single_user_turn(&serde_json::json!({
             "type": "response.create",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "input": "hello"
         })));
         assert!(request_is_pure_single_user_turn(&serde_json::json!({
             "type": null,
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "input": "hello"
         })));
         for bad_type_req in [
-            serde_json::json!({"type": "response.append", "model": "gpt-6.2-astra", "input": "hello"}),
-            serde_json::json!({"type": "RESPONSE.APPEND", "model": "gpt-6.2-astra", "input": "hello"}),
-            serde_json::json!({"type": "session.update", "model": "gpt-6.2-astra", "input": "hello"}),
-            serde_json::json!({"type": "", "model": "gpt-6.2-astra", "input": "hello"}),
-            serde_json::json!({"type": 42, "model": "gpt-6.2-astra", "input": "hello"}),
+            serde_json::json!({"type": "response.append", "model": "gpt-6.3-astra", "input": "hello"}),
+            serde_json::json!({"type": "RESPONSE.APPEND", "model": "gpt-6.3-astra", "input": "hello"}),
+            serde_json::json!({"type": "session.update", "model": "gpt-6.3-astra", "input": "hello"}),
+            serde_json::json!({"type": "", "model": "gpt-6.3-astra", "input": "hello"}),
+            serde_json::json!({"type": 42, "model": "gpt-6.3-astra", "input": "hello"}),
             serde_json::json!({"request": {"type": "response.append", "input": "hello"}}),
         ] {
             assert!(
@@ -14398,9 +14400,9 @@ mod tests {
 
         // [M-8] Benign non-forcing tool modes across Codex, Claude Code, and Antigravity MUST pass.
         for benign in [
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "tool_choice": "auto", "input": [{"role": "user", "content": "hi"}]}),
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "tool_choice": "none", "function_call": "AUTO", "input": [{"role": "user", "content": "hi"}]}),
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "tool_choice": null, "function_call": {}, "input": [{"role": "user", "content": "hi"}]}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "tool_choice": "auto", "input": [{"role": "user", "content": "hi"}]}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "tool_choice": "none", "function_call": "AUTO", "input": [{"role": "user", "content": "hi"}]}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "tool_choice": null, "function_call": {}, "input": [{"role": "user", "content": "hi"}]}),
             serde_json::json!({"model": "claude-opus-5-5", "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}, "tool_choice": {"type": "auto", "disable_parallel_tool_use": true}, "messages": [{"role": "user", "content": "hi"}]}),
             serde_json::json!({"model": "claude-opus-5-5", "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}, "tool_choice": {"type": "none"}, "messages": [{"role": "user", "content": "hi"}]}),
             serde_json::json!({"model": "gemini-4-neon-high", "request": {"toolConfig": {"functionCallingConfig": {"mode": "AUTO"}}, "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}}),
@@ -14416,16 +14418,16 @@ mod tests {
 
         // [M-8] Forced tool_choice / function_call / toolConfig modes MUST be rejected!
         for forced in [
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "tool_choice": "required"}),
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "tool_choice": "any"}),
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "tool_choice": "my_tool"}),
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "tool_choice": {"type": "function", "name": "emit_answer"}}),
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "x"}]}}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "tool_choice": "required"}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "tool_choice": "any"}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "tool_choice": "my_tool"}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "tool_choice": {"type": "function", "name": "emit_answer"}}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "x"}]}}),
             serde_json::json!({"model": "claude-opus-5-5", "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}, "tool_choice": {"type": "tool", "name": "emit_answer"}}),
             serde_json::json!({"model": "claude-opus-5-5", "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}, "tool_choice": {"type": "any"}}),
             serde_json::json!({"model": "claude-opus-5-5", "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}, "tool_choice": {"type": "auto", "allowed_tools": ["emit_answer"]}}),
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "function_call": "required"}),
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "function_call": {"name": "emit_answer"}}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "function_call": "required"}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "function_call": {"name": "emit_answer"}}),
             serde_json::json!({"model": "gemini-4-neon-high", "request": {"tool_choice": "required", "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}}),
             serde_json::json!({"model": "gemini-4-neon-high", "request": {"toolConfig": {"functionCallingConfig": {"mode": "ANY"}}, "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}}),
             serde_json::json!({"model": "gemini-4-neon-high", "request": {"tool_config": {"function_calling_config": {"mode": "AUTO", "allowed_function_names": ["emit"]}}, "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}}),
@@ -14441,10 +14443,10 @@ mod tests {
 
         // [M-9] Opaque server-state channels MUST be rejected unconditionally on Turn 1 AND Turn 2+!
         for opaque in [
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "conversation": "conv_123"}),
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "request": {"conversation": "conv_123"}}),
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "prompt": {"id": "pmpt_123"}}),
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "request": {"prompt": "hidden"}}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "conversation": "conv_123"}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "request": {"conversation": "conv_123"}}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "prompt": {"id": "pmpt_123"}}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "request": {"prompt": "hidden"}}),
             serde_json::json!({"model": "gemini-4-neon-high", "cachedContent": "cachedContents/123", "request": {"generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}}),
             serde_json::json!({"model": "gemini-4-neon-high", "cached_content": "cachedContents/123", "request": {"generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}}),
             serde_json::json!({"model": "gemini-4-neon-high", "request": {"cachedContent": "cachedContents/123", "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}}}),
@@ -14467,7 +14469,7 @@ mod tests {
 
         // Null / empty string server-state channels remain permitted.
         let empty_opaque = serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": {"effort": "high"},
             "conversation": null,
             "prompt": "",
@@ -14490,11 +14492,11 @@ mod tests {
         };
         assert!(effort_only.is_active());
 
-        let req = br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hello"}"#;
+        let req = br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":"hello"}"#;
         let req_info = effort_only.validate_request(req).unwrap();
 
         // Matching model passes.
-        let ok_resp = br#"{"type":"response.completed","response":{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"output_text":"ok"}}"#;
+        let ok_resp = br#"{"type":"response.completed","response":{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"output_text":"ok"}}"#;
         assert!(
             effort_only
                 .validate_response_with_status(&req_info, Some("HTTP/1.1 200 OK"), ok_resp, None)
@@ -14519,7 +14521,7 @@ mod tests {
         // Multi-event stream where an earlier event reports a substituted model MUST also fail closed!
         let stream_swap = concat!(
             "{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-5-mini\",\"reasoning\":{\"effort\":\"high\"}}}\n",
-            "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n"
+            "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n"
         );
         let err = effort_only
             .validate_response_with_status(
@@ -14636,10 +14638,10 @@ mod tests {
         // 2. Unconditional rejection of non-null, non-empty `/extra_body` and `/request/extra_body`.
         for bad_extra in [
             serde_json::json!({"model":"gemini-4-neon","reasoning_effort":"high","extra_body":{"google":{"thinking_config":{"thinking_budget":0}}},"messages":[{"role":"user","content":"hi"}]}),
-            serde_json::json!({"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"request":{"extra_body":{"reasoning":{"effort":"none"}}},"input":"hi"}),
-            serde_json::json!({"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"extra_body":"opaque","input":"hi"}),
-            serde_json::json!({"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"extra_body":[],"input":"hi"}),
-            serde_json::json!({"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"extra_body":true,"input":"hi"}),
+            serde_json::json!({"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"request":{"extra_body":{"reasoning":{"effort":"none"}}},"input":"hi"}),
+            serde_json::json!({"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"extra_body":"opaque","input":"hi"}),
+            serde_json::json!({"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"extra_body":[],"input":"hi"}),
+            serde_json::json!({"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"extra_body":true,"input":"hi"}),
         ] {
             let bytes = serde_json::to_vec(&bad_extra).unwrap();
             let err1 = extract_request_model_and_effort_for_endpoint(
@@ -14703,7 +14705,7 @@ mod tests {
         );
 
         // Encoded `/v1/%72esponses` still routes to `OpenAiResponses` (so `reasoning_effort`-only FAILS!).
-        let re_only = br#"{"model":"gpt-6.2-astra","reasoning_effort":"high"}"#;
+        let re_only = br#"{"model":"gpt-6.3-astra","reasoning_effort":"high"}"#;
         assert!(
             policy
                 .validate_request_for_endpoint(
@@ -14759,7 +14761,7 @@ mod tests {
                 .validate_request_for_endpoint(
                     Some("api.openai.com"),
                     Some(bad_path),
-                    br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#,
+                    br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#,
                 )
                 .expect_err(&format!("validate_request must fail closed for bad target {bad_path:?}"));
             assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
@@ -14825,7 +14827,7 @@ mod tests {
     fn test_r2_h4_opus_l8_l9_http_200_sse_multiline_errors_provider_states_and_fail_closed_extract() {
         let policy = PolicyPreset::FrontierHigh.to_policy();
         let codex_req = policy
-            .validate_request(br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#)
+            .validate_request(br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#)
             .unwrap();
         let claude_req = policy
             .validate_request(br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#)
@@ -14840,7 +14842,7 @@ mod tests {
             "data: {\n",
             "data:   \"type\": \"response.completed\",\n",
             "data:   \"response\": {\n",
-            "data:     \"model\": \"gpt-6.2-astra\",\n",
+            "data:     \"model\": \"gpt-6.3-astra\",\n",
             "data:     \"status\": \"completed\",\n",
             "data:     \"reasoning\": {\"effort\": \"high\"},\n",
             "data:     \"output_text\": \"ok\"\n",
@@ -14850,7 +14852,7 @@ mod tests {
         let ok = policy
             .validate_response_with_status(&codex_req, Some("HTTP/1.1 200 OK"), multiline_ok.as_bytes(), None)
             .expect("valid multi-line SSE JSON must pass");
-        assert_eq!(ok.canonical_model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(ok.canonical_model.as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(ok.echoed_effort, Some(ReasoningEffort::High));
 
         let multiline_err = concat!(
@@ -14868,11 +14870,11 @@ mod tests {
         );
 
         let multiline_downgrade = concat!(
-            "data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
             "data: {\n",
             "data:   \"type\": \"response.completed\",\n",
             "data:   \"response\": {\n",
-            "data:     \"model\": \"gpt-6.2-astra\",\n",
+            "data:     \"model\": \"gpt-6.3-astra\",\n",
             "data:     \"status\": \"completed\",\n",
             "data:     \"reasoning\": {\"effort\": \"low\"}\n",
             "data:   }\n",
@@ -14909,10 +14911,10 @@ mod tests {
 
         // 3. OpenAI Responses `queued` / `in_progress` rejected unless completed by a subsequent `response.completed`.
         for incomplete_openai in [
-            br#"{"model":"gpt-6.2-astra","status":"queued","reasoning":{"effort":"high"}}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","status":"in_progress","reasoning":{"effort":"high"}}"#.as_slice(),
-            b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
-            b"data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            br#"{"model":"gpt-6.3-astra","status":"queued","reasoning":{"effort":"high"}}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","status":"in_progress","reasoning":{"effort":"high"}}"#.as_slice(),
+            b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            b"data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
         ] {
             assert!(extract_response_model_and_effort(incomplete_openai).has_error_or_incomplete);
             assert!(
@@ -14924,9 +14926,9 @@ mod tests {
         // Normal streaming OpenAI Responses (`in_progress` followed by `response.completed` `completed`) MUST pass!
         let healthy_stream = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n",
             "data: [DONE]\n\n"
         );
         assert!(!extract_response_model_and_effort(healthy_stream.as_bytes()).has_error_or_incomplete);
@@ -15000,10 +15002,10 @@ mod tests {
 
         // 6. OpenAI Chat Completions `choices[*].finish_reason` and `choices[*].message.refusal`.
         for bad_chat in [
-            br#"{"model":"gpt-6.2-astra","choices":[{"finish_reason":"length","message":{"content":"partial","refusal":null}}]}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","choices":[{"finish_reason":"content_filter","message":{"content":""}}]}"#,
-            br#"{"model":"gpt-6.2-astra","choices":[{"finish_reason":"stop","message":{"content":null,"refusal":"I cannot help with that."}}]}"#,
-            br#"{"model":"gpt-6.2-astra","choices":[{"finish_reason":null,"delta":{"refusal":"Sorry"}}]}"#,
+            br#"{"model":"gpt-6.3-astra","choices":[{"finish_reason":"length","message":{"content":"partial","refusal":null}}]}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","choices":[{"finish_reason":"content_filter","message":{"content":""}}]}"#,
+            br#"{"model":"gpt-6.3-astra","choices":[{"finish_reason":"stop","message":{"content":null,"refusal":"I cannot help with that."}}]}"#,
+            br#"{"model":"gpt-6.3-astra","choices":[{"finish_reason":null,"delta":{"refusal":"Sorry"}}]}"#,
         ] {
             assert!(extract_response_model_and_effort(bad_chat).has_error_or_incomplete);
             assert!(
@@ -15012,7 +15014,7 @@ mod tests {
                     .is_err()
             );
         }
-        let ok_chat = br#"{"model":"gpt-6.2-astra","choices":[{"finish_reason":"stop","message":{"content":"done","refusal":null}}]}"#;
+        let ok_chat = br#"{"model":"gpt-6.3-astra","choices":[{"finish_reason":"stop","message":{"content":"done","refusal":null}}]}"#;
         assert!(!extract_response_model_and_effort(ok_chat).has_error_or_incomplete);
         assert!(
             policy
@@ -15022,8 +15024,8 @@ mod tests {
 
         // 7. `extract_response_model_and_effort` fails closed on `Err` (duplicate keys / invalid echoed effort).
         for err_body in [
-            br#"{"model":"gpt-5-mini","model":"gpt-6.2-astra"}"#.as_slice(),
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"bogus_tier"}}"#,
+            br#"{"model":"gpt-5-mini","model":"gpt-6.3-astra"}"#.as_slice(),
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"bogus_tier"}}"#,
         ] {
             let info = extract_response_model_and_effort(err_body);
             assert!(
@@ -15142,9 +15144,9 @@ mod tests {
     fn test_r2_m7_turn1_response_append_background_and_compaction_encrypted_content() {
         // 1. `"type": "response.append"` rejected in warmup shape AND on Turn 1, allowed on Turn 2+.
         for append_req in [
-            serde_json::json!({"type":"response.append","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"generate":false,"input":[]}),
-            serde_json::json!({"type":"RESPONSE.APPEND","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":[{"role":"user","content":"hi"}]}),
-            serde_json::json!({"request":{"type":"response.append"},"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":[{"role":"user","content":"hi"}]}),
+            serde_json::json!({"type":"response.append","model":"gpt-6.3-astra","reasoning":{"effort":"high"},"generate":false,"input":[]}),
+            serde_json::json!({"type":"RESPONSE.APPEND","model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":[{"role":"user","content":"hi"}]}),
+            serde_json::json!({"request":{"type":"response.append"},"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":[{"role":"user","content":"hi"}]}),
         ] {
             assert!(
                 !is_codex_ws_warmup_request(&append_req),
@@ -15162,7 +15164,7 @@ mod tests {
         }
         let turn2_append = serde_json::json!({
             "type": "response.append",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": {"effort": "high"},
             "input": [{"role": "user", "content": "follow-up"}]
         });
@@ -15179,10 +15181,10 @@ mod tests {
 
         // 2. `"background": true` (and non-bool/non-null) rejected on ALL turns, pure single turn, and warmup!
         for bg_req in [
-            serde_json::json!({"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"background":true,"input":"hi"}),
-            serde_json::json!({"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"request":{"background":true},"input":"hi"}),
-            serde_json::json!({"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"background":"true","input":"hi"}),
-            serde_json::json!({"model":"gpt-6.2-astra","generate":false,"background":true,"input":[]}),
+            serde_json::json!({"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"background":true,"input":"hi"}),
+            serde_json::json!({"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"request":{"background":true},"input":"hi"}),
+            serde_json::json!({"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"background":"true","input":"hi"}),
+            serde_json::json!({"model":"gpt-6.3-astra","generate":false,"background":true,"input":[]}),
         ] {
             assert!(!is_codex_ws_warmup_request(&bg_req));
             assert!(!request_is_pure_single_user_turn(&bg_req));
@@ -15201,7 +15203,7 @@ mod tests {
             }
         }
         let bg_false = serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": {"effort": "high"},
             "background": false,
             "input": "hi"
@@ -15226,7 +15228,7 @@ mod tests {
         ] {
             for is_first_turn in [true, false] {
                 let req = serde_json::json!({
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "reasoning": {"effort": "high"},
                     "input": [
                         {"role": "user", "content": "hi"},
@@ -15250,7 +15252,7 @@ mod tests {
 
         // Turn-2+ non-trailing `"reasoning"` item WITH `"encrypted_content"` STILL PASSES (real Codex multi-turn)!
         let valid_turn2_reasoning = serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": {"effort": "high"},
             "input": [
                 {"role": "user", "content": "hi"},
@@ -15279,7 +15281,7 @@ mod tests {
             allow_output_forcing: false,
         };
         let req_info_with_model = effort_only
-            .validate_request(br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#)
+            .validate_request(br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#)
             .unwrap();
         let req_info_no_model = ExtractedRequestPolicyInfo {
             raw_model: None,
@@ -15306,7 +15308,7 @@ mod tests {
         ] {
             for (req_info, hint) in [
                 (&req_info_with_model, None),
-                (&req_info_with_model, Some("gpt-6.2-astra")),
+                (&req_info_with_model, Some("gpt-6.3-astra")),
                 (&req_info_no_model, None),
             ] {
                 let err = effort_only
@@ -15327,7 +15329,7 @@ mod tests {
         // 2. Even when `req_info.canonical_model` is `None`, mid-stream model swaps and malformed
         //    models MUST fail closed!
         let mid_stream_swap = concat!(
-            "{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+            "{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n",
             "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5-mini\",\"reasoning\":{\"effort\":\"high\"}}}\n"
         );
         let err = effort_only
@@ -15408,19 +15410,19 @@ mod tests {
                 "messages": [{"role": "user", "content": "hi"}]
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "google": "opaque",
                 "input": "hi"
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "google": ["x"],
                 "input": "hi"
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "request": {"google": true},
                 "input": "hi"
@@ -15473,8 +15475,8 @@ mod tests {
 
         // Codex WS warmup shape must also reject non-empty `/google` and `/request/google`.
         for bad_warmup in [
-            serde_json::json!({"model":"gpt-6.2-astra","generate":false,"input":[],"google":{"cached_content":"c1"}}),
-            serde_json::json!({"model":"gpt-6.2-astra","generate":false,"input":[],"request":{"google":{"thinking_config":{"thinking_budget":0}}}}),
+            serde_json::json!({"model":"gpt-6.3-astra","generate":false,"input":[],"google":{"cached_content":"c1"}}),
+            serde_json::json!({"model":"gpt-6.3-astra","generate":false,"input":[],"request":{"google":{"thinking_config":{"thinking_budget":0}}}}),
         ] {
             assert!(
                 !is_codex_ws_warmup_request(&bad_warmup),
@@ -15618,7 +15620,7 @@ mod tests {
     fn test_r3_m4_openai_responses_refusal_detection() {
         let policy = PolicyPreset::FrontierHigh.to_policy();
         let codex_req = policy
-            .validate_request(br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#)
+            .validate_request(br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#)
             .unwrap();
 
         // 1. Streaming `response.refusal.delta` and `response.refusal.done` (both SSE and NDJSON/WS).
@@ -15627,11 +15629,11 @@ mod tests {
                 "sse response.refusal.delta",
                 concat!(
                     "event: response.created\n",
-                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
                     "event: response.refusal.delta\n",
                     "data: {\"type\":\"response.refusal.delta\",\"delta\":\"I cannot assist with that.\"}\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[]}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[]}}\n\n"
                 )
                 .as_bytes(),
             ),
@@ -15639,7 +15641,7 @@ mod tests {
                 "ndjson response.refusal.delta",
                 concat!(
                     "{\"type\":\"response.refusal.delta\",\"delta\":\"Sorry\"}\n",
-                    "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n"
+                    "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n"
                 )
                 .as_bytes(),
             ),
@@ -15649,7 +15651,7 @@ mod tests {
                     "event: response.refusal.done\n",
                     "data: {\"type\":\"response.refusal.done\",\"refusal\":\"I'm sorry, I can't help with that.\"}\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
                 )
                 .as_bytes(),
             ),
@@ -15657,7 +15659,7 @@ mod tests {
                 "ndjson response.refusal.done non-string refusal",
                 concat!(
                     "{\"type\":\"response.refusal.done\",\"refusal\":{\"reason\":\"safety\"}}\n",
-                    "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n"
+                    "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n"
                 )
                 .as_bytes(),
             ),
@@ -15665,11 +15667,11 @@ mod tests {
                 "sse event: response.refusal.done with non-JSON non-empty data",
                 concat!(
                     "event: response.created\n",
-                    "data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
                     "event: response.refusal.done\n",
                     "data: I cannot comply with that request.\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
                 )
                 .as_bytes(),
             ),
@@ -15679,7 +15681,7 @@ mod tests {
                     "event: response.refusal.done\n",
                     "data: {\"refusal\":\"Policy refusal\"}\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
                 )
                 .as_bytes(),
             ),
@@ -15689,7 +15691,7 @@ mod tests {
                     "event: response.refusal.delta\n",
                     "data: Sorry I cannot\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
                 )
                 .as_bytes(),
             ),
@@ -15699,7 +15701,7 @@ mod tests {
                     "event: response.content_part.done\n",
                     "data: {\"type\":\"response.content_part.done\",\"part\":{\"type\":\" REFUSAL \",\"refusal\":\"Cannot help\"}}\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
                 )
                 .as_bytes(),
             ),
@@ -15709,7 +15711,7 @@ mod tests {
                     "event: response.content_part.done\n",
                     "data: {\"type\":\"response.content_part.done\",\"part\":{\"type\":\"output_text\",\"text\":\"\",\"refusal\":\"Blocked\"}}\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
                 )
                 .as_bytes(),
             ),
@@ -15719,7 +15721,7 @@ mod tests {
                     "event: response.output_item.done\n",
                     "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"No\"}]}}\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
                 )
                 .as_bytes(),
             ),
@@ -15727,7 +15729,7 @@ mod tests {
                 "streaming response.completed with /response/output[*].content[*].type == refusal",
                 concat!(
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"reasoning\",\"summary\":[]},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"I cannot help with that.\"}]}]}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"reasoning\",\"summary\":[]},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"I cannot help with that.\"}]}]}}\n\n"
                 )
                 .as_bytes(),
             ),
@@ -15737,15 +15739,15 @@ mod tests {
         let non_streaming_refusals: &[(&str, &[u8])] = &[
             (
                 "non-streaming output content type == refusal",
-                br#"{"id":"resp_1","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"I'm sorry, I can't assist with that."}]}]}"#,
+                br#"{"id":"resp_1","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"I'm sorry, I can't assist with that."}]}]}"#,
             ),
             (
                 "non-streaming output content type == refusal with empty refusal string",
-                br#"{"id":"resp_1","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":""}]}]}"#,
+                br#"{"id":"resp_1","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":""}]}]}"#,
             ),
             (
                 "non-streaming output content non-empty refusal field",
-                br#"{"id":"resp_1","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"","refusal":"Refused by policy"}]}]}"#,
+                br#"{"id":"resp_1","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"","refusal":"Refused by policy"}]}]}"#,
             ),
         ];
 
@@ -15766,10 +15768,10 @@ mod tests {
 
         // 3. Normal non-streaming and streaming OpenAI Responses `output_text` turns (including
         //    empty/null refusal fields and empty refusal delta/done events) MUST PASS cleanly!
-        let normal_non_streaming = br#"{"id":"resp_ok","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Thinking about refusal handling."}]},{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"Here is the answer (not a refusal).","annotations":[],"refusal":null}]}]}"#;
+        let normal_non_streaming = br#"{"id":"resp_ok","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Thinking about refusal handling."}]},{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"Here is the answer (not a refusal).","annotations":[],"refusal":null}]}]}"#;
         let normal_streaming = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ok\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ok\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
             "event: response.output_item.added\n",
             "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n",
             "event: response.content_part.added\n",
@@ -15783,7 +15785,7 @@ mod tests {
             "event: response.output_item.done\n",
             "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello world\",\"refusal\":null}]}}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello world\",\"annotations\":[]}]}]}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello world\",\"annotations\":[]}]}]}}\n\n",
             "data: [DONE]\n\n"
         );
         let empty_refusal_events_with_ok_text = concat!(
@@ -15792,7 +15794,7 @@ mod tests {
             "event: response.refusal.done\n",
             "data: {\"type\":\"response.refusal.done\",\"refusal\":\"\"}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"All good\"}]}]}}\n\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"All good\"}]}]}}\n\n"
         );
 
         for (label, body) in [
@@ -15835,25 +15837,25 @@ mod tests {
                 "messages": [{"role": "user", "content": "hi"}]
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "request": {"extraBody": {"reasoning": {"effort": "none"}}},
                 "input": "hi"
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "extraBody": "opaque",
                 "input": "hi"
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "extraBody": [],
                 "input": "hi"
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "request": {"extraBody": true},
                 "input": "hi"
@@ -16067,9 +16069,9 @@ mod tests {
 
         // 3. `reasoningEffort` / `/request/reasoningEffort`:
         //    (a) NEVER proves effort standalone on OpenAI, Google OpenAI-compat, Responses, or Generic.
-        let standalone_camel_effort_openai = br#"{"model":"gpt-6.2-astra","reasoningEffort":"high","messages":[{"role":"user","content":"hi"}]}"#;
+        let standalone_camel_effort_openai = br#"{"model":"gpt-6.3-astra","reasoningEffort":"high","messages":[{"role":"user","content":"hi"}]}"#;
         let standalone_camel_effort_gemini = br#"{"model":"gemini-4-neon","reasoningEffort":"high","messages":[{"role":"user","content":"hi"}]}"#;
-        let standalone_camel_effort_nested = br#"{"model":"gpt-6.2-astra","request":{"reasoningEffort":"high"},"messages":[{"role":"user","content":"hi"}]}"#;
+        let standalone_camel_effort_nested = br#"{"model":"gpt-6.3-astra","request":{"reasoningEffort":"high"},"messages":[{"role":"user","content":"hi"}]}"#;
 
         for (host, target, body) in [
             (Some("api.openai.com"), Some("/v1/chat/completions"), standalone_camel_effort_openai.as_slice()),
@@ -16123,13 +16125,13 @@ mod tests {
                 "openai generic reasoningEffort=low",
                 None,
                 None,
-                br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","reasoningEffort":"low","messages":[{"role":"user","content":"hi"}]}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","reasoningEffort":"low","messages":[{"role":"user","content":"hi"}]}"#,
             ),
             (
                 "openai responses reasoningEffort=none",
                 Some("api.openai.com"),
                 Some("/v1/responses"),
-                br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"reasoningEffort":"none","input":"hi"}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"reasoningEffort":"none","input":"hi"}"#,
             ),
             (
                 "invalid string reasoningEffort",
@@ -16141,7 +16143,7 @@ mod tests {
                 "invalid non-string reasoningEffort",
                 Some("api.openai.com"),
                 Some("/v1/chat/completions"),
-                br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","reasoningEffort":0,"messages":[{"role":"user","content":"hi"}]}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","reasoningEffort":0,"messages":[{"role":"user","content":"hi"}]}"#,
             ),
         ];
 
@@ -16171,7 +16173,7 @@ mod tests {
     fn test_r4_m1_compact_sse_event_flush_and_data_before_event_and_r4_l1_non_string_delta() {
         let policy = PolicyPreset::FrontierHigh.to_policy();
         let codex_req = policy
-            .validate_request(br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#)
+            .validate_request(br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#)
             .unwrap();
 
         // [R4-M1] Compact SSE without blank lines between `event:` blocks MUST flush the
@@ -16183,7 +16185,7 @@ mod tests {
                     "event: response.refusal.done\n",
                     "data: {\"refusal\":\"I cannot help with that.\"}\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
                 )
                 .as_bytes(),
             ),
@@ -16193,7 +16195,7 @@ mod tests {
                     "event: response.refusal.delta\n",
                     "data: {\"delta\":\"Sorry, cannot comply\"}\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
                 )
                 .as_bytes(),
             ),
@@ -16203,7 +16205,7 @@ mod tests {
                     "event: response.refusal.done\n",
                     "data: Refused by safety filter\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
                 )
                 .as_bytes(),
             ),
@@ -16213,7 +16215,7 @@ mod tests {
                     "data: {\"refusal\":\"Refused in data-first block\"}\n",
                     "event: response.refusal.done\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
                 )
                 .as_bytes(),
             ),
@@ -16224,7 +16226,7 @@ mod tests {
                     "event: response.refusal.delta\n",
                     "data: {\"delta\":{\"text\":\"I cannot assist\"}}\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
                 )
                 .as_bytes(),
             ),
@@ -16232,7 +16234,7 @@ mod tests {
                 "ndjson response.refusal.delta with non-string delta object",
                 concat!(
                     "{\"type\":\"response.refusal.delta\",\"delta\":{\"reason\":\"policy\"}}\n",
-                    "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n"
+                    "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n"
                 )
                 .as_bytes(),
             ),
@@ -16240,7 +16242,7 @@ mod tests {
                 "ndjson response.refusal.delta with non-string delta array",
                 concat!(
                     "{\"type\":\"response.refusal.delta\",\"delta\":[\"No\"]}\n",
-                    "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n"
+                    "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n"
                 )
                 .as_bytes(),
             ),
@@ -16264,12 +16266,12 @@ mod tests {
         // [R4-M1] Valid WHATWG EventSource blocks where `data:` (including multi-line JSON!)
         // precedes the first `event:` inside one blank-line-delimited block MUST PASS cleanly.
         let valid_data_before_event_single = concat!(
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n",
             "event: response.completed\n\n"
         );
         let valid_data_before_event_multiline = concat!(
             "data: {\"type\":\"response.completed\",\n",
-            "data: \"response\":{\"id\":\"resp_ok\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n",
+            "data: \"response\":{\"id\":\"resp_ok\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n",
             "event: response.completed\n\n"
         );
         // [R4-L1] Null or whitespace `delta` on `response.refusal.delta` must NOT false-positive.
@@ -16279,7 +16281,7 @@ mod tests {
             "event: response.refusal.delta\n",
             "data: {\"delta\":null}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
         );
 
         for (label, body) in [
@@ -16796,7 +16798,7 @@ mod tests {
 
         let cases = [
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "input": [
                     {"role": "user", "content": "hi"},
@@ -16805,7 +16807,7 @@ mod tests {
                 ]
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "input": [
                     {"role": "user", "content": "hi"},
@@ -16813,7 +16815,7 @@ mod tests {
                 ]
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "request": {
                     "input": [
@@ -16918,9 +16920,9 @@ mod tests {
 
         // Disqualified from Codex WS warmup shape.
         for bad_warmup in [
-            serde_json::json!({"model": "gpt-6.2-astra", "generate": false, "input": [], "thread_id": "thr_1"}),
-            serde_json::json!({"model": "gpt-6.2-astra", "generate": false, "input": [], "continuationToken": "tok_1"}),
-            serde_json::json!({"model": "gpt-6.2-astra", "generate": false, "input": [], "request": {"previous_message_id": "msg_0"}}),
+            serde_json::json!({"model": "gpt-6.3-astra", "generate": false, "input": [], "thread_id": "thr_1"}),
+            serde_json::json!({"model": "gpt-6.3-astra", "generate": false, "input": [], "continuationToken": "tok_1"}),
+            serde_json::json!({"model": "gpt-6.3-astra", "generate": false, "input": [], "request": {"previous_message_id": "msg_0"}}),
         ] {
             assert!(
                 !is_codex_ws_warmup_request(&bad_warmup),
@@ -17001,11 +17003,11 @@ mod tests {
 
         // [A4-M4] OpenAI `truncation` other than `null` or `"disabled"` rejected in anti-forcing & PureInference.
         let bad_truncations = [
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "truncation": "auto", "input": "hi"}),
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "truncation": "AUTO", "input": "hi"}),
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "truncation": "", "input": "hi"}),
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "truncation": true, "input": "hi"}),
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "request": {"truncation": "auto"}, "input": "hi"}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "truncation": "auto", "input": "hi"}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "truncation": "AUTO", "input": "hi"}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "truncation": "", "input": "hi"}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "truncation": true, "input": "hi"}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "request": {"truncation": "auto"}, "input": "hi"}),
         ];
         for body in &bad_truncations {
             let bytes = serde_json::to_vec(body).unwrap();
@@ -17019,9 +17021,9 @@ mod tests {
             );
         }
         for ok_trunc in [
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "truncation": "disabled", "input": "hi"}),
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "truncation": "DISABLED", "input": "hi"}),
-            serde_json::json!({"model": "gpt-6.2-astra", "reasoning": {"effort": "high"}, "truncation": null, "input": "hi"}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "truncation": "disabled", "input": "hi"}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "truncation": "DISABLED", "input": "hi"}),
+            serde_json::json!({"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}, "truncation": null, "input": "hi"}),
         ] {
             let bytes = serde_json::to_vec(&ok_trunc).unwrap();
             assert!(policy.validate_request(&bytes).is_ok());
@@ -17134,7 +17136,7 @@ mod tests {
         }
 
         // 2. Active policies reject `/input_tokens`, `/count_tokens`, `:countTokens` endpoints.
-        let openai_req = br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hi"}"#;
+        let openai_req = br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":"hi"}"#;
         let anth_req = br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}"#;
         let google_req = br#"{"model":"gemini-4-neon","request":{"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}}"#;
 
@@ -17156,13 +17158,13 @@ mod tests {
         for utility_resp in [
             br#"{"input_tokens":42}"#.as_slice(),
             br#"{"object":"response.input_tokens","input_tokens":42}"#,
-            br#"{"object":"response.input_tokens","model":"gpt-6.2-astra","input_tokens":42}"#,
+            br#"{"object":"response.input_tokens","model":"gpt-6.3-astra","input_tokens":42}"#,
             br#"{"totalTokens":42}"#,
             br#"{"status":"ok"}"#,
             br#"{}"#,
         ] {
             for active_pol in [&policy, &effort_only] {
-                for hint in [None, Some("gpt-6.2-astra")] {
+                for hint in [None, Some("gpt-6.3-astra")] {
                     let err = active_pol
                         .validate_response_with_status(
                             &req_info,
@@ -17187,7 +17189,7 @@ mod tests {
             .validate_request(br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#)
             .unwrap();
         let codex_req = policy
-            .validate_request(br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#)
+            .validate_request(br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#)
             .unwrap();
         let gemini_req = policy
             .validate_request(br#"{"model":"gemini-4-neon","generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}"#)
@@ -17228,7 +17230,7 @@ mod tests {
                 &codex_req,
                 concat!(
                     "event: response.created\n",
-                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
                     "event: response.output_text.delta\n",
                     "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
                     "data: [DONE]\n\n"
@@ -17238,7 +17240,7 @@ mod tests {
             (
                 "OpenAI Chat Completions SSE truncated after choices.delta (no [DONE], no finish_reason)",
                 &codex_req,
-                b"data: {\"model\":\"gpt-6.2-astra\",\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n",
+                b"data: {\"model\":\"gpt-6.3-astra\",\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n",
             ),
             (
                 "Google CloudCode SSE truncated without finishReason=STOP",
@@ -17307,11 +17309,11 @@ mod tests {
                 &codex_req,
                 concat!(
                     "event: response.created\n",
-                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
                     "event: response.output_text.delta\n",
                     "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"done\"}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"done\"}}\n\n"
                 )
                 .as_bytes(),
             ),
@@ -17319,7 +17321,7 @@ mod tests {
                 "OpenAI Chat Completions SSE with [DONE]",
                 &codex_req,
                 concat!(
-                    "data: {\"model\":\"gpt-6.2-astra\",\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"model\":\"gpt-6.3-astra\",\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\n",
                     "data: [DONE]\n\n"
                 )
                 .as_bytes(),
@@ -17327,7 +17329,7 @@ mod tests {
             (
                 "OpenAI Chat Completions SSE with finish_reason=stop",
                 &codex_req,
-                b"data: {\"model\":\"gpt-6.2-astra\",\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+                b"data: {\"model\":\"gpt-6.3-astra\",\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
             ),
             (
                 "Antigravity CloudCode Gemini SSE with finishReason=STOP",
@@ -17431,7 +17433,7 @@ mod tests {
     fn test_r5_m1_m2_m5_m6_l4_remaining_medium_and_low_fixes() {
         let policy = PolicyPreset::FrontierHigh.to_policy();
         let codex_req = policy
-            .validate_request(br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#)
+            .validate_request(br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#)
             .unwrap();
         let claude_req = policy
             .validate_request(br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#)
@@ -17466,7 +17468,7 @@ mod tests {
             serde_json::json!({"model": "gpt-4o-search-preview", "messages": [{"role": "user", "content": "hi"}]}),
             serde_json::json!({"model": "gpt-4o-mini-search-preview-20250311", "messages": [{"role": "user", "content": "hi"}]}),
             serde_json::json!({"model": "gpt-5-search-api", "input": "hi"}),
-            serde_json::json!({"request": {"model": "gpt-6.2-astra-search-api"}, "input": "hi"}),
+            serde_json::json!({"request": {"model": "gpt-6.3-astra-search-api"}, "input": "hi"}),
             serde_json::json!({"model": "claude-opus-5-5", "messages": [{"role": "user", "content": [{"type": "tool_addition", "tools": [{"name": "bash"}]}, {"type": "text", "text": "hi"}]}]}),
             serde_json::json!({"model": "claude-opus-5-5", "request": {"messages": [{"role": "user", "content": [{"type": "TOOL_ADDITION"}]}]}}),
         ] {
@@ -17503,8 +17505,8 @@ mod tests {
             min_reasoning_effort: Some(ReasoningEffort::High),
             allow_output_forcing: false,
         };
-        assert!(unrestricted_pol.allows_canonical_model("gpt-6.2-astra"));
-        assert!(!deny_all_pol.allows_canonical_model("gpt-6.2-astra"));
+        assert!(unrestricted_pol.allows_canonical_model("gpt-6.3-astra"));
+        assert!(!deny_all_pol.allows_canonical_model("gpt-6.3-astra"));
         assert_ne!(
             canonical_policy_hash_sha384_hex(Some(&unrestricted_pol), true),
             canonical_policy_hash_sha384_hex(Some(&deny_all_pol), true),
@@ -17535,27 +17537,27 @@ mod tests {
             (
                 "garbage text between valid NDJSON records",
                 concat!(
-                    "{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+                    "{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n",
                     "CORRUPTED LINE\n",
-                    "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n"
+                    "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n"
                 )
                 .as_bytes(),
             ),
             (
                 "scalar integer between valid NDJSON records",
                 concat!(
-                    "{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+                    "{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n",
                     "123\n",
-                    "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n"
+                    "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n"
                 )
                 .as_bytes(),
             ),
             (
                 "JSON array between valid NDJSON records",
                 concat!(
-                    "{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+                    "{\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n",
                     "[1,2,3]\n",
-                    "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n"
+                    "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n"
                 )
                 .as_bytes(),
             ),
@@ -17563,14 +17565,14 @@ mod tests {
                 "garbage line preceding valid NDJSON record",
                 concat!(
                     "GARBAGE PREFIX\n",
-                    "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n"
+                    "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n"
                 )
                 .as_bytes(),
             ),
             (
                 "trailing non-object string after valid NDJSON record",
                 concat!(
-                    "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+                    "{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n",
                     "\"trailing-error\"\n"
                 )
                 .as_bytes(),
@@ -17639,7 +17641,7 @@ mod tests {
             .expect("A4-L4 valid lone-CR SSE with single leading BOM must pass");
 
         // Double leading UTF-8 BOM fails closed (only ONE optional leading BOM stripped).
-        let double_bom_json = "\u{feff}\u{feff}{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}";
+        let double_bom_json = "\u{feff}\u{feff}{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}";
         assert!(
             extract_response_model_and_effort(double_bom_json.as_bytes()).has_error_or_incomplete,
             "A4-L4 double leading BOM must fail closed"
@@ -17817,7 +17819,7 @@ mod tests {
         assert!(embed_model_only.validate_request(embed_req).is_ok());
 
         let openai_high =
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hello"}"#;
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":"hello"}"#;
         for bad_openai_target in [
             "/v1/embeddings",
             "/v1/responses/compact",
@@ -17886,22 +17888,22 @@ mod tests {
             (
                 &frontier,
                 &codex_req_info,
-                br#"{"id":"cmp_1","object":"response.compaction","model":"gpt-6.2-astra","output":[{"type":"compaction","encrypted_content":"gAAA"}]}"#,
+                br#"{"id":"cmp_1","object":"response.compaction","model":"gpt-6.3-astra","output":[{"type":"compaction","encrypted_content":"gAAA"}]}"#,
             ),
             (
                 &frontier,
                 &codex_req_info,
-                br#"{"object":"response.input_tokens","model":"gpt-6.2-astra","input_tokens":12}"#,
+                br#"{"object":"response.input_tokens","model":"gpt-6.3-astra","input_tokens":12}"#,
             ),
             (
                 &frontier,
                 &codex_req_info,
-                br#"{"id":"modr-1","model":"gpt-6.2-astra","results":[{"flagged":false}]}"#,
+                br#"{"id":"modr-1","model":"gpt-6.3-astra","results":[{"flagged":false}]}"#,
             ),
             (
                 &frontier,
                 &codex_req_info,
-                br#"{"model":"gpt-6.2-astra"}"#,
+                br#"{"model":"gpt-6.3-astra"}"#,
             ),
         ] {
             let e = pol
@@ -17918,7 +17920,7 @@ mod tests {
         assert!(is_disallowed_trailing_input_type("compaction_trigger"));
         let relaxed = frontier.clone().with_allow_output_forcing(true);
         let compaction_trigger_req = serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": {"effort": "high"},
             "input": [
                 {"role": "user", "content": "hi"},
@@ -17960,8 +17962,8 @@ mod tests {
         }
 
         for compaction_only_resp in [
-            br#"{"id":"resp_c1","object":"response","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"compaction","encrypted_content":"gAAA"}]}"#.as_slice(),
-            br#"{"type":"response.completed","response":{"id":"resp_c2","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"reasoning","summary":[]},{"type":"compaction","encrypted_content":"gAAA"}]}}"#,
+            br#"{"id":"resp_c1","object":"response","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"compaction","encrypted_content":"gAAA"}]}"#.as_slice(),
+            br#"{"type":"response.completed","response":{"id":"resp_c2","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"reasoning","summary":[]},{"type":"compaction","encrypted_content":"gAAA"}]}}"#,
         ] {
             let info = extract_response_model_and_effort(compaction_only_resp);
             assert!(
@@ -17981,7 +17983,7 @@ mod tests {
         }
 
         // Ordinary response containing a compaction item PLUS an actual assistant message PASSES!
-        let compaction_plus_answer = br#"{"id":"resp_ok","object":"response","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"compaction","encrypted_content":"gAAA"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Final answer"}]}]}"#;
+        let compaction_plus_answer = br#"{"id":"resp_ok","object":"response","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"compaction","encrypted_content":"gAAA"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Final answer"}]}]}"#;
         assert!(!extract_response_model_and_effort(compaction_plus_answer).has_error_or_incomplete);
         frontier
             .validate_response_with_status(
@@ -18054,7 +18056,7 @@ mod tests {
                 Some("api.openai.com"),
                 Some("/v1/responses"),
                 serde_json::json!({
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "reasoning": {"effort": "high"},
                     "previous_response_id": "resp_hidden",
                     "input": [{"role": "user", "content": "hi"}]
@@ -18065,7 +18067,7 @@ mod tests {
                 Some("api.openai.com"),
                 Some("/v1/responses"),
                 serde_json::json!({
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "reasoning": {"effort": "high"},
                     "request": {"previous_response_id": "resp_hidden"},
                     "input": [{"role": "user", "content": "hi"}]
@@ -18096,7 +18098,7 @@ mod tests {
         // `thread_id`, `container`, or `/request/previous_response_id`!
         let warmup_prev = serde_json::json!({
             "type": "response.create",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": {"effort": "high"},
             "previous_response_id": "resp_warmup_1",
             "input": [{"role": "user", "content": "hi"}]
@@ -18219,7 +18221,7 @@ mod tests {
     fn test_r6_h6_m7_m8_m9_m10_m14_m15_m16_response_scanner_hardening() {
         let policy = PolicyPreset::FrontierHigh.to_policy();
         let codex_req = policy
-            .validate_request(br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#)
+            .validate_request(br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#)
             .unwrap();
         let claude_req = policy
             .validate_request(br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#)
@@ -18248,13 +18250,13 @@ mod tests {
             (
                 "whole-doc JSON lone OpenAI response.created (no status)",
                 &codex_req,
-                br#"{"type":"response.created","response":{"id":"resp_1","model":"gpt-6.2-astra","reasoning":{"effort":"high"}}}"#,
+                br#"{"type":"response.created","response":{"id":"resp_1","model":"gpt-6.3-astra","reasoning":{"effort":"high"}}}"#,
             ),
             (
                 "NDJSON unfinished OpenAI Responses stream",
                 &codex_req,
                 concat!(
-                    "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+                    "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n",
                     "{\"type\":\"response.output_text.delta\",\"delta\":\"half\"}\n"
                 )
                 .as_bytes(),
@@ -18262,14 +18264,14 @@ mod tests {
             (
                 "whole-doc JSON lone chat.completion.chunk without finish_reason",
                 &codex_req,
-                br#"{"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-6.2-astra","choices":[{"delta":{"content":"half"},"finish_reason":null}]}"#,
+                br#"{"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-6.3-astra","choices":[{"delta":{"content":"half"},"finish_reason":null}]}"#,
             ),
             (
                 "NDJSON unfinished chat.completion.chunk stream",
                 &codex_req,
                 concat!(
-                    "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n",
-                    "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":null}]}\n"
+                    "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n",
+                    "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":null}]}\n"
                 )
                 .as_bytes(),
             ),
@@ -18307,12 +18309,12 @@ mod tests {
             (
                 "OpenAI Chat non-streaming chat.completion",
                 &codex_req,
-                br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
             ),
             (
                 "OpenAI Responses non-streaming response",
                 &codex_req,
-                br#"{"id":"resp_1","object":"response","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}"#,
+                br#"{"id":"resp_1","object":"response","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}"#,
             ),
             (
                 "Gemini non-streaming with STOP",
@@ -18378,9 +18380,9 @@ mod tests {
                 "OpenAI second response.created after response.completed without second completed",
                 &codex_req,
                 concat!(
-                    "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n",
-                    "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n",
-                    "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\",\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n"
+                    "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+                    "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+                    "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\",\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n"
                 )
                 .as_bytes(),
             ),
@@ -18388,8 +18390,8 @@ mod tests {
                 "OpenAI completion for resp_B cannot clear pending in_progress for resp_A",
                 &codex_req,
                 concat!(
-                    "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_A\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n",
-                    "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_B\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n"
+                    "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_A\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+                    "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_B\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n"
                 )
                 .as_bytes(),
             ),
@@ -18397,8 +18399,8 @@ mod tests {
                 "OpenAI Chat second chatcmpl-2 after chatcmpl-1 stop without completion",
                 &codex_req,
                 concat!(
-                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\n",
-                    "data: {\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"delta\":{\"content\":\"b\"},\"finish_reason\":null}]}\n\n"
+                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"delta\":{\"content\":\"b\"},\"finish_reason\":null}]}\n\n"
                 )
                 .as_bytes(),
             ),
@@ -18418,9 +18420,9 @@ mod tests {
 
         // Documented OpenAI Chat post-terminal usage chunk (`choices: []`, same id) MUST PASS!
         let chat_post_terminal_usage = concat!(
-            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
-            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n",
             "data: [DONE]\n\n"
         );
         assert!(!extract_response_model_and_effort(chat_post_terminal_usage.as_bytes()).has_error_or_incomplete);
@@ -18459,10 +18461,10 @@ mod tests {
         // 5. [R6-P-M10] Primary serving-model pointers reject non-string values and record blank
         //    values in `malformed_raw_model`, propagated to `extract_response_model_and_effort`.
         let bad_model_cases: &[(&ExtractedRequestPolicyInfo, Option<&str>, &[u8])] = &[
-            (&codex_req, Some("gpt-6.2-astra"), br#"{"model":123,"output_text":"hi"}"#),
-            (&codex_req, Some("gpt-6.2-astra"), br#"{"model":"","output_text":"hi"}"#),
-            (&codex_req, Some("gpt-6.2-astra"), br#"{"model":"   ","output_text":"hi"}"#),
-            (&codex_req, Some("gpt-6.2-astra"), br#"{"model":"models/","output_text":"hi"}"#),
+            (&codex_req, Some("gpt-6.3-astra"), br#"{"model":123,"output_text":"hi"}"#),
+            (&codex_req, Some("gpt-6.3-astra"), br#"{"model":"","output_text":"hi"}"#),
+            (&codex_req, Some("gpt-6.3-astra"), br#"{"model":"   ","output_text":"hi"}"#),
+            (&codex_req, Some("gpt-6.3-astra"), br#"{"model":"models/","output_text":"hi"}"#),
             (
                 &claude_req,
                 Some("claude-opus-5-5"),
@@ -18503,14 +18505,14 @@ mod tests {
         assert!(extract_response_model_and_effort(unknown_anth_with_stop.as_bytes()).has_error_or_incomplete);
 
         let unknown_chat_finish = concat!(
-            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"unknown_halt\"}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"unknown_halt\"}]}\n\n",
             "data: [DONE]\n\n"
         );
         assert!(extract_response_model_and_effort(unknown_chat_finish.as_bytes()).has_error_or_incomplete);
 
         for clean_chat_finish in ["stop", "tool_calls", "function_call"] {
             let body = format!(
-                "data: {{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{clean_chat_finish}\"}}]}}\n\n"
+                "data: {{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{clean_chat_finish}\"}}]}}\n\n"
             );
             assert!(
                 !extract_response_model_and_effort(body.as_bytes()).has_error_or_incomplete,
@@ -18520,7 +18522,7 @@ mod tests {
 
         // 7. [R6-P-M15] Strict UTF-8 & RFC 8259 ASCII whitespace for JSON/NDJSON; EventSource lossy
         //    UTF-8 reserved strictly for SSE!
-        let invalid_utf8_json = b"{\"model\":\"gpt-6.2-astra\",\"output_text\":\"hi\xff\"}";
+        let invalid_utf8_json = b"{\"model\":\"gpt-6.3-astra\",\"output_text\":\"hi\xff\"}";
         assert!(extract_response_model_and_effort(invalid_utf8_json).has_error_or_incomplete);
         assert!(
             policy
@@ -18528,13 +18530,13 @@ mod tests {
                 .is_err()
         );
 
-        let invalid_utf8_ndjson = b"{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"output_text\":\"bad\xff\",\"reasoning\":{\"effort\":\"high\"}}}\n";
+        let invalid_utf8_ndjson = b"{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"output_text\":\"bad\xff\",\"reasoning\":{\"effort\":\"high\"}}}\n";
         assert!(extract_response_model_and_effort(invalid_utf8_ndjson).has_error_or_incomplete);
 
-        let unicode_ws_json = "\u{00a0}{\"model\":\"gpt-6.2-astra\",\"output_text\":\"hi\"}\u{00a0}";
+        let unicode_ws_json = "\u{00a0}{\"model\":\"gpt-6.3-astra\",\"output_text\":\"hi\"}\u{00a0}";
         assert!(extract_response_model_and_effort(unicode_ws_json.as_bytes()).has_error_or_incomplete);
 
-        let unicode_ws_ndjson = "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n\u{2003}{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n";
+        let unicode_ws_ndjson = "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n\u{2003}{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n";
         assert!(extract_response_model_and_effort(unicode_ws_ndjson.as_bytes()).has_error_or_incomplete);
 
         // Lossy UTF-8 inside an EventSource SSE comment still parses cleanly.
@@ -18546,7 +18548,7 @@ mod tests {
         // 8. [R6-P-M16 / R8-Pol-H2] Single-parse SSE dispatch rejects unseparated multi-JSON `data:`
         //    blocks cleanly AND still enforces `MAX_JSON_NODES` on a single dispatched SSE payload!
         let compact_malformed_second = concat!(
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n",
             "data: {\"corrupt\":\n\n"
         );
         assert!(extract_response_model_and_effort(compact_malformed_second.as_bytes()).has_error_or_incomplete);
@@ -18716,55 +18718,55 @@ mod tests {
 
         let reused_tool_containers = [
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "tools": [{"type": "code_interpreter", "container": "cntr_existing_1"}],
                 "input": [{"role": "user", "content": "hi"}]
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "tools": [{"type": "code_interpreter", "container": {"id": "cntr_existing_2"}}],
                 "input": [{"role": "user", "content": "hi"}]
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "tools": [{"type": "code_interpreter", "container": {"type": "auto", "container_id": "cntr_existing_3"}}],
                 "input": [{"role": "user", "content": "hi"}]
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "tools": [{"type": "code_interpreter", "container": {"containerId": "cntr_existing_4"}}],
                 "input": [{"role": "user", "content": "hi"}]
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "tools": [{"type": "code_interpreter", "container_id": "cntr_direct_5"}],
                 "input": [{"role": "user", "content": "hi"}]
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "tools": [{"type": "code_interpreter", "container": 42}],
                 "input": [{"role": "user", "content": "hi"}]
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "tools": [{"type": "shell", "environment": {"type": "container_reference", "container_id": "cntr_shell_6"}}],
                 "input": [{"role": "user", "content": "hi"}]
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "request": {"tools": [{"type": "code_interpreter", "container": "cntr_nested_7"}]},
                 "input": [{"role": "user", "content": "hi"}]
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "input": [
                     {"type": "additional_tools", "role": "developer", "tools": [{"type": "code_interpreter", "container": "cntr_inline_8"}]},
@@ -18825,19 +18827,19 @@ mod tests {
         // Fresh auto container creation without existing ID is permitted on Turn 1.
         for fresh_tool in [
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "tools": [{"type": "code_interpreter", "container": {"type": "auto", "memory_limit": "4g"}}],
                 "input": [{"role": "user", "content": "hi"}]
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "tools": [{"type": "code_interpreter", "container": {"type": "auto", "id": null}}],
                 "input": [{"role": "user", "content": "hi"}]
             }),
             serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "tools": [{"type": "shell", "environment": {"type": "container_auto"}}],
                 "input": [{"role": "user", "content": "hi"}]
@@ -18866,7 +18868,7 @@ mod tests {
             allow_output_forcing: false,
         };
         let codex_req = frontier
-            .validate_request(br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#)
+            .validate_request(br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#)
             .unwrap();
         let claude_req = frontier
             .validate_request(br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#)
@@ -18883,10 +18885,10 @@ mod tests {
             ("nested empty Gemini candidates", &gemini_req, br#"{"response":{"modelVersion":"gemini-4-neon","candidates":[]}}"#),
             ("empty delta object", &claude_req, br#"{"model":"claude-opus-5-5","delta":{}}"#),
             ("empty message object", &claude_req, br#"{"model":"claude-opus-5-5","message":{}}"#),
-            ("empty choices array", &codex_req, br#"{"model":"gpt-6.2-astra","choices":[]}"#),
-            ("empty output array without response.completed", &codex_req, br#"{"model":"gpt-6.2-astra","output":[]}"#),
+            ("empty choices array", &codex_req, br#"{"model":"gpt-6.3-astra","choices":[]}"#),
+            ("empty output array without response.completed", &codex_req, br#"{"model":"gpt-6.3-astra","output":[]}"#),
             ("response.completed with empty response object", &codex_req, br#"{"type":"response.completed","response":{}}"#),
-            ("metadata-only JSON object", &codex_req, br#"{"model":"gpt-6.2-astra","status":"ok"}"#),
+            ("metadata-only JSON object", &codex_req, br#"{"model":"gpt-6.3-astra","status":"ok"}"#),
             ("empty JSON object", &codex_req, br#"{}"#),
         ];
         for (label, rinfo, body) in non_envelopes {
@@ -18917,7 +18919,7 @@ mod tests {
         // [R8-Pol-H3] Codex WS Turn-1 warmup `response.completed` with empty `output: []` is
         // REJECTED on normal turns (`allow_empty_warmup_output == false`) and PASSES ONLY when
         // `allow_empty_warmup_output == true`!
-        let codex_ws_warmup_resp = br#"{"type":"response.completed","response":{"id":"resp_warmup","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[]}}"#;
+        let codex_ws_warmup_resp = br#"{"type":"response.completed","response":{"id":"resp_warmup","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[]}}"#;
         assert!(
             extract_response_model_and_effort(codex_ws_warmup_resp).has_error_or_incomplete,
             "R8-Pol-H3: empty-output response.completed must fail closed on non-warmup turns"
@@ -18956,7 +18958,7 @@ mod tests {
             "response.custom_tool_call_input.delta",
         ] {
             let truncated = format!(
-                "event: {tool_ev}\ndata: {{\"type\":\"{tool_ev}\",\"item_id\":\"it_1\",\"model\":\"gpt-6.2-astra\"}}\n\n"
+                "event: {tool_ev}\ndata: {{\"type\":\"{tool_ev}\",\"item_id\":\"it_1\",\"model\":\"gpt-6.3-astra\"}}\n\n"
             );
             assert!(
                 extract_response_model_and_effort(truncated.as_bytes()).has_error_or_incomplete,
@@ -18975,9 +18977,9 @@ mod tests {
             );
 
             let completed = format!(
-                "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{{\"effort\":\"high\"}}}}}}\n\n\
+                "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{{\"effort\":\"high\"}}}}}}\n\n\
                  event: {tool_ev}\ndata: {{\"type\":\"{tool_ev}\",\"item_id\":\"it_1\"}}\n\n\
-                 event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{{\"effort\":\"high\"}},\"output_text\":\"ok\"}}}}\n\n"
+                 event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{{\"effort\":\"high\"}},\"output_text\":\"ok\"}}}}\n\n"
             );
             assert!(!extract_response_model_and_effort(completed.as_bytes()).has_error_or_incomplete);
             frontier
@@ -18997,8 +18999,8 @@ mod tests {
                 "two OpenAI Responses where resp_B omits model",
                 &codex_req,
                 concat!(
-                    "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_A\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n",
-                    "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_A\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+                    "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_A\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+                    "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_A\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n",
                     "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_B\",\"status\":\"in_progress\"}}\n",
                     "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_B\",\"status\":\"completed\"}}\n"
                 )
@@ -19008,7 +19010,7 @@ mod tests {
                 "two standalone OpenAI response.completed events",
                 &codex_req,
                 concat!(
-                    "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_A\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+                    "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_A\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n",
                     "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_B\",\"status\":\"completed\"}}\n"
                 )
                 .as_bytes(),
@@ -19028,7 +19030,7 @@ mod tests {
                 "two OpenAI Chat Completions with different IDs where second omits model",
                 &codex_req,
                 concat!(
-                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\n",
                     "data: {\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"},\"finish_reason\":\"stop\"}]}\n\n"
                 )
                 .as_bytes(),
@@ -19068,7 +19070,7 @@ mod tests {
 
         // Post-terminal Chat usage chunk with NO id and empty `choices: []` still PASSES!
         let chat_no_id_usage = concat!(
-            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
             "data: {\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"total_tokens\":9}}\n\n",
             "data: [DONE]\n\n"
         );
@@ -19087,7 +19089,7 @@ mod tests {
     fn test_r7_m2_m3_m4_m5_m9_stop_finish_per_index_queued_sse_and_caps() {
         let frontier = PolicyPreset::FrontierHigh.to_policy();
         let codex_req = frontier
-            .validate_request(br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#)
+            .validate_request(br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#)
             .unwrap();
         let claude_req = frontier
             .validate_request(br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#)
@@ -19116,17 +19118,17 @@ mod tests {
             (
                 "OpenAI chat.completion unknown finish_reason",
                 &codex_req,
-                br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"mystery"}]}"#,
+                br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"mystery"}]}"#,
             ),
             (
                 "OpenAI chat.completion boolean finish_reason",
                 &codex_req,
-                br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":true}]}"#,
+                br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":true}]}"#,
             ),
             (
                 "OpenAI chat.completion null finish_reason",
                 &codex_req,
-                br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":null}]}"#,
+                br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":null}]}"#,
             ),
         ] {
             assert!(
@@ -19162,7 +19164,7 @@ mod tests {
                 "OpenAI Chat streaming 2 choices where only index 0 finished stop (even with [DONE])",
                 &codex_req,
                 concat!(
-                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"},{\"index\":1,\"delta\":{\"content\":\"b\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"},{\"index\":1,\"delta\":{\"content\":\"b\"},\"finish_reason\":null}]}\n\n",
                     "data: [DONE]\n\n"
                 )
                 .as_bytes(),
@@ -19170,7 +19172,7 @@ mod tests {
             (
                 "OpenAI Chat non-integer choice index",
                 &codex_req,
-                br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":"0","message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":"0","message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
             ),
         ] {
             assert!(
@@ -19208,9 +19210,9 @@ mod tests {
             .expect("Gemini with candidateCount=2 and all observed candidates STOP must pass");
 
         let chat_both_stop = concat!(
-            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":null},{\"index\":1,\"delta\":{\"content\":\"b\"},\"finish_reason\":null}]}\n\n",
-            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":null},{\"index\":1,\"delta\":{\"content\":\"b\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":1,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
             "data: [DONE]\n\n"
         );
         frontier
@@ -19220,10 +19222,10 @@ mod tests {
         // 3. [R7-P-M4] Same-ID `response.queued` is an in-progress state transition (PASSES when
         //    subsequently completed; different-ID `response.queued` FAILS!).
         let same_id_queued = concat!(
-            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_q1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
-            "event: response.queued\ndata: {\"type\":\"response.queued\",\"response\":{\"id\":\"resp_q1\",\"model\":\"gpt-6.2-astra\",\"status\":\"queued\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
-            "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_q1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
-            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_q1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_q1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "event: response.queued\ndata: {\"type\":\"response.queued\",\"response\":{\"id\":\"resp_q1\",\"model\":\"gpt-6.3-astra\",\"status\":\"queued\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_q1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_q1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
         );
         assert!(!extract_response_model_and_effort(same_id_queued.as_bytes()).has_error_or_incomplete);
         frontier
@@ -19231,9 +19233,9 @@ mod tests {
             .expect("R7-P-M4: same-ID response.queued followed by response.completed must pass");
 
         let diff_id_queued = concat!(
-            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_q1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
-            "event: response.queued\ndata: {\"type\":\"response.queued\",\"response\":{\"id\":\"resp_q2\",\"model\":\"gpt-6.2-astra\",\"status\":\"queued\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
-            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_q1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_q1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "event: response.queued\ndata: {\"type\":\"response.queued\",\"response\":{\"id\":\"resp_q2\",\"model\":\"gpt-6.3-astra\",\"status\":\"queued\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_q1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n\n"
         );
         assert!(extract_response_model_and_effort(diff_id_queued.as_bytes()).has_error_or_incomplete);
 
@@ -19252,8 +19254,8 @@ mod tests {
                 "whitespace-only separator line instead of actual empty line",
                 &codex_req,
                 concat!(
-                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
-                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n   \n"
+                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n   \n"
                 )
                 .as_bytes(),
             ),
@@ -19261,8 +19263,8 @@ mod tests {
                 "undispatched terminal event at EOF without trailing blank line",
                 &codex_req,
                 concat!(
-                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
-                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n"
+                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n"
                 )
                 .as_bytes(),
             ),
@@ -19275,8 +19277,8 @@ mod tests {
                 "unseparated event: header after response.completed without blank line",
                 &codex_req,
                 concat!(
-                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
-                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"}}}\n",
                     "event: ping\ndata: {}\n\n"
                 )
                 .as_bytes(),
@@ -19432,7 +19434,7 @@ mod tests {
         // 3. [R7-P-M11] Policy diagnostics NEVER echo raw query values or fragments!
         let secret = "SUPER_SECRET_API_KEY_987654";
         let gemini_body = br#"{"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
-        let openai_body = br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hi"}"#;
+        let openai_body = br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":"hi"}"#;
         for (host, target, body) in [
             (
                 Some("generativelanguage.googleapis.com"),
@@ -19552,7 +19554,7 @@ mod tests {
     fn test_r8_h2_h3_h4_h5_explicit_framing_single_parse_self_validation_and_strict_anthropic() {
         let frontier = PolicyPreset::FrontierHigh.to_policy();
         let codex_req = frontier
-            .validate_request(br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#)
+            .validate_request(br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#)
             .unwrap();
         let claude_req = frontier
             .validate_request(br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#)
@@ -19562,17 +19564,17 @@ mod tests {
             .unwrap();
 
         // 1. [R8-Pol-H2] Explicit transport framing MUST be honored strictly (no cross-framing sniffing).
-        let valid_json_obj = br#"{"id":"resp_1","object":"response","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}"#;
+        let valid_json_obj = br#"{"id":"resp_1","object":"response","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}"#;
         let valid_sse = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n"
         )
         .as_bytes();
         let valid_ndjson = concat!(
-            "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n",
-            "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n"
+            "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+            "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n"
         )
         .as_bytes();
         let valid_json_array = br#"[{"response":{"modelVersion":"gemini-4-neon","candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}]"#;
@@ -19630,7 +19632,7 @@ mod tests {
             (
                 "pretty-printed multi-line JSON under Ndjson framing",
                 &codex_req,
-                b"{\n  \"id\": \"resp_1\",\n  \"model\": \"gpt-6.2-astra\",\n  \"output_text\": \"ok\"\n}\n".as_slice(),
+                b"{\n  \"id\": \"resp_1\",\n  \"model\": \"gpt-6.3-astra\",\n  \"output_text\": \"ok\"\n}\n".as_slice(),
                 ResponseBodyFraming::Ndjson,
             ),
         ] {
@@ -19652,8 +19654,8 @@ mod tests {
         // Single-parse SSE dispatch: two valid JSON objects stacked across consecutive `data:`
         // lines without an intervening empty line MUST NOT be split and independently credited!
         let stacked_sse_two_objs = concat!(
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
         );
         assert!(extract_response_model_and_effort(stacked_sse_two_objs.as_bytes()).has_error_or_incomplete);
         assert!(
@@ -19676,7 +19678,7 @@ mod tests {
                 "response.created followed by response.completed lacking response object (matching response_id)",
                 concat!(
                     "event: response.created\n",
-                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
                     "event: response.completed\n",
                     "data: {\"type\":\"response.completed\",\"response_id\":\"resp_1\"}\n\n"
                 )
@@ -19685,7 +19687,7 @@ mod tests {
             (
                 "response.created followed by response.done with null response",
                 concat!(
-                    "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+                    "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n",
                     "{\"type\":\"response.done\",\"response_id\":\"resp_1\",\"response\":null}\n"
                 )
                 .as_bytes(),
@@ -19693,7 +19695,7 @@ mod tests {
             (
                 "response.created followed by response.completed with empty response object",
                 concat!(
-                    "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+                    "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n",
                     "{\"type\":\"response.completed\",\"response_id\":\"resp_1\",\"response\":{}}\n"
                 )
                 .as_bytes(),
@@ -19701,18 +19703,18 @@ mod tests {
             (
                 "non-warmup response.completed with empty output: []",
                 concat!(
-                    "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n",
-                    "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[]}}\n"
+                    "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+                    "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[]}}\n"
                 )
                 .as_bytes(),
             ),
             (
                 "non-warmup response.completed omitting both output and output_text",
-                br#"{"type":"response.completed","response":{"id":"resp_1","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"}}}"#,
+                br#"{"type":"response.completed","response":{"id":"resp_1","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"}}}"#,
             ),
             (
                 "non-warmup response.completed with output: [] and empty output_text: \"\"",
-                br#"{"type":"response.completed","response":{"id":"resp_1","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[],"output_text":""}}"#,
+                br#"{"type":"response.completed","response":{"id":"resp_1","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[],"output_text":""}}"#,
             ),
         ];
         for (label, body) in invalid_completions {
@@ -19756,7 +19758,7 @@ mod tests {
         }
 
         // Valid attested Codex WS warmup with `output: []` PASSES when allow_empty_warmup_output=true.
-        let valid_warmup = br#"{"type":"response.completed","response":{"id":"resp_w","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[]}}"#;
+        let valid_warmup = br#"{"type":"response.completed","response":{"id":"resp_w","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[]}}"#;
         frontier
             .validate_response_with_status_and_framing(
                 &codex_req,
@@ -19773,22 +19775,22 @@ mod tests {
             (
                 "nested Chat completion under /response with finish_reason=length",
                 &codex_req,
-                br#"{"response":{"model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"truncated"},"finish_reason":"length"}]}}"#.as_slice(),
+                br#"{"response":{"model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"truncated"},"finish_reason":"length"}]}}"#.as_slice(),
             ),
             (
                 "nested Chat completion under /message with finish_reason=length",
                 &codex_req,
-                br#"{"message":{"model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"truncated"},"finish_reason":"length"}]}}"#,
+                br#"{"message":{"model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"truncated"},"finish_reason":"length"}]}}"#,
             ),
             (
                 "nested Chat completion under /response even with finish_reason=stop",
                 &codex_req,
-                br#"{"response":{"model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}}"#,
+                br#"{"response":{"model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}}"#,
             ),
             (
                 "nested Chat choices mixed with output_text under /response",
                 &codex_req,
-                br#"{"response":{"model":"gpt-6.2-astra","output_text":"ok","choices":[{"index":0,"finish_reason":"length"}]}}"#,
+                br#"{"response":{"model":"gpt-6.3-astra","output_text":"ok","choices":[{"index":0,"finish_reason":"length"}]}}"#,
             ),
             (
                 "depth-2 nested Gemini under /response/response with MAX_TOKENS",
@@ -19943,7 +19945,7 @@ mod tests {
         let frontier = PolicyPreset::FrontierHigh.to_policy();
         let relaxed_frontier = frontier.clone().with_allow_output_forcing(true);
         let codex_req = frontier
-            .validate_request(br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#)
+            .validate_request(br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#)
             .unwrap();
         let claude_req = frontier
             .validate_request(br#"{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#)
@@ -19953,15 +19955,15 @@ mod tests {
         for (label, body) in [
             (
                 "inferred single-choice missing finish_reason",
-                br#"{"model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"hi"}}]}"#.as_slice(),
+                br#"{"model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"hi"}}]}"#.as_slice(),
             ),
             (
                 "inferred single-choice null finish_reason",
-                br#"{"model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":null}]}"#,
+                br#"{"model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":null}]}"#,
             ),
             (
                 "inferred single-choice blank finish_reason",
-                br#"{"model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"   "}]}"#,
+                br#"{"model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"   "}]}"#,
             ),
         ] {
             assert!(
@@ -19975,7 +19977,7 @@ mod tests {
                 "R8-Pol-M1 validate must reject {label}"
             );
         }
-        let inferred_ok = br#"{"model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#;
+        let inferred_ok = br#"{"model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#;
         frontier
             .validate_response_with_status(&codex_req, Some("HTTP/1.1 200 OK"), inferred_ok, None)
             .expect("R8-Pol-M1 inferred single-choice with clean finish_reason must pass");
@@ -19983,7 +19985,7 @@ mod tests {
         // 2. [R8-Pol-M2] Expected choice count + 128-choice `[u64; 2]` bitmask.
         assert_eq!(codex_req.expected_choice_count, None);
         let req_n2 = relaxed_frontier
-            .validate_request(br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","n":2,"messages":[{"role":"user","content":"hi"}]}"#)
+            .validate_request(br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","n":2,"messages":[{"role":"user","content":"hi"}]}"#)
             .unwrap();
         assert_eq!(req_n2.expected_choice_count, Some(2));
         let req_cc2 = relaxed_frontier
@@ -19992,12 +19994,12 @@ mod tests {
         assert_eq!(req_cc2.expected_choice_count, Some(2));
         // [R10-Pol-M3] Off-scope `/request/n` MUST NOT override OpenAI choice count extraction.
         let req_off_scope_nested_n = relaxed_frontier
-            .validate_request(br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"request":{"n":3}}"#)
+            .validate_request(br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"request":{"n":3}}"#)
             .unwrap();
         assert_eq!(req_off_scope_nested_n.expected_choice_count, None);
 
         // Permitted multi-choice `n: 2` with only choice 0 finished MUST FAIL (both streaming and non-streaming)!
-        let only_choice0_non_stream = br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"c0"},"finish_reason":"stop"}]}"#;
+        let only_choice0_non_stream = br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"c0"},"finish_reason":"stop"}]}"#;
         assert!(
             relaxed_frontier
                 .validate_response_with_status(&req_n2, Some("HTTP/1.1 200 OK"), only_choice0_non_stream, None)
@@ -20005,7 +20007,7 @@ mod tests {
             "R8-Pol-M2 must reject n=2 non-streaming response missing choice 1"
         );
         let only_choice0_stream = concat!(
-            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"c0\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"c0\"},\"finish_reason\":\"stop\"}]}\n\n",
             "data: [DONE]\n\n"
         );
         assert!(
@@ -20014,14 +20016,14 @@ mod tests {
                 .is_err(),
             "R8-Pol-M2 must reject n=2 streaming response missing choice 1"
         );
-        let out_of_expected_choice2 = br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"c0"},"finish_reason":"stop"},{"index":2,"message":{"role":"assistant","content":"c2"},"finish_reason":"stop"}]}"#;
+        let out_of_expected_choice2 = br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"c0"},"finish_reason":"stop"},{"index":2,"message":{"role":"assistant","content":"c2"},"finish_reason":"stop"}]}"#;
         assert!(
             relaxed_frontier
                 .validate_response_with_status(&req_n2, Some("HTTP/1.1 200 OK"), out_of_expected_choice2, None)
                 .is_err(),
             "R8-Pol-M2 must reject choice index 2 when expected n=2"
         );
-        let both_choices_n2 = br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"c0"},"finish_reason":"stop"},{"index":1,"message":{"role":"assistant","content":"c1"},"finish_reason":"stop"}]}"#;
+        let both_choices_n2 = br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"c0"},"finish_reason":"stop"},{"index":1,"message":{"role":"assistant","content":"c1"},"finish_reason":"stop"}]}"#;
         relaxed_frontier
             .validate_response_with_status(&req_n2, Some("HTTP/1.1 200 OK"), both_choices_n2, None)
             .expect("R8-Pol-M2 must accept n=2 when choices 0 and 1 both finish cleanly");
@@ -20042,7 +20044,7 @@ mod tests {
         // 128-choice bitmask: `n: 65` (including index 64!) and `n: 128` (including index 127!) PASS,
         // while missing index 64 fails and index 128 is rejected!
         let req_n65 = relaxed_frontier
-            .validate_request(br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","n":65}"#)
+            .validate_request(br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","n":65}"#)
             .unwrap();
         assert_eq!(req_n65.expected_choice_count, Some(65));
         let choices_65: Vec<Value> = (0..65)
@@ -20057,7 +20059,7 @@ mod tests {
         let resp_65 = serde_json::to_vec(&serde_json::json!({
             "id": "chatcmpl-65",
             "object": "chat.completion",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "choices": &choices_65
         }))
         .unwrap();
@@ -20068,7 +20070,7 @@ mod tests {
         let resp_64_for_n65 = serde_json::to_vec(&serde_json::json!({
             "id": "chatcmpl-64",
             "object": "chat.completion",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "choices": &choices_65[..64]
         }))
         .unwrap();
@@ -20080,7 +20082,7 @@ mod tests {
         );
 
         let req_n128 = relaxed_frontier
-            .validate_request(br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","n":128}"#)
+            .validate_request(br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","n":128}"#)
             .unwrap();
         let choices_128: Vec<Value> = (0..128)
             .map(|i| {
@@ -20094,7 +20096,7 @@ mod tests {
         let resp_128 = serde_json::to_vec(&serde_json::json!({
             "id": "chatcmpl-128",
             "object": "chat.completion",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "choices": choices_128
         }))
         .unwrap();
@@ -20103,7 +20105,7 @@ mod tests {
             .expect("R8-Pol-M2 128-bit bitmask must accept n=128 including choice index 127");
         assert!(
             relaxed_frontier
-                .validate_request(br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","n":129}"#)
+                .validate_request(br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","n":129}"#)
                 .is_err(),
             "R8-Pol-M2 must reject n=129 exceeding maximum tracked choice count (128)"
         );
@@ -20180,9 +20182,9 @@ mod tests {
         // 4. [R8-Pol-M4] `UndispatchedSseSnapshot` preserves `echoed_effort` while catching downgrades.
         let undispatched_supplies_effort = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\"}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\"}}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n\n",
             "data: {\"reasoning\":{\"effort\":\"high\"}}"
         );
         let ext_no_effort = extract_response_model_and_effort(undispatched_supplies_effort.as_bytes());
@@ -20206,9 +20208,9 @@ mod tests {
         // Undispatched EOF downgrade (`effort: "low"`) MUST STILL BE REJECTED!
         let undispatched_downgrade = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n",
             "data: {\"reasoning\":{\"effort\":\"low\"}}"
         );
         assert!(
@@ -20341,14 +20343,14 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/responses"),
-                br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
             )
             .unwrap();
         let chat_req = frontier
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/chat/completions"),
-                br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#,
             )
             .unwrap();
         let claude_req = frontier
@@ -20375,7 +20377,7 @@ mod tests {
                 &codex_req,
                 concat!(
                     "event: codex.response.metadata\n",
-                    "data: {\"type\":\"codex.response.metadata\",\"model\":\"gpt-6.2-astra\"}\n\n",
+                    "data: {\"type\":\"codex.response.metadata\",\"model\":\"gpt-6.3-astra\"}\n\n",
                     "event: response.completed\n",
                     "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
                 )
@@ -20400,7 +20402,7 @@ mod tests {
                 "unrelated untyped JSON SSE event supplying model before model-less chat chunk",
                 &chat_req,
                 concat!(
-                    "data: {\"custom_meta\":true,\"model\":\"gpt-6.2-astra\"}\n\n",
+                    "data: {\"custom_meta\":true,\"model\":\"gpt-6.3-astra\"}\n\n",
                     "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
                 )
                 .as_bytes(),
@@ -20408,7 +20410,7 @@ mod tests {
             (
                 "top-level /model decoy on response.completed missing /response/model",
                 &codex_req,
-                br#"{"type":"response.completed","model":"gpt-6.2-astra","response":{"id":"r1","status":"completed","reasoning":{"effort":"high"},"output_text":"ok"}}"#,
+                br#"{"type":"response.completed","model":"gpt-6.3-astra","response":{"id":"r1","status":"completed","reasoning":{"effort":"high"},"output_text":"ok"}}"#,
             ),
             (
                 "top-level /model decoy on message_start missing /message/model",
@@ -20449,7 +20451,7 @@ mod tests {
             "event: codex.response.metadata\n",
             "data: {\"type\":\"codex.response.metadata\",\"model\":\"gpt-4o-mini\"}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
         );
         assert!(
             extract_response_model_and_effort(meta_conflict_sse.as_bytes()).has_error_or_incomplete,
@@ -20472,12 +20474,12 @@ mod tests {
             (
                 "user-role string-content object",
                 &chat_req,
-                br#"{"model":"gpt-6.2-astra","role":"user","content":"echoed prompt"}"#.as_slice(),
+                br#"{"model":"gpt-6.3-astra","role":"user","content":"echoed prompt"}"#.as_slice(),
             ),
             (
                 "assistant-role string-content object without provider envelope",
                 &chat_req,
-                br#"{"model":"gpt-6.2-astra","role":"assistant","content":"fake reply"}"#,
+                br#"{"model":"gpt-6.3-astra","role":"assistant","content":"fake reply"}"#,
             ),
             (
                 "system-role string-content object",
@@ -20517,27 +20519,27 @@ mod tests {
         let empty_output_text_cases: &[(&str, &[u8])] = &[
             (
                 "response.completed with empty output_text and absent output",
-                br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output_text":""}}"#,
+                br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output_text":""}}"#,
             ),
             (
                 "response.completed with empty output_text and null output",
-                br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":null,"output_text":""}}"#,
+                br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":null,"output_text":""}}"#,
             ),
             (
                 "standalone object=response with empty output_text and absent output",
-                br#"{"id":"r1","object":"response","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output_text":""}"#,
+                br#"{"id":"r1","object":"response","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output_text":""}"#,
             ),
             (
                 "standalone object=response with empty output array",
-                br#"{"id":"r1","object":"response","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[]}"#,
+                br#"{"id":"r1","object":"response","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[]}"#,
             ),
             (
                 "standalone untyped object with empty output_text",
-                br#"{"id":"r1","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"output_text":""}"#,
+                br#"{"id":"r1","model":"gpt-6.3-astra","reasoning":{"effort":"high"},"output_text":""}"#,
             ),
             (
                 "depth-1 wrapped /response with empty output_text",
-                br#"{"response":{"id":"r1","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"output_text":""}}"#,
+                br#"{"response":{"id":"r1","model":"gpt-6.3-astra","reasoning":{"effort":"high"},"output_text":""}}"#,
             ),
         ];
         for (label, body) in empty_output_text_cases {
@@ -20561,8 +20563,8 @@ mod tests {
         }
         // Warmup flag (`allow_empty_warmup_output == true`) permits BOTH `output: []` and empty `output_text: ""`.
         for warmup_ok in [
-            br#"{"type":"response.completed","response":{"id":"resp_w","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[]}}"#.as_slice(),
-            br#"{"type":"response.completed","response":{"id":"resp_w","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output_text":""}}"#,
+            br#"{"type":"response.completed","response":{"id":"resp_w","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[]}}"#.as_slice(),
+            br#"{"type":"response.completed","response":{"id":"resp_w","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output_text":""}}"#,
         ] {
             frontier
                 .validate_response_with_status_and_framing(
@@ -20580,23 +20582,23 @@ mod tests {
         let incomplete_details_cases: &[(&str, &[u8])] = &[
             (
                 "response.completed with /response/incomplete_details object",
-                br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"incomplete_details":{"reason":"max_output_tokens"},"output_text":"truncated"}}"#,
+                br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"incomplete_details":{"reason":"max_output_tokens"},"output_text":"truncated"}}"#,
             ),
             (
                 "response.done with /response/incomplete_details content_filter",
-                br#"{"type":"response.done","response":{"id":"r1","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"incomplete_details":{"reason":"content_filter"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"truncated"}]}]}}"#,
+                br#"{"type":"response.done","response":{"id":"r1","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"incomplete_details":{"reason":"content_filter"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"truncated"}]}]}}"#,
             ),
             (
                 "non-streaming object=response with root /incomplete_details",
-                br#"{"id":"r1","object":"response","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"incomplete_details":{"reason":"max_output_tokens"},"output_text":"truncated"}"#,
+                br#"{"id":"r1","object":"response","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"incomplete_details":{"reason":"max_output_tokens"},"output_text":"truncated"}"#,
             ),
             (
                 "response.created(in_progress) followed by response.completed with non-null incomplete_details",
                 concat!(
                     "event: response.created\n",
-                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output_text\":\"cut\"}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output_text\":\"cut\"}}\n\n"
                 )
                 .as_bytes(),
             ),
@@ -20619,7 +20621,7 @@ mod tests {
             );
         }
         // Explicit `"incomplete_details": null` on healthy Responses turns MUST pass!
-        let null_incomplete_ok = br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.2-astra","status":"completed","incomplete_details":null,"reasoning":{"effort":"high"},"output_text":"ok"}}"#;
+        let null_incomplete_ok = br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.3-astra","status":"completed","incomplete_details":null,"reasoning":{"effort":"high"},"output_text":"ok"}}"#;
         frontier
             .validate_response_with_status(&codex_req, Some("HTTP/1.1 200 OK"), null_incomplete_ok, None)
             .expect("R9-Pol-H4 null incomplete_details on healthy response must pass");
@@ -20630,7 +20632,7 @@ mod tests {
             (
                 "event: response.refusal.done with data: [DONE]",
                 concat!(
-                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
                     "event: response.refusal.done\n",
                     "data: [DONE]\n\n"
                 )
@@ -20639,7 +20641,7 @@ mod tests {
             (
                 "event: response.refusal.delta with data: [DONE]",
                 concat!(
-                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
                     "event: response.refusal.delta\n",
                     "data: [DONE]\n\n"
                 )
@@ -20648,7 +20650,7 @@ mod tests {
             (
                 "event: error with data: [DONE]",
                 concat!(
-                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
                     "event: error\n",
                     "data: [DONE]\n\n"
                 )
@@ -20657,7 +20659,7 @@ mod tests {
             (
                 "event: response.failed with data: [DONE]",
                 concat!(
-                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
                     "event: response.failed\n",
                     "data: [DONE]\n\n"
                 )
@@ -20666,7 +20668,7 @@ mod tests {
             (
                 "custom named SSE event with data: [DONE]",
                 concat!(
-                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
                     "event: custom_ctrl\n",
                     "data: [DONE]\n\n"
                 )
@@ -20694,7 +20696,7 @@ mod tests {
         }
         // Ordinary `event: message` + `data: [DONE]` still completes single-choice Chat stream.
         let message_done_ok = concat!(
-            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
             "event: message\n",
             "data: [DONE]\n\n"
         );
@@ -20721,14 +20723,14 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/chat/completions"),
-                br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#,
             )
             .unwrap();
         assert_eq!(chat_targeted.expected_choice_count, Some(1));
 
         let chat_untargeted = frontier
             .validate_request(
-                br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#,
             )
             .unwrap();
         assert_eq!(chat_untargeted.expected_choice_count, Some(1));
@@ -20760,7 +20762,7 @@ mod tests {
             .unwrap();
         assert_eq!(agy_cloudcode.expected_choice_count, Some(1));
 
-        let two_choices_resp = br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"stop"},{"index":1,"message":{"role":"assistant","content":"b"},"finish_reason":"stop"}]}"#;
+        let two_choices_resp = br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"stop"},{"index":1,"message":{"role":"assistant","content":"b"},"finish_reason":"stop"}]}"#;
         assert!(
             !extract_response_model_and_effort(two_choices_resp).has_error_or_incomplete,
             "R9-Pol-M1 response-only extraction must preserve expected_choice_count=None"
@@ -20863,7 +20865,7 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/responses"),
-                br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
             )
             .unwrap();
         for (label, rinfo, body) in [
@@ -20909,7 +20911,7 @@ mod tests {
                 &codex_req,
                 concat!(
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
                 )
                 .as_bytes(),
             ),
@@ -20977,7 +20979,7 @@ mod tests {
         //    `text_completion` support over SSE vs non-streaming JSON paired with an actual
         //    `/v1/completions` request (model-only policy + explicit `max_tokens >= 1024`).
         let model_only_oai = ModelPolicy {
-            allowed_models: vec!["gpt-6.2-astra".to_string()],
+            allowed_models: vec!["gpt-6.3-astra".to_string()],
             min_reasoning_effort: None,
             allow_output_forcing: false,
         };
@@ -20985,7 +20987,7 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/completions"),
-                br#"{"model":"gpt-6.2-astra","prompt":"Say hello","max_tokens":1024}"#,
+                br#"{"model":"gpt-6.3-astra","prompt":"Say hello","max_tokens":1024}"#,
             )
             .unwrap();
         assert_eq!(
@@ -20993,8 +20995,8 @@ mod tests {
             Some(RequestResponseFamily::OpenAiTextCompletions)
         );
         let streamed_text_comp_ok = concat!(
-            "data: {\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"text\":\"Hello\",\"index\":0,\"finish_reason\":null}]}\n\n",
-            "data: {\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"text\":\" world\",\"index\":0,\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"text\":\"Hello\",\"index\":0,\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"text\":\" world\",\"index\":0,\"finish_reason\":\"stop\"}]}\n\n",
             "data: [DONE]\n\n"
         );
         assert!(!extract_response_model_and_effort(streamed_text_comp_ok.as_bytes()).has_error_or_incomplete);
@@ -21013,7 +21015,7 @@ mod tests {
             (
                 "truncated SSE text_completion without terminal finish_reason (even with [DONE])",
                 concat!(
-                    "data: {\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"text\":\"Hello\",\"index\":0,\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"text\":\"Hello\",\"index\":0,\"finish_reason\":null}]}\n\n",
                     "data: [DONE]\n\n"
                 )
                 .as_bytes(),
@@ -21022,15 +21024,15 @@ mod tests {
             (
                 "SSE text_completion ending with finish_reason=length",
                 concat!(
-                    "data: {\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"text\":\"Hello\",\"index\":0,\"finish_reason\":null}]}\n\n",
-                    "data: {\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"text\":\" cut\",\"index\":0,\"finish_reason\":\"length\"}]}\n\n"
+                    "data: {\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"text\":\"Hello\",\"index\":0,\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"text\":\" cut\",\"index\":0,\"finish_reason\":\"length\"}]}\n\n"
                 )
                 .as_bytes(),
                 ResponseBodyFraming::Sse,
             ),
             (
                 "non-streaming JSON text_completion with finish_reason=null",
-                br#"{"id":"cmpl-1","object":"text_completion","model":"gpt-6.2-astra","choices":[{"text":"cut","index":0,"finish_reason":null}]}"#.as_slice(),
+                br#"{"id":"cmpl-1","object":"text_completion","model":"gpt-6.3-astra","choices":[{"text":"cut","index":0,"finish_reason":null}]}"#.as_slice(),
                 ResponseBodyFraming::Json,
             ),
         ] {
@@ -21048,7 +21050,7 @@ mod tests {
                 "R9-Pol-M5 must reject {label}"
             );
         }
-        let non_stream_text_comp_ok = br#"{"id":"cmpl-1","object":"text_completion","model":"gpt-6.2-astra","choices":[{"text":"done","index":0,"finish_reason":"stop"}]}"#;
+        let non_stream_text_comp_ok = br#"{"id":"cmpl-1","object":"text_completion","model":"gpt-6.3-astra","choices":[{"text":"done","index":0,"finish_reason":"stop"}]}"#;
         model_only_oai
             .validate_response_with_status_and_framing(
                 &text_comp_targeted,
@@ -21064,9 +21066,9 @@ mod tests {
         //    status as an error AND restores the exact dispatched `raw_model` spelling!
         let trailing_undispatched_in_progress = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n",
             "data: {\"status\":\"in_progress\"}"
         );
         let m6_ext = extract_response_model_and_effort(trailing_undispatched_in_progress.as_bytes());
@@ -21092,9 +21094,9 @@ mod tests {
         );
 
         let trailing_undispatched_spelling = concat!(
-            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
             "data: [DONE]\n\n",
-            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra-20261101\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tail\"},\"finish_reason\":null}]}"
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra-20261101\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tail\"},\"finish_reason\":null}]}"
         );
         let l1_info = extract_response_model_and_effort_with_options(
             trailing_undispatched_spelling.as_bytes(),
@@ -21103,7 +21105,7 @@ mod tests {
         );
         assert_eq!(
             l1_info.raw_model.as_deref(),
-            Some("gpt-6.2-astra"),
+            Some("gpt-6.3-astra"),
             "R9-Pol-L1 undispatched same-canonical spelling MUST NOT overwrite dispatched raw_model"
         );
         // [R12-Pol-H6] Any trailing inference data after a dispatched `[DONE]` sentinel is now
@@ -21128,8 +21130,8 @@ mod tests {
 
         // 7. [R9-Pol-M7] Strict LF / CRLF NDJSON splitting (never split on bare `\r`).
         let bare_cr_ndjson = concat!(
-            "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\r",
-            "{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n"
+            "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\r",
+            "{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n"
         );
         for framing in [ResponseBodyFraming::Ndjson, ResponseBodyFraming::Auto] {
             assert!(
@@ -21147,8 +21149,8 @@ mod tests {
             );
         }
         let crlf_ndjson = concat!(
-            "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\r\n",
-            "{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\r\n"
+            "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\r\n",
+            "{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\r\n"
         );
         frontier
             .validate_response_with_status_and_framing(
@@ -21169,7 +21171,7 @@ mod tests {
                 "api.openai.com",
                 "/v1/responses",
                 serde_json::json!({
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "reasoning": {"effort": "high"},
                     "conversation": "conv_existing",
                     "input": [{"role": "user", "content": "hi"}]
@@ -21180,7 +21182,7 @@ mod tests {
                 "api.openai.com",
                 "/v1/responses",
                 serde_json::json!({
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "reasoning": {"effort": "high"},
                     "request": {"conversation": "conv_nested"},
                     "input": [{"role": "user", "content": "hi"}]
@@ -21191,7 +21193,7 @@ mod tests {
                 "api.openai.com",
                 "/v1/responses",
                 serde_json::json!({
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "reasoning": {"effort": "high"},
                     "prompt": {"id": "pmpt_123"},
                     "input": [{"role": "user", "content": "hi"}]
@@ -21212,7 +21214,7 @@ mod tests {
                 "api.openai.com",
                 "/v1/responses",
                 serde_json::json!({
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "reasoning": {"effort": "high"},
                     "input": [{"type": "item_reference", "id": "msg_prior"}]
                 }),
@@ -21222,7 +21224,7 @@ mod tests {
                 "api.openai.com",
                 "/v1/responses",
                 serde_json::json!({
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "reasoning": {"effort": "high"},
                     "input": [{"id": "msg_prior"}]
                 }),
@@ -21233,7 +21235,7 @@ mod tests {
                 "/backend-api/codex/responses",
                 serde_json::json!({
                     "type": "response.append",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "reasoning": {"effort": "high"},
                     "input": [{"role": "user", "content": "hi"}]
                 }),
@@ -21261,7 +21263,7 @@ mod tests {
         // Turn-1 attested warmup `previous_response_id` STILL passes when `allow_attested_warmup_prev_id == true`!
         let attested_warmup_followup = serde_json::json!({
             "type": "response.create",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": {"effort": "high"},
             "previous_response_id": "resp_warmup_1",
             "input": [{"role": "user", "content": "hi"}]
@@ -21287,21 +21289,21 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/responses"),
-                br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
             )
             .unwrap();
         let chat_req = frontier
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/chat/completions"),
-                br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#,
             )
             .unwrap();
         let chat_n2_req = relaxed
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/chat/completions"),
-                br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","n":2,"messages":[{"role":"user","content":"hi"}]}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","n":2,"messages":[{"role":"user","content":"hi"}]}"#,
             )
             .unwrap();
         let anth_req = frontier
@@ -21348,12 +21350,12 @@ mod tests {
                 &codex_req,
                 Some("HTTP/1.1 200 OK"),
                 resp_no_model,
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
             )
             .expect_err("R10-Pol-H1 hint must NOT satisfy allowlist when body omits authoritative model");
         assert!(err.to_string().contains("POLICY_REJECTED"), "got: {err:#}");
 
-        let resp_with_auth_model = br#"{"id":"r1","object":"response","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output_text":"ok"}"#;
+        let resp_with_auth_model = br#"{"id":"r1","object":"response","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output_text":"ok"}"#;
         let err_conflict = frontier
             .validate_response_with_status(
                 &codex_req,
@@ -21371,7 +21373,7 @@ mod tests {
                 &codex_req,
                 Some("HTTP/1.1 200 OK"),
                 resp_with_auth_model,
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
             )
             .expect("R10-Pol-H1 matching hint with authoritative body model must pass");
 
@@ -21396,7 +21398,7 @@ mod tests {
             ),
         ] {
             let req_val = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": {"effort": "high"},
                 "input": [item, {"role": "user", "content": "hi"}]
             });
@@ -21449,9 +21451,9 @@ mod tests {
             Some(RequestResponseFamily::GoogleGenerateContent)
         );
 
-        let valid_openai_resp = br#"{"id":"r1","object":"response","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}"#;
-        let valid_chat_resp = br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
-        let valid_text_comp_resp = br#"{"id":"cmpl-1","object":"text_completion","model":"gpt-6.2-astra","choices":[{"index":0,"text":"ok","finish_reason":"stop"}]}"#;
+        let valid_openai_resp = br#"{"id":"r1","object":"response","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}"#;
+        let valid_chat_resp = br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+        let valid_text_comp_resp = br#"{"id":"cmpl-1","object":"text_completion","model":"gpt-6.3-astra","choices":[{"index":0,"text":"ok","finish_reason":"stop"}]}"#;
         let valid_anth_msg_resp = br#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}"#;
         let valid_anth_compat_chat = br#"{"id":"chatcmpl-a1","object":"chat.completion","model":"claude-opus-5-5","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
         let valid_gemini_resp = br#"{"modelVersion":"gemini-4-neon","candidates":[{"index":0,"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#;
@@ -21552,7 +21554,7 @@ mod tests {
         //    while STILL scanned for negative evidence!
         let custom_clears_pending_resp = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
             "event: custom.telemetry\n",
             "data: {\"type\":\"custom.telemetry\",\"response_id\":\"r1\",\"status\":\"completed\"}\n\n"
         );
@@ -21575,7 +21577,7 @@ mod tests {
         );
 
         let custom_finishes_chat = concat!(
-            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"part\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"part\"},\"finish_reason\":null}]}\n\n",
             "event: custom.telemetry\n",
             "data: {\"type\":\"custom.telemetry\",\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\"}]}\n\n"
         );
@@ -21622,7 +21624,7 @@ mod tests {
 
         // Negative evidence on custom event AFTER clean completion STILL caught!
         let custom_neg_chat = concat!(
-            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
             "event: custom.telemetry\n",
             "data: {\"type\":\"custom.telemetry\",\"choices\":[{\"index\":0,\"finish_reason\":\"content_filter\"}]}\n\n"
         );
@@ -21635,23 +21637,23 @@ mod tests {
         for (label, body) in [
             (
                 "response.completed with output: [{}]",
-                br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{}]}}"#.as_slice(),
+                br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{}]}}"#.as_slice(),
             ),
             (
                 "response.done with output: [{}, {}]",
-                br#"{"type":"response.done","response":{"id":"r1","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{},{}]}}"#,
+                br#"{"type":"response.done","response":{"id":"r1","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{},{}]}}"#,
             ),
             (
                 "standalone object=response with metadata-only output item",
-                br#"{"id":"r1","object":"response","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"foo":"bar"}]}"#,
+                br#"{"id":"r1","object":"response","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"foo":"bar"}]}"#,
             ),
             (
                 "depth-1 /response with output: [{\"type\":\"message\"}] missing content",
-                br#"{"response":{"id":"r1","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message"}]}}"#,
+                br#"{"response":{"id":"r1","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message"}]}}"#,
             ),
             (
                 "standalone response with user-role message output item",
-                br#"{"id":"r1","object":"response","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"user","content":[{"type":"output_text","text":"fake"}]}]}"#,
+                br#"{"id":"r1","object":"response","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"user","content":[{"type":"output_text","text":"fake"}]}]}"#,
             ),
         ] {
             assert!(
@@ -21688,9 +21690,9 @@ mod tests {
         }
         // Legitimate OpenAI tool-call output items still pass!
         for valid_tool_out in [
-            br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"function_call","call_id":"c1","name":"ls","arguments":"{}"}]}}"#.as_slice(),
-            br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"shell_call","call_id":"c2","action":{"command":["echo","hi"]}}]}}"#,
-            br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"apply_patch_call","call_id":"c3","operation":{"type":"update_file"}}]}}"#,
+            br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"function_call","call_id":"c1","name":"ls","arguments":"{}"}]}}"#.as_slice(),
+            br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"shell_call","call_id":"c2","action":{"command":["echo","hi"]}}]}}"#,
+            br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"apply_patch_call","call_id":"c3","operation":{"type":"update_file"}}]}}"#,
         ] {
             frontier
                 .validate_response_with_status(&codex_req, Some("HTTP/1.1 200 OK"), valid_tool_out, None)
@@ -21797,14 +21799,14 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/responses"),
-                br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
             )
             .unwrap();
         let chat_req = frontier
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/chat/completions"),
-                br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#,
             )
             .unwrap();
         let anth_req = frontier
@@ -21854,9 +21856,9 @@ mod tests {
         //    negative error/refusal checks after clean termination while withholding completion!
         let clean_prefix = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
         );
         for (label, trailing) in [
             ("undispatched event: error", "event: error\ndata: {\"message\":\"late failure\"}"),
@@ -21925,7 +21927,7 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/chat/completions"),
-                br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","request":{"n":3},"generationConfig":{"candidateCount":4},"messages":[{"role":"user","content":"hi"}]}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","request":{"n":3},"generationConfig":{"candidateCount":4},"messages":[{"role":"user","content":"hi"}]}"#,
             )
             .unwrap();
         assert_eq!(
@@ -21933,7 +21935,7 @@ mod tests {
             Some(1),
             "R10-Pol-M3 off-scope /request/n and candidateCount must not override Chat default n=1"
         );
-        let single_chat_resp = br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+        let single_chat_resp = br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
         relaxed
             .validate_response_with_status(
                 &chat_off_scope_req,
@@ -21978,11 +21980,11 @@ mod tests {
         for (label, body) in [
             (
                 "numeric JSON type on Chat object",
-                br#"{"type":123,"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#.as_slice(),
+                br#"{"type":123,"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#.as_slice(),
             ),
             (
                 "empty string JSON type on Responses object",
-                br#"{"type":"","id":"r1","object":"response","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output_text":"ok"}"#,
+                br#"{"type":"","id":"r1","object":"response","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output_text":"ok"}"#,
             ),
             (
                 "blank whitespace JSON type on Anthropic object",
@@ -22009,23 +22011,23 @@ mod tests {
         for (label, body) in [
             (
                 "response.completed with unknown status=\"weird\"",
-                br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.2-astra","status":"weird","reasoning":{"effort":"high"},"output_text":"ok"}}"#.as_slice(),
+                br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.3-astra","status":"weird","reasoning":{"effort":"high"},"output_text":"ok"}}"#.as_slice(),
             ),
             (
                 "response.completed with non-string status=123",
-                br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.2-astra","status":123,"reasoning":{"effort":"high"},"output_text":"ok"}}"#,
+                br#"{"type":"response.completed","response":{"id":"r1","model":"gpt-6.3-astra","status":123,"reasoning":{"effort":"high"},"output_text":"ok"}}"#,
             ),
             (
                 "response.done with blank status=\"\"",
-                br#"{"type":"response.done","response":{"id":"r1","model":"gpt-6.2-astra","status":"","reasoning":{"effort":"high"},"output_text":"ok"}}"#,
+                br#"{"type":"response.done","response":{"id":"r1","model":"gpt-6.3-astra","status":"","reasoning":{"effort":"high"},"output_text":"ok"}}"#,
             ),
             (
                 "non-streaming object=response with unknown status=\"weird\"",
-                br#"{"id":"r1","object":"response","model":"gpt-6.2-astra","status":"weird","reasoning":{"effort":"high"},"output_text":"ok"}"#,
+                br#"{"id":"r1","object":"response","model":"gpt-6.3-astra","status":"weird","reasoning":{"effort":"high"},"output_text":"ok"}"#,
             ),
             (
                 "non-streaming object=response with boolean status=true",
-                br#"{"id":"r1","object":"response","model":"gpt-6.2-astra","status":true,"reasoning":{"effort":"high"},"output_text":"ok"}"#,
+                br#"{"id":"r1","object":"response","model":"gpt-6.3-astra","status":true,"reasoning":{"effort":"high"},"output_text":"ok"}"#,
             ),
         ] {
             assert!(
@@ -22044,7 +22046,7 @@ mod tests {
         let telemetry_effort_high = concat!(
             "event: custom.telemetry\n",
             "data: {\"type\":\"custom.telemetry\",\"reasoning\":{\"effort\":\"high\"}}\n\n",
-            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
             "data: [DONE]\n\n"
         );
         let ext_tel_high = extract_response_model_and_effort_with_options(
@@ -22073,7 +22075,7 @@ mod tests {
         let telemetry_effort_low = concat!(
             "event: custom.telemetry\n",
             "data: {\"type\":\"custom.telemetry\",\"reasoning\":{\"effort\":\"low\"}}\n\n",
-            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
             "data: [DONE]\n\n"
         );
         assert!(
@@ -22113,7 +22115,7 @@ mod tests {
         ));
 
         let model_only_oai = ModelPolicy {
-            allowed_models: vec!["gpt-6.2-astra".to_string()],
+            allowed_models: vec!["gpt-6.3-astra".to_string()],
             min_reasoning_effort: None,
             allow_output_forcing: false,
         };
@@ -22124,10 +22126,10 @@ mod tests {
         };
         // Literal string & literal string/token-ID array `/prompt` ALLOWED on legacy completions Turn 1!
         for ok_prompt in [
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "Write a haiku", "max_tokens": 1024}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": ["part 1", "part 2"], "max_tokens": 1024}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": [101, 202, 303], "max_tokens": 1024}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": [[101, 202]], "max_tokens": 1024}),
+            serde_json::json!({"model": "gpt-6.3-astra", "prompt": "Write a haiku", "max_tokens": 1024}),
+            serde_json::json!({"model": "gpt-6.3-astra", "prompt": ["part 1", "part 2"], "max_tokens": 1024}),
+            serde_json::json!({"model": "gpt-6.3-astra", "prompt": [101, 202, 303], "max_tokens": 1024}),
+            serde_json::json!({"model": "gpt-6.3-astra", "prompt": [[101, 202]], "max_tokens": 1024}),
         ] {
             let info = model_only_oai
                 .validate_request_json_with_options(
@@ -22163,7 +22165,7 @@ mod tests {
                 .validate_request_json_with_options(
                     Some("api.openai.com"),
                     Some("/v1/completions"),
-                    &serde_json::json!({"model": "gpt-6.2-astra", "prompt": {"id": "pmpt_123"}}),
+                    &serde_json::json!({"model": "gpt-6.3-astra", "prompt": {"id": "pmpt_123"}}),
                     true,
                     false,
                     false,
@@ -22176,7 +22178,7 @@ mod tests {
                 .validate_request_json_with_options(
                     Some("api.openai.com"),
                     Some("/v1/responses"),
-                    &serde_json::json!({"model": "gpt-6.2-astra", "prompt": "literal"}),
+                    &serde_json::json!({"model": "gpt-6.3-astra", "prompt": "literal"}),
                     true,
                     false,
                     false,
@@ -22189,7 +22191,7 @@ mod tests {
                 .validate_request_json_with_options(
                     Some("api.openai.com"),
                     Some("/v1/completions"),
-                    &serde_json::json!({"model": "gpt-6.2-astra", "request": {"prompt": "nested"}}),
+                    &serde_json::json!({"model": "gpt-6.3-astra", "request": {"prompt": "nested"}}),
                     true,
                     false,
                     false,
@@ -22251,7 +22253,7 @@ mod tests {
 
         // 9. Cross-module shared public APIs:
         //    - `extract_response_model_and_effort_for_request` + `model_conflict`
-        let two_choice_chat = br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"stop"},{"index":1,"message":{"role":"assistant","content":"b"},"finish_reason":"stop"}]}"#;
+        let two_choice_chat = br#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"stop"},{"index":1,"message":{"role":"assistant","content":"b"},"finish_reason":"stop"}]}"#;
         assert!(
             !extract_response_model_and_effort_for_request(
                 two_choice_chat,
@@ -22271,7 +22273,7 @@ mod tests {
             .has_error_or_incomplete
         );
         let swapped_stream = concat!(
-            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":null}]}\n\n",
             "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-5-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
         );
         let conflict_info = extract_response_model_and_effort_for_request(
@@ -22344,7 +22346,7 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/responses"),
-                br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
             )
             .unwrap();
 
@@ -22402,15 +22404,15 @@ mod tests {
         for bad_completed in [
             concat!(
                 "event: response.created\n",
-                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
                 "event: response.completed\n",
-                "data: {\"type\":\"response.completed\",\"object\":\"list\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
+                "data: {\"type\":\"response.completed\",\"object\":\"list\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
             ),
             concat!(
                 "event: response.created\n",
-                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
                 "event: response.done\n",
-                "data: {\"type\":\"response.done\",\"object\":\"chat.completion\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
+                "data: {\"type\":\"response.done\",\"object\":\"chat.completion\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
             ),
         ] {
             assert!(
@@ -22451,7 +22453,7 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/responses"),
-                br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
             )
             .unwrap();
 
@@ -22487,7 +22489,7 @@ mod tests {
                 "type": "response.completed",
                 "response": {
                     "id": "resp_bad",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "status": "completed",
                     "reasoning": {"effort": "high"},
                     "output": [item]
@@ -22536,7 +22538,7 @@ mod tests {
 
         // Live Codex compatibility: empty-summary reasoning alongside valid assistant message passes,
         // and attested empty-output warmup (`allow_empty_warmup_output == true`) passes.
-        let codex_mixed = br#"{"type":"response.completed","response":{"id":"resp_ok","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"reasoning","id":"rs_1","summary":[]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}]}}"#;
+        let codex_mixed = br#"{"type":"response.completed","response":{"id":"resp_ok","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"reasoning","id":"rs_1","summary":[]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}]}}"#;
         frontier
             .validate_response_with_status_and_framing(
                 &codex_req,
@@ -22547,7 +22549,7 @@ mod tests {
                 false,
             )
             .expect("live Codex reasoning + message output must pass");
-        let codex_warmup = br#"{"type":"response.completed","response":{"id":"resp_w","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[]}}"#;
+        let codex_warmup = br#"{"type":"response.completed","response":{"id":"resp_w","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[]}}"#;
         frontier
             .validate_response_with_status_and_framing(
                 &codex_req,
@@ -22562,7 +22564,7 @@ mod tests {
 
     #[test]
     fn test_r11_h3_expected_family_extractor_and_resolver() {
-        let responses_body = br#"{"id":"resp_1","object":"response","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}"#;
+        let responses_body = br#"{"id":"resp_1","object":"response","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}"#;
         // Mismatched Chat family fails even when Responses object is otherwise valid.
         let mismatch = extract_response_model_and_effort_for_request_with_family(
             responses_body,
@@ -22590,7 +22592,7 @@ mod tests {
             Some(RequestResponseFamily::OpenAiResponses),
         );
         assert!(!matched.has_error_or_incomplete);
-        assert_eq!(matched.canonical_model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(matched.canonical_model.as_deref(), Some("gpt-6.3-astra"));
 
         // Endpoint family resolver covers every provider family and rejects malformed targets.
         assert_eq!(
@@ -22708,9 +22710,9 @@ mod tests {
 
         // RFC 7464 `application/json-seq`: valid multi-record + multiline record passes.
         let json_seq_ok = concat!(
-            "\x1e{\n  \"type\": \"response.created\",\n  \"response\": {\"id\": \"r1\", \"model\": \"gpt-6.2-astra\", \"reasoning\": {\"effort\": \"high\"}}\n}\n",
+            "\x1e{\n  \"type\": \"response.created\",\n  \"response\": {\"id\": \"r1\", \"model\": \"gpt-6.3-astra\", \"reasoning\": {\"effort\": \"high\"}}\n}\n",
             "\x1e{\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n",
-            "\x1e{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"hello\"}}\n"
+            "\x1e{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"hello\"}}\n"
         );
         let seq_info = extract_response_model_and_effort_for_request_with_family(
             json_seq_ok.as_bytes(),
@@ -22720,7 +22722,7 @@ mod tests {
             Some(RequestResponseFamily::OpenAiResponses),
         );
         assert!(!seq_info.has_error_or_incomplete, "got: {:?}", seq_info.error_reason);
-        assert_eq!(seq_info.canonical_model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(seq_info.canonical_model.as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(seq_info.echoed_effort, Some(ReasoningEffort::High));
 
         let mut seq_events = 0usize;
@@ -22736,7 +22738,7 @@ mod tests {
 
         // Nested arrays inside JsonSeq records are recursively traversed (catching hidden model swap).
         let json_seq_nested_conflict = concat!(
-            "\x1e[[{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\"}}]]\n",
+            "\x1e[[{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\"}}]]\n",
             "\x1e[[{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-5-mini\",\"output_text\":\"ok\"}}]]\n"
         );
         let nested_info = extract_response_model_and_effort_for_request_with_family(
@@ -22758,7 +22760,7 @@ mod tests {
         assert_eq!(nested_count, 2);
 
         // Truncated JsonSeq record (missing trailing LF) fails closed and does not supply model.
-        let json_seq_trunc = "\x1e{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"output_text\":\"ok\"}}";
+        let json_seq_trunc = "\x1e{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"output_text\":\"ok\"}}";
         let trunc_info = extract_response_model_and_effort_with_options(
             json_seq_trunc.as_bytes(),
             ResponseBodyFraming::JsonSeq,
@@ -22768,7 +22770,7 @@ mod tests {
         assert_eq!(trunc_info.raw_model, None);
 
         // Plain JSON lacking 0x1e under JsonSeq framing fails closed.
-        let plain = b"{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"output_text\":\"ok\"}}\n";
+        let plain = b"{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"output_text\":\"ok\"}}\n";
         let plain_info = extract_response_model_and_effort_with_options(
             plain,
             ResponseBodyFraming::JsonSeq,
@@ -22793,7 +22795,7 @@ mod tests {
     #[test]
     fn test_r11_h5_m4_m5_m6_m7_legacy_completions_hardening() {
         let model_only_oai = ModelPolicy {
-            allowed_models: vec!["gpt-6.2-astra".to_string()],
+            allowed_models: vec!["gpt-6.3-astra".to_string()],
             min_reasoning_effort: None,
             allow_output_forcing: false,
         };
@@ -22806,9 +22808,9 @@ mod tests {
 
         // [H5] Legacy OpenAI `/v1/completions` `echo: true` / non-boolean rejected under anti-forcing.
         for bad_echo in [
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "echo": true}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "echo": "true"}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "echo": 1}),
+            serde_json::json!({"model": "gpt-6.3-astra", "prompt": "hi", "echo": true}),
+            serde_json::json!({"model": "gpt-6.3-astra", "prompt": "hi", "echo": "true"}),
+            serde_json::json!({"model": "gpt-6.3-astra", "prompt": "hi", "echo": 1}),
         ] {
             assert!(
                 model_only_oai
@@ -22825,8 +22827,8 @@ mod tests {
             );
         }
         for ok_echo in [
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "echo": false, "max_tokens": 1024}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "echo": null, "max_tokens": 1024}),
+            serde_json::json!({"model": "gpt-6.3-astra", "prompt": "hi", "echo": false, "max_tokens": 1024}),
+            serde_json::json!({"model": "gpt-6.3-astra", "prompt": "hi", "echo": null, "max_tokens": 1024}),
         ] {
             model_only_oai
                 .validate_request_json_with_options(
@@ -22842,10 +22844,10 @@ mod tests {
 
         // [M5] Legacy OpenAI `best_of != 1` rejected under anti-forcing.
         for bad_best_of in [
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "best_of": 2, "max_tokens": 1024}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "best_of": 0, "max_tokens": 1024}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "best_of": "1", "max_tokens": 1024}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "best_of": 1.5, "max_tokens": 1024}),
+            serde_json::json!({"model": "gpt-6.3-astra", "prompt": "hi", "best_of": 2, "max_tokens": 1024}),
+            serde_json::json!({"model": "gpt-6.3-astra", "prompt": "hi", "best_of": 0, "max_tokens": 1024}),
+            serde_json::json!({"model": "gpt-6.3-astra", "prompt": "hi", "best_of": "1", "max_tokens": 1024}),
+            serde_json::json!({"model": "gpt-6.3-astra", "prompt": "hi", "best_of": 1.5, "max_tokens": 1024}),
         ] {
             assert!(
                 model_only_oai
@@ -22865,7 +22867,7 @@ mod tests {
             .validate_request_json_with_options(
                 Some("api.openai.com"),
                 Some("/v1/completions"),
-                &serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "best_of": 1, "max_tokens": 1024}),
+                &serde_json::json!({"model": "gpt-6.3-astra", "prompt": "hi", "best_of": 1, "max_tokens": 1024}),
                 true,
                 false,
                 false,
@@ -22877,7 +22879,7 @@ mod tests {
             .validate_request_json_with_options(
                 Some("api.openai.com"),
                 Some("/v1/completions"),
-                &serde_json::json!({"model": "gpt-6.2-astra", "prompt": ["p1", "p2", "p3"], "n": 2}),
+                &serde_json::json!({"model": "gpt-6.3-astra", "prompt": ["p1", "p2", "p3"], "n": 2}),
                 true,
                 false,
                 false,
@@ -22889,7 +22891,7 @@ mod tests {
             .validate_request_json_with_options(
                 Some("api.openai.com"),
                 Some("/v1/completions"),
-                &serde_json::json!({"model": "gpt-6.2-astra", "prompt": [101, 202, 303], "n": 2}),
+                &serde_json::json!({"model": "gpt-6.3-astra", "prompt": [101, 202, 303], "n": 2}),
                 true,
                 false,
                 false,
@@ -22901,7 +22903,7 @@ mod tests {
             .validate_request_json_with_options(
                 Some("api.openai.com"),
                 Some("/v1/completions"),
-                &serde_json::json!({"model": "gpt-6.2-astra", "prompt": [[101, 202], [303, 404]], "n": 3}),
+                &serde_json::json!({"model": "gpt-6.3-astra", "prompt": [[101, 202], [303, 404]], "n": 3}),
                 true,
                 false,
                 false,
@@ -22914,14 +22916,14 @@ mod tests {
             .validate_request_json_with_options(
                 Some("api.openai.com"),
                 Some("/v1/completions"),
-                &serde_json::json!({"model": "gpt-6.2-astra", "prompt": ["a", "b"], "max_tokens": 1024}),
+                &serde_json::json!({"model": "gpt-6.3-astra", "prompt": ["a", "b"], "max_tokens": 1024}),
                 true,
                 false,
                 false,
             )
             .unwrap();
         assert_eq!(two_prompt_req.expected_choice_count, Some(2));
-        let only_one_choice = br#"{"id":"cmpl-1","object":"text_completion","model":"gpt-6.2-astra","choices":[{"index":0,"text":"A","finish_reason":"stop"}]}"#;
+        let only_one_choice = br#"{"id":"cmpl-1","object":"text_completion","model":"gpt-6.3-astra","choices":[{"index":0,"text":"A","finish_reason":"stop"}]}"#;
         assert!(
             model_only_oai
                 .validate_response_with_status_and_framing(
@@ -22934,7 +22936,7 @@ mod tests {
                 )
                 .is_err()
         );
-        let both_choices = br#"{"id":"cmpl-1","object":"text_completion","model":"gpt-6.2-astra","choices":[{"index":0,"text":"A","finish_reason":"stop"},{"index":1,"text":"B","finish_reason":"stop"}]}"#;
+        let both_choices = br#"{"id":"cmpl-1","object":"text_completion","model":"gpt-6.3-astra","choices":[{"index":0,"text":"A","finish_reason":"stop"},{"index":1,"text":"B","finish_reason":"stop"}]}"#;
         model_only_oai
             .validate_response_with_status_and_framing(
                 &two_prompt_req,
@@ -22949,9 +22951,9 @@ mod tests {
         // Product exceeding 128, empty array, or mixed array rejected.
         let sixty_five: Vec<&str> = vec!["p"; 65];
         for bad_prompt_req in [
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": sixty_five, "n": 2}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": []}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": ["a", 123]}),
+            serde_json::json!({"model": "gpt-6.3-astra", "prompt": sixty_five, "n": 2}),
+            serde_json::json!({"model": "gpt-6.3-astra", "prompt": []}),
+            serde_json::json!({"model": "gpt-6.3-astra", "prompt": ["a", 123]}),
         ] {
             assert!(
                 relaxed_oai
@@ -23065,7 +23067,7 @@ mod tests {
     fn test_r11_m1_m2_m3_m8_l1_l2_response_families_roles_effort_pointers_and_conflicts() {
         let frontier = PolicyPreset::FrontierHigh.to_policy();
         let model_only_oai = ModelPolicy {
-            allowed_models: vec!["gpt-6.2-astra".to_string()],
+            allowed_models: vec!["gpt-6.3-astra".to_string()],
             min_reasoning_effort: None,
             allow_output_forcing: false,
         };
@@ -23078,7 +23080,7 @@ mod tests {
         // [M1] Untyped choice lacking `object` and lacking `message`/`delta`/`text` satisfies NEITHER
         // OpenAiChatCompletions nor OpenAiTextCompletions!
         let untyped_choice =
-            br#"{"id":"x","model":"gpt-6.2-astra","choices":[{"index":0,"finish_reason":"stop"}]}"#;
+            br#"{"id":"x","model":"gpt-6.3-astra","choices":[{"index":0,"finish_reason":"stop"}]}"#;
         let scan_untyped = inspect_response_body_with_options(
             untyped_choice,
             ResponseBodyFraming::Json,
@@ -23116,13 +23118,13 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/chat/completions"),
-                br#"{"model":"gpt-6.2-astra","messages":[{"role":"user","content":"hi"}]}"#,
+                br#"{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}]}"#,
             )
             .unwrap();
         for bad_chat in [
-            br#"{"id":"c1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"user","content":"spoof"},"finish_reason":"stop"}]}"#.as_slice(),
-            br#"{"id":"c1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":123,"content":"spoof"},"finish_reason":"stop"}]}"#,
-            b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"user\",\"content\":\"spoof\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            br#"{"id":"c1","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"user","content":"spoof"},"finish_reason":"stop"}]}"#.as_slice(),
+            br#"{"id":"c1","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":123,"content":"spoof"},"finish_reason":"stop"}]}"#,
+            b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"user\",\"content\":\"spoof\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
         ] {
             assert!(
                 model_only_oai
@@ -23132,9 +23134,9 @@ mod tests {
             );
         }
         let valid_delta_sse = concat!(
-            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}\n\n",
-            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"!\"}}]}\n\n",
-            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}\n\n",
+            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"!\"}}]}\n\n",
+            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
             "data: [DONE]\n\n"
         );
         model_only_oai
@@ -23256,16 +23258,16 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/responses"),
-                br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
             )
             .unwrap();
         let oai_delta_with_anth_high = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\"}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\"}}\n\n",
             "event: response.output_text.delta\n",
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\",\"output_config\":{\"effort\":\"high\"}}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output_text\":\"hi\"}}\n\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output_text\":\"hi\"}}\n\n"
         );
         let extracted_cross = extract_response_model_and_effort_for_request_with_family(
             oai_delta_with_anth_high.as_bytes(),
@@ -23282,11 +23284,11 @@ mod tests {
 
         let oai_delta_with_anth_low = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\"}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\"}}\n\n",
             "event: response.output_text.delta\n",
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\",\"output_config\":{\"effort\":\"low\"}}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output_text\":\"hi\"}}\n\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output_text\":\"hi\"}}\n\n"
         );
         assert!(
             frontier
@@ -23423,7 +23425,7 @@ mod tests {
                 Some("api.openai.com"),
                 Some("/v1/responses"),
                 &serde_json::json!({
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "reasoning": {"effort": "high"},
                     "input": [{"role": "user", "content": "hi"}],
                     "tools": [
@@ -23444,7 +23446,7 @@ mod tests {
 
         // [L2] Preserve latched `model_conflict` even when a later hard error aborts scanning.
         let conflict_then_dup_key = concat!(
-            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n",
+            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n",
             "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-5-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"}}]}\n\n",
             "data: {\"id\":\"c1\",\"id\":\"c1\"}\n\n"
         );
@@ -23463,7 +23465,7 @@ mod tests {
         );
 
         let conflict_then_bad_effort = concat!(
-            "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\"}}\n",
+            "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\"}}\n",
             "{\"type\":\"response.in_progress\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-5-mini\"}}\n",
             "{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-5-mini\",\"reasoning\":{\"effort\":\"bogus_tier\"},\"output_text\":\"ok\"}}\n"
         );
@@ -23541,7 +23543,7 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/responses"),
-                br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
             )
             .unwrap();
 
@@ -23549,7 +23551,7 @@ mod tests {
         // serving model, while still recording non-authoritative model conflicts.
         let bad_created_then_modelless = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"object\":\"list\",\"model\":\"gpt-6.2-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"object\":\"list\",\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
             "event: response.completed\n",
             "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
         );
@@ -23582,7 +23584,7 @@ mod tests {
             "event: response.created\n",
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"object\":\"chat.completion\",\"model\":\"gpt-5-mini\"}}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
         );
         let h1_conflict = extract_response_model_and_effort_for_request_with_family(
             bad_created_conflict.as_bytes(),
@@ -23604,7 +23606,7 @@ mod tests {
                 "response": {
                     "id": "r1",
                     "object": bad_obj,
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "status": "completed",
                     "reasoning": {"effort": "high"},
                     "output_text": "ok"
@@ -23634,7 +23636,7 @@ mod tests {
                 "response": {
                     "id": "r1",
                     "object": "response",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "status": "completed",
                     "reasoning": {"effort": "high"},
                     "output_text": "ok"
@@ -23655,15 +23657,15 @@ mod tests {
         }
         assert!(is_valid_openai_responses_lifecycle_envelope(&serde_json::json!({
             "type": "response.created",
-            "response": {"id": "r1", "object": "response", "model": "gpt-6.2-astra"}
+            "response": {"id": "r1", "object": "response", "model": "gpt-6.3-astra"}
         })));
         assert!(!is_valid_openai_responses_lifecycle_envelope(&serde_json::json!({
             "type": "response.created",
-            "response": {"id": "r1", "object": "chat.completion", "model": "gpt-6.2-astra"}
+            "response": {"id": "r1", "object": "chat.completion", "model": "gpt-6.3-astra"}
         })));
         assert!(!is_valid_openai_responses_lifecycle_envelope(&serde_json::json!({
             "type": "response.failed",
-            "response": {"id": "r1", "object": "response", "model": "gpt-6.2-astra"}
+            "response": {"id": "r1", "object": "response", "model": "gpt-6.3-astra"}
         })));
 
         // [H3] Contradictory message roles anywhere in `output` and malformed sibling content parts
@@ -23709,7 +23711,7 @@ mod tests {
                 "response": {
                     "id": "r1",
                     "object": "response",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "status": "completed",
                     "reasoning": {"effort": "high"},
                     "output": bad_output
@@ -23734,7 +23736,7 @@ mod tests {
             "response": {
                 "id": "r1",
                 "object": "response",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "reasoning": {"effort": "high"},
                 "output": [
@@ -23839,7 +23841,7 @@ mod tests {
         );
         let poisoned_created = serde_json::json!({
             "type": "response.created",
-            "response": {"id": "r1", "object": "response", "model": "gpt-6.2-astra"},
+            "response": {"id": "r1", "object": "response", "model": "gpt-6.3-astra"},
             "completion": "INJECTED"
         });
         assert!(
@@ -23849,7 +23851,7 @@ mod tests {
         );
         let empty_warmup_completed = serde_json::json!({
             "type": "response.completed",
-            "response": {"id": "r1", "object": "response", "model": "gpt-6.2-astra", "status": "completed", "output": []}
+            "response": {"id": "r1", "object": "response", "model": "gpt-6.3-astra", "status": "completed", "output": []}
         });
         assert!(
             !classify_policy_event_for_extraction(&empty_warmup_completed, None, false)
@@ -23881,7 +23883,7 @@ mod tests {
         // [H6] Latch `[DONE]` sentinel permanently in SSE validation & iterator.
         let done_then_chat = concat!(
             "data: [DONE]\n\n",
-            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"reasoning_effort\":\"high\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"late\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"reasoning_effort\":\"high\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"late\"},\"finish_reason\":\"stop\"}]}\n\n"
         );
         let h6_after_done = extract_response_model_and_effort_for_request_with_family(
             done_then_chat.as_bytes(),
@@ -23911,7 +23913,7 @@ mod tests {
         );
 
         let chat_done_then_trailing = concat!(
-            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"real\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"real\"},\"finish_reason\":\"stop\"}]}\n\n",
             "data: [DONE]\n\n",
             "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-5-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"injected\"}}]}\n\n"
         );
@@ -23944,7 +23946,7 @@ mod tests {
     fn test_r12_m1_through_m9_and_l1_policy_medium_low_hardening() {
         let frontier = PolicyPreset::FrontierHigh.to_policy();
         let model_only_oai = ModelPolicy {
-            allowed_models: vec!["gpt-6.2-astra".to_string()],
+            allowed_models: vec!["gpt-6.3-astra".to_string()],
             min_reasoning_effort: None,
             allow_output_forcing: false,
         };
@@ -23972,7 +23974,7 @@ mod tests {
                 "response": {
                     "id": "r1",
                     "object": "response",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "status": "completed",
                     "output": [bad_item]
                 }
@@ -24000,7 +24002,7 @@ mod tests {
                 "response": {
                     "id": "r1",
                     "object": "response",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "status": "completed",
                     "output": [ok_item]
                 }
@@ -24059,37 +24061,37 @@ mod tests {
         for (family, body, framing) in [
             (
                 RequestResponseFamily::OpenAiChatCompletions,
-                br#"{"id":"c1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"finish_reason":"stop"}]}"#.as_slice(),
+                br#"{"id":"c1","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"finish_reason":"stop"}]}"#.as_slice(),
                 ResponseBodyFraming::Json,
             ),
             (
                 RequestResponseFamily::OpenAiChatCompletions,
-                br#"{"id":"c1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"text":"wrong","finish_reason":"stop"}]}"#,
+                br#"{"id":"c1","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"text":"wrong","finish_reason":"stop"}]}"#,
                 ResponseBodyFraming::Json,
             ),
             (
                 RequestResponseFamily::OpenAiChatCompletions,
-                b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
                 ResponseBodyFraming::Sse,
             ),
             (
                 RequestResponseFamily::OpenAiTextCompletions,
-                br#"{"id":"t1","object":"text_completion","model":"gpt-6.2-astra","choices":[{"index":0,"finish_reason":"stop"}]}"#,
+                br#"{"id":"t1","object":"text_completion","model":"gpt-6.3-astra","choices":[{"index":0,"finish_reason":"stop"}]}"#,
                 ResponseBodyFraming::Json,
             ),
             (
                 RequestResponseFamily::OpenAiTextCompletions,
-                br#"{"id":"t1","object":"text_completion","model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"wrong"},"finish_reason":"stop"}]}"#,
+                br#"{"id":"t1","object":"text_completion","model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"wrong"},"finish_reason":"stop"}]}"#,
                 ResponseBodyFraming::Json,
             ),
             (
                 RequestResponseFamily::OpenAiTextCompletions,
-                br#"{"id":"t1","object":"text_completion","model":"gpt-6.2-astra","choices":[{"index":0,"text":"hi","finish_reason":"tool_calls"}]}"#,
+                br#"{"id":"t1","object":"text_completion","model":"gpt-6.3-astra","choices":[{"index":0,"text":"hi","finish_reason":"tool_calls"}]}"#,
                 ResponseBodyFraming::Json,
             ),
             (
                 RequestResponseFamily::OpenAiTextCompletions,
-                br#"{"id":"t1","object":"text_completion","model":"gpt-6.2-astra","choices":[{"index":0,"text":"hi","finish_reason":"function_call"}]}"#,
+                br#"{"id":"t1","object":"text_completion","model":"gpt-6.3-astra","choices":[{"index":0,"text":"hi","finish_reason":"function_call"}]}"#,
                 ResponseBodyFraming::Json,
             ),
         ] {
@@ -24111,7 +24113,7 @@ mod tests {
         let oai_legacy_info = extract_request_model_and_effort_for_endpoint(
             Some("api.openai.com"),
             Some("/v1/completions"),
-            br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","reasoning":{"effort":"high"},"prompt":"hi","max_tokens":1024}"#,
+            br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","reasoning":{"effort":"high"},"prompt":"hi","max_tokens":1024}"#,
         )
         .unwrap();
         assert_eq!(
@@ -24123,7 +24125,7 @@ mod tests {
                 .validate_request_for_endpoint(
                     Some("api.openai.com"),
                     Some("/v1/completions"),
-                    br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","prompt":"hi","max_tokens":1024}"#,
+                    br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","prompt":"hi","max_tokens":1024}"#,
                 )
                 .is_err(),
             "R12-M4: FrontierHigh must reject legacy /v1/completions"
@@ -24152,7 +24154,7 @@ mod tests {
 
         // [M5] Scope positive `echoed_effort` pointers strictly by resolved API family while
         // keeping broader downgrade detection.
-        let chat_with_responses_effort = br#"{"id":"c1","object":"chat.completion","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+        let chat_with_responses_effort = br#"{"id":"c1","object":"chat.completion","model":"gpt-6.3-astra","reasoning":{"effort":"high"},"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
         let chat_eff = extract_response_model_and_effort_for_request_with_family(
             chat_with_responses_effort,
             ResponseBodyFraming::Json,
@@ -24166,7 +24168,7 @@ mod tests {
             "R12-M5: /reasoning/effort on Chat Completions must NOT populate authoritative echoed_effort"
         );
 
-        let chat_with_chat_effort = br#"{"id":"c1","object":"chat.completion","model":"gpt-6.2-astra","reasoning_effort":"high","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+        let chat_with_chat_effort = br#"{"id":"c1","object":"chat.completion","model":"gpt-6.3-astra","reasoning_effort":"high","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
         assert_eq!(
             extract_response_model_and_effort_for_request_with_family(
                 chat_with_chat_effort,
@@ -24183,10 +24185,10 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/chat/completions"),
-                br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#,
             )
             .unwrap();
-        let chat_with_responses_downgrade = br#"{"id":"c1","object":"chat.completion","model":"gpt-6.2-astra","reasoning_effort":"high","reasoning":{"effort":"low"},"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+        let chat_with_responses_downgrade = br#"{"id":"c1","object":"chat.completion","model":"gpt-6.3-astra","reasoning_effort":"high","reasoning":{"effort":"low"},"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
         assert!(
             frontier
                 .validate_response_with_status_and_framing(
@@ -24201,7 +24203,7 @@ mod tests {
             "R12-M5: broader downgrade scan must still catch low /reasoning/effort on Chat response"
         );
 
-        let text_with_effort = br#"{"id":"t1","object":"text_completion","model":"gpt-6.2-astra","reasoning_effort":"high","reasoning":{"effort":"high"},"choices":[{"index":0,"text":"ok","finish_reason":"stop"}]}"#;
+        let text_with_effort = br#"{"id":"t1","object":"text_completion","model":"gpt-6.3-astra","reasoning_effort":"high","reasoning":{"effort":"high"},"choices":[{"index":0,"text":"ok","finish_reason":"stop"}]}"#;
         assert_eq!(
             extract_response_model_and_effort_for_request_with_family(
                 text_with_effort,
@@ -24215,7 +24217,7 @@ mod tests {
             "R12-M5: text_completion must have NO authoritative echoed_effort pointer"
         );
 
-        let standalone_resp_with_chat_effort = br#"{"id":"r1","object":"response","model":"gpt-6.2-astra","status":"completed","reasoning_effort":"high","output_text":"ok"}"#;
+        let standalone_resp_with_chat_effort = br#"{"id":"r1","object":"response","model":"gpt-6.3-astra","status":"completed","reasoning_effort":"high","output_text":"ok"}"#;
         assert_eq!(
             extract_response_model_and_effort_for_request_with_family(
                 standalone_resp_with_chat_effort,
@@ -24286,9 +24288,9 @@ mod tests {
 
         // [M7] Effective top-level token floor on legacy routes under strict anti-forcing.
         for bad_oai_cap in [
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi"}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "max_tokens": null}),
-            serde_json::json!({"model": "gpt-6.2-astra", "prompt": "hi", "max_output_tokens": 2048}),
+            serde_json::json!({"model": "gpt-6.3-astra", "prompt": "hi"}),
+            serde_json::json!({"model": "gpt-6.3-astra", "prompt": "hi", "max_tokens": null}),
+            serde_json::json!({"model": "gpt-6.3-astra", "prompt": "hi", "max_output_tokens": 2048}),
         ] {
             assert!(
                 model_only_oai
@@ -24383,9 +24385,9 @@ mod tests {
 
         // [L1] Exact untrimmed discriminator comparison between SSE `event:` and JSON `"type"`.
         for ws_mismatch in [
-            "event: response.completed\ndata: {\"type\":\" response.completed \",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n\n",
-            "event:  response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n\n",
-            "data: {\"type\":\" response.completed \",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n\n",
+            "event: response.completed\ndata: {\"type\":\" response.completed \",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n\n",
+            "event:  response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n\n",
+            "data: {\"type\":\" response.completed \",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n\n",
         ] {
             let l1_res = extract_response_model_and_effort_for_request_with_family(
                 ws_mismatch.as_bytes(),
@@ -24408,7 +24410,7 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/responses"),
-                br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
             )
             .unwrap();
 
@@ -24423,7 +24425,7 @@ mod tests {
             "response": {
                 "id": "r1",
                 "object": "response",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "reasoning": {"effort": "high"},
                 "output_text": "nested answer"
@@ -24464,7 +24466,7 @@ mod tests {
             "output_text": "root answer",
             "response": {
                 "object": "response",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "reasoning": {"effort": "high"},
                 "output_text": "nested"
@@ -24488,7 +24490,7 @@ mod tests {
             "output": [],
             "response": {
                 "object": "response",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "reasoning": {"effort": "high"},
                 "output_text": "nested"
@@ -24509,7 +24511,7 @@ mod tests {
         let root_ok_nested_swap = serde_json::json!({
             "id": "r1",
             "object": "response",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "status": "completed",
             "reasoning": {"effort": "high"},
             "output_text": "ok",
@@ -24537,7 +24539,7 @@ mod tests {
         // inherit top-level `/model` or `/reasoning/effort`.
         let completed_omits_nested_model = serde_json::json!({
             "type": "response.completed",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": {"effort": "high"},
             "response": {
                 "id": "r1",
@@ -24562,7 +24564,7 @@ mod tests {
             "response": {
                 "id": "r1",
                 "object": "response",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "reasoning": {"effort": "high"},
                 "output_text": "ok"
@@ -24577,7 +24579,7 @@ mod tests {
             Some(RequestResponseFamily::OpenAiResponses),
         );
         assert!(!h1_wrap.has_error_or_incomplete);
-        assert_eq!(h1_wrap.raw_model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(h1_wrap.raw_model.as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(h1_wrap.echoed_effort, Some(ReasoningEffort::High));
 
         // [H2] Reject scalar/malformed items in non-terminal `/response/output` so they can NEVER
@@ -24601,7 +24603,7 @@ mod tests {
                     "response": {
                         "id": "r1",
                         "object": "response",
-                        "model": "gpt-6.2-astra",
+                        "model": "gpt-6.3-astra",
                         "status": "in_progress",
                         "reasoning": {"effort": "high"},
                         "output": bad_output
@@ -24635,7 +24637,7 @@ mod tests {
         // Valid in-progress items in `response.in_progress` pass cleanly.
         let valid_in_progress_sse = concat!(
             "event: response.in_progress\n",
-            "data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[]},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}]}}\n\n",
+            "data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[]},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}]}}\n\n",
             "event: response.completed\n",
             "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"status\":\"completed\",\"output_text\":\"done\"}}\n\n"
         );
@@ -24647,7 +24649,7 @@ mod tests {
             Some(RequestResponseFamily::OpenAiResponses),
         );
         assert!(!h2_ok.has_error_or_incomplete);
-        assert_eq!(h2_ok.raw_model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(h2_ok.raw_model.as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(h2_ok.echoed_effort, Some(ReasoningEffort::High));
 
         // [H3] Shared untyped Anthropic fallback shape predicate rejects `"output": []` alongside
@@ -24751,12 +24753,12 @@ mod tests {
                 RequestResponseFamily::OpenAiResponses,
             ),
             (
-                serde_json::json!({"id": "c1", "object": "chat.completion", "model": "gpt-6.2-astra", "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}]}),
+                serde_json::json!({"id": "c1", "object": "chat.completion", "model": "gpt-6.3-astra", "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}]}),
                 None,
                 RequestResponseFamily::OpenAiChatCompletions,
             ),
             (
-                serde_json::json!({"id": "t1", "object": "text_completion", "model": "gpt-6.2-astra", "choices": [{"index": 0, "text": "hi", "finish_reason": "stop"}]}),
+                serde_json::json!({"id": "t1", "object": "text_completion", "model": "gpt-6.3-astra", "choices": [{"index": 0, "text": "hi", "finish_reason": "stop"}]}),
                 None,
                 RequestResponseFamily::OpenAiTextCompletions,
             ),
@@ -24822,7 +24824,7 @@ mod tests {
             assert_eq!(meta.envelope_family, None);
 
             let sse = format!(
-                "event: {ev_name}\ndata: {bad_ev}\n\nevent: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{{\"effort\":\"high\"}},\"output_text\":\"ok\"}}}}\n\n"
+                "event: {ev_name}\ndata: {bad_ev}\n\nevent: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{{\"effort\":\"high\"}},\"output_text\":\"ok\"}}}}\n\n"
             );
             let res = extract_response_model_and_effort_for_request_with_family(
                 sse.as_bytes(),
@@ -24864,7 +24866,7 @@ mod tests {
             let bad_root = serde_json::json!({
                 "id": "r1",
                 "object": bad_disc,
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "output_text": "ok"
             });
@@ -24875,7 +24877,7 @@ mod tests {
             );
             let bad_lc = serde_json::json!({
                 "type": "response.created",
-                "response": {"id": "r1", "object": bad_disc, "model": "gpt-6.2-astra"}
+                "response": {"id": "r1", "object": bad_disc, "model": "gpt-6.3-astra"}
             });
             assert!(
                 !is_valid_openai_responses_lifecycle_envelope(&bad_lc),
@@ -24918,7 +24920,7 @@ mod tests {
                 "response": {
                     "id": "r1",
                     "object": "response",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "status": "completed",
                     "output": bad_output
                 }
@@ -24947,7 +24949,7 @@ mod tests {
                 "response": {
                     "id": "r1",
                     "object": "response",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "status": "completed",
                     "output": [ok_ci]
                 }
@@ -24972,7 +24974,7 @@ mod tests {
             "response": {
                 "id": "r1",
                 "object": "response",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "output_text": "forged receipt text",
                 "output": [
@@ -24997,7 +24999,7 @@ mod tests {
             "response": {
                 "id": "r1",
                 "object": "response",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "output_text": "Hello world",
                 "output": [
@@ -25028,7 +25030,7 @@ mod tests {
             "response": {
                 "id": "r1",
                 "object": "response",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "output": []
             }
@@ -25049,23 +25051,23 @@ mod tests {
             serde_json::json!({
                 "id": "t1",
                 "object": "text_completion",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "choices": [{"index": 0, "text": "ok", "finish_reason": "stop", "tool_calls": [{"id": "c1", "type": "function"}]}]
             }),
             serde_json::json!({
                 "id": "t1",
                 "object": "text_completion",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "choices": [{"index": 0, "text": "ok", "finish_reason": "stop", "function_call": {"name": "ls", "arguments": "{}"}}]
             }),
             serde_json::json!({
                 "id": "t1",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "choices": [{"index": 0, "text": "ok", "finish_reason": "stop", "tool_calls": []}]
             }),
             serde_json::json!({
                 "id": "t1",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "choices": [{"index": 0, "text": "ok", "finish_reason": "stop", "function_call": {"name": "ls"}}]
             }),
         ] {
@@ -25083,7 +25085,7 @@ mod tests {
             );
         }
         // Null `tool_calls`/`function_call` on text_completion still passes.
-        let null_tools_text = br#"{"id":"t1","object":"text_completion","model":"gpt-6.2-astra","choices":[{"index":0,"text":"ok","finish_reason":"stop","tool_calls":null,"function_call":null}]}"#;
+        let null_tools_text = br#"{"id":"t1","object":"text_completion","model":"gpt-6.3-astra","choices":[{"index":0,"text":"ok","finish_reason":"stop","tool_calls":null,"function_call":null}]}"#;
         assert!(
             !extract_response_model_and_effort_for_request_with_family(
                 null_tools_text,
@@ -25097,8 +25099,8 @@ mod tests {
 
         // [M6] Omitted-`object` inferred `text_completion` choices stream cleanly under SSE framing.
         let inferred_text_sse = concat!(
-            "data: {\"id\":\"cmpl-1\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"text\":\"Hel\",\"finish_reason\":null}]}\n\n",
-            "data: {\"id\":\"cmpl-1\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"text\":\"lo\",\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"cmpl-1\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"text\":\"Hel\",\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"cmpl-1\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"text\":\"lo\",\"finish_reason\":\"stop\"}]}\n\n",
             "data: [DONE]\n\n"
         );
         let m6_ok = extract_response_model_and_effort_for_request_with_family(
@@ -25115,7 +25117,7 @@ mod tests {
         );
         // Truncated inferred text_completion SSE ending in `[DONE]` without `"stop"` still fails.
         let inferred_text_sse_trunc = concat!(
-            "data: {\"id\":\"cmpl-1\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"text\":\"Hel\",\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"cmpl-1\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"text\":\"Hel\",\"finish_reason\":null}]}\n\n",
             "data: [DONE]\n\n"
         );
         assert!(
@@ -25174,7 +25176,7 @@ mod tests {
         let gpt_on_anth_complete = extract_request_model_and_effort_for_endpoint(
             None,
             Some("/v1/complete"),
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"prompt":"\n\nHuman: hi\n\nAssistant:"}"#,
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"prompt":"\n\nHuman: hi\n\nAssistant:"}"#,
         )
         .unwrap();
         assert_eq!(
@@ -25190,7 +25192,7 @@ mod tests {
                 .validate_request_for_endpoint(
                     None,
                     Some("/v1/complete"),
-                    br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"prompt":"\n\nHuman: hi\n\nAssistant:"}"#,
+                    br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"prompt":"\n\nHuman: hi\n\nAssistant:"}"#,
                 )
                 .is_err()
         );
@@ -25212,9 +25214,9 @@ mod tests {
         // [M9] Verbatim OpenAI response IDs & conflict rejection across supplied ID fields.
         let padded_id_sse = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\"}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\"}}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\" resp_1 \",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\" resp_1 \",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n\n"
         );
         assert!(
             extract_response_model_and_effort_for_request_with_family(
@@ -25229,9 +25231,9 @@ mod tests {
         );
         let conflicting_wire_ids = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\"}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\"}}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response_id\":\"resp_2\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n\n"
+            "data: {\"type\":\"response.completed\",\"response_id\":\"resp_2\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n\n"
         );
         assert!(
             extract_response_model_and_effort_for_request_with_family(
@@ -25244,7 +25246,7 @@ mod tests {
             .has_error_or_incomplete,
             "R13-M9 must reject conflicting response_id vs /response/id"
         );
-        let conflicting_standalone_ids = br#"{"id":"resp_1","object":"response","model":"gpt-6.2-astra","status":"completed","output_text":"ok","response":{"id":"resp_2"}}"#;
+        let conflicting_standalone_ids = br#"{"id":"resp_1","object":"response","model":"gpt-6.3-astra","status":"completed","output_text":"ok","response":{"id":"resp_2"}}"#;
         assert!(
             extract_response_model_and_effort_for_request_with_family(
                 conflicting_standalone_ids,
@@ -25261,7 +25263,7 @@ mod tests {
         // separator gaps.
         let ws_record_seq = concat!(
             "\x1e   \n",
-            "\x1e{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n"
+            "\x1e{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n"
         );
         assert!(
             extract_response_model_and_effort_with_options(
@@ -25294,7 +25296,7 @@ mod tests {
         for _ in 0..MAX_JSON_SEQ_RECORDS {
             ws_meta_flood.push_str("\x1e \n");
         }
-        ws_meta_flood.push_str("\x1e{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n");
+        ws_meta_flood.push_str("\x1e{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n");
         let mut emitted_after_ws_flood = 0usize;
         for_each_policy_event_json_with_meta(
             ws_meta_flood.as_bytes(),
@@ -25306,7 +25308,7 @@ mod tests {
             "R13-M10 scan_policy_json_seq_with_meta must charge whitespace-only records against MAX_JSON_SEQ_RECORDS"
         );
         // Empty RS separator gap (`\x1e\x1e`) still skipped cleanly.
-        let empty_gap_seq = "\x1e\x1e{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n";
+        let empty_gap_seq = "\x1e\x1e{\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n";
         assert!(
             !extract_response_model_and_effort_for_request_with_family(
                 empty_gap_seq.as_bytes(),
@@ -25349,7 +25351,7 @@ mod tests {
         // pass cleanly without cloning retained strings, while trailing inference data still fails
         // closed and detects hidden model swaps without overwriting dispatched `raw_model`.
         let mut many_done = String::from(
-            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
         );
         for _ in 0..512 {
             many_done.push_str("data: [DONE]\n\n");
@@ -25366,7 +25368,7 @@ mod tests {
             "R13-M12 duplicate [DONE] sentinels must remain harmless: {:?}",
             m12_ok.error_reason
         );
-        assert_eq!(m12_ok.raw_model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(m12_ok.raw_model.as_deref(), Some("gpt-6.3-astra"));
 
         let mut trailing_after_done = many_done;
         trailing_after_done.push_str(
@@ -25380,7 +25382,7 @@ mod tests {
             Some(RequestResponseFamily::OpenAiChatCompletions),
         );
         assert!(m12_trailing.has_error_or_incomplete);
-        assert_eq!(m12_trailing.raw_model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(m12_trailing.raw_model.as_deref(), Some("gpt-6.3-astra"));
         assert!(m12_trailing.model_conflict.is_some());
     }
 
@@ -25587,8 +25589,8 @@ mod tests {
             );
         }
 
-        // 3. Conflicting body model (e.g. `gpt-6.2-astra`) on native Google path without host MUST FAIL!
-        let conflicting_body = br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#;
+        // 3. Conflicting body model (e.g. `gpt-6.3-astra`) on native Google path without host MUST FAIL!
+        let conflicting_body = br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#;
         assert!(
             effort_only
                 .validate_request_for_endpoint(
@@ -25608,7 +25610,7 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/responses"),
-                br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
             )
             .unwrap();
 
@@ -25626,7 +25628,7 @@ mod tests {
                 "response": {
                     "id": "r1",
                     "object": "response",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "status": "completed",
                     "reasoning": {"effort": "high"},
                     "output": [{
@@ -25656,7 +25658,7 @@ mod tests {
             let sibling_unfinished = serde_json::json!({
                 "id": "r1",
                 "object": "response",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "reasoning": {"effort": "high"},
                 "output": [
@@ -25685,7 +25687,7 @@ mod tests {
             "response": {
                 "id": "r1",
                 "object": "response",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "reasoning": {"effort": "high"},
                 "output": [
@@ -25708,13 +25710,13 @@ mod tests {
 
         // [M1] Malformed known Responses lifecycle event followed by valid completion MUST fail.
         for bad_nonterminal in [
-            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":123}]}}\n\n",
-            "event: response.queued\ndata: {\"type\":\"response.queued\",\"response\":{\"id\":\"r1\",\"object\":\"list\",\"model\":\"gpt-6.2-astra\"}}\n\n",
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":123}]}}\n\n",
+            "event: response.queued\ndata: {\"type\":\"response.queued\",\"response\":{\"id\":\"r1\",\"object\":\"list\",\"model\":\"gpt-6.3-astra\"}}\n\n",
             "event: response.in_progress\ndata: {\"type\":\"response.in_progress\"}\n\n",
             "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"text\":123}\n\n",
         ] {
             let stream = format!(
-                "{bad_nonterminal}event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{{\"effort\":\"high\"}},\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"ok\"}}]}}]}}}}\n\n"
+                "{bad_nonterminal}event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{{\"effort\":\"high\"}},\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"ok\"}}]}}]}}}}\n\n"
             );
             assert!(
                 frontier
@@ -25737,7 +25739,7 @@ mod tests {
             "response": {
                 "id": "r1",
                 "object": "response",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "reasoning": {"effort": "high"},
                 "output_text": "",
@@ -25764,7 +25766,7 @@ mod tests {
             "response": {
                 "id": "r1",
                 "object": "response",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "reasoning": {"effort": "high"},
                 "output_text": "",
@@ -25786,13 +25788,13 @@ mod tests {
         // [M3] `response.output_text.done` bounded digest verification against terminal snapshot.
         let matching_codex_sse = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
             "event: response.output_text.done\n",
             "data: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"output_index\":1,\"content_index\":0,\"text\":\"Hello \"}\n\n",
             "event: response.output_text.done\n",
             "data: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"output_index\":1,\"content_index\":1,\"text\":\"Codex\"}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[]},{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello \"},{\"type\":\"output_text\",\"text\":\"Codex\"}]}]}}\n\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[]},{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello \"},{\"type\":\"output_text\",\"text\":\"Codex\"}]}]}}\n\n"
         );
         frontier
             .validate_response_with_status_and_framing(
@@ -25807,11 +25809,11 @@ mod tests {
 
         let mismatched_codex_sse = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
             "event: response.output_text.done\n",
             "data: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"text\":\"streamed truth\"}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"tampered final\"}]}]}}\n\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"tampered final\"}]}]}}\n\n"
         );
         assert!(
             frontier
@@ -25829,13 +25831,13 @@ mod tests {
 
         let conflicting_dup_done = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
             "event: response.output_text.done\n",
             "data: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"text\":\"first\"}\n\n",
             "event: response.output_text.done\n",
             "data: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"text\":\"second\"}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"second\"}]}]}}\n\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"second\"}]}]}}\n\n"
         );
         assert!(
             frontier
@@ -25853,11 +25855,11 @@ mod tests {
 
         let item_id_mismatch_done = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
             "event: response.output_text.done\n",
             "data: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"text\":\"ok\"}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_other\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_other\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n"
         );
         assert!(
             frontier
@@ -25874,7 +25876,7 @@ mod tests {
         );
 
         let mut overflow_done = String::from(
-            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
         );
         for ci in 0..=MAX_TRACKED_OUTPUT_TEXT_DONE_PARTS {
             overflow_done.push_str(&format!(
@@ -25882,7 +25884,7 @@ mod tests {
             ));
         }
         overflow_done.push_str(
-            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"p\"}]}]}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_m3\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"p\"}]}]}}\n\n",
         );
         assert!(
             frontier
@@ -25903,22 +25905,22 @@ mod tests {
             serde_json::json!({
                 "type": "response.completed",
                 "response_id": "",
-                "response": {"id": "r1", "object": "response", "model": "gpt-6.2-astra", "status": "completed", "reasoning": {"effort": "high"}, "output_text": "ok"}
+                "response": {"id": "r1", "object": "response", "model": "gpt-6.3-astra", "status": "completed", "reasoning": {"effort": "high"}, "output_text": "ok"}
             }),
             serde_json::json!({
                 "type": "response.completed",
                 "response_id": "   ",
-                "response": {"id": "r1", "object": "response", "model": "gpt-6.2-astra", "status": "completed", "reasoning": {"effort": "high"}, "output_text": "ok"}
+                "response": {"id": "r1", "object": "response", "model": "gpt-6.3-astra", "status": "completed", "reasoning": {"effort": "high"}, "output_text": "ok"}
             }),
             serde_json::json!({
                 "type": "response.completed",
                 "response_id": 42,
-                "response": {"id": "r1", "object": "response", "model": "gpt-6.2-astra", "status": "completed", "reasoning": {"effort": "high"}, "output_text": "ok"}
+                "response": {"id": "r1", "object": "response", "model": "gpt-6.3-astra", "status": "completed", "reasoning": {"effort": "high"}, "output_text": "ok"}
             }),
             serde_json::json!({
                 "id": "",
                 "object": "response",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "reasoning": {"effort": "high"},
                 "output_text": "ok",
@@ -25982,7 +25984,7 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/chat/completions"),
-                br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#,
             )
             .unwrap();
 
@@ -26054,7 +26056,7 @@ mod tests {
         // both before and after `[DONE]` never clone/compare O(events * id_len).
         let huge_id = "r".repeat(65_536);
         let mut m7_clean = format!(
-            "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"{huge_id}\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{{\"effort\":\"high\"}}}}}}\n\n"
+            "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"{huge_id}\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{{\"effort\":\"high\"}}}}}}\n\n"
         );
         for _ in 0..512 {
             m7_clean.push_str(
@@ -26064,7 +26066,7 @@ mod tests {
         let mut m7_post_done = m7_clean.clone();
         let expected_m7_text = "a".repeat(512);
         m7_clean.push_str(&format!(
-            "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"{huge_id}\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{{\"effort\":\"high\"}},\"output_text\":\"{expected_m7_text}\"}}}}\n\n"
+            "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"{huge_id}\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{{\"effort\":\"high\"}},\"output_text\":\"{expected_m7_text}\"}}}}\n\n"
         ));
         let m7_ok = extract_response_model_and_effort_for_request_with_family(
             m7_clean.as_bytes(),
@@ -26162,7 +26164,7 @@ mod tests {
         );
 
         // [M9] Strict post-terminal usage-only chunk validation.
-        let chat_prefix = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n";
+        let chat_prefix = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n";
         for bad_post_chunk in [
             "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[]}\n\n",
             "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":true}\n\n",
@@ -26283,7 +26285,7 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/responses"),
-                br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
             )
             .unwrap();
 
@@ -26291,7 +26293,7 @@ mod tests {
         // (both with and without `response.output_text.done`, SSE and WS NDJSON).
         let ok_multipart_sse = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_h1_ok\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_h1_ok\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
             "event: response.output_text.delta\n",
             "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":1,\"content_index\":0,\"delta\":\"Hel\"}\n\n",
             "event: response.output_text.delta\n",
@@ -26303,7 +26305,7 @@ mod tests {
             "event: response.output_text.done\n",
             "data: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"output_index\":1,\"content_index\":1,\"text\":\"Codex\"}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_h1_ok\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[]},{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello \"},{\"type\":\"output_text\",\"text\":\"Codex\"}]}]}}\n\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_h1_ok\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[]},{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello \"},{\"type\":\"output_text\",\"text\":\"Codex\"}]}]}}\n\n"
         );
         frontier
             .validate_response_with_status_and_framing(
@@ -26317,10 +26319,10 @@ mod tests {
             .expect("R15-H1 valid multi-part delta+done+completed stream must pass");
 
         let ok_ws_delta_only_ndjson = concat!(
-            "{\"type\":\"response.created\",\"response\":{\"id\":\"r_ws_ok\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n",
+            "{\"type\":\"response.created\",\"response\":{\"id\":\"r_ws_ok\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n",
             "{\"type\":\"response.output_text.delta\",\"delta\":\"Hello, \"}\n",
             "{\"type\":\"response.output_text.delta\",\"delta\":\"world!\"}\n",
-            "{\"type\":\"response.completed\",\"response\":{\"id\":\"r_ws_ok\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello, world!\"}]}]}}\n"
+            "{\"type\":\"response.completed\",\"response\":{\"id\":\"r_ws_ok\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello, world!\"}]}]}}\n"
         );
         frontier
             .validate_response_with_status_and_framing(
@@ -26339,31 +26341,31 @@ mod tests {
                 "delta disagrees with matching done + completed",
                 concat!(
                     "event: response.created\n",
-                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
                     "event: response.output_text.delta\n",
                     "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"SPOOFED\"}\n\n",
                     "event: response.output_text.done\n",
                     "data: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"text\":\"TRUTH\"}\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"TRUTH\"}]}]}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"TRUTH\"}]}]}}\n\n"
                 ),
             ),
             (
                 "delta-only disagrees with completed",
                 concat!(
                     "event: response.created\n",
-                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r2\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r2\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
                     "event: response.output_text.delta\n",
                     "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"SPOOFED\"}\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"TRUTH\"}]}]}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"TRUTH\"}]}]}}\n\n"
                 ),
             ),
             (
                 "trailing delta after matching done",
                 concat!(
                     "event: response.created\n",
-                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r3\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r3\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
                     "event: response.output_text.delta\n",
                     "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"TRUTH\"}\n\n",
                     "event: response.output_text.done\n",
@@ -26371,66 +26373,66 @@ mod tests {
                     "event: response.output_text.delta\n",
                     "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\" EXTRA\"}\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r3\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"TRUTH\"}]}]}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r3\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"TRUTH\"}]}]}}\n\n"
                 ),
             ),
             (
                 "aliased duplicate delta locators targeting same terminal part",
                 concat!(
                     "event: response.created\n",
-                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r4\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r4\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
                     "event: response.output_text.delta\n",
                     "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"OK\"}\n\n",
                     "event: response.output_text.delta\n",
                     "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"content_index\":0,\"delta\":\"OK\"}\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r4\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\"}]}]}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r4\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\"}]}]}}\n\n"
                 ),
             ),
             (
                 "partial delta stream omitting second terminal part",
                 concat!(
                     "event: response.created\n",
-                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r5\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r5\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
                     "event: response.output_text.delta\n",
                     "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"Part1\"}\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r5\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Part1\"},{\"type\":\"output_text\",\"text\":\"Part2\"}]}]}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r5\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Part1\"},{\"type\":\"output_text\",\"text\":\"Part2\"}]}]}}\n\n"
                 ),
             ),
             (
                 "out-of-order multi-part deltas disagreeing with receipt order",
                 concat!(
                     "event: response.created\n",
-                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r6\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r6\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
                     "event: response.output_text.delta\n",
                     "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":1,\"delta\":\"Second\"}\n\n",
                     "event: response.output_text.delta\n",
                     "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"First\"}\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r6\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"First\"},{\"type\":\"output_text\",\"text\":\"Second\"}]}]}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r6\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"First\"},{\"type\":\"output_text\",\"text\":\"Second\"}]}]}}\n\n"
                 ),
             ),
             (
                 "non-string delta payload",
                 concat!(
                     "event: response.created\n",
-                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r7\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r7\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
                     "event: response.output_text.delta\n",
                     "data: {\"type\":\"response.output_text.delta\",\"delta\":123}\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r7\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r7\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
                 ),
             ),
             (
                 "malformed blank item_id on delta",
                 concat!(
                     "event: response.created\n",
-                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r8\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r8\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
                     "event: response.output_text.delta\n",
                     "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"   \",\"delta\":\"ok\"}\n\n",
                     "event: response.completed\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r8\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r8\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
                 ),
             ),
         ];
@@ -26452,7 +26454,7 @@ mod tests {
 
         // Bounded delta hasher cap (>256 unique locators) fails closed.
         let mut overflow_deltas = String::from(
-            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r_cap\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r_cap\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
         );
         for ci in 0..=MAX_TRACKED_OUTPUT_TEXT_DONE_PARTS {
             overflow_deltas.push_str(&format!(
@@ -26460,7 +26462,7 @@ mod tests {
             ));
         }
         overflow_deltas.push_str(
-            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_cap\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"x\"}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_cap\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"x\"}}\n\n",
         );
         assert!(
             frontier
@@ -26478,11 +26480,11 @@ mod tests {
 
         // [R15-H2] Unambiguous hostless generation routes take precedence over body model prefix.
         assert_eq!(
-            resolve_request_provider_scope(None, Some("/v1/messages"), Some("gpt-6.2-astra")),
+            resolve_request_provider_scope(None, Some("/v1/messages"), Some("gpt-6.3-astra")),
             RequestProviderScope::Anthropic
         );
         assert_eq!(
-            resolve_request_provider_scope(None, Some("/messages"), Some("gpt-6.2-astra")),
+            resolve_request_provider_scope(None, Some("/messages"), Some("gpt-6.3-astra")),
             RequestProviderScope::Anthropic
         );
         assert_eq!(
@@ -26517,7 +26519,7 @@ mod tests {
         // GPT-prefixed model on hostless `/v1/messages` MUST NOT credit OpenAI effort fields
         // and MUST bind expected response family to `AnthropicMessages` (NOT `Generic`).
         let gpt_on_messages_openai_effort =
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}"#;
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}"#;
         assert!(
             frontier
                 .validate_request_for_endpoint(
@@ -26605,7 +26607,7 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/responses"),
-                br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
             )
             .unwrap();
         let claude_req = frontier
@@ -26619,7 +26621,7 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/chat/completions"),
-                br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#,
             )
             .unwrap();
 
@@ -26668,12 +26670,12 @@ mod tests {
         // [R15-M2] Unfinished standalone Responses record (inferred OR wrapped, without root
         // `object: "response"`) MUST latch error so a later valid record cannot make it pass.
         let inferred_unfinished_then_valid = concat!(
-            "{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[{\"type\":\"output_text\",\"text\":\"half\"}]}]}\n",
-            "{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"full\"}]}]}\n"
+            "{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[{\"type\":\"output_text\",\"text\":\"half\"}]}]}\n",
+            "{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"full\"}]}]}\n"
         );
         let wrapped_unfinished_then_valid = concat!(
-            "{\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"incomplete\",\"content\":[{\"type\":\"output_text\",\"text\":\"half\"}]}]}}\n",
-            "{\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"full\"}]}]}}\n"
+            "{\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"incomplete\",\"content\":[{\"type\":\"output_text\",\"text\":\"half\"}]}]}}\n",
+            "{\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"full\"}]}]}}\n"
         );
         for (label, body) in [
             ("inferred standalone", inferred_unfinished_then_valid),
@@ -26729,7 +26731,7 @@ mod tests {
         let chat_with_nested_resp = serde_json::json!({
             "id": "c1",
             "object": "chat.completion",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
             "response": {
                 "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "shadow"}]}]
@@ -26758,11 +26760,11 @@ mod tests {
         // eligible terminal text part (not concatenation across multiple parts).
         let unlocated_done_two_parts = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_m4\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_m4\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
             "event: response.output_text.done\n",
             "data: {\"type\":\"response.output_text.done\",\"text\":\"Hello world\"}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_m4\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello \"},{\"type\":\"output_text\",\"text\":\"world\"}]}]}}\n\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_m4\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello \"},{\"type\":\"output_text\",\"text\":\"world\"}]}]}}\n\n"
         );
         assert!(
             frontier
@@ -26779,11 +26781,11 @@ mod tests {
         );
         let unlocated_done_one_part = concat!(
             "event: response.created\n",
-            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_m4_ok\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_m4_ok\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{\"effort\":\"high\"}}}\n\n",
             "event: response.output_text.done\n",
             "data: {\"type\":\"response.output_text.done\",\"text\":\"Hello world\"}\n\n",
             "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_m4_ok\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello world\"}]}]}}\n\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_m4_ok\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello world\"}]}]}}\n\n"
         );
         frontier
             .validate_response_with_status_and_framing(
@@ -26799,11 +26801,11 @@ mod tests {
         // [R15-M5] Duplicate terminal events skip digest verification once error is latched.
         let huge_item_id = "m".repeat(32_768);
         let mut m5_dup_terminals = format!(
-            "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"r_m5\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"in_progress\",\"reasoning\":{{\"effort\":\"high\"}}}}}}\n\nevent: response.output_text.done\ndata: {{\"type\":\"response.output_text.done\",\"item_id\":\"{huge_item_id}\",\"text\":\"hello\"}}\n\n"
+            "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"r_m5\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\",\"reasoning\":{{\"effort\":\"high\"}}}}}}\n\nevent: response.output_text.done\ndata: {{\"type\":\"response.output_text.done\",\"item_id\":\"{huge_item_id}\",\"text\":\"hello\"}}\n\n"
         );
         for _ in 0..256 {
             m5_dup_terminals.push_str(
-                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_m5\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"other\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}]}}\n\n",
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_m5\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output\":[{\"type\":\"message\",\"id\":\"other\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}]}}\n\n",
             );
         }
         let m5_res = extract_response_model_and_effort_for_request_with_family(
@@ -26825,9 +26827,9 @@ mod tests {
         // [R15-M6] Undiscriminated trailing empty-`choices` Chat record without object `usage`
         // MUST be rejected after terminal chunk, while valid object `usage` passes.
         for bad_trailing in [
-            "data: {\"id\":\"c1\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"c1\",\"choices\":[]}\n\n",
-            "data: {\"id\":\"c1\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"c1\",\"choices\":[],\"usage\":\"bogus\"}\n\n",
-            "data: {\"id\":\"c1\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"c1\",\"choices\":[],\"usage\":null}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"c1\",\"choices\":[]}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"c1\",\"choices\":[],\"usage\":\"bogus\"}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"c1\",\"choices\":[],\"usage\":null}\n\n",
         ] {
             assert!(
                 frontier
@@ -26844,7 +26846,7 @@ mod tests {
             );
         }
         let ok_trailing_usage = concat!(
-            "data: {\"id\":\"c1\",\"model\":\"gpt-6.2-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"gpt-6.3-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
             "data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\n",
             "data: [DONE]\n\n"
         );
@@ -26871,7 +26873,7 @@ mod tests {
             "response.done",
         ] {
             let empty_ev_sse = format!(
-                "event: {ev_name}\ndata:\n\nevent: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r_m7\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{{\"effort\":\"high\"}},\"output_text\":\"ok\"}}}}\n\n"
+                "event: {ev_name}\ndata:\n\nevent: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r_m7\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{{\"effort\":\"high\"}},\"output_text\":\"ok\"}}}}\n\n"
             );
             assert!(
                 frontier
@@ -26896,7 +26898,7 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/responses"),
-                br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":"hi"}"#,
             )
             .unwrap();
         let claude_req = frontier
@@ -26910,7 +26912,7 @@ mod tests {
             .validate_request_for_endpoint(
                 Some("api.openai.com"),
                 Some("/v1/chat/completions"),
-                br#"{"model":"gpt-6.2-astra","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#,
+                br#"{"model":"gpt-6.3-astra","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}"#,
             )
             .unwrap();
         let gemini_req = frontier
@@ -26927,13 +26929,13 @@ mod tests {
                 "event: response.cancelled\n",
                 "data: {\"type\":\"response.cancelled\"}\n\n",
                 "event: response.completed\n",
-                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
             ),
             concat!(
                 "event: response.cancelled\n",
                 "data:\n\n",
                 "event: response.completed\n",
-                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"reasoning\":{\"effort\":\"high\"},\"output_text\":\"ok\"}}\n\n"
             ),
         ] {
             assert!(
@@ -26959,7 +26961,7 @@ mod tests {
         let compaction_inert_reasoning = serde_json::json!({
             "id": "r_cmp",
             "object": "response",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "status": "completed",
             "reasoning": {"effort": "high"},
             "output": [
@@ -26985,7 +26987,7 @@ mod tests {
         let compaction_with_tool = serde_json::json!({
             "id": "r_cmp_ok",
             "object": "response",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "status": "completed",
             "reasoning": {"effort": "high"},
             "output": [
@@ -27013,7 +27015,7 @@ mod tests {
             "response": {
                 "id": "r1",
                 "object": "response",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "output_text": "ok"
             }
@@ -27076,7 +27078,7 @@ mod tests {
         // [R15-M12] Malformed blank/non-string IDs in Chat and Gemini reject before terminal credit.
         for bad_id in ["\"\"", "\"   \"", "123", "true"] {
             let bad_chat = format!(
-                "{{\"id\":{bad_id},\"object\":\"chat.completion\",\"model\":\"gpt-6.2-astra\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"ok\"}},\"finish_reason\":\"stop\"}}]}}"
+                "{{\"id\":{bad_id},\"object\":\"chat.completion\",\"model\":\"gpt-6.3-astra\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"ok\"}},\"finish_reason\":\"stop\"}}]}}"
             );
             assert!(
                 frontier
@@ -27092,7 +27094,7 @@ mod tests {
                 "R15-M12 Chat completion with malformed id={bad_id} must be rejected"
             );
             let bad_chat_stream = format!(
-                "data: {{\"id\":{bad_id},\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.2-astra\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"ok\"}},\"finish_reason\":\"stop\"}}]}}\n\n"
+                "data: {{\"id\":{bad_id},\"object\":\"chat.completion.chunk\",\"model\":\"gpt-6.3-astra\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"ok\"}},\"finish_reason\":\"stop\"}}]}}\n\n"
             );
             assert!(
                 frontier
@@ -27129,7 +27131,7 @@ mod tests {
             .validate_response_with_status_and_framing(
                 &chat_req,
                 Some("HTTP/1.1 200 OK"),
-                br#"{"id":null,"object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                br#"{"id":null,"object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
                 None,
                 ResponseBodyFraming::Json,
                 false,

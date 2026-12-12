@@ -106,7 +106,7 @@ Enable per-task anti-Sybil enforcement on the Verifier with `--enforce-unique-ta
 Enforce exact frontier models and minimum reasoning levels on **both** the live Verifier (before sending requests upstream and against lab-attested response model/effort) and offline `noldor verify`:
 
 - Built-in `--policy-preset frontier-high` allows latest frontier models at `high` or above (`high`, `xhigh`, `max`, `ultra`):
-  - `gpt-6.2-astra` (OpenAI / Codex)
+  - `gpt-6.3-astra` (OpenAI / Codex)
   - `gpt-6.2-sol` (OpenAI / Codex)
   - `claude-fable-5-2` (Anthropic)
   - `claude-opus-5-5` (Anthropic & Antigravity)
@@ -186,10 +186,10 @@ This creates `verifier.pqkey.json` (`0o600`) and exports the public verifying ke
 ### 2. Run a CLI Inside an Isolated Clean Sandbox (`claude`, `codex`, or `agy`)
 
 ```bash
-# OpenAI Codex over WebSockets (gpt-6.2-astra, high reasoning, QS-2 JWT nullifier)
+# OpenAI Codex over WebSockets (gpt-6.3-astra, high reasoning, QS-2 JWT nullifier)
 ./target/release/noldor run \
   --provider codex \
-  --model gpt-6.2-astra \
+  --model gpt-6.3-astra \
   --reasoning-effort high \
   --task-id task-001 \
   --commit-before-decrypt \

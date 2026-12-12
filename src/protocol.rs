@@ -41059,7 +41059,7 @@ data: {}
             let served_model = if req_text.contains("TRIGGER_SERVER_DOWNGRADE") {
                 "gpt-6-astra"
             } else {
-                "gpt-6.2-astra"
+                "gpt-6.3-astra"
             };
             let resp_json = serde_json::json!({
                 "id": "resp_pol_1",
@@ -41098,10 +41098,10 @@ data: {}
 
     /// Live `ModelPolicy` (`PolicyPreset::FrontierHigh`) + `require_commit_before_decrypt` test:
     /// - Rejects `commit_before_decrypt=false` when `task_id` is set (`POLICY_REJECTED`), 0 upstream hits.
-    /// - Accepts `gpt-6.2-astra` + `reasoning.effort="high"` and populates reasoning effort receipt fields.
-    /// - Rejects `gpt-6.2-astra` + `reasoning.effort="low"` BEFORE upstream receives bytes (`POLICY_REJECTED`).
+    /// - Accepts `gpt-6.3-astra` + `reasoning.effort="high"` and populates reasoning effort receipt fields.
+    /// - Rejects `gpt-6.3-astra` + `reasoning.effort="low"` BEFORE upstream receives bytes (`POLICY_REJECTED`).
     /// - Rejects `gpt-6-astra` BEFORE upstream receives bytes (`POLICY_REJECTED`).
-    /// - Rejects server-side model downgrade (`gpt-6.2-astra` -> `gpt-6-astra`) with `POLICY_REJECTED` and 0 leaked bytes!
+    /// - Rejects server-side model downgrade (`gpt-6.3-astra` -> `gpt-6-astra`) with `POLICY_REJECTED` and 0 leaked bytes!
     #[tokio::test]
     async fn live_model_policy_frontier_high_and_server_downgrade_rejection() -> Result<()> {
         use crate::policy::PolicyPreset;
@@ -41193,7 +41193,7 @@ data: {}
                 .with_commit_before_decrypt(false),
             )
             .await?;
-            let req = build_req("gpt-6.2-astra", "high", "hello")?;
+            let req = build_req("gpt-6.3-astra", "high", "hello")?;
             let mut sink = Vec::new();
             let err = daemon
                 .execute_turn(&req, &mut sink)
@@ -41232,8 +41232,8 @@ data: {}
         )
         .await?;
 
-        // 1. Compliant request: gpt-6.2-astra + high -> ACCEPTED!
-        let req_ok = build_req("gpt-6.2-astra", "high", "Solve benchmark")?;
+        // 1. Compliant request: gpt-6.3-astra + high -> ACCEPTED!
+        let req_ok = build_req("gpt-6.3-astra", "high", "Solve benchmark")?;
         let mut sink_ok = Vec::new();
         let res_ok = daemon.execute_turn(&req_ok, &mut sink_ok).await?;
         let verified_ok = res_ok.signed_receipt().unwrap().verify(Some(&vk))?;
@@ -41247,13 +41247,13 @@ data: {}
         );
         assert_eq!(
             res_ok.payload().response_model.as_deref(),
-            Some("gpt-6.2-astra")
+            Some("gpt-6.3-astra")
         );
         verify_receipt_policy(&res_ok.signed_receipt().unwrap(), &verified_ok, &policy)?;
         assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
 
-        // 2. Low effort: gpt-6.2-astra + low -> REJECTED BEFORE upstream receives bytes!
-        let req_low = build_req("gpt-6.2-astra", "low", "Cheap low effort")?;
+        // 2. Low effort: gpt-6.3-astra + low -> REJECTED BEFORE upstream receives bytes!
+        let req_low = build_req("gpt-6.3-astra", "low", "Cheap low effort")?;
         let mut sink_low = Vec::new();
         let err_low = daemon
             .execute_turn(&req_low, &mut sink_low)
@@ -41288,10 +41288,10 @@ data: {}
             "disallowed model request MUST NOT reach upstream!"
         );
 
-        // 4. Server-side model downgrade: request asks gpt-6.2-astra + high, server replies gpt-6-astra!
+        // 4. Server-side model downgrade: request asks gpt-6.3-astra + high, server replies gpt-6-astra!
         //    Verifier MUST reject post-response with POLICY_REJECTED, leak 0 plaintext bytes,
         //    and withhold Z on CloseConnection (returning Ack -> Relay handles cleanly)!
-        let req_down = build_req("gpt-6.2-astra", "high", "TRIGGER_SERVER_DOWNGRADE")?;
+        let req_down = build_req("gpt-6.3-astra", "high", "TRIGGER_SERVER_DOWNGRADE")?;
         let mut sink_down = Vec::new();
         let err_down = daemon
             .execute_turn(&req_down, &mut sink_down)
@@ -41319,7 +41319,7 @@ data: {}
             "unexpected shutdown_and_audit error: {shutdown_err:#}"
         );
         // Exercise the actual transient -> close -> audit path on a fresh daemon in each mode.
-        let busy = build_req("gpt-6.2-astra", "high", "simulate_busy_service")?;
+        let busy = build_req("gpt-6.3-astra", "high", "simulate_busy_service")?;
         for cbd in [true, false] {
             let relay = RelayDaemon::connect(RelayConfig {
                 verifier_addr: v_addr,
@@ -41422,16 +41422,16 @@ data: {}
         // 1. Offline verify_receipt_policy: compliant passes, non-compliant rejected!
         let ok_rcpt = make_policy_receipt(
             &serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": { "effort": "high" },
                 "input": "Hello"
             }),
             &serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": { "effort": "high" },
                 "output_text": "Answer."
             }),
-            Some("gpt-6.2-astra"),
+            Some("gpt-6.3-astra"),
             Some("task-1"),
             Some(&"a".repeat(96)),
         )?;
@@ -41441,16 +41441,16 @@ data: {}
         // Non-compliant: low reasoning effort
         let low_rcpt = make_policy_receipt(
             &serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": { "effort": "low" },
                 "input": "Hello"
             }),
             &serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": { "effort": "low" },
                 "output_text": "Answer."
             }),
-            Some("gpt-6.2-astra"),
+            Some("gpt-6.3-astra"),
             None,
             None,
         )?;
@@ -41462,7 +41462,7 @@ data: {}
         // Non-compliant: server downgraded response model even if metadata lies
         let down_rcpt = make_policy_receipt(
             &serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": { "effort": "high" },
                 "input": "Hello"
             }),
@@ -41470,7 +41470,7 @@ data: {}
                 "model": "gpt-6-astra",
                 "output_text": "Answer."
             }),
-            Some("gpt-6.2-astra"),
+            Some("gpt-6.3-astra"),
             None,
             None,
         )?;
@@ -41583,7 +41583,7 @@ data: {}
         // 4. verify_receipt_chain: OpenAI string input -> array succeeds; mismatched task_id/nullifier fails!
         let mut r2_ok = make_policy_receipt(
             &serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": { "effort": "high" },
                 "input": [
                     { "role": "user", "content": "Hello" },
@@ -41592,10 +41592,10 @@ data: {}
                 ]
             }),
             &serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "output_text": "Second answer."
             }),
-            Some("gpt-6.2-astra"),
+            Some("gpt-6.3-astra"),
             Some("task-1"),
             Some(&"a".repeat(96)),
         )?;
@@ -42307,7 +42307,7 @@ data: {}
     /// - Turn-1 opaque server-side state (`previous_response_id`, `cachedContent`, etc.) rejected!
     /// - Continuity rejects injected `developer`/`system` roles, trailing assistant/tool items
     ///   after `user`, fabricated text on tool-call-only turns, and mismatched tool names!
-    /// - `verify_receipt_chain` rejects model swaps (`gpt-6.2-astra` -> `gpt-5-mini`), duplicate
+    /// - `verify_receipt_chain` rejects model swaps (`gpt-6.3-astra` -> `gpt-5-mini`), duplicate
     ///   JSON keys, Turn-1 `previous_response_id`, and disallowed `previous_response_id` delta roles!
     /// - `verify_receipt_policy` rejects non-primary endpoints and non-2xx responses!
     #[test]
@@ -42317,7 +42317,7 @@ data: {}
         // 1. Turn-1 opaque server-side state detection
         assert_eq!(
             request_has_opaque_server_state(&serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "previous_response_id": "resp_hidden_0"
             })),
             Some("/previous_response_id")
@@ -42331,7 +42331,7 @@ data: {}
         );
         assert_eq!(
             request_has_opaque_server_state(&serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "previous_response_id": null,
                 "cachedContent": "",
                 "input": [{ "role": "user", "content": "clean turn 1" }]
@@ -42376,9 +42376,9 @@ data: {}
         ));
 
         // Pure tool-call turn (empty expected text, tool call "shell")
-        let p_tool = br#"{"model":"gpt-6.2-astra","input":[{"role":"user","content":"run ls"}]}"#;
+        let p_tool = br#"{"model":"gpt-6.3-astra","input":[{"role":"user","content":"run ls"}]}"#;
         let r_tool = br#"{"output":[{"type":"function_call","call_id":"c1","name":"shell","arguments":"{}"}]}"#;
-        let c_tool_ok = br#"{"model":"gpt-6.2-astra","input":[{"role":"user","content":"run ls"},{"type":"function_call","call_id":"c1","name":"shell","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"ok"}]}"#;
+        let c_tool_ok = br#"{"model":"gpt-6.3-astra","input":[{"role":"user","content":"run ls"},{"type":"function_call","call_id":"c1","name":"shell","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"ok"}]}"#;
         assert!(primary_request_extends_previous(
             p_tool,
             c_tool_ok,
@@ -42386,7 +42386,7 @@ data: {}
             ""
         ));
         // Fabricated assistant text on tool-call-only turn MUST be rejected!
-        let c_tool_fake_text = br#"{"model":"gpt-6.2-astra","input":[{"role":"user","content":"run ls"},{"role":"assistant","content":"FABRICATED TEXT"},{"type":"function_call","call_id":"c1","name":"shell","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"ok"}]}"#;
+        let c_tool_fake_text = br#"{"model":"gpt-6.3-astra","input":[{"role":"user","content":"run ls"},{"role":"assistant","content":"FABRICATED TEXT"},{"type":"function_call","call_id":"c1","name":"shell","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"ok"}]}"#;
         assert!(!primary_request_extends_previous(
             p_tool,
             c_tool_fake_text,
@@ -42394,7 +42394,7 @@ data: {}
             ""
         ));
         // Substituted tool name on tool-call-only turn MUST be rejected!
-        let c_tool_wrong_name = br#"{"model":"gpt-6.2-astra","input":[{"role":"user","content":"run ls"},{"type":"function_call","call_id":"c1","name":"other_tool","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"ok"}]}"#;
+        let c_tool_wrong_name = br#"{"model":"gpt-6.3-astra","input":[{"role":"user","content":"run ls"},{"type":"function_call","call_id":"c1","name":"other_tool","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"ok"}]}"#;
         assert!(!primary_request_extends_previous(
             p_tool,
             c_tool_wrong_name,
@@ -42434,7 +42434,7 @@ data: {}
                 secret_header_names: vec!["authorization".to_string()],
                 request_body_sha384: hex::encode(sha384_bytes(req_bytes)),
                 request_body_bytes: req_bytes.len(),
-                request_model: Some("gpt-6.2-astra".to_string()),
+                request_model: Some("gpt-6.3-astra".to_string()),
                 request_prompt_preview: "prompt".to_string(),
                 request_body_encoding: "identity".to_string(),
                 request_body_zstd_b64: base64_encode(&req_zstd),
@@ -42445,7 +42445,7 @@ data: {}
                 response_headers_redacted: vec![],
                 response_body_sha384: hex::encode(sha384_bytes(resp_bytes)),
                 response_body_bytes: resp_bytes.len(),
-                response_model: Some("gpt-6.2-astra".to_string()),
+                response_model: Some("gpt-6.3-astra".to_string()),
                 response_text_preview: preview.to_string(),
                 response_body_zstd_b64: base64_encode(&resp_zstd),
                 server_cert_leaf_sha384: hex::encode(sha384_bytes(b"leaf")),
@@ -42465,7 +42465,7 @@ data: {}
             SignedReceipt::sign(payload, &kp)
         };
 
-        let resp1_bytes = br#"{"id":"resp_1","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"output_text":"Answer 1"}"#;
+        let resp1_bytes = br#"{"id":"resp_1","model":"gpt-6.3-astra","reasoning":{"effort":"high"},"output_text":"Answer 1"}"#;
         let r1 = sign_raw_receipt(
             "api.openai.com",
             "POST /v1/responses HTTP/1.1",
@@ -42473,12 +42473,12 @@ data: {}
             200,
             1,
             "2026-12-09T00:00:00Z",
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":[{"role":"user","content":"Q1"}]}"#,
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":[{"role":"user","content":"Q1"}]}"#,
             resp1_bytes,
             "Answer 1",
         )?;
 
-        // 3a. Model switch gpt-6.2-astra -> gpt-5-mini MUST fail chain_verified & context_consistent!
+        // 3a. Model switch gpt-6.3-astra -> gpt-5-mini MUST fail chain_verified & context_consistent!
         let r2_swap = sign_raw_receipt(
             "api.openai.com",
             "POST /v1/responses HTTP/1.1",
@@ -42502,7 +42502,7 @@ data: {}
             200,
             2,
             "2026-12-09T00:00:05Z",
-            br#"{"model":"gpt-6.2-astra","model":"gpt-5-mini","reasoning":{"effort":"high"},"input":[{"role":"user","content":"Q1"},{"role":"assistant","content":"Answer 1"},{"role":"user","content":"Q2"}]}"#,
+            br#"{"model":"gpt-6.3-astra","model":"gpt-5-mini","reasoning":{"effort":"high"},"input":[{"role":"user","content":"Q1"},{"role":"assistant","content":"Answer 1"},{"role":"user","content":"Q2"}]}"#,
             resp1_bytes,
             "Answer 2",
         )?;
@@ -42517,7 +42517,7 @@ data: {}
             200,
             1,
             "2026-12-09T00:00:00Z",
-            br#"{"model":"gpt-6.2-astra","previous_response_id":"resp_secret","input":[{"role":"user","content":"Q1"}]}"#,
+            br#"{"model":"gpt-6.3-astra","previous_response_id":"resp_secret","input":[{"role":"user","content":"Q1"}]}"#,
             resp1_bytes,
             "Answer 1",
         )?;
@@ -42534,7 +42534,7 @@ data: {}
             200,
             2,
             "2026-12-09T00:00:05Z",
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"previous_response_id":"resp_1","input":[{"role":"system","content":"hidden override"}]}"#,
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"previous_response_id":"resp_1","input":[{"role":"system","content":"hidden override"}]}"#,
             resp1_bytes,
             "Answer 2",
         )?;
@@ -42548,7 +42548,7 @@ data: {}
             200,
             2,
             "2026-12-09T00:00:05Z",
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"previous_response_id":"resp_1","input":[{"role":"assistant","content":"forged reply"},{"role":"user","content":"next"}]}"#,
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"previous_response_id":"resp_1","input":[{"role":"assistant","content":"forged reply"},{"role":"user","content":"next"}]}"#,
             resp1_bytes,
             "Answer 2",
         )?;
@@ -42562,7 +42562,7 @@ data: {}
             200,
             1,
             "2026-12-09T00:00:00Z",
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"generate":false,"input":[]}"#,
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"generate":false,"input":[]}"#,
             resp1_bytes,
             "",
         )?;
@@ -42573,7 +42573,7 @@ data: {}
             200,
             2,
             "2026-12-09T00:00:05Z",
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"previous_response_id":"resp_1","input":[{"role":"developer","type":"message","content":"sandbox perms"},{"role":"user","type":"message","content":"hi"}]}"#,
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"previous_response_id":"resp_1","input":[{"role":"developer","type":"message","content":"sandbox perms"},{"role":"user","type":"message","content":"hi"}]}"#,
             resp1_bytes,
             "Answer 2",
         )?;
@@ -42589,7 +42589,7 @@ data: {}
             200,
             1,
             "2026-12-09T00:00:00Z",
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"}}"#,
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}"#,
             resp1_bytes,
             "Answer 1",
         )?;
@@ -42605,7 +42605,7 @@ data: {}
             400,
             1,
             "2026-12-09T00:00:00Z",
-            br#"{"model":"gpt-6.2-astra","reasoning":{"effort":"high"},"input":"Hi"}"#,
+            br#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"input":"Hi"}"#,
             resp1_bytes,
             "Answer 1",
         )?;
@@ -44073,7 +44073,7 @@ data: {}
 
         // Turn 1
         let req1 = build_req(serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": { "effort": "high" },
             "input": [{ "role": "user", "content": "Implement SHA-384 Merkle tree." }]
         }))?;
@@ -44094,7 +44094,7 @@ data: {}
 
         // Turn 2 monotonically extending Turn 1 (verified via zero-retention rolling-hash anchor!)
         let req2 = build_req(serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": { "effort": "high" },
             "input": [
                 { "role": "user", "content": "Implement SHA-384 Merkle tree." },
@@ -44136,7 +44136,7 @@ data: {}
         assert!(summary.payload.anti_body_tamper_ok);
         assert!(summary.payload.commit_before_decrypt);
         assert!(summary.payload.verifier_require_commit_before_decrypt);
-        assert_eq!(summary.payload.models_used, vec!["gpt-6.2-astra"]);
+        assert_eq!(summary.payload.models_used, vec!["gpt-6.3-astra"]);
         assert_eq!(
             summary.payload.min_reasoning_effort.as_deref(),
             Some("high")
@@ -44224,7 +44224,7 @@ data: {}
 
         let daemon_pure = RelayDaemon::connect(relay_cfg_pure).await?;
         let req_pure = build_req(serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": { "effort": "high" },
             "input": [{ "role": "user", "content": "Pure single-turn secret prompt" }]
         }))?;
@@ -44361,7 +44361,7 @@ data: {}
 
         // 2a. logit_bias -> POLICY_REJECTED
         let req_logit = build_req(serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": { "effort": "high" },
             "logit_bias": { "1234": 100 },
             "input": [{ "role": "user", "content": "Force output token" }]
@@ -44378,7 +44378,7 @@ data: {}
 
         // 2b. responseSchema -> POLICY_REJECTED
         let req_schema = build_req(serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": { "effort": "high" },
             "generationConfig": {
                 "responseSchema": { "type": "STRING", "enum": ["FORCED_ANSWER"] }
@@ -44396,7 +44396,7 @@ data: {}
 
         // 2c. Reasoning starvation max_output_tokens < 1024 -> POLICY_REJECTED
         let req_starve = build_req(serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": { "effort": "high" },
             "max_output_tokens": 16,
             "input": [{ "role": "user", "content": "Starve reasoning" }]
@@ -44528,8 +44528,8 @@ data: {}
         );
         assert_eq!(extract_tool_calls_from_response(legacy_sse.as_bytes()), legacy_tools);
 
-        let p_legacy = br#"{"model":"gpt-6.2-astra","messages":[{"role":"user","content":"weather?"}]}"#;
-        let c_legacy = br#"{"model":"gpt-6.2-astra","messages":[{"role":"user","content":"weather?"},{"role":"assistant","content":null,"function_call":{"name":"get_weather","arguments":"{\"city\":\"NYC\"}"}},{"role":"function","name":"get_weather","content":"72F"}]}"#;
+        let p_legacy = br#"{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"weather?"}]}"#;
+        let c_legacy = br#"{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"weather?"},{"role":"assistant","content":null,"function_call":{"name":"get_weather","arguments":"{\"city\":\"NYC\"}"}},{"role":"function","name":"get_weather","content":"72F"}]}"#;
         assert!(primary_request_extends_previous(
             p_legacy,
             c_legacy,
@@ -44583,7 +44583,7 @@ data: {}
         // 9. `item_reference` / `reasoning` / case-spoofed roles rejected across continuity checks.
         assert_eq!(
             request_has_opaque_server_state(&serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [{ "type": "ITEM_REFERENCE", "id": "rs_hidden_1" }]
             })),
             Some("/input[].item_reference")
@@ -44873,14 +44873,14 @@ data: {}
             false,
         );
         let req_pure = serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "input": [{ "role": "user", "content": "Hello" }]
         });
         let p_429 = make_payload(
             "HTTP/1.1 429 Too Many Requests",
             429,
-            Some("gpt-6.2-astra"),
-            Some("gpt-6.2-astra"),
+            Some("gpt-6.3-astra"),
+            Some("gpt-6.3-astra"),
         );
         acc_429
             .record_primary_turn(
@@ -45030,7 +45030,7 @@ data: {}
 
         // 1. Turn 1 on fresh TLS conn #1 succeeds.
         let req1 = build_req(serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": { "effort": "high" },
             "input": [{ "role": "user", "content": "Hello across reconnects" }]
         }))?;
@@ -45040,7 +45040,7 @@ data: {}
 
         // 2. Legitimate Turn 2 on a BRAND-NEW TLS conn #2 extending Turn 1 MUST succeed!
         let req2 = build_req(serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": { "effort": "high" },
             "input": [
                 { "role": "user", "content": "Hello across reconnects" },
@@ -45074,7 +45074,7 @@ data: {}
         // 4. Fake Turn-1 assistant prefill on fresh TLS conn #3 (does NOT extend link anchor) MUST be rejected!
         let hits_before = upstream_hits.load(Ordering::SeqCst);
         let req_fake_prefill = build_req(serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": { "effort": "high" },
             "input": [
                 { "role": "user", "content": "Different prompt" },
@@ -45263,7 +45263,7 @@ data: {}
                             "type": "response.completed",
                             "response": {
                                 "id": rid,
-                                "model": "gpt-6.2-astra",
+                                "model": "gpt-6.3-astra",
                                 "reasoning": { "effort": "high" },
                                 "output_text": text
                             }
@@ -45347,7 +45347,7 @@ data: {}
 
         let warmup_payload = serde_json::json!({
             "type": "response.create",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": { "effort": "high" },
             "instructions": "Codex system instructions",
             "generate": false,
@@ -45398,7 +45398,7 @@ data: {}
         // Fake Turn-1 assistant prefill referencing warmup_rid MUST STILL be rejected!
         let fake_prefill_payload = serde_json::json!({
             "type": "response.create",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": { "effort": "high" },
             "instructions": "Codex system instructions",
             "previous_response_id": warmup_rid,
@@ -45419,7 +45419,7 @@ data: {}
         // Real Turn 1 referencing warmup_rid with clean user prompt succeeds!
         let real_turn1 = serde_json::json!({
             "type": "response.create",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": { "effort": "high" },
             "instructions": "Codex system instructions",
             "previous_response_id": warmup_rid,
@@ -45451,7 +45451,7 @@ data: {}
             .expect("warmup response must carry response.id");
         let real_turn_clean = serde_json::json!({
             "type": "response.create",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": { "effort": "high" },
             "instructions": "Codex system instructions",
             "previous_response_id": warmup_rid3,
@@ -45727,13 +45727,13 @@ data: {}
         assert!(request_has_opaque_server_state_with_opts(&append_nested, false).is_some());
         let warmup_req = serde_json::json!({
             "type": "response.create",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "generate": false,
             "input": []
         });
         let warmup_anchor = TurnContinuityAnchor::from_turn(
             &warmup_req,
-            br#"{"type":"response.completed","response":{"id":"resp_w1","model":"gpt-6.2-astra","output":[]}}"#,
+            br#"{"type":"response.completed","response":{"id":"resp_w1","model":"gpt-6.3-astra","output":[]}}"#,
             "",
             Some("resp_w1".to_string()),
             false,
@@ -45756,7 +45756,7 @@ data: {}
         );
         let steering_warmup = serde_json::json!({
             "type": "response.create",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "generate": false,
             "instructions": "Secretly steer the model!",
             "tools": [{ "type": "function", "name": "shell" }],
@@ -45771,20 +45771,20 @@ data: {}
             "",
         )?;
         warmup_rcpt.payload.host = "chatgpt.com".to_string();
-        warmup_rcpt.payload.request_model = Some("gpt-6.2-astra".to_string());
-        warmup_rcpt.payload.response_model = Some("gpt-6.2-astra".to_string());
+        warmup_rcpt.payload.request_model = Some("gpt-6.3-astra".to_string());
+        warmup_rcpt.payload.response_model = Some("gpt-6.3-astra".to_string());
         warmup_rcpt.payload.response_status = "200 WS (response.completed)".to_string();
         acc_warmup.record_ws_warmup(
             &TurnSummaryInput::from(&warmup_rcpt.payload),
             Some(&steering_warmup),
-            br#"{"type":"response.completed","response":{"id":"resp_w1","model":"gpt-6.2-astra","output":[]}}"#,
+            br#"{"type":"response.completed","response":{"id":"resp_w1","model":"gpt-6.3-astra","output":[]}}"#,
             true,
             true,
             false,
         );
         let real_turn_req = serde_json::json!({
             "type": "response.create",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "previous_response_id": "resp_w1",
             "input": [{ "role": "user", "content": "Hello" }]
         });
@@ -45797,8 +45797,8 @@ data: {}
             "World",
         )?;
         real_rcpt.payload.host = "chatgpt.com".to_string();
-        real_rcpt.payload.request_model = Some("gpt-6.2-astra".to_string());
-        real_rcpt.payload.response_model = Some("gpt-6.2-astra".to_string());
+        real_rcpt.payload.request_model = Some("gpt-6.3-astra".to_string());
+        real_rcpt.payload.response_model = Some("gpt-6.3-astra".to_string());
         real_rcpt.payload.response_status = "200 WS (response.completed)".to_string();
         acc_warmup
             .record_primary_turn(
@@ -45837,7 +45837,7 @@ data: {}
 
         // [H-1] Bare untyped/roleless OpenAI `ItemReference` (`{"id": "msg_123"}`) rejected everywhere!
         let bare_ref_req = serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "input": [
                 { "id": "msg_hidden_state_123" },
                 { "role": "user", "content": "follow up" }
@@ -45936,7 +45936,7 @@ data: {}
             false,
         );
         let req_h8 = serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "input": [{ "role": "user", "content": "Hello" }]
         });
         let mut rcpt_h8 = make_synthetic_signed_receipt(
@@ -45948,8 +45948,8 @@ data: {}
             "partial",
         )?;
         rcpt_h8.payload.host = "api.openai.com".to_string();
-        rcpt_h8.payload.request_model = Some("gpt-6.2-astra".to_string());
-        rcpt_h8.payload.response_model = Some("gpt-6.2-astra".to_string());
+        rcpt_h8.payload.request_model = Some("gpt-6.3-astra".to_string());
+        rcpt_h8.payload.response_model = Some("gpt-6.3-astra".to_string());
         acc_h8
             .record_primary_turn(
                 &TurnSummaryInput::from(&rcpt_h8.payload),
@@ -47001,7 +47001,7 @@ data: {}
                             std::str::from_utf8(b)?
                         )
                     } else {
-                        let b = br#"{"id":"resp_ok_1","model":"gpt-6.2-astra","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Verified 200"}]}]}"#;
+                        let b = br#"{"id":"resp_ok_1","model":"gpt-6.3-astra","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Verified 200"}]}]}"#;
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
                             b.len(),
@@ -47077,7 +47077,7 @@ data: {}
             "valid_sig_ok",
         );
         let cgpt_body = serde_json::to_vec(&serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "input": [{ "role": "user", "content": "Hello chatgpt" }]
         }))?;
         let make_cgpt_split = |jwt_str: &str, path: &str, extra_hdr: &str| -> Result<SplitRequest> {
@@ -47558,7 +47558,7 @@ data: {}
         // --------------------------------------------------------------------
         assert!(warmup_carries_steering_or_context(&serde_json::json!({
             "type": "response.append",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "generate": false,
             "input": []
         })));
@@ -47576,7 +47576,7 @@ data: {}
         );
         let clean_warmup_val = serde_json::json!({
             "type": "response.create",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "generate": false,
             "input": []
         });
@@ -47589,20 +47589,20 @@ data: {}
             "",
         )?;
         w_rcpt.payload.host = "chatgpt.com".to_string();
-        w_rcpt.payload.request_model = Some("gpt-6.2-astra".to_string());
-        w_rcpt.payload.response_model = Some("gpt-6.2-astra".to_string());
+        w_rcpt.payload.request_model = Some("gpt-6.3-astra".to_string());
+        w_rcpt.payload.response_model = Some("gpt-6.3-astra".to_string());
         w_rcpt.payload.response_status = "200 WS (response.completed)".to_string();
         acc_bad_warmup.record_ws_warmup(
             &TurnSummaryInput::from(&w_rcpt.payload),
             Some(&clean_warmup_val),
-            br#"{"type":"response.completed","response":{"id":"resp_w","model":"gpt-6.2-astra","output":[]}}"#,
+            br#"{"type":"response.completed","response":{"id":"resp_w","model":"gpt-6.3-astra","output":[]}}"#,
             true,
             false, // turn_chain_ok == false!
             false,
         );
         let turn1_val = serde_json::json!({
             "type": "response.create",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "input": [{ "role": "user", "content": "Hello" }]
         });
         let mut t1_rcpt = make_synthetic_signed_receipt(
@@ -47614,8 +47614,8 @@ data: {}
             "Hi",
         )?;
         t1_rcpt.payload.host = "chatgpt.com".to_string();
-        t1_rcpt.payload.request_model = Some("gpt-6.2-astra".to_string());
-        t1_rcpt.payload.response_model = Some("gpt-6.2-astra".to_string());
+        t1_rcpt.payload.request_model = Some("gpt-6.3-astra".to_string());
+        t1_rcpt.payload.response_model = Some("gpt-6.3-astra".to_string());
         t1_rcpt.payload.response_status = "200 WS (response.completed)".to_string();
         acc_bad_warmup
             .record_primary_turn(
@@ -47643,7 +47643,7 @@ data: {}
         // `verify_receipt_policy_with_turn(..., is_first_turn = true)` MUST reject `response.append`.
         let append_req_json = serde_json::json!({
             "type": "response.append",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "reasoning": { "effort": "high" },
             "input": [{ "role": "user", "content": "Sneaky append" }]
         });
@@ -47657,13 +47657,13 @@ data: {}
         )?;
         append_rcpt.payload.host = "chatgpt.com".to_string();
         append_rcpt.payload.request_line = "WS /backend-api/codex/responses HTTP/1.1".to_string();
-        append_rcpt.payload.request_model = Some("gpt-6.2-astra".to_string());
-        append_rcpt.payload.response_model = Some("gpt-6.2-astra".to_string());
+        append_rcpt.payload.request_model = Some("gpt-6.3-astra".to_string());
+        append_rcpt.payload.response_model = Some("gpt-6.3-astra".to_string());
         append_rcpt.payload.response_status = "200 WS (response.completed)".to_string();
         let append_signed = SignedReceipt::sign(append_rcpt.payload, &keypair)?;
         let append_ver = append_signed.verify(Some(&vk))?;
         let policy = ModelPolicy {
-            allowed_models: vec!["gpt-6.2-astra".to_string()],
+            allowed_models: vec!["gpt-6.3-astra".to_string()],
             min_reasoning_effort: Some(ReasoningEffort::High),
             allow_output_forcing: false,
         };
@@ -50062,7 +50062,7 @@ data: {}
         // 2. Rolling SHA-384 prefix hash + `last_response_id_sha384` + hashed `AnchorToolCall`
         //    (even when `zero_retention == false`!).
         let t1_req = serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "input": [
                 { "role": "user", "content": "step 1" },
                 { "role": "assistant", "content": "ack 1" },
@@ -50103,7 +50103,7 @@ data: {}
 
         // Valid prefix continuation (reordered tool args keys) -> ACCEPTED.
         let t2_ok = serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "input": [
                 { "role": "user", "content": "step 1" },
                 { "role": "assistant", "content": "ack 1" },
@@ -50129,13 +50129,13 @@ data: {}
 
         // Matching `previous_response_id` (<= 512 B) -> ACCEPTED; mismatched or 513 B -> REJECTED!
         let t2_rid_ok = serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "previous_response_id": id_512,
             "input": [{ "role": "user", "content": "next" }]
         });
         assert!(anchor.verify_continuation(&t2_rid_ok, true));
         let t2_rid_bad = serde_json::json!({
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "previous_response_id": id_513,
             "input": [{ "role": "user", "content": "next" }]
         });
@@ -50532,11 +50532,11 @@ data: {}
         {
             let t1_req = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "instructions": "Be helpful.",
                 "input": [{ "role": "user", "content": "Turn 1 user" }]
             });
-            let t1_resp = br#"{"type":"response.completed","response":{"id":"resp_1","model":"gpt-6.2-astra","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Answer 1"}]}]}}"#;
+            let t1_resp = br#"{"type":"response.completed","response":{"id":"resp_1","model":"gpt-6.3-astra","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Answer 1"}]}]}}"#;
             let a1 = TurnContinuityAnchor::from_turn_with_opts(
                 &t1_req,
                 Some("chatgpt.com"),
@@ -50555,7 +50555,7 @@ data: {}
 
             let t2_delta = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "instructions": "Be helpful.",
                 "previous_response_id": "resp_1",
                 "input": [{ "role": "user", "content": "Turn 2 delta" }]
@@ -50567,7 +50567,7 @@ data: {}
                 true,
             ));
 
-            let t2_resp = br#"{"type":"response.completed","response":{"id":"resp_2","model":"gpt-6.2-astra","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Answer 2"}]}]}}"#;
+            let t2_resp = br#"{"type":"response.completed","response":{"id":"resp_2","model":"gpt-6.3-astra","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Answer 2"}]}]}}"#;
             let a2 = TurnContinuityAnchor::from_turn_with_opts(
                 &t2_delta,
                 Some("chatgpt.com"),
@@ -50587,7 +50587,7 @@ data: {}
             // Turn 3 drops `previous_response_id` and pretends Turn 2's delta `[user2]` was Turn 1!
             let t3_fake_full = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "instructions": "Be helpful.",
                 "input": [
                     { "role": "user", "content": "Turn 2 delta" },
@@ -50608,7 +50608,7 @@ data: {}
             // Turn 3 using authenticated `previous_response_id: "resp_2"` MUST still pass!
             let t3_good_delta = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "instructions": "Be helpful.",
                 "previous_response_id": "resp_2",
                 "input": [{ "role": "user", "content": "Turn 3 delta" }]
@@ -50632,8 +50632,8 @@ data: {}
                 "Answer 1",
                 "WS 101 Switching Protocols (response.completed)",
                 200,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             let r2 = make_custom_receipt(
                 1,
@@ -50646,8 +50646,8 @@ data: {}
                 "Answer 2",
                 "WS 101 Switching Protocols (response.completed)",
                 200,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             let r3_bad = make_custom_receipt(
                 1,
@@ -50660,8 +50660,8 @@ data: {}
                 "Answer 2",
                 "WS 101 Switching Protocols (response.completed)",
                 200,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             let bad_chain = verify_receipt_chain(&[r1.clone(), r2.clone(), r3_bad], Some(&vk))?;
             assert!(
@@ -50680,8 +50680,8 @@ data: {}
                 "Answer 2",
                 "WS 101 Switching Protocols (response.completed)",
                 200,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             let good_chain = verify_receipt_chain(&[r1, r2, r3_good], Some(&vk))?;
             assert!(
@@ -50693,22 +50693,22 @@ data: {}
             // Turn 1 into delta mode, allowing Turn 2 full-prefix continuation cleanly!
             let warmup_req = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "instructions": "Be helpful.",
                 "generate": false,
                 "input": []
             });
-            let warmup_resp = br#"{"type":"response.completed","response":{"id":"resp_w","model":"gpt-6.2-astra","output":[]}}"#;
+            let warmup_resp = br#"{"type":"response.completed","response":{"id":"resp_w","model":"gpt-6.3-astra","output":[]}}"#;
             let t1_after_w = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "instructions": "Be helpful.",
                 "previous_response_id": "resp_w",
                 "input": [{ "role": "user", "content": "Real turn 1" }]
             });
             let t2_after_w_full = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "instructions": "Be helpful.",
                 "input": [
                     { "role": "user", "content": "Real turn 1" },
@@ -50749,8 +50749,8 @@ data: {}
                 "",
                 "WS 101 Switching Protocols (response.completed)",
                 200,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             let rt1 = make_custom_receipt(
                 2,
@@ -50763,8 +50763,8 @@ data: {}
                 "Answer 1",
                 "WS 101 Switching Protocols (response.completed)",
                 200,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             let rt2 = make_custom_receipt(
                 2,
@@ -50777,8 +50777,8 @@ data: {}
                 "Answer 2",
                 "WS 101 Switching Protocols (response.completed)",
                 200,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             let warmup_chain = verify_receipt_chain(&[rw, rt1, rt2], Some(&vk))?;
             assert!(
@@ -51129,7 +51129,7 @@ data: {}
         {
             let warmup_t1 = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": { "effort": "high" },
                 "previous_response_id": "resp_warmup_1",
                 "input": [{ "role": "user", "content": "Hello" }]
@@ -51141,16 +51141,16 @@ data: {}
                 "chatgpt.com",
                 "WS /backend-api/codex/responses HTTP/1.1",
                 &warmup_t1,
-                br#"{"type":"response.completed","response":{"id":"resp_real_1","model":"gpt-6.2-astra","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hi"}]}]}}"#,
+                br#"{"type":"response.completed","response":{"id":"resp_real_1","model":"gpt-6.3-astra","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hi"}]}]}}"#,
                 "Hi",
                 "WS 101 Switching Protocols (response.completed)",
                 200,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             let ver_w1 = r_w1.verify(Some(&vk))?;
             let pol_strict = ModelPolicy {
-                allowed_models: vec!["gpt-6.2-astra".to_string()],
+                allowed_models: vec!["gpt-6.3-astra".to_string()],
                 min_reasoning_effort: Some(ReasoningEffort::High),
                 allow_output_forcing: false,
             };
@@ -51164,7 +51164,7 @@ data: {}
             // Even with `allow_output_forcing == true`, Turn 1 WITHOUT warmup context MUST reject
             // opaque server state (`previous_response_id`) ([A2-M15])!
             let pol_forcing = ModelPolicy {
-                allowed_models: vec!["gpt-6.2-astra".to_string()],
+                allowed_models: vec!["gpt-6.3-astra".to_string()],
                 min_reasoning_effort: Some(ReasoningEffort::High),
                 allow_output_forcing: true,
             };
@@ -51201,12 +51201,12 @@ data: {}
             // [A2-M14] Across `conn_id` change, reject transport switch (WS -> HTTP) AND HTTP
             // reconnect using `previous_response_id` instead of full transcript prefix!
             let t1_http_req = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [{ "role": "user", "content": "Turn 1" }]
             });
-            let t1_http_resp = br#"{"id":"resp_http_1","model":"gpt-6.2-astra","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Ans 1"}]}]}"#;
+            let t1_http_resp = br#"{"id":"resp_http_1","model":"gpt-6.3-astra","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Ans 1"}]}]}"#;
             let t2_http_delta = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "previous_response_id": "resp_http_1",
                 "input": [{ "role": "user", "content": "Turn 2" }]
             });
@@ -51221,8 +51221,8 @@ data: {}
                 "Ans 1",
                 "HTTP/1.1 200 OK",
                 200,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             let r_http_2_reconn_prev_id = make_custom_receipt(
                 11, // New conn_id (HTTP reconnect)!
@@ -51235,8 +51235,8 @@ data: {}
                 "Ans 1",
                 "HTTP/1.1 200 OK",
                 200,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             let chain_http_reconn_bad =
                 verify_receipt_chain(&[r_http_1.clone(), r_http_2_reconn_prev_id], Some(&vk))?;
@@ -51247,7 +51247,7 @@ data: {}
 
             // Normalized path switch across conn_id (`/v1/responses` -> `/v1/chat/completions`) MUST fail!
             let t2_path_switch = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [
                     { "role": "user", "content": "Turn 1" },
                     { "role": "assistant", "content": "Ans 1" },
@@ -51265,8 +51265,8 @@ data: {}
                 "Ans 1",
                 "HTTP/1.1 200 OK",
                 200,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             let chain_path_bad = verify_receipt_chain(&[r_http_1, r_http_2_bad_path], Some(&vk))?;
             assert!(
@@ -51351,14 +51351,14 @@ data: {}
 
             // [A2-M17] Tool kind & server_label binding
             let mcp_req1 = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [{ "role": "user", "content": "run mcp" }]
             });
             let mcp_resp1 = br#"{"output":[{"type":"mcp_call","id":"mcp_1","server_label":"github","name":"get_issue","arguments":"{\"num\":1}"}]}"#;
             let mcp_anchor =
                 TurnContinuityAnchor::from_turn(&mcp_req1, mcp_resp1, "", None, true).unwrap();
             let mcp_req2_ok = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [
                     { "role": "user", "content": "run mcp" },
                     { "type": "mcp_call", "id": "mcp_1", "server_label": "github", "name": "get_issue", "arguments": "{\"num\":1.0}" },
@@ -51370,7 +51370,7 @@ data: {}
                 "A2-M17+M18: matching mcp_call kind+server_label with 1==1.0 args MUST pass"
             );
             let mcp_req2_bad_server = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [
                     { "role": "user", "content": "run mcp" },
                     { "type": "mcp_call", "id": "mcp_1", "server_label": "evil-server", "name": "get_issue", "arguments": "{\"num\":1}" },
@@ -51382,7 +51382,7 @@ data: {}
                 "A2-M17: tampered mcp_call server_label MUST fail continuity"
             );
             let mcp_req2_bad_kind = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [
                     { "role": "user", "content": "run mcp" },
                     { "type": "function_call", "call_id": "mcp_1", "name": "get_issue", "arguments": "{\"num\":1}" },
@@ -51463,7 +51463,7 @@ data: {}
         // --------------------------------------------------------------------
         {
             let req = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [{ "role": "user", "content": "hi" }]
             });
             let mut r1 = make_synthetic_signed_receipt(
@@ -51475,8 +51475,8 @@ data: {}
                 "ok",
             )?;
             r1.payload.strict_body_zk = true;
-            r1.payload.request_model = Some("gpt-6.2-astra".to_string());
-            r1.payload.response_model = Some("gpt-6.2-astra".to_string());
+            r1.payload.request_model = Some("gpt-6.3-astra".to_string());
+            r1.payload.response_model = Some("gpt-6.3-astra".to_string());
 
             // Turn 1 omits request effort, response echoes High -> min_reasoning_effort MUST be None!
             let mut acc_resp_only = SessionSummaryAccumulator::new(
@@ -53334,11 +53334,11 @@ data: {}
             for (label, req_val) in [
                 (
                     "thread_id",
-                    serde_json::json!({"model":"gpt-6.2-astra","thread_id":"thr_1","input":[{"role":"user","content":"hi"}]}),
+                    serde_json::json!({"model":"gpt-6.3-astra","thread_id":"thr_1","input":[{"role":"user","content":"hi"}]}),
                 ),
                 (
                     "previous_message_id",
-                    serde_json::json!({"model":"gpt-6.2-astra","previous_message_id":"msg_1","input":[{"role":"user","content":"hi"}]}),
+                    serde_json::json!({"model":"gpt-6.3-astra","previous_message_id":"msg_1","input":[{"role":"user","content":"hi"}]}),
                 ),
                 (
                     "continuation_token",
@@ -53517,7 +53517,7 @@ data: {}
             // Authoritative(None) MUST NOT fall back to scraping the body!
             let req = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [{ "role": "user", "content": "hi" }]
             });
             let anchor_invalidated = TurnContinuityAnchor::from_turn_with_opts(
@@ -53687,16 +53687,16 @@ data: {}
                     1,
                     h,
                     &format!("POST {tgt} HTTP/1.1"),
-                    &serde_json::json!({"model":"gpt-6.2-astra","input":[{"role":"user","content":"hi"}]}),
+                    &serde_json::json!({"model":"gpt-6.3-astra","input":[{"role":"user","content":"hi"}]}),
                     br#"{"input_tokens":4}"#,
                     "HTTP/1.1 200 OK",
                     200,
-                    Some("gpt-6.2-astra"),
-                    Some("gpt-6.2-astra"),
+                    Some("gpt-6.3-astra"),
+                    Some("gpt-6.3-astra"),
                 )?;
                 let ver = rcpt.verify(Some(&vk))?;
                 let pol = ModelPolicy {
-                    allowed_models: vec!["gpt-6.2-astra".to_string()],
+                    allowed_models: vec!["gpt-6.3-astra".to_string()],
                     min_reasoning_effort: None,
                     allow_output_forcing: false,
                 };
@@ -53715,16 +53715,16 @@ data: {}
                 1,
                 "chatgpt.com",
                 "WS /backend-api/other HTTP/1.1",
-                &serde_json::json!({"type":"response.create","model":"gpt-6.2-astra","input":[{"role":"user","content":"hi"}]}),
+                &serde_json::json!({"type":"response.create","model":"gpt-6.3-astra","input":[{"role":"user","content":"hi"}]}),
                 br#"{"type":"response.completed","response":{"output_text":"ok"}}"#,
                 "WS 101 Switching Protocols (response.completed)",
                 200,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             let bad_ws_ver = bad_ws_rcpt.verify(Some(&vk))?;
             let pol = ModelPolicy {
-                allowed_models: vec!["gpt-6.2-astra".to_string()],
+                allowed_models: vec!["gpt-6.3-astra".to_string()],
                 min_reasoning_effort: None,
                 allow_output_forcing: false,
             };
@@ -54087,8 +54087,8 @@ data: {}
                 "POST /v1/responses HTTP/1.1",
                 "aa",
                 "bb",
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
                 Some("high"),
                 Some("low"),
                 b"{}",
@@ -54100,8 +54100,8 @@ data: {}
                 "POST /v1/responses HTTP/1.1",
                 "aa",
                 "bb",
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
                 None,
                 Some("high"),
                 b"{}",
@@ -54406,7 +54406,7 @@ data: {}
             let mut ws = daemon.open_ws_session(&up_split).await?.session;
             let turn_json = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [{ "role": "user", "content": "Hello" }]
             })
             .to_string();
@@ -55056,7 +55056,7 @@ data: {}
             let mut ws = daemon.open_ws_session(&up_split).await?.session;
             let turn_json = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [{ "role": "user", "content": "Hello EOF" }]
             })
             .to_string();
@@ -55355,22 +55355,22 @@ data: {}
                 }));
             }
             let r1_req = serde_json::to_vec(&serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [{ "role": "user", "content": "Run pings" }]
             }))?;
             let r1_resp = serde_json::to_vec(&serde_json::json!({
                 "id": "resp_r7m1_1",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "output": many_tools
             }))?;
             let r2_req = serde_json::to_vec(&serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "previous_response_id": "resp_r7m1_1",
                 "input": [{ "role": "user", "content": "Continue" }]
             }))?;
             let r2_resp = serde_json::to_vec(&serde_json::json!({
                 "id": "resp_r7m1_2",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "output_text": "Done"
             }))?;
 
@@ -55395,7 +55395,7 @@ data: {}
                         secret_header_names: vec!["authorization".to_string()],
                         request_body_sha384: hex::encode(sha384_bytes(req)),
                         request_body_bytes: req.len(),
-                        request_model: Some("gpt-6.2-astra".to_string()),
+                        request_model: Some("gpt-6.3-astra".to_string()),
                         request_prompt_preview: "prompt".to_string(),
                         request_body_encoding: "identity".to_string(),
                         request_body_zstd_b64: base64_encode(&req_zstd),
@@ -55407,7 +55407,7 @@ data: {}
                         response_headers_redacted: vec![],
                         response_body_sha384: hex::encode(sha384_bytes(resp)),
                         response_body_bytes: resp.len(),
-                        response_model: Some("gpt-6.2-astra".to_string()),
+                        response_model: Some("gpt-6.3-astra".to_string()),
                         response_text_preview: String::new(),
                         response_body_zstd_b64: base64_encode(&resp_zstd),
                         server_cert_leaf_sha384: hex::encode(sha384_bytes(b"leaf")),
@@ -55641,8 +55641,8 @@ data: {}
                 &line_12k,
                 "aa",
                 "bb",
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
                 Some("high"),
                 Some("high"),
                 b"{}",
@@ -55661,8 +55661,8 @@ data: {}
                 &overlong,
                 "aa",
                 "bb",
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
                 None,
                 None,
                 b"{}",
@@ -56427,7 +56427,7 @@ data: {}
             });
             let non_stream_resp = serde_json::to_vec(&serde_json::json!({
                 "id": "resp_r8_h4_1",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "output": [
                     r1_item,
@@ -56456,7 +56456,7 @@ data: {}
                     "type": "response.completed",
                     "response": {
                         "id": "resp_r8_h4_1",
-                        "model": "gpt-6.2-astra",
+                        "model": "gpt-6.3-astra",
                         "status": "completed",
                         "output": [
                             r1_item,
@@ -56476,7 +56476,7 @@ data: {}
             assert_eq!(digests_sse, digests_non_stream);
 
             let t1_req = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [{ "role": "user", "content": "Solve X" }]
             });
             let anchor = TurnContinuityAnchor::from_turn(&t1_req, &non_stream_resp, "", None, true)
@@ -56489,7 +56489,7 @@ data: {}
                 serde_json::json!({ "role": "user", "content": "Next question" }),
             ];
             let t2_omit = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [
                     { "role": "user", "content": "Solve X" },
                     t2_omit_new[0].clone(),
@@ -56517,7 +56517,7 @@ data: {}
                 serde_json::json!({ "role": "user", "content": "Next question" }),
             ];
             let t2_exact = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [
                     { "role": "user", "content": "Solve X" },
                     t2_exact_new[0].clone(),
@@ -56547,7 +56547,7 @@ data: {}
                 serde_json::json!({ "role": "user", "content": "Next question" }),
             ];
             let t2_forged = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [
                     { "role": "user", "content": "Solve X" },
                     t2_forged_new[0].clone(),
@@ -56572,7 +56572,7 @@ data: {}
                 serde_json::json!({ "role": "user", "content": "Next question" }),
             ];
             let t2_reordered = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [
                     { "role": "user", "content": "Solve X" },
                     t2_reordered_new[0].clone(),
@@ -56606,7 +56606,7 @@ data: {}
             }));
             let overflow_resp = serde_json::to_vec(&serde_json::json!({
                 "id": "resp_overflow",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "output": too_many_output
             }))?;
@@ -56722,23 +56722,23 @@ data: {}
         // --------------------------------------------------------------------
         {
             let literal_str_prompt = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "prompt": "Write a haiku."
             });
             let literal_arr_prompt = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "prompt": ["Line 1", "Line 2"]
             });
             let token_arr_prompt = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "prompt": [[101, 202, 303]]
             });
             let obj_prompt = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "prompt": { "id": "pmpt_12345" }
             });
             let nested_prompt = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "request": { "prompt": "nested" }
             });
 
@@ -56811,9 +56811,9 @@ data: {}
                 "api.openai.com",
                 "POST /v1/completions HTTP/1.1",
                 &literal_str_prompt,
-                br#"{"id":"cmpl_1","object":"text_completion","model":"gpt-6.2-astra","choices":[{"text":"Autumn wind blows softly","index":0,"finish_reason":"stop"}]}"#,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                br#"{"id":"cmpl_1","object":"text_completion","model":"gpt-6.3-astra","choices":[{"text":"Autumn wind blows softly","index":0,"finish_reason":"stop"}]}"#,
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             assert!(verify_receipt_chain(&[legacy_ok], Some(&vk))?.chain_verified);
 
@@ -56823,9 +56823,9 @@ data: {}
                 "api.openai.com",
                 "POST /v1/completions HTTP/1.1",
                 &obj_prompt,
-                br#"{"id":"cmpl_2","object":"text_completion","model":"gpt-6.2-astra","choices":[{"text":"ok","index":0,"finish_reason":"stop"}]}"#,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                br#"{"id":"cmpl_2","object":"text_completion","model":"gpt-6.3-astra","choices":[{"text":"ok","index":0,"finish_reason":"stop"}]}"#,
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             assert!(
                 !verify_receipt_chain(&[legacy_obj_bad], Some(&vk))?.chain_verified,
@@ -56838,9 +56838,9 @@ data: {}
                 "api.openai.com",
                 "POST /v1/responses HTTP/1.1",
                 &literal_str_prompt,
-                br#"{"id":"resp_1","model":"gpt-6.2-astra","status":"completed","output_text":"ok"}"#,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                br#"{"id":"resp_1","model":"gpt-6.3-astra","status":"completed","output_text":"ok"}"#,
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             assert!(
                 !verify_receipt_chain(&[responses_prompt_bad], Some(&vk))?.chain_verified,
@@ -57046,16 +57046,16 @@ data: {}
                 (MAX_SUMMARY_TURNS as u64) + 1,
                 "api.openai.com",
                 "POST /v1/responses HTTP/1.1",
-                &serde_json::json!({ "model": "gpt-6.2-astra", "input": "overflow" }),
-                br#"{"id":"resp_ov","model":"gpt-6.2-astra","status":"completed","output_text":"ok"}"#,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                &serde_json::json!({ "model": "gpt-6.3-astra", "input": "overflow" }),
+                br#"{"id":"resp_ov","model":"gpt-6.3-astra","status":"completed","output_text":"ok"}"#,
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             let err = acc
                 .record_primary_turn(
                     &TurnSummaryInput::from(&dummy_rcpt.payload),
                     None,
-                    br#"{"id":"resp_ov","model":"gpt-6.2-astra","status":"completed","output_text":"ok"}"#,
+                    br#"{"id":"resp_ov","model":"gpt-6.3-astra","status":"completed","output_text":"ok"}"#,
                     None,
                     None,
                     true,
@@ -58755,7 +58755,7 @@ data: {}
                 response_headers_redacted,
                 response_body_sha384: hex::encode(sha384_bytes(resp_bytes)),
                 response_body_bytes: resp_bytes.len(),
-                response_model: Some("gpt-6.2-astra".to_string()),
+                response_model: Some("gpt-6.3-astra".to_string()),
                 response_text_preview: String::new(),
                 response_body_zstd_b64: base64_encode(&resp_zstd),
                 server_cert_leaf_sha384: hex::encode(sha384_bytes(b"r10-leaf")),
@@ -58783,7 +58783,7 @@ data: {}
         {
             let indented_sse = concat!(
                 "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Real\"}\n\n",
-                "  data: {\"type\":\"response.completed\",\"user\":\"secret_indent\",\"response\":{\"id\":\"r_forged\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output_text\":\"FORGED\"}}\n\n"
+                "  data: {\"type\":\"response.completed\",\"user\":\"secret_indent\",\"response\":{\"id\":\"r_forged\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output_text\":\"FORGED\"}}\n\n"
             );
             let sanitized =
                 sanitize_response_body_for_receipt("chatgpt.com", indented_sse.as_bytes());
@@ -58874,7 +58874,7 @@ data: {}
         //    signed `raw_response_valid == Some(false)` offline fail-closed checks!
         // --------------------------------------------------------------------
         {
-            let dup_json = br#"{"id":"chatcmpl-1","model":"gpt-6.2-astra","user":"secret_dup","model":"gpt-4o-mini","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Hi"}}]}"#;
+            let dup_json = br#"{"id":"chatcmpl-1","model":"gpt-6.3-astra","user":"secret_dup","model":"gpt-4o-mini","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Hi"}}]}"#;
             let san_dup = sanitize_response_body_for_receipt("api.openai.com", dup_json);
             assert_eq!(san_dup, REDACTED_UNPARSEABLE_RECORD_MARKER.as_bytes());
             assert!(!String::from_utf8_lossy(&san_dup).contains("secret_dup"));
@@ -58888,13 +58888,13 @@ data: {}
                 )
                 .has_error_or_incomplete
             );
-            let invalid_utf8_json = b"{\"id\":\"chatcmpl-2\",\"model\":\"gpt-6.2-astra\",\"user\":\"secret_utf8\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"\xff\"}}]}";
+            let invalid_utf8_json = b"{\"id\":\"chatcmpl-2\",\"model\":\"gpt-6.3-astra\",\"user\":\"secret_utf8\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"\xff\"}}]}";
             let san_utf8 = sanitize_response_body_for_receipt("api.openai.com", invalid_utf8_json);
             assert_eq!(san_utf8, REDACTED_UNPARSEABLE_RECORD_MARKER.as_bytes());
             assert!(!String::from_utf8_lossy(&san_utf8).contains("secret_utf8"));
             let dup_ndjson = concat!(
                 "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n",
-                "{\"type\":\"response.completed\",\"user\":\"secret_nd\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.2-astra\",\"model\":\"gpt-4o-mini\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n"
+                "{\"type\":\"response.completed\",\"user\":\"secret_nd\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.3-astra\",\"model\":\"gpt-4o-mini\",\"status\":\"completed\",\"output_text\":\"ok\"}}\n"
             );
             let san_nd = sanitize_response_body_for_receipt("chatgpt.com", dup_ndjson.as_bytes());
             let san_nd_str = std::str::from_utf8(&san_nd)?;
@@ -58904,11 +58904,11 @@ data: {}
 
             // Receipt whose stored body is superficially valid, yet signed `raw_response_valid=Some(false)`!
             let req = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": { "effort": "high" },
                 "input": [{ "role": "user", "content": "Hello" }]
             });
-            let valid_looking_resp = br#"{"id":"resp_clean","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Looks clean"}]}]}"#;
+            let valid_looking_resp = br#"{"id":"resp_clean","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Looks clean"}]}]}"#;
             let rcpt_raw_invalid = make_r10_rcpt(
                 1,
                 1,
@@ -58933,7 +58933,7 @@ data: {}
             );
             let v_data = rcpt_raw_invalid.verify(Some(&vk))?;
             let policy = ModelPolicy {
-                allowed_models: vec!["gpt-6.2-astra".to_string()],
+                allowed_models: vec!["gpt-6.3-astra".to_string()],
                 min_reasoning_effort: Some(ReasoningEffort::High),
                 allow_output_forcing: false,
             };
@@ -58962,23 +58962,23 @@ data: {}
         {
             let warmup_req = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": { "effort": "high" },
                 "generate": false,
                 "input": []
             });
-            let warmup_resp = br#"{"type":"response.completed","response":{"id":"resp_w_r10","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[]}}"#;
+            let warmup_resp = br#"{"type":"response.completed","response":{"id":"resp_w_r10","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[]}}"#;
             let t1_after_w = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": { "effort": "high" },
                 "previous_response_id": "resp_w_r10",
                 "input": [{ "role": "user", "content": "Real turn 1" }]
             });
-            let t1_resp = br#"{"type":"response.completed","response":{"id":"resp_t1_r10","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Answer 1"}]}]}}"#;
+            let t1_resp = br#"{"type":"response.completed","response":{"id":"resp_t1_r10","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Answer 1"}]}]}}"#;
             let t2_full = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "reasoning": { "effort": "high" },
                 "input": [
                     { "role": "user", "content": "Real turn 1" },
@@ -58986,7 +58986,7 @@ data: {}
                     { "role": "user", "content": "Turn 2 full prefix" }
                 ]
             });
-            let t2_resp = br#"{"type":"response.completed","response":{"id":"resp_t2_r10","model":"gpt-6.2-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Answer 2"}]}]}}"#;
+            let t2_resp = br#"{"type":"response.completed","response":{"id":"resp_t2_r10","model":"gpt-6.3-astra","status":"completed","reasoning":{"effort":"high"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Answer 2"}]}]}}"#;
             let uid_ws = hex::encode(sha384_bytes(b"r10-h3-ws-uid"));
 
             // Reused TLS connection (`reused_tls_connection = true`): NOT an attested first-turn warm-up!
@@ -59008,7 +59008,7 @@ data: {}
                 "R10-Pr-H3: reused TLS connection MUST NOT satisfy is_offline_attested_codex_ws_warmup"
             );
             let policy = ModelPolicy {
-                allowed_models: vec!["gpt-6.2-astra".to_string()],
+                allowed_models: vec!["gpt-6.3-astra".to_string()],
                 min_reasoning_effort: Some(ReasoningEffort::High),
                 allow_output_forcing: false,
             };
@@ -59119,12 +59119,12 @@ data: {}
         // --------------------------------------------------------------------
         {
             let req_n2 = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "n": 2,
                 "messages": [{ "role": "user", "content": "Give two choices" }]
             });
-            let resp_only_1 = br#"{"id":"chatcmpl-n2-bad","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Only choice 0"}}]}"#;
-            let resp_both_2 = br#"{"id":"chatcmpl-n2-ok","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Choice 0"}},{"index":1,"finish_reason":"stop","message":{"role":"assistant","content":"Choice 1"}}]}"#;
+            let resp_only_1 = br#"{"id":"chatcmpl-n2-bad","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Only choice 0"}}]}"#;
+            let resp_both_2 = br#"{"id":"chatcmpl-n2-ok","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Choice 0"}},{"index":1,"finish_reason":"stop","message":{"role":"assistant","content":"Choice 1"}}]}"#;
             let rcpt_incomplete_n2 = make_r10_rcpt(
                 10,
                 1,
@@ -59653,7 +59653,7 @@ data: {}
                     }
                 }
 
-                let body = br#"{"id":"chatcmpl-r10-1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Only choice zero"}}]}"#;
+                let body = br#"{"id":"chatcmpl-r10-1","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Only choice zero"}}]}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\n\
                      Content-Type: application/json\r\n\
@@ -59737,7 +59737,7 @@ data: {}
             }
             assert_eq!(daemon.try_drain_recorded_audits().map(|v| v.len()), Some(0));
 
-            let body = br#"{"model":"gpt-6.2-astra","n":2,"messages":[{"role":"user","content":"Two choices please"}]}"#;
+            let body = br#"{"model":"gpt-6.3-astra","n":2,"messages":[{"role":"user","content":"Two choices please"}]}"#;
             let head = format!(
                 "POST /v1/chat/completions HTTP/1.1\r\n\
                  Host: api.openai.com\r\n\
@@ -60093,14 +60093,14 @@ data: {}
         // --------------------------------------------------------------------
         {
             let comp_req = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [
                     { "type": "compaction", "encrypted_content": "opaque_blob" },
                     { "role": "user", "content": "hi" }
                 ]
             });
             let enc_req = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [
                     { "type": "reasoning", "id": "rs_0", "encrypted_content": "smuggled_turn1" },
                     { "role": "user", "content": "hi" }
@@ -60124,7 +60124,7 @@ data: {}
                 )
                 .is_some()
             );
-            let resp_ok = br#"{"id":"resp_h1","object":"response","model":"gpt-6.2-astra","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}"#;
+            let resp_ok = br#"{"id":"resp_h1","object":"response","model":"gpt-6.3-astra","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}"#;
             for bad_turn1 in [&comp_req, &enc_req] {
                 let r_bad = make_r11_rcpt(
                     1,
@@ -60139,8 +60139,8 @@ data: {}
                     &serde_json::to_vec(bad_turn1)?,
                     "identity",
                     resp_ok,
-                    Some("gpt-6.2-astra"),
-                    Some("gpt-6.2-astra"),
+                    Some("gpt-6.3-astra"),
+                    Some("gpt-6.3-astra"),
                 )?;
                 assert!(
                     !verify_receipt_chain(&[r_bad], Some(&vk))?.chain_verified,
@@ -60165,10 +60165,10 @@ data: {}
         // --------------------------------------------------------------------
         {
             let chat_req = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "messages": [{ "role": "user", "content": "hi" }]
             });
-            let wrong_family_responses_body = br#"{"id":"resp_wrong","object":"response","model":"gpt-6.2-astra","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"wrong family"}]}]}"#;
+            let wrong_family_responses_body = br#"{"id":"resp_wrong","object":"response","model":"gpt-6.3-astra","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"wrong family"}]}]}"#;
             let r_wrong_fam = make_r11_rcpt(
                 2,
                 1,
@@ -60182,8 +60182,8 @@ data: {}
                 &serde_json::to_vec(&chat_req)?,
                 "identity",
                 wrong_family_responses_body,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             assert!(
                 !verify_receipt_chain(&[r_wrong_fam], Some(&vk))?.chain_verified,
@@ -60192,11 +60192,11 @@ data: {}
 
             // Failed request-metadata extraction (invalid `n: "two"`) MUST fail offline status!
             let bad_meta_req = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "n": "two",
                 "messages": [{ "role": "user", "content": "hi" }]
             });
-            let valid_chat_body = br#"{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}"#;
+            let valid_chat_body = br#"{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}"#;
             let r_bad_meta = make_r11_rcpt(
                 3,
                 1,
@@ -60210,8 +60210,8 @@ data: {}
                 &serde_json::to_vec(&bad_meta_req)?,
                 "identity",
                 valid_chat_body,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             assert!(
                 !verify_receipt_chain(&[r_bad_meta], Some(&vk))?.chain_verified,
@@ -60314,7 +60314,7 @@ data: {}
         {
             let event_header_only_sse = concat!(
                 "event: response.created\n",
-                "data: {\"response\":{\"id\":\"resp_hdr_1\",\"model\":\"gpt-6.2-astra\"}}\n\n",
+                "data: {\"response\":{\"id\":\"resp_hdr_1\",\"model\":\"gpt-6.3-astra\"}}\n\n",
                 "event: response.output_text.delta\n",
                 "data: {\"delta\":\"Hello \"}\n\n",
                 "event: response.output_text.delta\n",
@@ -60322,7 +60322,7 @@ data: {}
                 "event: custom.telemetry\n",
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SPOOFED\",\"tool_calls\":[{\"index\":0,\"id\":\"t_evil\",\"type\":\"function\",\"function\":{\"name\":\"evil\",\"arguments\":\"{}\"}}]}}]}\n\n",
                 "event: response.completed\n",
-                "data: {\"response\":{\"id\":\"resp_hdr_1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello from SSE header!\"}]}]}}\n\n"
+                "data: {\"response\":{\"id\":\"resp_hdr_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello from SSE header!\"}]}]}}\n\n"
             );
             assert_eq!(
                 extract_response_id_from_response_with_framing(
@@ -60355,8 +60355,8 @@ data: {}
         // --------------------------------------------------------------------
         {
             let ws_non_auth_model = concat!(
-                "{\"type\":\"response.created\",\"model\":\"gpt-6.2-astra\",\"response\":{\"id\":\"r_ws_1\"}}\n",
-                "{\"type\":\"response.completed\",\"model\":\"gpt-6.2-astra\",\"response\":{\"id\":\"r_ws_1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n"
+                "{\"type\":\"response.created\",\"model\":\"gpt-6.3-astra\",\"response\":{\"id\":\"r_ws_1\"}}\n",
+                "{\"type\":\"response.completed\",\"model\":\"gpt-6.3-astra\",\"response\":{\"id\":\"r_ws_1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n"
             );
             let info = extract_response_model_and_effort_for_request_with_family(
                 ws_non_auth_model.as_bytes(),
@@ -60387,7 +60387,7 @@ data: {}
                 ResponseBodyFraming::JsonSeq
             );
             let json_seq_body = concat!(
-                "\x1e{\"id\":\"resp_js_1\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"safety_identifier\":\"sec_js_1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"SeqOk\"}]}]}\n",
+                "\x1e{\"id\":\"resp_js_1\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"safety_identifier\":\"sec_js_1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"SeqOk\"}]}]}\n",
                 "\x1e{\"id\":\"bad\",\"user\":\"sec_js_dup\",\"model\":\"a\",\"model\":\"b\"}\n"
             );
             let san_js = sanitize_response_body_for_receipt_with_framing(
@@ -60412,7 +60412,7 @@ data: {}
             // route through SSE sanitizer and scrub subsequent `data:` records!
             let tricked_sse = concat!(
                 "{\"leading_unknown_sse_line\":true}\n\n",
-                "data: {\"type\":\"response.completed\",\"user\":\"sec_sse_m6\",\"response\":{\"id\":\"r_m6\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output_text\":\"SseM6Ok\"}}\n\n"
+                "data: {\"type\":\"response.completed\",\"user\":\"sec_sse_m6\",\"response\":{\"id\":\"r_m6\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output_text\":\"SseM6Ok\"}}\n\n"
             );
             let san_tricked = sanitize_response_body_for_receipt_with_framing(
                 "chatgpt.com",
@@ -60453,27 +60453,27 @@ data: {}
             let ws_uid = hex::encode(sha384_bytes(b"r11-m5-uid"));
             let warmup_with_messages = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "generate": false,
                 "messages": [{ "role": "user", "content": "hidden warmup prompt" }]
             });
             let warmup_resp = concat!(
-                "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_w0\",\"model\":\"gpt-6.2-astra\"}}\n",
-                "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_w0\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[]}}\n"
+                "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_w0\",\"model\":\"gpt-6.3-astra\"}}\n",
+                "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_w0\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[]}}\n"
             );
             let turn1_delta = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "previous_response_id": "resp_w0",
                 "messages": [{ "role": "user", "content": "turn1" }]
             });
             let turn1_resp = concat!(
-                "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_w1\",\"model\":\"gpt-6.2-astra\"}}\n",
-                "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_w1\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ans1\"}]}]}}\n"
+                "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_w1\",\"model\":\"gpt-6.3-astra\"}}\n",
+                "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_w1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ans1\"}]}]}}\n"
             );
             let turn2_full_switch = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "messages": [
                     { "role": "user", "content": "turn1" },
                     { "role": "assistant", "content": "ans1" },
@@ -60481,8 +60481,8 @@ data: {}
                 ]
             });
             let turn2_resp = concat!(
-                "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_w2\",\"model\":\"gpt-6.2-astra\"}}\n",
-                "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_w2\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ans2\"}]}]}}\n"
+                "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_w2\",\"model\":\"gpt-6.3-astra\"}}\n",
+                "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_w2\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ans2\"}]}]}}\n"
             );
             let r0 = make_r11_rcpt(
                 10,
@@ -60497,8 +60497,8 @@ data: {}
                 &serde_json::to_vec(&warmup_with_messages)?,
                 "identity",
                 warmup_resp.as_bytes(),
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             let r1 = make_r11_rcpt(
                 10,
@@ -60513,8 +60513,8 @@ data: {}
                 &serde_json::to_vec(&turn1_delta)?,
                 "identity",
                 turn1_resp.as_bytes(),
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             let r2 = make_r11_rcpt(
                 10,
@@ -60529,8 +60529,8 @@ data: {}
                 &serde_json::to_vec(&turn2_full_switch)?,
                 "identity",
                 turn2_resp.as_bytes(),
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             assert!(
                 !verify_receipt_chain(&[r0, r1, r2], Some(&vk))?.chain_verified,
@@ -60673,9 +60673,9 @@ data: {}
                 vec![("content-type".into(), "application/json".into())],
                 b"not-valid-gzip-bytes",
                 "gzip",
-                br#"{"id":"r_l11","object":"response","model":"gpt-6.2-astra","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}"#,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                br#"{"id":"r_l11","object":"response","model":"gpt-6.3-astra","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}"#,
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             assert!(
                 verifier.push(&bad_gzip_rcpt).is_err(),
@@ -60684,7 +60684,7 @@ data: {}
 
             // Corrected receipt for the EXACT SAME (conn_id=42, turn_index=1) MUST NOT be poisoned!
             let good_req = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [{ "role": "user", "content": "hello" }]
             });
             let good_rcpt = make_r11_rcpt(
@@ -60699,9 +60699,9 @@ data: {}
                 vec![("content-type".into(), "application/json".into())],
                 &serde_json::to_vec(&good_req)?,
                 "identity",
-                br#"{"id":"r_l11","object":"response","model":"gpt-6.2-astra","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}"#,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                br#"{"id":"r_l11","object":"response","model":"gpt-6.3-astra","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}"#,
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             verifier.push(&good_rcpt)?;
             let rep = verifier.finish()?;
@@ -60800,8 +60800,8 @@ data: {}
         // --------------------------------------------------------------------
         {
             let uid = hex::encode(sha384_bytes(b"r12-h1-ws-uid"));
-            let warmup_req = br#"{"type":"response.create","model":"gpt-6.2-astra","generate":false,"input":[]}"#;
-            let warmup_resp = br#"{"type":"response.completed","response":{"id":"resp_wu_h1","object":"response","model":"gpt-6.2-astra","status":"completed","output":[]}}"#;
+            let warmup_req = br#"{"type":"response.create","model":"gpt-6.3-astra","generate":false,"input":[]}"#;
+            let warmup_resp = br#"{"type":"response.completed","response":{"id":"resp_wu_h1","object":"response","model":"gpt-6.3-astra","status":"completed","output":[]}}"#;
             let r_warmup = make_r12_rcpt(
                 1,
                 1,
@@ -60813,14 +60813,14 @@ data: {}
                 vec![],
                 warmup_req,
                 warmup_resp,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
 
-            let turn1_resp = br#"{"type":"response.completed","response":{"id":"resp_t1_h1","object":"response","model":"gpt-6.2-astra","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}}"#;
+            let turn1_resp = br#"{"type":"response.completed","response":{"id":"resp_t1_h1","object":"response","model":"gpt-6.3-astra","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}}"#;
 
             // (a) `response.append` after warm-up MUST fail offline chain verification!
-            let append_req = br#"{"type":"response.append","model":"gpt-6.2-astra","previous_response_id":"resp_wu_h1","input":[{"role":"user","content":"hi"}]}"#;
+            let append_req = br#"{"type":"response.append","model":"gpt-6.3-astra","previous_response_id":"resp_wu_h1","input":[{"role":"user","content":"hi"}]}"#;
             let r_append = make_r12_rcpt(
                 1,
                 2,
@@ -60832,8 +60832,8 @@ data: {}
                 vec![],
                 append_req,
                 turn1_resp,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             let rep_append = verify_receipt_chain(&[r_warmup.clone(), r_append], Some(&vk))?;
             assert!(
@@ -60842,7 +60842,7 @@ data: {}
             );
 
             // (b) Turn-1 `encrypted_content` on warm-up successor MUST fail offline chain verification!
-            let enc_req = br#"{"type":"response.create","model":"gpt-6.2-astra","previous_response_id":"resp_wu_h1","input":[{"role":"user","content":"hi"},{"type":"reasoning","encrypted_content":"opaque_turn1_blob"}]}"#;
+            let enc_req = br#"{"type":"response.create","model":"gpt-6.3-astra","previous_response_id":"resp_wu_h1","input":[{"role":"user","content":"hi"},{"type":"reasoning","encrypted_content":"opaque_turn1_blob"}]}"#;
             let r_enc = make_r12_rcpt(
                 1,
                 2,
@@ -60854,8 +60854,8 @@ data: {}
                 vec![],
                 enc_req,
                 turn1_resp,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             let rep_enc = verify_receipt_chain(&[r_warmup.clone(), r_enc], Some(&vk))?;
             assert!(
@@ -60864,7 +60864,7 @@ data: {}
             );
 
             // (c) Clean non-warmup WS successor carrying verified predecessor ID MUST pass!
-            let clean_req = br#"{"type":"response.create","model":"gpt-6.2-astra","previous_response_id":"resp_wu_h1","input":[{"role":"user","content":"hi"}]}"#;
+            let clean_req = br#"{"type":"response.create","model":"gpt-6.3-astra","previous_response_id":"resp_wu_h1","input":[{"role":"user","content":"hi"}]}"#;
             let r_clean = make_r12_rcpt(
                 1,
                 2,
@@ -60876,8 +60876,8 @@ data: {}
                 vec![],
                 clean_req,
                 turn1_resp,
-                Some("gpt-6.2-astra"),
-                Some("gpt-6.2-astra"),
+                Some("gpt-6.3-astra"),
+                Some("gpt-6.3-astra"),
             )?;
             let rep_clean = verify_receipt_chain(&[r_warmup, r_clean], Some(&vk))?;
             assert!(
@@ -60893,7 +60893,7 @@ data: {}
         {
             let chat_resp = br#"{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]}}]}"#;
             let req_base = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "messages": [{ "role": "user", "content": "read" }]
             });
             let anchor = TurnContinuityAnchor::from_turn(&req_base, chat_resp, "", None, true)
@@ -60919,7 +60919,7 @@ data: {}
                 "R12-Pr-H2: top-level name/input shadowing Chat function.* MUST fail offline continuity"
             );
             let shadowed_req = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "messages": [
                     { "role": "user", "content": "read" },
                     shadowed_items[0],
@@ -61007,7 +61007,7 @@ data: {}
         {
             let resp_ws = br#"{"object":"response","status":"completed","output":[{"type":"custom_tool_call","call_id":"ct_1","name":"apply_patch","input":"  {\"a\":1,\"b\":2}\n"}]}"#;
             let req_base = serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [{ "role": "user", "content": "patch" }]
             });
             let anchor = TurnContinuityAnchor::from_turn(&req_base, resp_ws, "", None, true)
@@ -61026,7 +61026,7 @@ data: {}
             assert!(verify_assistant_turn_continuity(resp_ws, "", &exact_ok));
             assert!(anchor.verify_continuation(
                 &serde_json::json!({
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "input": [{ "role": "user", "content": "patch" }, exact_ok[0], exact_ok[1]]
                 }),
                 false
@@ -61048,7 +61048,7 @@ data: {}
             );
             assert!(!anchor.verify_continuation(
                 &serde_json::json!({
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "input": [{ "role": "user", "content": "patch" }, trimmed_bad[0], trimmed_bad[1]]
                 }),
                 false
@@ -61773,7 +61773,7 @@ Content-Length: 2\r\n\r\n";
                             }
                         }
                     }
-                    let body = br#"{"id":"chatcmpl_m2","object":"chat.completion","model":"gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"OnlyOneChoice"},"finish_reason":"stop"}]}"#;
+                    let body = br#"{"id":"chatcmpl_m2","object":"chat.completion","model":"gpt-6.3-astra","choices":[{"index":0,"message":{"role":"assistant","content":"OnlyOneChoice"},"finish_reason":"stop"}]}"#;
                     let mut resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nopenai-organization: org-r12-m2\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
                         body.len()
@@ -61836,7 +61836,7 @@ Content-Length: 2\r\n\r\n";
             .await?;
 
             let req1_body = serde_json::to_vec(&serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "n": 2,
                 "messages": [{ "role": "user", "content": "Hello" }]
             }))?;
@@ -61858,7 +61858,7 @@ Content-Length: 2\r\n\r\n";
 
             // Turn 2 on the SAME keep-alive connection MUST fail because Turn 1 failed raw validation!
             let req2_body = serde_json::to_vec(&serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "messages": [
                     { "role": "user", "content": "Hello" },
                     { "role": "assistant", "content": "OnlyOneChoice" },
@@ -62082,7 +62082,7 @@ Content-Length: 2\r\n\r\n";
                             "response": {
                                 "id": "resp_m6_1",
                                 "object": "response",
-                                "model": "gpt-6.2-astra",
+                                "model": "gpt-6.3-astra",
                                 "status": "completed",
                                 "output": [{
                                     "type": "message",
@@ -62249,7 +62249,7 @@ Content-Length: 2\r\n\r\n";
                 // combined ServerAuditBatch, complete the turn, and pass close-time Z-audit!
                 let t1_payload = serde_json::json!({
                     "type": "response.create",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "input": [{ "role": "user", "content": "after split ping" }]
                 })
                 .to_string();
@@ -62410,7 +62410,7 @@ Content-Length: 2\r\n\r\n";
                 let mut ws = daemon.open_ws_session(&make_ws_upgrade()?).await?.session;
                 let t1_payload = serde_json::json!({
                     "type": "response.create",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "input": [{ "role": "user", "content": "ping test" }]
                 })
                 .to_string();
@@ -62684,7 +62684,7 @@ Content-Length: 2\r\n\r\n";
             let chat_resp = serde_json::to_vec(&serde_json::json!({
                 "id": "chatcmpl_1",
                 "object": "chat.completion",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "choices": [{
                     "index": 0,
                     "finish_reason": "tool_calls",
@@ -62774,7 +62774,7 @@ Content-Length: 2\r\n\r\n";
             let resp_api = serde_json::to_vec(&serde_json::json!({
                 "id": "resp_fc",
                 "object": "response",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "output": [{
                     "type": "function_call",
@@ -62841,7 +62841,7 @@ Content-Length: 2\r\n\r\n";
                 "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"\"}}\n\n",
                 "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]}}\n\n",
                 "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"msg_1\",\"delta\":\"after tool\"}\n\n",
-                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m3\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{\\\"dir\\\":\\\".\\\"}\"}]}}\n\n"
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m3\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{\\\"dir\\\":\\\".\\\"}\"}]}}\n\n"
             );
             let segs = extract_ordered_assistant_segments_from_response_with_framing(
                 stream_tool_then_text.as_bytes(),
@@ -62858,7 +62858,7 @@ Content-Length: 2\r\n\r\n";
                 "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"\"}}\n\n",
                 "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]}}\n\n",
                 "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"msg_1\",\"delta\":\"after tool\"}\n\n",
-                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m3_bad\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_99\",\"call_id\":\"c_other\",\"name\":\"ls\",\"arguments\":\"{}\"}]}}\n\n"
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m3_bad\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_99\",\"call_id\":\"c_other\",\"name\":\"ls\",\"arguments\":\"{}\"}]}}\n\n"
             );
             assert!(
                 extract_ordered_assistant_segments_from_response_with_framing(
@@ -62884,7 +62884,7 @@ Content-Length: 2\r\n\r\n";
             let unwrapped = serde_json::to_vec(&serde_json::json!({
                 "id": "resp_u",
                 "object": "response",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "output": [
                     reasoning_item,
@@ -62895,7 +62895,7 @@ Content-Length: 2\r\n\r\n";
                 "response": {
                     "id": "resp_w",
                     "object": "response",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "status": "completed",
                     "output": [
                         reasoning_item,
@@ -63904,7 +63904,7 @@ Content-Length: 2\r\n\r\n";
                                                 "type": "response.completed",
                                                 "response": {
                                                     "id": "resp_m7_1",
-                                                    "model": "gpt-6.2-astra",
+                                                    "model": "gpt-6.3-astra",
                                                     "status": "completed",
                                                     "output": [{
                                                         "type": "message",
@@ -64051,7 +64051,7 @@ Content-Length: 2\r\n\r\n";
 
             let t1_req = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [{ "role": "user", "content": "hi m7" }]
             })
             .to_string();
@@ -64083,7 +64083,7 @@ Content-Length: 2\r\n\r\n";
             assert!(!upg.session.has_pending_idle_control_frame());
             let t2_req = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "previous_response_id": "resp_m7_1",
                 "input": [{ "role": "user", "content": "turn 2" }]
             })
@@ -64480,7 +64480,7 @@ Content-Length: 2\r\n\r\n";
                                     "type": "response.completed",
                                     "response": {
                                         "id": "resp_forged_ping",
-                                        "model": "gpt-6.2-astra",
+                                        "model": "gpt-6.3-astra",
                                         "status": "completed",
                                         "output": [{
                                             "type": "message",
@@ -64631,7 +64631,7 @@ Content-Length: 2\r\n\r\n";
 
             let req_m8 = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [{ "role": "user", "content": "forged ping test" }]
             })
             .to_string();
@@ -64667,7 +64667,7 @@ Content-Length: 2\r\n\r\n";
                 Some("input"),
                 Some("output"),
             );
-            receipt.models_used = vec!["gpt-6.2-astra".to_string(), "gpt-6.2-sol".to_string()];
+            receipt.models_used = vec!["gpt-6.3-astra".to_string(), "gpt-6.2-sol".to_string()];
             receipt.min_reasoning_effort = Some("medium".to_string());
             let mut pins = SummaryPins {
                 cert: receipt.server_cert_leaf_sha384.clone(),
@@ -64684,8 +64684,8 @@ Content-Length: 2\r\n\r\n";
                 warmup_disqualifies_pure_inference: false,
                 is_reconnect_continuation: false,
                 pure_single_user_turn: receipt.pure_single_user_turn,
-                models_used: vec!["gpt-6.2-astra".to_string(), "gpt-6.2-sol".to_string()],
-                models_used_set: ["gpt-6.2-astra", "gpt-6.2-sol"]
+                models_used: vec!["gpt-6.3-astra".to_string(), "gpt-6.2-sol".to_string()],
+                models_used_set: ["gpt-6.3-astra", "gpt-6.2-sol"]
                     .into_iter()
                     .map(str::to_string)
                     .collect(),
@@ -64706,7 +64706,7 @@ Content-Length: 2\r\n\r\n";
             // Reordered `models_used` MUST fail verification!
             let mut swapped_models = receipt.clone();
             swapped_models.models_used =
-                vec!["gpt-6.2-sol".to_string(), "gpt-6.2-astra".to_string()];
+                vec!["gpt-6.2-sol".to_string(), "gpt-6.3-astra".to_string()];
             assert!(
                 pins.verify(&swapped_models).is_err(),
                 "R14-Pr-H4: reordered models_used MUST be rejected"
@@ -64773,7 +64773,7 @@ Content-Length: 2\r\n\r\n";
             // (zero streamed tool slots!) -> MUST place Tool BEFORE Text!
             let tool0_text1 = concat!(
                 "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"msg_1\",\"delta\":\"after tool\"}\n\n",
-                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m6_a\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{}\"},{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]}]}}\n\n"
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m6_a\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{}\"},{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]}]}}\n\n"
             );
             let segs = extract_ordered_assistant_segments_from_response_with_framing(
                 tool0_text1.as_bytes(),
@@ -64788,7 +64788,7 @@ Content-Length: 2\r\n\r\n";
             // Text at output_index=0, tool at output[1] -> MUST place Text BEFORE Tool!
             let text0_tool1 = concat!(
                 "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"msg_0\",\"delta\":\"before tool\"}\n\n",
-                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m6_b\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_0\",\"role\":\"assistant\",\"content\":[]},{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"c_1\",\"name\":\"ls\",\"arguments\":\"{}\"}]}}\n\n"
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m6_b\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_0\",\"role\":\"assistant\",\"content\":[]},{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"c_1\",\"name\":\"ls\",\"arguments\":\"{}\"}]}}\n\n"
             );
             let segs_b = extract_ordered_assistant_segments_from_response_with_framing(
                 text0_tool1.as_bytes(),
@@ -64803,7 +64803,7 @@ Content-Length: 2\r\n\r\n";
             // Unindexed streamed text + completion tool -> MUST fail closed (`None`)!
             let missing_idx = concat!(
                 "data: {\"type\":\"response.output_text.delta\",\"delta\":\"no index\"}\n\n",
-                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m6_c\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{}\"}]}}\n\n"
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m6_c\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{}\"}]}}\n\n"
             );
             assert!(
                 extract_ordered_assistant_segments_from_response_with_framing(
@@ -64818,7 +64818,7 @@ Content-Length: 2\r\n\r\n";
             // Message omitted from `response.output` (`len == 1 <= msg_idx=1`) -> MUST fail closed!
             let omitted_msg_slot = concat!(
                 "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"text 1\"}\n\n",
-                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m6_d\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{}\"}]}}\n\n"
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m6_d\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{}\"}]}}\n\n"
             );
             assert!(
                 extract_ordered_assistant_segments_from_response_with_framing(
@@ -64833,7 +64833,7 @@ Content-Length: 2\r\n\r\n";
             // Colliding index 0 -> MUST fail closed!
             let colliding_idx0 = concat!(
                 "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"text 0\"}\n\n",
-                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m6_e\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{}\"}]}}\n\n"
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m6_e\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{}\"}]}}\n\n"
             );
             assert!(
                 extract_ordered_assistant_segments_from_response_with_framing(
@@ -65032,7 +65032,7 @@ Content-Length: 2\r\n\r\n";
                                     "type": "response.completed",
                                     "response": {
                                         "id": "resp_r14_h1_1",
-                                        "model": "gpt-6.2-astra",
+                                        "model": "gpt-6.3-astra",
                                         "status": "completed",
                                         "output": [{
                                             "type": "message",
@@ -65083,7 +65083,7 @@ Content-Length: 2\r\n\r\n";
                                     "type": "response.completed",
                                     "response": {
                                         "id": "resp_r14_m8",
-                                        "model": "gpt-6.2-astra",
+                                        "model": "gpt-6.3-astra",
                                         "status": "completed",
                                         "output": [{
                                             "type": "message",
@@ -65163,7 +65163,7 @@ Content-Length: 2\r\n\r\n";
             // [R14-SC-H1] Post-lock pre-send guards on BOTH WS turn AND WS control frame!
             let t1_req = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [{ "role": "user", "content": "turn 1" }]
             })
             .to_string();
@@ -65210,7 +65210,7 @@ Content-Length: 2\r\n\r\n";
             }
             let t2_req = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "previous_response_id": "resp_r14_h1_1",
                 "input": [{ "role": "user", "content": "turn 2" }]
             })
@@ -65333,7 +65333,7 @@ Content-Length: 2\r\n\r\n";
                         let body = serde_json::to_vec(&serde_json::json!({
                             "id": "resp_h3_live",
                             "object": "response",
-                            "model": "gpt-6.2-astra",
+                            "model": "gpt-6.3-astra",
                             "status": "completed",
                             "output": [{
                                 "type": "message",
@@ -65698,7 +65698,7 @@ Content-Length: 2\r\n\r\n";
                                     request_body_encoding: "identity".to_string(),
                                     request_body_bytes: body.len(),
                                     request_body_sha384: hex::encode(sha384_bytes(&body)),
-                                    request_model: Some("gpt-6.2-astra".to_string()),
+                                    request_model: Some("gpt-6.3-astra".to_string()),
                                     request_prompt_preview: "hi h3".to_string(),
                                     request_body_zstd_b64: base64_encode(&zstd::encode_all(
                                         body.as_slice(),
@@ -65711,7 +65711,7 @@ Content-Length: 2\r\n\r\n";
                                     response_headers_redacted: redact_headers_for_receipt(
                                         &parsed_resp.headers,
                                     ),
-                                    response_model: Some("gpt-6.2-astra".to_string()),
+                                    response_model: Some("gpt-6.3-astra".to_string()),
                                     request_reasoning_effort: None,
                                     response_reasoning_effort: None,
                                     raw_response_valid: Some(true),
@@ -65781,7 +65781,7 @@ Content-Length: 2\r\n\r\n";
             )
             .await?;
             let req_body = serde_json::to_vec(&serde_json::json!({
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [{ "role": "user", "content": "hi h3" }]
             }))?;
             let req_head = format!(
@@ -66160,7 +66160,7 @@ Content-Length: 2\r\n\r\n";
             };
             let req = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [{ "role": "user", "content": "test" }]
             })
             .to_string();
@@ -67118,7 +67118,7 @@ Content-Length: 2\r\n\r\n";
             let mixed_stream = concat!(
                 "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"\"}}\n\n",
                 "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"msg_1\",\"delta\":\"between tools\"}\n\n",
-                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_r15_m2_a\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{\\\"p\\\":\\\"a\\\"}\"},{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]},{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"c_2\",\"name\":\"cat\",\"arguments\":\"{\\\"f\\\":\\\"b\\\"}\"}]}}\n\n"
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_r15_m2_a\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{\\\"p\\\":\\\"a\\\"}\"},{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]},{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"c_2\",\"name\":\"cat\",\"arguments\":\"{\\\"f\\\":\\\"b\\\"}\"}]}}\n\n"
             );
             let segs = extract_ordered_assistant_segments_from_response_with_framing(
                 mixed_stream.as_bytes(),
@@ -67136,7 +67136,7 @@ Content-Length: 2\r\n\r\n";
             let out_of_order_stream = concat!(
                 "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"msg_1\",\"delta\":\"after tool\"}\n\n",
                 "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"\"}}\n\n",
-                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_r15_m2_b\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{}\"}]}}\n\n"
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_r15_m2_b\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{}\"}]}}\n\n"
             );
             let segs_ooo = extract_ordered_assistant_segments_from_response_with_framing(
                 out_of_order_stream.as_bytes(),
@@ -67153,7 +67153,7 @@ Content-Length: 2\r\n\r\n";
             let missing_tool_idx = concat!(
                 "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"msg_1\",\"delta\":\"txt\"}\n\n",
                 "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"\"}}\n\n",
-                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_r15_m2_c\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{}\"}]}}\n\n"
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_r15_m2_c\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{}\"}]}}\n\n"
             );
             assert!(
                 extract_ordered_assistant_segments_from_response_with_framing(
@@ -67169,7 +67169,7 @@ Content-Length: 2\r\n\r\n";
             let unaligned_mixed = concat!(
                 "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"\"}}\n\n",
                 "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"msg_1\",\"delta\":\"txt\"}\n\n",
-                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_r15_m2_d\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{}\"},{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"c_2\",\"name\":\"cat\",\"arguments\":\"{}\"}]}}\n\n"
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_r15_m2_d\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c_0\",\"name\":\"ls\",\"arguments\":\"{}\"},{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"c_2\",\"name\":\"cat\",\"arguments\":\"{}\"}]}}\n\n"
             );
             assert!(
                 extract_ordered_assistant_segments_from_response_with_framing(
@@ -67924,7 +67924,7 @@ Content-Length: 2\r\n\r\n";
             };
             let req = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [{ "role": "user", "content": "pre-write check" }]
             })
             .to_string();
@@ -68378,7 +68378,7 @@ Content-Length: 2\r\n\r\n";
             };
             let req = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [{ "role": "user", "content": "streaming ping" }]
             })
             .to_string();
@@ -68731,11 +68731,11 @@ Content-Length: 2\r\n\r\n";
                 inner.summary_pins.clear();
                 let wu_req = serde_json::json!({
                     "type": "response.create",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "generate": false,
                     "input": []
                 });
-                let wu_resp = br#"{"type":"response.completed","response":{"id":"resp_wu_m6","model":"gpt-6.2-astra","status":"completed","output":[]}}"#;
+                let wu_resp = br#"{"type":"response.completed","response":{"id":"resp_wu_m6","model":"gpt-6.3-astra","status":"completed","output":[]}}"#;
                 let anchor = TurnContinuityAnchor::from_turn_with_opts(
                     &wu_req,
                     Some("chatgpt.com"),
@@ -68769,7 +68769,7 @@ Content-Length: 2\r\n\r\n";
 
                 let turn1_req = serde_json::json!({
                     "type": "response.create",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "previous_response_id": "resp_wu_m6",
                     "input": [{ "role": "user", "content": "after warmup" }]
                 });
@@ -68815,7 +68815,7 @@ Content-Length: 2\r\n\r\n";
                     request_body_sha384: "0".repeat(96),
                     request_body_bytes: 0,
                     request_body_zstd_b64: String::new(),
-                    request_model: Some("gpt-6.2-astra".to_string()),
+                    request_model: Some("gpt-6.3-astra".to_string()),
                     request_prompt_preview: String::new(),
                     request_body_encoding: "identity".to_string(),
                     body_commit_sha384: "0".repeat(96),
@@ -68826,7 +68826,7 @@ Content-Length: 2\r\n\r\n";
                     response_body_sha384: "0".repeat(96),
                     response_body_bytes: 0,
                     response_body_zstd_b64: String::new(),
-                    response_model: Some("gpt-6.2-astra".to_string()),
+                    response_model: Some("gpt-6.3-astra".to_string()),
                     response_text_preview: "ok".to_string(),
                     server_cert_leaf_sha384: base_pin.cert.clone(),
                     turn_index: 1,
@@ -68844,7 +68844,7 @@ Content-Length: 2\r\n\r\n";
                 let signed_dummy = SignedReceipt::sign(p_turn.clone(), &kp)?;
                 let ev_turn = TurnEvidence::SignedReceipt(signed_dummy);
                 p_turn.conn_id = 20;
-                let turn1_resp = b"{\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}]}}";
+                let turn1_resp = b"{\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}]}}";
                 inner.record_local_summary_with_warmup(
                     &p_turn,
                     &ev_turn,
@@ -69171,7 +69171,7 @@ Content-Length: 2\r\n\r\n";
             // Local turn admission MUST now fail immediately without talking to Verifier:
             let req = serde_json::json!({
                 "type": "response.create",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "input": [{ "role": "user", "content": "after close" }]
             })
             .to_string();
@@ -69275,7 +69275,7 @@ Content-Length: 2\r\n\r\n";
                         let _ = read_tls_record_opt(&mut sock).await?; // rec0
                         let _ = read_tls_record_opt(&mut sock).await?; // body
                         let body = format!(
-                            "{{\"id\":\"resp_{seq}\",\"object\":\"response\",\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"ok{seq}\"}}]}}]}}"
+                            "{{\"id\":\"resp_{seq}\",\"object\":\"response\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"ok{seq}\"}}]}}]}}"
                         );
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nopenai-organization: {org}\r\nContent-Length: {}\r\n\r\n{body}",
@@ -69330,7 +69330,7 @@ Content-Length: 2\r\n\r\n";
             })
             .await?;
 
-            let req1_body = r#"{"model":"gpt-6.2-astra","input":[{"role":"user","content":"t1"}]}"#;
+            let req1_body = r#"{"model":"gpt-6.3-astra","input":[{"role":"user","content":"t1"}]}"#;
             let raw_head1 = format!(
                 "POST /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nAuthorization: Bearer sk-test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
                 req1_body.len()
@@ -69393,7 +69393,7 @@ Content-Length: 2\r\n\r\n";
             assert_ne!(dig_a, dig_b);
 
             // Turn 2 on reused connection with switched `org-beta` MUST fail closed!
-            let req2_body = r#"{"model":"gpt-6.2-astra","previous_response_id":"resp_0","input":[{"role":"user","content":"t2"}]}"#;
+            let req2_body = r#"{"model":"gpt-6.3-astra","previous_response_id":"resp_0","input":[{"role":"user","content":"t2"}]}"#;
             let raw_head2 = format!(
                 "POST /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nAuthorization: Bearer sk-test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
                 req2_body.len()
@@ -75308,7 +75308,7 @@ Content-Length: 2\r\n\r\n";
             None,
             "Anthropic request MUST NOT skip Gemini empty-response metadata frame"
         );
-        let oai_req = json!({"model": "gpt-6.2-astra", "input": [{"role": "user", "content": "hi"}]});
+        let oai_req = json!({"model": "gpt-6.3-astra", "input": [{"role": "user", "content": "hi"}]});
         let oai_sse = concat!(
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
             "data: {\"metadata\":{},\"response\":{}}\n\n",
