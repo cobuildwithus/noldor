@@ -5,6 +5,14 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.4] - 2026-12-12
+
+- Added `noldor run --westmarch <PUBLIC_KEY_FILE>` for hosted research. Tool access remains opt-in. Task-bound runs warn when the signer is local.
+- Stopped provider retries when the verifier rejects a previously used task. The CLI explains how to recover the original receipt.
+- Added Codex sign-in guidance for failed refreshes before the first turn and clearer diagnostics for unreadable Westmarch keys.
+- Split summary file and turn counts in the run report while retaining the legacy count. Signed receipt formats and the daemon protocol are unchanged.
+- Removed Linux build warnings and made two test fixtures independent of network timing and filesystem inode reuse.
+
 ## [0.4.3] - 2026-12-11
 
 - **Frontier Policy Update (`src/policy.rs`):** Updated `PolicyPreset::FrontierHigh` (`FRONTIER_HIGH_MODELS`) from `gpt-6.2-astra` to `gpt-6.3-astra`.

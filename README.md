@@ -223,7 +223,28 @@ This creates `verifier.pqkey.json` (`0o600`) and exports the public verifying ke
   --prompt "Explain post-quantum ML-KEM in two sentences."
 ```
 
-Omit `--verifier` to automatically spin up an ephemeral pinned in-process Verifier for local testing.
+With neither `--verifier` nor `--westmarch`, Noldor creates a temporary local verifier for testing. Even if `all_receipts_verified` is true, a receipt with `ephemeral_verifier: true` in the run report cannot be used for Westmarch attestation. Choose the signer before starting work.
+
+#### Westmarch research
+
+Set `NODE_ID` to the assigned node ID and prepare a research prompt in `study.txt`. Use the public key you trust for the hosted Westmarch verifier. The example uses the Westmarch CLI's cached key. If it is missing, obtain and confirm the [verifier public key](https://verifier.westmarch.org/pubkey) before running.
+
+```bash
+PIN="${WESTMARCH_CONFIG_DIR:-$HOME/.config/westmarch}/verifier.pqpub.json"
+./target/release/noldor run \
+  --provider codex \
+  --westmarch "$PIN" \
+  --task-id "${NODE_ID:?Set NODE_ID to the Westmarch node ID}" \
+  --allow-tools \
+  --prompt-file ./study.txt \
+  --out-dir ./study-run
+```
+
+This sends the session through `verifier.westmarch.org:9444` and pins its key. The preset enables summary mode, redacts prompt and output text from the signed summary, scrubs home paths in the default PII mode, and commits before decryption. Reasoning effort defaults to high. To use a particular signed-in account, supply `--source-profile` with its profile directory.
+
+Use `--allow-tools` only for trusted work. Westmarch research requires actual tool calls across multiple turns and a completed answer. A successful local verification does not guarantee acceptance. Assign each parallel worker its own task and output directory. If the verifier returns `task_id_already_used`, recover the original receipt or contact the task issuer.
+
+The JSON report separates `summary_receipts_count` from `summary_turns_count`. In summary mode the legacy `receipts_count` counts turns. After checking the result, pass the signed file listed in `summary_receipt_files` to `westmarch attest <entry> <summary-file>`. Noldor does not upload it automatically. Keep the audit archive, its key, and the run report private.
 
 ### 3. Verify Receipts & Multi-Turn Chains Offline
 
@@ -311,7 +332,7 @@ Summary receipts classify every session honestly into one of three `AssuranceTie
 
 | Axis | Current Value | Where | Compatibility Contract |
 |---|---|---|---|
-| **Crate & CLI SemVer** | `0.2.0` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
+| **Crate & CLI SemVer** | `0.4.4` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
 | **Receipt Schemas** | `noldor-cnsa2-v1`, `noldor-cnsa2-summary-v1` | `NoldorReceipt.protocol`, `NoldorSummaryReceipt.protocol` | Additive optional fields stay on `v1`; separate Dual-PQ signing domains prevent cross-schema replay. |
 | **Daemon Wire Protocol** | `6` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Checked during `DaemonHello`; incompatible Relay/Verifier wire versions fail fast with an explicit mismatch error. |
 

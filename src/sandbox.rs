@@ -1906,7 +1906,7 @@ fn verify_no_unsafe_ancestor_acl_on_fd(
     let nfs4_err = std::io::Error::last_os_error();
     if !matches!(
         nfs4_err.raw_os_error(),
-        Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+        Some(e) if e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP
     ) {
         return Err(std::io::Error::new(
             nfs4_err.kind(),
@@ -1931,7 +1931,7 @@ fn verify_no_unsafe_ancestor_acl_on_fd(
         let err = std::io::Error::last_os_error();
         if matches!(
             err.raw_os_error(),
-            Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+            Some(e) if e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP
         ) {
             return Ok(());
         }
@@ -1969,7 +1969,7 @@ fn verify_no_unsafe_ancestor_acl_on_fd(
         let err = std::io::Error::last_os_error();
         if matches!(
             err.raw_os_error(),
-            Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+            Some(e) if e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP
         ) {
             return Ok(());
         }
@@ -2022,7 +2022,7 @@ fn verify_no_unsafe_acl_on_fd(
         let err = std::io::Error::last_os_error();
         if matches!(
             err.raw_os_error(),
-            Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+            Some(e) if e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP
         ) {
             return Ok(());
         }
@@ -2060,7 +2060,7 @@ fn clear_and_verify_no_unsafe_acl_on_fd(
             let err = std::io::Error::last_os_error();
             if !matches!(
                 err.raw_os_error(),
-                Some(libc::ENODATA | libc::ENOTSUP | libc::EOPNOTSUPP)
+                Some(e) if e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP
             ) {
                 return Err(std::io::Error::new(
                     err.kind(),
@@ -8983,10 +8983,8 @@ fn build_claude_command_with_options_inner(
     // Restrict macOS Keychain fallback (preserving real HOME) strictly to macOS when neither
     // isolated `.credentials.json` nor `ANTHROPIC_API_KEY` is used. On non-macOS, ALWAYS use
     // isolated `fake_home` and forward `ANTHROPIC_API_KEY` when set.
-    #[cfg(target_os = "macos")]
-    let preserve_real_home = !workspace.is_claude_isolated() && !has_anthropic_api_key;
-    #[cfg(not(target_os = "macos"))]
-    let preserve_real_home = false;
+    let preserve_real_home =
+        cfg!(target_os = "macos") && !workspace.is_claude_isolated() && !has_anthropic_api_key;
 
     let extra_env_keys: &[&str] = if has_isolated_creds {
         &[]

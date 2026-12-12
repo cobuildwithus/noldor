@@ -11598,6 +11598,8 @@ mod tests {
         let scenario_mode_srv = Arc::clone(&scenario_mode);
         let poison_sent_tx = Arc::new(Mutex::new(None::<tokio::sync::oneshot::Sender<()>>));
         let poison_sent_srv = Arc::clone(&poison_sent_tx);
+        let first_response_read = Arc::new(tokio::sync::Notify::new());
+        let response_read_srv = Arc::clone(&first_response_read);
 
         let direct_m5_task = tokio::spawn(async move {
             loop {
@@ -11608,6 +11610,7 @@ mod tests {
                 let acceptor = direct_acceptor_m5.clone();
                 let mode = scenario_mode_srv.load(Ordering::SeqCst);
                 let notify_slot = Arc::clone(&poison_sent_srv);
+                let response_read = Arc::clone(&response_read_srv);
                 tokio::spawn(async move {
                     let Ok(mut tls) = acceptor.accept(tcp).await else {
                         return;
@@ -11624,10 +11627,12 @@ mod tests {
                         {
                             return;
                         }
+                        if mode < 2 && conn_num == 1 && req_idx == 1 {
+                            // Start the idle phase only after the client has consumed response one.
+                            // Scheduling and TCP buffering can otherwise combine both writes.
+                            response_read.notified().await;
+                        }
                         if mode == 0 && conn_num == 1 && req_idx == 1 {
-                            // Wait briefly for client to read resp1, then send unsolicited bytes
-                            // on the idle keep-alive TLS stream!
-                            tokio::time::sleep(Duration::from_millis(25)).await;
                             let poison = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: keep-alive\r\n\r\nPOISON";
                             let _ = tls.write_all(poison).await;
                             let _ = tls.flush().await;
@@ -11638,9 +11643,8 @@ mod tests {
                             tokio::time::sleep(Duration::from_secs(2)).await;
                             return;
                         }
-                        if mode == 1 && req_idx == 1 {
+                        if mode == 1 && conn_num == 1 && req_idx == 1 {
                             // Cleanly send TLS close_notify while idle!
-                            tokio::time::sleep(Duration::from_millis(25)).await;
                             let _ = tls.shutdown().await;
                             if let Some(tx) = notify_slot.lock().unwrap().take() {
                                 let _ = tx.send(());
@@ -11682,8 +11686,9 @@ mod tests {
             client.write_all(req.as_bytes()).await?;
             let (_, body1) = read_one_cl_response(&mut client).await?;
             assert_eq!(body1, b"conn1-req1");
+            first_response_read.notify_one();
             // Wait until server writes unsolicited POISON onto idle pooled TLS stream.
-            let _ = timeout(Duration::from_secs(2), rx).await?;
+            timeout(Duration::from_secs(2), rx).await??;
             tokio::time::sleep(Duration::from_millis(25)).await;
 
             // Send POST request #2 on the SAME downstream keep-alive connection.
@@ -11712,7 +11717,8 @@ mod tests {
             client.write_all(req.as_bytes()).await?;
             let (_, body1) = read_one_cl_response(&mut client).await?;
             assert_eq!(body1, b"conn1-req1");
-            let _ = timeout(Duration::from_secs(2), rx).await?;
+            first_response_read.notify_one();
+            timeout(Duration::from_secs(2), rx).await??;
             tokio::time::sleep(Duration::from_millis(25)).await;
 
             // POST is non-idempotent (no retry allowed), so succeeding proves EOF was detected BEFORE writing!
