@@ -7,13 +7,20 @@
 //! OpenAI (Astra, Sol), Anthropic (Fable, Opus), and Google (Neon) at `high` or
 //! above reasoning effort.
 
-use std::{collections::BTreeSet, fmt, rc::Rc, str::FromStr};
+use crate::http::hex_nibble;
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashMap, HashSet},
+    fmt,
+    rc::Rc,
+    str::FromStr,
+};
 
 use anyhow::{Context as _, Result, bail};
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest as _, Sha256, Sha384};
+use sha2::{Digest as _, Sha384};
 
 /// Maximum number of JSON values/nodes permitted in a single parsed JSON document to guard
 /// against unbounded flat-array / flat-object memory exhaustion DoS.
@@ -1599,15 +1606,6 @@ pub fn host_matches_canonical_model_provider(host: &str, canonical_model: &str) 
         )
     } else {
         is_known_llm_host(&h)
-    }
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
     }
 }
 
@@ -4891,13 +4889,15 @@ pub(crate) fn validate_anti_forcing_with_replay(
     //    `candidateCount`/`candidate_count` (`1` only), `topK`/`top_k` (`> 1` only),
     //    Google/Gemini `temperature` (`> 0.0` only), `stop*`, and `max_tokens*` floor.
     for prefix in SAMPLING_CONTAINER_PREFIXES {
+        let Some(container) = req_val.pointer(prefix).and_then(Value::as_object) else {
+            continue;
+        };
         for key in ["response_format", "responseFormat"] {
-            let ptr = format!("{prefix}/{key}");
-            if let Some(v) = req_val.pointer(&ptr)
+            if let Some(v) = container.get(key)
                 && !is_benign_text_format(v)
             {
                 bail!(
-                    "POLICY_REJECTED: deterministic output forcing via {ptr} is forbidden (only {{\"type\":\"text\"}} or omitted is permitted)"
+                    "POLICY_REJECTED: deterministic output forcing via {prefix}/{key} is forbidden (only {{\"type\":\"text\"}} or omitted is permitted)"
                 );
             }
         }
@@ -4908,24 +4908,22 @@ pub(crate) fn validate_anti_forcing_with_replay(
             "responseJsonSchema",
             "response_json_schema",
         ] {
-            let ptr = format!("{prefix}/{key}");
-            if let Some(v) = req_val.pointer(&ptr)
+            if let Some(v) = container.get(key)
                 && !v.is_null()
             {
                 bail!(
-                    "POLICY_REJECTED: deterministic output forcing via {ptr} is forbidden"
+                    "POLICY_REJECTED: deterministic output forcing via {prefix}/{key} is forbidden"
                 );
             }
         }
 
         for key in ["responseMimeType", "response_mime_type"] {
-            let ptr = format!("{prefix}/{key}");
-            if let Some(v) = req_val.pointer(&ptr)
+            if let Some(v) = container.get(key)
                 && !v.is_null()
             {
                 let Some(raw_mime) = v.as_str() else {
                     bail!(
-                        "POLICY_REJECTED: non-string {ptr} ({v}) is forbidden (only \"text/plain\" or omitted is permitted)"
+                        "POLICY_REJECTED: non-string {prefix}/{key} ({v}) is forbidden (only \"text/plain\" or omitted is permitted)"
                     );
                 };
                 let base_mime = raw_mime
@@ -4936,27 +4934,25 @@ pub(crate) fn validate_anti_forcing_with_replay(
                     .to_ascii_lowercase();
                 if base_mime != "text/plain" {
                     bail!(
-                        "POLICY_REJECTED: deterministic structured output forcing via {ptr} ({raw_mime:?}) is forbidden (only \"text/plain\" or omitted is permitted)"
+                        "POLICY_REJECTED: deterministic structured output forcing via {prefix}/{key} ({raw_mime:?}) is forbidden (only \"text/plain\" or omitted is permitted)"
                     );
                 }
             }
         }
 
         for key in ["candidateCount", "candidate_count"] {
-            let ptr = format!("{prefix}/{key}");
-            if let Some(v) = req_val.pointer(&ptr)
+            if let Some(v) = container.get(key)
                 && !v.is_null()
                 && v.as_u64() != Some(1)
             {
                 bail!(
-                    "POLICY_REJECTED: multi-candidate sampling via {ptr} ({v}) is forbidden (only integer 1 or omitted is permitted)"
+                    "POLICY_REJECTED: multi-candidate sampling via {prefix}/{key} ({v}) is forbidden (only integer 1 or omitted is permitted)"
                 );
             }
         }
 
         for key in ["topK", "top_k"] {
-            let ptr = format!("{prefix}/{key}");
-            if let Some(v) = req_val.pointer(&ptr) {
+            if let Some(v) = container.get(key) {
                 if v.is_null() {
                     continue;
                 }
@@ -4968,12 +4964,12 @@ pub(crate) fn validate_anti_forcing_with_replay(
                     !f.is_finite() || f < 2.0
                 } else {
                     bail!(
-                        "POLICY_REJECTED: invalid non-numeric {ptr} ({v}) is forbidden"
+                        "POLICY_REJECTED: invalid non-numeric {prefix}/{key} ({v}) is forbidden"
                     );
                 };
                 if is_too_low {
                     bail!(
-                        "POLICY_REJECTED: greedy/degenerate sampling via {ptr} ({v}) is forbidden (must be > 1 or omitted)"
+                        "POLICY_REJECTED: greedy/degenerate sampling via {prefix}/{key} ({v}) is forbidden (must be > 1 or omitted)"
                     );
                 }
             }
@@ -4988,8 +4984,7 @@ pub(crate) fn validate_anti_forcing_with_replay(
         ) || is_google_or_gemini_target;
         if check_gemini_greedy_sampling {
             for key in ["temperature", "topP", "top_p"] {
-                let ptr = format!("{prefix}/{key}");
-                if let Some(v) = req_val.pointer(&ptr)
+                if let Some(v) = container.get(key)
                     && !v.is_null()
                 {
                     let is_greedy_or_invalid = if let Some(u) = v.as_u64() {
@@ -5001,12 +4996,12 @@ pub(crate) fn validate_anti_forcing_with_replay(
                         !(f64_val.is_finite() && f.is_finite() && f > 0.0)
                     } else {
                         bail!(
-                            "POLICY_REJECTED: invalid non-numeric {ptr} ({v}) is forbidden"
+                            "POLICY_REJECTED: invalid non-numeric {prefix}/{key} ({v}) is forbidden"
                         );
                     };
                     if is_greedy_or_invalid {
                         bail!(
-                            "POLICY_REJECTED: greedy/degenerate sampling via {ptr} ({v}) is forbidden (must be > 0.0 at f32 precision or omitted)"
+                            "POLICY_REJECTED: greedy/degenerate sampling via {prefix}/{key} ({v}) is forbidden (must be > 0.0 at f32 precision or omitted)"
                         );
                     }
                 }
@@ -5015,14 +5010,13 @@ pub(crate) fn validate_anti_forcing_with_replay(
 
         // 6. `stop` / `stop_sequences` / `stopSequences`: reject if non-null and non-empty.
         for key in ["stop", "stop_sequences", "stopSequences"] {
-            let ptr = format!("{prefix}/{key}");
-            if let Some(v) = req_val.pointer(&ptr) {
+            if let Some(v) = container.get(key) {
                 match v {
                     Value::Null => {}
                     Value::String(s) if s.is_empty() => {}
                     Value::Array(arr) if arr.is_empty() => {}
                     _ => bail!(
-                        "POLICY_REJECTED: output forcing/truncation via {ptr} is forbidden"
+                        "POLICY_REJECTED: output forcing/truncation via {prefix}/{key} is forbidden"
                     ),
                 }
             }
@@ -5040,8 +5034,7 @@ pub(crate) fn validate_anti_forcing_with_replay(
             "max_tokens_to_sample",
             "maxTokensToSample",
         ] {
-            let ptr = format!("{prefix}/{key}");
-            if let Some(v) = req_val.pointer(&ptr) {
+            if let Some(v) = container.get(key) {
                 if v.is_null() {
                     continue;
                 }
@@ -5059,7 +5052,7 @@ pub(crate) fn validate_anti_forcing_with_replay(
                     }
                 } else {
                     bail!(
-                        "POLICY_REJECTED: invalid non-integer max_tokens/max_output_tokens ({v}) at {ptr}"
+                        "POLICY_REJECTED: invalid non-integer max_tokens/max_output_tokens ({v}) at {prefix}/{key}"
                     );
                 }
             }
@@ -5988,35 +5981,52 @@ impl ResponseScan {
 struct OutputTextPartKey {
     output_index: Option<usize>,
     content_index: Option<usize>,
-    item_id: Option<String>,
+    item_id: Option<Rc<str>>,
 }
 
 struct OutputTextDeltaEntry {
     key: OutputTextPartKey,
-    hasher: Sha256,
+    hasher: Sha384,
 }
 
-fn output_text_part_keys_match(a: &OutputTextPartKey, b: &OutputTextPartKey) -> bool {
-    if a == b {
-        return true;
+/// A part may be identified by either output index or item ID. Track both
+/// aliases as they arrive, retaining insertion order in the backing vectors.
+#[derive(Default)]
+struct OutputPartIndex {
+    positions: HashMap<(Option<usize>, Option<usize>), usize>,
+    ids: HashMap<(Rc<str>, Option<usize>), usize>,
+}
+
+impl OutputPartIndex {
+    fn lookup(
+        &self,
+        key: &OutputTextPartKey,
+        context: &str,
+    ) -> std::result::Result<Option<usize>, String> {
+        let pos = if key.output_index.is_some() || key.item_id.is_none() {
+            self.positions.get(&(key.output_index, key.content_index))
+        } else {
+            None
+        };
+        let id = key
+            .item_id
+            .as_ref()
+            .and_then(|id| self.ids.get(&(id.clone(), key.content_index)));
+        if pos.is_some() && id.is_some() && pos != id {
+            return Err(format!("ambiguous aliased {context} locators"));
+        }
+        Ok(pos.or(id).copied())
     }
-    let same_idx = a.output_index.is_some()
-        && a.content_index.is_some()
-        && a.output_index == b.output_index
-        && a.content_index == b.content_index;
-    let same_item_content = a.item_id.is_some()
-        && a.content_index.is_some()
-        && a.item_id == b.item_id
-        && a.content_index == b.content_index;
-    let same_item_unindexed = a.item_id.is_some()
-        && a.content_index.is_none()
-        && b.content_index.is_none()
-        && a.item_id == b.item_id;
-    let same_output_unindexed = a.output_index.is_some()
-        && a.content_index.is_none()
-        && b.content_index.is_none()
-        && a.output_index == b.output_index;
-    same_idx || same_item_content || same_item_unindexed || same_output_unindexed
+
+    fn insert(&mut self, key: &OutputTextPartKey, index: usize) {
+        if key.output_index.is_some() || key.item_id.is_none() {
+            self.positions
+                .insert((key.output_index, key.content_index), index);
+        }
+        if let Some(id) = &key.item_id {
+            self.ids.insert((id.clone(), key.content_index), index);
+        }
+    }
 }
 
 fn check_output_text_part_key_conflicts(
@@ -6060,8 +6070,8 @@ fn merge_output_text_part_key(
     Ok(())
 }
 
-fn sha256_bytes(s: &str) -> [u8; 32] {
-    let mut hasher = Sha256::new();
+fn output_text_digest(s: &str) -> [u8; 48] {
+    let mut hasher = Sha384::new();
     hasher.update(s.as_bytes());
     hasher.finalize().into()
 }
@@ -6102,9 +6112,11 @@ struct ResponseScanState {
     saw_openai_responses_terminal: bool,
     saw_openai_responses_non_streaming: bool,
     active_openai_response_id: Option<Rc<str>>,
-    output_text_done_digests: Vec<(OutputTextPartKey, [u8; 32])>,
+    done_index: OutputPartIndex,
+    delta_index: OutputPartIndex,
+    output_text_done_digests: Vec<(OutputTextPartKey, [u8; 48])>,
     output_text_delta_hashers: Vec<OutputTextDeltaEntry>,
-    output_text_delta_stream_hasher: Option<Sha256>,
+    output_text_delta_stream_hasher: Option<Sha384>,
     saw_openai_chat_lifecycle: bool,
     saw_openai_chat_terminal: bool,
     saw_openai_chat_non_streaming: bool,
@@ -6206,23 +6218,18 @@ impl ResponseScanState {
         delta: &str,
     ) -> std::result::Result<(), String> {
         self.output_text_delta_stream_hasher
-            .get_or_insert_with(Sha256::new)
+            .get_or_insert_with(Sha384::new)
             .update(delta.as_bytes());
 
-        let mut matched_idx: Option<usize> = None;
-        for (idx, entry) in self.output_text_delta_hashers.iter().enumerate() {
-            if output_text_part_keys_match(&entry.key, &key) {
-                if matched_idx.is_some() {
-                    return Err(
-                        "ambiguous aliased response.output_text.delta locators".to_string(),
-                    );
-                }
-                matched_idx = Some(idx);
-            }
-        }
-        if let Some(idx) = matched_idx {
+        if let Some(idx) = self
+            .delta_index
+            .lookup(&key, "response.output_text.delta")?
+        {
             let entry = &mut self.output_text_delta_hashers[idx];
-            merge_output_text_part_key(&mut entry.key, key, "response.output_text.delta")?;
+            if entry.key != key {
+                merge_output_text_part_key(&mut entry.key, key, "response.output_text.delta")?;
+                self.delta_index.insert(&entry.key, idx);
+            }
             entry.hasher.update(delta.as_bytes());
             return Ok(());
         }
@@ -6231,8 +6238,10 @@ impl ResponseScanState {
                 "response.output_text.delta part count exceeds maximum tracked limit ({MAX_TRACKED_OUTPUT_TEXT_DONE_PARTS})"
             ));
         }
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha384::new();
         hasher.update(delta.as_bytes());
+        self.delta_index
+            .insert(&key, self.output_text_delta_hashers.len());
         self.output_text_delta_hashers
             .push(OutputTextDeltaEntry { key, hasher });
         Ok(())
@@ -6241,30 +6250,21 @@ impl ResponseScanState {
     fn record_output_text_done_digest(
         &mut self,
         key: OutputTextPartKey,
-        digest: [u8; 32],
+        digest: [u8; 48],
     ) -> std::result::Result<(), String> {
         // [R15-Pol-H1] Verify incremental `response.output_text.delta` digest against finalized
         // `response.output_text.done` text for the matching output part.
-        let mut matched_delta_idx: Option<usize> = None;
-        for (idx, entry) in self.output_text_delta_hashers.iter().enumerate() {
-            if output_text_part_keys_match(&entry.key, &key) {
-                if matched_delta_idx.is_some() {
-                    return Err(
-                        "ambiguous aliased response.output_text.delta locators matching response.output_text.done"
-                            .to_string(),
-                    );
-                }
-                matched_delta_idx = Some(idx);
-            }
-        }
-        if let Some(delta_idx) = matched_delta_idx {
+        if let Some(delta_idx) = self
+            .delta_index
+            .lookup(&key, "response.output_text.delta")?
+        {
             let entry = &self.output_text_delta_hashers[delta_idx];
             check_output_text_part_key_conflicts(
                 &entry.key,
                 &key,
                 "response.output_text.delta vs response.output_text.done",
             )?;
-            let delta_digest: [u8; 32] = entry.hasher.clone().finalize().into();
+            let delta_digest: [u8; 48] = entry.hasher.clone().finalize().into();
             if delta_digest != digest {
                 return Err(format!(
                     "response.output_text.delta accumulated text digest mismatches response.output_text.done for output_index={:?} content_index={:?} item_id={:?}",
@@ -6273,36 +6273,25 @@ impl ResponseScanState {
             }
         }
 
-        for (existing_key, existing_digest) in &mut self.output_text_done_digests {
-            if output_text_part_keys_match(existing_key, &key) {
-                check_output_text_part_key_conflicts(
-                    existing_key,
-                    &key,
-                    "duplicate response.output_text.done",
-                )?;
-                if *existing_digest != digest {
-                    return Err(format!(
-                        "conflicting duplicate response.output_text.done text for output_index={:?} content_index={:?} item_id={:?}",
-                        key.output_index, key.content_index, key.item_id
-                    ));
-                }
-                if existing_key.item_id.is_none() {
-                    existing_key.item_id = key.item_id;
-                }
-                if existing_key.output_index.is_none() {
-                    existing_key.output_index = key.output_index;
-                }
-                if existing_key.content_index.is_none() {
-                    existing_key.content_index = key.content_index;
-                }
-                return Ok(());
+        if let Some(idx) = self.done_index.lookup(&key, "response.output_text.done")? {
+            let (existing_key, existing_digest) = &mut self.output_text_done_digests[idx];
+            if *existing_digest != digest {
+                return Err(format!(
+                    "conflicting duplicate response.output_text.done text for output_index={:?} content_index={:?} item_id={:?}",
+                    key.output_index, key.content_index, key.item_id
+                ));
             }
+            merge_output_text_part_key(existing_key, key, "duplicate response.output_text.done")?;
+            self.done_index.insert(existing_key, idx);
+            return Ok(());
         }
         if self.output_text_done_digests.len() >= MAX_TRACKED_OUTPUT_TEXT_DONE_PARTS {
             return Err(format!(
                 "response.output_text.done part count exceeds maximum tracked limit ({MAX_TRACKED_OUTPUT_TEXT_DONE_PARTS})"
             ));
         }
+        self.done_index
+            .insert(&key, self.output_text_done_digests.len());
         self.output_text_done_digests.push((key, digest));
         Ok(())
     }
@@ -6558,47 +6547,149 @@ fn emit_json_object_or_array_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
     }
 }
 
-fn flush_policy_sse_buffer<F: FnMut(&PolicyEventMeta, &Value)>(
-    sse_event_name: &mut Option<String>,
-    sse_data_lines: &mut Vec<&str>,
+fn push_sse_data_line<'a>(
+    sse_data_lines: &mut Vec<&'a str>,
     sse_event_bytes: &mut usize,
-    saw_done_sentinel: &mut bool,
+    data_val: &'a str,
+) -> Result<()> {
+    if sse_data_lines.len() >= MAX_SSE_EVENT_DATA_LINES {
+        bail!(
+            "POLICY_REJECTED: SSE event exceeds maximum buffered data line limit ({MAX_SSE_EVENT_DATA_LINES})"
+        );
+    }
+    let sep = usize::from(!sse_data_lines.is_empty());
+    *sse_event_bytes = sse_event_bytes
+        .saturating_add(data_val.len())
+        .saturating_add(sep);
+    if *sse_event_bytes > MAX_SSE_EVENT_BYTES {
+        bail!(
+            "POLICY_REJECTED: SSE event exceeds maximum buffered byte limit ({MAX_SSE_EVENT_BYTES})"
+        );
+    }
+    sse_data_lines.push(data_val);
+    Ok(())
+}
+
+enum StreamFrame<'a> {
+    Sse {
+        name: Option<&'a str>,
+        data: Cow<'a, str>,
+        dispatched: bool,
+    },
+    Ndjson {
+        malformed_prefix: bool,
+    },
+}
+
+/// WHATWG dispatch uses only empty lines. Auto selection becomes sticky at
+/// the first SSE field, even a comment. EOF data is visible only to inspection.
+struct SseFrames<'a> {
+    lines: SseLines<'a>,
+    data: Vec<&'a str>,
+    saw_sse: bool,
+}
+
+impl<'a> SseFrames<'a> {
+    fn new(text: &'a str, framing: ResponseBodyFraming) -> Self {
+        Self {
+            lines: SseLines::new(text),
+            data: Vec::new(),
+            saw_sse: framing == ResponseBodyFraming::Sse,
+        }
+    }
+}
+
+impl<'a> Iterator for SseFrames<'a> {
+    type Item = Result<StreamFrame<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.data.clear();
+        let mut bytes = 0;
+        let mut name = None;
+        let mut malformed_prefix = false;
+        let mut dispatched = false;
+        for line in self.lines.by_ref() {
+            if line.is_empty() {
+                if !self.data.is_empty() {
+                    dispatched = true;
+                    break;
+                }
+                name = None;
+                continue;
+            }
+            let (field, value) = line.split_once(':').unwrap_or((line, ""));
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            match field {
+                "event" => name = (!value.is_empty()).then_some(value),
+                "data" => {
+                    self.saw_sse = true;
+                    if let Err(err) = push_sse_data_line(&mut self.data, &mut bytes, value) {
+                        return Some(Err(err));
+                    }
+                }
+                "" | "id" | "retry" => {}
+                _ => {
+                    if !self.saw_sse {
+                        let trimmed = trim_json_whitespace(line);
+                        if trimmed.starts_with(['{', '[']) {
+                            return Some(Ok(StreamFrame::Ndjson { malformed_prefix }));
+                        }
+                        malformed_prefix |= !trimmed.is_empty();
+                    }
+                    continue;
+                }
+            }
+            self.saw_sse = true;
+        }
+        let data = match self.data.as_slice() {
+            [] => return None,
+            [one] => Cow::Borrowed(*one),
+            lines => Cow::Owned(lines.join("\n")),
+        };
+        Some(Ok(StreamFrame::Sse {
+            name,
+            data,
+            dispatched,
+        }))
+    }
+}
+
+fn scan_policy_stream_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
+    body: &[u8],
+    framing: ResponseBodyFraming,
     allow_empty_warmup_output: bool,
     f: &mut F,
 ) {
-    if sse_data_lines.is_empty() {
-        *sse_event_name = None;
-        *sse_event_bytes = 0;
-        return;
+    let text = String::from_utf8_lossy(body);
+    for frame in SseFrames::new(&text, framing) {
+        match frame {
+            Ok(StreamFrame::Ndjson { .. }) => {
+                if let Cow::Borrowed(strict) = text {
+                    scan_policy_ndjson_with_meta(strict, allow_empty_warmup_output, f);
+                }
+                return;
+            }
+            Ok(StreamFrame::Sse {
+                name,
+                data,
+                dispatched: true,
+            }) => {
+                let payload = trim_json_whitespace(&data);
+                if payload == "[DONE]" && matches!(name, None | Some("message")) {
+                    return;
+                }
+                if !payload.is_empty()
+                    && let Ok(val) = parse_json_str_no_duplicate_keys(payload)
+                    && val.is_object()
+                {
+                    let meta =
+                        classify_policy_event_meta(&val, name, true, allow_empty_warmup_output);
+                    f(&meta, &val);
+                }
+            }
+            _ => return,
+        }
     }
-    let pending_event_name = sse_event_name.take();
-    if *saw_done_sentinel {
-        sse_data_lines.clear();
-        *sse_event_bytes = 0;
-        return;
-    }
-    let is_ordinary_sse_message_event =
-        matches!(pending_event_name.as_deref(), None | Some("message"));
-    let joined = sse_data_lines.join("\n");
-    let payload = trim_json_whitespace(&joined);
-    // [R12-Pol-H6] Latch a dispatched `[DONE]` sentinel permanently and stop yielding any
-    // subsequent SSE events to receipt/continuity consumers.
-    if payload == "[DONE]" && is_ordinary_sse_message_event {
-        *saw_done_sentinel = true;
-    } else if !payload.is_empty()
-        && let Ok(val) = parse_json_str_no_duplicate_keys(payload)
-        && val.is_object()
-    {
-        let meta = classify_policy_event_meta(
-            &val,
-            pending_event_name.as_deref(),
-            true,
-            allow_empty_warmup_output,
-        );
-        f(&meta, &val);
-    }
-    sse_data_lines.clear();
-    *sse_event_bytes = 0;
 }
 
 fn scan_policy_ndjson_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
@@ -6711,54 +6802,7 @@ pub fn for_each_policy_event_json_with_meta_opts<F: FnMut(&PolicyEventMeta, &Val
             }
         }
         ResponseBodyFraming::Sse => {
-            let stream_cow = match strict_utf8 {
-                Some(s) => std::borrow::Cow::Borrowed(s),
-                None => String::from_utf8_lossy(body_no_bom),
-            };
-            let mut sse_event_name: Option<String> = None;
-            let mut sse_data_lines: Vec<&str> = Vec::new();
-            let mut sse_event_bytes: usize = 0;
-            let mut saw_done_sentinel = false;
-
-            for raw_line in SseLines::new(stream_cow.as_ref()) {
-                if raw_line.is_empty() {
-                    flush_policy_sse_buffer(
-                        &mut sse_event_name,
-                        &mut sse_data_lines,
-                        &mut sse_event_bytes,
-                        &mut saw_done_sentinel,
-                        allow_empty_warmup_output,
-                        &mut f,
-                    );
-                    if saw_done_sentinel {
-                        break;
-                    }
-                    continue;
-                }
-                if let Some(rest) = raw_line.strip_prefix("event:") {
-                    let ev_name = rest.strip_prefix(' ').unwrap_or(rest);
-                    sse_event_name = (!ev_name.is_empty()).then(|| ev_name.to_string());
-                    continue;
-                }
-                if raw_line == "event" {
-                    sse_event_name = None;
-                    continue;
-                }
-                if let Some(rest) = raw_line.strip_prefix("data:") {
-                    let data_val = rest.strip_prefix(' ').unwrap_or(rest);
-                    if push_sse_data_line(&mut sse_data_lines, &mut sse_event_bytes, data_val)
-                        .is_err()
-                    {
-                        return;
-                    }
-                    continue;
-                }
-                if raw_line == "data"
-                    && push_sse_data_line(&mut sse_data_lines, &mut sse_event_bytes, "").is_err()
-                {
-                    return;
-                }
-            }
+            scan_policy_stream_with_meta(body_no_bom, framing, allow_empty_warmup_output, &mut f);
         }
         ResponseBodyFraming::Auto => {
             if let Some(strict_text) = strict_utf8 {
@@ -6781,86 +6825,7 @@ pub fn for_each_policy_event_json_with_meta_opts<F: FnMut(&PolicyEventMeta, &Val
                 }
             }
 
-            let stream_cow = match strict_utf8 {
-                Some(s) => std::borrow::Cow::Borrowed(s),
-                None => String::from_utf8_lossy(body_no_bom),
-            };
-            let mut sse_event_name: Option<String> = None;
-            let mut sse_data_lines: Vec<&str> = Vec::new();
-            let mut sse_event_bytes: usize = 0;
-            let mut saw_sse_framing = false;
-            let mut saw_done_sentinel = false;
-
-            for raw_line in SseLines::new(stream_cow.as_ref()) {
-                if raw_line.is_empty() {
-                    flush_policy_sse_buffer(
-                        &mut sse_event_name,
-                        &mut sse_data_lines,
-                        &mut sse_event_bytes,
-                        &mut saw_done_sentinel,
-                        allow_empty_warmup_output,
-                        &mut f,
-                    );
-                    if saw_done_sentinel {
-                        break;
-                    }
-                    continue;
-                }
-                let trimmed_line = trim_json_whitespace(raw_line);
-                if trimmed_line.is_empty() {
-                    continue;
-                }
-                if let Some(rest) = raw_line.strip_prefix("event:") {
-                    saw_sse_framing = true;
-                    let ev_name = rest.strip_prefix(' ').unwrap_or(rest);
-                    sse_event_name = (!ev_name.is_empty()).then(|| ev_name.to_string());
-                    continue;
-                }
-                if raw_line == "event" {
-                    saw_sse_framing = true;
-                    sse_event_name = None;
-                    continue;
-                }
-                if raw_line.starts_with(':')
-                    || raw_line.starts_with("id:")
-                    || raw_line == "id"
-                    || raw_line.starts_with("retry:")
-                    || raw_line == "retry"
-                {
-                    saw_sse_framing = true;
-                    continue;
-                }
-                if let Some(rest) = raw_line.strip_prefix("data:") {
-                    saw_sse_framing = true;
-                    let data_val = rest.strip_prefix(' ').unwrap_or(rest);
-                    if push_sse_data_line(&mut sse_data_lines, &mut sse_event_bytes, data_val)
-                        .is_err()
-                    {
-                        return;
-                    }
-                    continue;
-                }
-                if raw_line == "data" {
-                    saw_sse_framing = true;
-                    if push_sse_data_line(&mut sse_data_lines, &mut sse_event_bytes, "").is_err() {
-                        return;
-                    }
-                    continue;
-                }
-                if saw_sse_framing {
-                    continue;
-                }
-                if trimmed_line.starts_with('{') || trimmed_line.starts_with('[') {
-                    if let Some(strict_text) = strict_utf8 {
-                        scan_policy_ndjson_with_meta(
-                            strict_text,
-                            allow_empty_warmup_output,
-                            &mut f,
-                        );
-                    }
-                    break;
-                }
-            }
+            scan_policy_stream_with_meta(body_no_bom, framing, allow_empty_warmup_output, &mut f);
         }
     }
 }
@@ -7767,57 +7732,45 @@ fn is_valid_anthropic_legacy_completion_envelope(
                 .is_some_and(|s| !s.trim().is_empty()))
 }
 
-/// Concatenates assistant message text from an OpenAI Responses `output` array identically to
-/// `protocol.rs` extraction (`[R13-Pol-M3 / R14-Pol-M2]`), returning `Some(text)` iff at least
-/// one assistant message text part was present (preserving empty strings) and `None` otherwise.
-fn collect_openai_response_output_message_text(items: &[Value]) -> Option<String> {
-    let mut out = String::new();
-    let mut saw_text_part = false;
-    for item in items {
-        let Some(item_obj) = item.as_object() else {
-            continue;
-        };
-        if has_explicit_non_assistant_role(item_obj) {
-            continue;
-        }
-        let item_type = item_obj
-            .get("type")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase());
-        if item_type.as_deref() != Some("message") {
-            continue;
-        }
-        if let Some(blocks) = item_obj.get("content").and_then(Value::as_array) {
-            for b in blocks {
-                let Some(b_obj) = b.as_object() else {
-                    continue;
-                };
-                if has_explicit_non_assistant_role(b_obj)
-                    || b_obj.get("thought").and_then(Value::as_bool) == Some(true)
-                {
-                    continue;
-                }
-                let is_text_block = match b_obj.get("type") {
-                    None | Some(Value::Null) => true,
-                    Some(Value::String(t)) => {
-                        let tl = t.trim();
-                        tl.eq_ignore_ascii_case("text") || tl.eq_ignore_ascii_case("output_text")
+fn assistant_output_message(item: &Value) -> Option<&serde_json::Map<String, Value>> {
+    let obj = item.as_object()?;
+    (!has_explicit_non_assistant_role(obj)
+        && obj.get("type")?.as_str()?.trim().eq_ignore_ascii_case("message"))
+        .then_some(obj)
+}
+
+/// Assistant message text in wire order, including explicitly empty parts.
+/// The locators also identify the unique eligible part for unindexed deltas.
+fn openai_output_text_parts(items: &[Value]) -> impl Iterator<Item = (usize, usize, &str)> {
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(oi, item)| Some((oi, assistant_output_message(item)?.get("content")?)))
+        .flat_map(|(oi, content)| {
+            let text = content.as_str().map(|s| (oi, 0, s));
+            let blocks = content
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter_map(move |(ci, block)| {
+                    let obj = block.as_object()?;
+                    if has_explicit_non_assistant_role(obj)
+                        || obj.get("thought").and_then(Value::as_bool) == Some(true)
+                    {
+                        return None;
                     }
-                    Some(_) => false,
-                };
-                if is_text_block
-                    && let Some(t) = b_obj.get("text").and_then(Value::as_str)
-                {
-                    saw_text_part = true;
-                    out.push_str(t);
-                }
-            }
-        } else if let Some(s) = item_obj.get("content").and_then(Value::as_str) {
-            saw_text_part = true;
-            out.push_str(s);
-        }
-    }
-    saw_text_part.then_some(out)
+                    match obj.get("type") {
+                        None | Some(Value::Null) => {}
+                        Some(Value::String(t))
+                            if t.trim().eq_ignore_ascii_case("text")
+                                || t.trim().eq_ignore_ascii_case("output_text") => {}
+                        _ => return None,
+                    }
+                    Some((oi, ci, obj.get("text")?.as_str()?))
+                });
+            text.into_iter().chain(blocks)
+        })
 }
 
 /// Unified OpenAI Responses output predicate (`[R9-Pol-H3 / R10-Pol-H5 / R12-Pol-H3 / R13-Pol-M2 / R13-Pol-M3]`)
@@ -7872,10 +7825,11 @@ fn openai_response_object_has_valid_output(
     // explicit empty `"output_text": ""`).
     if let Some(ot) = output_text_str
         && let Some(Value::Array(items)) = sub.get("output")
-        && let Some(msg_text) = collect_openai_response_output_message_text(items)
-        && msg_text != ot
     {
-        return false;
+        let mut parts = openai_output_text_parts(items).peekable();
+        if parts.peek().is_some() && !parts.flat_map(|(_, _, text)| text.bytes()).eq(ot.bytes()) {
+            return false;
+        }
     }
 
     has_non_empty_output || has_non_empty_output_text || allow_empty_warmup_output
@@ -8081,7 +8035,7 @@ fn extract_openai_output_text_part_key(obj: &serde_json::Map<String, Value>) -> 
         .get("item_id")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .map(str::to_string);
+        .map(Rc::from);
     OutputTextPartKey {
         output_index,
         content_index,
@@ -8091,9 +8045,12 @@ fn extract_openai_output_text_part_key(obj: &serde_json::Map<String, Value>) -> 
 
 fn extract_openai_output_text_done_entry(
     obj: &serde_json::Map<String, Value>,
-) -> Option<(OutputTextPartKey, [u8; 32])> {
+) -> Option<(OutputTextPartKey, [u8; 48])> {
     let text = obj.get("text").and_then(Value::as_str)?;
-    Some((extract_openai_output_text_part_key(obj), sha256_bytes(text)))
+    Some((
+        extract_openai_output_text_part_key(obj),
+        output_text_digest(text),
+    ))
 }
 
 fn extract_openai_output_text_delta_entry<'a>(
@@ -8103,57 +8060,10 @@ fn extract_openai_output_text_delta_entry<'a>(
     Some((extract_openai_output_text_part_key(obj), delta))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum TerminalTextSlot {
     OutputPart(usize, usize),
     OutputTextFallback,
-}
-
-fn collect_eligible_terminal_text_parts(items: &[Value]) -> Vec<(usize, usize, &str)> {
-    let mut parts = Vec::new();
-    for (oi, item) in items.iter().enumerate() {
-        let Some(item_obj) = item.as_object() else {
-            continue;
-        };
-        if has_explicit_non_assistant_role(item_obj) {
-            continue;
-        }
-        let is_message = item_obj
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.trim().eq_ignore_ascii_case("message"));
-        if !is_message {
-            continue;
-        }
-        if let Some(blocks) = item_obj.get("content").and_then(Value::as_array) {
-            for (ci, b) in blocks.iter().enumerate() {
-                let Some(b_obj) = b.as_object() else {
-                    continue;
-                };
-                if has_explicit_non_assistant_role(b_obj)
-                    || b_obj.get("thought").and_then(Value::as_bool) == Some(true)
-                {
-                    continue;
-                }
-                let is_text_block = match b_obj.get("type") {
-                    None | Some(Value::Null) => true,
-                    Some(Value::String(t)) => {
-                        let tl = t.trim();
-                        tl.eq_ignore_ascii_case("text") || tl.eq_ignore_ascii_case("output_text")
-                    }
-                    Some(_) => false,
-                };
-                if is_text_block
-                    && let Some(t) = b_obj.get("text").and_then(Value::as_str)
-                {
-                    parts.push((oi, ci, t));
-                }
-            }
-        } else if let Some(s) = item_obj.get("content").and_then(Value::as_str) {
-            parts.push((oi, 0, s));
-        }
-    }
-    parts
 }
 
 fn extract_terminal_message_part_text<'a>(
@@ -8219,9 +8129,35 @@ fn extract_terminal_message_part_text<'a>(
     }
 }
 
+/// Build only for unpositioned events. Duplicate IDs are ambiguous only if
+/// referenced, and content-only locators require exactly one assistant message.
+#[derive(Default)]
+struct TerminalItemIndex<'a> {
+    by_id: HashMap<&'a str, Option<usize>>,
+    only_message: Option<usize>,
+}
+
+impl<'a> TerminalItemIndex<'a> {
+    fn new(items: &'a [Value]) -> Self {
+        let mut index = Self::default();
+        let mut messages = 0;
+        for (i, item) in items.iter().enumerate() {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                index.by_id.entry(id).and_modify(|slot| *slot = None).or_insert(Some(i));
+            }
+            if assistant_output_message(item).is_some() {
+                messages += 1;
+                index.only_message = (messages == 1).then_some(i);
+            }
+        }
+        index
+    }
+}
+
 fn resolve_and_verify_output_text_part_against_terminal(
     key: &OutputTextPartKey,
-    expected_digest: [u8; 32],
+    expected_digest: [u8; 48],
+    index: &TerminalItemIndex<'_>,
     sub: &serde_json::Map<String, Value>,
     event_label: &str,
     total_entries: usize,
@@ -8248,7 +8184,7 @@ fn resolve_and_verify_output_text_part_against_terminal(
             }
             let (ci, actual_text) =
                 extract_terminal_message_part_text(item_obj, key.content_index, event_label)?;
-            if sha256_bytes(actual_text) != expected_digest {
+            if output_text_digest(actual_text) != expected_digest {
                 return Err(format!(
                     "{event_label} text digest mismatches terminal response.output[{oi}].content[{ci}]"
                 ));
@@ -8256,27 +8192,19 @@ fn resolve_and_verify_output_text_part_against_terminal(
             return Ok(TerminalTextSlot::OutputPart(oi, ci));
         }
         if let Some(expected_id) = key.item_id.as_deref() {
-            let mut matched_item: Option<(usize, &serde_json::Map<String, Value>)> = None;
-            for (oi, item) in items.iter().enumerate() {
-                if let Some(item_obj) = item.as_object()
-                    && item_obj.get("id").and_then(Value::as_str) == Some(expected_id)
-                {
-                    if matched_item.is_some() {
-                        return Err(format!(
-                            "ambiguous duplicate item_id {expected_id:?} in terminal response.output"
-                        ));
-                    }
-                    matched_item = Some((oi, item_obj));
-                }
-            }
-            let Some((oi, item_obj)) = matched_item else {
-                return Err(format!(
+            let oi = match index.by_id.get(expected_id) {
+                Some(Some(i)) => *i,
+                Some(None) => return Err(format!(
+                    "ambiguous duplicate item_id {expected_id:?} in terminal response.output"
+                )),
+                None => return Err(format!(
                     "terminal response.output missing item_id {expected_id:?} from {event_label}"
-                ));
+                )),
             };
+            let item_obj = items[oi].as_object().expect("indexed item has an id");
             let (ci, actual_text) =
                 extract_terminal_message_part_text(item_obj, key.content_index, event_label)?;
-            if sha256_bytes(actual_text) != expected_digest {
+            if output_text_digest(actual_text) != expected_digest {
                 return Err(format!(
                     "{event_label} text digest mismatches terminal item {expected_id:?}"
                 ));
@@ -8284,26 +8212,15 @@ fn resolve_and_verify_output_text_part_against_terminal(
             return Ok(TerminalTextSlot::OutputPart(oi, ci));
         }
         if let Some(ci) = key.content_index {
-            let msg_items: Vec<(usize, &serde_json::Map<String, Value>)> = items
-                .iter()
-                .enumerate()
-                .filter_map(|(oi, item)| item.as_object().map(|m| (oi, m)))
-                .filter(|(_, m)| {
-                    !has_explicit_non_assistant_role(m)
-                        && m.get("type")
-                            .and_then(Value::as_str)
-                            .is_some_and(|t| t.trim().eq_ignore_ascii_case("message"))
-                })
-                .collect();
-            if msg_items.len() != 1 {
+            let Some(oi) = index.only_message else {
                 return Err(format!(
                     "cannot unambiguously match unindexed {event_label} to terminal response.output"
                 ));
-            }
-            let (oi, msg_obj) = msg_items[0];
+            };
+            let msg_obj = items[oi].as_object().expect("indexed message");
             let (resolved_ci, actual_text) =
                 extract_terminal_message_part_text(msg_obj, Some(ci), event_label)?;
-            if sha256_bytes(actual_text) != expected_digest {
+            if output_text_digest(actual_text) != expected_digest {
                 return Err(format!(
                     "{event_label} text digest mismatches terminal content[{resolved_ci}]"
                 ));
@@ -8312,20 +8229,19 @@ fn resolve_and_verify_output_text_part_against_terminal(
         }
         // [R15-Pol-M4] When the event supplies no item ID or indices, require EXACTLY ONE
         // eligible terminal assistant text part (never concatenated text across multiple parts).
-        let eligible_parts = collect_eligible_terminal_text_parts(items);
-        if eligible_parts.is_empty() {
+        let mut parts = openai_output_text_parts(items);
+        let Some((oi, ci, actual_text)) = parts.next() else {
             return Err(format!(
                 "terminal response.output has no assistant message text matching {event_label}"
             ));
-        }
-        if eligible_parts.len() != 1 {
+        };
+        let count = 1 + parts.count();
+        if count != 1 {
             return Err(format!(
-                "ambiguous terminal response.output with {} assistant text parts for unlocated {event_label}",
-                eligible_parts.len()
+                "ambiguous terminal response.output with {count} assistant text parts for unlocated {event_label}"
             ));
         }
-        let (oi, ci, actual_text) = eligible_parts[0];
-        if sha256_bytes(actual_text) != expected_digest {
+        if output_text_digest(actual_text) != expected_digest {
             return Err(format!(
                 "{event_label} text digest mismatches terminal response.output[{oi}].content[{ci}]"
             ));
@@ -8338,7 +8254,7 @@ fn resolve_and_verify_output_text_part_against_terminal(
         && key.output_index.is_none_or(|i| i == 0)
         && key.content_index.is_none_or(|i| i == 0)
     {
-        if sha256_bytes(ot) == expected_digest {
+        if output_text_digest(ot) == expected_digest {
             return Ok(TerminalTextSlot::OutputTextFallback);
         }
         return Err(format!(
@@ -8352,47 +8268,55 @@ fn resolve_and_verify_output_text_part_against_terminal(
 }
 
 fn verify_output_text_digests_against_terminal(
-    recorded_done: &[(OutputTextPartKey, [u8; 32])],
+    recorded_done: &[(OutputTextPartKey, [u8; 48])],
     recorded_deltas: &[OutputTextDeltaEntry],
-    delta_stream_hasher: Option<&Sha256>,
+    delta_stream_hasher: Option<&Sha384>,
     sub: &serde_json::Map<String, Value>,
 ) -> std::result::Result<(), String> {
-    let mut done_slots: Vec<(TerminalTextSlot, [u8; 32])> = Vec::with_capacity(recorded_done.len());
+    let needs_index = recorded_done.iter().map(|(key, _)| key)
+        .chain(recorded_deltas.iter().map(|entry| &entry.key))
+        .any(|key| key.output_index.is_none() && (key.item_id.is_some() || key.content_index.is_some()));
+    let index = match sub.get("output") {
+        Some(Value::Array(items)) if needs_index => TerminalItemIndex::new(items),
+        _ => TerminalItemIndex::default(),
+    };
+    let mut done_slots = HashMap::with_capacity(recorded_done.len());
     for (key, expected_digest) in recorded_done {
         let slot = resolve_and_verify_output_text_part_against_terminal(
             key,
             *expected_digest,
+            &index,
             sub,
             "response.output_text.done",
             recorded_done.len(),
         )?;
-        if done_slots.iter().any(|(existing, _)| *existing == slot) {
+        if done_slots.insert(slot, *expected_digest).is_some() {
             return Err(
                 "multiple distinct response.output_text.done locators target the same terminal output part"
                     .to_string(),
             );
         }
-        done_slots.push((slot, *expected_digest));
     }
 
     if !recorded_deltas.is_empty() {
-        let mut delta_slots: Vec<TerminalTextSlot> = Vec::with_capacity(recorded_deltas.len());
+        let mut delta_slots = HashSet::with_capacity(recorded_deltas.len());
         for entry in recorded_deltas {
-            let delta_digest: [u8; 32] = entry.hasher.clone().finalize().into();
+            let delta_digest: [u8; 48] = entry.hasher.clone().finalize().into();
             let slot = resolve_and_verify_output_text_part_against_terminal(
                 &entry.key,
                 delta_digest,
+                &index,
                 sub,
                 "response.output_text.delta",
                 recorded_deltas.len(),
             )?;
-            if delta_slots.contains(&slot) {
+            if !delta_slots.insert(slot) {
                 return Err(
                     "multiple distinct response.output_text.delta locators target the same terminal output part"
                         .to_string(),
                 );
             }
-            if let Some((_, done_digest)) = done_slots.iter().find(|(s, _)| *s == slot)
+            if let Some(done_digest) = done_slots.get(&slot)
                 && *done_digest != delta_digest
             {
                 return Err(
@@ -8400,28 +8324,33 @@ fn verify_output_text_digests_against_terminal(
                         .to_string(),
                 );
             }
-            delta_slots.push(slot);
         }
 
         if let Some(stream_hasher) = delta_stream_hasher {
-            let stream_digest: [u8; 32] = stream_hasher.clone().finalize().into();
+            let stream_digest: [u8; 48] = stream_hasher.clone().finalize().into();
             if let Some(Value::Array(items)) = sub.get("output")
                 && !items.is_empty()
             {
-                let Some(msg_text) = collect_openai_response_output_message_text(items) else {
+                let mut parts = openai_output_text_parts(items).peekable();
+                if parts.peek().is_none() {
                     return Err(
                         "terminal response.output has no assistant message text matching streamed response.output_text.delta"
                             .to_string(),
                     );
-                };
-                if sha256_bytes(&msg_text) != stream_digest {
+                }
+                let mut hasher = Sha384::new();
+                for (_, _, text) in parts {
+                    hasher.update(text.as_bytes());
+                }
+                let digest: [u8; 48] = hasher.finalize().into();
+                if digest != stream_digest {
                     return Err(
                         "streamed response.output_text.delta sequence disagrees with terminal response.output assistant text"
                             .to_string(),
                     );
                 }
             } else if let Some(ot) = sub.get("output_text").and_then(Value::as_str) {
-                if sha256_bytes(ot) != stream_digest {
+                if output_text_digest(ot) != stream_digest {
                     return Err(
                         "streamed response.output_text.delta sequence disagrees with terminal response.output_text"
                             .to_string(),
@@ -11046,47 +10975,13 @@ impl UndispatchedSseSnapshot {
     }
 }
 
-fn push_sse_data_line<'a>(
-    sse_data_lines: &mut Vec<&'a str>,
-    sse_event_bytes: &mut usize,
-    data_val: &'a str,
-) -> Result<()> {
-    if sse_data_lines.len() >= MAX_SSE_EVENT_DATA_LINES {
-        bail!(
-            "POLICY_REJECTED: SSE event exceeds maximum buffered data line limit ({MAX_SSE_EVENT_DATA_LINES})"
-        );
-    }
-    let sep = usize::from(!sse_data_lines.is_empty());
-    *sse_event_bytes = sse_event_bytes
-        .saturating_add(data_val.len())
-        .saturating_add(sep);
-    if *sse_event_bytes > MAX_SSE_EVENT_BYTES {
-        bail!(
-            "POLICY_REJECTED: SSE event exceeds maximum buffered byte limit ({MAX_SSE_EVENT_BYTES})"
-        );
-    }
-    sse_data_lines.push(data_val);
-    Ok(())
-}
-
-fn flush_sse_event(
-    sse_event_name: &mut Option<String>,
-    sse_data_lines: &mut Vec<&str>,
-    sse_event_bytes: &mut usize,
+fn inspect_sse_event(
+    pending_event_name: Option<&str>,
+    payload: &str,
     state: &mut ResponseScanState,
     dispatched: bool,
     allow_empty_warmup_output: bool,
 ) -> Result<()> {
-    if sse_data_lines.is_empty() {
-        *sse_event_name = None;
-        *sse_event_bytes = 0;
-        return Ok(());
-    }
-
-    // [R8-Pol-M3 / R9-Pol-H5 / R10-Pol-M2 / R15-Pol-M8] Retain the pending literal WHATWG `event:`
-    // name for negative error/refusal/cancellation/contradiction checks even on undispatched
-    // trailing EOF blocks.
-    let pending_event_name = sse_event_name.as_deref();
     if let Some(ev_name) = pending_event_name
         && matches!(
             ev_name,
@@ -11098,8 +10993,7 @@ fn flush_sse_event(
     }
 
     let is_ordinary_sse_message_event = matches!(pending_event_name, None | Some("message"));
-    let joined = sse_data_lines.join("\n");
-    let payload = trim_json_whitespace(&joined);
+    let payload = trim_json_whitespace(payload);
 
     // [R12-Pol-H6 / R13-Pol-M12] Handle latched `state.saw_sse_done` BEFORE capturing any
     // `UndispatchedSseSnapshot` so duplicate `[DONE]` sentinels, empty blocks, and trailing
@@ -11109,9 +11003,6 @@ fn flush_sse_event(
         if dispatched && !post_done {
             state.saw_sse_done = true;
         }
-        sse_data_lines.clear();
-        *sse_event_bytes = 0;
-        *sse_event_name = None;
         return Ok(());
     }
 
@@ -11146,9 +11037,6 @@ fn flush_sse_event(
                 );
             }
         }
-        sse_data_lines.clear();
-        *sse_event_bytes = 0;
-        *sse_event_name = None;
         return Ok(());
     }
 
@@ -11209,9 +11097,6 @@ fn flush_sse_event(
     if let Some(snap) = prev_snapshot {
         snap.restore(state);
     }
-    sse_data_lines.clear();
-    *sse_event_bytes = 0;
-    *sse_event_name = None;
     Ok(())
 }
 
@@ -11364,6 +11249,56 @@ fn inspect_json_seq_body(
     Ok(())
 }
 
+fn inspect_response_stream(
+    body: &[u8],
+    framing: ResponseBodyFraming,
+    allow_empty_warmup_output: bool,
+    state: &mut ResponseScanState,
+) -> Result<()> {
+    let text = String::from_utf8_lossy(body);
+    let mut frames = SseFrames::new(&text, framing);
+    while let Some(frame) = frames.next() {
+        state.saw_sse_framing |= frames.saw_sse;
+        match frame? {
+            StreamFrame::Ndjson { malformed_prefix } => {
+                let Cow::Borrowed(strict) = text else {
+                    state.error_event.get_or_insert_with(|| {
+                        "invalid UTF-8 bytes in JSON/NDJSON response body".to_string()
+                    });
+                    return Ok(());
+                };
+                state.saw_ndjson_framing = true;
+                if malformed_prefix && state.error_event.is_none() {
+                    state.error_event = Some(
+                        "malformed non-object NDJSON line preceding valid JSON record".to_string(),
+                    );
+                }
+                return inspect_ndjson_body(
+                    strict,
+                    state,
+                    allow_empty_warmup_output,
+                    "unparseable JSON event line",
+                );
+            }
+            StreamFrame::Sse {
+                name,
+                data,
+                dispatched,
+            } => {
+                let truncated = !dispatched && !state.is_already_cleanly_terminated();
+                inspect_sse_event(name, &data, state, dispatched, allow_empty_warmup_output)?;
+                if truncated && state.error_event.is_none() {
+                    state.error_event = Some(
+                        "truncated SSE stream with undispatched trailing data at EOF".to_string(),
+                    );
+                }
+            }
+        }
+    }
+    state.saw_sse_framing |= frames.saw_sse;
+    Ok(())
+}
+
 fn inspect_response_body_into_state(
     response_body: &[u8],
     framing: ResponseBodyFraming,
@@ -11431,68 +11366,7 @@ fn inspect_response_body_into_state(
             }
         }
         ResponseBodyFraming::Sse => {
-            state.saw_sse_framing = true;
-            let stream_cow = match strict_utf8 {
-                Some(s) => std::borrow::Cow::Borrowed(s),
-                None => String::from_utf8_lossy(body_no_bom),
-            };
-            let mut sse_event_name: Option<String> = None;
-            let mut sse_data_lines: Vec<&str> = Vec::new();
-            let mut sse_event_bytes: usize = 0;
-
-            for raw_line in SseLines::new(stream_cow.as_ref()) {
-                if raw_line.is_empty() {
-                    flush_sse_event(
-                        &mut sse_event_name,
-                        &mut sse_data_lines,
-                        &mut sse_event_bytes,
-                        state,
-                        true,
-                        allow_empty_warmup_output,
-                    )?;
-                    continue;
-                }
-                if let Some(rest) = raw_line.strip_prefix("event:") {
-                    // [R8-Pol-M3] Preserve literal WHATWG `event:` field value after stripping at
-                    // most one leading ASCII space `' '` (NO `.trim()`, NO `.to_ascii_lowercase()`,
-                    // and NO premature error recording before empty-line dispatch!).
-                    let ev_name = rest.strip_prefix(' ').unwrap_or(rest);
-                    sse_event_name = (!ev_name.is_empty()).then(|| ev_name.to_string());
-                    continue;
-                }
-                if raw_line == "event" {
-                    sse_event_name = None;
-                    continue;
-                }
-                if let Some(rest) = raw_line.strip_prefix("data:") {
-                    let data_val = rest.strip_prefix(' ').unwrap_or(rest);
-                    push_sse_data_line(&mut sse_data_lines, &mut sse_event_bytes, data_val)?;
-                    continue;
-                }
-                if raw_line == "data" {
-                    push_sse_data_line(&mut sse_data_lines, &mut sse_event_bytes, "")?;
-                    continue;
-                }
-                // Comments (`:`), `id`, `retry`, whitespace-only lines, and unknown SSE field
-                // names (including bare `{...}` JSON lines!) are ignored per WHATWG EventSource.
-            }
-
-            if !sse_data_lines.is_empty() {
-                let already_cleanly_terminated = state.is_already_cleanly_terminated();
-                flush_sse_event(
-                    &mut sse_event_name,
-                    &mut sse_data_lines,
-                    &mut sse_event_bytes,
-                    state,
-                    false,
-                    allow_empty_warmup_output,
-                )?;
-                if state.error_event.is_none() && !already_cleanly_terminated {
-                    state.error_event = Some(
-                        "truncated SSE stream with undispatched trailing data at EOF".to_string(),
-                    );
-                }
-            }
+            inspect_response_stream(body_no_bom, framing, allow_empty_warmup_output, state)?;
         }
         ResponseBodyFraming::Auto => {
             let mut parsed_whole_json_or_seq = false;
@@ -11520,129 +11394,7 @@ fn inspect_response_body_into_state(
             }
 
             if !parsed_whole_json_or_seq {
-                // Parse SSE (including multi-line `data:` events, `event:` names, and CR/LF/CRLF
-                // line endings) and strict-UTF-8 LF/CRLF NDJSON lines with sticky framing selection.
-                let stream_cow = match strict_utf8 {
-                    Some(s) => std::borrow::Cow::Borrowed(s),
-                    None => String::from_utf8_lossy(body_no_bom),
-                };
-                let mut sse_event_name: Option<String> = None;
-                let mut sse_data_lines: Vec<&str> = Vec::new();
-                let mut sse_event_bytes: usize = 0;
-                let mut saw_unrecognized_line = false;
-
-                for raw_line in SseLines::new(stream_cow.as_ref()) {
-                    // Strict WHATWG EventSource empty-line dispatch: ONLY an actual empty line
-                    // dispatches buffered SSE `data:` lines (whitespace-only lines do NOT dispatch!).
-                    if raw_line.is_empty() {
-                        flush_sse_event(
-                            &mut sse_event_name,
-                            &mut sse_data_lines,
-                            &mut sse_event_bytes,
-                            state,
-                            true,
-                            allow_empty_warmup_output,
-                        )?;
-                        continue;
-                    }
-
-                    let trimmed_line = trim_json_whitespace(raw_line);
-                    if trimmed_line.is_empty() {
-                        // Whitespace-only line: harmless blank line in NDJSON, ignored unknown
-                        // field name in WHATWG EventSource (NEVER dispatches pending SSE data).
-                        continue;
-                    }
-
-                    // Strict WHATWG EventSource field matching at column 0 (NO leading whitespace
-                    // stripped, NO `.trim()` / `.to_ascii_lowercase()` on `event:` values!).
-                    if let Some(rest) = raw_line.strip_prefix("event:") {
-                        state.saw_sse_framing = true;
-                        let ev_name = rest.strip_prefix(' ').unwrap_or(rest);
-                        sse_event_name = (!ev_name.is_empty()).then(|| ev_name.to_string());
-                        continue;
-                    }
-                    if raw_line == "event" {
-                        state.saw_sse_framing = true;
-                        sse_event_name = None;
-                        continue;
-                    }
-                    if let Some(rest) = raw_line.strip_prefix("data:") {
-                        state.saw_sse_framing = true;
-                        let data_val = rest.strip_prefix(' ').unwrap_or(rest);
-                        push_sse_data_line(&mut sse_data_lines, &mut sse_event_bytes, data_val)?;
-                        continue;
-                    }
-                    if raw_line == "data" {
-                        state.saw_sse_framing = true;
-                        push_sse_data_line(&mut sse_data_lines, &mut sse_event_bytes, "")?;
-                        continue;
-                    }
-                    if raw_line.starts_with(':')
-                        || raw_line.starts_with("id:")
-                        || raw_line == "id"
-                        || raw_line.starts_with("retry:")
-                        || raw_line == "retry"
-                    {
-                        state.saw_sse_framing = true;
-                        continue;
-                    }
-
-                    // Sticky framing: once SSE framing is selected, NEVER switch into NDJSON mode
-                    // on bare `{` / `[` lines (ignore unknown non-SSE fields per WHATWG EventSource).
-                    if state.saw_sse_framing {
-                        continue;
-                    }
-
-                    if trimmed_line.starts_with('{') || trimmed_line.starts_with('[') {
-                        let Some(strict_text) = strict_utf8 else {
-                            if state.error_event.is_none() {
-                                state.error_event = Some(
-                                    "invalid UTF-8 bytes in JSON/NDJSON response body".to_string(),
-                                );
-                            }
-                            break;
-                        };
-                        state.saw_ndjson_framing = true;
-                        if saw_unrecognized_line && state.error_event.is_none() {
-                            state.error_event = Some(
-                                "malformed non-object NDJSON line preceding valid JSON record"
-                                    .to_string(),
-                            );
-                        }
-                        inspect_ndjson_body(
-                            strict_text,
-                            state,
-                            allow_empty_warmup_output,
-                            "unparseable JSON event line",
-                        )?;
-                        break;
-                    }
-
-                    saw_unrecognized_line = true;
-                }
-
-                // Per WHATWG EventSource, trailing `data:` at EOF without a terminating empty line
-                // is NOT dispatched to clients. Inspect it strictly in non-dispatched mode so
-                // hidden errors, refusals, model swaps, and effort downgrades are still caught
-                // while NEVER crediting terminal completion, generation envelope, or reported
-                // effort from an undispatched EOF block.
-                if !state.saw_ndjson_framing && !sse_data_lines.is_empty() {
-                    let already_cleanly_terminated = state.is_already_cleanly_terminated();
-                    flush_sse_event(
-                        &mut sse_event_name,
-                        &mut sse_data_lines,
-                        &mut sse_event_bytes,
-                        state,
-                        false,
-                        allow_empty_warmup_output,
-                    )?;
-                    if state.error_event.is_none() && !already_cleanly_terminated {
-                        state.error_event = Some(
-                            "truncated SSE stream with undispatched trailing data at EOF"
-                                .to_string(),
-                        );
-                    }
-                }
+                inspect_response_stream(body_no_bom, framing, allow_empty_warmup_output, state)?;
             }
         }
     }

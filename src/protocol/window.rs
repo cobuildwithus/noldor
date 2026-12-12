@@ -516,7 +516,16 @@ impl RelayWindow {
                                 continue;
                             }
                             self.sent = self.sent.checked_add(1).context("record ordinal overflow")?;
-                            self.writer.queue(&ClientMsg::ServerRecord {conn_id:self.conn_id,turn_id:self.turn_id,record_ordinal:self.sent,record:record.clone()})?;
+                            let msg = ClientMsg::ServerRecord {
+                                conn_id: self.conn_id,
+                                turn_id: self.turn_id,
+                                record_ordinal: self.sent,
+                                record,
+                            };
+                            self.writer.queue(&msg)?;
+                            let ClientMsg::ServerRecord { record, .. } = msg else {
+                                unreachable!()
+                            };
                             self.bytes += size;
                             self.in_flight.push_back((self.sent,record));
                             pooled.observe_server_record();

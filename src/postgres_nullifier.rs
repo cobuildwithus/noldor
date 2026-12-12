@@ -386,6 +386,23 @@ const CONTAINS_SQL: &str = "SELECT 1 FROM public.noldor_nullifiers \
 const QUOTA_COUNT_SQL: &str = "SELECT task_count FROM public.noldor_account_quotas \
      WHERE domain_id = $1 AND account_quota_key = $2";
 
+// After upstream authentication, observe both facts in one snapshot. Registration
+// still takes the authoritative lock and rechecks the quota in the write path.
+const WS_ADMISSION_SQL: &str = "SELECT EXISTS (SELECT 1 FROM public.noldor_nullifiers \
+    WHERE domain_id = $1 AND task_id = $2 AND account_nullifier = $3), \
+    (SELECT task_count FROM public.noldor_account_quotas \
+    WHERE domain_id = $1 AND account_quota_key = $4)";
+
+fn ws_admission_result(duplicate: bool, count: Option<i32>, limit: i32) -> Result<bool> {
+    if !duplicate {
+        ensure!(
+            count.is_none_or(|n| n < limit),
+            "per-account task capacity reached"
+        );
+    }
+    Ok(duplicate)
+}
+
 pub struct PostgresNullifierStore {
     pool: Pool,
     binding: StoreBinding,
@@ -467,130 +484,99 @@ enum PreWriteError {
     Fatal(anyhow::Error),
 }
 
+struct TxSetup {
+    deadline: Instant,
+    setup_deadline: Instant,
+    can_retry: bool,
+    retry_timeout: bool,
+}
+
+impl TxSetup {
+    fn new(deadline: Instant, budget: Duration, attempt: usize, recycled: bool) -> Self {
+        let now = Instant::now();
+        let can_retry = attempt == 0 && now < deadline;
+        let retry_timeout = can_retry && recycled;
+        let setup_deadline = if retry_timeout {
+            (now + recycle_timeout(budget)).min(deadline)
+        } else {
+            deadline
+        };
+        Self {
+            deadline,
+            setup_deadline,
+            can_retry,
+            retry_timeout,
+        }
+    }
+
+    fn statement_timeout(&self) -> String {
+        set_local_statement_timeout_sql(self.deadline.saturating_duration_since(Instant::now()))
+    }
+
+    // This classification applies only before dispatching the registration query.
+    async fn run<T, E: Into<anyhow::Error>>(
+        &self,
+        operation: impl Future<Output = Result<T, E>>,
+        timeout_message: &'static str,
+    ) -> Result<T, PreWriteError> {
+        let (error, retry) = match timeout_at(self.setup_deadline, operation).await {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(error)) => {
+                let error = error.into();
+                let stale = error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<tokio_postgres::Error>()
+                        .is_some_and(is_stale_or_broken_pg_error)
+                });
+                (error, stale)
+            }
+            Err(_) => (anyhow!(timeout_message), self.retry_timeout),
+        };
+        Err(if retry && self.can_retry {
+            PreWriteError::Retryable(error)
+        } else {
+            PreWriteError::Fatal(error)
+        })
+    }
+}
+
 async fn prepare_write_tx<'a>(
     guard: &'a mut PooledClientGuard,
-    setup_deadline: Instant,
-    tx_deadline: Instant,
-    allow_timeout_retry: bool,
-) -> std::result::Result<deadpool_postgres::Transaction<'a>, PreWriteError> {
-    let tx = match timeout_at(setup_deadline, guard.client_mut().transaction()).await {
-        Ok(Ok(tx)) => tx,
-        Ok(Err(err)) => {
-            return if is_stale_or_broken_pg_error(&err) {
-                Err(PreWriteError::Retryable(err.into()))
-            } else {
-                Err(PreWriteError::Fatal(err.into()))
-            };
-        }
-        Err(_) => {
-            let err = anyhow!("Postgres nullifier transaction start timed out");
-            return if allow_timeout_retry {
-                Err(PreWriteError::Retryable(err))
-            } else {
-                Err(PreWriteError::Fatal(err))
-            };
-        }
-    };
-    let remaining = tx_deadline.saturating_duration_since(Instant::now());
-    match timeout_at(
-        setup_deadline,
-        tx.batch_execute(&set_local_statement_timeout_sql(remaining)),
-    )
-    .await
-    {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            return if is_stale_or_broken_pg_error(&err) {
-                Err(PreWriteError::Retryable(err.into()))
-            } else {
-                Err(PreWriteError::Fatal(err.into()))
-            };
-        }
-        Err(_) => {
-            let err = anyhow!("Postgres nullifier statement_timeout setup timed out");
-            return if allow_timeout_retry {
-                Err(PreWriteError::Retryable(err))
-            } else {
-                Err(PreWriteError::Fatal(err))
-            };
-        }
-    }
-    match timeout_at(setup_deadline, ensure_durable_synchronous_commit(&tx)).await {
-        Ok(Ok(())) => Ok(tx),
-        Ok(Err(err)) => {
-            let retryable = err.chain().any(|cause| {
-                cause
-                    .downcast_ref::<tokio_postgres::Error>()
-                    .is_some_and(is_stale_or_broken_pg_error)
-            });
-            if retryable {
-                Err(PreWriteError::Retryable(err))
-            } else {
-                Err(PreWriteError::Fatal(err))
-            }
-        }
-        Err(_) => {
-            let err = anyhow!("Postgres nullifier synchronous_commit setup timed out");
-            if allow_timeout_retry {
-                Err(PreWriteError::Retryable(err))
-            } else {
-                Err(PreWriteError::Fatal(err))
-            }
-        }
-    }
+    setup: &TxSetup,
+) -> Result<deadpool_postgres::Transaction<'a>, PreWriteError> {
+    let tx = setup
+        .run(
+            guard.client_mut().transaction(),
+            "Postgres nullifier transaction start timed out",
+        )
+        .await?;
+    setup
+        .run(
+            tx.batch_execute(&setup.statement_timeout()),
+            "Postgres nullifier statement_timeout setup timed out",
+        )
+        .await?;
+    setup
+        .run(
+            ensure_durable_synchronous_commit(&tx),
+            "Postgres nullifier synchronous_commit setup timed out",
+        )
+        .await?;
+    Ok(tx)
 }
 
 async fn prepare_readonly_tx<'a>(
     guard: &'a mut PooledClientGuard,
-    setup_deadline: Instant,
-    tx_deadline: Instant,
-    allow_timeout_retry: bool,
-) -> std::result::Result<deadpool_postgres::Transaction<'a>, PreWriteError> {
-    let tx = match timeout_at(setup_deadline, guard.client_mut().transaction()).await {
-        Ok(Ok(tx)) => tx,
-        Ok(Err(err)) => {
-            return if is_stale_or_broken_pg_error(&err) {
-                Err(PreWriteError::Retryable(err.into()))
-            } else {
-                Err(PreWriteError::Fatal(err.into()))
-            };
-        }
-        Err(_) => {
-            let err = anyhow!("Postgres nullifier query timed out");
-            return if allow_timeout_retry {
-                Err(PreWriteError::Retryable(err))
-            } else {
-                Err(PreWriteError::Fatal(err))
-            };
-        }
-    };
-    let remaining = tx_deadline.saturating_duration_since(Instant::now());
-    match timeout_at(
-        setup_deadline,
-        tx.batch_execute(&format!(
-            "SET LOCAL TRANSACTION READ ONLY; {}",
-            set_local_statement_timeout_sql(remaining)
-        )),
-    )
-    .await
-    {
-        Ok(Ok(())) => Ok(tx),
-        Ok(Err(err)) => {
-            if is_stale_or_broken_pg_error(&err) {
-                Err(PreWriteError::Retryable(err.into()))
-            } else {
-                Err(PreWriteError::Fatal(err.into()))
-            }
-        }
-        Err(_) => {
-            let err = anyhow!("Postgres nullifier query timed out");
-            if allow_timeout_retry {
-                Err(PreWriteError::Retryable(err))
-            } else {
-                Err(PreWriteError::Fatal(err))
-            }
-        }
-    }
+    setup: &TxSetup,
+) -> Result<deadpool_postgres::Transaction<'a>, PreWriteError> {
+    const TIMEOUT: &str = "Postgres nullifier query timed out";
+    let tx = setup.run(guard.client_mut().transaction(), TIMEOUT).await?;
+    let sql = format!(
+        "SET LOCAL TRANSACTION READ ONLY; {}",
+        setup.statement_timeout()
+    );
+    setup.run(tx.batch_execute(&sql), TIMEOUT).await?;
+    Ok(tx)
 }
 
 async fn ensure_durable_synchronous_commit(tx: &Transaction<'_>) -> Result<()> {
@@ -750,6 +736,40 @@ impl PostgresNullifierStore {
         })
     }
 
+    pub(crate) async fn check_ws_admission(
+        &self,
+        task: &str,
+        nullifier: &str,
+        quota: Option<&str>,
+    ) -> Result<bool> {
+        validate_task_id(task)?;
+        let nullifier = decode_digest(nullifier)?;
+        // An invalid quota key must not mask a duplicate. Bind NULL, then
+        // surface the validation error only if membership was negative.
+        let quota = quota.map(decode_digest).transpose();
+        let key = quota.as_ref().ok().and_then(Option::as_deref);
+        let rows = self
+            .readonly_query_with_timeout(
+                WS_ADMISSION_SQL,
+                &[
+                    (&self.domain, Type::BYTEA),
+                    (&task, Type::TEXT),
+                    (&nullifier, Type::BYTEA),
+                    (&key, Type::BYTEA),
+                ],
+                self.query_timeout,
+            )
+            .await?;
+        let [row] = rows.as_slice() else {
+            bail!("unexpected WS admission row count");
+        };
+        let duplicate: bool = row.try_get(0)?;
+        if !duplicate {
+            quota?;
+        }
+        ws_admission_result(duplicate, row.try_get(1)?, self.max_account_tasks)
+    }
+
     async fn checkout_client(
         &self,
         deadline: Instant,
@@ -782,28 +802,15 @@ impl PostgresNullifierStore {
         budget: Duration,
     ) -> Result<Vec<Row>> {
         let deadline = Instant::now() + budget;
-        let recycle_limit = recycle_timeout(budget);
         let mut attempt = 0usize;
         loop {
             let (mut guard, was_recycled) = self
                 .checkout_client(deadline, budget, "Postgres nullifier query timed out")
                 .await?;
-            let can_retry = attempt == 0 && Instant::now() < deadline;
-            let setup_deadline = if can_retry && was_recycled {
-                (Instant::now() + recycle_limit).min(deadline)
-            } else {
-                deadline
-            };
-            let tx = match prepare_readonly_tx(
-                &mut guard,
-                setup_deadline,
-                deadline,
-                can_retry && was_recycled,
-            )
-            .await
-            {
+            let setup = TxSetup::new(deadline, budget, attempt, was_recycled);
+            let tx = match prepare_readonly_tx(&mut guard, &setup).await {
                 Ok(tx) => tx,
-                Err(PreWriteError::Retryable(err)) if can_retry => {
+                Err(PreWriteError::Retryable(err)) => {
                     // `guard` remains unmarked and drops at `continue`/`return`, discarding only
                     // this broken/stale connection via `Object::take` without evicting healthy
                     // idle connections from the pool.
@@ -818,7 +825,7 @@ impl PostgresNullifierStore {
                     attempt += 1;
                     continue;
                 }
-                Err(PreWriteError::Retryable(err) | PreWriteError::Fatal(err)) => {
+                Err(PreWriteError::Fatal(err)) => {
                     return Err(err);
                 }
             };
@@ -835,7 +842,7 @@ impl PostgresNullifierStore {
                     return Ok(rows);
                 }
                 Ok(Err(err)) => {
-                    let retryable = can_retry && is_stale_or_broken_pg_error(&err);
+                    let retryable = setup.can_retry && is_stale_or_broken_pg_error(&err);
                     drop(guard);
                     if retryable && Instant::now() < deadline {
                         tracing::warn!(
@@ -869,7 +876,6 @@ impl AsyncNullifierStore for PostgresNullifierStore {
         let nullifier = decode_digest(nullifier)?;
         let quota = quota.map(decode_digest).transpose()?;
         let deadline = Instant::now() + self.query_timeout;
-        let recycle_limit = recycle_timeout(self.query_timeout);
         let mut attempt = 0usize;
         loop {
             let (mut guard, was_recycled) = self
@@ -879,22 +885,10 @@ impl AsyncNullifierStore for PostgresNullifierStore {
                     "Postgres nullifier connection timed out",
                 )
                 .await?;
-            let can_retry = attempt == 0 && Instant::now() < deadline;
-            let setup_deadline = if can_retry && was_recycled {
-                (Instant::now() + recycle_limit).min(deadline)
-            } else {
-                deadline
-            };
-            let tx = match prepare_write_tx(
-                &mut guard,
-                setup_deadline,
-                deadline,
-                can_retry && was_recycled,
-            )
-            .await
-            {
+            let setup = TxSetup::new(deadline, self.query_timeout, attempt, was_recycled);
+            let tx = match prepare_write_tx(&mut guard, &setup).await {
                 Ok(tx) => tx,
-                Err(PreWriteError::Retryable(err)) if can_retry => {
+                Err(PreWriteError::Retryable(err)) => {
                     // `guard` remains unmarked and drops at `continue`/`return`, discarding only
                     // this stale/broken socket via `Object::take` and releasing its pool permit
                     // without evicting healthy idle connections.
@@ -909,7 +903,7 @@ impl AsyncNullifierStore for PostgresNullifierStore {
                     attempt += 1;
                     continue;
                 }
-                Err(PreWriteError::Retryable(err) | PreWriteError::Fatal(err)) => {
+                Err(PreWriteError::Fatal(err)) => {
                     return Err(err);
                 }
             };
@@ -1182,6 +1176,28 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn ws_admission_checks_membership_before_quota() -> Result<()> {
+        assert!(ws_admission_result(true, Some(5), 5)?);
+        assert!(!ws_admission_result(false, None, 5)?);
+        assert!(!ws_admission_result(false, Some(4), 5)?);
+        assert!(ws_admission_result(false, Some(5), 5).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_first_recycled_checkout_shortens_setup_deadline() {
+        let budget = Duration::from_secs(8);
+        let end = Instant::now() + budget;
+        let first = TxSetup::new(end, budget, 0, true);
+        assert!(first.retry_timeout && first.setup_deadline < end);
+        for (attempt, recycled) in [(0, false), (1, true), (1, false)] {
+            let setup = TxSetup::new(end, budget, attempt, recycled);
+            assert!(!setup.retry_timeout);
+            assert_eq!(setup.setup_deadline, end);
+        }
+    }
+
     // Uses a dedicated test database. Concurrent clients exercise unique-index and quota row locks.
     #[tokio::test]
     #[ignore = "requires NOLDOR_TEST_POSTGRES_URL pointing to a disposable database"]
@@ -1231,6 +1247,16 @@ mod tests {
             }
         }
         assert_eq!(inserted, 1);
+        assert!(
+            a.check_ws_admission("First", &digest, Some(&digest))
+                .await?
+        );
+        assert!(
+            a.check_ws_admission("first", &digest, Some(&digest))
+                .await
+                .is_err()
+        );
+        assert!(!a.check_ws_admission("first", &digest, None).await?);
         assert!(!a.check_and_record("First", &digest, Some(&digest)).await?);
         assert!(
             a.check_capacity_for_new_entry("first", &digest, Some(&digest))

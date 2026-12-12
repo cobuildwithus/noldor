@@ -275,10 +275,22 @@ pub fn gf128_quad_prove(
     mask: AuthElemProver,
     transcript_seed: &[u8; 32],
 ) -> Gf128QuadProof {
+    gf128_quad_prove_iter(
+        triples.iter().map(|(x, y, z)| (x, y, z)),
+        mask,
+        transcript_seed,
+    )
+}
+
+pub(crate) fn gf128_quad_prove_iter<'a>(
+    triples: impl Iterator<Item = (&'a AuthElemProver, &'a AuthElemProver, &'a AuthElemProver)>,
+    mask: AuthElemProver,
+    transcript_seed: &[u8; 32],
+) -> Gf128QuadProof {
     let mut u = mask.mac;
     let mut w = mask.val;
 
-    for (i, &(x, y, z)) in triples.iter().enumerate() {
+    for (i, (x, y, z)) in triples.enumerate() {
         let chi = derive_quad_chi(transcript_seed, i);
         let a0 = x.mac.gfmul(y.mac);
         let a1 = x.val.gfmul(y.mac) ^ y.val.gfmul(x.mac) ^ z.mac;
@@ -302,13 +314,35 @@ pub fn gf128_quad_verify(
     proof: &Gf128QuadProof,
     transcript_seed: &[u8; 32],
 ) -> Result<()> {
+    gf128_quad_verify_iter(
+        triples.iter().map(|(x, y, z)| (x, y, z)),
+        mask,
+        delta,
+        proof,
+        transcript_seed,
+    )
+}
+
+pub(crate) fn gf128_quad_verify_iter<'a>(
+    triples: impl Iterator<
+        Item = (
+            &'a AuthElemVerifier,
+            &'a AuthElemVerifier,
+            &'a AuthElemVerifier,
+        ),
+    >,
+    mask: AuthElemVerifier,
+    delta: Block,
+    proof: &Gf128QuadProof,
+    transcript_seed: &[u8; 32],
+) -> Result<()> {
     ensure!(
         !ct_block_eq(delta, Block::ZERO),
         "gf128_quad_verify: global correlation delta must be non-zero"
     );
 
     let mut b = mask.key;
-    for (i, &(x, y, z)) in triples.iter().enumerate() {
+    for (i, (x, y, z)) in triples.enumerate() {
         let chi = derive_quad_chi(transcript_seed, i);
         let term = x.key.gfmul(y.key) ^ z.key.gfmul(delta);
         b ^= chi.gfmul(term);
@@ -319,6 +353,52 @@ pub fn gf128_quad_verify(
         bail!("gf128_quad_verify: degree-2 QuickSilver check failed");
     }
     Ok(())
+}
+
+/// Visit AAD, length and checked public ciphertext terms with their GHASH powers.
+fn compute_t_pub<T>(
+    h_powers: &[T],
+    mut acc: T,
+    aad_block: &[u8; 16],
+    len_block: &[u8; 16],
+    pub_ct_blocks: &[(usize, [u8; 16])],
+    num_ct_blocks: usize,
+    add_term: impl Fn(&mut T, Block, &T),
+) -> Result<T> {
+    let required = num_ct_blocks
+        .checked_add(2)
+        .ok_or_else(|| anyhow::anyhow!("compute_t_pub: num_ct_blocks overflow"))?;
+    ensure!(
+        h_powers.len() >= required,
+        "compute_t_pub: h_powers len {} < required {required}",
+        h_powers.len(),
+    );
+
+    add_term(
+        &mut acc,
+        bytes_to_ghash_block(aad_block),
+        &h_powers[num_ct_blocks + 1],
+    );
+    add_term(&mut acc, bytes_to_ghash_block(len_block), &h_powers[0]);
+    let mut seen = vec![false; num_ct_blocks];
+    for (idx, ct_bytes) in pub_ct_blocks {
+        let idx = *idx;
+        ensure!(
+            idx < num_ct_blocks,
+            "compute_t_pub: block index {idx} >= num_ct_blocks ({num_ct_blocks})"
+        );
+        ensure!(
+            !seen[idx],
+            "compute_t_pub: duplicate public block index {idx}"
+        );
+        seen[idx] = true;
+        add_term(
+            &mut acc,
+            bytes_to_ghash_block(ct_bytes),
+            &h_powers[num_ct_blocks - idx],
+        );
+    }
+    Ok(acc)
 }
 
 /// Computes the prover-side authenticated public-block GHASH contribution `T_pub` (0 gates, 0 bytes):
@@ -334,42 +414,18 @@ pub fn compute_t_pub_prover(
     pub_ct_blocks: &[(usize, [u8; 16])],
     num_ct_blocks: usize,
 ) -> Result<AuthElemProver> {
-    let required = num_ct_blocks
-        .checked_add(2)
-        .ok_or_else(|| anyhow::anyhow!("compute_t_pub_prover: num_ct_blocks overflow"))?;
-    ensure!(
-        h_powers.len() >= required,
-        "compute_t_pub_prover: h_powers len {} < required {}",
-        h_powers.len(),
-        required
-    );
-
-    let aad = bytes_to_ghash_block(aad_block);
-    let len = bytes_to_ghash_block(len_block);
-    let h_aad = h_powers[num_ct_blocks + 1];
-    let h_len = h_powers[0];
-
-    let mut val = e_k_j0.val ^ aad.gfmul(h_aad.val) ^ len.gfmul(h_len.val);
-    let mut mac = e_k_j0.mac ^ aad.gfmul(h_aad.mac) ^ len.gfmul(h_len.mac);
-
-    let mut seen = vec![false; num_ct_blocks];
-    for &(idx, ct_bytes) in pub_ct_blocks {
-        ensure!(
-            idx < num_ct_blocks,
-            "compute_t_pub_prover: block index {idx} >= num_ct_blocks ({num_ct_blocks})"
-        );
-        ensure!(
-            !seen[idx],
-            "compute_t_pub_prover: duplicate public block index {idx}"
-        );
-        seen[idx] = true;
-        let c = bytes_to_ghash_block(&ct_bytes);
-        let hp = h_powers[num_ct_blocks - idx];
-        val ^= c.gfmul(hp.val);
-        mac ^= c.gfmul(hp.mac);
-    }
-
-    Ok(AuthElemProver { val, mac })
+    compute_t_pub(
+        h_powers,
+        e_k_j0,
+        aad_block,
+        len_block,
+        pub_ct_blocks,
+        num_ct_blocks,
+        |acc, c, h| {
+            acc.val ^= c.gfmul(h.val);
+            acc.mac ^= c.gfmul(h.mac);
+        },
+    )
 }
 
 /// Computes the verifier-side authenticated public-block GHASH contribution `T_pub` (0 gates, 0 bytes).
@@ -383,40 +439,15 @@ pub fn compute_t_pub_verifier(
     pub_ct_blocks: &[(usize, [u8; 16])],
     num_ct_blocks: usize,
 ) -> Result<AuthElemVerifier> {
-    let required = num_ct_blocks
-        .checked_add(2)
-        .ok_or_else(|| anyhow::anyhow!("compute_t_pub_verifier: num_ct_blocks overflow"))?;
-    ensure!(
-        h_powers.len() >= required,
-        "compute_t_pub_verifier: h_powers len {} < required {}",
-        h_powers.len(),
-        required
-    );
-
-    let aad = bytes_to_ghash_block(aad_block);
-    let len = bytes_to_ghash_block(len_block);
-    let h_aad = h_powers[num_ct_blocks + 1];
-    let h_len = h_powers[0];
-
-    let mut key = e_k_j0.key ^ aad.gfmul(h_aad.key) ^ len.gfmul(h_len.key);
-
-    let mut seen = vec![false; num_ct_blocks];
-    for &(idx, ct_bytes) in pub_ct_blocks {
-        ensure!(
-            idx < num_ct_blocks,
-            "compute_t_pub_verifier: block index {idx} >= num_ct_blocks ({num_ct_blocks})"
-        );
-        ensure!(
-            !seen[idx],
-            "compute_t_pub_verifier: duplicate public block index {idx}"
-        );
-        seen[idx] = true;
-        let c = bytes_to_ghash_block(&ct_bytes);
-        let hp = h_powers[num_ct_blocks - idx];
-        key ^= c.gfmul(hp.key);
-    }
-
-    Ok(AuthElemVerifier { key })
+    compute_t_pub(
+        h_powers,
+        e_k_j0,
+        aad_block,
+        len_block,
+        pub_ct_blocks,
+        num_ct_blocks,
+        |acc, c, h| acc.key ^= c.gfmul(h.key),
+    )
 }
 
 // ============================================================================
@@ -743,6 +774,13 @@ pub fn mascot_ole_verifier_round1(
         let mut u_p_t = [Block::ZERO; MASCOT_TAU];
         let mut u_m_t = [Block::ZERO; MASCOT_TAU];
 
+        // The products are independent of the repetition. Keep corrections in (t, j, i) order.
+        let mut products = ZeroizeRawGuard::new([(Block::ZERO, Block::ZERO); 128]);
+        for (i, product) in products.iter_mut().enumerate() {
+            let mono = Block::MONOMIAL[i];
+            *product = (p_elem.val.gfmul(mono), p_elem.mac.gfmul(mono));
+        }
+
         for j in 0..MASCOT_TAU {
             let base = (t * MASCOT_TAU + j) * 128;
             let keys_slice: &[Block; 128] = rcot_keys[base..base + 128]
@@ -762,9 +800,8 @@ pub fn mascot_ole_verifier_round1(
                 let pad0_m = tcr_hash(&effective_sid, t as u32, j as u8, i as u8, 1, key0);
                 let pad1_m = tcr_hash(&effective_sid, t as u32, j as u8, i as u8, 1, key1);
 
-                let mono = Block::MONOMIAL[i];
-                let cp = pad0_p ^ pad1_p ^ p_elem.val.gfmul(mono);
-                let cm = pad0_m ^ pad1_m ^ p_elem.mac.gfmul(mono);
+                let cp = pad0_p ^ pad1_p ^ products[i].0;
+                let cm = pad0_m ^ pad1_m ^ products[i].1;
 
                 corr_p.push(cp.to_bytes());
                 corr_m.push(cm.to_bytes());

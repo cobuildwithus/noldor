@@ -76,8 +76,9 @@ use tracing::{debug, warn};
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::http::{
-    HttpRequestReadError, HttpResponseStreamTracker, is_http_tchar, parse_http_request_head_only,
-    read_http_head_into_with_timeout, read_http_request_body_after_head_with_trailer_hook,
+    HttpRequestReadError, HttpResponseStreamTracker, ParsedRequestHead, is_http_tchar,
+    parse_request_head_for_read, read_http_head_into_with_timeout,
+    read_parsed_request_body_with_trailer_hook, trim_ascii_ows_bytes, trim_http_ows,
 };
 use crate::sandbox::{PiiGuard, PiiMode};
 
@@ -314,25 +315,45 @@ impl AgyLoopbackProxy {
         credential_recorder: Option<CredentialHeadRecorder>,
         direct_request_validator: Option<DirectRequestValidator>,
     ) -> Result<Self> {
+        let (bundle, guard, state) = Self::prepare_state(
+            target_host,
+            relay_addr,
+            cert_dir,
+            pii_guard,
+            pii_errors,
+            credential_recorder,
+            direct_request_validator,
+        )
+        .await?;
+        Self::start_with_state(bundle, guard, state).await
+    }
+
+    async fn prepare_state(
+        target_host: &str,
+        relay_addr: SocketAddr,
+        cert_dir: &Path,
+        pii_guard: Arc<PiiGuard>,
+        pii_errors: Option<Arc<Mutex<Vec<String>>>>,
+        credential_recorder: Option<CredentialHeadRecorder>,
+        direct_request_validator: Option<DirectRequestValidator>,
+    ) -> Result<(PathBuf, CaBundleCleanupGuard, ProxyState)> {
         let normalized_target = validate_target_host(target_host)?;
         let _ = ServerName::try_from(normalized_target.clone()).map_err(|_| {
             anyhow::anyhow!("invalid TLS ServerName for target_host '{normalized_target}'")
         })?;
-        let pki = generate_ephemeral_pki(&normalized_target)?;
-        // [R8-Proxy-L1] Install the RAII CA-bundle cleanup guard immediately after writing the
-        // file so any subsequent TLS setup or listener-bind error unlinks it cleanly.
-        let (ca_bundle_path, system_ca_pem, ca_bundle_guard) =
-            write_ca_bundle(cert_dir, &pki.ca_pem)?;
-        let tls_acceptor = build_tls_acceptor(pki.leaf_cert_der, pki.leaf_key_der)?;
-        let oauth_tls_acceptor =
-            build_tls_acceptor(pki.oauth_leaf_cert_der, pki.oauth_leaf_key_der)?;
-        let upstream_tls_connector = build_upstream_tls_connector(&system_ca_pem)?;
+        let cert_dir = cert_dir.to_owned();
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let pki = generate_ephemeral_pki(&normalized_target)?;
+            // [R8-Proxy-L1] Install the RAII CA-bundle cleanup guard immediately after writing the
+            // file so any subsequent TLS setup or listener-bind error unlinks it cleanly.
+            let (ca_bundle_path, system_ca_pem, ca_bundle_guard) =
+                write_ca_bundle(&cert_dir, &pki.ca_pem)?;
+            let tls_acceptor = build_tls_acceptor(pki.leaf_cert_der, pki.leaf_key_der)?;
+            let oauth_tls_acceptor =
+                build_tls_acceptor(pki.oauth_leaf_cert_der, pki.oauth_leaf_key_der)?;
+            let upstream_tls_connector = build_upstream_tls_connector(&system_ca_pem)?;
 
-        Self::start_with_state(
-            normalized_target.clone(),
-            ca_bundle_path,
-            Some(ca_bundle_guard),
-            ProxyState {
+            let state = ProxyState {
                 target_host: normalized_target,
                 relay_addr,
                 tls_acceptor,
@@ -354,15 +375,16 @@ impl AgyLoopbackProxy {
                 test_oauth_upstream_addr: None,
                 #[cfg(test)]
                 test_passthrough_addr: None,
-            },
-        )
+            };
+            Ok((ca_bundle_path, ca_bundle_guard, state))
+        })
         .await
+        .context("prepare AGY loopback proxy TLS state")?
     }
 
     async fn start_with_state(
-        normalized_target: String,
         ca_bundle_path: PathBuf,
-        ca_bundle_cleanup: Option<CaBundleCleanupGuard>,
+        ca_bundle_cleanup: CaBundleCleanupGuard,
         state: ProxyState,
     ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -375,14 +397,15 @@ impl AgyLoopbackProxy {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let active_tasks = Arc::clone(&state.active_tasks);
         let any_handler_failed = Arc::clone(&state.any_handler_failed);
+        let target_host = state.target_host.clone();
         let state = Arc::new(state);
         let accept_task = tokio::spawn(run_accept_loop(listener, state, shutdown_rx));
 
         Ok(Self {
             proxy_addr,
             ca_bundle_path,
-            ca_bundle_cleanup,
-            target_host: normalized_target,
+            ca_bundle_cleanup: Some(ca_bundle_cleanup),
+            target_host,
             shutdown_tx,
             accept_task: Some(accept_task),
             active_tasks,
@@ -523,47 +546,25 @@ impl AgyLoopbackProxy {
         route1_idle_read_timeout: Duration,
         route1_client_write_timeout: Duration,
     ) -> Result<Self> {
-        let normalized_target = validate_target_host(target_host)?;
-        let _ = ServerName::try_from(normalized_target.clone()).map_err(|_| {
-            anyhow::anyhow!("invalid TLS ServerName for target_host '{normalized_target}'")
-        })?;
-        let pki = generate_ephemeral_pki(&normalized_target)?;
-        let (ca_bundle_path, system_ca_pem, ca_bundle_guard) =
-            write_ca_bundle(cert_dir, &pki.ca_pem)?;
-        let tls_acceptor = build_tls_acceptor(pki.leaf_cert_der, pki.leaf_key_der)?;
-        let oauth_tls_acceptor =
-            build_tls_acceptor(pki.oauth_leaf_cert_der, pki.oauth_leaf_key_der)?;
-        let upstream_tls_connector = match upstream_tls_connector {
-            Some(c) => c,
-            None => build_upstream_tls_connector(&system_ca_pem)?,
-        };
-
-        Self::start_with_state(
-            normalized_target.clone(),
-            ca_bundle_path,
-            Some(ca_bundle_guard),
-            ProxyState {
-                target_host: normalized_target,
-                relay_addr,
-                tls_acceptor,
-                oauth_tls_acceptor,
-                upstream_tls_connector,
-                pii_guard,
-                pii_errors,
-                credential_recorder,
-                direct_request_validator,
-                route1_idle_read_timeout,
-                route1_client_write_timeout,
-                conn_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
-                reject_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_REJECTS)),
-                active_tasks: Arc::new(Mutex::new(Vec::new())),
-                any_handler_failed: Arc::new(AtomicBool::new(false)),
-                test_direct_upstream_addr,
-                test_oauth_upstream_addr,
-                test_passthrough_addr,
-            },
+        let (bundle, guard, mut state) = Self::prepare_state(
+            target_host,
+            relay_addr,
+            cert_dir,
+            pii_guard,
+            pii_errors,
+            credential_recorder,
+            direct_request_validator,
         )
-        .await
+        .await?;
+        if let Some(connector) = upstream_tls_connector {
+            state.upstream_tls_connector = connector;
+        }
+        state.test_direct_upstream_addr = test_direct_upstream_addr;
+        state.test_oauth_upstream_addr = test_oauth_upstream_addr;
+        state.test_passthrough_addr = test_passthrough_addr;
+        state.route1_idle_read_timeout = route1_idle_read_timeout;
+        state.route1_client_write_timeout = route1_client_write_timeout;
+        Self::start_with_state(bundle, guard, state).await
     }
 
     #[cfg(test)]
@@ -574,41 +575,19 @@ impl AgyLoopbackProxy {
         upstream_tls_connector: TlsConnector,
         test_oauth_upstream_addr: SocketAddr,
     ) -> Result<Self> {
-        let normalized_target = validate_target_host(target_host)?;
-        let _ = ServerName::try_from(normalized_target.clone()).map_err(|_| {
-            anyhow::anyhow!("invalid TLS ServerName for target_host '{normalized_target}'")
-        })?;
-        let pki = generate_ephemeral_pki(&normalized_target)?;
-        let (ca_bundle_path, _system_ca_pem, ca_bundle_guard) =
-            write_ca_bundle(cert_dir, &pki.ca_pem)?;
-        let tls_acceptor = build_tls_acceptor(pki.leaf_cert_der, pki.leaf_key_der)?;
-        let oauth_tls_acceptor =
-            build_tls_acceptor(pki.oauth_leaf_cert_der, pki.oauth_leaf_key_der)?;
-
-        Self::start_with_state(
-            normalized_target.clone(),
-            ca_bundle_path,
-            Some(ca_bundle_guard),
-            ProxyState {
-                target_host: normalized_target,
-                relay_addr,
-                tls_acceptor,
-                oauth_tls_acceptor,
-                upstream_tls_connector,
-                pii_guard: Arc::new(PiiGuard::new(PiiMode::Scrub)),
-                pii_errors: None,
-                credential_recorder: None,
-                direct_request_validator: None,
-                route1_idle_read_timeout: ROUTE1_IDLE_READ_TIMEOUT,
-                route1_client_write_timeout: ROUTE1_CLIENT_WRITE_TIMEOUT,
-                conn_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
-                reject_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_REJECTS)),
-                active_tasks: Arc::new(Mutex::new(Vec::new())),
-                any_handler_failed: Arc::new(AtomicBool::new(false)),
-                test_direct_upstream_addr: None,
-                test_oauth_upstream_addr: Some(test_oauth_upstream_addr),
-                test_passthrough_addr: None,
-            },
+        Self::start_with_test_config_errors_and_credentials(
+            target_host,
+            relay_addr,
+            cert_dir,
+            Some(upstream_tls_connector),
+            None,
+            Some(test_oauth_upstream_addr),
+            None,
+            Arc::new(PiiGuard::new(PiiMode::Scrub)),
+            None,
+            None,
+            ROUTE1_IDLE_READ_TIMEOUT,
+            ROUTE1_CLIENT_WRITE_TIMEOUT,
         )
         .await
     }
@@ -1858,10 +1837,7 @@ fn validate_direct_request(
 /// Strips any query string (`?...`) and fragment (`#...`) from an HTTP request target so logs and
 /// PII rejection diagnostics record ONLY the fixed RPC path and never raw query parameters.
 fn redacted_rpc_path(target: &str) -> &str {
-    let without_query = target.split_once('?').map_or(target, |(p, _)| p);
-    without_query
-        .split_once('#')
-        .map_or(without_query, |(p, _)| p)
+    target.split(['?', '#']).next().unwrap_or_default()
 }
 
 /// Reaps all finished `JoinHandle`s from `active_tasks`, pushes `new_handle`, and awaits every
@@ -2293,22 +2269,18 @@ enum TargetRoute {
     AttestedRelay,
 }
 
-fn classify_target_request_path(target: &str) -> TargetRoute {
-    // Strip optional `#fragment` and `?query` components before canonicality checks.
-    let without_frag = target.split_once('#').map_or(target, |(p, _)| p);
-    let path = without_frag
-        .split_once('?')
-        .map_or(without_frag, |(p, _)| p);
+fn is_canonical_rpc_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path.bytes().all(|b| b.is_ascii_graphic())
+        && !path.contains("//")
+        && !path.contains(['\\', ';', '%'])
+        && !path.split('/').any(|seg| seg == "." || seg == "..")
+}
 
+fn classify_target_request_path(target: &str) -> TargetRoute {
+    let path = redacted_rpc_path(target);
     // Fail closed to `AttestedRelay` on any non-canonical, traversal, or encoded path.
-    if !path.starts_with('/')
-        || !path.bytes().all(|b| (0x21..=0x7e).contains(&b))
-        || path.contains("//")
-        || path.contains('\\')
-        || path.contains(';')
-        || path.contains('%')
-        || path.split('/').any(|seg| seg == "." || seg == "..")
-    {
+    if !is_canonical_rpc_path(path) {
         return TargetRoute::AttestedRelay;
     }
 
@@ -2332,60 +2304,13 @@ fn classify_target_request_path(target: &str) -> TargetRoute {
     }
 }
 
-fn trim_http_ows(s: &str) -> &str {
-    s.trim_matches(|c| c == ' ' || c == '\t')
-}
-
+#[cfg(test)]
 fn extract_request_method_and_target(raw_head: &[u8]) -> Option<(&str, &str)> {
-    let head = std::str::from_utf8(raw_head).ok()?;
-    let first_line = head.split("\r\n").next()?;
-    let mut parts = first_line.split(' ');
-    let method = parts.next()?;
-    let target = parts.next()?;
-    let version = parts.next()?;
-    if parts.next().is_some() || method.is_empty() || target.is_empty() || version != "HTTP/1.1" {
-        return None;
-    }
-    Some((method, target))
+    let parsed = parse_request_head_for_read(raw_head).ok()?;
+    Some((parsed.method, parsed.target))
 }
 
-fn request_wants_close(raw_head: &[u8]) -> bool {
-    let Ok(head) = std::str::from_utf8(raw_head) else {
-        return true;
-    };
-    for line in head.split("\r\n").skip(1) {
-        if line.is_empty() {
-            break;
-        }
-        if let Some((name, val)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("connection")
-            && val
-                .split(',')
-                .any(|tok| trim_http_ows(tok).eq_ignore_ascii_case("close"))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn request_has_upgrade(raw_head: &[u8]) -> bool {
-    let Ok(head) = std::str::from_utf8(raw_head) else {
-        return false;
-    };
-    for line in head.split("\r\n").skip(1) {
-        if line.is_empty() {
-            break;
-        }
-        if let Some((name, _)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("upgrade")
-        {
-            return true;
-        }
-    }
-    false
-}
-
+// Only needed on shutdown when strict parsing failed and no framing metadata is available.
 fn raw_head_has_transfer_encoding(raw_head: &[u8]) -> bool {
     let Ok(head) = std::str::from_utf8(raw_head) else {
         return false;
@@ -2403,31 +2328,52 @@ fn raw_head_has_transfer_encoding(raw_head: &[u8]) -> bool {
     false
 }
 
-fn request_host_matches_target(raw_head: &[u8], target_host: &str) -> bool {
-    let Ok(head) = std::str::from_utf8(raw_head) else {
-        return false;
-    };
-    let mut matched = false;
-    let mut host_count = 0usize;
-    for line in head.split("\r\n").skip(1) {
-        if line.is_empty() {
-            break;
-        }
-        if let Some((name, val)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("host")
-        {
-            host_count += 1;
-            let trimmed = trim_http_ows(val);
-            let host_only = match trimmed.rsplit_once(':') {
-                Some((h, "443")) => h,
-                _ => trimmed,
-            };
-            if host_only.eq_ignore_ascii_case(target_host) {
-                matched = true;
-            }
-        }
+/// Routing and forwarding share the strict parser's borrowed view of the request.
+struct ProxyRequestHead<'a> {
+    parsed: ParsedRequestHead<'a>,
+    nominated: HashSet<String>,
+}
+
+impl<'a> ProxyRequestHead<'a> {
+    fn new(parsed: ParsedRequestHead<'a>) -> Self {
+        let nominated = collect_connection_nominated_headers(parsed.headers.iter().copied());
+        Self { parsed, nominated }
     }
-    host_count == 1 && matched
+
+    fn has_header(&self, name: &str) -> bool {
+        self.parsed
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case(name))
+    }
+
+    fn nominates_encoding(&self) -> bool {
+        self.nominated.contains("content-encoding") && self.has_header("content-encoding")
+    }
+
+    fn host_matches(&self, target: &str) -> bool {
+        // The strict parser has already rejected duplicate Host fields.
+        self.parsed.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("host")
+                && value
+                    .strip_suffix(":443")
+                    .unwrap_or(value)
+                    .eq_ignore_ascii_case(target)
+        })
+    }
+
+    fn forwarded(&self, body_len: usize, upgrade: bool, keep_alive: bool) -> Zeroizing<Vec<u8>> {
+        build_filtered_forwarded_head(
+            self.parsed.request_line,
+            &self.parsed.headers,
+            &self.nominated,
+            body_len,
+            None,
+            false,
+            upgrade,
+            keep_alive,
+        )
+    }
 }
 
 struct ZeroizingHeaders(Vec<(String, String)>);
@@ -2455,39 +2401,15 @@ impl Drop for ZeroizingHeaders {
     }
 }
 
-fn parse_control_plane_request_head(
-    raw_head: &[u8],
-) -> Result<(Zeroizing<String>, ZeroizingHeaders)> {
-    let head_slice = match raw_head.windows(4).position(|w| w == b"\r\n\r\n") {
-        Some(pos) => &raw_head[..pos],
-        None => raw_head.strip_suffix(b"\r\n").unwrap_or(raw_head),
-    };
-    let head_str = std::str::from_utf8(head_slice)
-        .context("direct control-plane HTTP request head is not valid UTF-8")?;
-    let mut lines = head_str.split("\r\n");
-    let first_line = lines
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("empty HTTP request header block"))?;
-    if first_line.is_empty() || first_line.contains('\r') || first_line.contains('\n') {
-        bail!("malformed HTTP request line in direct control-plane request");
-    }
-    let request_line = Zeroizing::new(first_line.to_string());
-
-    let mut headers = ZeroizingHeaders(Vec::new());
-    for line in lines {
-        if line.is_empty() {
-            break;
-        }
-        if line.contains('\r') || line.contains('\n') {
-            bail!("malformed HTTP header line containing bare CR/LF");
-        }
-        let Some((name, val)) = line.split_once(':') else {
-            bail!("malformed HTTP header line (missing ':')");
-        };
-        headers
-            .push((trim_http_ows(name).to_string(), trim_http_ows(val).to_string()));
-    }
-    Ok((request_line, headers))
+#[cfg(test)]
+fn parse_control_plane_request_head(raw_head: &[u8]) -> Result<(&str, ZeroizingHeaders)> {
+    let parsed = parse_request_head_for_read(raw_head)?;
+    let headers = parsed
+        .headers
+        .iter()
+        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    Ok((parsed.request_line, ZeroizingHeaders(headers)))
 }
 
 fn extract_content_encoding_from_headers(headers: &[(String, String)]) -> Option<String> {
@@ -2548,56 +2470,6 @@ fn collect_connection_nominated_headers<'a>(
     nominated
 }
 
-fn raw_head_connection_nominates_host(raw_head: &[u8]) -> bool {
-    let Some(head_body) = raw_head.strip_suffix(b"\r\n\r\n") else {
-        return false;
-    };
-    let Ok(head_str) = std::str::from_utf8(head_body) else {
-        return false;
-    };
-    for line in head_str.split("\r\n").skip(1) {
-        if let Some((name, val)) = line.split_once(':')
-            && trim_http_ows(name).eq_ignore_ascii_case("connection")
-        {
-            for token in val.split(',') {
-                if trim_http_ows(token).eq_ignore_ascii_case("host") {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Returns `true` iff `raw_head` has BOTH a `Content-Encoding` header AND a `Connection` header
-/// nominating `content-encoding` (`[R12-Proxy-M4]`), which would strip representation coding
-/// metadata while forwarding an unchanged compressed body.
-fn raw_head_connection_nominates_present_content_encoding(raw_head: &[u8]) -> bool {
-    let Some(head_body) = raw_head.strip_suffix(b"\r\n\r\n") else {
-        return false;
-    };
-    let Ok(head_str) = std::str::from_utf8(head_body) else {
-        return false;
-    };
-    let mut has_content_encoding = false;
-    let mut nominates_content_encoding = false;
-    for line in head_str.split("\r\n").skip(1) {
-        if let Some((name, val)) = line.split_once(':') {
-            let trimmed_name = trim_http_ows(name);
-            if trimmed_name.eq_ignore_ascii_case("content-encoding") {
-                has_content_encoding = true;
-            } else if trimmed_name.eq_ignore_ascii_case("connection") {
-                for token in val.split(',') {
-                    if trim_http_ows(token).eq_ignore_ascii_case("content-encoding") {
-                        nominates_content_encoding = true;
-                    }
-                }
-            }
-        }
-    }
-    has_content_encoding && nominates_content_encoding
-}
-
 /// Returns `true` if `name` is an RFC 9110 §7.6.1 hop-by-hop header (or locally handled `Expect`)
 /// that MUST NOT cross proxy hops.
 ///
@@ -2646,18 +2518,13 @@ fn is_hop_by_hop_request_header(
 fn build_filtered_forwarded_head<'a>(
     request_line: &str,
     headers: &[(&'a str, &'a str)],
-    extra_nominated: Option<&HashSet<String>>,
+    nominated: &HashSet<String>,
     body_len: usize,
     new_encoding: Option<&str>,
     rewrite_content_encoding: bool,
     preserve_ws_upgrade: bool,
     upstream_keep_alive: bool,
 ) -> Zeroizing<Vec<u8>> {
-    let mut nominated = collect_connection_nominated_headers(headers.iter().copied());
-    if let Some(extras) = extra_nominated {
-        nominated.extend(extras.iter().cloned());
-    }
-
     let has_te = headers
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"));
@@ -2668,7 +2535,7 @@ fn build_filtered_forwarded_head<'a>(
     let rewrite_framing = rewrite_content_encoding || has_te || cl_nominated;
 
     let keep_header = |name: &str| -> bool {
-        if is_hop_by_hop_request_header(name, &nominated, preserve_ws_upgrade) {
+        if is_hop_by_hop_request_header(name, nominated, preserve_ws_upgrade) {
             return false;
         }
         if name.eq_ignore_ascii_case("transfer-encoding") {
@@ -2767,47 +2634,18 @@ fn build_filtered_forwarded_head<'a>(
     rebuilt
 }
 
+#[cfg(test)]
 fn try_prepare_forwarded_raw_head(
     raw_head: &[u8],
     body_len: usize,
     preserve_ws_upgrade: bool,
     upstream_keep_alive: bool,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    if raw_head_connection_nominates_present_content_encoding(raw_head) {
+    let head = ProxyRequestHead::new(parse_request_head_for_read(raw_head)?);
+    if head.nominates_encoding() {
         bail!("Connection header must not nominate a present Content-Encoding header");
     }
-    let head_body = raw_head
-        .strip_suffix(b"\r\n\r\n")
-        .ok_or_else(|| anyhow::anyhow!("malformed HTTP request head terminator"))?;
-    let head_str = std::str::from_utf8(head_body)
-        .map_err(|_| anyhow::anyhow!("HTTP request head is not valid UTF-8"))?;
-    let mut lines = head_str.split("\r\n");
-    let request_line = lines
-        .next()
-        .filter(|line| !line.is_empty() && !line.contains('\r') && !line.contains('\n'))
-        .ok_or_else(|| anyhow::anyhow!("malformed HTTP request line"))?;
-
-    let mut headers: Vec<(&str, &str)> = Vec::new();
-    for line in lines {
-        if line.is_empty() || line.contains('\r') || line.contains('\n') {
-            bail!("malformed HTTP header line");
-        }
-        let (name, val) = line
-            .split_once(':')
-            .ok_or_else(|| anyhow::anyhow!("malformed HTTP header line"))?;
-        headers.push((trim_http_ows(name), trim_http_ows(val)));
-    }
-
-    Ok(build_filtered_forwarded_head(
-        request_line,
-        &headers,
-        None,
-        body_len,
-        None,
-        false,
-        preserve_ws_upgrade,
-        upstream_keep_alive,
-    ))
+    Ok(head.forwarded(body_len, preserve_ws_upgrade, upstream_keep_alive))
 }
 
 /// Rebuilds the HTTP/1.1 request header block for `DirectControlPlane` forwarding using the
@@ -2816,7 +2654,7 @@ fn try_prepare_forwarded_raw_head(
 fn prepare_forwarded_control_plane_head_with_nominated(
     request_line: &str,
     headers: &[(String, String)],
-    extra_nominated: &HashSet<String>,
+    nominated: &HashSet<String>,
     body_len: usize,
     new_encoding: Option<&str>,
     body_or_encoding_changed: bool,
@@ -2828,7 +2666,7 @@ fn prepare_forwarded_control_plane_head_with_nominated(
     build_filtered_forwarded_head(
         request_line,
         &borrowed,
-        Some(extra_nominated),
+        nominated,
         body_len,
         new_encoding,
         body_or_encoding_changed,
@@ -2847,11 +2685,12 @@ fn prepare_forwarded_control_plane_head(
     _headers_changed: bool,
     body_or_encoding_changed: bool,
 ) -> Zeroizing<Vec<u8>> {
-    let empty_nominated = HashSet::new();
+    let nominated =
+        collect_connection_nominated_headers(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     prepare_forwarded_control_plane_head_with_nominated(
         request_line,
         headers,
-        &empty_nominated,
+        &nominated,
         body_len,
         new_encoding,
         body_or_encoding_changed,
@@ -2967,22 +2806,26 @@ where
             }
         }
 
-        let raw_head_only = Zeroizing::new(std::mem::take(&mut *partial_head));
+        let raw_head = Zeroizing::new(std::mem::take(&mut *partial_head));
         // [R12-SC-H4 / R13-H1] Register credential headers from EVERY inspected Route 1 request
         // IMMEDIATELY upon receiving the `\r\n\r\n` head terminator — BEFORE Expect validation,
         // `100 Continue`, body I/O, or routing; fail closed (403) if credential capture fails.
-        if record_credential_head(&state, &raw_head_only, false).is_err() {
+        if record_credential_head(&state, &raw_head, false).is_err() {
             warn!(
                 %peer_addr,
                 reason = "credential_head_record_failed",
                 "AGY loopback proxy rejected HTTP/1.1 request: credential capture failed (fail-closed 403)"
             );
-            drop(raw_head_only);
+            drop(raw_head);
             write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
             break;
         }
 
-        let is_chunked_request = raw_head_has_transfer_encoding(&raw_head_only);
+        let parsed = parse_request_head_for_read(&raw_head);
+        let is_chunked_request = match &parsed {
+            Ok(head) => head.is_chunked,
+            Err(_) => raw_head_has_transfer_encoding(&raw_head),
+        };
         let mut trailer_record_failed = false;
         let read_res = tokio::select! {
             biased;
@@ -2995,27 +2838,28 @@ where
                 let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
                 break;
             }
-            // [R6-H-M12, R6-H-L5, R13-H1, R14-HTTP-H1] Strictly validate the already-recorded head,
-            // handle `Expect: 100-continue` (or reject unsupported Expect with 417), read the body,
-            // and record every validated chunked request trailer immediately as it is parsed
-            // (notifying incomplete capture on trailer truncation/malformed error).
-            res = read_http_request_body_after_head_with_trailer_hook(
-                &mut tls_client,
-                raw_head_only,
-                Some(state.route1_idle_read_timeout),
-                Some(ERROR_WRITE_TIMEOUT),
-                |trailer_head: &[u8]| {
-                    let rec_res = record_credential_head(&state, trailer_head, false);
-                    if rec_res.is_err() && !trailer_head.is_empty() {
-                        trailer_record_failed = true;
-                    }
-                    rec_res
-                },
-            ) => res,
+            // Keep shutdown biased ahead of Expect handling and trailer callbacks.
+            res = async {
+                let parsed = parsed?;
+                let body = read_parsed_request_body_with_trailer_hook(
+                    &mut tls_client,
+                    &parsed,
+                    Some(state.route1_idle_read_timeout),
+                    Some(ERROR_WRITE_TIMEOUT),
+                    |trailer_head: &[u8]| {
+                        let rec_res = record_credential_head(&state, trailer_head, false);
+                        if rec_res.is_err() && !trailer_head.is_empty() {
+                            trailer_record_failed = true;
+                        }
+                        rec_res
+                    },
+                ).await?;
+                Ok((parsed, body))
+            } => res,
         };
 
-        let (raw_head, body) = match read_res {
-            Ok((raw_head, body)) => (Zeroizing::new(raw_head), Zeroizing::new(body)),
+        let (head, body) = match read_res {
+            Ok((parsed, body)) => (ProxyRequestHead::new(parsed), Zeroizing::new(body)),
             Err(_) if trailer_record_failed => {
                 warn!(
                     %peer_addr,
@@ -3059,11 +2903,8 @@ where
             }
         };
 
-        let Some((method, target)) = extract_request_method_and_target(&raw_head) else {
-            write_tls_error_and_close(&mut tls_client, HttpError::BadRequest).await;
-            break;
-        };
-        if raw_head_connection_nominates_host(&raw_head) {
+        let target = head.parsed.target;
+        if head.nominated.contains("host") {
             warn!(
                 %peer_addr,
                 reason = "connection_nominates_host",
@@ -3075,7 +2916,7 @@ where
         // [R12-Proxy-M4] Reject requests whose `Connection` header nominates a present
         // `Content-Encoding` header BEFORE filtering or sanitizing so an unchanged compressed
         // body can never be forwarded without its representation coding metadata.
-        if raw_head_connection_nominates_present_content_encoding(&raw_head) {
+        if head.nominates_encoding() {
             warn!(
                 %peer_addr,
                 reason = "connection_nominates_content_encoding",
@@ -3084,16 +2925,15 @@ where
             write_tls_error_and_close(&mut tls_client, HttpError::BadRequest).await;
             break;
         }
-        let method = method.to_string();
-        let client_wants_close = request_wants_close(&raw_head);
+        let method = head.parsed.method.to_owned();
+        let client_wants_close = head.nominated.contains("close");
 
         let mut route = classify_target_request_path(target);
         // Fail closed to `AttestedRelay` if the request attempts an HTTP Upgrade or carries a
         // Host header that does not match `state.target_host` (blocks Host-header domain fronting
         // on direct control-plane upstream connections).
         if route == TargetRoute::DirectControlPlane
-            && (request_has_upgrade(&raw_head)
-                || !request_host_matches_target(&raw_head, &state.target_host))
+            && (head.has_header("upgrade") || !head.host_matches(&state.target_host))
         {
             route = TargetRoute::AttestedRelay;
         }
@@ -3129,57 +2969,26 @@ where
                     "forwarding non-inference AGY control-plane RPC directly to upstream TLS"
                 );
                 let (forwarded_head, sanitized_body) = if state.pii_guard.mode() == PiiMode::Off {
-                    let Ok(forwarded_head) =
-                        try_prepare_forwarded_raw_head(&raw_head, body.len(), false, false)
-                    else {
-                        drop(raw_head);
-                        drop(body);
-                        write_tls_error_and_close(&mut tls_client, HttpError::BadRequest).await;
-                        break;
-                    };
+                    let forwarded_head = head.forwarded(body.len(), false, false);
                     drop(raw_head);
                     (forwarded_head, body)
                 } else {
-                    let (request_line, mut headers) = match parse_control_plane_request_head(
-                        &raw_head,
-                    ) {
-                        Ok(parsed) => parsed,
-                        Err(_) => {
-                            let reason = "direct_control_plane_head_parse_blocked";
-                            record_pii_error(&state, &format!("{reason} ({rpc_path})"));
-                            warn!(
-                                %peer_addr,
-                                path = %rpc_path,
-                                reason,
-                                "PII guard blocked unparseable direct control-plane request head (fail-closed 403)"
-                            );
-                            drop(raw_head);
-                            drop(body);
-                            write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
-                            break;
-                        }
-                    };
-
-                    // [R6-H-M6] Consume incoming `Connection:` options and unconditionally strip
-                    // all RFC 9110 §7.6.1 hop-by-hop headers (zeroizing stripped values) before
-                    // PII inspection and outbound forwarding while preserving framing headers for
-                    // local regeneration and origin `Authorization`.
-                    let connection_nominated = collect_connection_nominated_headers(
-                        headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                    // Only copy headers that need mutable PII inspection. Keep framing fields for
+                    // regeneration and drop hop-by-hop fields before handing them to the guard.
+                    let request_line = head.parsed.request_line;
+                    let mut headers = ZeroizingHeaders(
+                        head.parsed
+                            .headers
+                            .iter()
+                            .copied()
+                            .filter(|(name, _)| {
+                                name.eq_ignore_ascii_case("content-length")
+                                    || name.eq_ignore_ascii_case("transfer-encoding")
+                                    || !is_hop_by_hop_request_header(name, &head.nominated, false)
+                            })
+                            .map(|(name, val)| (name.to_owned(), val.to_owned()))
+                            .collect(),
                     );
-                    headers.retain_mut(|(name, val)| {
-                        if !name.eq_ignore_ascii_case("content-length")
-                            && !name.eq_ignore_ascii_case("transfer-encoding")
-                            && is_hop_by_hop_request_header(name, &connection_nominated, false)
-                        {
-                            name.zeroize();
-                            val.zeroize();
-                            false
-                        } else {
-                            true
-                        }
-                    });
-
                     let orig_encoding = extract_content_encoding_from_headers(&headers);
                     let sanitized_headers = state.pii_guard.sanitize_request_headers(&mut headers);
                     if state.pii_guard.mode() == PiiMode::Block && !sanitized_headers.is_empty() {
@@ -3192,7 +3001,6 @@ where
                             "PII guard (Block mode) blocked direct control-plane request headers (fail-closed 403)"
                         );
                         drop(headers);
-                        drop(request_line);
                         drop(raw_head);
                         drop(body);
                         write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
@@ -3209,7 +3017,7 @@ where
 
                     if state
                         .pii_guard
-                        .audit_request_head(&request_line, &headers)
+                        .audit_request_head(request_line, &headers)
                         .is_err()
                     {
                         let reason = "direct_control_plane_head_pii_blocked";
@@ -3221,7 +3029,6 @@ where
                             "PII guard blocked direct control-plane request head (fail-closed 403)"
                         );
                         drop(headers);
-                        drop(request_line);
                         drop(raw_head);
                         drop(body);
                         write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
@@ -3253,7 +3060,6 @@ where
                                 "PII guard blocked direct control-plane request body (fail-closed 403)"
                             );
                             drop(headers);
-                            drop(request_line);
                             drop(raw_head);
                             drop(body);
                             write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
@@ -3263,15 +3069,14 @@ where
                     let body_or_encoding_changed = sanitized_body.as_slice() != body.as_slice()
                         || orig_encoding != sanitized_encoding;
                     let forwarded_head = prepare_forwarded_control_plane_head_with_nominated(
-                        &request_line,
+                        request_line,
                         &headers,
-                        &connection_nominated,
+                        &head.nominated,
                         sanitized_body.len(),
                         sanitized_encoding.as_deref(),
                         body_or_encoding_changed,
                     );
                     drop(headers);
-                    drop(request_line);
                     drop(raw_head);
                     drop(body);
                     (forwarded_head, sanitized_body)
@@ -3345,7 +3150,8 @@ where
             }
 
             TargetRoute::AttestedRelay => {
-                let preserve_ws_upgrade = crate::ws::is_websocket_upgrade_request(&raw_head);
+                let preserve_ws_upgrade = head.nominated.contains("upgrade")
+                    && crate::ws::is_websocket_upgrade_request(&raw_head);
                 if preserve_ws_upgrade {
                     if !body.is_empty() {
                         drop(raw_head);
@@ -3353,14 +3159,7 @@ where
                         write_tls_error_and_close(&mut tls_client, HttpError::BadRequest).await;
                         break;
                     }
-                    let Ok(forwarded_head) =
-                        try_prepare_forwarded_raw_head(&raw_head, 0, true, true)
-                    else {
-                        drop(raw_head);
-                        drop(body);
-                        write_tls_error_and_close(&mut tls_client, HttpError::BadRequest).await;
-                        break;
-                    };
+                    let forwarded_head = head.forwarded(0, true, true);
                     let Ok((ws_key, offered_protocol_sha384s)) =
                         crate::ws::extract_ws_key_and_protocol_digests_from_raw_head(
                             &forwarded_head,
@@ -3420,14 +3219,7 @@ where
                     continue;
                 }
 
-                let Ok(forwarded_head) =
-                    try_prepare_forwarded_raw_head(&raw_head, body.len(), false, true)
-                else {
-                    drop(raw_head);
-                    drop(body);
-                    write_tls_error_and_close(&mut tls_client, HttpError::BadRequest).await;
-                    break;
-                };
+                let forwarded_head = head.forwarded(body.len(), false, true);
                 drop(raw_head);
 
                 let outcome = forward_via_relay(
@@ -3496,14 +3288,7 @@ fn allowed_inspected_oauth_path_label(target: &str) -> Option<&'static str> {
         return None;
     }
     let path = target.split_once('?').map_or(target, |(p, _)| p);
-    if !path.starts_with('/')
-        || !path.bytes().all(|b| (0x21..=0x7e).contains(&b))
-        || path.contains("//")
-        || path.contains('\\')
-        || path.contains(';')
-        || path.contains('%')
-        || path.split('/').any(|seg| seg == "." || seg == "..")
-    {
+    if !is_canonical_rpc_path(path) {
         return None;
     }
     match path {
@@ -3526,25 +3311,20 @@ fn is_allowed_inspected_oauth_path(target: &str) -> bool {
 /// Returns `Ok(static_path_label)` for permitted requests, or `Err((fixed_reason, static_path_label))`
 /// where any unrecognized path maps to [`REJECTED_OAUTH_PATH_LOG_LABEL`] (never raw path text).
 fn inspect_oauth_request_head_policy(
-    raw_head: &[u8],
-    is_chunked: bool,
-    content_length: Option<usize>,
+    head: &ProxyRequestHead<'_>,
 ) -> std::result::Result<&'static str, (&'static str, &'static str)> {
-    let Some((method, target)) = extract_request_method_and_target(raw_head) else {
-        return Err(("malformed_request_line", REJECTED_OAUTH_PATH_LOG_LABEL));
-    };
-    let allowed_path_label = allowed_inspected_oauth_path_label(target);
+    let allowed_path_label = allowed_inspected_oauth_path_label(head.parsed.target);
     let safe_path_label = allowed_path_label.unwrap_or(REJECTED_OAUTH_PATH_LOG_LABEL);
-    if method != "GET" {
+    if head.parsed.method != "GET" {
         return Err(("disallowed_method", safe_path_label));
     }
-    if is_chunked || content_length.is_some_and(|cl| cl > 0) {
+    if head.parsed.is_chunked || head.parsed.content_length.is_some_and(|cl| cl > 0) {
         return Err(("disallowed_request_body", safe_path_label));
     }
-    if request_has_upgrade(raw_head) {
+    if head.has_header("upgrade") {
         return Err(("disallowed_upgrade", safe_path_label));
     }
-    if !request_host_matches_target(raw_head, INSPECTED_OAUTH_HOST) {
+    if !head.host_matches(INSPECTED_OAUTH_HOST) {
         return Err(("disallowed_host", safe_path_label));
     }
     let Some(path_label) = allowed_path_label else {
@@ -3642,8 +3422,8 @@ where
             break;
         }
 
-        let head = match parse_http_request_head_only(raw_head_only) {
-            Ok(head) => head,
+        let head = match parse_request_head_for_read(&raw_head_only) {
+            Ok(parsed) => ProxyRequestHead::new(parsed),
             Err(HttpRequestReadError::ExpectationFailed) => {
                 write_tls_error_and_close(&mut tls_client, HttpError::ExpectationFailed).await;
                 break;
@@ -3660,24 +3440,17 @@ where
             }
         };
 
-        if extract_request_method_and_target(&head.raw_head).is_none()
-            || raw_head_connection_nominates_host(&head.raw_head)
-            || raw_head_connection_nominates_present_content_encoding(&head.raw_head)
-        {
-            drop(head);
+        if head.nominated.contains("host") || head.nominates_encoding() {
+            drop(raw_head_only);
             write_tls_error_and_close(&mut tls_client, HttpError::BadRequest).await;
             break;
         }
-        let client_wants_close = request_wants_close(&head.raw_head);
+        let client_wants_close = head.nominated.contains("close");
 
         // [R8-Proxy-M5 / R14-HTTP-H1] Inspected OAuth enforces head-only bodyless GETs and rejects
         // all `Transfer-Encoding: chunked` / `Content-Length > 0` requests with 403 before reading
         // any body or trailer bytes.
-        let path_label = match inspect_oauth_request_head_policy(
-            &head.raw_head,
-            head.is_chunked,
-            head.content_length,
-        ) {
+        let path_label = match inspect_oauth_request_head_policy(&head) {
             Ok(label) => label,
             Err((reason, path_label)) => {
                 warn!(
@@ -3687,19 +3460,14 @@ where
                     path = path_label,
                     "blocked disallowed request on inspected OAuth host (403 Forbidden)"
                 );
-                drop(head);
+                drop(raw_head_only);
                 write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
                 break;
             }
         };
 
-        let Ok(forwarded_head) = try_prepare_forwarded_raw_head(&head.raw_head, 0, false, false)
-        else {
-            drop(head);
-            write_tls_error_and_close(&mut tls_client, HttpError::BadRequest).await;
-            break;
-        };
-        drop(head);
+        let forwarded_head = head.forwarded(0, false, false);
+        drop(raw_head_only);
 
         // [R13-SC-H3] Run outbound historical-credential + incomplete-audit validator on EVERY
         // inspected OAuth request IMMEDIATELY BEFORE opening/writing to the direct upstream TLS.
@@ -4541,24 +4309,6 @@ where
     let _ = timeout(ERROR_WRITE_TIMEOUT, ws_relay.shutdown()).await;
 
     Ok(Some(WsUpgradeOutcome::UpgradedAndClosed))
-}
-
-fn trim_ascii_ows_bytes(mut s: &[u8]) -> &[u8] {
-    while let Some(&first) = s.first() {
-        if first == b' ' || first == b'\t' {
-            s = &s[1..];
-        } else {
-            break;
-        }
-    }
-    while let Some(&last) = s.last() {
-        if last == b' ' || last == b'\t' {
-            s = &s[..s.len() - 1];
-        } else {
-            break;
-        }
-    }
-    s
 }
 
 /// Returns `true` if response header or chunked trailer `name` is an RFC 9110 §7.6.1 hop-by-hop
@@ -6225,7 +5975,7 @@ fn parse_connect_request(header_bytes: &[u8]) -> std::result::Result<ConnectRequ
             return Err(HttpError::BadRequest);
         }
         let (name, value) = line.split_once(':').ok_or(HttpError::BadRequest)?;
-        if name.is_empty() || !name.bytes().all(is_http_token_byte) {
+        if name.is_empty() || !name.bytes().all(is_http_tchar) {
             return Err(HttpError::BadRequest);
         }
         if value
@@ -6345,27 +6095,6 @@ fn parse_strict_port(raw: &str) -> std::result::Result<u16, HttpError> {
         return Err(HttpError::BadRequest);
     }
     Ok(port)
-}
-
-fn is_http_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
 }
 
 fn validate_target_host(target_host: &str) -> Result<String> {
@@ -6596,6 +6325,86 @@ mod tests {
     use crate::http::read_http_request;
 
     use super::*;
+
+    #[tokio::test]
+    async fn parsed_head_survives_continue_and_trailers_for_forwarding() -> Result<()> {
+        let raw = b"POST /v1internal:countTokens HTTP/1.1\r\nHost: demo.invalid:443\r\n\
+            Expect: 100-continue\r\nTransfer-Encoding: chunked\r\nConnection: close, X-Hop\r\n\
+            X-Hop: omit\r\nX-End: keep\r\n\r\n";
+        let temp = TestTempDir::new("parsed-head")?;
+        let addr = "127.0.0.1:0".parse()?;
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let events = recorded.clone();
+        let recorder: CredentialHeadRecorder = Arc::new(move |head, response| {
+            assert!(!response);
+            events.lock().unwrap().push(head.to_vec());
+            Ok(())
+        });
+        let events = recorded.clone();
+        let validator: DirectRequestValidator = Arc::new(move |head, body| {
+            assert_eq!(events.lock().unwrap().len(), 3);
+            assert_eq!(body, b"{}");
+            assert_eq!(
+                head,
+                b"POST /v1internal:countTokens HTTP/1.1\r\nHost: demo.invalid:443\r\n\
+                X-End: keep\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
+            );
+            events.lock().unwrap().push(head.to_vec());
+            bail!("stop before upstream connection")
+        });
+        let (bundle, guard, state) = AgyLoopbackProxy::prepare_state(
+            "demo.invalid",
+            addr,
+            &temp.path,
+            Arc::new(PiiGuard::new(PiiMode::Scrub)),
+            None,
+            Some(recorder),
+            Some(validator),
+        )
+        .await?;
+        let connector = build_test_tls_connector(&fs::read_to_string(&bundle)?)?;
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let (mut client, server) = tokio::try_join!(
+            connector.connect(ServerName::try_from("demo.invalid")?, client),
+            state.tls_acceptor.accept(server),
+        )?;
+        let (_shutdown, mut rx) = watch::channel(false);
+        let upload = async {
+            client.write_all(raw).await?;
+            let mut interim = [0; 25];
+            client.read_exact(&mut interim).await?;
+            assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+            assert_eq!(recorded.lock().unwrap().as_slice(), [raw.as_slice()]);
+            client
+                .write_all(b"2\r\n{}\r\n0\r\nX-First: a\r\nX-Last: b\r\n\r\n")
+                .await?;
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await?;
+            assert!(response.starts_with(b"HTTP/1.1 403 "));
+            Ok::<_, anyhow::Error>(())
+        };
+        let serve = handle_target_tls_connection(server, addr, Arc::new(state), &mut rx);
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(upload, serve)
+        })
+        .await??;
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            4,
+            "expected head, two trailers, then validator"
+        );
+        assert_eq!(
+            &recorded[1..3],
+            [
+                b"POST / HTTP/1.1\r\nX-First: a\r\n\r\n".as_slice(),
+                b"POST / HTTP/1.1\r\nX-Last: b\r\n\r\n".as_slice(),
+            ]
+        );
+        drop(guard);
+        assert!(!bundle.exists());
+        Ok(())
+    }
 
     struct TestTempDir {
         path: PathBuf,
@@ -10418,55 +10227,60 @@ mod tests {
     #[tokio::test]
     async fn test_r8_proxy_m5_m6_oauth_head_rejection_no_100_continue_and_static_log_labels()
     -> Result<()> {
+        let inspect = |raw: &[u8], is_chunked, content_length| {
+            let mut parsed = parse_request_head_for_read(raw).unwrap();
+            parsed.is_chunked = is_chunked;
+            parsed.content_length = content_length;
+            inspect_oauth_request_head_policy(&ProxyRequestHead::new(parsed))
+        };
         // 1. [R8-Proxy-M6] Pure policy check exposes ONLY fixed static reasons and NEVER returns
         //    unrecognized path segments (document/account IDs) in log labels.
         let secret_drive_head =
             b"GET /drive/v3/files/secret-doc-id-999 HTTP/1.1\r\nHost: www.googleapis.com\r\n\r\n";
-        let err = inspect_oauth_request_head_policy(secret_drive_head, false, None)
-            .expect_err("Drive path must be rejected");
+        let err = inspect(secret_drive_head, false, None).expect_err("Drive path must be rejected");
         assert_eq!(err, ("disallowed_path", REJECTED_OAUTH_PATH_LOG_LABEL));
         assert!(!err.1.contains("secret-doc-id-999"));
         assert!(!err.1.contains("drive"));
 
         let post_drive_head =
             b"POST /upload/drive/v3/files/acct-42 HTTP/1.1\r\nHost: www.googleapis.com\r\n\r\n";
-        let err = inspect_oauth_request_head_policy(post_drive_head, false, Some(1024))
-            .expect_err("POST upload must be rejected");
+        let err =
+            inspect(post_drive_head, false, Some(1024)).expect_err("POST upload must be rejected");
         assert_eq!(err, ("disallowed_method", REJECTED_OAUTH_PATH_LOG_LABEL));
         assert!(!err.1.contains("acct-42"));
 
         let post_allowed_head =
             b"POST /oauth2/v2/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\n\r\n";
         assert_eq!(
-            inspect_oauth_request_head_policy(post_allowed_head, false, Some(2)),
+            inspect(post_allowed_head, false, Some(2)),
             Err(("disallowed_method", "/oauth2/v2/userinfo"))
         );
 
         let get_body_head =
             b"GET /oauth2/v2/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\n\r\n";
         assert_eq!(
-            inspect_oauth_request_head_policy(get_body_head, false, Some(16)),
+            inspect(get_body_head, false, Some(16)),
             Err(("disallowed_request_body", "/oauth2/v2/userinfo"))
         );
         assert_eq!(
-            inspect_oauth_request_head_policy(get_body_head, true, None),
+            inspect(get_body_head, true, None),
             Err(("disallowed_request_body", "/oauth2/v2/userinfo"))
         );
         assert_eq!(
-            inspect_oauth_request_head_policy(get_body_head, false, Some(0)),
+            inspect(get_body_head, false, Some(0)),
             Ok("/oauth2/v2/userinfo")
         );
 
         let upgrade_head = b"GET /oauth2/v2/userinfo HTTP/1.1\r\nHost: www.googleapis.com\r\nUpgrade: websocket\r\n\r\n";
         assert_eq!(
-            inspect_oauth_request_head_policy(upgrade_head, false, None),
+            inspect(upgrade_head, false, None),
             Err(("disallowed_upgrade", "/oauth2/v2/userinfo"))
         );
 
         let bad_host_head =
             b"GET /oauth2/v2/userinfo HTTP/1.1\r\nHost: evil.example.com\r\n\r\n";
         assert_eq!(
-            inspect_oauth_request_head_policy(bad_host_head, false, None),
+            inspect(bad_host_head, false, None),
             Err(("disallowed_host", "/oauth2/v2/userinfo"))
         );
 
@@ -11651,7 +11465,7 @@ mod tests {
         let rebuilt = build_filtered_forwarded_head(
             req_line,
             &large_headers,
-            None,
+            &collect_connection_nominated_headers(large_headers),
             42,
             Some("zstd"),
             true,
@@ -11674,9 +11488,10 @@ mod tests {
              Content-Encoding: gzip\r\n\
              Content-Length: 4\r\n\r\n"
         );
-        assert!(raw_head_connection_nominates_present_content_encoding(
-            bad_ce_nom.as_bytes()
-        ));
+        assert!(
+            ProxyRequestHead::new(parse_request_head_for_read(bad_ce_nom.as_bytes()).unwrap())
+                .nominates_encoding()
+        );
         assert!(
             try_prepare_forwarded_raw_head(bad_ce_nom.as_bytes(), 4, false, false).is_err(),
             "R12-Proxy-M4: try_prepare_forwarded_raw_head must reject Connection nominating present Content-Encoding"
@@ -11688,9 +11503,10 @@ mod tests {
              Connection: Content-Encoding\r\n\
              Content-Length: 2\r\n\r\n"
         );
-        assert!(!raw_head_connection_nominates_present_content_encoding(
-            no_ce_hdr.as_bytes()
-        ));
+        assert!(
+            !ProxyRequestHead::new(parse_request_head_for_read(no_ce_hdr.as_bytes()).unwrap())
+                .nominates_encoding()
+        );
         assert!(try_prepare_forwarded_raw_head(no_ce_hdr.as_bytes(), 2, false, false).is_ok());
     }
 

@@ -19,8 +19,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     http::{
-        SplitRequest, check_no_sensitive_query_params, is_secret_request_header, parse_host_port,
-        validate_request_target,
+        SplitRequest, check_no_sensitive_query_params, is_http_tchar, is_secret_request_header,
+        parse_host_port, trim_ascii_ows_bytes, trim_http_ows, validate_request_target,
     },
     types::{Record0Layout, SecretSpan},
 };
@@ -238,33 +238,6 @@ fn find_sub(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .windows(needle.len())
         .position(|w| w == needle)
         .map(|p| p + from)
-}
-
-/// RFC 9110 §5.6.2 `tchar` token byte predicate for HTTP header field names and tokens.
-fn is_http_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
-/// Trims ONLY HTTP OWS (SP `0x20` and HTAB `0x09`) from start and end.
-fn trim_http_ows(s: &str) -> &str {
-    s.trim_matches(|c| c == ' ' || c == '\t')
 }
 
 /// Splits `bytes` strictly on `\r\n`, rejecting any bare `\r` or bare `\n`.
@@ -854,14 +827,10 @@ pub fn validate_ws_upgrade_layout(
             }
         }
 
-        let mut val_start = colon_abs + 1;
-        while val_start < line_end && (head[val_start] == b' ' || head[val_start] == b'\t') {
-            val_start += 1;
-        }
-        let mut val_end = line_end;
-        while val_end > val_start && (head[val_end - 1] == b' ' || head[val_end - 1] == b'\t') {
-            val_end -= 1;
-        }
+        let value = trim_ascii_ows_bytes(&head[colon_abs + 1..line_end]);
+        // Keep absolute offsets for the secret spans, including an empty value at EOL.
+        let val_start = value.as_ptr().addr() - head.as_ptr().addr();
+        let val_end = val_start + value.len();
 
         if matches!(
             lower.as_str(),
@@ -960,7 +929,7 @@ pub fn validate_ws_upgrade_layout(
             bail!("Record 0 contains unmasked non-empty secret header {name:?}");
         }
 
-        let val = std::str::from_utf8(&head[val_start..val_end]).expect("ASCII header value");
+        let val = std::str::from_utf8(value).expect("ASCII header value");
 
         match lower.as_str() {
             "host" => {
@@ -2086,7 +2055,12 @@ impl WsStreamDecoder {
     /// Returns `true` if unconsumed partial frame bytes or an in-progress fragmented message
     /// remain buffered in the decoder.
     pub fn has_buffered_incomplete(&self) -> bool {
-        self.cursor < self.buf.len() || self.frag_opcode.is_some() || !self.pending.is_empty()
+        self.cursor < self.buf.len() || self.frag_opcode.is_some()
+    }
+
+    /// Complete messages already decoded by a batched read.
+    pub fn has_pending_messages(&self) -> bool {
+        !self.pending.is_empty()
     }
 
     /// Reads from an async byte stream until one complete [`WsMessage`] is decoded,
@@ -2967,7 +2941,11 @@ impl CodexWsTurnTracker {
     }
 
     pub fn canonical_response_bytes(&self) -> Vec<u8> {
-        self.ndjson.clone()
+        self.canonical_response_bytes_ref().to_vec()
+    }
+
+    pub fn canonical_response_bytes_ref(&self) -> &[u8] {
+        &self.ndjson
     }
 
     pub fn terminal_event_type(&self) -> Option<&str> {
@@ -3440,8 +3418,14 @@ mod tests {
         let mut reader: &[u8] = &wire;
         let mut dec = WsStreamDecoder::new(true);
         assert_eq!(dec.read_next_message(&mut reader).await.unwrap(), Some(m1));
+        assert!(dec.has_pending_messages());
+        assert!(!dec.has_buffered_incomplete());
         assert_eq!(dec.read_next_message(&mut reader).await.unwrap(), Some(m2));
+        assert!(dec.has_pending_messages());
+        assert!(!dec.has_buffered_incomplete());
         assert_eq!(dec.read_next_message(&mut reader).await.unwrap(), Some(m3));
+        assert!(!dec.has_pending_messages());
+        assert!(!dec.has_buffered_incomplete());
         assert_eq!(dec.read_next_message(&mut reader).await.unwrap(), None);
     }
 

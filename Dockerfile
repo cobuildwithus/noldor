@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # Cloud-agnostic multi-stage Dockerfile for `noldor`
 # Runs identically on bare-metal Linux, $5 VPS, Intel TDX, AMD SEV-SNP, or AWS Nitro Enclaves.
 #
@@ -23,14 +24,17 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
-RUN cargo build --release --locked --features postgres --bin noldor \
-    && strip /build/target/release/noldor
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/build/target,sharing=locked \
+    cargo build --release --locked --features postgres --bin noldor \
+    && strip -o /build/noldor /build/target/release/noldor
 
 # Minimal non-root runtime image (zero shell, zero SSH, zero cloud SDKs).
 # Pin to `gcr.io/distroless/cc-debian12:nonroot@sha256:...` for reproducible enclave measurements.
 FROM gcr.io/distroless/cc-debian12:nonroot
 
-COPY --from=builder /build/target/release/noldor /usr/local/bin/noldor
+COPY --from=builder /build/noldor /usr/local/bin/noldor
 
 EXPOSE 7443
 

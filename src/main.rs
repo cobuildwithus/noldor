@@ -66,7 +66,8 @@ use noldor::{
     },
     pq::{PqDualKeypair, PqDualVerifyingKey},
     protocol::{
-        ChainVerificationReport, ConnectionAuditReport, NoldorReceipt, RelayConfig, RelayDaemon,
+        AuthenticatedReceipt, ChainVerificationReport, ConnectionAuditReport, NoldorReceipt,
+        RelayConfig, RelayDaemon,
         ReleasePolicy, SecretScanReport, SelfBenchConfig, SignedReceipt,
         StreamingReceiptChainVerifier, TurnExecutionResult, TurnMeta, TurnTimings,
         VerifiedReceiptData, VerifierConfig, WsIdleAction, base64_decode,
@@ -89,13 +90,13 @@ use noldor::{
         AssuranceTier, LOCAL_AUDIT_ARCHIVE_VERSION, LocalAuditArchive, LocalAuditTurnEntry,
         MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES, MAX_AUDIT_ARCHIVE_PLAINTEXT_BYTES,
         MAX_SUMMARY_RECEIPT_FILE_BYTES, RevealedTurnsBundle, SignedSummaryReceipt,
-        collect_bundle_protected_paths, create_dir_all_private_durable, decrypt_audit_archive,
+        collect_bundle_protected_paths, decrypt_audit_archive,
         dir_is_case_sensitive_for_path, encrypt_audit_archive, generate_audit_key,
         is_valid_repo_commit_or_digest, parse_revealed_turns_bundle_bounded,
         paths_refer_to_same_target, persist_summary_and_audit_bundle_atomic,
         read_bounded_regular_file_nofollow, read_verified_generation_bundle,
-        read_verified_summary_receipt, reveal_turns_from_archive, verify_archive_merkle_root,
-        verify_private_file_fd_owner_mode_and_acl, verify_revealed_turns,
+        read_verified_summary_receipt, reveal_turns_with_json, verify_archive_merkle_root,
+        verify_private_file_fd_owner_mode_and_acl, verify_summary_for_reveal,
         write_private_file_atomic,
     },
     tee::{TeeBackend, TeePolicyPin, compute_tee_key_binding_hex, verify_tee_attestation_pin},
@@ -218,6 +219,38 @@ fn parse_concurrency(value: &str) -> std::result::Result<usize, String> {
         .ok()
         .filter(|n| (1..=Semaphore::MAX_PERMITS).contains(n))
         .ok_or_else(|| "expected a positive concurrency limit within semaphore bounds".into())
+}
+
+#[derive(clap::Args, Default)]
+struct ModelPolicyOptions {
+    /// Built-in model + reasoning effort policy preset (e.g. `frontier-high`).
+    #[arg(long, value_name = "PRESET")]
+    policy_preset: Option<PolicyPreset>,
+    /// Allowed canonical model ID(s) (repeatable; comma-separated entries supported).
+    #[arg(long = "allow-model", value_name = "MODEL")]
+    allow_model: Vec<String>,
+    /// Minimum required reasoning effort level (`none|minimal|low|medium|high|xhigh|max|ultra`).
+    #[arg(long, value_name = "LEVEL")]
+    min_reasoning_effort: Option<ReasoningEffort>,
+}
+
+impl ModelPolicyOptions {
+    fn resolve(self, allow_output_forcing: bool) -> Result<Option<ModelPolicy>> {
+        let Self {
+            policy_preset,
+            allow_model,
+            min_reasoning_effort,
+        } = self;
+        let model_policy =
+            ModelPolicy::from_parts(policy_preset, &allow_model, min_reasoning_effort)?
+                .map(|p| p.with_allow_output_forcing(allow_output_forcing));
+        if allow_output_forcing && model_policy.is_none() {
+            bail!(
+                "--allow-output-forcing requires an active model policy (--policy-preset, --allow-model, or --min-reasoning-effort)"
+            );
+        }
+        Ok(model_policy)
+    }
 }
 
 #[derive(clap::Args, Default)]
@@ -353,15 +386,8 @@ enum Cmd {
         /// Require `commit_before_decrypt=true` on primary HTTP/WS turns when `task_id` is set.
         #[arg(long)]
         require_commit_before_decrypt: bool,
-        /// Built-in model + reasoning effort policy preset (e.g. `frontier-high`).
-        #[arg(long, value_name = "PRESET")]
-        policy_preset: Option<PolicyPreset>,
-        /// Allowed canonical model ID(s) (repeatable; comma-separated entries supported).
-        #[arg(long = "allow-model", value_name = "MODEL")]
-        allow_model: Vec<String>,
-        /// Minimum required reasoning effort level (`none|minimal|low|medium|high|xhigh|max|ultra`).
-        #[arg(long, value_name = "LEVEL")]
-        min_reasoning_effort: Option<ReasoningEffort>,
+        #[command(flatten)]
+        model_policy: ModelPolicyOptions,
     },
 
     /// Run the local HTTP/1.1 & WebSocket Relay for Claude Code / Codex / Antigravity with persistent upstream TLS 1.3 pooling.
@@ -440,6 +466,7 @@ enum Cmd {
     },
 
     /// Run `claude`, `codex`, or `agy` inside an ephemeral clean sandbox with PII guard, local relay, and full receipt verification.
+    #[command(mut_arg("policy_preset", |a| a.help("Built-in model + reasoning effort policy preset (e.g. `frontier-high`), enforced live on ephemeral Verifier and offline on receipts")))]
     Run {
         /// CLI provider to launch (`claude`, `codex`, or `agy`).
         #[arg(long, value_enum)]
@@ -523,15 +550,8 @@ enum Cmd {
         /// Require `commit_before_decrypt=true` on primary HTTP/WS turns when `task_id` is set (ephemeral in-process Verifier).
         #[arg(long)]
         require_commit_before_decrypt: bool,
-        /// Built-in model + reasoning effort policy preset (e.g. `frontier-high`), enforced live on ephemeral Verifier and offline on receipts.
-        #[arg(long, value_name = "PRESET")]
-        policy_preset: Option<PolicyPreset>,
-        /// Allowed canonical model ID(s) (repeatable; comma-separated entries supported).
-        #[arg(long = "allow-model", value_name = "MODEL")]
-        allow_model: Vec<String>,
-        /// Minimum required reasoning effort level (`none|minimal|low|medium|high|xhigh|max|ultra`).
-        #[arg(long, value_name = "LEVEL")]
-        min_reasoning_effort: Option<ReasoningEffort>,
+        #[command(flatten)]
+        model_policy: ModelPolicyOptions,
         /// Zero-retention summary mode: write `conn-NNN.summary.receipt.json` + local `0o600` encrypted `conn-NNN.audit.enc`/`.key` instead of raw per-turn receipts.
         #[arg(long)]
         summary_only: bool,
@@ -598,15 +618,8 @@ enum Cmd {
         /// Optional path to export the verified decoded request body of `--receipt`.
         #[arg(long, requires = "receipt")]
         request_body_out: Option<PathBuf>,
-        /// Built-in model + reasoning effort policy preset (e.g. `frontier-high`).
-        #[arg(long, value_name = "PRESET")]
-        policy_preset: Option<PolicyPreset>,
-        /// Allowed canonical model ID(s) (repeatable; comma-separated entries supported).
-        #[arg(long = "allow-model", value_name = "MODEL")]
-        allow_model: Vec<String>,
-        /// Minimum required reasoning effort level (`none|minimal|low|medium|high|xhigh|max|ultra`).
-        #[arg(long, value_name = "LEVEL")]
-        min_reasoning_effort: Option<ReasoningEffort>,
+        #[command(flatten)]
+        model_policy: ModelPolicyOptions,
         /// Allow deterministic output-forcing parameters under active model policy.
         #[arg(long)]
         allow_output_forcing: bool,
@@ -660,12 +673,28 @@ enum Cmd {
 fn command_uses_graceful_shutdown_handler(cmd: &Cmd) -> bool {
     matches!(
         cmd,
-        Cmd::Verifier { .. } | Cmd::Relay { .. } | Cmd::Run { .. }
+        Cmd::Verifier { .. } | Cmd::Relay { .. }
     )
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+// One CLI process has one output directory. Keep at most one bundle in the
+// blocking pool, including work detached by cancellation of a connection.
+static SUMMARY_WRITE_SLOT: Semaphore = Semaphore::const_new(1);
+
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run_cli());
+    // Tokio normally waits indefinitely for blocking tasks on runtime drop.
+    if SUMMARY_WRITE_SLOT.available_permits() == 0 {
+        eprintln!(
+            "[relay summary] exiting with an unfinished write, bundle publication is unconfirmed"
+        );
+        runtime.shutdown_background();
+    }
+    result
+}
+
+async fn run_cli() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -675,9 +704,7 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    // Only install custom graceful-shutdown signal handlers for long-running daemon/runner
-    // subcommands that observe SHUTDOWN_REQUESTED; offline `verify`/`reveal` and `self-bench`
-    // keep default OS SIGINT/SIGTERM termination.
+    // Keep default signal handling until synchronous runner prompt reads finish.
     if command_uses_graceful_shutdown_handler(&cli.cmd) {
         install_signal_handlers();
     }
@@ -698,9 +725,7 @@ async fn main() -> Result<()> {
             enforce_unique_task_nullifier,
             allow_shared_google_consumer_project,
             require_commit_before_decrypt,
-            policy_preset,
-            allow_model,
-            min_reasoning_effort,
+            model_policy,
         } => {
             cmd_verifier(
                 fleet,
@@ -717,9 +742,7 @@ async fn main() -> Result<()> {
                 enforce_unique_task_nullifier,
                 allow_shared_google_consumer_project,
                 require_commit_before_decrypt,
-                policy_preset,
-                allow_model,
-                min_reasoning_effort,
+                model_policy,
             )
             .await
         }
@@ -804,9 +827,7 @@ async fn main() -> Result<()> {
             enforce_unique_task_nullifier,
             allow_shared_google_consumer_project,
             require_commit_before_decrypt,
-            policy_preset,
-            allow_model,
-            min_reasoning_effort,
+            model_policy,
             summary_only,
             signing,
             redact_summary_text,
@@ -818,6 +839,7 @@ async fn main() -> Result<()> {
             let mut summary_written = false;
             let result = async {
                 let prompt = read_run_prompt(provider, prompt, prompt_file)?;
+                install_signal_handlers();
                 cmd_run(
                     provider,
                     prompt,
@@ -844,9 +866,7 @@ async fn main() -> Result<()> {
                     enforce_unique_task_nullifier,
                     allow_shared_google_consumer_project,
                     require_commit_before_decrypt,
-                    policy_preset,
-                    allow_model,
-                    min_reasoning_effort,
+                    model_policy,
                     summary_only,
                     signing,
                     redact_summary_text,
@@ -898,9 +918,7 @@ async fn main() -> Result<()> {
             chain,
             summary,
             request_body_out,
-            policy_preset,
-            allow_model,
-            min_reasoning_effort,
+            model_policy,
             allow_output_forcing,
         } => cmd_verify(
             receipt,
@@ -917,9 +935,7 @@ async fn main() -> Result<()> {
             chain,
             summary,
             request_body_out,
-            policy_preset,
-            allow_model,
-            min_reasoning_effort,
+            model_policy,
             allow_output_forcing,
         ),
         Cmd::Reveal {
@@ -1684,6 +1700,45 @@ impl PerIpConnGuard {
     }
 }
 
+fn record_verifier_join(
+    errors: &mut BoundedErrorLog,
+    result: std::result::Result<(), tokio::task::JoinError>,
+) {
+    if let Err(error) = result {
+        let msg = format!("[verifier] connection task failed: {error}");
+        warn!("{msg}");
+        errors.record(msg);
+    }
+}
+
+async fn drain_verifier_connections(
+    connections: &mut tokio::task::JoinSet<()>,
+    deadline: tokio::time::Instant,
+    errors: &mut BoundedErrorLog,
+) {
+    loop {
+        match timeout_at(deadline, connections.join_next()).await {
+            Ok(Some(result)) => record_verifier_join(errors, result),
+            Ok(None) => return,
+            Err(_) => {
+                let msg = format!(
+                    "[verifier] connection drain timed out, forcing shutdown of {} connection(s)",
+                    connections.len()
+                );
+                warn!("{msg}");
+                errors.record(msg);
+                connections.abort_all();
+                while let Some(result) = connections.join_next().await {
+                    if !matches!(&result, Err(e) if e.is_cancelled()) {
+                        record_verifier_join(errors, result);
+                    }
+                }
+                return;
+            }
+        }
+    }
+}
+
 impl Drop for PerIpConnGuard {
     fn drop(&mut self) {
         let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
@@ -1712,17 +1767,9 @@ async fn cmd_verifier(
     enforce_unique_task_nullifier: bool,
     allow_shared_google_consumer_project: bool,
     require_commit_before_decrypt: bool,
-    policy_preset: Option<PolicyPreset>,
-    allow_model: Vec<String>,
-    min_reasoning_effort: Option<ReasoningEffort>,
+    model_policy: ModelPolicyOptions,
 ) -> Result<()> {
-    let model_policy = ModelPolicy::from_parts(policy_preset, &allow_model, min_reasoning_effort)?
-        .map(|p| p.with_allow_output_forcing(allow_output_forcing));
-    if allow_output_forcing && model_policy.is_none() {
-        bail!(
-            "--allow-output-forcing requires an active model policy (--policy-preset, --allow-model, or --min-reasoning-effort)"
-        );
-    }
+    let model_policy = model_policy.resolve(allow_output_forcing)?;
 
     let max_conns = fleet.max_conns;
     #[cfg(unix)]
@@ -1959,14 +2006,6 @@ async fn cmd_verifier(
     let per_ip_conns = IpCounts::default();
     let mut connections = tokio::task::JoinSet::new();
     let mut task_errors = BoundedErrorLog::default();
-    let mut record_join = |result: std::result::Result<(), tokio::task::JoinError>| {
-        if let Err(error) = result {
-            let msg = format!("[verifier] connection task panicked: {error}");
-            warn!("{msg}");
-            task_errors.record(msg);
-        }
-    };
-
     let mut sidecar_task = sidecar.map(|(listener, state)| {
         tokio::spawn(serve_http_sidecar(listener, state, sidecar_shutdown))
     });
@@ -1980,7 +2019,7 @@ async fn cmd_verifier(
                 shutting_down.store(true, Ordering::SeqCst);
                 break;
             }
-            Some(result) = connections.join_next(), if !connections.is_empty() => record_join(result),
+            Some(result) = connections.join_next(), if !connections.is_empty() => record_verifier_join(&mut task_errors, result),
             result = async { sidecar_task.as_mut().expect("guarded sidecar task").await }, if sidecar_task.is_some() => {
                 result??;
                 bail!("HTTP sidecar stopped unexpectedly");
@@ -2039,23 +2078,13 @@ async fn cmd_verifier(
     drop(listener);
     eprintln!("[verifier] draining {} active connection(s) for up to 30s", connections.len());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while !connections.is_empty() {
-        match timeout_at(deadline, connections.join_next()).await {
-            Ok(Some(result)) => record_join(result),
-            Ok(None) => break,
-            Err(_) => {
-                warn!("[verifier] aborting {} connections after shutdown grace period", connections.len());
-                connections.abort_all();
-                break;
-            }
-        }
-    }
+    drain_verifier_connections(&mut connections, deadline, &mut task_errors).await;
     let _ = sidecar_stop.send(true);
     if let Some(task) = sidecar_task {
         task.await??;
     }
     if !task_errors.is_empty() {
-        bail!("verifier connection task(s) panicked before shutdown: {}", task_errors.format_joined());
+        bail!("verifier shutdown failed: {}", task_errors.format_joined());
     }
     eprintln!("[verifier] exiting cleanly (peak RSS {:.1} MB)", peak_rss_mb());
     Ok(())
@@ -3342,321 +3371,43 @@ const MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 const MAX_VERIFYING_KEY_FILE_BYTES: usize = 64 * 1024;
 const MAX_SIGNED_RECEIPT_FILE_BYTES: usize = 200 * 1024 * 1024;
-const MAX_REVEALED_BUNDLE_FILE_BYTES: usize = 200 * 1024 * 1024;
-
-#[cfg(unix)]
-fn readlinkat_os_string_main(
-    dirfd: std::os::fd::RawFd,
-    name: &std::ffi::CStr,
-    display_path: &Path,
-) -> Result<std::ffi::OsString> {
-    use std::os::unix::ffi::OsStringExt as _;
-
-    let mut cap: usize = 256;
-    loop {
-        let mut buf = vec![0u8; cap];
-        // SAFETY: `dirfd` is an open directory fd, `name` is NUL-terminated, and `buf` is writable.
-        let n = unsafe {
-            libc::readlinkat(
-                dirfd,
-                name.as_ptr(),
-                buf.as_mut_ptr().cast::<libc::c_char>(),
-                buf.len(),
-            )
-        };
-        if n < 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| {
-                format!("readlinkat ancestor symlink {}", display_path.display())
-            });
-        }
-        let n = n as usize;
-        if n < buf.len() {
-            buf.truncate(n);
-            return Ok(std::ffi::OsString::from_vec(buf));
-        }
-        if cap >= 65_536 {
-            bail!(
-                "ancestor symlink target at {} exceeds 64 KiB",
-                display_path.display()
-            );
-        }
-        cap *= 2;
-    }
-}
-
-/// Opens `path` strictly via a root-anchored descriptor walk (`/` -> `openat(O_DIRECTORY |
-/// O_NOFOLLOW | O_CLOEXEC)`), validating ownership and non-replaceable mode at every ancestor
-/// (and following intermediate symlinks only when both enclosing directory and symlink are trusted
-/// `euid`/`root`), refusing final symlinks and non-`euid` leaves, and tightening an existing
-/// owner-writable-only leaf (e.g. `0o755`) to `0o700` via `fchmod` on the pinned descriptor
-/// (`[R15-SC-M5]`).
-#[cfg(unix)]
-fn open_verified_private_output_dir_pinned(path: &Path) -> Result<std::fs::File> {
-    use std::ffi::CString;
-    use std::os::fd::FromRawFd as _;
-    use std::os::unix::ffi::OsStrExt as _;
-
-    const MAX_SYMLINKS: usize = 40;
-
-    enum WalkComp {
-        Parent,
-        Normal(std::ffi::OsString),
-    }
-
-    fn push_back(p: &Path, q: &mut VecDeque<WalkComp>) {
-        for c in p.components() {
-            match c {
-                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
-                Component::ParentDir => q.push_back(WalkComp::Parent),
-                Component::Normal(seg) => q.push_back(WalkComp::Normal(seg.to_os_string())),
-            }
-        }
-    }
-
-    fn push_front(p: &Path, q: &mut VecDeque<WalkComp>) {
-        let mut items = Vec::new();
-        for c in p.components() {
-            match c {
-                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
-                Component::ParentDir => items.push(WalkComp::Parent),
-                Component::Normal(seg) => items.push(WalkComp::Normal(seg.to_os_string())),
-            }
-        }
-        for item in items.into_iter().rev() {
-            q.push_front(item);
-        }
-    }
-
-    fn verify_ancestor(dir: &std::fs::File, p: &Path, euid: libc::uid_t) -> Result<()> {
-        let meta = dir
-            .metadata()
-            .with_context(|| format!("fstat ancestor directory {}", p.display()))?;
-        if !meta.file_type().is_dir() {
-            bail!("ancestor path {} is not a directory", p.display());
-        }
-        let uid = meta.uid();
-        let mode = meta.mode() & 0o7777;
-        let trusted_owner = uid == 0 || uid == euid;
-        let safe_mode = (mode & 0o022) == 0 || (mode & 0o1000) != 0;
-        if !trusted_owner || !safe_mode {
-            bail!(
-                "refusing untrusted/replaceable ancestor directory {} (uid={uid}, euid={euid}, mode={mode:04o})",
-                p.display()
-            );
-        }
-        Ok(())
-    }
-
-    fn open_root(euid: libc::uid_t) -> Result<std::fs::File> {
-        let fd = unsafe {
-            libc::open(
-                c"/".as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("open root directory '/' for private output directory verification");
-        }
-        let root_file = unsafe { std::fs::File::from_raw_fd(fd) };
-        verify_ancestor(&root_file, Path::new("/"), euid)?;
-        Ok(root_file)
-    }
-
-    let euid = unsafe { libc::geteuid() };
-    let abs_path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .with_context(|| {
-                format!(
-                    "determine current working directory for private output directory {}",
-                    path.display()
-                )
-            })?
-            .join(path)
-    };
-    let mut queue = VecDeque::new();
-    push_back(&abs_path, &mut queue);
-    if queue.is_empty() {
-        bail!("refusing to use filesystem root '/' as private output directory");
-    }
-
-    let mut cur_file = open_root(euid)?;
-    let mut cur_path = PathBuf::from("/");
-    let mut symlinks_followed: usize = 0;
-
-    while let Some(comp) = queue.pop_front() {
-        let is_final = queue.is_empty();
-        match comp {
-            WalkComp::Parent => {
-                let next_path = cur_path
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| PathBuf::from("/"));
-                let fd = unsafe {
-                    libc::openat(
-                        cur_file.as_raw_fd(),
-                        c"..".as_ptr(),
-                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-                    )
-                };
-                if fd < 0 {
-                    return Err(std::io::Error::last_os_error()).with_context(|| {
-                        format!(
-                            "open '..' from {} for private output directory",
-                            cur_path.display()
-                        )
-                    });
-                }
-                let next_file = unsafe { std::fs::File::from_raw_fd(fd) };
-                if !is_final {
-                    verify_ancestor(&next_file, &next_path, euid)?;
-                }
-                cur_file = next_file;
-                cur_path = next_path;
-            }
-            WalkComp::Normal(seg) => {
-                let c_name = CString::new(seg.as_bytes()).map_err(|_| {
-                    anyhow::anyhow!(
-                        "private output directory path contains NUL byte: {}",
-                        path.display()
-                    )
-                })?;
-                let next_path = cur_path.join(&seg);
-                let fd = unsafe {
-                    libc::openat(
-                        cur_file.as_raw_fd(),
-                        c_name.as_ptr(),
-                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    )
-                };
-                if fd >= 0 {
-                    let next_file = unsafe { std::fs::File::from_raw_fd(fd) };
-                    if !is_final {
-                        verify_ancestor(&next_file, &next_path, euid)?;
-                    }
-                    cur_file = next_file;
-                    cur_path = next_path;
-                    continue;
-                }
-                let open_err = std::io::Error::last_os_error();
-                let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                let is_symlink = matches!(
-                    open_err.raw_os_error(),
-                    Some(libc::ELOOP | libc::ENOTDIR)
-                ) && unsafe {
-                    libc::fstatat(
-                        cur_file.as_raw_fd(),
-                        c_name.as_ptr(),
-                        &mut st,
-                        libc::AT_SYMLINK_NOFOLLOW,
-                    )
-                } == 0
-                    && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK;
-
-                if is_symlink {
-                    if is_final {
-                        bail!(
-                            "refusing to use symlink as private output directory {}",
-                            next_path.display()
-                        );
-                    }
-                    if st.st_uid != 0 && st.st_uid != euid {
-                        bail!(
-                            "refusing untrusted intermediate symlink {} owned by uid {} (expected euid {euid} or root)",
-                            next_path.display(),
-                            st.st_uid
-                        );
-                    }
-                    symlinks_followed += 1;
-                    if symlinks_followed > MAX_SYMLINKS {
-                        bail!(
-                            "too many symlinks (> {MAX_SYMLINKS}) while resolving private output directory {}",
-                            path.display()
-                        );
-                    }
-                    let target =
-                        readlinkat_os_string_main(cur_file.as_raw_fd(), &c_name, &next_path)?;
-                    let target_bytes = target.as_bytes();
-                    if target_bytes.is_empty() {
-                        bail!(
-                            "intermediate symlink {} has empty target",
-                            next_path.display()
-                        );
-                    }
-                    push_front(Path::new(&target), &mut queue);
-                    if target_bytes[0] == b'/' {
-                        cur_file = open_root(euid)?;
-                        cur_path = PathBuf::from("/");
-                    }
-                    if queue.is_empty() {
-                        bail!(
-                            "refusing to use root '/' resolved via symlink as private output directory"
-                        );
-                    }
-                    continue;
-                }
-
-                return Err(open_err).with_context(|| {
-                    format!(
-                        "open private output directory component {} with O_DIRECTORY|O_NOFOLLOW",
-                        next_path.display()
-                    )
-                });
-            }
-        }
-    }
-
-    if cur_path == Path::new("/") {
-        bail!("refusing to use filesystem root '/' as private output directory");
-    }
-    let fmeta = cur_file.metadata().with_context(|| {
-        format!("fstat private output directory {}", cur_path.display())
-    })?;
-    if !fmeta.file_type().is_dir() || fmeta.uid() != euid {
-        bail!(
-            "private output directory {} failed post-open directory/owner verification (uid={}, expected euid={euid})",
-            cur_path.display(),
-            fmeta.uid()
-        );
-    }
-    let mode = fmeta.mode() & 0o7777;
-    if (mode & 0o022) != 0 {
-        bail!(
-            "refusing group/world-writable private output directory {} (mode={mode:04o})",
-            cur_path.display()
-        );
-    }
-    if mode != 0o700 && unsafe { libc::fchmod(cur_file.as_raw_fd(), 0o700) } != 0 {
-        return Err(std::io::Error::last_os_error()).with_context(|| {
-            format!("fchmod 0700 on output directory {}", cur_path.display())
-        });
-    }
-    Ok(cur_file)
-}
+const MAX_REVEALED_BUNDLE_FILE_BYTES: usize = noldor::summary::MAX_REVEALED_BUNDLE_SERIALIZED_BYTES;
 
 fn create_private_output_dir(path: &Path) -> Result<()> {
-    // Normalize via `Path::components()` so trailing `/` and `/.` are stripped without
-    // lossy UTF-8 conversion and final-component symlink checks inspect the target itself.
     let clean_path: PathBuf = path.components().collect();
-    if clean_path.as_os_str().is_empty() {
-        bail!("private output directory path must not be empty");
-    }
-    // [R9-NS-M5 / R15-SC-M5] Root-anchored trusted ancestor walk + durable private `0o700`
-    // creation + mount/owner/mode/ACL verification + containing-parent fsync barriers.
-    create_dir_all_private_durable(&clean_path).with_context(|| {
-        format!(
-            "create private durable output directory {}",
-            clean_path.display()
-        )
-    })?;
+    #[cfg(not(unix))]
+    noldor::summary::create_dir_all_private_durable(&clean_path)?;
     #[cfg(unix)]
     {
-        // Re-open strictly relative to verified pinned ancestors (never by raw pathname),
-        // enforce `uid == euid` and non-group/world-writable mode, and tighten existing e.g.
-        // `0o755` directories to `0o700` via `fchmod` on the pinned descriptor.
-        let _pinned = open_verified_private_output_dir_pinned(&clean_path)?;
+        use std::os::unix::fs::MetadataExt as _;
+        let cur_file = noldor::summary::open_private_dir_all_durable(&clean_path)?;
+        let euid = unsafe { libc::geteuid() };
+        let fmeta = cur_file
+            .metadata()
+            .with_context(|| format!("fstat private output directory {}", clean_path.display()))?;
+        let root = std::fs::metadata("/")?;
+        if (fmeta.dev(), fmeta.ino()) == (root.dev(), root.ino()) {
+            bail!("refusing to use filesystem root '/' as private output directory");
+        }
+        if !fmeta.file_type().is_dir() || fmeta.uid() != euid {
+            bail!(
+                "private output directory {} failed post-open directory/owner verification (uid={}, expected euid={euid})",
+                clean_path.display(),
+                fmeta.uid()
+            );
+        }
+        let mode = fmeta.mode() & 0o7777;
+        if (mode & 0o022) != 0 {
+            bail!(
+                "refusing group/world-writable private output directory {} (mode={mode:04o})",
+                clean_path.display()
+            );
+        }
+        if mode != 0o700 && unsafe { libc::fchmod(cur_file.as_raw_fd(), 0o700) } != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!("fchmod 0700 on output directory {}", clean_path.display())
+            });
+        }
     }
     Ok(())
 }
@@ -4288,24 +4039,14 @@ fn validate_optional_repo_commit_sha(repo_commit_sha: Option<&str>) -> Result<()
     Ok(())
 }
 
-fn decode_receipt_bodies_for_leaf(rcpt: &NoldorReceipt) -> (Vec<u8>, Vec<u8>) {
-    let req_bytes = if rcpt.request_body_zstd_b64.is_empty() {
-        Vec::new()
-    } else {
-        base64_decode(&rcpt.request_body_zstd_b64)
-            .ok()
-            .and_then(|z| zstd_decode_bounded(&z, MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES).ok())
-            .unwrap_or_default()
-    };
-    let resp_bytes = if rcpt.response_body_zstd_b64.is_empty() {
-        Vec::new()
-    } else {
-        base64_decode(&rcpt.response_body_zstd_b64)
-            .ok()
-            .and_then(|z| zstd_decode_bounded(&z, MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES).ok())
-            .unwrap_or_default()
-    };
-    (req_bytes, resp_bytes)
+fn decode_leaf_body(zstd_b64: &str) -> Vec<u8> {
+    if zstd_b64.is_empty() {
+        return Vec::new();
+    }
+    base64_decode(zstd_b64)
+        .ok()
+        .and_then(|z| zstd_decode_bounded(&z, MAX_RESPONSE_AUDIT_DECOMPRESSED_BYTES).ok())
+        .unwrap_or_default()
 }
 
 /// Maximum distinct typed turn credentials retained across a single `noldor run` / `noldor relay`
@@ -6208,6 +5949,13 @@ impl BoundedErrorLog {
         }
     }
 
+    fn merge(&mut self, other: Self) {
+        self.total = self.total.saturating_add(other.total);
+        let remaining = MAX_RECORDED_DAEMON_ERRORS.saturating_sub(self.samples.len());
+        self.samples
+            .extend(other.samples.into_iter().take(remaining));
+    }
+
     fn is_empty(&self) -> bool {
         self.total == 0 && self.samples.is_empty()
     }
@@ -6660,6 +6408,7 @@ impl SummaryFinalizeState {
 
 #[derive(Clone)]
 struct RelayServerContext {
+    out_dir_lock: Arc<OutDirExclusiveLock>,
     daemon: RelayDaemon,
     upstream_host: String,
     out_dir: PathBuf,
@@ -7630,10 +7379,10 @@ fn record_local_audit_turn(ctx: &RelayServerContext, rcpt: &NoldorReceipt) {
         eprintln!("[relay summary] {msg}");
         return;
     }
-    let (req_bytes, resp_bytes) = decode_receipt_bodies_for_leaf(rcpt);
-    let is_ws_warmup =
-        rcpt.request_line.starts_with("WS ") && is_codex_ws_warmup_request_bytes(&req_bytes);
-    let leaf = compute_turn_leaf_from_payload(rcpt, &resp_bytes);
+    let is_ws_warmup = rcpt.request_line.starts_with("WS ")
+        && is_codex_ws_warmup_request_bytes(&decode_leaf_body(&rcpt.request_body_zstd_b64));
+    let leaf =
+        compute_turn_leaf_from_payload(rcpt, &decode_leaf_body(&rcpt.response_body_zstd_b64));
     let entry = LocalAuditTurnEntry {
         leaf,
         request_body_encoding: rcpt.request_body_encoding.clone(),
@@ -7804,6 +7553,20 @@ fn audit_summary_receipt_before_write_with_run_history(
     hard_blocks
 }
 
+async fn run_summary_write<T: Send + 'static>(
+    lock: Arc<OutDirExclusiveLock>,
+    write: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let permit = SUMMARY_WRITE_SLOT.acquire().await?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _lock = lock;
+        write()
+    })
+    .await
+    .context("summary persistence worker failed")?
+}
+
 async fn finalize_and_persist_summary_for_conn(ctx: &RelayServerContext, conn_id: u64) {
     if !ctx.summary_only {
         return;
@@ -7919,31 +7682,38 @@ async fn finalize_and_persist_summary_for_conn(ctx: &RelayServerContext, conn_id
     let enc_path = ctx.out_dir.join(format!("conn-{conn_id:03}.audit.enc"));
     let key_path = ctx.out_dir.join(format!("conn-{conn_id:03}.audit.key"));
 
-    for (dest, label) in [
-        (&summary_path, "summary receipt"),
-        (&enc_path, "encrypted audit archive"),
-        (&key_path, "audit archive key"),
-    ] {
-        if let Err(e) = ensure_not_protected_input_path(&ctx.protected_input_paths, dest, label) {
-            let msg = format!("conn={conn_id} persist summary/audit bundle refused: {e:#}");
+    let protected = ctx.protected_input_paths.clone();
+    // Keep the archive and its byte reservation together even if the async
+    // waiter is cancelled. Tuple fields drop in order, buffers first.
+    let reserved_archive = (archive, _archive_reservation);
+    let result = run_summary_write(ctx.out_dir_lock.clone(), move || {
+        let reserved = reserved_archive;
+        for (dest, label) in [
+            (&summary_path, "summary receipt"),
+            (&enc_path, "encrypted audit archive"),
+            (&key_path, "audit archive key"),
+        ] {
+            ensure_not_protected_input_path(&protected, dest, label)?;
+        }
+        persist_summary_and_audit_bundle(
+            &reserved.0,
+            &summary_receipt,
+            &summary_path,
+            &enc_path,
+            &key_path,
+        )?;
+        Ok((summary_receipt, summary_path, enc_path, key_path))
+    })
+    .await;
+    let (summary_receipt, summary_path, enc_path, key_path) = match result {
+        Ok(written) => written,
+        Err(e) => {
+            let msg = format!("conn={conn_id} persist summary/audit bundle failed: {e:#}");
             record_summary_error(ctx, &msg);
             eprintln!("[relay summary] {msg}");
             return;
         }
-    }
-
-    if let Err(e) = persist_summary_and_audit_bundle(
-        &archive,
-        &summary_receipt,
-        &summary_path,
-        &enc_path,
-        &key_path,
-    ) {
-        let msg = format!("conn={conn_id} persist summary/audit bundle failed: {e:#}");
-        record_summary_error(ctx, &msg);
-        eprintln!("[relay summary] {msg}");
-        return;
-    }
+    };
 
     eprintln!(
         "[relay summary] conn={conn_id} tier={} turns={} merkle={}.. summary={} audit_enc={}",
@@ -8017,6 +7787,23 @@ fn taint_incomplete_summary_conns_on_shutdown(
     }
 }
 
+async fn finish_summaries(ctx: &RelayServerContext) {
+    let finish = async {
+        finalize_all_pending_summaries(ctx).await;
+        // A cancelled connection may have left a blocking write in progress.
+        drop(SUMMARY_WRITE_SLOT.acquire().await);
+    };
+    if timeout(Duration::from_secs(30), finish).await.is_err() {
+        let msg = if SUMMARY_WRITE_SLOT.available_permits() == 0 {
+            "summary finalization timed out after 30s with a blocking write still outstanding. Publication is unconfirmed"
+        } else {
+            "summary finalization timed out after 30s"
+        };
+        record_summary_error(ctx, msg);
+        eprintln!("[relay summary] {msg}");
+    }
+}
+
 async fn finalize_all_pending_summaries(ctx: &RelayServerContext) {
     if !ctx.summary_only {
         return;
@@ -8082,6 +7869,14 @@ fn merge_audit_reports(
     by_conn.into_values().collect()
 }
 
+/// Reports are sorted and unique by construction in merge_audit_reports.
+fn audit_for_conn(audits: &[ConnectionAuditReport], id: u64) -> Option<&ConnectionAuditReport> {
+    audits
+        .binary_search_by_key(&id, |a| a.conn_id)
+        .ok()
+        .map(|i| &audits[i])
+}
+
 /// Fail-closed check ensuring every close-time audit passed AND every non-strict
 /// (`!strict_body_zk`) receipt `conn_id` in `required_conn_ids` has a matching passing audit.
 fn verify_required_audit_coverage_for_conn_ids(
@@ -8100,14 +7895,10 @@ fn verify_required_audit_coverage_for_conn_ids(
     }
 
     for &conn_id in required_conn_ids {
-        match audits.iter().find(|a| a.conn_id == conn_id) {
-            Some(a) if a.anti_body_tamper_ok => {}
-            Some(_) => {}
-            None => {
-                errors.push(format!(
-                    "missing close-time anti-body-tamper audit report for non-strict receipt conn_id={conn_id}"
-                ));
-            }
+        if audit_for_conn(audits, conn_id).is_none() {
+            errors.push(format!(
+                "missing close-time anti-body-tamper audit report for non-strict receipt conn_id={conn_id}"
+            ));
         }
     }
 
@@ -8822,6 +8613,12 @@ async fn handle_local_ws_socket(
                             }
 
                             let n = res.payload().turn_index;
+                            if let Some(error) = &res.local_delivery_error {
+                                warn!(
+                                    "[relay] turn={n} local response write or flush failed ({:?})",
+                                    error.kind()
+                                );
+                            }
                             let (receipt_path, meta_path) =
                                 build_turn_output_paths(&ctx.out_dir, &ctx.prefix, n);
 
@@ -8843,50 +8640,13 @@ async fn handle_local_ws_socket(
                                 }
                             };
 
-                            let mut meta = TurnMeta {
-                                protocol: res.payload().protocol.clone(),
-                                turn_index: res.payload().turn_index,
-                                conn_id: res.payload().conn_id,
-                                host: res.payload().host.clone(),
-                                cipher_suite: res.payload().cipher_suite.clone(),
-                                key_exchange_group: res.payload().key_exchange_group.clone(),
-                                base_ot: res.payload().base_ot.clone(),
-                                signature_scheme: res.payload().signature_scheme.clone(),
-                                request_line: res.payload().request_line.clone(),
-                                response_status: res.payload().response_status_code.to_string(),
-                                request_header_bytes: res.request_header_bytes,
-                                request_body_bytes: res.request_body_bytes,
-                                response_wire_bytes: res.response_wire_bytes,
-                                response_body_bytes: res.response_body_bytes,
-                                record0_blocks: res.record0_blocks,
-                                record0_secret_blocks: res.record0_secret_blocks,
-                                strict_body_zk: res.strict_body_zk,
-                                keep_alive_pooled: res.keep_alive_pooled,
-                                anti_body_tamper_ok: res.anti_body_tamper_ok,
-                                wire: res.wire.clone(),
-                                timings: res.timings.clone(),
-                                receipt_file_bytes: receipt_json.len(),
-                                process_peak_rss_mb: peak_rss_mb(),
-                                secret_scan: Default::default(),
-                                pii_audit: Some(turn_pii_audit.clone()),
-                                task_id: res.payload().task_id.clone(),
-                                account_nullifier_sha384: res
-                                    .payload()
-                                    .account_nullifier_sha384
-                                    .clone(),
-                                nullifier_source: res.payload().nullifier_source.clone(),
-                                commit_before_decrypt: res.payload().commit_before_decrypt,
-                                request_reasoning_effort: res
-                                    .payload()
-                                    .request_reasoning_effort
-                                    .clone(),
-                                response_reasoning_effort: res
-                                    .payload()
-                                    .response_reasoning_effort
-                                    .clone(),
-                                noldor_version: res.payload().noldor_version.clone(),
-                                receipt: receipt_filename_for_meta(&receipt_path),
-                            };
+                            let mut meta = turn_meta(
+                                &res,
+                                &res.payload().request_line,
+                                &turn_pii_audit,
+                                &receipt_path,
+                                receipt_json.len(),
+                            );
 
                             // Run BOTH response PII and typed turn+run-history secret-leak audits
                             // BEFORE inserting this turn into `--summary-only` local archive state
@@ -9006,64 +8766,13 @@ async fn handle_local_ws_socket(
                                 drain_pending_summary_finalizations(&ctx).await;
                             }
 
-                            if !ctx.summary_only {
-                                let mut wrote_receipt = false;
-                                if let Err(e) = ensure_not_protected_input_path(
-                                    &ctx.protected_input_paths,
-                                    &receipt_path,
-                                    "WS receipt",
-                                )
-                                .and_then(|()| {
-                                    write_private_output_file(&receipt_path, &receipt_json)
-                                }) {
-                                    let msg = format!(
-                                        "WS conn={ws_conn_id} turn #{n}: write receipt {} failed: {e:#}",
-                                        receipt_path.display()
-                                    );
-                                    record_receipt_write_error(&ctx, &msg);
-                                    eprintln!(
-                                        "[relay ws conn={ws_conn_id} #{n}] write receipt failed: {e:#}"
-                                    );
-                                } else {
-                                    wrote_receipt = true;
-                                }
-                                match serde_json::to_vec_pretty(&meta) {
-                                    Ok(meta_json) => {
-                                        if let Err(e) = ensure_not_protected_input_path(
-                                            &ctx.protected_input_paths,
-                                            &meta_path,
-                                            "WS metadata",
-                                        )
-                                        .and_then(|()| {
-                                            write_private_output_file(&meta_path, &meta_json)
-                                        }) {
-                                            let msg = format!(
-                                                "WS conn={ws_conn_id} turn #{n}: write meta {} failed: {e:#}",
-                                                meta_path.display()
-                                            );
-                                            record_receipt_write_error(&ctx, &msg);
-                                            eprintln!(
-                                                "[relay ws conn={ws_conn_id} #{n}] write meta failed: {e:#}"
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let msg = format!(
-                                            "WS conn={ws_conn_id} turn #{n}: serialize meta JSON failed: {e:#}"
-                                        );
-                                        record_receipt_write_error(&ctx, &msg);
-                                        eprintln!(
-                                            "[relay ws conn={ws_conn_id} #{n}] serialize meta failed: {e:#}"
-                                        );
-                                    }
-                                }
-                                if wrote_receipt
-                                    && let Some(rec_list) = &ctx.recorded_receipts
-                                    && let Ok(mut g) = rec_list.lock()
-                                {
-                                    g.push((n, receipt_path.clone()));
-                                }
-                            }
+                            let outputs = persist_turn_outputs(
+                                &ctx,
+                                receipt_path,
+                                meta_path,
+                                &receipt_json,
+                                &mut meta,
+                            );
 
                             let model_str = res
                                 .payload()
@@ -9085,8 +8794,10 @@ async fn handle_local_ws_socket(
                                 };
                             let receipt_log_suffix = if ctx.summary_only {
                                 "summary_only=true".to_string()
+                            } else if let Some(path) = &outputs.receipt {
+                                format!("receipt={}", path.display())
                             } else {
-                                format!("receipt={}", receipt_path.display())
+                                "receipt_write_failed=true".to_string()
                             };
                             eprintln!(
                                 "[relay] [WS] turn={n} conn={} model={model_str}{turn_task_info} req={}B resp={}B wire_up={}B wire_down={}B ttfb={:.3}s total={:.3}s {receipt_log_suffix}",
@@ -9099,57 +8810,12 @@ async fn handle_local_ws_socket(
                                 meta.timings.total_s,
                             );
 
-                            let log_line = RelayTurnLogLine {
-                                event: "turn_complete",
-                                turn: n,
-                                conn_id: meta.conn_id,
-                                host: meta.host.clone(),
-                                cipher_suite: meta.cipher_suite.clone(),
-                                key_exchange_group: meta.key_exchange_group.clone(),
-                                reused_tls_connection: meta.wire.reused_tls_connection,
-                                reused_ferret_pool: meta.wire.reused_ferret_pool,
-                                request_line: meta.request_line.clone(),
-                                response_status_code: res.payload().response_status_code,
-                                request_body_bytes: meta.request_body_bytes,
-                                response_body_bytes: meta.response_body_bytes,
-                                wire_up_bytes: meta.wire.total_up_bytes,
-                                wire_down_bytes: meta.wire.total_down_bytes,
-                                ferret_cold_up_bytes: meta.wire.ferret_cold_up_bytes,
-                                ferret_cold_down_bytes: meta.wire.ferret_cold_down_bytes,
-                                handshake_up_bytes: meta.wire.handshake_up_bytes,
-                                handshake_down_bytes: meta.wire.handshake_down_bytes,
-                                qs1_up_bytes: meta.wire.qs1_up_bytes,
-                                qs1_down_bytes: meta.wire.qs1_down_bytes,
-                                qs2_up_bytes: meta.wire.qs2_up_bytes,
-                                qs2_down_bytes: meta.wire.qs2_down_bytes,
-                                ole_ghash_up_bytes: meta.wire.ole_ghash_up_bytes,
-                                ole_ghash_down_bytes: meta.wire.ole_ghash_down_bytes,
-                                body_up_bytes: meta.wire.body_up_bytes,
-                                body_down_bytes: meta.wire.body_down_bytes,
-                                response_up_bytes: meta.wire.response_up_bytes,
-                                response_down_bytes: meta.wire.response_down_bytes,
-                                ttfb_s: meta.timings.upstream_ttfb_s,
-                                total_s: meta.timings.total_s,
-                                keep_alive_pooled: meta.keep_alive_pooled,
-                                anti_body_tamper_ok: meta.anti_body_tamper_ok,
-                                secret_leaks: meta.secret_scan.hits,
-                                pii_scrubbed_fields: turn_pii_audit.scrubbed_fields.len(),
-                                task_id: meta.task_id.clone(),
-                                account_nullifier_sha384: meta.account_nullifier_sha384.clone(),
-                                nullifier_source: meta.nullifier_source.clone(),
-                                commit_before_decrypt: meta.commit_before_decrypt,
-                                request_reasoning_effort: meta.request_reasoning_effort.clone(),
-                                response_reasoning_effort: meta.response_reasoning_effort.clone(),
-                                peak_rss_mb: meta.process_peak_rss_mb,
-                                receipt: (!ctx.summary_only)
-                                    .then(|| receipt_path.display().to_string()),
-                                meta: (!ctx.summary_only).then(|| meta_path.display().to_string()),
-                            };
+                            let log_line = RelayTurnLogLine::new(n, &meta, &res, outputs);
                             if let Ok(s) = serde_json::to_string(&log_line) {
                                 eprintln!("{s}");
                             }
 
-                            if !res.response_keep_alive {
+                            if res.local_delivery_error.is_some() || !res.response_keep_alive {
                                 let _ = local_sock.shutdown().await;
                                 break;
                             }
@@ -10145,6 +9811,12 @@ async fn handle_local_relay_socket(
 
                 // Use the Verifier/Daemon-locked monotonic `turn_index` for race-free filenames!
                 let n = res.payload().turn_index;
+                if let Some(error) = &res.local_delivery_error {
+                    warn!(
+                        "[relay] turn={n} local response write or flush failed ({:?})",
+                        error.kind()
+                    );
+                }
                 let (receipt_path, meta_path) =
                     build_turn_output_paths(&ctx.out_dir, &ctx.prefix, n);
 
@@ -10184,41 +9856,13 @@ async fn handle_local_relay_socket(
                     }
                 }
 
-                let mut meta = TurnMeta {
-                    protocol: res.payload().protocol.clone(),
-                    turn_index: res.payload().turn_index,
-                    conn_id: res.payload().conn_id,
-                    host: res.payload().host.clone(),
-                    cipher_suite: res.payload().cipher_suite.clone(),
-                    key_exchange_group: res.payload().key_exchange_group.clone(),
-                    base_ot: res.payload().base_ot.clone(),
-                    signature_scheme: res.payload().signature_scheme.clone(),
-                    request_line: split.request_line.clone(),
-                    response_status: res.payload().response_status_code.to_string(),
-                    request_header_bytes: res.request_header_bytes,
-                    request_body_bytes: res.request_body_bytes,
-                    response_wire_bytes: res.response_wire_bytes,
-                    response_body_bytes: res.response_body_bytes,
-                    record0_blocks: res.record0_blocks,
-                    record0_secret_blocks: res.record0_secret_blocks,
-                    strict_body_zk: res.strict_body_zk,
-                    keep_alive_pooled: res.keep_alive_pooled,
-                    anti_body_tamper_ok: res.anti_body_tamper_ok,
-                    wire: res.wire.clone(),
-                    timings: res.timings.clone(),
-                    receipt_file_bytes: receipt_json.len(),
-                    process_peak_rss_mb: peak_rss_mb(),
-                    secret_scan: Default::default(),
-                    pii_audit: Some(pii_audit.clone()),
-                    task_id: res.payload().task_id.clone(),
-                    account_nullifier_sha384: res.payload().account_nullifier_sha384.clone(),
-                    nullifier_source: res.payload().nullifier_source.clone(),
-                    commit_before_decrypt: res.payload().commit_before_decrypt,
-                    request_reasoning_effort: res.payload().request_reasoning_effort.clone(),
-                    response_reasoning_effort: res.payload().response_reasoning_effort.clone(),
-                    noldor_version: res.payload().noldor_version.clone(),
-                    receipt: receipt_filename_for_meta(&receipt_path),
-                };
+                let mut meta = turn_meta(
+                    &res,
+                    &split.request_line,
+                    &pii_audit,
+                    &receipt_path,
+                    receipt_json.len(),
+                );
 
                 let cred_snapshot = snapshot_run_credentials(&ctx);
                 let mut turn_typed_secrets = split.credential_typed_secret_slices();
@@ -10356,106 +10000,12 @@ async fn handle_local_relay_socket(
                 }
                 let should_drain_summaries = active_turn_guard.release();
 
-                if ctx.summary_only {
-                    if should_drain_summaries {
-                        drain_pending_summary_finalizations(&ctx).await;
-                    }
-                } else {
-                    let mut wrote_receipt = false;
-                    if let Err(e) = ensure_not_protected_input_path(
-                        &ctx.protected_input_paths,
-                        &receipt_path,
-                        "HTTP receipt",
-                    )
-                    .and_then(|()| write_private_output_file(&receipt_path, &receipt_json))
-                    {
-                        let msg = format!(
-                            "HTTP turn #{n}: write receipt {} failed: {e:#}",
-                            receipt_path.display()
-                        );
-                        record_receipt_write_error(&ctx, &msg);
-                        eprintln!("[relay #{n}] write receipt failed: {e:#}");
-                    } else {
-                        wrote_receipt = true;
-                    }
-                    match serde_json::to_vec_pretty(&meta) {
-                        Ok(meta_json) => {
-                            if let Err(e) = ensure_not_protected_input_path(
-                                &ctx.protected_input_paths,
-                                &meta_path,
-                                "HTTP metadata",
-                            )
-                            .and_then(|()| write_private_output_file(&meta_path, &meta_json))
-                            {
-                                let msg = format!(
-                                    "HTTP turn #{n}: write meta {} failed: {e:#}",
-                                    meta_path.display()
-                                );
-                                record_receipt_write_error(&ctx, &msg);
-                                eprintln!("[relay #{n}] write meta failed: {e:#}");
-                            }
-                        }
-                        Err(e) => {
-                            let msg = format!(
-                                "HTTP turn #{n}: serialize meta JSON failed: {e:#}"
-                            );
-                            record_receipt_write_error(&ctx, &msg);
-                            eprintln!("[relay #{n}] serialize meta failed: {e:#}");
-                        }
-                    }
-                    if wrote_receipt
-                        && let Some(rec_list) = &ctx.recorded_receipts
-                        && let Ok(mut g) = rec_list.lock()
-                    {
-                        g.push((n, receipt_path.clone()));
-                    }
+                if ctx.summary_only && should_drain_summaries {
+                    drain_pending_summary_finalizations(&ctx).await;
                 }
-
-                let log_line = RelayTurnLogLine {
-                    event: "turn_complete",
-                    turn: n,
-                    conn_id: meta.conn_id,
-                    host: meta.host.clone(),
-                    cipher_suite: meta.cipher_suite.clone(),
-                    key_exchange_group: meta.key_exchange_group.clone(),
-                    reused_tls_connection: meta.wire.reused_tls_connection,
-                    reused_ferret_pool: meta.wire.reused_ferret_pool,
-                    request_line: meta.request_line.clone(),
-                    response_status_code: res.payload().response_status_code,
-                    request_body_bytes: meta.request_body_bytes,
-                    response_body_bytes: meta.response_body_bytes,
-                    wire_up_bytes: meta.wire.total_up_bytes,
-                    wire_down_bytes: meta.wire.total_down_bytes,
-                    ferret_cold_up_bytes: meta.wire.ferret_cold_up_bytes,
-                    ferret_cold_down_bytes: meta.wire.ferret_cold_down_bytes,
-                    handshake_up_bytes: meta.wire.handshake_up_bytes,
-                    handshake_down_bytes: meta.wire.handshake_down_bytes,
-                    qs1_up_bytes: meta.wire.qs1_up_bytes,
-                    qs1_down_bytes: meta.wire.qs1_down_bytes,
-                    qs2_up_bytes: meta.wire.qs2_up_bytes,
-                    qs2_down_bytes: meta.wire.qs2_down_bytes,
-                    ole_ghash_up_bytes: meta.wire.ole_ghash_up_bytes,
-                    ole_ghash_down_bytes: meta.wire.ole_ghash_down_bytes,
-                    body_up_bytes: meta.wire.body_up_bytes,
-                    body_down_bytes: meta.wire.body_down_bytes,
-                    response_up_bytes: meta.wire.response_up_bytes,
-                    response_down_bytes: meta.wire.response_down_bytes,
-                    ttfb_s: meta.timings.upstream_ttfb_s,
-                    total_s: meta.timings.total_s,
-                    keep_alive_pooled: meta.keep_alive_pooled,
-                    anti_body_tamper_ok: meta.anti_body_tamper_ok,
-                    secret_leaks: meta.secret_scan.hits,
-                    pii_scrubbed_fields: pii_audit.scrubbed_fields.len(),
-                    task_id: meta.task_id.clone(),
-                    account_nullifier_sha384: meta.account_nullifier_sha384.clone(),
-                    nullifier_source: meta.nullifier_source.clone(),
-                    commit_before_decrypt: meta.commit_before_decrypt,
-                    request_reasoning_effort: meta.request_reasoning_effort.clone(),
-                    response_reasoning_effort: meta.response_reasoning_effort.clone(),
-                    peak_rss_mb: meta.process_peak_rss_mb,
-                    receipt: (!ctx.summary_only).then(|| receipt_path.display().to_string()),
-                    meta: (!ctx.summary_only).then(|| meta_path.display().to_string()),
-                };
+                let outputs =
+                    persist_turn_outputs(&ctx, receipt_path, meta_path, &receipt_json, &mut meta);
+                let log_line = RelayTurnLogLine::new(n, &meta, &res, outputs);
                 if let Ok(s) = serde_json::to_string(&log_line) {
                     eprintln!("{s}");
                 }
@@ -10464,7 +10014,10 @@ async fn handle_local_relay_socket(
                     drain_and_persist_daemon_audits(&ctx).await;
                 }
 
-                if local_wants_close || !res.response_keep_alive {
+                if local_wants_close
+                    || res.local_delivery_error.is_some()
+                    || !res.response_keep_alive
+                {
                     let _ = local_sock.shutdown().await;
                     break;
                 }
@@ -10559,8 +10112,123 @@ async fn handle_local_relay_socket(
 // Subcommand: relay
 // ============================================================================
 
+fn turn_meta(
+    res: &TurnExecutionResult,
+    request_line: &str,
+    pii_audit: &PiiAuditReport,
+    receipt_path: &Path,
+    receipt_bytes: usize,
+) -> TurnMeta {
+    TurnMeta {
+        protocol: res.payload().protocol.clone(),
+        turn_index: res.payload().turn_index,
+        conn_id: res.payload().conn_id,
+        host: res.payload().host.clone(),
+        cipher_suite: res.payload().cipher_suite.clone(),
+        key_exchange_group: res.payload().key_exchange_group.clone(),
+        base_ot: res.payload().base_ot.clone(),
+        signature_scheme: res.payload().signature_scheme.clone(),
+        request_line: request_line.to_owned(),
+        response_status: res.payload().response_status_code.to_string(),
+        request_header_bytes: res.request_header_bytes,
+        request_body_bytes: res.request_body_bytes,
+        response_wire_bytes: res.response_wire_bytes,
+        response_body_bytes: res.response_body_bytes,
+        record0_blocks: res.record0_blocks,
+        record0_secret_blocks: res.record0_secret_blocks,
+        strict_body_zk: res.strict_body_zk,
+        keep_alive_pooled: res.keep_alive_pooled,
+        anti_body_tamper_ok: res.anti_body_tamper_ok,
+        wire: res.wire.clone(),
+        timings: res.timings.clone(),
+        receipt_file_bytes: receipt_bytes,
+        process_peak_rss_mb: peak_rss_mb(),
+        secret_scan: Default::default(),
+        pii_audit: Some(pii_audit.clone()),
+        task_id: res.payload().task_id.clone(),
+        account_nullifier_sha384: res.payload().account_nullifier_sha384.clone(),
+        nullifier_source: res.payload().nullifier_source.clone(),
+        commit_before_decrypt: res.payload().commit_before_decrypt,
+        request_reasoning_effort: res.payload().request_reasoning_effort.clone(),
+        response_reasoning_effort: res.payload().response_reasoning_effort.clone(),
+        noldor_version: res.payload().noldor_version.clone(),
+        receipt: receipt_filename_for_meta(receipt_path),
+    }
+}
+
+#[derive(Default)]
+struct TurnOutputs {
+    receipt: Option<PathBuf>,
+    meta: Option<PathBuf>,
+}
+
+fn persist_turn_outputs(
+    ctx: &RelayServerContext,
+    receipt_path: PathBuf,
+    meta_path: PathBuf,
+    receipt_json: &[u8],
+    meta: &mut TurnMeta,
+) -> TurnOutputs {
+    if ctx.summary_only {
+        return TurnOutputs::default();
+    }
+    let turn = meta.turn_index;
+    let conn_id = meta.conn_id;
+    let outputs = write_turn_files(
+        &ctx.protected_input_paths,
+        receipt_path,
+        meta_path,
+        receipt_json,
+        |written| {
+            if !written {
+                meta.receipt.clear();
+                meta.receipt_file_bytes = 0;
+            }
+            serde_json::to_vec_pretty(meta).context("serialize turn metadata")
+        },
+        |error| {
+            let msg = format!("conn={conn_id} turn #{turn}: {error:#}");
+            record_receipt_write_error(ctx, &msg);
+            eprintln!("[relay] {msg}");
+        },
+    );
+    if let Some(path) = &outputs.receipt
+        && let Some(list) = &ctx.recorded_receipts
+        && let Ok(mut recorded) = list.lock()
+    {
+        recorded.push((turn, path.clone()));
+    }
+    outputs
+}
+
+fn write_turn_files(
+    protected: &[PathBuf],
+    receipt_path: PathBuf,
+    meta_path: PathBuf,
+    receipt_json: &[u8],
+    metadata: impl FnOnce(bool) -> Result<Vec<u8>>,
+    mut report: impl FnMut(anyhow::Error),
+) -> TurnOutputs {
+    let write = |path: PathBuf, label: &str, bytes: &[u8]| {
+        ensure_not_protected_input_path(protected, &path, label)?;
+        write_private_output_file(&path, bytes)
+            .with_context(|| format!("write {label} {}", path.display()))?;
+        Ok(path)
+    };
+    let receipt = write(receipt_path, "receipt", receipt_json)
+        .map_err(&mut report)
+        .ok();
+    let meta = metadata(receipt.is_some())
+        .and_then(|bytes| write(meta_path, "metadata", &bytes))
+        .map_err(report)
+        .ok();
+    TurnOutputs { receipt, meta }
+}
+
 #[derive(Serialize)]
 struct RelayTurnLogLine {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_delivery_error: Option<String>,
     event: &'static str,
     turn: u64,
     conn_id: u64,
@@ -10611,6 +10279,63 @@ struct RelayTurnLogLine {
     receipt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     meta: Option<String>,
+}
+
+impl RelayTurnLogLine {
+    fn new(n: u64, meta: &TurnMeta, res: &TurnExecutionResult, outputs: TurnOutputs) -> Self {
+        Self {
+            event: "turn_complete",
+            turn: n,
+            conn_id: meta.conn_id,
+            host: meta.host.clone(),
+            cipher_suite: meta.cipher_suite.clone(),
+            key_exchange_group: meta.key_exchange_group.clone(),
+            reused_tls_connection: meta.wire.reused_tls_connection,
+            reused_ferret_pool: meta.wire.reused_ferret_pool,
+            request_line: meta.request_line.clone(),
+            response_status_code: res.payload().response_status_code,
+            request_body_bytes: meta.request_body_bytes,
+            response_body_bytes: meta.response_body_bytes,
+            wire_up_bytes: meta.wire.total_up_bytes,
+            wire_down_bytes: meta.wire.total_down_bytes,
+            ferret_cold_up_bytes: meta.wire.ferret_cold_up_bytes,
+            ferret_cold_down_bytes: meta.wire.ferret_cold_down_bytes,
+            handshake_up_bytes: meta.wire.handshake_up_bytes,
+            handshake_down_bytes: meta.wire.handshake_down_bytes,
+            qs1_up_bytes: meta.wire.qs1_up_bytes,
+            qs1_down_bytes: meta.wire.qs1_down_bytes,
+            qs2_up_bytes: meta.wire.qs2_up_bytes,
+            qs2_down_bytes: meta.wire.qs2_down_bytes,
+            ole_ghash_up_bytes: meta.wire.ole_ghash_up_bytes,
+            ole_ghash_down_bytes: meta.wire.ole_ghash_down_bytes,
+            body_up_bytes: meta.wire.body_up_bytes,
+            body_down_bytes: meta.wire.body_down_bytes,
+            response_up_bytes: meta.wire.response_up_bytes,
+            response_down_bytes: meta.wire.response_down_bytes,
+            ttfb_s: meta.timings.upstream_ttfb_s,
+            total_s: meta.timings.total_s,
+            keep_alive_pooled: meta.keep_alive_pooled,
+            anti_body_tamper_ok: meta.anti_body_tamper_ok,
+            secret_leaks: meta.secret_scan.hits,
+            pii_scrubbed_fields: meta
+                .pii_audit
+                .as_ref()
+                .map_or(0, |audit| audit.scrubbed_fields.len()),
+            task_id: meta.task_id.clone(),
+            account_nullifier_sha384: meta.account_nullifier_sha384.clone(),
+            nullifier_source: meta.nullifier_source.clone(),
+            commit_before_decrypt: meta.commit_before_decrypt,
+            request_reasoning_effort: meta.request_reasoning_effort.clone(),
+            response_reasoning_effort: meta.response_reasoning_effort.clone(),
+            peak_rss_mb: meta.process_peak_rss_mb,
+            receipt: outputs.receipt.map(|p| p.display().to_string()),
+            meta: outputs.meta.map(|p| p.display().to_string()),
+            local_delivery_error: res
+                .local_delivery_error
+                .as_ref()
+                .map(|e| format!("{:?}", e.kind())),
+        }
+    }
 }
 
 async fn reap_finished_conn_handles(
@@ -10802,6 +10527,7 @@ async fn cmd_relay(
         Arc::new(verifier_pubkey_path.into_iter().collect());
 
     let ctx = RelayServerContext {
+        out_dir_lock: out_dir_lock.clone(),
         daemon: daemon.clone(),
         upstream_host,
         out_dir: out_dir.clone(),
@@ -10880,14 +10606,7 @@ async fn cmd_relay(
                 taint_incomplete_summary_conns_on_shutdown(&ctx, had_aborted_or_panicked_conn_task);
 
                 // Finalize any open pooled HTTP summary receipt(s) BEFORE closing the daemon link (bounded 30s).
-                if timeout(Duration::from_secs(30), finalize_all_pending_summaries(&ctx))
-                    .await
-                    .is_err()
-                {
-                    let msg = "finalize pending summary receipt(s) timed out after 30s".to_string();
-                    record_summary_error(&ctx, &msg);
-                    eprintln!("[relay] {msg}");
-                }
+                finish_summaries(&ctx).await;
 
                 let shutdown_audit_res =
                     timeout(Duration::from_secs(30), daemon.shutdown_and_audit(None)).await;
@@ -11693,6 +11412,33 @@ fn prepare_codex_workspace_and_route(
     Ok((host, base_url, refuse, ws))
 }
 
+/// Tracks first-inference treatment independently for each candidate chain.
+#[derive(Default)]
+struct ChainPolicyProgress {
+    checked: usize,
+    first_was_warmup: bool,
+}
+
+impl ChainPolicyProgress {
+    fn check(
+        &mut self,
+        chain: &StreamingReceiptChainVerifier,
+        receipt: &SignedReceipt,
+        auth: &AuthenticatedReceipt,
+        policy: &ModelPolicy,
+    ) -> Result<()> {
+        let after_warmup = self.checked == 1 && self.first_was_warmup;
+        let first_inference = self.checked == 0 || after_warmup;
+        if self.checked == 0 {
+            self.first_was_warmup = auth.payload().request_line.starts_with("WS ")
+                && is_codex_ws_warmup_request_bytes(auth.request_body());
+        }
+        self.checked += 1;
+
+        chain.verify_next_policy_authenticated(receipt, auth, policy, first_inference, after_warmup)
+    }
+}
+
 struct IncrementalRunReceiptVerification {
     receipt_files: Vec<String>,
     total_receipts_count: usize,
@@ -11728,12 +11474,10 @@ fn verify_run_receipts_incremental(
     let mut fallback_chain = Some(StreamingReceiptChainVerifier::new(Some(verifier_vk)));
     let mut fallback_chain_count = 0usize;
     let mut fallback_chain_err: Option<anyhow::Error> = None;
-    let mut primary_policy_pos = 0usize;
-    let mut prev_primary_was_codex_ws_warmup = false;
-    let mut primary_policy_errs: Vec<String> = Vec::new();
-    let mut fallback_policy_pos = 0usize;
-    let mut prev_fallback_was_codex_ws_warmup = false;
-    let mut fallback_policy_errs: Vec<String> = Vec::new();
+    let mut primary_policy = ChainPolicyProgress::default();
+    let mut primary_policy_errs = BoundedErrorLog::default();
+    let mut fallback_policy = ChainPolicyProgress::default();
+    let mut fallback_policy_errs = BoundedErrorLog::default();
 
     for (_, path) in receipt_entries {
         let rcpt = load_signed_receipt(path)?;
@@ -11760,74 +11504,23 @@ fn verify_run_receipts_incremental(
             seen_any_primary = true;
             fallback_chain = None;
             fallback_chain_err = None;
-            fallback_policy_errs.clear();
         }
 
-        if !effective_summary_only
-            && let Some(mp) = model_policy
-        {
-            if is_primary {
-                let pos = primary_policy_pos;
-                let is_first_inference = pos == 0 || (pos == 1 && prev_primary_was_codex_ws_warmup);
-                let allow_attested_warmup_prev_id = pos == 1 && prev_primary_was_codex_ws_warmup;
-                let policy_view = VerifiedReceiptData {
-                    request_body: auth.request_body().to_vec(),
-                    response_body: auth.response_body().to_vec(),
-                    verifier_fingerprint_sha384: auth
-                        .verifier_pubkey_fingerprint_sha384()
-                        .to_string(),
-                };
-                if let Err(e) = primary_chain.verify_next_policy(
-                    &rcpt,
-                    &policy_view,
-                    mp,
-                    is_first_inference,
-                    allow_attested_warmup_prev_id,
-                ) {
-                    primary_policy_errs.push(format!(
-                        "offline policy check failed for {}: {e:#}",
-                        path.display()
-                    ));
-                }
-                drop(policy_view);
-                if pos == 0 {
-                    prev_primary_was_codex_ws_warmup = auth.payload().request_line.starts_with("WS ")
-                        && is_codex_ws_warmup_request_bytes(auth.request_body());
-                }
-                primary_policy_pos += 1;
-            } else if !seen_any_primary && let Some(chain) = fallback_chain.as_ref() {
-                let pos = fallback_policy_pos;
-                let is_first_inference =
-                    pos == 0 || (pos == 1 && prev_fallback_was_codex_ws_warmup);
-                let allow_attested_warmup_prev_id = pos == 1 && prev_fallback_was_codex_ws_warmup;
-                let policy_view = VerifiedReceiptData {
-                    request_body: auth.request_body().to_vec(),
-                    response_body: auth.response_body().to_vec(),
-                    verifier_fingerprint_sha384: auth
-                        .verifier_pubkey_fingerprint_sha384()
-                        .to_string(),
-                };
-                if let Err(e) = chain.verify_next_policy(
-                    &rcpt,
-                    &policy_view,
-                    mp,
-                    is_first_inference,
-                    allow_attested_warmup_prev_id,
-                ) {
-                    fallback_policy_errs.push(format!(
-                        "offline policy check failed for {}: {e:#}",
-                        path.display()
-                    ));
-                }
-                drop(policy_view);
-                if pos == 0 {
-                    prev_fallback_was_codex_ws_warmup = auth
-                        .payload()
-                        .request_line
-                        .starts_with("WS ")
-                        && is_codex_ws_warmup_request_bytes(auth.request_body());
-                }
-                fallback_policy_pos += 1;
+        if !effective_summary_only && let Some(policy) = model_policy {
+            let candidate = if is_primary {
+                Some((&primary_chain, &mut primary_policy, &mut primary_policy_errs))
+            } else {
+                fallback_chain.as_ref().map(|chain| {
+                    (chain, &mut fallback_policy, &mut fallback_policy_errs)
+                })
+            };
+            if let Some((chain, progress, errors)) = candidate
+                && let Err(e) = progress.check(chain, &rcpt, &auth, policy)
+            {
+                errors.record(format!(
+                    "offline policy check failed for {}: {e:#}",
+                    path.display()
+                ));
             }
         }
 
@@ -11856,15 +11549,11 @@ fn verify_run_receipts_incremental(
     }
 
     let policy_checked_any = if seen_any_primary {
-        for msg in primary_policy_errs {
-            policy_errs.record(msg);
-        }
-        primary_policy_pos > 0
+        policy_errs.merge(primary_policy_errs);
+        primary_policy.checked > 0
     } else {
-        for msg in fallback_policy_errs {
-            policy_errs.record(msg);
-        }
-        fallback_policy_pos > 0
+        policy_errs.merge(fallback_policy_errs);
+        fallback_policy.checked > 0
     };
 
     let chain_report = if seen_any_primary {
@@ -12022,7 +11711,9 @@ fn wait_child_exit_without_reaping(pid: libc::pid_t) -> std::io::Result<()> {
 /// Waits for `child` to exit (or `shutdown_fut` to trigger), kills the entire child process group
 /// WHILE the group leader is still unreaped (`pgid` cannot be recycled), and THEN reaps the leader.
 #[cfg(unix)]
-async fn wait_for_child_keeping_pgid_pinned_until_kill<F: std::future::Future<Output = ()>>(
+async fn wait_for_child_keeping_pgid_pinned_until_kill<
+    F: std::future::Future<Output = StopReason>,
+>(
     child: &mut tokio::process::Child,
     child_pgid: Option<libc::pid_t>,
     shutdown_fut: F,
@@ -12031,8 +11722,8 @@ async fn wait_for_child_keeping_pgid_pinned_until_kill<F: std::future::Future<Ou
     let Some(pgid) = child_pgid else {
         return tokio::select! {
             res = child.wait() => res.context("wait for provider CLI child process"),
-            _ = &mut shutdown_fut => {
-                eprintln!("[run] shutdown signal received; terminating child CLI process...");
+            reason = &mut shutdown_fut => {
+                eprintln!("[run] {}. Terminating child CLI process...", reason.diagnostic());
                 let _ = child.start_kill();
                 child.wait().await.context("wait for killed child process")
             }
@@ -12217,7 +11908,7 @@ async fn wait_for_child_with_waitid_fn<F, W>(
     waitid_fn: W,
 ) -> Result<std::process::ExitStatus>
 where
-    F: std::future::Future<Output = ()>,
+    F: std::future::Future<Output = StopReason>,
     W: FnOnce(libc::pid_t) -> std::io::Result<()> + Send + 'static,
 {
     let mut waitid_task = tokio::task::spawn_blocking(move || waitid_fn(pgid));
@@ -12248,8 +11939,8 @@ where
                 }
             }
         }
-        _ = &mut shutdown_fut => {
-            eprintln!("[run] shutdown signal received; terminating child CLI process group...");
+        reason = &mut shutdown_fut => {
+            eprintln!("[run] {}. Terminating child CLI process group...", reason.diagnostic());
             // Leader has NOT been reaped (`waitid` uses `WNOWAIT`), so `pgid` cannot be recycled.
             unsafe {
                 libc::killpg(pgid, libc::SIGKILL);
@@ -12302,8 +11993,8 @@ where
                 }
             }
         }
-        _ = &mut shutdown_fut => {
-            eprintln!("[run] shutdown signal received; terminating child CLI process group...");
+        reason = &mut shutdown_fut => {
+            eprintln!("[run] {}. Terminating child CLI process group...", reason.diagnostic());
             cancel_fallback.store(true, Ordering::Release);
             if child.id().is_some() {
                 unsafe {
@@ -12430,9 +12121,7 @@ fn verify_required_summary_audit_coverage_one(
         ));
     }
     if !signed_strict_all
-        && !audits
-            .iter()
-            .any(|a| a.conn_id == sum_rcpt.payload.conn_id && a.anti_body_tamper_ok)
+        && !audit_for_conn(audits, sum_rcpt.payload.conn_id).is_some_and(|a| a.anti_body_tamper_ok)
     {
         errs.push(format!(
             "missing close-time anti-body-tamper audit report for summary receipt conn_id={} (signed strict_body_zk_all_turns={:?})",
@@ -12599,18 +12288,48 @@ fn effective_run_effort(
     requested.or_else(|| policy.and_then(|p| p.min_reasoning_effort))
 }
 
+fn provider_prompt_requires_stdin(provider: RunProvider, prompt: &str) -> bool {
+    match provider {
+        RunProvider::Codex => noldor::sandbox::codex_prompt_requires_stdin(prompt),
+        RunProvider::Claude => prompt.len() > PROMPT_STDIN_THRESHOLD,
+        RunProvider::Agy => false,
+    }
+}
+
+fn ensure_runner_active(shutdown: &AtomicBool) -> Result<()> {
+    if shutdown.load(Ordering::Acquire) {
+        bail!("shutdown signal received before provider CLI launch");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopReason {
+    Signal,
+    Timeout,
+}
+
+impl StopReason {
+    fn diagnostic(self) -> &'static str {
+        match self {
+            Self::Signal => "shutdown signal received",
+            Self::Timeout => "provider CLI wall-clock timeout expired",
+        }
+    }
+}
+
 async fn child_stop_requested(
     timeout_secs: Option<u64>,
     shutdown: impl std::future::Future<Output = ()>,
-    timed_out: &AtomicBool,
-) {
+) -> StopReason {
     if let Some(secs) = timeout_secs {
         tokio::select! {
-            _ = shutdown => (),
-            _ = tokio::time::sleep(Duration::from_secs(secs)) => timed_out.store(true, Ordering::Relaxed),
+            _ = shutdown => StopReason::Signal,
+            _ = tokio::time::sleep(Duration::from_secs(secs)) => StopReason::Timeout,
         }
     } else {
-        shutdown.await
+        shutdown.await;
+        StopReason::Signal
     }
 }
 
@@ -12721,9 +12440,7 @@ async fn cmd_run(
     enforce_unique_task_nullifier: bool,
     allow_shared_google_consumer_project: bool,
     require_commit_before_decrypt: bool,
-    policy_preset: Option<PolicyPreset>,
-    allow_model: Vec<String>,
-    min_reasoning_effort: Option<ReasoningEffort>,
+    model_policy: ModelPolicyOptions,
     summary_only: bool,
     signing: SigningOptions,
     redact_summary_text: bool,
@@ -12748,13 +12465,7 @@ async fn cmd_run(
 
     let tee_pin = parse_optional_tee_pin(tee_measurement.as_deref(), tee_backend)?;
     validate_optional_repo_commit_sha(repo_commit_sha.as_deref())?;
-    let model_policy = ModelPolicy::from_parts(policy_preset, &allow_model, min_reasoning_effort)?
-        .map(|p| p.with_allow_output_forcing(allow_output_forcing));
-    if allow_output_forcing && model_policy.is_none() {
-        bail!(
-            "--allow-output-forcing requires an active model policy (--policy-preset, --allow-model, or --min-reasoning-effort)"
-        );
-    }
+    let model_policy = model_policy.resolve(allow_output_forcing)?;
 
     let reasoning_effort = effective_run_effort(reasoning_effort, model_policy.as_ref());
     validate_run_provider_profile_config(provider, source_profile.as_deref())?;
@@ -12773,7 +12484,7 @@ async fn cmd_run(
     // BEFORE starting the local relay or writing any artifacts, and hold it through offline
     // receipt/summary verification so concurrent `noldor run` processes sharing `--out-dir`
     // fail fast instead of clobbering turn filenames and verifying each other's receipts.
-    let _out_dir_lock = acquire_out_dir_exclusive_lock(&out_dir)?;
+    let out_dir_lock = Arc::new(acquire_out_dir_exclusive_lock(&out_dir)?);
 
     // [R15-SC-M4] Fold `--deferred-summary-signing` into `summary_only` BEFORE constructing either
     // the ephemeral in-process Verifier or RelayDaemon so BOTH components honor zero-retention!
@@ -13016,6 +12727,7 @@ async fn cmd_run(
     }
 
     let relay_ctx = RelayServerContext {
+        out_dir_lock: out_dir_lock.clone(),
         daemon: daemon.clone(),
         upstream_host: upstream_host.clone(),
         out_dir: out_dir.clone(),
@@ -13206,7 +12918,7 @@ async fn cmd_run(
     // [R9-SC-H1] Pipe BOTH child stdout AND child stderr (never inherit raw stderr directly!) so
     // provider human renderers (e.g. Codex) cannot leak prompt or response text to terminal/CI
     // logs before privacy auditing completes cleanly.
-    let pipe_prompt = provider != RunProvider::Agy && prompt.len() > PROMPT_STDIN_THRESHOLD;
+    let pipe_prompt = provider_prompt_requires_stdin(provider, &prompt);
     cmd.stdin(if pipe_prompt {
         Stdio::piped()
     } else {
@@ -13219,6 +12931,7 @@ async fn cmd_run(
         cmd.process_group(0);
     }
 
+    ensure_runner_active(&SHUTDOWN_REQUESTED)?;
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawn {:?} CLI in isolated sandbox", provider))?;
@@ -13234,8 +12947,12 @@ async fn cmd_run(
             stdin.write_all(prompt.as_bytes()).await
         })
     });
-    let timed_out = AtomicBool::new(false);
-    let stop = child_stop_requested(timeout_secs, wait_for_shutdown_signal(), &timed_out);
+    let mut timed_out = false;
+    let stop = async {
+        let reason = child_stop_requested(timeout_secs, wait_for_shutdown_signal()).await;
+        timed_out = reason == StopReason::Timeout;
+        reason
+    };
 
     let mut stdout_pipe = child.stdout.take();
     let stdout_capture = Arc::new(StdMutex::new(SharedStdoutCapture::default()));
@@ -13273,8 +12990,8 @@ async fn cmd_run(
     #[cfg(not(unix))]
     let child_status = tokio::select! {
         res = child.wait() => res.context("wait for provider CLI child process")?,
-        _ = stop => {
-            eprintln!("[run] shutdown signal received; terminating child CLI process...");
+        reason = stop => {
+            eprintln!("[run] {}. Terminating child CLI process...", reason.diagnostic());
             let _ = child.kill().await;
             child.wait().await.context("wait for killed child process")?
         }
@@ -13491,18 +13208,7 @@ async fn cmd_run(
     );
 
     // 6. Finalize any pending summary receipts BEFORE closing the daemon link (bounded 30s), then flush close-time Anti-Body-Tamper audit!
-    if timeout(
-        Duration::from_secs(30),
-        finalize_all_pending_summaries(&relay_ctx_for_finalize),
-    )
-    .await
-    .is_err()
-    {
-        record_summary_error(
-            &relay_ctx_for_finalize,
-            "finalize pending summary receipt(s) timed out after 30s",
-        );
-    }
+    finish_summaries(&relay_ctx_for_finalize).await;
 
     let shutdown_audit_res =
         timeout(Duration::from_secs(30), daemon.shutdown_and_audit(None)).await;
@@ -13731,7 +13437,7 @@ async fn cmd_run(
         eprintln!("[run] child CLI stderr omitted ({reason})");
     }
 
-    let failed = timed_out.load(Ordering::Relaxed)
+    let failed = timed_out
         || prompt_write_failed
         || exit_code != 0
         || !produced_any
@@ -13747,7 +13453,7 @@ async fn cmd_run(
         || has_incomplete_response_audit
         || policy_verified == Some(false);
     let diagnostic = failed.then(|| {
-        let (code, reason) = if timed_out.load(Ordering::Relaxed) {
+        let (code, reason) = if timed_out {
             (
                 "child_timeout",
                 "provider CLI exceeded its wall-clock limit",
@@ -13800,7 +13506,7 @@ async fn cmd_run(
         audit_archive_files,
         all_receipts_verified: produced_any
             && !prompt_write_failed
-            && !timed_out.load(Ordering::Relaxed)
+            && !timed_out
             && sybil_errs.is_empty()
             && policy_errs.is_empty()
             && secret_leak_errs.is_empty()
@@ -13822,11 +13528,11 @@ async fn cmd_run(
     };
 
     // Release exclusive output-directory lock only AFTER offline verification completes.
-    drop(_out_dir_lock);
+    drop(out_dir_lock);
 
     println!("{}", serde_json::to_string_pretty(&summary)?);
     *summary_written = true;
-    if timed_out.load(Ordering::Relaxed) {
+    if timed_out {
         bail!("child_timeout. Provider CLI exceeded its wall-clock limit");
     }
     if prompt_write_failed {
@@ -14119,7 +13825,7 @@ fn verify_offline_chain_streaming(
         None => None,
     };
     let mut streaming = StreamingReceiptChainVerifier::new(pinned_vk);
-    let mut prev_was_codex_ws_warmup = false;
+    let mut policy_progress = ChainPolicyProgress::default();
     let mut standalone_matched_in_chain = false;
 
     for (idx, p) in chain_paths.iter().enumerate() {
@@ -14143,32 +13849,10 @@ fn verify_offline_chain_streaming(
         let auth = rcpt
             .verify_authenticated(pinned_vk)
             .with_context(|| format!("verify chain receipt {}", p.display()))?;
-        if let Some(mp) = model_policy {
-            let is_first_inference = idx == 0 || (idx == 1 && prev_was_codex_ws_warmup);
-            let allow_attested_warmup_prev_id = idx == 1 && prev_was_codex_ws_warmup;
-            let policy_view = VerifiedReceiptData {
-                request_body: auth.request_body().to_vec(),
-                response_body: auth.response_body().to_vec(),
-                verifier_fingerprint_sha384: auth
-                    .verifier_pubkey_fingerprint_sha384()
-                    .to_string(),
-            };
-            streaming
-                .verify_next_policy(
-                    &rcpt,
-                    &policy_view,
-                    mp,
-                    is_first_inference,
-                    allow_attested_warmup_prev_id,
-                )
-                .with_context(|| {
-                    format!("verify model policy for chain receipt {}", p.display())
-                })?;
-            drop(policy_view);
-            if idx == 0 {
-                prev_was_codex_ws_warmup = auth.payload().request_line.starts_with("WS ")
-                    && is_codex_ws_warmup_request_bytes(auth.request_body());
-            }
+        if let Some(policy) = model_policy {
+            policy_progress
+                .check(&streaming, &rcpt, &auth, policy)
+                .with_context(|| format!("verify model policy for chain receipt {}", p.display()))?;
         }
         streaming.push_authenticated(auth)?;
         if !standalone_matched_in_chain
@@ -14207,9 +13891,7 @@ fn cmd_verify(
     chain_paths: Vec<PathBuf>,
     summary_out: Option<PathBuf>,
     request_body_out: Option<PathBuf>,
-    policy_preset: Option<PolicyPreset>,
-    allow_model: Vec<String>,
-    min_reasoning_effort: Option<ReasoningEffort>,
+    model_policy: ModelPolicyOptions,
     allow_output_forcing: bool,
 ) -> Result<()> {
     if receipt_path.is_none() && chain_paths.is_empty() && summary_receipt_path.is_none() {
@@ -14254,13 +13936,7 @@ fn cmd_verify(
     }
     let tee_pin = parse_optional_tee_pin(tee_measurement.as_deref(), tee_backend)?;
     validate_optional_repo_commit_sha(expected_repo_commit_sha.as_deref())?;
-    let model_policy = ModelPolicy::from_parts(policy_preset, &allow_model, min_reasoning_effort)?
-        .map(|p| p.with_allow_output_forcing(allow_output_forcing));
-    if allow_output_forcing && model_policy.is_none() {
-        bail!(
-            "--allow-output-forcing requires an active model policy (--policy-preset, --allow-model, or --min-reasoning-effort)"
-        );
-    }
+    let model_policy = model_policy.resolve(allow_output_forcing)?;
 
     let pinned_vk = match &verifier_pubkey_path {
         Some(p) => Some(load_verifying_key(p)?),
@@ -14391,8 +14067,7 @@ fn cmd_verify(
                 ensure_not_protected_input_path(&resolved_summary_protected, out, flag)?;
             }
         }
-        let verified_sum = sum_rcpt
-            .verify(pinned_vk.as_ref())
+        let verified_sum = verify_summary_for_reveal(&sum_rcpt, pinned_vk.as_ref())
             .with_context(|| format!("verify summary receipt {}", path.display()))?;
         if let Some(prev_vk) = &single_verifier_pubkey
             && prev_vk != &sum_rcpt.verifier_pubkey
@@ -14450,7 +14125,7 @@ fn cmd_verify(
                 sum_rcpt.payload.verifier_require_commit_before_decrypt,
             );
             let expected_binding = compute_tee_key_binding_hex(
-                &verified_sum.verifier_fingerprint_sha384,
+                &verified_sum.verified().verifier_fingerprint_sha384,
                 &nullifier_epoch,
                 &policy_hash_hex,
                 None,
@@ -14463,7 +14138,8 @@ fn cmd_verify(
         }
         let revealed_count = if let Some(rev_path) = &revealed_path {
             let bundle = load_revealed_turns_bundle(rev_path)?;
-            let count = verify_revealed_turns(&sum_rcpt, &bundle, pinned_vk.as_ref())
+            let count = verified_sum
+                .verify_turns(&bundle)
                 .with_context(|| format!("verify revealed turns bundle {}", rev_path.display()))?;
             Some(count)
         } else {
@@ -14476,7 +14152,10 @@ fn cmd_verify(
             slhdsa_sha2_256f_verified: true,
             policy_verified: sum_policy_verified,
             verifier_pinned,
-            verifier_fingerprint_sha384: verified_sum.verifier_fingerprint_sha384,
+            verifier_fingerprint_sha384: verified_sum
+                .verified()
+                .verifier_fingerprint_sha384
+                .clone(),
             protocol: p.protocol.clone(),
             assurance_tier: p.assurance_tier,
             host: p.host.clone(),
@@ -14662,7 +14341,7 @@ fn cmd_reveal(
                 bundle_files.summary_path.display()
             )
         })?;
-    summary.verify(None).with_context(|| {
+    let verified = verify_summary_for_reveal(&summary, None).with_context(|| {
         format!(
             "verify summary receipt {}",
             bundle_files.summary_path.display()
@@ -14701,11 +14380,11 @@ fn cmd_reveal(
     }
     let archive = decrypt_audit_archive(&bundle_files.enc_bytes, &key)?;
 
-    let bundle = reveal_turns_from_archive(&summary, &archive, &turns)?;
-    verify_revealed_turns(&summary, &bundle, Some(&summary.verifier_pubkey))
+    let (bundle, bundle_json) = reveal_turns_with_json(&summary, &archive, &turns)?;
+    verified
+        .verify_turns(&bundle)
         .context("self-verify generated selective reveal bundle")?;
 
-    let bundle_json = serde_json::to_vec_pretty(&bundle)?;
     write_private_output_file(&out_path, &bundle_json)?;
 
     let out = RevealCliOutput {
@@ -14793,6 +14472,139 @@ async fn cmd_self_bench(
 mod tests {
     use super::*;
     #[test]
+    fn run_defers_signal_handlers_and_checks_before_spawn() -> Result<()> {
+        let run = Cli::try_parse_from([
+            "noldor",
+            "run",
+            "--provider",
+            "codex",
+            "--prompt",
+            "-",
+            "--out-dir",
+            "output",
+        ])?;
+        assert!(!command_uses_graceful_shutdown_handler(&run.cmd));
+        ensure_runner_active(&AtomicBool::new(false))?;
+        assert!(ensure_runner_active(&AtomicBool::new(true)).is_err());
+        let literal = read_prompt_source(RunProvider::Codex, Some("-".into()), None, &b"-"[..])?;
+        assert!(provider_prompt_requires_stdin(RunProvider::Codex, &literal));
+        assert!(!provider_prompt_requires_stdin(
+            RunProvider::Claude,
+            &literal
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forced_verifier_shutdown_records_timeout_and_joins_every_task() {
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut errors = BoundedErrorLog::default();
+        tasks.spawn(std::future::pending());
+        tasks.spawn(std::future::pending());
+        drain_verifier_connections(&mut tasks, tokio::time::Instant::now(), &mut errors).await;
+        assert!(tasks.is_empty());
+        assert_eq!(errors.total, 1);
+        assert!(errors.format_joined().contains("drain timed out"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn summary_timeout_keeps_lock_and_reservation_until_worker_exits() -> Result<()> {
+        let workspace = CleanWorkspace::prepare_empty()?;
+        let dir = workspace.workdir();
+        let lock = Arc::new(acquire_out_dir_exclusive_lock(dir)?);
+        let state = Arc::new(StdMutex::new(SummaryFinalizeState {
+            in_flight_finalize_archive_bytes: 123,
+            ..Default::default()
+        }));
+        let reservation = BufferedArchiveReservation {
+            state: state.clone(),
+            reserved_bytes: 123,
+        };
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let task = tokio::spawn(run_summary_write(lock, move || {
+            let _reservation = reservation;
+            let _ = started.send(());
+            held.recv_timeout(Duration::from_secs(5))?;
+            Ok(())
+        }));
+        ready.await?;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(SUMMARY_WRITE_SLOT.available_permits(), 0);
+        assert!(acquire_out_dir_exclusive_lock(dir).is_err());
+        assert_eq!(state.lock().unwrap().in_flight_finalize_archive_bytes, 123);
+        release.send(())?;
+        let _idle = timeout(Duration::from_secs(5), SUMMARY_WRITE_SLOT.acquire()).await??;
+        assert_eq!(state.lock().unwrap().in_flight_finalize_archive_bytes, 0);
+        acquire_out_dir_exclusive_lock(dir)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn turn_outputs_only_report_successful_files() -> Result<()> {
+        let workspace = CleanWorkspace::prepare_empty()?;
+        for fail_receipt in [true, false] {
+            let (receipt, meta) =
+                build_turn_output_paths(workspace.workdir(), "probe", fail_receipt as u64);
+            let protected = if fail_receipt { &receipt } else { &meta };
+            let mut errors = Vec::new();
+            let outputs = write_turn_files(
+                std::slice::from_ref(protected),
+                receipt.clone(),
+                meta.clone(),
+                b"{}",
+                |written| {
+                    assert_eq!(written, !fail_receipt);
+                    Ok(b"{}".to_vec())
+                },
+                |e| errors.push(e),
+            );
+            assert_eq!(errors.len(), 1);
+            assert_eq!(outputs.receipt, (!fail_receipt).then_some(receipt));
+            assert_eq!(outputs.meta, fail_receipt.then_some(meta));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn model_policy_flags_and_defaults_are_shared() -> Result<()> {
+        for command in ["verifier", "run", "verify"] {
+            let help = Cli::try_parse_from(["noldor", command, "--help"])
+                .err()
+                .unwrap()
+                .to_string();
+            for flag in [
+                "--policy-preset <PRESET>",
+                "--allow-model <MODEL>",
+                "--min-reasoning-effort <LEVEL>",
+                "--allow-output-forcing",
+            ] {
+                assert_eq!(help.matches(flag).count(), 1, "{command} {flag}");
+            }
+        }
+        assert!(ModelPolicyOptions::default().resolve(false)?.is_none());
+        assert!(ModelPolicyOptions::default().resolve(true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn merging_policy_errors_keeps_exact_count_and_bounds_samples() {
+        let mut existing = BoundedErrorLog::default();
+        existing.record("first");
+        let mut selected = BoundedErrorLog::default();
+        for i in 0..500 {
+            selected.record(i.to_string());
+        }
+        existing.merge(selected);
+        assert_eq!(existing.total, 501);
+        assert_eq!(existing.samples.len(), MAX_RECORDED_DAEMON_ERRORS);
+        assert_eq!(existing.samples[0], "first");
+    }
+
+    #[test]
     fn v041_audit_agy_prompt_limit_precedes_run_setup() -> Result<()> {
         let at_limit = "é".repeat(MAX_AGY_PROMPT_ARG_BYTES / 2);
         let over = format!("{at_limit}x");
@@ -14870,11 +14682,12 @@ mod tests {
         assert!(parse_reveal_turns(&["all".to_owned()])?.is_empty());
         assert_eq!(parse_reveal_turns(&["7".into(), "3".into()])?, [7, 3]);
         assert!(parse_reveal_turns(&["all".into(), "7".into()]).is_err());
-        let limit = AtomicBool::new(false);
-        child_stop_requested(None, std::future::ready(()), &limit).await;
-        assert!(!limit.load(Ordering::Relaxed));
-        child_stop_requested(Some(0), std::future::pending(), &limit).await;
-        assert!(limit.load(Ordering::Relaxed));
+        let signal = child_stop_requested(None, std::future::ready(())).await;
+        let timeout = child_stop_requested(Some(0), std::future::pending()).await;
+        assert_eq!(signal, StopReason::Signal);
+        assert_eq!(timeout, StopReason::Timeout);
+        assert!(timeout.diagnostic().contains("timeout"));
+        assert!(signal.diagnostic().contains("signal"));
         assert_eq!(
             diagnostic_for("POLICY_REJECTED: thinking_mismatch.").0,
             "thinking_mismatch"
@@ -15140,9 +14953,12 @@ mod tests {
                 nullifier_db,
                 enforce_unique_task_nullifier,
                 require_commit_before_decrypt,
-                policy_preset,
-                allow_model,
-                min_reasoning_effort,
+                model_policy:
+                    ModelPolicyOptions {
+                        policy_preset,
+                        allow_model,
+                        min_reasoning_effort,
+                    },
                 ..
             } => {
                 assert_eq!(nullifier_epoch, "epoch-2026");
@@ -15235,9 +15051,12 @@ mod tests {
                 nullifier_db,
                 enforce_unique_task_nullifier,
                 require_commit_before_decrypt,
-                policy_preset,
-                allow_model,
-                min_reasoning_effort,
+                model_policy:
+                    ModelPolicyOptions {
+                        policy_preset,
+                        allow_model,
+                        min_reasoning_effort,
+                    },
                 ..
             } => {
                 assert_eq!(provider, RunProvider::Agy);
@@ -15274,9 +15093,12 @@ mod tests {
             Cmd::Verify {
                 receipt,
                 allow_unpinned_verifier,
-                policy_preset,
-                allow_model,
-                min_reasoning_effort,
+                model_policy:
+                    ModelPolicyOptions {
+                        policy_preset,
+                        allow_model,
+                        min_reasoning_effort,
+                    },
                 ..
             } => {
                 assert_eq!(receipt, Some(PathBuf::from("/tmp/wire-001.receipt.json")));
@@ -15733,9 +15555,7 @@ mod tests {
             Vec::new(),
             None,
             None,
-            None,
-            Vec::new(),
-            None,
+            ModelPolicyOptions::default(),
             false,
         )
         .expect_err("omitting --verifier-pubkey without --allow-unpinned-verifier MUST fail");
@@ -15761,9 +15581,7 @@ mod tests {
             Vec::new(),
             None,
             None,
-            None,
-            Vec::new(),
-            None,
+            ModelPolicyOptions::default(),
             false,
         )
         .expect("explicit --allow-unpinned-verifier should succeed");
@@ -15784,9 +15602,7 @@ mod tests {
             vec![r1_path.clone()],
             None,
             None,
-            None,
-            Vec::new(),
-            None,
+            ModelPolicyOptions::default(),
             false,
         )
         .expect("pinned --verifier-pubkey should succeed");
@@ -15808,9 +15624,7 @@ mod tests {
             vec![r2_path],
             None,
             None,
-            None,
-            Vec::new(),
-            None,
+            ModelPolicyOptions::default(),
             false,
         )
         .expect_err("mismatched verifier pubkeys between --receipt and --chain MUST fail closed");
@@ -16356,9 +16170,10 @@ mod tests {
             Vec::new(),
             None,
             None,
-            Some(PolicyPreset::FrontierHigh),
-            Vec::new(),
-            None,
+            ModelPolicyOptions {
+                policy_preset: Some(PolicyPreset::FrontierHigh),
+                ..Default::default()
+            },
             false,
         )
         .expect("verify summary + revealed + pinned-sandbox + frontier-high should succeed");
@@ -16379,9 +16194,7 @@ mod tests {
             Vec::new(),
             None,
             None,
-            None,
-            Vec::new(),
-            None,
+            ModelPolicyOptions::default(),
             false,
         )
         .expect_err("wrong --expected-repo-commit-sha MUST fail closed");
@@ -16403,9 +16216,7 @@ mod tests {
             Vec::new(),
             None,
             None,
-            None,
-            Vec::new(),
-            None,
+            ModelPolicyOptions::default(),
             false,
         )
         .expect_err("PinnedSandbox MUST be rejected when PureInference is required");
@@ -16427,9 +16238,7 @@ mod tests {
             Vec::new(),
             None,
             None,
-            None,
-            Vec::new(),
-            None,
+            ModelPolicyOptions::default(),
             false,
         )
         .expect_err("--tee-measurement without TEE attestation MUST fail closed");
@@ -16461,9 +16270,7 @@ mod tests {
             Vec::new(),
             None,
             None,
-            None,
-            Vec::new(),
-            None,
+            ModelPolicyOptions::default(),
             false,
         )
         .expect_err("tampered revealed turn body MUST fail Merkle verification");
@@ -16518,9 +16325,7 @@ mod tests {
             Vec::new(),
             None,
             None,
-            None,
-            Vec::new(),
-            None,
+            ModelPolicyOptions::default(),
             false,
         )
         .expect_err("cmd_verify with no receipt/chain/summary MUST fail closed");
@@ -16539,9 +16344,7 @@ mod tests {
             Vec::new(),
             None,
             None,
-            None,
-            Vec::new(),
-            None,
+            ModelPolicyOptions::default(),
             true,
         )
         .expect_err("--allow-output-forcing without active policy MUST fail closed");
@@ -16836,9 +16639,7 @@ mod tests {
             Vec::new(),
             Some(out_a),
             Some(out_b),
-            None,
-            Vec::new(),
-            None,
+            ModelPolicyOptions::default(),
             false,
         )
         .expect_err("--summary aliasing --request-body-out must fail closed");
@@ -17348,9 +17149,10 @@ mod tests {
             Vec::new(),
             None,
             None,
-            Some(PolicyPreset::FrontierHigh),
-            Vec::new(),
-            None,
+            ModelPolicyOptions {
+                policy_preset: Some(PolicyPreset::FrontierHigh),
+                ..Default::default()
+            },
             false,
         )
         .expect_err("standalone --receipt MUST reject Turn-1 assistant prefill under policy");
@@ -17398,9 +17200,7 @@ mod tests {
                 vec![r2_path],
                 None,
                 Some(body_out.clone()),
-                None,
-                Vec::new(),
-                None,
+                ModelPolicyOptions::default(),
                 false,
             )
             .is_err(),
@@ -17660,9 +17460,7 @@ mod tests {
             Vec::new(),
             None,
             None,
-            None,
-            Vec::new(),
-            None,
+            ModelPolicyOptions::default(),
             false,
         )
         .expect("preventive-zk + strict_body_zk_all_turns=Some(true) must pass --require-strict-body-zk");
@@ -17681,9 +17479,7 @@ mod tests {
             Vec::new(),
             None,
             None,
-            None,
-            Vec::new(),
-            None,
+            ModelPolicyOptions::default(),
             false,
         )
         .expect_err("relay-attested-close-audit summary MUST fail --require-strict-body-zk");
@@ -17703,9 +17499,7 @@ mod tests {
             Vec::new(),
             None,
             None,
-            None,
-            Vec::new(),
-            None,
+            ModelPolicyOptions::default(),
             false,
         )
         .expect_err("legacy summary missing anti_body_tamper_mode MUST fail --require-strict-body-zk");
@@ -17729,7 +17523,7 @@ mod tests {
             let status = wait_for_child_keeping_pgid_pinned_until_kill(
                 &mut child,
                 pgid,
-                std::future::pending::<()>(),
+                std::future::pending::<StopReason>(),
             )
             .await
             .expect("wait_for_child_keeping_pgid_pinned_until_kill");
@@ -18274,7 +18068,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 shutdown_trigger.notify_one();
             });
-            let shutdown_fut = shutdown.notified();
+            let shutdown_fut = child_stop_requested(None, shutdown.notified());
             tokio::pin!(shutdown_fut);
             let status = timeout(
                 Duration::from_secs(3),
@@ -18735,7 +18529,7 @@ mod tests {
                 .and_then(|pid| libc::pid_t::try_from(pid).ok())
                 .expect("child pgid");
             let shutdown = Arc::new(Notify::new());
-            let shutdown_fut = shutdown.notified();
+            let shutdown_fut = child_stop_requested(None, shutdown.notified());
             tokio::pin!(shutdown_fut);
             let status = timeout(
                 Duration::from_secs(5),
@@ -19402,9 +19196,7 @@ mod tests {
                 Vec::new(),
                 Some(resolved_sum_path.clone()),
                 None,
-                None,
-                Vec::new(),
-                None,
+                ModelPolicyOptions::default(),
                 false,
             )
             .expect_err("cmd_verify MUST refuse overwriting manifest-resolved summary via --summary");
@@ -19437,9 +19229,7 @@ mod tests {
                 Vec::new(),
                 None,
                 Some(resolved_sum_path.clone()),
-                None,
-                Vec::new(),
-                None,
+                ModelPolicyOptions::default(),
                 false,
             )
             .expect_err(
@@ -20149,9 +19939,7 @@ mod tests {
                     Vec::new(),
                     Some(protected_sibling.clone()),
                     None,
-                    None,
-                    Vec::new(),
-                    None,
+                    ModelPolicyOptions::default(),
                     false,
                 )
                 .expect_err("cmd_verify MUST refuse overwriting active-generation sibling via --summary");
@@ -20175,9 +19963,7 @@ mod tests {
                     Vec::new(),
                     None,
                     Some(protected_sibling.clone()),
-                    None,
-                    Vec::new(),
-                    None,
+                    ModelPolicyOptions::default(),
                     false,
                 )
                 .expect_err("cmd_verify MUST refuse overwriting active-generation sibling via --request-body-out");
@@ -20369,9 +20155,10 @@ mod tests {
                 vec![p1.clone(), p2.clone()],
                 None,
                 None,
-                Some(PolicyPreset::FrontierHigh),
-                Vec::new(),
-                None,
+                ModelPolicyOptions {
+                    policy_preset: Some(PolicyPreset::FrontierHigh),
+                    ..Default::default()
+                },
                 false,
             )
             .expect("streaming --chain + matching Turn-2 --receipt must pass under policy");
@@ -20392,9 +20179,10 @@ mod tests {
                 vec![p1, p2],
                 None,
                 None,
-                Some(PolicyPreset::FrontierHigh),
-                Vec::new(),
-                None,
+                ModelPolicyOptions {
+                    policy_preset: Some(PolicyPreset::FrontierHigh),
+                    ..Default::default()
+                },
                 false,
             )
             .expect_err("outsider Turn-2 --receipt not in streaming --chain MUST fail policy");
@@ -21103,9 +20891,7 @@ mod tests {
                     Vec::new(),
                     Some(target.clone()),
                     None,
-                    None,
-                    Vec::new(),
-                    None,
+                    ModelPolicyOptions::default(),
                     false,
                 )
                 .expect_err("cmd_verify (top-level) MUST protect all bundle files");
@@ -21134,9 +20920,7 @@ mod tests {
                     Vec::new(),
                     Some(target.clone()),
                     None,
-                    None,
-                    Vec::new(),
-                    None,
+                    ModelPolicyOptions::default(),
                     false,
                 )
                 .expect_err("cmd_verify (direct-gen) MUST protect parent manifest/lock and bundle files");
@@ -21181,9 +20965,7 @@ mod tests {
                         Vec::new(),
                         Some(target.clone()),
                         None,
-                        None,
-                        Vec::new(),
-                        None,
+                        ModelPolicyOptions::default(),
                         false,
                     )
                     .expect_err("case-aliased direct-gen summary MUST protect siblings & parent sidecars");
@@ -21533,6 +21315,7 @@ mod tests {
             create_private_output_dir(&out_dir).expect("create relay out_dir");
             let secret_leak_errors = Arc::new(StdMutex::new(BoundedErrorLog::default()));
             let ctx = RelayServerContext {
+                out_dir_lock: Arc::new(acquire_out_dir_exclusive_lock(&out_dir).unwrap()),
                 daemon,
                 upstream_host: "api.anthropic.com".to_string(),
                 out_dir,
@@ -22327,6 +22110,7 @@ mod tests {
             let secret_leak_errors = Arc::new(StdMutex::new(BoundedErrorLog::default()));
             let pii_errors = Arc::new(StdMutex::new(BoundedErrorLog::default()));
             let ctx = RelayServerContext {
+                out_dir_lock: Arc::new(acquire_out_dir_exclusive_lock(&out_dir).unwrap()),
                 daemon,
                 upstream_host: "api.openai.com".to_string(),
                 out_dir,

@@ -193,6 +193,10 @@ impl TeeAttestationBundle {
     ///
     /// Note: this check validates syntax and bounds ONLY; it does NOT verify hardware signatures.
     pub fn validate_well_formed(&self) -> Result<()> {
+        self.validated_digests().map(|_| ())
+    }
+
+    fn validated_digests(&self) -> Result<([u8; SHA384_DIGEST_BYTES], [u8; SHA384_DIGEST_BYTES])> {
         let (payload_field, payload_b64, measurement_field) = match self {
             Self::IntelTdx {
                 quote_b64,
@@ -217,13 +221,11 @@ impl TeeAttestationBundle {
             Self::AwsNitro { cose_sign1_b64, .. } => ("cose_sign1_b64", cose_sign1_b64.as_str(), "pcr0_hex"),
         };
 
-        let decoded = decode_strict_base64_bounded(payload_b64, payload_field)?;
-        if decoded.is_empty() {
-            bail!("TEE attestation {payload_field} must decode to at least 1 byte");
-        }
-        let _ = decode_sha384_hex(self.measurement_hex(), measurement_field)?;
-        let _ = decode_sha384_hex(self.binding_sha384_hex(), "binding_sha384_hex")?;
-        Ok(())
+        strict_base64_decoded_len(payload_b64, payload_field)?;
+        Ok((
+            decode_sha384_hex(self.measurement_hex(), measurement_field)?,
+            decode_sha384_hex(self.binding_sha384_hex(), "binding_sha384_hex")?,
+        ))
     }
 }
 
@@ -356,7 +358,7 @@ pub fn validate_tee_bundle_metadata(
     pin: &TeePolicyPin,
     expected_binding_sha384_hex: &str,
 ) -> Result<()> {
-    bundle.validate_well_formed()?;
+    let (actual_measurement, actual_binding) = bundle.validated_digests()?;
 
     let expected_measurement =
         decode_sha384_hex(&pin.expected_measurement_hex, "pin.expected_measurement_hex")?;
@@ -373,7 +375,6 @@ pub fn validate_tee_bundle_metadata(
         );
     }
 
-    let actual_measurement = decode_sha384_hex(bundle.measurement_hex(), "bundle.measurement_hex")?;
     if !bool::from(actual_measurement.ct_eq(&expected_measurement)) {
         bail!(
             "TEE_MEASUREMENT_MISMATCH: expected measurement {}, got {}",
@@ -382,7 +383,6 @@ pub fn validate_tee_bundle_metadata(
         );
     }
 
-    let actual_binding = decode_sha384_hex(bundle.binding_sha384_hex(), "bundle.binding_sha384_hex")?;
     if !bool::from(actual_binding.ct_eq(&expected_binding)) {
         bail!(
             "TEE_BINDING_MISMATCH: expected key-binding SHA-384 {}, got {}",
@@ -445,12 +445,9 @@ fn decode_sha384_hex(s: &str, field_name: &str) -> Result<[u8; SHA384_DIGEST_BYT
             s.len()
         );
     }
-    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("invalid {field_name}: must contain only ASCII hex digits [0-9a-fA-F]");
-    }
-    let decoded = hex::decode(s).map_err(|e| anyhow!("invalid {field_name} hex: {e}"))?;
-    let arr: [u8; SHA384_DIGEST_BYTES] = decoded.try_into().map_err(|_| {
-        anyhow!("invalid {field_name}: expected {SHA384_DIGEST_BYTES} decoded bytes")
+    let mut arr = [0u8; SHA384_DIGEST_BYTES];
+    hex::decode_to_slice(s, &mut arr).map_err(|_| {
+        anyhow!("invalid {field_name}: must contain only ASCII hex digits [0-9a-fA-F]")
     })?;
     Ok(arr)
 }
@@ -467,9 +464,9 @@ fn decode_std_b64_char(b: u8) -> Option<u8> {
     }
 }
 
-/// Strictly decodes an RFC 4648 §4 standard Base64 payload (no whitespace, canonical zero padding
+/// Validates an RFC 4648 §4 standard Base64 payload (no whitespace, canonical zero padding
 /// bits, length bounded to [`MAX_TEE_PAYLOAD_BYTES`]).
-fn decode_strict_base64_bounded(input: &str, field_name: &str) -> Result<Vec<u8>> {
+fn strict_base64_decoded_len(input: &str, field_name: &str) -> Result<usize> {
     let bytes = input.as_bytes();
     if bytes.is_empty() {
         bail!("TEE attestation {field_name} must be non-empty");
@@ -487,74 +484,27 @@ fn decode_strict_base64_bounded(input: &str, field_name: &str) -> Result<Vec<u8>
         );
     }
 
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    let chunks = bytes.chunks_exact(4);
-    let total_chunks = chunks.len();
-    for (idx, chunk) in chunks.enumerate() {
-        let is_last = idx + 1 == total_chunks;
-        let a = decode_std_b64_char(chunk[0]).ok_or_else(|| {
-            anyhow!(
-                "TEE attestation {field_name} contains invalid base64 byte 0x{:02x}",
-                chunk[0]
-            )
+    let padding = if bytes.ends_with(b"==") {
+        2
+    } else {
+        usize::from(bytes.ends_with(b"="))
+    };
+    let mut last = 0;
+    for &byte in &bytes[..bytes.len() - padding] {
+        last = decode_std_b64_char(byte).ok_or_else(|| {
+            anyhow!("TEE attestation {field_name} contains invalid base64 byte 0x{byte:02x}")
         })?;
-        let b = decode_std_b64_char(chunk[1]).ok_or_else(|| {
-            anyhow!(
-                "TEE attestation {field_name} contains invalid base64 byte 0x{:02x}",
-                chunk[1]
-            )
-        })?;
-
-        if chunk[2] == b'=' {
-            if !is_last || chunk[3] != b'=' {
-                bail!("TEE attestation {field_name} contains invalid base64 padding");
-            }
-            if (b & 0x0f) != 0 {
-                bail!("TEE attestation {field_name} contains non-canonical base64 padding bits");
-            }
-            out.push((a << 2) | (b >> 4));
-        } else if chunk[3] == b'=' {
-            if !is_last {
-                bail!("TEE attestation {field_name} contains invalid base64 padding");
-            }
-            let c = decode_std_b64_char(chunk[2]).ok_or_else(|| {
-                anyhow!(
-                    "TEE attestation {field_name} contains invalid base64 byte 0x{:02x}",
-                    chunk[2]
-                )
-            })?;
-            if (c & 0x03) != 0 {
-                bail!("TEE attestation {field_name} contains non-canonical base64 padding bits");
-            }
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
-        } else {
-            let c = decode_std_b64_char(chunk[2]).ok_or_else(|| {
-                anyhow!(
-                    "TEE attestation {field_name} contains invalid base64 byte 0x{:02x}",
-                    chunk[2]
-                )
-            })?;
-            let d = decode_std_b64_char(chunk[3]).ok_or_else(|| {
-                anyhow!(
-                    "TEE attestation {field_name} contains invalid base64 byte 0x{:02x}",
-                    chunk[3]
-                )
-            })?;
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
-            out.push((c << 6) | d);
-        }
     }
-
-    if out.len() > MAX_TEE_PAYLOAD_BYTES {
+    if (padding == 2 && last & 0x0f != 0) || (padding == 1 && last & 0x03 != 0) {
+        bail!("TEE attestation {field_name} contains non-canonical base64 padding bits");
+    }
+    let len = bytes.len() / 4 * 3 - padding;
+    if len > MAX_TEE_PAYLOAD_BYTES {
         bail!(
-            "TEE attestation {field_name} decoded length {} exceeds maximum of {MAX_TEE_PAYLOAD_BYTES} bytes",
-            out.len()
+            "TEE attestation {field_name} decoded length {len} exceeds maximum of {MAX_TEE_PAYLOAD_BYTES} bytes"
         );
     }
-
-    Ok(out)
+    Ok(len)
 }
 
 #[cfg(test)]
@@ -743,6 +693,18 @@ mod tests {
         assert!(TeePolicyPin::parse_measurement(&format!("0x{}", sample_hex(0x5a)), None).is_err());
         assert!(TeePolicyPin::parse_measurement(&format!(" {}", &sample_hex(0x5a)[..95]), None).is_err());
         assert!(TeePolicyPin::parse_measurement(&"g".repeat(96), None).is_err());
+    }
+
+    #[test]
+    fn strict_base64_length_checks_padding_and_unused_bits() {
+        for (s, len) in [("AA==", 1), ("AAA=", 2), ("AAAA", 3), ("AAAA/w==", 4)] {
+            assert_eq!(strict_base64_decoded_len(s, "test").unwrap(), len);
+        }
+        for s in [
+            "", "AAA", "AAAA=", "A===", "AA=A", "AA==AAAA", "AB==", "AAB=", "AA A",
+        ] {
+            assert!(strict_base64_decoded_len(s, "test").is_err());
+        }
     }
 
     #[test]

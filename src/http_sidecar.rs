@@ -1,5 +1,6 @@
 //! Bounded, read-only verifier discovery and health endpoints.
 
+use crate::http::{is_http_tchar, trim_ascii_ows_bytes, trim_http_ows};
 use crate::jwt_nullifier::AsyncNullifierStore;
 use anyhow::Result;
 use std::{
@@ -88,24 +89,6 @@ pub async fn serve_http_sidecar(
         }
     }
     Ok(())
-}
-
-fn trim_ascii_ows(mut s: &[u8]) -> &[u8] {
-    while let Some(&b) = s.first() {
-        if b == b' ' || b == b'\t' {
-            s = &s[1..];
-        } else {
-            break;
-        }
-    }
-    while let Some(&b) = s.last() {
-        if b == b' ' || b == b'\t' {
-            s = &s[..s.len() - 1];
-        } else {
-            break;
-        }
-    }
-    s
 }
 
 /// Returns `true` iff `buf` begins with the exact `HEAD ` method prefix so early error responses
@@ -222,7 +205,7 @@ fn parse_sidecar_request_head<'a>(header: &'a [u8]) -> Option<(&'a [u8], &'a [u8
     ) else {
         return None;
     };
-    if method.is_empty() || !method.iter().all(|&b| crate::http::is_http_tchar(b)) {
+    if method.is_empty() || !method.iter().all(|&b| is_http_tchar(b)) {
         return None;
     }
     let (route_path, uri_authority) = parse_sidecar_request_target(raw_target)?;
@@ -242,7 +225,7 @@ fn parse_sidecar_request_head<'a>(header: &'a [u8]) -> Option<(&'a [u8], &'a [u8
         }
         let colon = line.iter().position(|&b| b == b':')?;
         let name = &line[..colon];
-        if name.is_empty() || !name.iter().all(|&b| crate::http::is_http_tchar(b)) {
+        if name.is_empty() || !name.iter().all(|&b| is_http_tchar(b)) {
             return None;
         }
         let val = &line[colon + 1..];
@@ -257,15 +240,15 @@ fn parse_sidecar_request_head<'a>(header: &'a [u8]) -> Option<(&'a [u8], &'a [u8
             if host_count > 1 {
                 return None;
             }
-            let host_str = std::str::from_utf8(trim_ascii_ows(val)).ok()?;
+            let host_str = std::str::from_utf8(trim_ascii_ows_bytes(val)).ok()?;
             host_authority = Some(crate::http::parse_host_port(host_str).ok()?);
         } else if name.eq_ignore_ascii_case(b"content-length") {
-            let cl_str = std::str::from_utf8(trim_ascii_ows(val)).ok()?;
+            let cl_str = std::str::from_utf8(trim_ascii_ows_bytes(val)).ok()?;
             if cl_str.is_empty() {
                 return None;
             }
             for part in cl_str.split(',') {
-                let item = std::str::from_utf8(trim_ascii_ows(part.as_bytes())).ok()?;
+                let item = trim_http_ows(part);
                 if item.is_empty() || !item.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
                 }
@@ -277,7 +260,7 @@ fn parse_sidecar_request_head<'a>(header: &'a [u8]) -> Option<(&'a [u8], &'a [u8
                 }
             }
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
-            let te_str = std::str::from_utf8(trim_ascii_ows(val)).ok()?;
+            let te_str = std::str::from_utf8(trim_ascii_ows_bytes(val)).ok()?;
             te_values.push(te_str);
         }
     }
@@ -300,11 +283,11 @@ fn parse_sidecar_request_head<'a>(header: &'a [u8]) -> Option<(&'a [u8], &'a [u8
         for te_val in te_values {
             let mut saw_any = false;
             for part in te_val.split(',') {
-                let tok = std::str::from_utf8(trim_ascii_ows(part.as_bytes())).ok()?;
+                let tok = trim_http_ows(part);
                 if tok.is_empty() {
                     continue;
                 }
-                if !tok.bytes().all(crate::http::is_http_tchar) {
+                if !tok.bytes().all(is_http_tchar) {
                     return None;
                 }
                 tokens.push(tok.to_ascii_lowercase());

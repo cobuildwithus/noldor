@@ -3,6 +3,7 @@
 //! incremental live-streaming HTTP/1.1 response tracker, receipt summaries, and leak scanning.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     fmt,
     io::{self, Read as _},
@@ -46,7 +47,7 @@ const MAX_RESPONSE_WIRE_BYTES: usize =
     MAX_CHUNKED_WIRE_BYTES + (MAX_INTERIM_RESPONSES as usize + 1) * MAX_RESPONSE_HEADER_BYTES;
 
 /// Minimum credential/password slice length tracked by secret leak scanning.
-const MIN_SECRET_SLICE_LEN: usize = 6;
+pub(crate) const MIN_SECRET_SLICE_LEN: usize = 6;
 
 /// Maximum number of non-terminal chunks accepted in a chunked HTTP request body.
 const MAX_HTTP_CHUNKS: usize = 262_144;
@@ -98,7 +99,7 @@ const MAX_ACCUMULATED_RESPONSE_SECRETS: usize = 64;
 const MAX_ACCUMULATED_RESPONSE_SECRET_BYTES: usize = 64 * 1024;
 
 /// Maximum number of stacked non-identity `Content-Encoding` decompression layers.
-const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
+pub(crate) const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
 
 /// Maximum number of concatenated gzip members allowed in one response/request body.
 const MAX_GZIP_MEMBERS: usize = 1024;
@@ -110,7 +111,7 @@ const MAX_DEFLATE_BLOCKS: usize = 1_000_000;
 /// Streaming SSE responses compressed with per-chunk `Z_SYNC_FLUSH` (e.g. long
 /// Claude Opus `xhigh` turns) emit an empty stored block per SSE event; 262,144
 /// accommodates multi-minute streaming turns while still bounding empty-block bombs.
-const MAX_EMPTY_DEFLATE_BLOCKS: usize = 262_144;
+pub(crate) const MAX_EMPTY_DEFLATE_BLOCKS: usize = 262_144;
 
 /// Maximum preview length (in Unicode scalar values) for request/response text summaries.
 const PREVIEW_MAX_CHARS: usize = 240;
@@ -673,7 +674,7 @@ pub(crate) fn is_http_tchar(b: u8) -> bool {
 }
 
 /// Trims ONLY HTTP OWS (SP `0x20` and HTAB `0x09`) from start and end.
-fn trim_http_ows(s: &str) -> &str {
+pub(crate) fn trim_http_ows(s: &str) -> &str {
     s.trim_matches(|c| c == ' ' || c == '\t')
 }
 
@@ -746,7 +747,7 @@ pub(crate) fn validate_request_target(target: &str) -> Result<()> {
     Ok(())
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
+pub(crate) fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
@@ -1831,14 +1832,14 @@ enum ExpectHeader {
     Unsupported,
 }
 
-struct ParsedRequestHead<'a> {
-    request_line: &'a str,
-    method: &'a str,
-    target: &'a str,
-    headers: Vec<(&'a str, &'a str)>,
+pub(crate) struct ParsedRequestHead<'a> {
+    pub(crate) request_line: &'a str,
+    pub(crate) method: &'a str,
+    pub(crate) target: &'a str,
+    pub(crate) headers: Vec<(&'a str, &'a str)>,
     host_count: usize,
-    is_chunked: bool,
-    content_length: Option<usize>,
+    pub(crate) is_chunked: bool,
+    pub(crate) content_length: Option<usize>,
     expect: Option<ExpectHeader>,
 }
 
@@ -2661,23 +2662,28 @@ pub(crate) struct ReadHttpRequestHead {
     pub content_length: Option<usize>,
 }
 
+/// Keep method, target and header values borrowed from the caller's zeroizing buffer.
+pub(crate) fn parse_request_head_for_read(
+    raw_head: &[u8],
+) -> std::result::Result<ParsedRequestHead<'_>, HttpRequestReadError> {
+    let parsed =
+        parse_strict_http_request_head(raw_head).map_err(HttpRequestReadError::Malformed)?;
+    if parsed.expect == Some(ExpectHeader::Unsupported) {
+        return Err(HttpRequestReadError::ExpectationFailed);
+    }
+    Ok(parsed)
+}
+
 /// Strictly validates an already-read raw HTTP/1.1 request head (`<= 16 KiB`) without
 /// acknowledging `Expect: 100-continue` or reading any request body bytes (`[R13-HTTP-H1]`).
 pub(crate) fn parse_http_request_head_only(
     raw_head: Zeroizing<Vec<u8>>,
 ) -> std::result::Result<ReadHttpRequestHead, HttpRequestReadError> {
-    let (is_chunked, content_length, expect) = {
-        let parsed =
-            parse_strict_http_request_head(&raw_head).map_err(HttpRequestReadError::Malformed)?;
-        (parsed.is_chunked, parsed.content_length, parsed.expect)
-    };
-    if matches!(expect, Some(ExpectHeader::Unsupported)) {
-        return Err(HttpRequestReadError::ExpectationFailed);
-    }
+    let parsed = parse_request_head_for_read(&raw_head)?;
     Ok(ReadHttpRequestHead {
+        is_chunked: parsed.is_chunked,
+        content_length: parsed.content_length,
         raw_head,
-        is_chunked,
-        content_length,
     })
 }
 
@@ -2727,62 +2733,63 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnMut(&[u8]) -> Result<()>,
 {
-    let (is_chunked, content_length, expect) = {
-        let parsed =
-            parse_strict_http_request_head(&raw_head).map_err(HttpRequestReadError::Malformed)?;
-        (parsed.is_chunked, parsed.content_length, parsed.expect)
-    };
+    let parsed = parse_request_head_for_read(&raw_head)?;
+    let body = read_parsed_request_body_with_trailer_hook(
+        stream,
+        &parsed,
+        idle_read_timeout,
+        interim_write_timeout,
+        on_trailer,
+    )
+    .await?;
+    Ok((std::mem::take(&mut *raw_head), body))
+}
 
-    if !is_chunked
-        && let Some(cl) = content_length
-        && cl > MAX_BODY_BYTES
-    {
-        return Err(HttpRequestReadError::Malformed(anyhow::anyhow!(
-            "HTTP request body ({cl} B) exceeds limit ({MAX_BODY_BYTES} B)"
-        )));
+/// Read only the body of a validated head. Credential recording and head parsing must
+/// finish before acknowledging Expect or polling the upload stream.
+pub(crate) async fn read_parsed_request_body_with_trailer_hook<S, F>(
+    stream: &mut S,
+    parsed: &ParsedRequestHead<'_>,
+    idle_read_timeout: Option<Duration>,
+    interim_write_timeout: Option<Duration>,
+    on_trailer: F,
+) -> std::result::Result<Vec<u8>, HttpRequestReadError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut(&[u8]) -> Result<()>,
+{
+    if parsed.expect == Some(ExpectHeader::Continue100) {
+        let write_fut = async {
+            stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+            stream.flush().await
+        };
+        match interim_write_timeout {
+            Some(limit) => match timeout(limit, write_fut).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(HttpRequestReadError::Io(err)),
+                Err(_) => return Err(HttpRequestReadError::IdleTimeout),
+            },
+            None => write_fut.await.map_err(HttpRequestReadError::Io)?,
+        }
     }
 
-    match expect {
-        Some(ExpectHeader::Unsupported) => {
-            return Err(HttpRequestReadError::ExpectationFailed);
-        }
-        Some(ExpectHeader::Continue100) => {
-            let write_fut = async {
-                stream
-                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-                    .await?;
-                stream.flush().await
-            };
-            match interim_write_timeout {
-                Some(limit) => match timeout(limit, write_fut).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => return Err(HttpRequestReadError::Io(err)),
-                    Err(_) => return Err(HttpRequestReadError::IdleTimeout),
-                },
-                None => write_fut.await.map_err(HttpRequestReadError::Io)?,
-            }
-        }
-        None => {}
-    }
-
-    if is_chunked {
-        let body = read_chunked_body_exact_with_timeout_and_trailer_hook(
+    if parsed.is_chunked {
+        return read_chunked_body_exact_with_timeout_and_trailer_hook(
             stream,
             idle_read_timeout,
             on_trailer,
         )
-        .await?;
-        return Ok((std::mem::take(&mut *raw_head), body));
+        .await;
     }
 
-    let cl = content_length.unwrap_or(0);
+    let cl = parsed.content_length.unwrap_or(0);
     let mut body = Vec::new();
     if cl > 0 {
         let mut scratch = Zeroizing::new(vec![0u8; cl.min(READ_CHUNK_BYTES)]);
         read_exact_incremental_with_timeout(stream, &mut body, cl, idle_read_timeout, &mut scratch)
             .await?;
     }
-    Ok((std::mem::take(&mut *raw_head), body))
+    Ok(body)
 }
 
 /// Validates an already-read raw HTTP/1.1 request head, handles `Expect: 100-continue` (or rejects
@@ -2903,21 +2910,17 @@ pub async fn read_http_request<R: AsyncRead + Unpin>(
         }
     };
 
-    let Some(mut raw_head) = read_http_head_with_timeout(r, None)
+    let Some(raw_head) = read_http_head_with_timeout(r, None)
         .await
         .map_err(map_err)?
     else {
         return Ok(None);
     };
-
-    let (is_chunked, content_length, expect) = {
-        let parsed = parse_strict_http_request_head(&raw_head)?;
-        (parsed.is_chunked, parsed.content_length, parsed.expect)
-    };
-
-    if expect == Some(ExpectHeader::Unsupported) {
-        bail!("unsupported HTTP Expect header value");
-    }
+    let ReadHttpRequestHead {
+        mut raw_head,
+        is_chunked,
+        content_length,
+    } = parse_http_request_head_only(raw_head).map_err(map_err)?;
 
     if is_chunked {
         let body = read_chunked_body_exact_with_timeout(r, None)
@@ -2970,7 +2973,6 @@ async fn read_crlf_line_into_with_timeout<R: AsyncRead + Unpin>(
     max_len: usize,
     idle_timeout: Option<Duration>,
 ) -> std::result::Result<(), HttpRequestReadError> {
-    line.zeroize();
     line.zeroize();
     let mut byte = [0u8; 1];
     loop {
@@ -3259,6 +3261,7 @@ pub fn zstd_decode_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
 /// Encodes `new_body` using the smallest wire representation among `PrefixSuffixDelta`
 /// (computed first when `prev_body` is available), `ZstdFull`, and `Raw`.
 pub fn encode_body_delta(prev_body: Option<&[u8]>, new_body: &[u8]) -> BodyPayload {
+    const MIN_SAVINGS: usize = 32;
     let raw = BodyPayload::Raw(new_body.to_vec());
     let mut best_size = payload_wire_size(&raw);
     let mut best = raw;
@@ -3274,34 +3277,37 @@ pub fn encode_body_delta(prev_body: Option<&[u8]>, new_body: &[u8]) -> BodyPaylo
             &new_body[new_body.len() - max_suffix..],
         );
 
-        let middle = &new_body[prefix_len..new_body.len() - suffix_len];
-        let (middle_zstd, encoded_middle) = match zstd::encode_all(middle, 3) {
-            Ok(z) if z.len() + 32 <= middle.len() => (true, z),
-            _ => (false, middle.to_vec()),
-        };
-        let prev_body_sha256: [u8; 32] = Sha256::digest(prev).into();
+        // Below this threshold the shared bytes cannot even pay for the previous-body digest.
+        let shared = prefix_len + suffix_len;
+        if shared >= MIN_SAVINGS {
+            let middle = &new_body[prefix_len..new_body.len() - suffix_len];
+            let (middle_zstd, encoded_middle) = if middle.len() >= MIN_SAVINGS
+                && let Ok(z) = zstd::encode_all(middle, 3)
+                && z.len() + MIN_SAVINGS <= middle.len()
+            {
+                (true, z)
+            } else {
+                (false, middle.to_vec())
+            };
+            let prev_body_sha256: [u8; 32] = Sha256::digest(prev).into();
 
-        let delta = BodyPayload::PrefixSuffixDelta {
-            prev_body_sha256,
-            prefix_len,
-            suffix_len,
-            middle_zstd,
-            middle: encoded_middle,
-        };
-        let delta_size = payload_wire_size(&delta);
-        if delta_size < best_size {
-            best_size = delta_size;
-            best = delta;
-        }
+            let delta = BodyPayload::PrefixSuffixDelta {
+                prev_body_sha256,
+                prefix_len,
+                suffix_len,
+                middle_zstd,
+                middle: encoded_middle,
+            };
+            let delta_size = payload_wire_size(&delta);
+            if delta_size < best_size {
+                best_size = delta_size;
+                best = delta;
+            }
 
-        // When the delta already reuses at least half of `new_body` and shrunk the payload
-        // substantially, skip compressing the entire multi-megabyte `new_body` with zstd.
-        let shared = prefix_len.saturating_add(suffix_len);
-        if shared > 0
-            && shared >= new_body.len() / 2
-            && best_size <= (new_body.len() as u64) / 2 + 128
-        {
-            skip_zstd_full = true;
+            // When the delta already reuses at least half of `new_body` and shrunk the payload
+            // substantially, skip compressing the entire multi-megabyte `new_body` with zstd.
+            skip_zstd_full =
+                shared >= new_body.len() / 2 && best_size <= (new_body.len() as u64) / 2 + 128;
         }
     }
 
@@ -4129,14 +4135,12 @@ impl HttpResponseStreamTracker {
             .status_code
             .ok_or_else(|| anyhow::anyhow!("missing HTTP response status code"))?;
 
-        let dechunked: Vec<u8> = match &self.framing {
+        let dechunked: &[u8] = match &self.framing {
             ResponseFraming::ReadingHeaders => bail!("HTTP response headers never completed"),
-            ResponseFraming::ZeroBody => Vec::new(),
-            ResponseFraming::ContentLength(cl) => {
-                self.raw[self.body_start..self.body_start + *cl].to_vec()
-            }
-            ResponseFraming::Chunked(st) => st.decoded_body.clone(),
-            ResponseFraming::UntilEof => self.raw[self.body_start..].to_vec(),
+            ResponseFraming::ZeroBody => &[],
+            ResponseFraming::ContentLength(cl) => &self.raw[self.body_start..self.body_start + *cl],
+            ResponseFraming::Chunked(st) => &st.decoded_body,
+            ResponseFraming::UntilEof => &self.raw[self.body_start..],
         };
 
         let content_encoding_joined: Option<String> = {
@@ -4153,9 +4157,8 @@ impl HttpResponseStreamTracker {
                 Some(parts.join(", "))
             }
         };
-        let decoded_body =
-            decode_content_encoding(&dechunked, content_encoding_joined.as_deref())
-                .context("failed to decode HTTP response Content-Encoding")?;
+        let decoded_body = decode_content_encoding(dechunked, content_encoding_joined.as_deref())
+            .context("failed to decode HTTP response Content-Encoding")?;
 
         let content_type = self
             .headers
@@ -4187,7 +4190,7 @@ impl HttpResponseStreamTracker {
             raw_final_secret_headers: self.final_secret_headers.clone(),
             extra_secret_header_values,
             extra_secret_headers: self.accumulated_extra_secret_headers.clone(),
-            body: decoded_body,
+            body: decoded_body.into_owned(),
             response_model: summary.model,
             response_model_conflict: summary.model_conflict,
             response_text_preview,
@@ -4672,39 +4675,21 @@ pub fn parse_request_model_and_summary(
         return (None, String::new());
     }
 
-    let decoded_owned: Vec<u8>;
-    let json_bytes: &[u8] = match content_encoding {
-        Some(enc) => match decode_content_encoding(body, Some(enc)) {
-            Ok(v) => {
-                decoded_owned = v;
-                &decoded_owned
-            }
-            Err(_) => return (None, String::new()),
-        },
-        None => {
-            if body.starts_with(&[0x1f, 0x8b]) {
-                match gunzip(body) {
-                    Ok(v) => {
-                        decoded_owned = v;
-                        &decoded_owned
-                    }
-                    Err(_) => return (None, String::new()),
-                }
-            } else if body.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-                match zstd_decode_bounded(body, MAX_DECOMPRESSED_BYTES) {
-                    Ok(v) => {
-                        decoded_owned = v;
-                        &decoded_owned
-                    }
-                    Err(_) => return (None, String::new()),
-                }
-            } else {
-                body
-            }
+    let encoding = content_encoding.or_else(|| {
+        if body.starts_with(&[0x1f, 0x8b]) {
+            Some("gzip")
+        } else if body.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+            Some("zstd")
+        } else {
+            None
         }
+    });
+    let Ok(json_bytes) = decode_content_encoding(body, encoding) else {
+        return (None, String::new());
     };
-
-    let trimmed_json = json_bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(json_bytes);
+    let trimmed_json = json_bytes
+        .strip_prefix(&[0xef, 0xbb, 0xbf])
+        .unwrap_or(&json_bytes);
     let Ok(val) = crate::policy::parse_json_value_no_duplicate_keys(trimmed_json) else {
         return (None, String::new());
     };
@@ -4879,7 +4864,7 @@ pub fn redact_headers_for_receipt(headers: &[(String, String)]) -> Vec<(String, 
         .collect()
 }
 
-fn trim_ascii_ows_bytes(mut s: &[u8]) -> &[u8] {
+pub(crate) fn trim_ascii_ows_bytes(mut s: &[u8]) -> &[u8] {
     while let Some((&first, rest)) = s.split_first() {
         if first == b' ' || first == b'\t' {
             s = rest;
@@ -4898,20 +4883,9 @@ fn trim_ascii_ows_bytes(mut s: &[u8]) -> &[u8] {
 }
 
 #[derive(Default)]
-struct AggregateCandidateBudget {
-    count: usize,
-    total_bytes: usize,
-    /// Cross-secret SHA-256 deduplication set so identical tokens/claims across staged credentials,
-    /// live request headers, and rotated sessions are neither double-charged against the aggregate
-    /// raw/encoded budgets nor expanded twice into the Aho-Corasick automaton.
-    seen_digests: HashSet<[u8; 32]>,
-    exceeded: bool,
-}
-
-#[derive(Default)]
 struct SecretCandidateSet {
     items: Vec<Vec<u8>>,
-    #[cfg(test)]
+    by_digest: HashMap<[u8; 32], Vec<usize>>,
     total_bytes: usize,
     budget_exceeded: bool,
     incomplete_inspection: bool,
@@ -4926,43 +4900,26 @@ impl Drop for SecretCandidateSet {
 }
 
 impl SecretCandidateSet {
-    fn push_slice_with_budget(
-        &mut self,
-        val: &[u8],
-        agg: &mut AggregateCandidateBudget,
-    ) -> bool {
+    fn push_slice_with_budget(&mut self, val: &[u8]) -> bool {
         if val.len() < MIN_SECRET_SLICE_LEN {
             return true;
         }
-        if self.budget_exceeded || agg.exceeded {
-            self.budget_exceeded = true;
-            agg.exceeded = true;
+        if self.budget_exceeded {
             return false;
         }
-        if self.items.iter().any(|existing| existing.as_slice() == val) {
+        let digest = Sha256::digest(val).into();
+        let indices = self.by_digest.entry(digest).or_default();
+        if indices.iter().any(|&i| self.items[i] == val) {
             return true;
         }
-        let digest: [u8; 32] = Sha256::digest(val).into();
-        if agg.seen_digests.contains(&digest) {
-            return true;
-        }
-        if agg.count >= MAX_SECRET_CANDIDATES
-            || agg
-                .total_bytes
-                .checked_add(val.len())
-                .is_none_or(|n| n > MAX_SECRET_CANDIDATE_TOTAL_BYTES)
+        if self.items.len() >= MAX_SECRET_CANDIDATES
+            || self.total_bytes.saturating_add(val.len()) > MAX_SECRET_CANDIDATE_TOTAL_BYTES
         {
             self.budget_exceeded = true;
-            agg.exceeded = true;
             return false;
         }
-        agg.count += 1;
-        agg.total_bytes += val.len();
-        agg.seen_digests.insert(digest);
-        #[cfg(test)]
-        {
-            self.total_bytes += val.len();
-        }
+        self.total_bytes += val.len();
+        indices.push(self.items.len());
         self.items.push(val.to_vec());
         true
     }
@@ -5383,15 +5340,14 @@ fn collect_jwt_claim_strings(
     depth: usize,
     in_identity_key: bool,
     out: &mut SecretCandidateSet,
-    agg: &mut AggregateCandidateBudget,
 ) {
-    if out.budget_exceeded || out.incomplete_inspection || agg.exceeded {
+    if out.budget_exceeded || out.incomplete_inspection {
         return;
     }
     match val {
         Value::Object(map) => {
             for (k, v) in map {
-                if out.budget_exceeded || out.incomplete_inspection || agg.exceeded {
+                if out.budget_exceeded || out.incomplete_inspection {
                     return;
                 }
                 let is_identity_key = matches!(
@@ -5402,14 +5358,14 @@ fn collect_jwt_claim_strings(
                     Value::String(s) if is_identity_key => {
                         let t = s.trim();
                         if t.len() >= MIN_SECRET_SLICE_LEN
-                            && !out.push_slice_with_budget(t.as_bytes(), agg)
+                            && !out.push_slice_with_budget(t.as_bytes())
                         {
                             return;
                         }
                     }
                     Value::Object(child_map) => {
                         if depth < 4 {
-                            collect_jwt_claim_strings(v, depth + 1, false, out, agg);
+                            collect_jwt_claim_strings(v, depth + 1, false, out);
                         } else if !child_map.is_empty() {
                             // [R12-HTTP-M1 / R13-HTTP-M4] Fail closed rather than silently
                             // skipping nested JWT claims past the traversal depth cap.
@@ -5419,7 +5375,7 @@ fn collect_jwt_claim_strings(
                     }
                     Value::Array(child_arr) => {
                         if depth < 4 {
-                            collect_jwt_claim_strings(v, depth + 1, is_identity_key, out, agg);
+                            collect_jwt_claim_strings(v, depth + 1, is_identity_key, out);
                         } else if !child_arr.is_empty() {
                             // [R13-HTTP-M4] Fail closed rather than silently skipping nonempty
                             // arrays past the traversal depth cap.
@@ -5433,21 +5389,21 @@ fn collect_jwt_claim_strings(
         }
         Value::Array(arr) => {
             for elem in arr {
-                if out.budget_exceeded || out.incomplete_inspection || agg.exceeded {
+                if out.budget_exceeded || out.incomplete_inspection {
                     return;
                 }
                 match elem {
                     Value::String(s) if in_identity_key => {
                         let t = s.trim();
                         if t.len() >= MIN_SECRET_SLICE_LEN
-                            && !out.push_slice_with_budget(t.as_bytes(), agg)
+                            && !out.push_slice_with_budget(t.as_bytes())
                         {
                             return;
                         }
                     }
                     Value::Object(child_map) => {
                         if depth < 4 {
-                            collect_jwt_claim_strings(elem, depth + 1, false, out, agg);
+                            collect_jwt_claim_strings(elem, depth + 1, false, out);
                         } else if !child_map.is_empty() {
                             // [R13-HTTP-M4] Fail closed rather than silently skipping nonempty
                             // objects inside arrays past the traversal depth cap.
@@ -5457,7 +5413,7 @@ fn collect_jwt_claim_strings(
                     }
                     Value::Array(child_arr) => {
                         if depth < 4 {
-                            collect_jwt_claim_strings(elem, depth + 1, in_identity_key, out, agg);
+                            collect_jwt_claim_strings(elem, depth + 1, in_identity_key, out);
                         } else if !child_arr.is_empty() {
                             // [R13-HTTP-M4] Fail closed rather than silently skipping nested
                             // nonempty arrays past the traversal depth cap.
@@ -5473,12 +5429,8 @@ fn collect_jwt_claim_strings(
     }
 }
 
-fn extract_jwt_claim_needles(
-    payload_b64: &[u8],
-    out: &mut SecretCandidateSet,
-    agg: &mut AggregateCandidateBudget,
-) {
-    if out.budget_exceeded || out.incomplete_inspection || agg.exceeded {
+fn extract_jwt_claim_needles(payload_b64: &[u8], out: &mut SecretCandidateSet) {
+    if out.budget_exceeded || out.incomplete_inspection {
         return;
     }
     let Some(raw) = base64_decode_flexible(payload_b64) else {
@@ -5507,57 +5459,52 @@ fn extract_jwt_claim_needles(
             return;
         }
     };
-    collect_jwt_claim_strings(&val, 0, false, out, agg);
+    collect_jwt_claim_strings(&val, 0, false, out);
 }
 
-fn extract_basic_auth_needles(
-    secret: &[u8],
-    out: &mut SecretCandidateSet,
-    agg: &mut AggregateCandidateBudget,
-) {
-    let push_basic_decoded = |b64: &[u8],
-                              require_utf8_colon: bool,
-                              out: &mut SecretCandidateSet,
-                              agg: &mut AggregateCandidateBudget| {
-        if out.budget_exceeded || agg.exceeded {
-            return;
-        }
-        let Some(raw) = base64_decode_flexible(b64) else {
-            return;
+fn extract_basic_auth_needles(secret: &[u8], out: &mut SecretCandidateSet) {
+    let push_basic_decoded =
+        |b64: &[u8], require_utf8_colon: bool, out: &mut SecretCandidateSet| {
+            if out.budget_exceeded {
+                return;
+            }
+            let Some(raw) = base64_decode_flexible(b64) else {
+                return;
+            };
+            let decoded = Zeroizing::new(raw);
+            if require_utf8_colon {
+                if decoded.len() < MIN_SECRET_SLICE_LEN {
+                    return;
+                }
+                // Allow RFC 7617 UTF-8 `user:password` credentials (without C0/C1/DEL control
+                // chars) while rejecting arbitrary binary blobs.
+                let Ok(decoded_str) = std::str::from_utf8(&decoded) else {
+                    return;
+                };
+                if decoded_str.chars().any(char::is_control) {
+                    return;
+                }
+                let Some(colon) = decoded.iter().position(|&b| b == b':') else {
+                    return;
+                };
+                if colon + 1 >= decoded.len() {
+                    return;
+                }
+            }
+            if decoded.len() >= MIN_SECRET_SLICE_LEN && !out.push_slice_with_budget(&decoded) {
+                return;
+            }
+            if let Some(colon) = decoded.iter().position(|&b| b == b':') {
+                let pw = &decoded[colon + 1..];
+                if pw.len() >= MIN_SECRET_SLICE_LEN {
+                    let _ = out.push_slice_with_budget(pw);
+                }
+            }
         };
-        let decoded = Zeroizing::new(raw);
-        if require_utf8_colon {
-            if decoded.len() < MIN_SECRET_SLICE_LEN {
-                return;
-            }
-            // Allow RFC 7617 UTF-8 `user:password` credentials (without C0/C1/DEL control
-            // chars) while rejecting arbitrary binary blobs.
-            let Ok(decoded_str) = std::str::from_utf8(&decoded) else {
-                return;
-            };
-            if decoded_str.chars().any(char::is_control) {
-                return;
-            }
-            let Some(colon) = decoded.iter().position(|&b| b == b':') else {
-                return;
-            };
-            if colon + 1 >= decoded.len() {
-                return;
-            }
-        }
-        if decoded.len() >= MIN_SECRET_SLICE_LEN && !out.push_slice_with_budget(&decoded, agg) {
-            return;
-        }
-        if let Some(colon) = decoded.iter().position(|&b| b == b':') {
-            let pw = &decoded[colon + 1..];
-            if pw.len() >= MIN_SECRET_SLICE_LEN {
-                let _ = out.push_slice_with_budget(pw, agg);
-            }
-        }
-    };
 
     let trimmed = trim_ascii_ows_bytes(secret);
-    let rest = if trimmed.len() > 20 && trimmed[..20].eq_ignore_ascii_case(b"proxy-authorization:") {
+    let rest = if trimmed.len() > 20 && trimmed[..20].eq_ignore_ascii_case(b"proxy-authorization:")
+    {
         trim_ascii_ows_bytes(&trimmed[20..])
     } else if trimmed.len() > 14 && trimmed[..14].eq_ignore_ascii_case(b"authorization:") {
         trim_ascii_ows_bytes(&trimmed[14..])
@@ -5569,11 +5516,11 @@ fn extract_basic_auth_needles(
         // Known RFC 7617 Basic scheme: decode unconditionally (supporting UTF-8, ISO-8859-1,
         // and empty-username `:password` credentials without ASCII-only heuristics).
         let b64 = trim_ascii_ows_bytes(&rest[6..]);
-        push_basic_decoded(b64, false, out, agg);
+        push_basic_decoded(b64, false, out);
     } else {
         // Untyped fallback for standalone `<b64>` slices (e.g., from `SplitRequest::secret_slices()`
         // where `"Basic "` remained in the public header template).
-        push_basic_decoded(trimmed, true, out, agg);
+        push_basic_decoded(trimmed, true, out);
     }
 }
 
@@ -5596,7 +5543,6 @@ fn is_api_key_token_delim(b: u8) -> bool {
 fn extract_embedded_api_key_needles(
     buf: &[u8],
     out: &mut SecretCandidateSet,
-    agg: &mut AggregateCandidateBudget,
 ) {
     // Scan ALL candidate key boundaries across every token in ONE single forward pass, emitting a
     // bounded fixed-length 12-byte needle per distinct match (deduplicated in O(1) so repeated
@@ -5604,7 +5550,7 @@ fn extract_embedded_api_key_needles(
     // never silently dropped and overflow triggers fail-closed budget exhaustion).
     let mut i = 0usize;
     while i < buf.len() {
-        if out.budget_exceeded || agg.exceeded {
+        if out.budget_exceeded {
             return;
         }
         while i < buf.len() && is_api_key_token_delim(buf[i]) {
@@ -5621,13 +5567,13 @@ fn extract_embedded_api_key_needles(
 
         let max_start = token.len() - 12;
         for rel in 0..=max_start {
-            if out.budget_exceeded || agg.exceeded {
+            if out.budget_exceeded {
                 return;
             }
             if rel == 0 || !token[rel - 1].is_ascii_alphanumeric() {
                 let tail = &token[rel..];
                 if API_KEY_PREFIXES.iter().any(|pfx| tail.starts_with(pfx))
-                    && !out.push_slice_with_budget(&tail[..12], agg)
+                    && !out.push_slice_with_budget(&tail[..12])
                 {
                     return;
                 }
@@ -5638,8 +5584,7 @@ fn extract_embedded_api_key_needles(
 
 #[cfg(test)]
 fn extract_secret_candidates(secret: &[u8]) -> SecretCandidateSet {
-    let mut agg = AggregateCandidateBudget::default();
-    extract_typed_secret_candidates_with_budget(None, secret, &mut agg)
+    extract_typed_secret_candidates_with_budget(None, secret)
 }
 
 fn is_public_http_auth_scheme(bytes: &[u8]) -> bool {
@@ -5661,7 +5606,6 @@ fn is_public_http_auth_scheme(bytes: &[u8]) -> bool {
 fn extract_typed_secret_candidates_with_budget(
     header_name: Option<&str>,
     secret: &[u8],
-    agg: &mut AggregateCandidateBudget,
 ) -> SecretCandidateSet {
     let mut candidates = SecretCandidateSet::default();
     if secret.len() < MIN_SECRET_SLICE_LEN {
@@ -5692,14 +5636,11 @@ fn extract_typed_secret_candidates_with_budget(
         return candidates;
     }
 
-    let push_candidate = |candidates: &mut SecretCandidateSet,
-                          slice: &[u8],
-                          agg: &mut AggregateCandidateBudget|
-     -> bool {
+    let push_candidate = |candidates: &mut SecretCandidateSet, slice: &[u8]| -> bool {
         if is_auth_challenge && is_public_http_auth_scheme(slice) {
             return true;
         }
-        candidates.push_slice_with_budget(slice, agg)
+        candidates.push_slice_with_budget(slice)
     };
 
     // 1. Collect base candidates: full secret, post-scheme token (trimming extra spaces),
@@ -5718,29 +5659,29 @@ fn extract_typed_secret_candidates_with_budget(
     };
 
     if is_ws_protocol {
-        if !candidates.push_slice_with_budget(secret, agg) {
+        if !candidates.push_slice_with_budget(secret) {
             return candidates;
         }
         for part in secret.split(|&b| b == b',') {
             let tok = trim_ascii_ows_bytes(part);
-            if !tok.is_empty() && !candidates.push_slice_with_budget(tok, agg) {
+            if !tok.is_empty() && !candidates.push_slice_with_budget(tok) {
                 return candidates;
             }
         }
     } else if !is_structured_cookie {
-        if !push_candidate(&mut candidates, secret, agg) {
+        if !push_candidate(&mut candidates, secret) {
             return candidates;
         }
         if let Some(sp) = secret.iter().position(|&b| b == b' ') {
             let tail = trim_ascii_ows_bytes(&secret[sp + 1..]);
-            if !push_candidate(&mut candidates, tail, agg) {
+            if !push_candidate(&mut candidates, tail) {
                 return candidates;
             }
         }
     }
 
-    extract_basic_auth_needles(secret, &mut candidates, agg);
-    if candidates.budget_exceeded || agg.exceeded {
+    extract_basic_auth_needles(secret, &mut candidates);
+    if candidates.budget_exceeded {
         return candidates;
     }
 
@@ -5757,10 +5698,10 @@ fn extract_typed_secret_candidates_with_budget(
                 if val.len() >= 2 && val.first() == Some(&b'"') && val.last() == Some(&b'"') {
                     val = &val[1..val.len() - 1];
                 }
-                if !candidates.push_slice_with_budget(val, agg) {
+                if !candidates.push_slice_with_budget(val) {
                     return candidates;
                 }
-            } else if !candidates.push_slice_with_budget(pair, agg) {
+            } else if !candidates.push_slice_with_budget(pair) {
                 return candidates;
             }
         }
@@ -5782,14 +5723,14 @@ fn extract_typed_secret_candidates_with_budget(
                 if val.len() >= 2 && val.first() == Some(&b'"') && val.last() == Some(&b'"') {
                     val = &val[1..val.len() - 1];
                 }
-                if !push_candidate(&mut candidates, val, agg) {
+                if !push_candidate(&mut candidates, val) {
                     return candidates;
                 }
             } else {
                 if is_untyped && idx > 0 && is_set_cookie_flag(pair) {
                     continue;
                 }
-                if !push_candidate(&mut candidates, pair, agg) {
+                if !push_candidate(&mut candidates, pair) {
                     return candidates;
                 }
             }
@@ -5801,25 +5742,25 @@ fn extract_typed_secret_candidates_with_budget(
     //    `name`, `preferred_username`), plus high-entropy API key 12-byte prefixes.
     let base_count = candidates.items.len();
     for idx in 0..base_count {
-        if candidates.budget_exceeded || candidates.incomplete_inspection || agg.exceeded {
+        if candidates.budget_exceeded || candidates.incomplete_inspection {
             return candidates;
         }
         let cand = Zeroizing::new(candidates.items[idx].clone());
         if let Some((h, p, sig)) = parse_three_segment_jwt(&cand) {
-            if !candidates.push_slice_with_budget(h, agg)
-                || !candidates.push_slice_with_budget(p, agg)
-                || sig.is_some_and(|s| !candidates.push_slice_with_budget(s, agg))
+            if !candidates.push_slice_with_budget(h)
+                || !candidates.push_slice_with_budget(p)
+                || sig.is_some_and(|s| !candidates.push_slice_with_budget(s))
             {
                 return candidates;
             }
-            extract_jwt_claim_needles(p, &mut candidates, agg);
-            if candidates.budget_exceeded || candidates.incomplete_inspection || agg.exceeded {
+            extract_jwt_claim_needles(p, &mut candidates);
+            if candidates.budget_exceeded || candidates.incomplete_inspection {
                 return candidates;
             }
         }
         if API_KEY_PREFIXES.iter().any(|pfx| cand.starts_with(pfx))
             && cand.len() >= 12
-            && !candidates.push_slice_with_budget(&cand[..12], agg)
+            && !candidates.push_slice_with_budget(&cand[..12])
         {
             return candidates;
         }
@@ -5829,15 +5770,15 @@ fn extract_typed_secret_candidates_with_budget(
     } else {
         secret
     };
-    extract_embedded_api_key_needles(embedded_key_source, &mut candidates, agg);
-    if candidates.budget_exceeded || candidates.incomplete_inspection || agg.exceeded {
+    extract_embedded_api_key_needles(embedded_key_source, &mut candidates);
+    if candidates.budget_exceeded || candidates.incomplete_inspection {
         return candidates;
     }
 
     // 3. Add 16-byte slices for long candidates (>= 24 bytes).
     let expanded_count = candidates.items.len();
     for idx in 0..expanded_count {
-        if candidates.budget_exceeded || candidates.incomplete_inspection || agg.exceeded {
+        if candidates.budget_exceeded || candidates.incomplete_inspection {
             return candidates;
         }
         let cand_len = candidates.items[idx].len();
@@ -5846,7 +5787,7 @@ fn extract_typed_secret_candidates_with_budget(
                 if off + 16 <= cand_len {
                     let mut slice = Zeroizing::new([0u8; 16]);
                     slice.copy_from_slice(&candidates.items[idx][off..off + 16]);
-                    if !candidates.push_slice_with_budget(slice.as_slice(), agg) {
+                    if !candidates.push_slice_with_budget(slice.as_slice()) {
                         return candidates;
                     }
                 }
@@ -5857,7 +5798,7 @@ fn extract_typed_secret_candidates_with_budget(
     // Always keep the full raw secret as a whole-string needle even for structured cookies,
     // without slicing across cookie attribute metadata.
     if is_structured_cookie {
-        let _ = push_candidate(&mut candidates, secret, agg);
+        let _ = push_candidate(&mut candidates, secret);
     }
 
     candidates
@@ -5867,23 +5808,8 @@ fn percent_decode_lenient(hay: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     if !hay.contains(&b'%') {
         return None;
     }
-    let mut out = Zeroizing::new(Vec::with_capacity(hay.len()));
-    let mut changed = false;
-    let mut i = 0usize;
-    while i < hay.len() {
-        if hay[i] == b'%'
-            && i + 2 < hay.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(hay[i + 1]), hex_nibble(hay[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            changed = true;
-            i += 3;
-        } else {
-            out.push(hay[i]);
-            i += 1;
-        }
-    }
-    if changed { Some(out) } else { None }
+    let mut out = Zeroizing::new(hay.to_vec());
+    percent_decode_in_place(&mut out).then_some(out)
 }
 
 /// Leniently percent-decodes `buf` in place (`%XX` -> 1 byte, always shrinking `w <= r`),
@@ -5928,11 +5854,12 @@ fn parse_hex_u16(bytes: &[u8]) -> Option<u16> {
     Some((d0 << 12) | (d1 << 8) | (d2 << 4) | d3)
 }
 
-fn json_unescape_haystack(hay: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+fn json_unescape_haystack(hay: &[u8], out: &mut Vec<u8>) -> bool {
+    debug_assert!(out.is_empty());
     if !hay.contains(&b'\\') {
-        return None;
+        return false;
     }
-    let mut out = Zeroizing::new(Vec::with_capacity(hay.len()));
+    out.reserve(hay.len());
     let mut changed = false;
     let mut i = 0usize;
     while i < hay.len() {
@@ -6017,7 +5944,7 @@ fn json_unescape_haystack(hay: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
             i += 1;
         }
     }
-    if changed { Some(out) } else { None }
+    changed
 }
 
 fn url_encode_bytes(input: &[u8], uppercase: bool) -> Vec<u8> {
@@ -6065,80 +5992,67 @@ fn json_escape_bytes(input: &[u8], escape_html: bool, escape_slash: bool) -> Vec
 /// name and `Authorization` scheme context across request `Cookie`, response `Set-Cookie`, RFC
 /// 7617 Basic auth, and generic credential headers).
 ///
-/// Builds the multi-pattern Aho-Corasick automaton FIRST (returning immediately with zero
-/// haystack scratch allocations if no eligible needles exist), then processes ONE haystack at a
-/// time — immediately zeroizing and releasing each decoded scratch view before creating the next
-/// (decoding `json_then_percent` in place so peak scratch memory is bounded by at most ONE single
-/// haystack).
-///
 /// Never includes secret bytes in the returned diagnostic strings.
 pub fn scan_for_typed_secret_leaks(
     haystacks: &[(&str, &[u8])],
     secrets: &[TypedSecretSlice<'_>],
 ) -> Vec<String> {
-    let mut leaks: Vec<String> = Vec::new();
-
-    if !haystacks.iter().any(|(_, hay)| !hay.is_empty()) {
-        return leaks;
+    if haystacks.iter().all(|(_, hay)| hay.is_empty()) {
+        return Vec::new();
     }
+    match TypedSecretLeakMatcher::new(secrets) {
+        Ok(mut matcher) => matcher.scan(haystacks),
+        Err(reason) => vec![reason],
+    }
+}
 
+fn compile_secret_patterns(secrets: &[TypedSecretSlice<'_>]) -> Result<SecretAhoCorasick, String> {
     // Build ONE aggregate-budgeted multi-pattern Aho-Corasick automaton across ALL secrets
     // combined (failing closed immediately if aggregate raw-candidate or encoded-needle budgets
     // are exceeded) BEFORE allocating any decoded haystack scratch buffers.
     // Keep typed extraction independent. Identical slices share one automaton terminal
     // per encoding while every originating header retains its own diagnostic tag.
     let mut unique: Vec<(Zeroizing<Vec<u8>>, Vec<usize>)> = Vec::new();
-    let mut unique_by_digest: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut unique_by_digest: HashMap<[u8; 32], Vec<usize>> = HashMap::new();
     let mut raw_bytes = 0usize;
     let mut associations = 0usize;
     if secrets.len() > MAX_SCANNER_TAGS {
-        return vec!["secret scan source budget exceeded (fail-closed)".into()];
+        return Err("secret scan source budget exceeded (fail-closed)".into());
     }
     for (secret_idx, typed) in secrets.iter().enumerate() {
         let hdr_ctx = (!typed.header_name.is_empty()).then_some(typed.header_name);
-        let mut per_secret_budget = AggregateCandidateBudget::default();
-        let mut candidates = extract_typed_secret_candidates_with_budget(
-            hdr_ctx,
-            typed.value,
-            &mut per_secret_budget,
-        );
-        if candidates.budget_exceeded
-            || candidates.incomplete_inspection
-            || per_secret_budget.exceeded
-        {
+        let mut candidates = extract_typed_secret_candidates_with_budget(hdr_ctx, typed.value);
+        if candidates.budget_exceeded || candidates.incomplete_inspection {
             let reason = if candidates.incomplete_inspection {
                 "secret scan incomplete JWT claim inspection (fail-closed)"
             } else {
                 "secret scan candidate budget exceeded (fail-closed)"
             };
-            return vec![format!("secret #{secret_idx}: {reason}")];
+            return Err(format!("secret #{secret_idx}: {reason}"));
         }
         while let Some(raw) = candidates.items.pop() {
             let raw = Zeroizing::new(raw);
             associations = associations.saturating_add(1);
             if associations > MAX_SCANNER_TAGS {
-                return vec!["secret scan association budget exceeded (fail-closed)".into()];
+                return Err("secret scan association budget exceeded (fail-closed)".into());
             }
             let digest: [u8; 32] = Sha256::digest(raw.as_slice()).into();
-            let existing_idx = match unique_by_digest.get(&digest) {
-                Some(&u_idx) if unique[u_idx].0.as_slice() == raw.as_slice() => Some(u_idx),
-                Some(_) => unique
-                    .iter()
-                    .position(|(v, _)| v.as_slice() == raw.as_slice()),
-                None => None,
-            };
-            if let Some(u_idx) = existing_idx {
+            let indices = unique_by_digest.entry(digest).or_default();
+            if let Some(&u_idx) = indices
+                .iter()
+                .find(|&&i| unique[i].0.as_slice() == raw.as_slice())
+            {
                 unique[u_idx].1.push(secret_idx);
             } else {
                 raw_bytes = raw_bytes.saturating_add(raw.len());
                 if unique.len() == MAX_UNIQUE_CANDIDATES || raw_bytes > MAX_TOTAL_RAW_BYTES {
-                    return vec![format!(
+                    return Err(format!(
                         "secret #{secret_idx}: secret scan candidate budget exceeded (fail-closed)"
-                    )];
+                    ));
                 }
                 let u_idx = unique.len();
                 unique.push((raw, vec![secret_idx]));
-                unique_by_digest.entry(digest).or_insert(u_idx);
+                indices.push(u_idx);
             }
         }
     }
@@ -6267,9 +6181,9 @@ pub fn scan_for_typed_secret_leaks(
                 || source_cost[idx] > MAX_ENCODED_CANDIDATE_BYTES
                 || total_cost > MAX_TOTAL_ENCODED_BYTES
             {
-                return vec![format!(
+                return Err(format!(
                     "secret #{idx}: secret scan encoded needle budget exceeded (fail-closed)"
-                )];
+                ));
             }
         }
         for (list, kind) in [
@@ -6284,126 +6198,138 @@ pub fn scan_for_typed_secret_leaks(
             for needle in list {
                 tags = tags.saturating_add(sources.len());
                 if tags > MAX_SCANNER_TAGS {
-                    return vec!["secret scan output tag budget exceeded (fail-closed)".into()];
+                    return Err("secret scan output tag budget exceeded (fail-closed)".into());
                 }
                 if !ac_builder.insert(needle, &sources, kind) {
-                    return vec!["secret scan automaton budget exceeded (fail-closed)".into()];
+                    return Err("secret scan automaton budget exceeded (fail-closed)".into());
                 }
             }
         }
     }
 
-    let ac = ac_builder.build();
-    if ac.is_empty() {
-        return leaks;
+    Ok(ac_builder.build())
+}
+
+/// One response owns one automaton. Each pass gets a fresh generation and hit masks.
+/// The single decoded view is wiped before its capacity is reused, including on drop.
+pub(crate) struct TypedSecretLeakMatcher {
+    ac: SecretAhoCorasick,
+    seen_gen: Vec<u32>,
+    cur_gen: u32,
+    hits: [Vec<u8>; 4],
+    decoded: Zeroizing<Vec<u8>>,
+}
+
+impl TypedSecretLeakMatcher {
+    pub(crate) fn new(secrets: &[TypedSecretSlice<'_>]) -> Result<Self, String> {
+        let ac = compile_secret_patterns(secrets)?;
+        let count = if ac.is_empty() { 0 } else { secrets.len() };
+        Ok(Self {
+            seen_gen: vec![0; ac.nodes.len()],
+            cur_gen: 0,
+            hits: std::array::from_fn(|_| vec![0; count]),
+            decoded: Zeroizing::default(),
+            ac,
+        })
     }
 
-    let mut seen_gen = vec![0u32; ac.nodes.len()];
-    let mut cur_gen = 0u32;
-    let mut raw_hits = vec![0u8; secrets.len()];
-    let mut pd_hits = vec![0u8; secrets.len()];
-    let mut ju_hits = vec![0u8; secrets.len()];
-    let mut jp_hits = vec![0u8; secrets.len()];
-
-    // [R7-H-M8] Process ONE haystack at a time, immediately zeroizing and dropping each decoded
-    // scratch copy before allocating the next so peak scratch memory is bounded by at most ONE
-    // single haystack (never all haystacks × 3 copies simultaneously).
-    for &(label, raw) in haystacks {
-        if raw.is_empty() {
-            continue;
+    pub(crate) fn scan(&mut self, haystacks: &[(&str, &[u8])]) -> Vec<String> {
+        let mut leaks = Vec::new();
+        if self.ac.is_empty() {
+            return leaks;
         }
-
-        raw_hits.fill(0);
-        ac.scan_into(raw, 0xff, &mut raw_hits, &mut seen_gen, &mut cur_gen);
-
-        let has_pd = if let Some(pd) = percent_decode_lenient(raw) {
-            pd_hits.fill(0);
-            ac.scan_into(
-                &pd,
-                LEAK_KIND_DECODED_MASK,
-                &mut pd_hits,
-                &mut seen_gen,
-                &mut cur_gen,
-            );
-            true
-            // `pd` is zeroized and freed right here before `json_unescape_haystack` runs!
-        } else {
-            false
-        };
-
-        let (has_ju, has_jp) = if let Some(mut ju) = json_unescape_haystack(raw) {
-            ju_hits.fill(0);
-            ac.scan_into(
-                &ju,
-                LEAK_KIND_DECODED_MASK,
-                &mut ju_hits,
-                &mut seen_gen,
-                &mut cur_gen,
-            );
-            let has_jp = if percent_decode_in_place(&mut ju) {
-                jp_hits.fill(0);
-                ac.scan_into(
-                    &ju,
-                    LEAK_KIND_RAW,
-                    &mut jp_hits,
-                    &mut seen_gen,
-                    &mut cur_gen,
-                );
-                true
-            } else {
-                false
+        for &(label, raw) in haystacks {
+            if raw.is_empty() {
+                continue;
+            }
+            let mut scan = |bytes: &[u8], mask, hits: &mut [u8]| {
+                hits.fill(0);
+                self.ac
+                    .scan_into(bytes, mask, hits, &mut self.seen_gen, &mut self.cur_gen);
             };
-            (true, has_jp)
-            // `ju` is zeroized and freed right here before advancing to the next haystack!
-        } else {
-            (false, false)
-        };
+            let [raw_hits, pd_hits, ju_hits, jp_hits] = &mut self.hits;
+            scan(raw, 0xff, raw_hits);
 
-        for secret_idx in 0..secrets.len() {
-            let mask = raw_hits[secret_idx];
-            let hit_raw = (mask & LEAK_KIND_RAW) != 0;
-            if hit_raw {
-                leaks.push(format!("{label}: leaked secret #{secret_idx} (raw)"));
-            }
-            if (mask & LEAK_KIND_HEX_LOWER) != 0 {
-                leaks.push(format!("{label}: leaked secret #{secret_idx} (hex)"));
-            } else if (mask & LEAK_KIND_HEX_UPPER) != 0 {
-                leaks.push(format!("{label}: leaked secret #{secret_idx} (hex-upper)"));
-            }
-            if (mask & LEAK_KIND_B64_STD) != 0 {
-                leaks.push(format!("{label}: leaked secret #{secret_idx} (base64)"));
-            } else if (mask & LEAK_KIND_B64_URL) != 0 {
-                leaks.push(format!("{label}: leaked secret #{secret_idx} (base64-url)"));
-            }
-            if (mask & LEAK_KIND_URL) != 0 {
-                leaks.push(format!("{label}: leaked secret #{secret_idx} (url-encoded)"));
-            }
-            if (mask & LEAK_KIND_JSON) != 0 {
-                leaks.push(format!("{label}: leaked secret #{secret_idx} (json-escaped)"));
+            let buf = &mut self.decoded;
+            let mut has_pd = false;
+            if raw.contains(&b'%') {
+                buf.extend_from_slice(raw);
+                has_pd = percent_decode_in_place(buf);
+                if has_pd {
+                    scan(buf, LEAK_KIND_DECODED_MASK, pd_hits);
+                }
+                buf.as_mut_slice().zeroize();
+                buf.clear();
             }
 
-            let mut hit_decoded = false;
-            if !hit_raw && has_pd && (pd_hits[secret_idx] & !mask & LEAK_KIND_DECODED_MASK) != 0 {
-                leaks.push(format!(
-                    "{label}: leaked secret #{secret_idx} (percent-decoded)"
-                ));
-                hit_decoded = true;
+            let has_ju = json_unescape_haystack(raw, buf);
+            let mut has_jp = false;
+            if has_ju {
+                scan(buf, LEAK_KIND_DECODED_MASK, ju_hits);
+                has_jp = percent_decode_in_place(buf);
+                if has_jp {
+                    scan(buf, LEAK_KIND_RAW, jp_hits);
+                }
             }
-            if !hit_raw && has_ju && (ju_hits[secret_idx] & !mask & LEAK_KIND_DECODED_MASK) != 0 {
-                leaks.push(format!(
-                    "{label}: leaked secret #{secret_idx} (json-unescaped)"
-                ));
-                hit_decoded = true;
+            if !buf.is_empty() {
+                buf.as_mut_slice().zeroize();
+                buf.clear();
             }
-            if !hit_raw && !hit_decoded && has_jp && (jp_hits[secret_idx] & LEAK_KIND_RAW) != 0 {
-                leaks.push(format!(
-                    "{label}: leaked secret #{secret_idx} (json-percent-decoded)"
-                ));
+
+            for secret_idx in 0..raw_hits.len() {
+                let mask = raw_hits[secret_idx];
+                let hit_raw = (mask & LEAK_KIND_RAW) != 0;
+                if hit_raw {
+                    leaks.push(format!("{label}: leaked secret #{secret_idx} (raw)"));
+                }
+                if (mask & LEAK_KIND_HEX_LOWER) != 0 {
+                    leaks.push(format!("{label}: leaked secret #{secret_idx} (hex)"));
+                } else if (mask & LEAK_KIND_HEX_UPPER) != 0 {
+                    leaks.push(format!("{label}: leaked secret #{secret_idx} (hex-upper)"));
+                }
+                if (mask & LEAK_KIND_B64_STD) != 0 {
+                    leaks.push(format!("{label}: leaked secret #{secret_idx} (base64)"));
+                } else if (mask & LEAK_KIND_B64_URL) != 0 {
+                    leaks.push(format!("{label}: leaked secret #{secret_idx} (base64-url)"));
+                }
+                if (mask & LEAK_KIND_URL) != 0 {
+                    leaks.push(format!(
+                        "{label}: leaked secret #{secret_idx} (url-encoded)"
+                    ));
+                }
+                if (mask & LEAK_KIND_JSON) != 0 {
+                    leaks.push(format!(
+                        "{label}: leaked secret #{secret_idx} (json-escaped)"
+                    ));
+                }
+
+                let mut hit_decoded = false;
+                if !hit_raw && has_pd && (pd_hits[secret_idx] & !mask & LEAK_KIND_DECODED_MASK) != 0
+                {
+                    leaks.push(format!(
+                        "{label}: leaked secret #{secret_idx} (percent-decoded)"
+                    ));
+                    hit_decoded = true;
+                }
+                if !hit_raw && has_ju && (ju_hits[secret_idx] & !mask & LEAK_KIND_DECODED_MASK) != 0
+                {
+                    leaks.push(format!(
+                        "{label}: leaked secret #{secret_idx} (json-unescaped)"
+                    ));
+                    hit_decoded = true;
+                }
+                if !hit_raw && !hit_decoded && has_jp && (jp_hits[secret_idx] & LEAK_KIND_RAW) != 0
+                {
+                    leaks.push(format!(
+                        "{label}: leaked secret #{secret_idx} (json-percent-decoded)"
+                    ));
+                }
             }
         }
+
+        leaks
     }
 
-    leaks
 }
 
 /// Scans `haystacks` (labeled byte buffers) for any leak of untyped `secrets` (length >= 6 bytes)
@@ -6498,47 +6424,18 @@ fn append_preview_bounded(preview: &mut String, preview_chars: &mut usize, s: &s
 }
 
 /// Splits an SSE text stream on CRLF (`\r\n`), LF (`\n`), and standalone CR (`\r`) per WHATWG SSE.
-fn split_sse_lines(text: &str) -> impl Iterator<Item = &str> {
-    struct SseLines<'a> {
-        rest: &'a str,
-        done: bool,
-    }
-
-    impl<'a> Iterator for SseLines<'a> {
-        type Item = &'a str;
-
-        fn next(&mut self) -> Option<Self::Item> {
-            if self.done || self.rest.is_empty() {
-                self.done = true;
-                return None;
-            }
-            let bytes = self.rest.as_bytes();
-            for (i, &b) in bytes.iter().enumerate() {
-                if b == b'\r' {
-                    let line = &self.rest[..i];
-                    if bytes.get(i + 1) == Some(&b'\n') {
-                        self.rest = &self.rest[i + 2..];
-                    } else {
-                        self.rest = &self.rest[i + 1..];
-                    }
-                    return Some(line);
-                } else if b == b'\n' {
-                    let line = &self.rest[..i];
-                    self.rest = &self.rest[i + 1..];
-                    return Some(line);
-                }
-            }
-            let line = self.rest;
-            self.rest = "";
-            self.done = true;
-            Some(line)
+pub(crate) fn split_sse_lines(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
         }
-    }
-
-    SseLines {
-        rest: text,
-        done: false,
-    }
+        let Some(end) = text.find(['\r', '\n']) else {
+            return Some(std::mem::take(&mut text));
+        };
+        let (line, rest) = text.split_at(end);
+        text = rest.strip_prefix("\r\n").unwrap_or(&rest[1..]);
+        Some(line)
+    })
 }
 
 fn is_json_whitespace(c: char) -> bool {
@@ -6560,6 +6457,60 @@ fn split_ndjson_lines(s: &str) -> impl Iterator<Item = &str> {
             segment
         }
     })
+}
+
+/// Mirror the protocol's primary model candidate selection without building an unbounded string.
+fn append_gemini_preview(value: &Value, text: &mut String, chars: &mut usize) -> bool {
+    let Some(candidates) = value
+        .get("candidates")
+        .and_then(Value::as_array)
+        .or_else(|| {
+            value
+                .pointer("/response/candidates")
+                .and_then(Value::as_array)
+        })
+    else {
+        return false;
+    };
+    let Some((_, candidate)) = candidates.iter().enumerate().find(|(pos, candidate)| {
+        candidate
+            .get("index")
+            .and_then(Value::as_u64)
+            .unwrap_or(*pos as u64)
+            == 0
+    }) else {
+        return false;
+    };
+    for role in [candidate.get("role"), candidate.pointer("/content/role")]
+        .into_iter()
+        .flatten()
+    {
+        if !role.is_null()
+            && !role
+                .as_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("model"))
+        {
+            return false;
+        }
+    }
+    let Some(parts) = candidate
+        .pointer("/content/parts")
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let before = *chars;
+    for part in parts {
+        if *chars >= PREVIEW_MAX_CHARS {
+            break;
+        }
+        if part.get("thought").and_then(Value::as_bool) != Some(true)
+            && let Some(s) = part.get("text").and_then(Value::as_str)
+        {
+            append_preview_bounded(text, chars, s);
+        }
+    }
+    *chars > before
 }
 
 /// Extracts bounded preview text (or error fallback) from one SSE / NDJSON JSON object event while
@@ -6658,16 +6609,8 @@ fn apply_sse_summary_event(
                 .and_then(Value::as_str)
             {
                 append_preview_bounded(text, text_chars, s);
-            } else if let Some(s) = ev
-                .pointer("/candidates/0/content/parts/0/text")
-                .and_then(Value::as_str)
-            {
-                append_preview_bounded(text, text_chars, s);
-            } else if let Some(s) = ev
-                .pointer("/response/candidates/0/content/parts/0/text")
-                .and_then(Value::as_str)
-            {
-                append_preview_bounded(text, text_chars, s);
+            } else if append_gemini_preview(ev, text, text_chars) {
+                return;
             } else if let Some(s) = ev.get("output_text").and_then(Value::as_str) {
                 append_preview_bounded(text, text_chars, s);
             } else if let Some(output) = ev.get("output").and_then(Value::as_array) {
@@ -6751,16 +6694,8 @@ fn extract_json_value_preview(
                 .and_then(Value::as_str)
             {
                 append_preview_bounded(text, text_chars, s);
-            } else if let Some(s) = v
-                .pointer("/candidates/0/content/parts/0/text")
-                .and_then(Value::as_str)
-            {
-                append_preview_bounded(text, text_chars, s);
-            } else if let Some(s) = v
-                .pointer("/response/candidates/0/content/parts/0/text")
-                .and_then(Value::as_str)
-            {
-                append_preview_bounded(text, text_chars, s);
+            } else {
+                append_gemini_preview(v, text, text_chars);
             }
         }
         _ => {}
@@ -7113,7 +7048,7 @@ fn summarize_response_body(content_type: &str, body: &[u8]) -> ResponseSummary {
         SummaryFraming::Json => (parse_json_preview(body_no_bom).unwrap_or_default(), false, true),
         SummaryFraming::Auto => {
             let stream_cow = match std::str::from_utf8(body_no_bom) {
-                Ok(s) => std::borrow::Cow::Borrowed(s),
+                Ok(s) => Cow::Borrowed(s),
                 Err(_) => String::from_utf8_lossy(body_no_bom),
             };
             // [R10-HTTP-M4] Share the policy parser's SSE preamble detection (comments `:`, blank
@@ -7182,45 +7117,44 @@ fn response_model_text(content_type: &str, body: &[u8]) -> (Option<String>, Stri
 // Content-Encoding decoding (zstd + pure-Rust RFC 1952 gzip / RFC 1951 DEFLATE)
 // ============================================================================
 
-fn decode_content_encoding(body: &[u8], content_encoding: Option<&str>) -> Result<Vec<u8>> {
-    let Some(enc) = content_encoding else {
-        return Ok(body.to_vec());
-    };
-    if body.is_empty() {
-        return Ok(Vec::new());
-    }
-    let tokens: Vec<String> = enc
+pub(crate) fn content_encoding_tokens(
+    value: &str,
+) -> impl DoubleEndedIterator<Item = &str> + Clone {
+    value
         .split(',')
-        .map(|t| trim_http_ows(t).to_ascii_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
-    if tokens.is_empty() {
-        return Ok(body.to_vec());
-    }
+        .map(trim_http_ows)
+        .filter(|token| !token.is_empty())
+}
 
-    let non_identity = tokens.iter().filter(|t| t.as_str() != "identity").count();
+fn decode_content_encoding<'a>(
+    body: &'a [u8],
+    content_encoding: Option<&str>,
+) -> Result<Cow<'a, [u8]>> {
+    let Some(enc) = content_encoding.filter(|_| !body.is_empty()) else {
+        return Ok(Cow::Borrowed(body));
+    };
+    let tokens = content_encoding_tokens(enc).filter(|t| !t.eq_ignore_ascii_case("identity"));
+    let non_identity = tokens.clone().count();
     if non_identity > MAX_CONTENT_ENCODING_LAYERS {
         bail!(
             "Content-Encoding exceeds maximum stacked layers ({non_identity} > {MAX_CONTENT_ENCODING_LAYERS})"
         );
     }
 
-    // RFC 9110 §8.4: codings are listed in the order applied; decode in reverse order (outermost first).
-    let mut current = body.to_vec();
-    for coding in tokens.iter().rev() {
-        match coding.as_str() {
-            "identity" => {}
-            "zstd" => {
-                current = zstd_decode_bounded(&current, MAX_DECOMPRESSED_BYTES)
-                    .context("zstd decode body")?;
-            }
-            "gzip" | "x-gzip" => {
-                current = gunzip(&current).context("gzip decode body")?;
-            }
-            other => {
-                bail!("unsupported Content-Encoding {other:?}; only identity, gzip/x-gzip, and zstd are supported");
-            }
-        }
+    // RFC 9110 §8.4 lists codings in the order applied. Decode outermost first.
+    let mut current = Cow::Borrowed(body);
+    for coding in tokens.rev() {
+        let decoded = if coding.eq_ignore_ascii_case("zstd") {
+            zstd_decode_bounded(&current, MAX_DECOMPRESSED_BYTES).context("zstd decode body")?
+        } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+            gunzip(&current).context("gzip decode body")?
+        } else {
+            let other = coding.to_ascii_lowercase();
+            bail!(
+                "unsupported Content-Encoding {other:?}; only identity, gzip/x-gzip, and zstd are supported"
+            );
+        };
+        current = Cow::Owned(decoded);
     }
     Ok(current)
 }
@@ -7229,6 +7163,16 @@ fn decode_content_encoding(body: &[u8], content_encoding: Option<&str>) -> Resul
 /// dynamic Huffman blocks, multi-member streams with isolated member windows, FHCRC,
 /// and IEEE CRC-32 + ISIZE verification).
 pub(crate) fn gunzip(data: &[u8]) -> Result<Vec<u8>> {
+    decode_gzip(data, MAX_DECOMPRESSED_BYTES, |_| Ok(()))
+}
+
+/// Enforce one output budget across members. The caller can inspect nonempty wrapper
+/// fields in wire order and charge them against a separate, cross-layer metadata budget.
+pub(crate) fn decode_gzip(
+    data: &[u8],
+    max_bytes: usize,
+    mut on_metadata: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<Vec<u8>> {
     let mut pos = 0usize;
     let mut all_out = Vec::new();
     let mut member_count = 0usize;
@@ -7268,23 +7212,22 @@ pub(crate) fn gunzip(data: &[u8]) -> Result<Vec<u8>> {
             if pos.checked_add(xlen).is_none_or(|end| end > data.len()) {
                 bail!("truncated gzip FEXTRA data");
             }
+            if xlen != 0 {
+                on_metadata(&data[pos..pos + xlen])?;
+            }
             pos += xlen;
         }
-        if flg & 0x08 != 0 {
-            // FNAME (NUL-terminated)
-            let nul = data[pos..]
-                .iter()
-                .position(|&b| b == 0)
-                .ok_or_else(|| anyhow::anyhow!("unterminated gzip FNAME"))?;
-            pos += nul + 1;
-        }
-        if flg & 0x10 != 0 {
-            // FCOMMENT (NUL-terminated)
-            let nul = data[pos..]
-                .iter()
-                .position(|&b| b == 0)
-                .ok_or_else(|| anyhow::anyhow!("unterminated gzip FCOMMENT"))?;
-            pos += nul + 1;
+        for (flag, field) in [(0x08, "FNAME"), (0x10, "FCOMMENT")] {
+            if flg & flag != 0 {
+                let nul = data[pos..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or_else(|| anyhow::anyhow!("unterminated gzip {field}"))?;
+                if nul != 0 {
+                    on_metadata(&data[pos..pos + nul])?;
+                }
+                pos += nul + 1;
+            }
         }
         if flg & 0x02 != 0 {
             // FHCRC: 16-bit LSB of IEEE CRC-32 over header bytes [header_start..pos].
@@ -7302,7 +7245,7 @@ pub(crate) fn gunzip(data: &[u8]) -> Result<Vec<u8>> {
         }
 
         let member_start = all_out.len();
-        let consumed = inflate_raw(&data[pos..], &mut all_out, member_start)?;
+        let consumed = inflate_raw(&data[pos..], &mut all_out, max_bytes)?;
         pos = pos
             .checked_add(consumed)
             .ok_or_else(|| anyhow::anyhow!("gzip stream position overflow"))?;
@@ -7350,7 +7293,7 @@ const CRC32_IEEE_TABLE: [u32; 256] = {
     table
 };
 
-fn crc32_ieee(data: &[u8]) -> u32 {
+pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xffff_ffff;
     for &b in data {
         let idx = ((crc ^ (b as u32)) & 0xff) as usize;
@@ -7531,7 +7474,9 @@ fn fixed_huffman_tables() -> &'static (HuffmanTable, HuffmanTable) {
     })
 }
 
-fn inflate_raw(input: &[u8], out: &mut Vec<u8>, member_start: usize) -> Result<usize> {
+fn inflate_raw(input: &[u8], out: &mut Vec<u8>, max_bytes: usize) -> Result<usize> {
+    // Back-references must stay within this member even when appending to prior output.
+    let member_start = out.len();
     const LEN_BASE: [usize; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
         131, 163, 195, 227, 258,
@@ -7578,9 +7523,9 @@ fn inflate_raw(input: &[u8], out: &mut Vec<u8>, member_start: usize) -> Result<u
                 if out
                     .len()
                     .checked_add(raw.len())
-                    .is_none_or(|n| n > MAX_DECOMPRESSED_BYTES)
+                    .is_none_or(|n| n > max_bytes)
                 {
-                    bail!("DEFLATE output exceeds limit");
+                    bail!("DEFLATE output exceeds limit ({max_bytes} B)");
                 }
                 out.extend_from_slice(raw);
             }
@@ -7648,12 +7593,8 @@ fn inflate_raw(input: &[u8], out: &mut Vec<u8>, member_start: usize) -> Result<u
                 loop {
                     let sym = litlen_table.decode(&mut br)? as usize;
                     if sym < 256 {
-                        if out
-                            .len()
-                            .checked_add(1)
-                            .is_none_or(|n| n > MAX_DECOMPRESSED_BYTES)
-                        {
-                            bail!("DEFLATE output exceeds limit");
+                        if out.len().checked_add(1).is_none_or(|n| n > max_bytes) {
+                            bail!("DEFLATE output exceeds limit ({max_bytes} B)");
                         }
                         out.push(sym as u8);
                     } else if sym == 256 {
@@ -7672,12 +7613,8 @@ fn inflate_raw(input: &[u8], out: &mut Vec<u8>, member_start: usize) -> Result<u
                                 "DEFLATE back-reference distance {dist} > current member output len {member_out_len}"
                             );
                         }
-                        if out
-                            .len()
-                            .checked_add(length)
-                            .is_none_or(|n| n > MAX_DECOMPRESSED_BYTES)
-                        {
-                            bail!("DEFLATE output exceeds limit");
+                        if out.len().checked_add(length).is_none_or(|n| n > max_bytes) {
+                            bail!("DEFLATE output exceeds limit ({max_bytes} B)");
                         }
                         for _ in 0..length {
                             let b = out[out.len() - dist];
@@ -7715,6 +7652,89 @@ fn inflate_raw(input: &[u8], out: &mut Vec<u8>, member_start: usize) -> Result<u
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn identity_responses_borrow_the_input() {
+        for encoding in [None, Some(""), Some("Identity, identity")] {
+            assert!(matches!(
+                decode_content_encoding(b"plain", encoding),
+                Ok(Cow::Borrowed(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn typed_matcher_resets_hits_and_decoded_scratch_between_events() {
+        let secrets = [TypedSecretSlice {
+            header_name: "x-token",
+            value: b"ripple791",
+        }];
+        let mut matcher = TypedSecretLeakMatcher::new(&secrets).unwrap();
+        let probes: &[&[u8]] = &[
+            b"ripple791",
+            b"ripple%37%39%31",
+            br"ripple\u0037\u0039\u0031",
+            br"ripple\u002537%39%31",
+        ];
+        for &probe in probes {
+            let hits = matcher.scan(&[("header", probe)]);
+            assert!(!hits.is_empty());
+            assert_eq!(
+                hits,
+                scan_for_typed_secret_leaks(&[("header", probe)], &secrets)
+            );
+            assert!(matcher.decoded.is_empty());
+            assert!(matcher.scan(&[("event", br"clear%20\u0020")]).is_empty());
+            assert_eq!(matcher.scan(&[("header", probe)]), hits);
+        }
+    }
+
+    #[test]
+    fn sandbox_huffman_alphabet_completeness() {
+        // A6-M17: DEFLATE Huffman table completeness matching zlib `inftrees.c`.
+        // - Code-length table: must be complete (even single 1-bit symbol is rejected).
+        assert!(HuffmanTable::from_lengths(&[1, 0, 0], HuffmanTableKind::CodeLength).is_err());
+        assert!(HuffmanTable::from_lengths(&[0, 0, 0], HuffmanTableKind::CodeLength).is_err());
+        assert!(HuffmanTable::from_lengths(&[1, 1, 0], HuffmanTableKind::CodeLength).is_ok());
+        assert!(HuffmanTable::from_lengths(&[2, 2, 2, 0], HuffmanTableKind::CodeLength).is_err());
+        assert!(HuffmanTable::from_lengths(&[2, 2, 2, 2], HuffmanTableKind::CodeLength).is_ok());
+
+        // - LitLen table: allows single 1-bit symbol (e.g. EOB only), rejects empty and incomplete max>1.
+        assert!(HuffmanTable::from_lengths(&[1], HuffmanTableKind::LitLen).is_ok());
+        assert!(HuffmanTable::from_lengths(&[0, 0], HuffmanTableKind::LitLen).is_err());
+        assert!(HuffmanTable::from_lengths(&[2, 2, 0], HuffmanTableKind::LitLen).is_err());
+        assert!(HuffmanTable::from_lengths(&[1, 2, 2], HuffmanTableKind::LitLen).is_ok());
+
+        // - Dist table: allows unused all-zero table AND single 1-bit symbol, rejects incomplete max>1.
+        let empty_dist = HuffmanTable::from_lengths(&[0, 0], HuffmanTableKind::Distance)
+            .expect("unused empty distance table must be permitted");
+        let mut br = BitReader::new(&[0u8; 4]);
+        assert!(empty_dist.decode(&mut br).is_err());
+        assert!(HuffmanTable::from_lengths(&[1, 0], HuffmanTableKind::Distance).is_ok());
+        assert!(HuffmanTable::from_lengths(&[2, 0], HuffmanTableKind::Distance).is_err());
+        assert!(HuffmanTable::from_lengths(&[2, 2, 2], HuffmanTableKind::Distance).is_err());
+    }
+
+    #[test]
+    fn gemini_preview_uses_visible_parts_of_primary_model_candidate() {
+        let response = r#"{"candidates":[{"content":{"parts":[{},{"text":"pine"},{"thought":true,"text":"skip"},{"text":"cone"}]}},{"content":{"parts":[{"text":"other"}]}}]}"#;
+        let wrapped = format!(r#"{{"response":{response}}}"#);
+        for json in [response, &wrapped] {
+            assert_eq!(
+                response_model_text("application/json", json.as_bytes()).1,
+                "pinecone"
+            );
+            let sse = format!("data: {json}\n\n");
+            assert_eq!(
+                response_model_text("text/event-stream", sse.as_bytes()).1,
+                "pinecone"
+            );
+        }
+        let reordered = br#"{"candidates":[{"index":2,"content":{"parts":[{"text":"other"}]}},{"index":0,"content":{"role":"model","parts":[{"text":"fern"}]}}]}"#;
+        assert_eq!(response_model_text("application/json", reordered).1, "fern");
+        let user = br#"{"candidates":[{"content":{"role":"user","parts":[{"text":"skip"}]}}]}"#;
+        assert!(response_model_text("application/json", user).1.is_empty());
+    }
 
     #[test]
     fn v041_rotating_cookie_and_bearer_credentials_share_needles_but_keep_all_sources() {
@@ -8663,7 +8683,9 @@ mod tests {
         // 2. Stacked Content-Encoding: gzip, zstd decodes cleanly in reverse order.
         let zstd_wrapped = zstd::encode_all(good_fhcrc.as_slice(), 1).unwrap();
         assert_eq!(
-            decode_content_encoding(&zstd_wrapped, Some("gzip, zstd")).unwrap(),
+            decode_content_encoding(&zstd_wrapped, Some("gzip, zstd"))
+                .unwrap()
+                .as_ref(),
             b"ABC"
         );
 
@@ -10217,8 +10239,9 @@ mod tests {
         bw.push(0, 1);
         let raw_deflate = bw.finish();
         let mut out = Vec::new();
-        inflate_raw(&raw_deflate, &mut out, 0)
-            .expect("valid single-symbol EOB LitLen + all-zero Distance dynamic block must succeed");
+        inflate_raw(&raw_deflate, &mut out, MAX_DECOMPRESSED_BYTES).expect(
+            "valid single-symbol EOB LitLen + all-zero Distance dynamic block must succeed",
+        );
         assert!(out.is_empty());
 
         // 5. Same header but incomplete CodeLength table (drop sym 18 -> only sym 0 len 1 and sym 1 len 2) MUST FAIL!
@@ -10235,7 +10258,7 @@ mod tests {
         let bad_deflate = bw_bad.finish();
         let mut bad_out = Vec::new();
         assert!(
-            inflate_raw(&bad_deflate, &mut bad_out, 0).is_err(),
+            inflate_raw(&bad_deflate, &mut bad_out, MAX_DECOMPRESSED_BYTES).is_err(),
             "incomplete dynamic CodeLength Huffman tree MUST be rejected"
         );
     }
@@ -11425,11 +11448,11 @@ mod tests {
             percent_decode_lenient(b"a%20b").as_deref().map(Vec::as_slice),
             Some(b"a b".as_slice())
         );
-        assert!(json_unescape_haystack(b"plain\\qtext").is_none());
-        assert_eq!(
-            json_unescape_haystack(b"a\\/b").as_deref().map(Vec::as_slice),
-            Some(b"a/b".as_slice())
-        );
+        let mut buf = Vec::new();
+        assert!(!json_unescape_haystack(b"plain\\qtext", &mut buf));
+        buf.clear();
+        assert!(json_unescape_haystack(b"a\\/b", &mut buf));
+        assert_eq!(buf, b"a/b");
 
         // 4. [R8-HTTP-L3] Public HTTP auth scheme keywords in WWW-Authenticate / Proxy-Authenticate
         //    must NEVER trigger false alarms (e.g. against masked `Authorization: Bearer ...`).

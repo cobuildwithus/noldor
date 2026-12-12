@@ -13,9 +13,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use hmac::{Hmac, Mac};
 use mpz_circuits::{Circuit, CircuitBuilder, Feed, Node};
-use sha2::{Digest, Sha384};
 
 type Byte = [Node<Feed>; 8];
 type Word64 = [Node<Feed>; 64];
@@ -94,46 +92,7 @@ pub fn sha384_compress_native(state: [u8; 64], block: &[u8; 128]) -> [u8; 64] {
         u64::from_be_bytes(state[i * 8..(i + 1) * 8].try_into().unwrap())
     });
 
-    let mut w = [0u64; 80];
-    for i in 0..16 {
-        w[i] = u64::from_be_bytes(block[i * 8..(i + 1) * 8].try_into().unwrap());
-    }
-    for t in 16..80 {
-        let s0 = w[t - 15].rotate_right(1) ^ w[t - 15].rotate_right(8) ^ (w[t - 15] >> 7);
-        let s1 = w[t - 2].rotate_right(19) ^ w[t - 2].rotate_right(61) ^ (w[t - 2] >> 6);
-        w[t] = s1
-            .wrapping_add(w[t - 7])
-            .wrapping_add(s0)
-            .wrapping_add(w[t - 16]);
-    }
-
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-    for t in 0..80 {
-        let big_s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
-        let ch = (e & f) ^ ((!e) & g);
-        let t1 = hh
-            .wrapping_add(big_s1)
-            .wrapping_add(ch)
-            .wrapping_add(SHA512_K[t])
-            .wrapping_add(w[t]);
-        let big_s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let t2 = big_s0.wrapping_add(maj);
-
-        hh = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(t1);
-        d = c;
-        c = b;
-        b = a;
-        a = t1.wrapping_add(t2);
-    }
-
-    let working = [a, b, c, d, e, f, g, hh];
-    for i in 0..8 {
-        h[i] = h[i].wrapping_add(working[i]);
-    }
+    sha2::compress512(&mut h, std::slice::from_ref(block.into()));
 
     let mut out = [0u8; 64];
     for i in 0..8 {
@@ -144,35 +103,7 @@ pub fn sha384_compress_native(state: [u8; 64], block: &[u8; 128]) -> [u8; 64] {
 
 /// Computes RFC 8446 §7.1 `derived_early_384 = HKDF-SHA384-Expand-Label(HKDF-SHA384-Extract(0^48, 0^48), "derived", SHA384(""), 48)`.
 pub fn derived_early_secret_384() -> [u8; 48] {
-    type HmacSha384 = Hmac<Sha384>;
-
-    // early_secret = HKDF-Extract(salt = 0^48, IKM = 0^48) = HMAC-SHA384(0^48, 0^48)
-    let mut extract_mac =
-        HmacSha384::new_from_slice(&[0u8; 48]).expect("HMAC-SHA384 accepts any key length");
-    extract_mac.update(&[0u8; 48]);
-    let early_secret = extract_mac.finalize().into_bytes();
-
-    // empty_hash = SHA-384("")
-    let empty_hash = Sha384::digest(b"");
-
-    // HkdfLabel { uint16 length = 48; opaque label = "tls13 derived"; opaque context = SHA384(""); } || 0x01
-    let label = b"tls13 derived";
-    let mut info = Vec::with_capacity(2 + 1 + label.len() + 1 + empty_hash.len() + 1);
-    info.extend_from_slice(&(48u16).to_be_bytes());
-    info.push(label.len() as u8);
-    info.extend_from_slice(label);
-    info.push(empty_hash.len() as u8);
-    info.extend_from_slice(&empty_hash);
-    info.push(0x01);
-
-    let mut expand_mac =
-        HmacSha384::new_from_slice(&early_secret).expect("HMAC-SHA384 accepts any key length");
-    expand_mac.update(&info);
-    let derived = expand_mac.finalize().into_bytes();
-
-    let mut out = [0u8; 48];
-    out.copy_from_slice(&derived);
-    out
+    crate::tls13::derived_early_secret_384()
 }
 
 /// Precomputes the inner (`ipad = 0x36`) and outer (`opad = 0x5c`) SHA-384 compression states
@@ -181,16 +112,19 @@ pub fn derived_early_secret_384() -> [u8; 48] {
 /// With these precomputed 64-byte states, computing `handshake_secret = HMAC-SHA384(derived_early_384, Z)`
 /// for a 64-byte `X25519MLKEM768` shared secret `Z` requires only 2 calls to [`sha384_compress_circuit`].
 pub fn precompute_derived_early_sha384_hmac_states() -> ([u8; 64], [u8; 64]) {
-    let key = derived_early_secret_384();
-    let mut ipad_block = [0x36u8; 128];
-    let mut opad_block = [0x5cu8; 128];
-    for i in 0..48 {
-        ipad_block[i] ^= key[i];
-        opad_block[i] ^= key[i];
-    }
-    let inner_state = sha384_compress_native(SHA384_IV_BYTES, &ipad_block);
-    let outer_state = sha384_compress_native(SHA384_IV_BYTES, &opad_block);
-    (inner_state, outer_state)
+    static STATES: OnceLock<([u8; 64], [u8; 64])> = OnceLock::new();
+    *STATES.get_or_init(|| {
+        let key = derived_early_secret_384();
+        let mut ipad_block = [0x36u8; 128];
+        let mut opad_block = [0x5cu8; 128];
+        for i in 0..48 {
+            ipad_block[i] ^= key[i];
+            opad_block[i] ^= key[i];
+        }
+        let inner_state = sha384_compress_native(SHA384_IV_BYTES, &ipad_block);
+        let outer_state = sha384_compress_native(SHA384_IV_BYTES, &opad_block);
+        (inner_state, outer_state)
+    })
 }
 
 /// Returns the lazily-built, cached FIPS 197 AES-256 key expansion circuit (14 rounds -> 15 round keys).
@@ -715,8 +649,10 @@ mod tests {
     use super::*;
     use aes::Aes256;
     use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+    use hmac::{Hmac, Mac};
     use mpz_circuits::evaluate;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
+    use sha2::{Digest, Sha384};
 
     /// NIST FIPS 197 Figure 7 AES S-box reference table.
     #[rustfmt::skip]

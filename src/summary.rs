@@ -27,7 +27,7 @@ use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visit
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256, Sha384};
 use subtle::ConstantTimeEq as _;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::http::zstd_decode_bounded;
 use crate::pq::{PqDualKeypair, PqDualSignature, PqDualVerifyingKey};
@@ -2079,12 +2079,12 @@ impl StreamingMerkleFrontier {
 
 /// Pre-builds all levels of the SHA-384 Merkle tree (`levels[0] = leaves`, `levels.last()[0] = root`)
 /// in O(n) time so multiple inclusion proofs can be extracted in O(log n) each without O(n^2) rebuilds.
-fn build_merkle_levels(leaves: &[[u8; 48]]) -> Vec<Vec<[u8; 48]>> {
+fn build_merkle_levels(leaves: Vec<[u8; 48]>) -> Vec<Vec<[u8; 48]>> {
     if leaves.is_empty() {
         return Vec::new();
     }
     let mut levels: Vec<Vec<[u8; 48]>> = Vec::new();
-    levels.push(leaves.to_vec());
+    levels.push(leaves);
     while levels.last().is_some_and(|l| l.len() > 1) {
         let layer = levels.last().expect("non-empty levels");
         let mut next = Vec::with_capacity(layer.len().div_ceil(2));
@@ -2157,7 +2157,7 @@ pub fn compute_merkle_proof(leaves: &[[u8; 48]], index: usize) -> Result<MerkleP
             leaves.len()
         );
     }
-    let levels = build_merkle_levels(leaves);
+    let levels = build_merkle_levels(leaves.to_vec());
     merkle_proof_from_levels(&levels, index)
 }
 
@@ -2640,6 +2640,7 @@ pub fn generate_audit_key() -> Result<Zeroizing<[u8; 32]>> {
 /// [R7-N-M9] Zeroizing streaming `io::Write` sink that aborts immediately if writing would exceed
 /// `max_bytes`, preventing unbounded temporary JSON buffer allocation before size enforcement.
 struct CappedVecWriter {
+    exceeded: bool,
     buf: Zeroizing<Vec<u8>>,
     max_bytes: usize,
 }
@@ -2648,6 +2649,7 @@ impl CappedVecWriter {
     fn new(max_bytes: usize) -> Self {
         Self {
             buf: Zeroizing::new(Vec::new()),
+            exceeded: false,
             max_bytes,
         }
     }
@@ -2659,20 +2661,12 @@ impl CappedVecWriter {
 
 impl io::Write for CappedVecWriter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let new_len = self.buf.len().checked_add(data.len()).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "LocalAuditArchive serialized JSON size overflow exceeding maximum allowed ({} bytes)",
-                    self.max_bytes
-                ),
-            )
-        })?;
-        if new_len > self.max_bytes {
+        if data.len() > self.max_bytes.saturating_sub(self.buf.len()) {
+            self.exceeded = true;
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "LocalAuditArchive serialized JSON size exceeds maximum allowed {} bytes",
+                    "serialized JSON size exceeds maximum allowed {} bytes",
                     self.max_bytes
                 ),
             ));
@@ -2914,7 +2908,6 @@ pub fn write_encrypted_audit_files(
         archive,
         enc_path,
         key_path,
-        #[cfg(test)]
         GenerationFault::None,
     )
 }
@@ -2923,11 +2916,10 @@ fn write_encrypted_audit_files_inner(
     archive: &LocalAuditArchive,
     enc_path: &Path,
     key_path: &Path,
-    #[cfg(test)] fault: GenerationFault,
+    fault: GenerationFault,
 ) -> Result<()> {
     #[cfg(not(unix))]
     {
-        #[cfg(test)]
         let _ = fault;
         let _ = (archive, key_path);
         Err(unsupported_non_unix_private_write_err(
@@ -3034,7 +3026,6 @@ fn write_encrypted_audit_files_inner(
                 summary_idx: None,
                 superseded_gen_dir: None,
             }),
-            #[cfg(test)]
             fault,
         )
     }
@@ -3077,7 +3068,6 @@ pub fn persist_summary_and_audit_bundle_atomic(
         summary_json,
         encrypted_audit_bytes,
         audit_key_bytes,
-        #[cfg(test)]
         GenerationFault::None,
     )
 }
@@ -3293,13 +3283,7 @@ pub fn read_verified_generation_bundle(
     enc_path: &Path,
     key_path: &Path,
 ) -> Result<LockedGenerationBundle> {
-    read_verified_generation_bundle_inner(
-        summary_path,
-        enc_path,
-        key_path,
-        #[cfg(test)]
-        None,
-    )
+    read_bundle(summary_path, enc_path, key_path, ReadHooks::default())
 }
 
 /// [R9-NS-M4] Shared-locked, manifest-aware summary receipt reader for offline verification
@@ -3313,11 +3297,7 @@ pub fn read_verified_generation_bundle(
 ///   [`MAX_SUMMARY_RECEIPT_FILE_BYTES`] when no manifest exists or the manifest does not match
 ///   `summary_path`.
 pub fn read_verified_summary_receipt(summary_path: &Path) -> Result<(PathBuf, Vec<u8>)> {
-    read_verified_summary_receipt_inner(
-        summary_path,
-        #[cfg(test)]
-        None,
-    )
+    read_summary(summary_path, ReadHooks::default())
 }
 
 /// [R7-N-H2] Atomically resolves a `(summary_path, enc_path, key_path)` bundle through the single
@@ -3416,6 +3396,41 @@ pub fn verify_archive_merkle_root(
     summary: &SignedSummaryReceipt,
     archive: &LocalAuditArchive,
 ) -> Result<()> {
+    verified_archive_levels(summary, archive).map(drop)
+}
+
+fn verified_archive_levels(
+    summary: &SignedSummaryReceipt,
+    archive: &LocalAuditArchive,
+) -> Result<Vec<Vec<[u8; 48]>>> {
+    let expected_root = validate_archive_metadata(summary, archive)?;
+    let mut seen_turn_indices = HashSet::with_capacity(archive.turns.len());
+    let mut leaves = Vec::with_capacity(archive.turns.len());
+    for entry in &archive.turns {
+        if !seen_turn_indices.insert(entry.leaf.turn_index) {
+            bail!(
+                "duplicate turn_index {} in LocalAuditArchive",
+                entry.leaf.turn_index
+            );
+        }
+        leaves.push(compute_turn_leaf_sha384(&entry.leaf));
+    }
+    let levels = build_merkle_levels(leaves);
+    let root = levels.last().expect("validated nonempty archive")[0];
+    if !bool::from(root.ct_eq(&expected_root)) {
+        bail!(
+            "LocalAuditArchive Merkle root {} does not match summary receipt transcript_merkle_root_sha384 {}",
+            hex::encode(root),
+            summary.payload.transcript_merkle_root_sha384
+        );
+    }
+    Ok(levels)
+}
+
+fn validate_archive_metadata(
+    summary: &SignedSummaryReceipt,
+    archive: &LocalAuditArchive,
+) -> Result<[u8; 48]> {
     if summary.payload.protocol != SUMMARY_RECEIPT_PROTOCOL {
         bail!(
             "unsupported summary receipt protocol {:?} (expected {:?})",
@@ -3467,31 +3482,69 @@ pub fn verify_archive_merkle_root(
         );
     }
 
-    let expected_root = decode_sha384_hex(&summary.payload.transcript_merkle_root_sha384)
-        .context("invalid transcript_merkle_root_sha384 in summary receipt")?;
+    decode_sha384_hex(&summary.payload.transcript_merkle_root_sha384)
+        .context("invalid transcript_merkle_root_sha384 in summary receipt")
+}
 
-    let mut seen_turn_indices = HashSet::with_capacity(archive.turns.len());
-    let mut leaves = Vec::with_capacity(archive.turns.len());
-    for entry in &archive.turns {
-        if !seen_turn_indices.insert(entry.leaf.turn_index) {
-            bail!(
-                "duplicate turn_index {} in LocalAuditArchive",
-                entry.leaf.turn_index
-            );
-        }
-        leaves.push(compute_turn_leaf_sha384(&entry.leaf));
-    }
-
-    let computed_root = compute_merkle_root_sha384(&leaves);
-    if !bool::from(computed_root.ct_eq(&expected_root)) {
+fn decode_archive_body(
+    label: &str,
+    encoded: &str,
+    expected_sha: &str,
+    pos: usize,
+    turn_index: u64,
+    total_body_bytes: &mut usize,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let zstd_len = base64_decoded_len_no_alloc(encoded).with_context(|| {
+        format!(
+            "validate base64 length of {label}_body_zstd_b64 for turn_index {}",
+            turn_index
+        )
+    })?;
+    if zstd_len > MAX_TURN_BODY_ZSTD_BYTES {
         bail!(
-            "LocalAuditArchive Merkle root {} does not match summary receipt transcript_merkle_root_sha384 {}",
-            hex::encode(computed_root),
-            summary.payload.transcript_merkle_root_sha384
+            "audit archive compressed {label} body ({zstd_len} bytes) for turn_index {} exceeds maximum allowed ({MAX_TURN_BODY_ZSTD_BYTES} bytes)",
+            turn_index
         );
     }
-
-    Ok(())
+    let zstd = Zeroizing::new(base64_decode(encoded).with_context(|| {
+        format!(
+            "base64 decode {label}_body_zstd_b64 for turn_index {}",
+            turn_index
+        )
+    })?);
+    let remaining = MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES.saturating_sub(*total_body_bytes);
+    let cap = MAX_TURN_BODY_DECOMPRESSED_BYTES.min(remaining);
+    if let Some(declared) = zstd_declared_frame_content_size(zstd.as_slice())
+        && declared > cap as u64
+    {
+        bail!(
+            "audit archive {label} body zstd frame header for turn_index {} declares {declared} bytes, exceeding remaining budget ({cap} bytes)",
+            turn_index
+        );
+    }
+    let bytes = Zeroizing::new(zstd_decode_bounded(zstd.as_slice(), cap).with_context(|| {
+        format!(
+            "bounded zstd decode {label} body for turn_index {}",
+            turn_index
+        )
+    })?);
+    *total_body_bytes = total_body_bytes.saturating_add(bytes.len());
+    if *total_body_bytes > MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES {
+        bail!(
+            "cumulative revealed turn body bytes ({total_body_bytes}) exceeds maximum allowed ({MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES} bytes)"
+        );
+    }
+    let actual_sha = hex::encode(sha384_bytes(bytes.as_slice()));
+    if actual_sha != expected_sha {
+        bail!(
+            "audit archive {label}_body SHA-384 mismatch at leaf_index {} (turn_index {}): computed {} != leaf {}",
+            pos,
+            turn_index,
+            actual_sha,
+            expected_sha
+        );
+    }
+    Ok(bytes)
 }
 
 /// Selectively reveals turns from a decrypted [`LocalAuditArchive`] with Merkle inclusion proofs
@@ -3505,31 +3558,17 @@ pub fn reveal_turns_from_archive(
     archive: &LocalAuditArchive,
     turn_indices: &[u64],
 ) -> Result<RevealedTurnsBundle> {
-    // [R7-N-L3] Enforce MAX_SUMMARY_TURNS BEFORE hashing leaves, building Merkle levels, or
-    // decompressing turn bodies.
-    if summary.payload.turns_count > MAX_SUMMARY_TURNS {
-        bail!(
-            "summary receipt turns_count {} exceeds maximum allowed ({MAX_SUMMARY_TURNS})",
-            summary.payload.turns_count
-        );
-    }
-    if archive.turns.len() > MAX_SUMMARY_TURNS {
-        bail!(
-            "LocalAuditArchive turn count {} exceeds maximum allowed ({MAX_SUMMARY_TURNS})",
-            archive.turns.len()
-        );
-    }
+    reveal_turns_with_json(summary, archive, turn_indices).map(|(bundle, _)| bundle)
+}
 
-    verify_archive_merkle_root(summary, archive)?;
-
-    // Resolve and bound the turn selection BEFORE building Merkle tree levels, proofs, or bodies!
+/// Returns the reveal and its exact size-limited export, including any mirror omissions.
+pub fn reveal_turns_with_json(
+    summary: &SignedSummaryReceipt,
+    archive: &LocalAuditArchive,
+    turn_indices: &[u64],
+) -> Result<(RevealedTurnsBundle, Zeroizing<Vec<u8>>)> {
+    let merkle_levels = verified_archive_levels(summary, archive)?;
     let selected_positions: Vec<usize> = if turn_indices.is_empty() {
-        if archive.turns.len() > MAX_SUMMARY_TURNS {
-            bail!(
-                "reveal-all selection of {} turns exceeds maximum allowed ({MAX_SUMMARY_TURNS})",
-                archive.turns.len()
-            );
-        }
         (0..archive.turns.len()).collect()
     } else {
         let mut pos_by_turn_idx: HashMap<u64, usize> = HashMap::with_capacity(archive.turns.len());
@@ -3561,14 +3600,6 @@ pub fn reveal_turns_from_archive(
         positions
     };
 
-    let leaves: Vec<[u8; 48]> = archive
-        .turns
-        .iter()
-        .map(|entry| compute_turn_leaf_sha384(&entry.leaf))
-        .collect();
-    // [A3-L14] Pre-build all Merkle tree levels once in O(n) time so revealing k turns takes
-    // O(n + k log n) instead of O(k * n).
-    let merkle_levels = build_merkle_levels(&leaves);
     let computed_root_hex = summary.payload.transcript_merkle_root_sha384.clone();
 
     let mut total_body_bytes: usize = 0;
@@ -3576,117 +3607,22 @@ pub fn reveal_turns_from_archive(
     for pos in selected_positions {
         let entry = &archive.turns[pos];
 
-        let req_zstd_len =
-            base64_decoded_len_no_alloc(&entry.request_body_zstd_b64).with_context(|| {
-                format!(
-                    "validate base64 length of request_body_zstd_b64 for turn_index {}",
-                    entry.leaf.turn_index
-                )
-            })?;
-        if req_zstd_len > MAX_TURN_BODY_ZSTD_BYTES {
-            bail!(
-                "audit archive compressed request body ({req_zstd_len} bytes) for turn_index {} exceeds maximum allowed ({MAX_TURN_BODY_ZSTD_BYTES} bytes)",
-                entry.leaf.turn_index
-            );
-        }
-        let req_zstd = Zeroizing::new(base64_decode(&entry.request_body_zstd_b64).with_context(
-            || {
-                format!(
-                    "base64 decode request_body_zstd_b64 for turn_index {}",
-                    entry.leaf.turn_index
-                )
-            },
-        )?);
-        let req_remaining = MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES.saturating_sub(total_body_bytes);
-        let req_cap = MAX_TURN_BODY_DECOMPRESSED_BYTES.min(req_remaining);
-        if let Some(declared) = zstd_declared_frame_content_size(req_zstd.as_slice())
-            && declared > req_cap as u64
-        {
-            bail!(
-                "audit archive request body zstd frame header for turn_index {} declares {declared} bytes, exceeding remaining budget ({req_cap} bytes)",
-                entry.leaf.turn_index
-            );
-        }
-        let req_bytes = Zeroizing::new(
-            zstd_decode_bounded(req_zstd.as_slice(), req_cap).with_context(|| {
-                format!(
-                    "bounded zstd decode request body for turn_index {}",
-                    entry.leaf.turn_index
-                )
-            })?,
-        );
-        total_body_bytes = total_body_bytes.saturating_add(req_bytes.len());
-        if total_body_bytes > MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES {
-            bail!(
-                "cumulative revealed turn body bytes ({total_body_bytes}) exceeds maximum allowed ({MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES} bytes)"
-            );
-        }
-        let actual_req_sha = hex::encode(sha384_bytes(req_bytes.as_slice()));
-        if actual_req_sha != entry.leaf.request_body_sha384 {
-            bail!(
-                "audit archive request_body SHA-384 mismatch at leaf_index {} (turn_index {}): computed {} != leaf {}",
-                pos,
-                entry.leaf.turn_index,
-                actual_req_sha,
-                entry.leaf.request_body_sha384
-            );
-        }
-
-        let resp_zstd_len =
-            base64_decoded_len_no_alloc(&entry.response_body_zstd_b64).with_context(|| {
-                format!(
-                    "validate base64 length of response_body_zstd_b64 for turn_index {}",
-                    entry.leaf.turn_index
-                )
-            })?;
-        if resp_zstd_len > MAX_TURN_BODY_ZSTD_BYTES {
-            bail!(
-                "audit archive compressed response body ({resp_zstd_len} bytes) for turn_index {} exceeds maximum allowed ({MAX_TURN_BODY_ZSTD_BYTES} bytes)",
-                entry.leaf.turn_index
-            );
-        }
-        let resp_zstd = Zeroizing::new(base64_decode(&entry.response_body_zstd_b64).with_context(
-            || {
-                format!(
-                    "base64 decode response_body_zstd_b64 for turn_index {}",
-                    entry.leaf.turn_index
-                )
-            },
-        )?);
-        let resp_remaining = MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES.saturating_sub(total_body_bytes);
-        let resp_cap = MAX_TURN_BODY_DECOMPRESSED_BYTES.min(resp_remaining);
-        if let Some(declared) = zstd_declared_frame_content_size(resp_zstd.as_slice())
-            && declared > resp_cap as u64
-        {
-            bail!(
-                "audit archive response body zstd frame header for turn_index {} declares {declared} bytes, exceeding remaining budget ({resp_cap} bytes)",
-                entry.leaf.turn_index
-            );
-        }
-        let resp_bytes = Zeroizing::new(
-            zstd_decode_bounded(resp_zstd.as_slice(), resp_cap).with_context(|| {
-                format!(
-                    "bounded zstd decode response body for turn_index {}",
-                    entry.leaf.turn_index
-                )
-            })?,
-        );
-        total_body_bytes = total_body_bytes.saturating_add(resp_bytes.len());
-        if total_body_bytes > MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES {
-            bail!(
-                "cumulative revealed turn body bytes ({total_body_bytes}) exceeds maximum allowed ({MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES} bytes)"
-            );
-        }
-        let actual_resp_sha = hex::encode(sha384_bytes(resp_bytes.as_slice()));
-        if actual_resp_sha != entry.leaf.response_body_sha384 {
-            bail!(
-                "audit archive response_body SHA-384 mismatch at leaf_index {} (turn_index {}): computed {} != leaf {}",
-                pos,
-                entry.leaf.turn_index,
-                actual_resp_sha,
-                entry.leaf.response_body_sha384
-            );
-        }
+        let req_bytes = decode_archive_body(
+            "request",
+            &entry.request_body_zstd_b64,
+            &entry.leaf.request_body_sha384,
+            pos,
+            entry.leaf.turn_index,
+            &mut total_body_bytes,
+        )?;
+        let resp_bytes = decode_archive_body(
+            "response",
+            &entry.response_body_zstd_b64,
+            &entry.leaf.response_body_sha384,
+            pos,
+            entry.leaf.turn_index,
+            &mut total_body_bytes,
+        )?;
 
         let merkle_proof = merkle_proof_from_levels(&merkle_levels, pos)?;
         let request_body_b64 = base64_encode(req_bytes.as_slice());
@@ -3713,59 +3649,68 @@ pub fn reveal_turns_from_archive(
         summary_merkle_root_sha384: computed_root_hex,
         revealed_turns,
     };
-    enforce_revealed_bundle_size_limit(&mut bundle, MAX_REVEALED_BUNDLE_SERIALIZED_BYTES)?;
-    Ok(bundle)
+    let bytes =
+        enforce_revealed_bundle_size_limit(&mut bundle, MAX_REVEALED_BUNDLE_SERIALIZED_BYTES)?;
+    Ok((bundle, bytes))
 }
 
-struct CountingWriter(usize);
-
-impl io::Write for CountingWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn measure_pretty_json_bytes<T: Serialize>(value: &T) -> Result<usize> {
-    let mut counter = CountingWriter(0);
-    serde_json::to_writer_pretty(&mut counter, value)
-        .context("measure serialized RevealedTurnsBundle JSON size")?;
-    Ok(counter.0)
-}
-
-/// [A3-L17] Enforces `max_serialized_bytes` (`MAX_REVEALED_BUNDLE_SERIALIZED_BYTES = 200 MiB`)
-/// on an exported [`RevealedTurnsBundle`], omitting optional `request_body_utf8` /
-/// `response_body_utf8` mirrors when needed and failing closed if still over budget.
 fn enforce_revealed_bundle_size_limit(
     bundle: &mut RevealedTurnsBundle,
     max_serialized_bytes: usize,
-) -> Result<()> {
-    let initial_bytes = measure_pretty_json_bytes(bundle)?;
-    if initial_bytes <= max_serialized_bytes {
-        return Ok(());
+) -> Result<Zeroizing<Vec<u8>>> {
+    let mut writer = CappedVecWriter::new(max_serialized_bytes);
+    if let Err(error) = serde_json::to_writer_pretty(&mut writer, bundle) {
+        if !writer.exceeded {
+            return Err(error).context("serialize revealed turns bundle");
+        }
+        let mut changed = false;
+        for turn in &mut bundle.revealed_turns {
+            changed |= turn.request_body_utf8.take().is_some();
+            changed |= turn.response_body_utf8.take().is_some();
+        }
+        if !changed {
+            return Err(error.into());
+        }
+        writer.buf.zeroize();
+        writer.exceeded = false;
+        serde_json::to_writer_pretty(&mut writer, bundle)
+            .context("serialize revealed turns bundle without optional UTF-8 mirrors")?;
     }
-    for turn in &mut bundle.revealed_turns {
-        turn.request_body_utf8 = None;
-        turn.response_body_utf8 = None;
+    Ok(writer.into_inner())
+}
+
+/// Binds a verified signature to the exact borrowed summary used for all reveal checks.
+pub struct VerifiedRevealSummary<'a> {
+    summary: &'a SignedSummaryReceipt,
+    verified: VerifiedSummaryReceipt,
+}
+
+/// Verify once, before opening potentially large reveal or archive bodies.
+pub fn verify_summary_for_reveal<'a>(
+    summary: &'a SignedSummaryReceipt,
+    expected_vk: Option<&PqDualVerifyingKey>,
+) -> Result<VerifiedRevealSummary<'a>> {
+    Ok(VerifiedRevealSummary {
+        summary,
+        verified: summary.verify(expected_vk)?,
+    })
+}
+
+impl VerifiedRevealSummary<'_> {
+    pub fn verified(&self) -> &VerifiedSummaryReceipt {
+        &self.verified
     }
-    let stripped_bytes = measure_pretty_json_bytes(bundle)?;
-    if stripped_bytes > max_serialized_bytes {
-        bail!(
-            "revealed turns bundle serialized JSON size ({stripped_bytes} bytes) exceeds maximum allowed ({max_serialized_bytes} bytes) even after omitting optional UTF-8 mirrors"
-        );
+
+    pub fn verify_turns(&self, bundle: &RevealedTurnsBundle) -> Result<usize> {
+        verify_turns_against_summary(self.summary, bundle, &self.verified)
     }
-    Ok(())
 }
 
 /// Cryptographically verifies a [`RevealedTurnsBundle`] against a [`SignedSummaryReceipt`].
 ///
 /// Checks:
-/// 1. `bundle.protocol == "noldor-reveal-v1"`.
-/// 2. Full [`SignedSummaryReceipt::verify`] (including Dual-PQ signatures & optional pinned `expected_vk`).
+/// 1. Full [`SignedSummaryReceipt::verify`] (including Dual-PQ signatures & optional pinned `expected_vk`).
+/// 2. `bundle.protocol == "noldor-reveal-v1"`.
 /// 3. `bundle.summary_merkle_root_sha384 == summary.payload.transcript_merkle_root_sha384`.
 /// 4. Non-empty `revealed_turns` with unique `leaf_index` and `total_leaves == summary.payload.turns_count`.
 /// 5. For EVERY revealed turn:
@@ -3781,6 +3726,83 @@ pub fn verify_revealed_turns(
     bundle: &RevealedTurnsBundle,
     expected_vk: Option<&PqDualVerifyingKey>,
 ) -> Result<usize> {
+    verify_summary_for_reveal(summary, expected_vk)?.verify_turns(bundle)
+}
+
+fn verify_revealed_body(
+    label: &str,
+    encoded: &str,
+    mirror: Option<&str>,
+    expected_sha: &str,
+    idx: usize,
+    leaf_index: usize,
+    total_decoded_body_bytes: &mut usize,
+) -> Result<Vec<u8>> {
+    let expected_len = base64_decoded_len_no_alloc(encoded).with_context(|| {
+        format!(
+            "validate base64 length of {label}_body_b64 for revealed turn #{idx} (leaf_index {})",
+            leaf_index
+        )
+    })?;
+    if expected_len > MAX_TURN_BODY_DECOMPRESSED_BYTES {
+        bail!(
+            "revealed turn #{idx} (leaf_index {}) {label}_body decoded size ({expected_len} bytes) exceeds maximum allowed ({MAX_TURN_BODY_DECOMPRESSED_BYTES} bytes)",
+            leaf_index
+        );
+    }
+    let remaining = MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES.saturating_sub(*total_decoded_body_bytes);
+    if expected_len > remaining {
+        bail!(
+            "revealed turn #{idx} (leaf_index {}) {label}_body decoded size ({expected_len} bytes) exceeds remaining cumulative bundle budget ({remaining} bytes)",
+            leaf_index
+        );
+    }
+    if let Some(utf8) = mirror
+        && utf8.len() != expected_len
+    {
+        bail!(
+            "revealed turn #{idx} (leaf_index {}) {label}_body_utf8 does not match decoded {label}_body_b64",
+            leaf_index
+        );
+    }
+
+    let bytes = base64_decode(encoded).with_context(|| {
+        format!(
+            "base64 decode {label}_body_b64 for revealed turn #{idx} (leaf_index {})",
+            leaf_index
+        )
+    })?;
+    *total_decoded_body_bytes = total_decoded_body_bytes.saturating_add(bytes.len());
+    if *total_decoded_body_bytes > MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES {
+        bail!(
+            "cumulative revealed turn body bytes ({total_decoded_body_bytes}) exceeds maximum allowed ({MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES} bytes)"
+        );
+    }
+    let actual_sha = hex::encode(sha384_bytes(&bytes));
+    if actual_sha != expected_sha {
+        bail!(
+            "revealed turn #{idx} (leaf_index {}) {label}_body SHA-384 mismatch: computed {} != leaf {}",
+            leaf_index,
+            actual_sha,
+            expected_sha
+        );
+    }
+    if let Some(utf8) = mirror
+        && utf8.as_bytes() != bytes.as_slice()
+    {
+        bail!(
+            "revealed turn #{idx} (leaf_index {}) {label}_body_utf8 does not match decoded {label}_body_b64",
+            leaf_index
+        );
+    }
+    Ok(bytes)
+}
+
+fn verify_turns_against_summary(
+    summary: &SignedSummaryReceipt,
+    bundle: &RevealedTurnsBundle,
+    verified: &VerifiedSummaryReceipt,
+) -> Result<usize> {
     if bundle.protocol != REVEAL_BUNDLE_PROTOCOL {
         bail!(
             "unsupported reveal bundle protocol {:?} (expected {:?})",
@@ -3788,8 +3810,6 @@ pub fn verify_revealed_turns(
             REVEAL_BUNDLE_PROTOCOL
         );
     }
-
-    let verified = summary.verify(expected_vk)?;
 
     if bundle.summary_merkle_root_sha384 != summary.payload.transcript_merkle_root_sha384 {
         bail!(
@@ -3871,125 +3891,24 @@ pub fn verify_revealed_turns(
 
         // [R6-N-M9] Validate base64 decoded size against both per-body (64 MiB) and remaining
         // cumulative bundle (128 MiB) budgets BEFORE allocating/decoding each body.
-        let req_expected_len =
-            base64_decoded_len_no_alloc(&turn.request_body_b64).with_context(|| {
-                format!(
-                    "validate base64 length of request_body_b64 for revealed turn #{idx} (leaf_index {})",
-                    turn.merkle_proof.leaf_index
-                )
-            })?;
-        if req_expected_len > MAX_TURN_BODY_DECOMPRESSED_BYTES {
-            bail!(
-                "revealed turn #{idx} (leaf_index {}) request_body decoded size ({req_expected_len} bytes) exceeds maximum allowed ({MAX_TURN_BODY_DECOMPRESSED_BYTES} bytes)",
-                turn.merkle_proof.leaf_index
-            );
-        }
-        let req_remaining =
-            MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES.saturating_sub(total_decoded_body_bytes);
-        if req_expected_len > req_remaining {
-            bail!(
-                "revealed turn #{idx} (leaf_index {}) request_body decoded size ({req_expected_len} bytes) exceeds remaining cumulative bundle budget ({req_remaining} bytes)",
-                turn.merkle_proof.leaf_index
-            );
-        }
-        if let Some(req_utf8) = &turn.request_body_utf8
-            && req_utf8.len() != req_expected_len
-        {
-            bail!(
-                "revealed turn #{idx} (leaf_index {}) request_body_utf8 does not match decoded request_body_b64",
-                turn.merkle_proof.leaf_index
-            );
-        }
-
-        let req_bytes = base64_decode(&turn.request_body_b64).with_context(|| {
-            format!(
-                "base64 decode request_body_b64 for revealed turn #{idx} (leaf_index {})",
-                turn.merkle_proof.leaf_index
-            )
-        })?;
-        total_decoded_body_bytes = total_decoded_body_bytes.saturating_add(req_bytes.len());
-        if total_decoded_body_bytes > MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES {
-            bail!(
-                "cumulative revealed turn body bytes ({total_decoded_body_bytes}) exceeds maximum allowed ({MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES} bytes)"
-            );
-        }
-        let actual_req_sha = hex::encode(sha384_bytes(&req_bytes));
-        if actual_req_sha != turn.leaf.request_body_sha384 {
-            bail!(
-                "revealed turn #{idx} (leaf_index {}) request_body SHA-384 mismatch: computed {} != leaf {}",
-                turn.merkle_proof.leaf_index,
-                actual_req_sha,
-                turn.leaf.request_body_sha384
-            );
-        }
-        if let Some(req_utf8) = &turn.request_body_utf8
-            && req_utf8.as_bytes() != req_bytes.as_slice()
-        {
-            bail!(
-                "revealed turn #{idx} (leaf_index {}) request_body_utf8 does not match decoded request_body_b64",
-                turn.merkle_proof.leaf_index
-            );
-        }
-
-        let resp_expected_len =
-            base64_decoded_len_no_alloc(&turn.response_body_b64).with_context(|| {
-                format!(
-                    "validate base64 length of response_body_b64 for revealed turn #{idx} (leaf_index {})",
-                    turn.merkle_proof.leaf_index
-                )
-            })?;
-        if resp_expected_len > MAX_TURN_BODY_DECOMPRESSED_BYTES {
-            bail!(
-                "revealed turn #{idx} (leaf_index {}) response_body decoded size ({resp_expected_len} bytes) exceeds maximum allowed ({MAX_TURN_BODY_DECOMPRESSED_BYTES} bytes)",
-                turn.merkle_proof.leaf_index
-            );
-        }
-        let resp_remaining =
-            MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES.saturating_sub(total_decoded_body_bytes);
-        if resp_expected_len > resp_remaining {
-            bail!(
-                "revealed turn #{idx} (leaf_index {}) response_body decoded size ({resp_expected_len} bytes) exceeds remaining cumulative bundle budget ({resp_remaining} bytes)",
-                turn.merkle_proof.leaf_index
-            );
-        }
-        if let Some(resp_utf8) = &turn.response_body_utf8
-            && resp_utf8.len() != resp_expected_len
-        {
-            bail!(
-                "revealed turn #{idx} (leaf_index {}) response_body_utf8 does not match decoded response_body_b64",
-                turn.merkle_proof.leaf_index
-            );
-        }
-
-        let resp_bytes = base64_decode(&turn.response_body_b64).with_context(|| {
-            format!(
-                "base64 decode response_body_b64 for revealed turn #{idx} (leaf_index {})",
-                turn.merkle_proof.leaf_index
-            )
-        })?;
-        total_decoded_body_bytes = total_decoded_body_bytes.saturating_add(resp_bytes.len());
-        if total_decoded_body_bytes > MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES {
-            bail!(
-                "cumulative revealed turn body bytes ({total_decoded_body_bytes}) exceeds maximum allowed ({MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES} bytes)"
-            );
-        }
-        let actual_resp_sha = hex::encode(sha384_bytes(&resp_bytes));
-        if actual_resp_sha != turn.leaf.response_body_sha384 {
-            bail!(
-                "revealed turn #{idx} (leaf_index {}) response_body SHA-384 mismatch: computed {} != leaf {}",
-                turn.merkle_proof.leaf_index,
-                actual_resp_sha,
-                turn.leaf.response_body_sha384
-            );
-        }
-        if let Some(resp_utf8) = &turn.response_body_utf8
-            && resp_utf8.as_bytes() != resp_bytes.as_slice()
-        {
-            bail!(
-                "revealed turn #{idx} (leaf_index {}) response_body_utf8 does not match decoded response_body_b64",
-                turn.merkle_proof.leaf_index
-            );
-        }
+        let req_bytes = verify_revealed_body(
+            "request",
+            &turn.request_body_b64,
+            turn.request_body_utf8.as_deref(),
+            &turn.leaf.request_body_sha384,
+            idx,
+            turn.merkle_proof.leaf_index,
+            &mut total_decoded_body_bytes,
+        )?;
+        let resp_bytes = verify_revealed_body(
+            "response",
+            &turn.response_body_b64,
+            turn.response_body_utf8.as_deref(),
+            &turn.leaf.response_body_sha384,
+            idx,
+            turn.merkle_proof.leaf_index,
+            &mut total_decoded_body_bytes,
+        )?;
         if summary.payload.tool_calls_seen == Some(false) {
             // Leaves commit the wire bodies but carry no encoding or framing headers.
             let mut decoded = req_bytes;
@@ -6212,32 +6131,12 @@ fn stage_private_temp_file(path: &Path, data: &[u8], label: &str) -> Result<Stag
     }
 }
 
+use fault_injection::{GenerationFault, ReadHooks};
 #[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GenerationFault {
-    None,
-    FailBeforeRenameIndex(usize),
-    FailPostRenameDirSync,
-    FailBeforeRenameIndexAndRollbackSync(usize),
-    FailBeforeRenameIndexAndRollbackEinval(usize),
-    FailBeforeRenameIndexAndTargetBecomesDir(usize, usize),
-    FailManifestPreRename,
-    FailManifestPostRenameSync,
-    FailOpenSyncDir,
-    SimulateCrashAfterRenameIndex(usize),
-    SimulateSigkillAfterRenameIndex(usize),
-    SimulateSigkillAfterStageIndex(usize),
-    SimulateSigkillAfterBackupBeforeInFlight,
-    SimulateSigkillAfterGenDirBeforeManifest,
-    SimulateCrashBeforeTxUnlink,
-    CreateTargetBeforeInstallIndex(usize),
-    FailTxMarkerPostRenameSync,
-    FailTxUnlinkOnRollback(usize),
-    FailTxUnlinkSyncOnRollback(usize),
-    FailTxUnlinkSyncOnCommit,
-    FailBackupDirCleanupOnCommit,
-    FailBackupDirCleanupOnRollback(usize),
-}
+use fault_injection::{
+    read_direct_bundle_files, read_verified_generation_bundle_inner,
+    read_verified_generation_bundle_with_hooks, read_verified_summary_receipt_inner,
+};
 
 /// [R7-N-M5] Opens `dir_path` for `fsync`, NEVER silently converting `PermissionDenied` or
 /// `NotFound` into a skipped sync.
@@ -6327,6 +6226,16 @@ fn fsync_durable_dir_fd(
     Ok(())
 }
 
+/// Creates and verifies a durable directory, returning the same pinned descriptor
+/// for callers that need to enforce stricter final ownership or permissions.
+#[cfg(unix)]
+pub fn open_private_dir_all_durable(dir: &Path) -> Result<fs::File> {
+    if dir.as_os_str().is_empty() {
+        bail!("private output directory path must not be empty");
+    }
+    open_or_create_verified_parent_dir_no_acl(dir, "private output directory", true, true, true)
+}
+
 /// [R9-NS-M5 + R15-M8 + R15-M9] Creates any missing directory components along `dir` step-by-step
 /// with private `0o700` permissions on Unix via the root-anchored trusted descriptor walk:
 /// - Validates every ancestor directory (ownership, mode, mount, and ACLs) and intermediate
@@ -6341,13 +6250,7 @@ pub fn create_dir_all_private_durable(dir: &Path) -> Result<()> {
 
     #[cfg(unix)]
     {
-        let _pinned = open_or_create_verified_parent_dir_no_acl(
-            dir,
-            "private output directory",
-            true,
-            true,
-            true,
-        )?;
+        open_private_dir_all_durable(dir)?;
         Ok(())
     }
 
@@ -9316,7 +9219,7 @@ fn write_standalone_tx_marker_in_pinned_dir(
     c_tx_name: &CString,
     tx_path: &Path,
     marker: &StandaloneAuditTxMarker,
-    #[cfg(test)] fail_post_rename_sync: bool,
+    _fail_post_rename_sync: bool,
 ) -> Result<StagedCommitOutcome> {
     let marker_bytes = serde_json::to_vec_pretty(marker)
         .context("serialize standalone audit transaction marker JSON")?;
@@ -9342,7 +9245,7 @@ fn write_standalone_tx_marker_in_pinned_dir(
         tx_path,
         "standalone audit transaction marker",
         #[cfg(test)]
-        fail_post_rename_sync,
+        _fail_post_rename_sync,
     ))
 }
 
@@ -10570,7 +10473,6 @@ fn recover_stale_standalone_audit_tx(
             &c_tx_name,
             tx_path,
             &marker,
-            #[cfg(test)]
             false,
         )? {
             StagedCommitOutcome::Committed => {
@@ -10710,7 +10612,6 @@ fn recover_stale_standalone_audit_tx(
             &c_tx_name,
             tx_path,
             &marker,
-            #[cfg(test)]
             false,
         )? {
             StagedCommitOutcome::Committed => {
@@ -10752,20 +10653,16 @@ fn recover_stale_standalone_audit_tx(
     Ok(())
 }
 
-fn read_direct_bundle_files(
+fn read_direct_bundle(
     summary_path: &Path,
     enc_path: &Path,
     key_path: &Path,
-    #[cfg(test)] after_summary_hook: Option<Box<dyn FnOnce()>>,
-    #[cfg(test)] mut after_enc_hook: Option<Box<dyn FnOnce()>>,
+    hooks: &mut ReadHooks,
 ) -> Result<LockedGenerationBundle> {
     let summary_bytes =
         read_bounded_regular_file_nofollow(summary_path, MAX_GEN_SUMMARY_FILE_BYTES)
             .with_context(|| format!("failed to read summary receipt {}", summary_path.display()))?;
-    #[cfg(test)]
-    if let Some(hook) = after_summary_hook {
-        hook();
-    }
+    hooks.after_summary();
 
     // [R10-NS-M8 + R11-NS-M8] Acquire a shared lock on the standalone audit writer's
     // `.{enc_name}.lock` sidecar (when present) across inspecting `.{enc_name}.tx.json` and
@@ -10816,10 +10713,7 @@ fn read_direct_bundle_files(
                                 enc_path.display()
                             )
                         });
-                #[cfg(test)]
-                if let Some(hook) = after_enc_hook.take() {
-                    hook();
-                }
+                hooks.after_enc();
                 match (tx_marker_opt, enc_res) {
                     (Some(marker), Ok(enc_bytes)) => match read_private_key_bytes(key_path) {
                         Ok(key_bytes) => {
@@ -10943,15 +10837,12 @@ fn read_direct_bundle_files(
 
 fn read_direct_summary_receipt(
     summary_path: &Path,
-    #[cfg(test)] after_read_hook: Option<Box<dyn FnOnce()>>,
+    hooks: &mut ReadHooks,
 ) -> Result<(PathBuf, Vec<u8>)> {
     let res = read_bounded_regular_file_nofollow(summary_path, MAX_GEN_SUMMARY_FILE_BYTES)
         .with_context(|| format!("failed to read summary receipt {}", summary_path.display()))
         .map(|summary_bytes| (summary_path.to_path_buf(), summary_bytes));
-    #[cfg(test)]
-    if let Some(hook) = after_read_hook {
-        hook();
-    }
+    hooks.after_summary();
     res
 }
 
@@ -11024,30 +10915,15 @@ fn manifest_matches_requested_summary(
     Ok(true)
 }
 
-fn read_verified_generation_bundle_inner(
+/// Select a generation under its shared lock. Only retry a missing generation
+/// when the manifest rotated. Direct bundle reads acquire a different lock,
+/// so the generation lock must be released before entering that fallback.
+fn with_generation<T>(
     summary_path: &Path,
-    enc_path: &Path,
-    key_path: &Path,
-    #[cfg(test)] direct_after_summary_hook: Option<Box<dyn FnOnce()>>,
-) -> Result<LockedGenerationBundle> {
-    read_verified_generation_bundle_with_hooks(
-        summary_path,
-        enc_path,
-        key_path,
-        #[cfg(test)]
-        direct_after_summary_hook,
-        #[cfg(test)]
-        None,
-    )
-}
-
-fn read_verified_generation_bundle_with_hooks(
-    summary_path: &Path,
-    enc_path: &Path,
-    key_path: &Path,
-    #[cfg(test)] mut direct_after_summary_hook: Option<Box<dyn FnOnce()>>,
-    #[cfg(test)] mut direct_after_enc_hook: Option<Box<dyn FnOnce()>>,
-) -> Result<LockedGenerationBundle> {
+    audit_paths: Option<(&Path, &Path)>,
+    mut direct: impl FnMut(bool) -> Result<T>,
+    read: impl Fn(&VerifiedGenDir, &BundleGenerationManifest) -> GenVerifyOutcome<T>,
+) -> Result<T> {
     let summary_dir = match summary_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -11056,15 +10932,7 @@ fn read_verified_generation_bundle_with_hooks(
     for race_attempt in 0..3usize {
         let Ok((stem, manifest_path, lock_path)) = bundle_stem_and_sidecar_paths(summary_path)
         else {
-            return read_direct_bundle_files(
-                summary_path,
-                enc_path,
-                key_path,
-                #[cfg(test)]
-                direct_after_summary_hook,
-                #[cfg(test)]
-                direct_after_enc_hook,
-            );
+            return direct(false);
         };
 
         // [R8-NS-M3 + R10-NS-M10] If the sidecar bundle lock already exists (or a valid regular
@@ -11098,29 +10966,23 @@ fn read_verified_generation_bundle_with_hooks(
                 }
                 // [R9-NS-M3] If the manifest appeared between our lock probe and stat, retry so
                 // we acquire the shared lock before reading the manifest and generation files.
-                if shared_lock.is_none() && !attempted_lock_acquire && race_attempt < 2 {
+                if shared_lock.is_none() && !attempted_lock_acquire {
                     continue;
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 // [R11-NS-M7] Release any held bundle summary lock BEFORE falling back to
-                // `read_direct_bundle_files` (which may acquire `.{enc_name}.lock`) so readers
+                // `read_direct_bundle` (which may acquire `.{enc_name}.lock`) so readers
                 // NEVER hold two sidecar locks simultaneously.
                 let had_shared_lock = shared_lock.is_some();
-                drop(shared_lock);
-                let direct_res = read_direct_bundle_files(
-                    summary_path,
-                    enc_path,
-                    key_path,
-                    #[cfg(test)]
-                    direct_after_summary_hook.take(),
-                    #[cfg(test)]
-                    direct_after_enc_hook.take(),
-                );
+                if audit_paths.is_some() {
+                    drop(shared_lock);
+                }
+                let direct_res = direct(false);
                 // [R9-NS-M3] After an unlocked direct read (whether `Ok` with potentially torn
                 // files or `Err`), recheck whether a first publisher created the lockfile or
                 // manifest concurrently; if either appeared, retry under shared lock.
-                if race_attempt < 2 {
+                if race_attempt < 2 && (audit_paths.is_some() || !had_shared_lock) {
                     let (recheck_manifest, recheck_lock) =
                         match bundle_stem_and_sidecar_paths(summary_path) {
                             Ok((_, mp, lp)) => (mp, lp),
@@ -11164,17 +11026,17 @@ fn read_verified_generation_bundle_with_hooks(
                     )
                 })?;
 
-            if !manifest_matches_requested_bundle(&manifest, summary_path, enc_path, key_path)? {
-                drop(_shared_lock_guard);
-                return read_direct_bundle_files(
-                    summary_path,
-                    enc_path,
-                    key_path,
-                    #[cfg(test)]
-                    None,
-                    #[cfg(test)]
-                    direct_after_enc_hook.take(),
-                );
+            let matches = match audit_paths {
+                Some((enc, key)) => {
+                    manifest_matches_requested_bundle(&manifest, summary_path, enc, key)?
+                }
+                None => manifest_matches_requested_summary(&manifest, summary_path)?,
+            };
+            if !matches {
+                if audit_paths.is_some() {
+                    drop(_shared_lock_guard);
+                }
+                return direct(true);
             }
 
             if manifest.version != BUNDLE_GEN_MANIFEST_VERSION {
@@ -11193,59 +11055,11 @@ fn read_verified_generation_bundle_with_hooks(
             }
 
             let gen_dir = summary_dir.join(&manifest.generation_dir);
-            let gen_summary = gen_dir.join(GEN_SUMMARY_FILENAME);
-            let gen_enc = gen_dir.join(GEN_ENC_FILENAME);
-            let gen_key = gen_dir.join(GEN_KEY_FILENAME);
-
-            let read_result: GenVerifyOutcome<LockedGenerationBundle> = (|| {
-                let verified_gen_dir = match open_verified_gen_dir(&gen_dir) {
-                    GenVerifyOutcome::Ok(d) => d,
-                    GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
-                    GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
-                };
-                let summary_bytes = match read_and_verify_gen_file_bytes(
-                    &verified_gen_dir,
-                    GEN_SUMMARY_FILENAME,
-                    &manifest.summary_sha384,
-                    MAX_GEN_SUMMARY_FILE_BYTES,
-                    "summary receipt",
-                ) {
-                    GenVerifyOutcome::Ok(b) => b,
-                    GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
-                    GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
-                };
-                let enc_bytes = match read_and_verify_gen_file_bytes(
-                    &verified_gen_dir,
-                    GEN_ENC_FILENAME,
-                    &manifest.enc_sha384,
-                    MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES,
-                    "encrypted audit archive",
-                ) {
-                    GenVerifyOutcome::Ok(b) => b,
-                    GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
-                    GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
-                };
-                let key_bytes = match read_and_verify_gen_key_bytes(
-                    &verified_gen_dir,
-                    GEN_KEY_FILENAME,
-                    &manifest.key_sha384,
-                    MAX_AUDIT_KEY_FILE_BYTES,
-                    "audit archive key",
-                ) {
-                    GenVerifyOutcome::Ok(b) => b,
-                    GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
-                    GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
-                };
-                GenVerifyOutcome::Ok(LockedGenerationBundle {
-                    summary_path: gen_summary,
-                    enc_path: gen_enc,
-                    key_path: gen_key,
-                    summary_bytes,
-                    enc_bytes,
-                    key_bytes,
-                })
-            })();
-
+            let read_result = match open_verified_gen_dir(&gen_dir) {
+                GenVerifyOutcome::Ok(dir) => read(&dir, &manifest),
+                GenVerifyOutcome::NotFound(e) => GenVerifyOutcome::NotFound(e),
+                GenVerifyOutcome::Fatal(e) => return Err(e),
+            };
             match read_result {
                 GenVerifyOutcome::Ok(bundle) => return Ok(bundle),
                 GenVerifyOutcome::Fatal(err) => return Err(err),
@@ -11278,373 +11092,139 @@ fn read_verified_generation_bundle_with_hooks(
     )
 }
 
-/// [R9-NS-M4 + R10-NS-M6 + R10-NS-M10] Shared-locked, manifest-aware summary receipt reader that
-/// verifies ONLY the immutable generation summary receipt digest without requiring `audit.enc` or
-/// `audit.key`.
-fn read_verified_summary_receipt_inner(
-    summary_path: &Path,
-    #[cfg(test)] mut direct_after_read_hook: Option<Box<dyn FnOnce()>>,
-) -> Result<(PathBuf, Vec<u8>)> {
-    let summary_dir = match summary_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+fn read_generation_summary(
+    dir: &VerifiedGenDir,
+    manifest: &BundleGenerationManifest,
+) -> GenVerifyOutcome<Vec<u8>> {
+    read_and_verify_gen_file_bytes(
+        dir,
+        GEN_SUMMARY_FILENAME,
+        &manifest.summary_sha384,
+        MAX_GEN_SUMMARY_FILE_BYTES,
+        "summary receipt",
+    )
+}
 
-    for race_attempt in 0..3usize {
-        let Ok((stem, manifest_path, lock_path)) = bundle_stem_and_sidecar_paths(summary_path)
-        else {
-            return read_direct_summary_receipt(
-                summary_path,
-                #[cfg(test)]
-                direct_after_read_hook,
-            );
-        };
+fn read_summary(summary: &Path, mut hooks: ReadHooks) -> Result<(PathBuf, Vec<u8>)> {
+    with_generation(
+        summary,
+        None,
+        |unrelated| {
+            if unrelated {
+                hooks.skip_summary();
+            }
+            read_direct_summary_receipt(summary, &mut hooks)
+        },
+        |dir, manifest| match read_generation_summary(dir, manifest) {
+            GenVerifyOutcome::Ok(bytes) => {
+                GenVerifyOutcome::Ok((dir.dir_path.join(GEN_SUMMARY_FILENAME), bytes))
+            }
+            GenVerifyOutcome::NotFound(e) => GenVerifyOutcome::NotFound(e),
+            GenVerifyOutcome::Fatal(e) => GenVerifyOutcome::Fatal(e),
+        },
+    )
+}
 
-        let (shared_lock, attempted_lock_acquire) =
-            match acquire_bundle_flock_shared(&lock_path, false)? {
-                Some(lock) => (Some(lock), true),
-                None => match fs::symlink_metadata(&manifest_path) {
-                    Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
-                        (acquire_bundle_flock_shared(&lock_path, true)?, true)
-                    }
-                    _ => (None, false),
-                },
+fn read_bundle(
+    summary: &Path,
+    enc: &Path,
+    key: &Path,
+    mut hooks: ReadHooks,
+) -> Result<LockedGenerationBundle> {
+    with_generation(
+        summary,
+        Some((enc, key)),
+        |unrelated| {
+            if unrelated {
+                hooks.skip_summary();
+            }
+            read_direct_bundle(summary, enc, key, &mut hooks)
+        },
+        |dir, manifest| {
+            let summary_bytes = match read_generation_summary(dir, manifest) {
+                GenVerifyOutcome::Ok(b) => b,
+                GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
+                GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
             };
-
-        match fs::symlink_metadata(&manifest_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    bail!(
-                        "refusing to read symlinked bundle generation manifest: {}",
-                        manifest_path.display()
-                    );
-                }
-                if !meta.file_type().is_file() {
-                    bail!(
-                        "bundle generation manifest is not a regular file: {}",
-                        manifest_path.display()
-                    );
-                }
-                if shared_lock.is_none() && !attempted_lock_acquire && race_attempt < 2 {
-                    continue;
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let direct_res = read_direct_summary_receipt(
-                    summary_path,
-                    #[cfg(test)]
-                    direct_after_read_hook.take(),
-                );
-                if shared_lock.is_none() && race_attempt < 2 {
-                    let (recheck_manifest, recheck_lock) =
-                        match bundle_stem_and_sidecar_paths(summary_path) {
-                            Ok((_, mp, lp)) => (mp, lp),
-                            Err(_) => (manifest_path.clone(), lock_path.clone()),
-                        };
-                    if sidecar_appeared(&lock_path)
-                        || sidecar_appeared(&manifest_path)
-                        || sidecar_appeared(&recheck_lock)
-                        || sidecar_appeared(&recheck_manifest)
-                    {
-                        continue;
-                    }
-                }
-                return direct_res;
-            }
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!(
-                        "failed to stat bundle generation manifest {}",
-                        manifest_path.display()
-                    )
-                });
-            }
-        }
-
-        let _shared_lock_guard = shared_lock;
-        for attempt in 0..3usize {
-            let raw =
-                read_bounded_regular_file_nofollow(&manifest_path, MAX_BUNDLE_GEN_MANIFEST_BYTES)
-                    .with_context(|| {
-                        format!(
-                            "failed to read bundle generation manifest {}",
-                            manifest_path.display()
-                        )
-                    })?;
-            let manifest: BundleGenerationManifest =
-                serde_json::from_slice(&raw).with_context(|| {
-                    format!(
-                        "failed to parse bundle generation manifest JSON at {}",
-                        manifest_path.display()
-                    )
-                })?;
-
-            if !manifest_matches_requested_summary(&manifest, summary_path)? {
-                return read_direct_summary_receipt(
-                    summary_path,
-                    #[cfg(test)]
-                    None,
-                );
-            }
-
-            if manifest.version != BUNDLE_GEN_MANIFEST_VERSION {
-                bail!(
-                    "unsupported bundle generation manifest version {} at {} (expected {BUNDLE_GEN_MANIFEST_VERSION})",
-                    manifest.version,
-                    manifest_path.display()
-                );
-            }
-            if !is_valid_gen_dir_name(&manifest.generation_dir, &stem) {
-                bail!(
-                    "invalid generation_dir {:?} in bundle generation manifest {}",
-                    manifest.generation_dir,
-                    manifest_path.display()
-                );
-            }
-
-            let gen_dir = summary_dir.join(&manifest.generation_dir);
-            let gen_summary = gen_dir.join(GEN_SUMMARY_FILENAME);
-
-            let read_result: GenVerifyOutcome<(PathBuf, Vec<u8>)> = (|| {
-                let verified_gen_dir = match open_verified_gen_dir(&gen_dir) {
-                    GenVerifyOutcome::Ok(d) => d,
-                    GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
-                    GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
-                };
-                let summary_bytes = match read_and_verify_gen_file_bytes(
-                    &verified_gen_dir,
-                    GEN_SUMMARY_FILENAME,
-                    &manifest.summary_sha384,
-                    MAX_GEN_SUMMARY_FILE_BYTES,
-                    "summary receipt",
-                ) {
-                    GenVerifyOutcome::Ok(b) => b,
-                    GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
-                    GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
-                };
-                GenVerifyOutcome::Ok((gen_summary, summary_bytes))
-            })();
-
-            match read_result {
-                GenVerifyOutcome::Ok(pair) => return Ok(pair),
-                GenVerifyOutcome::Fatal(err) => return Err(err),
-                GenVerifyOutcome::NotFound(err) => {
-                    if attempt < 2
-                        && let Ok(re_raw) = read_bounded_regular_file_nofollow(
-                            &manifest_path,
-                            MAX_BUNDLE_GEN_MANIFEST_BYTES,
-                        )
-                        && let Ok(re_manifest) =
-                            serde_json::from_slice::<BundleGenerationManifest>(&re_raw)
-                        && re_manifest.generation_dir != manifest.generation_dir
-                    {
-                        continue;
-                    }
-                    return Err(err);
-                }
-            }
-        }
-
-        bail!(
-            "bundle generation manifest {} rotated too many times while reading summary receipt",
-            manifest_path.display()
-        );
-    }
-
-    bail!(
-        "bundle sidecar state for {} raced too many times while acquiring shared lock",
-        summary_path.display()
+            let enc_bytes = match read_and_verify_gen_file_bytes(
+                dir,
+                GEN_ENC_FILENAME,
+                &manifest.enc_sha384,
+                MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES,
+                "encrypted audit archive",
+            ) {
+                GenVerifyOutcome::Ok(b) => b,
+                GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
+                GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
+            };
+            let key_bytes = match read_and_verify_gen_key_bytes(
+                dir,
+                GEN_KEY_FILENAME,
+                &manifest.key_sha384,
+                MAX_AUDIT_KEY_FILE_BYTES,
+                "audit archive key",
+            ) {
+                GenVerifyOutcome::Ok(b) => b,
+                GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
+                GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
+            };
+            GenVerifyOutcome::Ok(LockedGenerationBundle {
+                summary_path: dir.dir_path.join(GEN_SUMMARY_FILENAME),
+                enc_path: dir.dir_path.join(GEN_ENC_FILENAME),
+                key_path: dir.dir_path.join(GEN_KEY_FILENAME),
+                summary_bytes,
+                enc_bytes,
+                key_bytes,
+            })
+        },
     )
 }
 
 fn resolve_generation_bundle_paths_inner(
-    summary_path: &Path,
-    enc_path: &Path,
-    key_path: &Path,
+    summary: &Path,
+    enc: &Path,
+    key: &Path,
 ) -> Result<(PathBuf, PathBuf, PathBuf)> {
-    let summary_dir = match summary_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-
-    for race_attempt in 0..3usize {
-        let Ok((stem, manifest_path, lock_path)) = bundle_stem_and_sidecar_paths(summary_path)
-        else {
-            return Ok((
-                summary_path.to_path_buf(),
-                enc_path.to_path_buf(),
-                key_path.to_path_buf(),
-            ));
-        };
-
-        let (shared_lock, attempted_lock_acquire) =
-            match acquire_bundle_flock_shared(&lock_path, false)? {
-                Some(lock) => (Some(lock), true),
-                None => match fs::symlink_metadata(&manifest_path) {
-                    Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
-                        (acquire_bundle_flock_shared(&lock_path, true)?, true)
-                    }
-                    _ => (None, false),
-                },
-            };
-
-        match fs::symlink_metadata(&manifest_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    bail!(
-                        "refusing to read symlinked bundle generation manifest: {}",
-                        manifest_path.display()
-                    );
-                }
-                if !meta.file_type().is_file() {
-                    bail!(
-                        "bundle generation manifest is not a regular file: {}",
-                        manifest_path.display()
-                    );
-                }
-                if shared_lock.is_none() && !attempted_lock_acquire && race_attempt < 2 {
-                    continue;
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok((
-                    summary_path.to_path_buf(),
-                    enc_path.to_path_buf(),
-                    key_path.to_path_buf(),
-                ));
-            }
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!(
-                        "failed to stat bundle generation manifest {}",
-                        manifest_path.display()
-                    )
-                });
-            }
-        }
-
-        let _shared_lock_guard = shared_lock;
-        for attempt in 0..3usize {
-            let raw =
-                read_bounded_regular_file_nofollow(&manifest_path, MAX_BUNDLE_GEN_MANIFEST_BYTES)
-                    .with_context(|| {
-                        format!(
-                            "failed to read bundle generation manifest {}",
-                            manifest_path.display()
-                        )
-                    })?;
-            let manifest: BundleGenerationManifest =
-                serde_json::from_slice(&raw).with_context(|| {
-                    format!(
-                        "failed to parse bundle generation manifest JSON at {}",
-                        manifest_path.display()
-                    )
-                })?;
-
-            if !manifest_matches_requested_bundle(&manifest, summary_path, enc_path, key_path)? {
-                return Ok((
-                    summary_path.to_path_buf(),
-                    enc_path.to_path_buf(),
-                    key_path.to_path_buf(),
-                ));
-            }
-
-            if manifest.version != BUNDLE_GEN_MANIFEST_VERSION {
-                bail!(
-                    "unsupported bundle generation manifest version {} at {} (expected {BUNDLE_GEN_MANIFEST_VERSION})",
-                    manifest.version,
-                    manifest_path.display()
-                );
-            }
-            if !is_valid_gen_dir_name(&manifest.generation_dir, &stem) {
-                bail!(
-                    "invalid generation_dir {:?} in bundle generation manifest {}",
-                    manifest.generation_dir,
-                    manifest_path.display()
-                );
-            }
-
-            let gen_dir = summary_dir.join(&manifest.generation_dir);
-            let gen_summary = gen_dir.join(GEN_SUMMARY_FILENAME);
-            let gen_enc = gen_dir.join(GEN_ENC_FILENAME);
-            let gen_key = gen_dir.join(GEN_KEY_FILENAME);
-
-            let verify_result: GenVerifyOutcome = (|| {
-                let verified_gen_dir = match open_verified_gen_dir(&gen_dir) {
-                    GenVerifyOutcome::Ok(d) => d,
+    with_generation(
+        summary,
+        Some((enc, key)),
+        |_| Ok((summary.to_owned(), enc.to_owned(), key.to_owned())),
+        |dir, manifest| {
+            for (name, digest, cap, private, label) in [
+                (
+                    GEN_SUMMARY_FILENAME,
+                    &manifest.summary_sha384,
+                    MAX_GEN_SUMMARY_FILE_BYTES,
+                    false,
+                    "summary receipt",
+                ),
+                (
+                    GEN_ENC_FILENAME,
+                    &manifest.enc_sha384,
+                    MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES,
+                    false,
+                    "encrypted audit archive",
+                ),
+                (
+                    GEN_KEY_FILENAME,
+                    &manifest.key_sha384,
+                    MAX_AUDIT_KEY_FILE_BYTES,
+                    true,
+                    "audit archive key",
+                ),
+            ] {
+                match stream_verify_gen_file_sha384(dir, name, digest, cap, private, label) {
+                    GenVerifyOutcome::Ok(()) => {}
                     GenVerifyOutcome::NotFound(e) => return GenVerifyOutcome::NotFound(e),
                     GenVerifyOutcome::Fatal(e) => return GenVerifyOutcome::Fatal(e),
-                };
-                if let outcome @ (GenVerifyOutcome::NotFound(_) | GenVerifyOutcome::Fatal(_)) =
-                    stream_verify_gen_file_sha384(
-                        &verified_gen_dir,
-                        GEN_SUMMARY_FILENAME,
-                        &manifest.summary_sha384,
-                        MAX_GEN_SUMMARY_FILE_BYTES,
-                        false,
-                        "summary receipt",
-                    )
-                {
-                    return outcome;
-                }
-                if let outcome @ (GenVerifyOutcome::NotFound(_) | GenVerifyOutcome::Fatal(_)) =
-                    stream_verify_gen_file_sha384(
-                        &verified_gen_dir,
-                        GEN_ENC_FILENAME,
-                        &manifest.enc_sha384,
-                        MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES,
-                        false,
-                        "encrypted audit archive",
-                    )
-                {
-                    return outcome;
-                }
-                if let outcome @ (GenVerifyOutcome::NotFound(_) | GenVerifyOutcome::Fatal(_)) =
-                    stream_verify_gen_file_sha384(
-                        &verified_gen_dir,
-                        GEN_KEY_FILENAME,
-                        &manifest.key_sha384,
-                        MAX_AUDIT_KEY_FILE_BYTES,
-                        true,
-                        "audit archive key",
-                    )
-                {
-                    return outcome;
-                }
-                GenVerifyOutcome::Ok(())
-            })();
-
-            match verify_result {
-                GenVerifyOutcome::Ok(()) => return Ok((gen_summary, gen_enc, gen_key)),
-                GenVerifyOutcome::Fatal(err) => return Err(err),
-                GenVerifyOutcome::NotFound(err) => {
-                    // Retry ONLY if a concurrent writer atomically rotated the manifest to a newer
-                    // generation while we were reading the superseded generation directory.
-                    if attempt < 2
-                        && let Ok(re_raw) = read_bounded_regular_file_nofollow(
-                            &manifest_path,
-                            MAX_BUNDLE_GEN_MANIFEST_BYTES,
-                        )
-                        && let Ok(re_manifest) =
-                            serde_json::from_slice::<BundleGenerationManifest>(&re_raw)
-                        && re_manifest.generation_dir != manifest.generation_dir
-                    {
-                        continue;
-                    }
-                    return Err(err);
                 }
             }
-        }
-
-        bail!(
-            "bundle generation manifest {} rotated too many times while resolving generation",
-            manifest_path.display()
-        );
-    }
-
-    bail!(
-        "bundle sidecar state for {} raced too many times while acquiring shared lock",
-        summary_path.display()
+            GenVerifyOutcome::Ok((
+                dir.dir_path.join(GEN_SUMMARY_FILENAME),
+                dir.dir_path.join(GEN_ENC_FILENAME),
+                dir.dir_path.join(GEN_KEY_FILENAME),
+            ))
+        },
     )
 }
 
@@ -11657,11 +11237,10 @@ fn persist_summary_and_audit_bundle_atomic_inner(
     summary_json: &[u8],
     encrypted_audit_bytes: &[u8],
     audit_key_bytes: &[u8],
-    #[cfg(test)] fault: GenerationFault,
+    fault: GenerationFault,
 ) -> Result<()> {
     #[cfg(not(unix))]
     {
-        #[cfg(test)]
         let _ = fault;
         let _ = (
             out_dir,
@@ -12067,7 +11646,6 @@ fn persist_summary_and_audit_bundle_atomic_inner(
         &c_tx_name,
         &enc_tx_path,
         &prep_gen_marker,
-        #[cfg(test)]
         false,
     )? {
         StagedCommitOutcome::Committed => {}
@@ -12255,7 +11833,6 @@ fn persist_summary_and_audit_bundle_atomic_inner(
             summary_idx: Some(2),
             superseded_gen_dir: superseded_for_tx,
         }),
-        #[cfg(test)]
         fault,
     )?;
 
@@ -13381,11 +12958,10 @@ fn commit_generation_files_atomic_with_tx(
     out_dir: &Path,
     files: &[(&Path, &[u8], &str)],
     tx_ctx: Option<StandaloneTxContext<'_>>,
-    #[cfg(test)] fault: GenerationFault,
+    fault: GenerationFault,
 ) -> Result<()> {
     #[cfg(not(unix))]
     {
-        #[cfg(test)]
         let _ = fault;
         let _ = (files, tx_ctx);
         Err(unsupported_non_unix_private_write_err(
@@ -13484,13 +13060,7 @@ fn commit_generation_files_atomic_with_tx(
     }
     let mut pinned_dirs: Vec<PinnedDir> = Vec::new();
     let mut pin_dir = |dir_path: &Path, label: &str| -> Result<usize> {
-        #[cfg(test)]
-        if fault == GenerationFault::FailOpenSyncDir {
-            bail!(
-                "injected open_dir_for_sync failure for generation target directory {}",
-                dir_path.display()
-            );
-        }
+        fault.before_open(dir_path)?;
         let dir_file = open_verified_parent_dir_no_acl(dir_path, label)?;
         let idx = pinned_dirs.len();
         pinned_dirs.push(PinnedDir {
@@ -13732,7 +13302,6 @@ fn commit_generation_files_atomic_with_tx(
             c_tx_name,
             ctx.tx_path,
             &prep_marker,
-            #[cfg(test)]
             false,
         )? {
             StagedCommitOutcome::Committed => {
@@ -13910,16 +13479,11 @@ fn commit_generation_files_atomic_with_tx(
             file: bdir_file,
         });
 
-        #[cfg(test)]
-        if fault == GenerationFault::SimulateSigkillAfterBackupBeforeInFlight {
-            // Simulate hard `SIGKILL` after syncing old-key backup copies and BEFORE transitioning
-            // `.tx.json` from `Preparing` to `InFlight`! Disarm `backup_guard` so backups stay on
-            // disk for `recover_stale_standalone_audit_tx` to clean up cleanly!
-            if let Some(ref mut g) = backup_guard {
+        fault.after_backup(|| {
+            if let Some(g) = &mut backup_guard {
                 g.disarm();
             }
-            bail!("simulated SIGKILL after creating backup key copies before InFlight marker");
-        }
+        })?;
     }
 
     // 7. [R14-M3 + R15-M6] Publish & durably sync `.{enc_name}.tx.json` in `phase = InFlight`
@@ -13936,8 +13500,7 @@ fn commit_generation_files_atomic_with_tx(
             c_tx_name,
             ctx.tx_path,
             &marker,
-            #[cfg(test)]
-            (fault == GenerationFault::FailTxMarkerPostRenameSync),
+            fault.fail_marker_sync(),
         )? {
             StagedCommitOutcome::Committed => {
                 if let Some(ref mut g) = backup_guard {
@@ -14052,47 +13615,11 @@ fn commit_generation_files_atomic_with_tx(
             )?;
             staged[idx] = Some(st_file);
 
-            #[cfg(test)]
-            if fault == GenerationFault::SimulateSigkillAfterStageIndex(idx) {
-                return Err(anyhow!(
-                    "simulated SIGKILL after staging {label} (index {idx}) before any rename"
-                ));
-            }
+            fault.after_stage(idx, label)?;
         }
 
         for (idx, &(target, _, label)) in files.iter().enumerate() {
-            #[cfg(test)]
-            if let GenerationFault::FailBeforeRenameIndexAndTargetBecomesDir(fail_idx, dir_idx) =
-                fault
-                && idx == fail_idx
-            {
-                let dir_target = files[dir_idx].0;
-                let _ = fs::remove_file(dir_target);
-                let _ = fs::create_dir(dir_target);
-                bail!(
-                    "injected rename failure for {label} at {} (after replacing {} with directory)",
-                    target.display(),
-                    dir_target.display()
-                );
-            }
-            #[cfg(test)]
-            if fault == GenerationFault::FailBeforeRenameIndex(idx)
-                || fault == GenerationFault::FailBeforeRenameIndexAndRollbackSync(idx)
-                || fault == GenerationFault::FailBeforeRenameIndexAndRollbackEinval(idx)
-                || fault == GenerationFault::FailTxUnlinkOnRollback(idx)
-                || fault == GenerationFault::FailTxUnlinkSyncOnRollback(idx)
-                || fault == GenerationFault::FailBackupDirCleanupOnRollback(idx)
-            {
-                bail!(
-                    "injected rename failure for {label} at {}",
-                    target.display()
-                );
-            }
-            #[cfg(test)]
-            if fault == GenerationFault::CreateTargetBeforeInstallIndex(idx) {
-                fs::write(target, b"concurrently-created-target")
-                    .context("inject concurrent target creation")?;
-            }
+            fault.before_rename(idx, files)?;
             let mut st = staged[idx]
                 .take()
                 .ok_or_else(|| anyhow!("missing staged file for {label}"))?;
@@ -14103,71 +13630,23 @@ fn commit_generation_files_atomic_with_tx(
                 install_absent_staged_file_exclusive(&mut st, target, label, &mut renamed[idx])?;
             }
 
-            #[cfg(test)]
-            if fault == GenerationFault::SimulateCrashAfterRenameIndex(idx)
-                || fault == GenerationFault::SimulateSigkillAfterRenameIndex(idx)
-            {
-                // Simulate hard process termination (`SIGKILL`) right after installing `idx`
-                // without running in-process rollback (keeping `.tx.json` and `backup_dir`).
-                return Err(anyhow!(
-                    "simulated crash after installing {label} (index {idx})"
-                ));
-            }
+            fault.after_rename(idx, label)?;
         }
 
-        #[cfg(test)]
-        if fault == GenerationFault::FailPostRenameDirSync {
-            bail!("injected post-rename directory fsync failure");
-        }
-
+        fault.before_sync()?;
         for pinned in &pinned_dirs {
             sync_dir_file(&pinned.file, &pinned.path, "generation target directory")?;
         }
         Ok(())
     })();
 
-    // [R11-NS-M8 + R13-M7 + R14-M3] Test-only crash simulation: return immediately without
-    // in-process rollback or tx-marker cleanup so recovery and direct-reader fail-closed paths can
-    // be tested. `SimulateSigkillAfterStageIndex` / `SimulateSigkillAfterRenameIndex` disarm
-    // `StagedPrivateFile::Drop` so remaining staged files stay on disk just like a real `SIGKILL`!
-    #[cfg(test)]
-    if matches!(
-        fault,
-        GenerationFault::SimulateCrashAfterRenameIndex(_)
-            | GenerationFault::SimulateSigkillAfterRenameIndex(_)
-            | GenerationFault::SimulateSigkillAfterStageIndex(_)
-    ) && let Err(crash_err) = commit_res
-    {
-        if matches!(
-            fault,
-            GenerationFault::SimulateSigkillAfterRenameIndex(_)
-                | GenerationFault::SimulateSigkillAfterStageIndex(_)
-        ) {
-            for maybe_st in &mut staged {
-                if let Some(st) = maybe_st.as_mut() {
-                    st.disarm_drop_for_sigkill_test();
-                }
-            }
-        }
-        drop(staged);
-        return Err(crash_err);
-    }
-    #[cfg(test)]
-    if fault == GenerationFault::SimulateCrashBeforeTxUnlink && commit_res.is_ok() {
-        drop(staged);
-        bail!("simulated crash after durable commit before unlinking transaction marker");
+    if fault.interrupted(&mut staged, commit_res.is_ok())? {
+        return commit_res;
     }
 
-    let cleanup_backups_and_superseded_durable = |sync_label: &str,
-                                                  inject_backup_cleanup_fail: bool|
-     -> Result<()> {
+    let cleanup_backups_and_superseded_durable = |sync_label: &str, rollback: bool| -> Result<()> {
         if let Some(ref bdir) = backup_dir_opt {
-            if inject_backup_cleanup_fail {
-                bail!(
-                    "injected backup directory cleanup failure for {} (retaining transaction marker)",
-                    bdir.path.display()
-                );
-            }
+            fault.before_backup_cleanup(&bdir.path, rollback)?;
             let bak_refs: Vec<&str> = planned_backup_file_names
                 .iter()
                 .filter_map(|o| o.as_deref())
@@ -14246,27 +13725,7 @@ fn commit_generation_files_atomic_with_tx(
         // BEFORE syncing `&pinned_dirs` so those unlinks are also durably flushed!
         drop(staged);
 
-        #[cfg(test)]
-        if matches!(
-            fault,
-            GenerationFault::FailBeforeRenameIndexAndRollbackSync(_)
-        ) {
-            rollback_errors.push("injected rollback directory fsync failure".to_string());
-        }
-        #[cfg(all(test, unix))]
-        if matches!(
-            fault,
-            GenerationFault::FailBeforeRenameIndexAndRollbackEinval(_)
-        ) && let Err(re) = check_dir_sync_result(
-            Err(io::Error::from_raw_os_error(libc::EINVAL)),
-            backup_parent,
-            "generation rollback directory",
-        ) {
-            rollback_errors.push(format!(
-                "fsync rollback directory {}: {re:#}",
-                backup_parent.display()
-            ));
-        }
+        fault.rollback_sync(backup_parent, &mut rollback_errors);
         for pinned in &pinned_dirs {
             if let Err(re) =
                 sync_dir_file(&pinned.file, &pinned.path, "generation rollback directory")
@@ -14314,7 +13773,6 @@ fn commit_generation_files_atomic_with_tx(
                     c_tx_name,
                     ctx.tx_path,
                     &cleanup_marker,
-                    #[cfg(test)]
                     false,
                 )? {
                     StagedCommitOutcome::Committed => {}
@@ -14329,15 +13787,9 @@ fn commit_generation_files_atomic_with_tx(
                 }
             }
 
-            #[cfg(test)]
-            let inject_rb_backup_fail =
-                matches!(fault, GenerationFault::FailBackupDirCleanupOnRollback(_));
-            #[cfg(not(test))]
-            let inject_rb_backup_fail = false;
-
             if let Err(cleanup_err) = cleanup_backups_and_superseded_durable(
                 "output directory (post-rollback)",
-                inject_rb_backup_fail,
+                true,
             ) {
                 return Err(commit_err).with_context(|| {
                     format!(
@@ -14346,63 +13798,30 @@ fn commit_generation_files_atomic_with_tx(
                 });
             }
 
-            let unlink_res: Result<()> = {
-                #[cfg(test)]
-                if matches!(fault, GenerationFault::FailTxUnlinkOnRollback(_)) {
-                    Err(anyhow!(
-                        "injected transaction marker unlink failure on rollback for {}",
-                        ctx.tx_path.display()
-                    ))
+            let unlink_res = fault.before_rollback_unlink(ctx.tx_path).and_then(|()| {
+                let rc = unsafe {
+                    libc::unlinkat(
+                        pinned_dirs[*tx_dir_idx].file.as_raw_fd(),
+                        c_tx_name.as_ptr(),
+                        0,
+                    )
+                };
+                if rc == 0 {
+                    Ok(())
                 } else {
-                    let rc = unsafe {
-                        libc::unlinkat(
-                            pinned_dirs[*tx_dir_idx].file.as_raw_fd(),
-                            c_tx_name.as_ptr(),
-                            0,
-                        )
-                    };
-                    if rc == 0 {
+                    let e = io::Error::last_os_error();
+                    if e.raw_os_error() == Some(libc::ENOENT) {
                         Ok(())
                     } else {
-                        let e = io::Error::last_os_error();
-                        if e.raw_os_error() == Some(libc::ENOENT) {
-                            Ok(())
-                        } else {
-                            Err(e).with_context(|| {
-                                format!(
-                                    "failed to remove standalone audit transaction marker {} after rollback",
-                                    ctx.tx_path.display()
-                                )
-                            })
-                        }
+                        Err(e).with_context(|| {
+                            format!(
+                                "failed to remove standalone audit transaction marker {} after rollback",
+                                ctx.tx_path.display()
+                            )
+                        })
                     }
                 }
-                #[cfg(not(test))]
-                {
-                    let rc = unsafe {
-                        libc::unlinkat(
-                            pinned_dirs[*tx_dir_idx].file.as_raw_fd(),
-                            c_tx_name.as_ptr(),
-                            0,
-                        )
-                    };
-                    if rc == 0 {
-                        Ok(())
-                    } else {
-                        let e = io::Error::last_os_error();
-                        if e.raw_os_error() == Some(libc::ENOENT) {
-                            Ok(())
-                        } else {
-                            Err(e).with_context(|| {
-                                format!(
-                                    "failed to remove standalone audit transaction marker {} after rollback",
-                                    ctx.tx_path.display()
-                                )
-                            })
-                        }
-                    }
-                }
-            };
+            });
             if let Err(marker_err) = unlink_res {
                 return Err(commit_err).with_context(|| {
                     format!(
@@ -14410,27 +13829,13 @@ fn commit_generation_files_atomic_with_tx(
                     )
                 });
             }
-            let sync_res: Result<()> = {
-                #[cfg(test)]
-                if matches!(fault, GenerationFault::FailTxUnlinkSyncOnRollback(_)) {
-                    Err(anyhow!(
-                        "injected transaction marker parent fsync failure on rollback for {}",
-                        tx_parent_path.display()
-                    ))
-                } else {
-                    sync_dir_file(
-                        &pinned_dirs[*tx_dir_idx].file,
-                        tx_parent_path,
-                        "standalone audit transaction marker parent",
-                    )
-                }
-                #[cfg(not(test))]
+            let sync_res = fault.before_rollback_sync(tx_parent_path).and_then(|()| {
                 sync_dir_file(
                     &pinned_dirs[*tx_dir_idx].file,
                     tx_parent_path,
                     "standalone audit transaction marker parent",
                 )
-            };
+            });
             if let Err(sync_err) = sync_res {
                 return Err(commit_err).with_context(|| {
                     format!(
@@ -14441,7 +13846,7 @@ fn commit_generation_files_atomic_with_tx(
         } else {
             let _ = cleanup_backups_and_superseded_durable(
                 "output directory (post-rollback)",
-                false,
+                true,
             );
         }
         return Err(commit_err);
@@ -14451,14 +13856,9 @@ fn commit_generation_files_atomic_with_tx(
     //     FIRST durably delete backup copies/dir + `fsync(backup_parent)` AND any superseded
     //     generation directory + `fsync(manifest_dir)` (retaining `.tx.json` if cleanup fails!);
     //     ONLY THEN unlink `.tx.json` through its pinned parent descriptor AND durably fsync it!
-    #[cfg(test)]
-    let inject_commit_backup_fail = fault == GenerationFault::FailBackupDirCleanupOnCommit;
-    #[cfg(not(test))]
-    let inject_commit_backup_fail = false;
-
     cleanup_backups_and_superseded_durable(
         "output directory (post-cleanup)",
-        inject_commit_backup_fail,
+        false,
     )?;
 
     if tx_marker_written
@@ -14481,13 +13881,7 @@ fn commit_generation_files_atomic_with_tx(
                 )
             });
         }
-        #[cfg(test)]
-        if fault == GenerationFault::FailTxUnlinkSyncOnCommit {
-            bail!(
-                "injected transaction marker parent fsync failure after commit for {}",
-                tx_parent_path.display()
-            );
-        }
+        fault.before_commit_marker_sync(tx_parent_path)?;
         sync_dir_file(
             &pinned_dirs[*tx_dir_idx].file,
             tx_parent_path,
@@ -14649,6 +14043,369 @@ fn read_private_key_bytes(key_path: &Path) -> Result<Zeroizing<Vec<u8>>> {
         );
     }
     Ok(bytes)
+}
+
+mod fault_injection {
+    use super::*;
+
+    #[cfg(test)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum GenerationFault {
+        None,
+        FailBeforeRenameIndex(usize),
+        FailPostRenameDirSync,
+        FailBeforeRenameIndexAndRollbackSync(usize),
+        FailBeforeRenameIndexAndRollbackEinval(usize),
+        FailBeforeRenameIndexAndTargetBecomesDir(usize, usize),
+        FailManifestPreRename,
+        FailManifestPostRenameSync,
+        FailOpenSyncDir,
+        SimulateCrashAfterRenameIndex(usize),
+        SimulateSigkillAfterRenameIndex(usize),
+        SimulateSigkillAfterStageIndex(usize),
+        SimulateSigkillAfterBackupBeforeInFlight,
+        SimulateSigkillAfterGenDirBeforeManifest,
+        SimulateCrashBeforeTxUnlink,
+        CreateTargetBeforeInstallIndex(usize),
+        FailTxMarkerPostRenameSync,
+        FailTxUnlinkOnRollback(usize),
+        FailTxUnlinkSyncOnRollback(usize),
+        FailTxUnlinkSyncOnCommit,
+        FailBackupDirCleanupOnCommit,
+        FailBackupDirCleanupOnRollback(usize),
+    }
+
+    #[cfg(not(test))]
+    #[derive(Clone, Copy)]
+    pub(super) enum GenerationFault {
+        None,
+    }
+
+    #[cfg(all(test, unix))]
+    impl GenerationFault {
+        pub(super) fn before_open(self, dir_path: &Path) -> Result<()> {
+            if self == GenerationFault::FailOpenSyncDir {
+                bail!(
+                    "injected open_dir_for_sync failure for generation target directory {}",
+                    dir_path.display()
+                );
+            }
+            Ok(())
+        }
+
+        pub(super) fn after_backup(self, disarm: impl FnOnce()) -> Result<()> {
+            if self == GenerationFault::SimulateSigkillAfterBackupBeforeInFlight {
+                // Simulate hard `SIGKILL` after syncing old-key backup copies and BEFORE transitioning
+                // `.tx.json` from `Preparing` to `InFlight`! Disarm `backup_guard` so backups stay on
+                // disk for `recover_stale_standalone_audit_tx` to clean up cleanly!
+                disarm();
+                bail!("simulated SIGKILL after creating backup key copies before InFlight marker");
+            }
+            Ok(())
+        }
+
+        pub(super) fn after_stage(self, idx: usize, label: &str) -> Result<()> {
+            if self == GenerationFault::SimulateSigkillAfterStageIndex(idx) {
+                return Err(anyhow!(
+                    "simulated SIGKILL after staging {label} (index {idx}) before any rename"
+                ));
+            }
+            Ok(())
+        }
+
+        pub(super) fn before_rename(
+            self,
+            idx: usize,
+            files: &[(&Path, &[u8], &str)],
+        ) -> Result<()> {
+            let (target, _, label) = files[idx];
+            if let GenerationFault::FailBeforeRenameIndexAndTargetBecomesDir(fail_idx, dir_idx) =
+                self
+                && idx == fail_idx
+            {
+                let dir_target = files[dir_idx].0;
+                let _ = fs::remove_file(dir_target);
+                let _ = fs::create_dir(dir_target);
+                bail!(
+                    "injected rename failure for {label} at {} (after replacing {} with directory)",
+                    target.display(),
+                    dir_target.display()
+                );
+            }
+            if self == GenerationFault::FailBeforeRenameIndex(idx)
+                || self == GenerationFault::FailBeforeRenameIndexAndRollbackSync(idx)
+                || self == GenerationFault::FailBeforeRenameIndexAndRollbackEinval(idx)
+                || self == GenerationFault::FailTxUnlinkOnRollback(idx)
+                || self == GenerationFault::FailTxUnlinkSyncOnRollback(idx)
+                || self == GenerationFault::FailBackupDirCleanupOnRollback(idx)
+            {
+                bail!(
+                    "injected rename failure for {label} at {}",
+                    target.display()
+                );
+            }
+            if self == GenerationFault::CreateTargetBeforeInstallIndex(idx) {
+                fs::write(target, b"concurrently-created-target")
+                    .context("inject concurrent target creation")?;
+            }
+            Ok(())
+        }
+
+        pub(super) fn after_rename(self, idx: usize, label: &str) -> Result<()> {
+            if self == GenerationFault::SimulateCrashAfterRenameIndex(idx)
+                || self == GenerationFault::SimulateSigkillAfterRenameIndex(idx)
+            {
+                // Simulate hard process termination (`SIGKILL`) right after installing `idx`
+                // without running in-process rollback (keeping `.tx.json` and `backup_dir`).
+                return Err(anyhow!(
+                    "simulated crash after installing {label} (index {idx})"
+                ));
+            }
+            Ok(())
+        }
+
+        pub(super) fn before_sync(self) -> Result<()> {
+            if self == GenerationFault::FailPostRenameDirSync {
+                bail!("injected post-rename directory fsync failure");
+            }
+            Ok(())
+        }
+
+        pub(super) fn interrupted(
+            self,
+            staged: &mut [Option<StagedPrivateFile>],
+            committed: bool,
+        ) -> Result<bool> {
+            // [R11-NS-M8 + R13-M7 + R14-M3] Test-only crash simulation: return immediately without
+            // in-process rollback or tx-marker cleanup so recovery and direct-reader fail-closed paths can
+            // be tested. `SimulateSigkillAfterStageIndex` / `SimulateSigkillAfterRenameIndex` disarm
+            // `StagedPrivateFile::Drop` so remaining staged files stay on disk just like a real `SIGKILL`!
+            if matches!(
+                self,
+                GenerationFault::SimulateCrashAfterRenameIndex(_)
+                    | GenerationFault::SimulateSigkillAfterRenameIndex(_)
+                    | GenerationFault::SimulateSigkillAfterStageIndex(_)
+            ) && !committed
+            {
+                if matches!(
+                    self,
+                    GenerationFault::SimulateSigkillAfterRenameIndex(_)
+                        | GenerationFault::SimulateSigkillAfterStageIndex(_)
+                ) {
+                    for st in staged.iter_mut().flatten() {
+                        st.disarm_drop_for_sigkill_test();
+                    }
+                }
+                return Ok(true);
+            }
+            if self == GenerationFault::SimulateCrashBeforeTxUnlink && committed {
+                bail!("simulated crash after durable commit before unlinking transaction marker");
+            }
+            Ok(false)
+        }
+
+        pub(super) fn rollback_sync(self, backup_parent: &Path, rollback_errors: &mut Vec<String>) {
+            if matches!(
+                self,
+                GenerationFault::FailBeforeRenameIndexAndRollbackSync(_)
+            ) {
+                rollback_errors.push("injected rollback directory fsync failure".to_string());
+            }
+            if matches!(
+                self,
+                GenerationFault::FailBeforeRenameIndexAndRollbackEinval(_)
+            ) && let Err(re) = check_dir_sync_result(
+                Err(io::Error::from_raw_os_error(libc::EINVAL)),
+                backup_parent,
+                "generation rollback directory",
+            ) {
+                rollback_errors.push(format!(
+                    "fsync rollback directory {}: {re:#}",
+                    backup_parent.display()
+                ));
+            }
+        }
+
+        pub(super) fn before_rollback_unlink(self, path: &Path) -> Result<()> {
+            if matches!(self, GenerationFault::FailTxUnlinkOnRollback(_)) {
+                return Err(anyhow!(
+                    "injected transaction marker unlink failure on rollback for {}",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+
+        pub(super) fn before_rollback_sync(self, path: &Path) -> Result<()> {
+            if matches!(self, GenerationFault::FailTxUnlinkSyncOnRollback(_)) {
+                return Err(anyhow!(
+                    "injected transaction marker parent fsync failure on rollback for {}",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+
+        pub(super) fn before_commit_marker_sync(self, tx_parent_path: &Path) -> Result<()> {
+            if self == GenerationFault::FailTxUnlinkSyncOnCommit {
+                bail!(
+                    "injected transaction marker parent fsync failure after commit for {}",
+                    tx_parent_path.display()
+                );
+            }
+            Ok(())
+        }
+
+        pub(super) fn fail_marker_sync(self) -> bool {
+            self == GenerationFault::FailTxMarkerPostRenameSync
+        }
+
+        pub(super) fn before_backup_cleanup(self, path: &Path, rollback: bool) -> Result<()> {
+            if matches!(
+                (rollback, self),
+                (true, GenerationFault::FailBackupDirCleanupOnRollback(_))
+                    | (false, GenerationFault::FailBackupDirCleanupOnCommit)
+            ) {
+                bail!(
+                    "injected backup directory cleanup failure for {} (retaining transaction marker)",
+                    path.display()
+                );
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(all(not(test), unix))]
+    #[allow(unused_variables)]
+    impl GenerationFault {
+        pub(super) fn before_open(self, dir_path: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        pub(super) fn after_backup(self, disarm: impl FnOnce()) -> Result<()> {
+            Ok(())
+        }
+
+        pub(super) fn after_stage(self, idx: usize, label: &str) -> Result<()> {
+            Ok(())
+        }
+
+        pub(super) fn before_rename(
+            self,
+            idx: usize,
+            files: &[(&Path, &[u8], &str)],
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        pub(super) fn after_rename(self, idx: usize, label: &str) -> Result<()> {
+            Ok(())
+        }
+
+        pub(super) fn before_sync(self) -> Result<()> {
+            Ok(())
+        }
+
+        pub(super) fn interrupted(
+            self,
+            staged: &mut [Option<StagedPrivateFile>],
+            committed: bool,
+        ) -> Result<bool> {
+            Ok(false)
+        }
+
+        pub(super) fn rollback_sync(self, backup_parent: &Path, rollback_errors: &mut Vec<String>) {
+        }
+
+        pub(super) fn before_rollback_unlink(self, path: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        pub(super) fn before_rollback_sync(self, path: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        pub(super) fn before_commit_marker_sync(self, tx_parent_path: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        pub(super) fn fail_marker_sync(self) -> bool {
+            false
+        }
+
+        pub(super) fn before_backup_cleanup(self, path: &Path, rollback: bool) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct ReadHooks {
+        #[cfg(test)]
+        summary: Option<Box<dyn FnOnce()>>,
+        #[cfg(test)]
+        enc: Option<Box<dyn FnOnce()>>,
+    }
+
+    impl ReadHooks {
+        pub(super) fn after_summary(&mut self) {
+            #[cfg(test)]
+            if let Some(hook) = self.summary.take() {
+                hook();
+            }
+        }
+
+        pub(super) fn skip_summary(&mut self) {
+            #[cfg(test)]
+            self.summary.take();
+        }
+
+        pub(super) fn after_enc(&mut self) {
+            #[cfg(test)]
+            if let Some(hook) = self.enc.take() {
+                hook();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_direct_bundle_files(
+        path: &Path,
+        archive: &Path,
+        key: &Path,
+        summary: Option<Box<dyn FnOnce()>>,
+        enc: Option<Box<dyn FnOnce()>>,
+    ) -> Result<LockedGenerationBundle> {
+        read_direct_bundle(path, archive, key, &mut ReadHooks { summary, enc })
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_verified_generation_bundle_inner(
+        path: &Path,
+        archive: &Path,
+        key: &Path,
+        summary: Option<Box<dyn FnOnce()>>,
+    ) -> Result<LockedGenerationBundle> {
+        read_verified_generation_bundle_with_hooks(path, archive, key, summary, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_verified_generation_bundle_with_hooks(
+        path: &Path,
+        archive: &Path,
+        key: &Path,
+        summary: Option<Box<dyn FnOnce()>>,
+        enc: Option<Box<dyn FnOnce()>>,
+    ) -> Result<LockedGenerationBundle> {
+        read_bundle(path, archive, key, ReadHooks { summary, enc })
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_verified_summary_receipt_inner(
+        path: &Path,
+        summary: Option<Box<dyn FnOnce()>>,
+    ) -> Result<(PathBuf, Vec<u8>)> {
+        read_summary(path, ReadHooks { summary, enc: None })
+    }
 }
 
 // ============================================================================
@@ -16451,7 +16208,7 @@ pub(crate) mod tests {
                 .map(|i| sha384_bytes(format!("r5-leaf-{n}-{i}").as_bytes()))
                 .collect();
             let root = compute_merkle_root_sha384(&leaves);
-            let levels = build_merkle_levels(&leaves);
+            let levels = build_merkle_levels(leaves.clone());
             assert_eq!(levels.last().unwrap()[0], root);
             for (idx, leaf) in leaves.iter().enumerate() {
                 let expected = compute_merkle_proof(&leaves, idx).unwrap();
@@ -16518,11 +16275,17 @@ pub(crate) mod tests {
 
         // Cap strictly between `without_utf8_len` and `with_utf8_len`: strips UTF-8 mirrors & succeeds!
         let mid_cap = without_utf8_len + 128;
-        enforce_revealed_bundle_size_limit(&mut bundle, mid_cap)
+        let exported = enforce_revealed_bundle_size_limit(&mut bundle, mid_cap)
             .expect("stripping UTF-8 mirrors must bring bundle under mid_cap");
         assert!(bundle.revealed_turns[0].request_body_utf8.is_none());
         assert!(bundle.revealed_turns[0].response_body_utf8.is_none());
-        assert!(serde_json::to_vec_pretty(&bundle).unwrap().len() <= mid_cap);
+        assert_eq!(&*exported, &serde_json::to_vec_pretty(&bundle).unwrap());
+        assert!(exported.len() <= mid_cap);
+        let verified = verify_summary_for_reveal(&big_summary, Some(&vk)).unwrap();
+        assert_eq!(verified.verify_turns(&bundle).unwrap(), 1);
+        bundle.summary_merkle_root_sha384.push('0');
+        assert!(verified.verify_turns(&bundle).is_err());
+        bundle.summary_merkle_root_sha384.pop();
         verify_revealed_turns(&big_summary, &bundle, Some(&vk))
             .expect("bundle with UTF-8 mirrors stripped must still verify cleanly");
 

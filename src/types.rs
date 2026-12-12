@@ -398,11 +398,7 @@ impl<'de> Deserialize<'de> for Record0Layout {
                 let header_len: usize = seq
                     .next_element()?
                     .ok_or_else(|| de::Error::invalid_length(0, &self))?;
-                if header_len == 0 || header_len > MAX_TLS_PLAINTEXT {
-                    return Err(de::Error::custom(format!(
-                        "Record0Layout: header_len ({header_len}) must be in 1..={MAX_TLS_PLAINTEXT}"
-                    )));
-                }
+                Record0Layout::validate_header_len(header_len).map_err(de::Error::custom)?;
                 let secret_spans = seq
                     .next_element_seed(BoundedSecretSpansSeed)?
                     .ok_or_else(|| de::Error::invalid_length(1, &self))?;
@@ -430,11 +426,7 @@ impl<'de> Deserialize<'de> for Record0Layout {
                                 return Err(de::Error::duplicate_field("header_len"));
                             }
                             let hl: usize = map.next_value()?;
-                            if hl == 0 || hl > MAX_TLS_PLAINTEXT {
-                                return Err(de::Error::custom(format!(
-                                    "Record0Layout: header_len ({hl}) must be in 1..={MAX_TLS_PLAINTEXT}"
-                                )));
-                            }
+                            Record0Layout::validate_header_len(hl).map_err(de::Error::custom)?;
                             header_len = Some(hl);
                         }
                         Field::SecretSpans => {
@@ -474,6 +466,14 @@ impl<'de> Deserialize<'de> for Record0Layout {
 }
 
 impl Record0Layout {
+    fn validate_header_len(header_len: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=MAX_TLS_PLAINTEXT).contains(&header_len),
+            "Record0Layout: header_len ({header_len}) must be in 1..={MAX_TLS_PLAINTEXT}"
+        );
+        Ok(())
+    }
+
     /// Total inner plaintext length (`header_len + 1` for TLS 1.3 inner content-type byte `0x17`).
     pub fn inner_len(&self) -> usize {
         self.masked_inner_plaintext.len()
@@ -543,12 +543,7 @@ impl Record0Layout {
 
     /// Validates internal invariants (bounds, non-overlapping sorted spans, trailing `0x17`, zeroed secret slots).
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.header_len == 0 || self.header_len > MAX_TLS_PLAINTEXT {
-            anyhow::bail!(
-                "Record0Layout: header_len ({}) must be in 1..={MAX_TLS_PLAINTEXT}",
-                self.header_len
-            );
-        }
+        Self::validate_header_len(self.header_len)?;
         let expected_inner_len = self
             .header_len
             .checked_add(1)

@@ -26,10 +26,10 @@ use std::mem;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
-use std::task::{Context as TaskContext, Poll, ready};
+use std::task::{Context as TaskContext, Poll, Waker, ready};
 use std::time::Duration;
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -3702,7 +3702,7 @@ fn bootstrap_mode_0700_on_just_created_dir(
         if opath_fd < 0 {
             return Err(io::Error::last_os_error()).with_context(|| {
                 format!(
-                    "failed to open newly created directory {} with O_PATH|O_DIRECTORY|O_NOFOLLOW for PQ dual keypair publication",
+                    "failed to open newly created directory {} with O_PATH|O_DIRECTORY|O_NOFOLLOW",
                     next_path.display()
                 )
             });
@@ -3711,13 +3711,13 @@ fn bootstrap_mode_0700_on_just_created_dir(
         let opath_file = unsafe { std::fs::File::from_raw_fd(opath_fd) };
         let opath_st = fstat_unix(opath_file.as_raw_fd()).with_context(|| {
             format!(
-                "failed to fstat O_PATH handle for newly created directory {} for PQ dual keypair publication",
+                "failed to fstat O_PATH handle for newly created directory {}",
                 next_path.display()
             )
         })?;
         if (opath_st.st_mode & libc::S_IFMT) != libc::S_IFDIR || opath_st.st_uid != euid {
             bail!(
-                "newly created PQ dual keypair directory {} failed ownership/type check on O_PATH handle (uid={}, euid={euid}, mode={:06o})",
+                "newly created directory {} failed ownership/type check on O_PATH handle (uid={}, euid={euid}, mode={:06o})",
                 next_path.display(),
                 opath_st.st_uid,
                 opath_st.st_mode
@@ -3790,7 +3790,7 @@ fn bootstrap_mode_0700_on_just_created_dir(
         let reopened_file = unsafe { std::fs::File::from_raw_fd(reopened_fd) };
         let reopened_st = fstat_unix(reopened_file.as_raw_fd()).with_context(|| {
             format!(
-                "failed to fstat reopened newly created directory {} for PQ dual keypair publication",
+                "failed to fstat reopened newly created directory {}",
                 next_path.display()
             )
         })?;
@@ -3800,7 +3800,7 @@ fn bootstrap_mode_0700_on_just_created_dir(
             || reopened_st.st_ino != opath_st.st_ino
         {
             bail!(
-                "newly created PQ dual keypair directory {} changed identity across chmod 0700 reopen",
+                "newly created directory {} changed identity across chmod 0700 reopen",
                 next_path.display()
             );
         }
@@ -3817,13 +3817,13 @@ fn bootstrap_mode_0700_on_just_created_dir(
         // `O_RDONLY|O_DIRECTORY|O_NOFOLLOW`, and verify `(st_dev, st_ino)` identity match.
         let before_st = fstatat_nofollow_unix(parent_fd, c_name).with_context(|| {
             format!(
-                "failed to fstatat newly created directory {} for PQ dual keypair publication",
+                "failed to fstatat newly created directory {}",
                 next_path.display()
             )
         })?;
         if (before_st.st_mode & libc::S_IFMT) != libc::S_IFDIR || before_st.st_uid != euid {
             bail!(
-                "newly created PQ dual keypair directory {} failed ownership/type check before chmod 0700 (uid={}, euid={euid}, mode={:06o})",
+                "newly created directory {} failed ownership/type check before chmod 0700 (uid={}, euid={euid}, mode={:06o})",
                 next_path.display(),
                 before_st.st_uid,
                 before_st.st_mode
@@ -3841,7 +3841,7 @@ fn bootstrap_mode_0700_on_just_created_dir(
         {
             return Err(io::Error::last_os_error()).with_context(|| {
                 format!(
-                    "failed to fchmodat 0700 newly created directory {} for PQ dual keypair publication",
+                    "failed to fchmodat 0700 newly created directory {}",
                     next_path.display()
                 )
             });
@@ -3866,7 +3866,7 @@ fn bootstrap_mode_0700_on_just_created_dir(
         let reopened_file = unsafe { std::fs::File::from_raw_fd(reopened_fd) };
         let reopened_st = fstat_unix(reopened_file.as_raw_fd()).with_context(|| {
             format!(
-                "failed to fstat reopened newly created directory {} for PQ dual keypair publication",
+                "failed to fstat reopened newly created directory {}",
                 next_path.display()
             )
         })?;
@@ -3876,7 +3876,7 @@ fn bootstrap_mode_0700_on_just_created_dir(
             || reopened_st.st_ino != before_st.st_ino
         {
             bail!(
-                "newly created PQ dual keypair directory {} changed identity across fchmodat 0700 reopen",
+                "newly created directory {} changed identity across fchmodat 0700 reopen",
                 next_path.display()
             );
         }
@@ -3884,7 +3884,7 @@ fn bootstrap_mode_0700_on_just_created_dir(
     }
 }
 
-/// Opens a directory immediately after `mkdirat` (or `EEXIST` race) for PQ keypair publication.
+/// Opens a directory immediately after `mkdirat` (or `EEXIST` race).
 ///
 /// When `created_by_us` is `true` and `openat(O_RDONLY)` returns `EACCES` (e.g. a restrictive
 /// process umask such as `0o777` stripped owner read bits from the freshly created directory),
@@ -3892,7 +3892,7 @@ fn bootstrap_mode_0700_on_just_created_dir(
 /// [`bootstrap_mode_0700_on_just_created_dir`] before reopening for reading. Pre-existing
 /// directories (`created_by_us == false`) are NEVER `chmod`'d.
 #[cfg(unix)]
-fn open_just_created_dir_for_key_publication(
+pub(crate) fn open_dir_after_mkdirat(
     parent_fd: std::os::unix::io::RawFd,
     c_name: &std::ffi::CStr,
     next_path: &Path,
@@ -3919,7 +3919,7 @@ fn open_just_created_dir_for_key_publication(
     }
     Err(open_err).with_context(|| {
         format!(
-            "failed to open newly created directory {} with O_DIRECTORY|O_NOFOLLOW for PQ dual keypair publication",
+            "failed to open newly created directory {} with O_DIRECTORY|O_NOFOLLOW",
             next_path.display()
         )
     })
@@ -3937,7 +3937,7 @@ fn open_just_created_dir_for_key_publication(
 ///   through the exact same ancestor checks BEFORE creating any missing child directory.
 /// - When `create_missing` is `true` and a component does not exist (`ENOENT`), creates it via
 ///   `mkdirat(cur_fd, comp, 0o700)` strictly relative to the ALREADY-VALIDATED `cur_fd`, fsyncs
-///   `cur_fd`, opens the new child via [`open_just_created_dir_for_key_publication`] (bootstrapping
+///   `cur_fd`, opens the new child via [`open_dir_after_mkdirat`] (bootstrapping
 ///   `0o700` safely when a restrictive umask strips owner read bits on the just-created directory),
 ///   enforces `0o700` mode and ACL stripping via `fchmod` + `clear_and_verify_no_unsafe_acl_on_fd`,
 ///   fsyncs the new child, and runs the standard ancestor/final-parent checks.
@@ -4076,7 +4076,7 @@ fn open_and_verify_parent_dir_for_key_publication_impl(
                     // (and on `EEXIST` races where a concurrent creator has not yet synced).
                     map_parent_dir_sync_result(&cur_path, cur_file.sync_all())?;
 
-                    let next_file = open_just_created_dir_for_key_publication(
+                    let next_file = open_dir_after_mkdirat(
                         cur_file.as_raw_fd(),
                         &c_name,
                         &next_path,
@@ -5325,6 +5325,8 @@ pub struct PqTransportStream<S> {
 
     // Stream lifecycle & error state
     poisoned: bool,
+    read_waker: Option<Waker>,
+    write_waker: Option<Waker>,
     read_eof: bool,
     close_notify_queued: bool,
 
@@ -5335,10 +5337,10 @@ pub struct PqTransportStream<S> {
     read_dir: u8,
     read_hdr: [u8; 4],
     read_hdr_pos: usize,
-    read_ct_buf: Vec<u8>,
+    read_frame: Vec<u8>,
     read_ct_pos: usize,
     read_ct_expected: usize,
-    read_plain: Vec<u8>,
+    // Nonzero only while delivering authenticated plaintext from read_frame.
     read_plain_pos: usize,
 
     // Write encryption state
@@ -5352,11 +5354,9 @@ pub struct PqTransportStream<S> {
 
 impl<S> Drop for PqTransportStream<S> {
     fn drop(&mut self) {
-        self.read_plain.zeroize();
-        self.read_plain.clear();
         self.read_iv.zeroize();
         self.write_iv.zeroize();
-        self.read_ct_buf.zeroize();
+        self.read_frame.zeroize();
         self.write_wire_buf.zeroize();
     }
 }
@@ -5375,6 +5375,28 @@ impl<S: fmt::Debug> fmt::Debug for PqTransportStream<S> {
 }
 
 impl<S> PqTransportStream<S> {
+    // Each poll clears its own registration on entry. Only the opposite direction
+    // can still be asleep when an error makes further I/O impossible.
+    fn poison(&mut self) {
+        if self.poisoned {
+            return;
+        }
+        self.poisoned = true;
+        self.read_frame.zeroize();
+        self.write_wire_buf.zeroize();
+        if let Some(waker) = self.read_waker.take() {
+            waker.wake();
+        }
+        if let Some(waker) = self.write_waker.take() {
+            waker.wake();
+        }
+    }
+
+    fn pending<T>(slot: &mut Option<Waker>, cx: &TaskContext<'_>) -> Poll<T> {
+        *slot = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
     /// Returns the server's verified [`PqDualVerifyingKey`] if the server authenticated the handshake.
     pub fn server_verifying_key(&self) -> Option<&PqDualVerifyingKey> {
         self.server_vk.as_ref()
@@ -5473,6 +5495,8 @@ impl<S> PqTransportStream<S> {
             tee_attestation,
             transcript_hash,
             poisoned: false,
+            read_waker: None,
+            write_waker: None,
             read_eof: false,
             close_notify_queued: false,
             read_cipher: ZeroizeRawGuard::new(Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(
@@ -5483,10 +5507,9 @@ impl<S> PqTransportStream<S> {
             read_dir,
             read_hdr: [0u8; 4],
             read_hdr_pos: 0,
-            read_ct_buf: Vec::new(),
+            read_frame: Vec::new(),
             read_ct_pos: 0,
             read_ct_expected: 0,
-            read_plain: Vec::new(),
             read_plain_pos: 0,
             write_cipher: ZeroizeRawGuard::new(Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(
                 &*write_key,
@@ -6170,9 +6193,9 @@ impl<S: AsyncWrite + Unpin> PqTransportStream<S> {
         while self.write_wire_pos < self.write_wire_buf.len() {
             match Pin::new(&mut *inner).poll_write(cx, &self.write_wire_buf[self.write_wire_pos..])
             {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => return Self::pending(&mut self.write_waker, cx),
                 Poll::Ready(Ok(0)) => {
-                    self.poisoned = true;
+                    self.poison();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "PQ transport underlying stream returned 0 bytes written",
@@ -6185,7 +6208,7 @@ impl<S: AsyncWrite + Unpin> PqTransportStream<S> {
                     continue;
                 }
                 Poll::Ready(Err(e)) => {
-                    self.poisoned = true;
+                    self.poison();
                     return Poll::Ready(Err(e));
                 }
             }
@@ -6205,39 +6228,33 @@ impl<S: AsyncWrite + Unpin> PqTransportStream<S> {
             ));
         }
         if self.write_seq >= PQ_TRANSPORT_MAX_FRAMES {
-            self.poisoned = true;
+            self.poison();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "PQ transport write AEAD frame limit exhausted",
             ));
         }
-        let mut plain = Zeroizing::new(Vec::with_capacity(1 + payload.len()));
-        plain.push(frame_type);
-        plain.extend_from_slice(payload);
-
-        let ct_len = (plain.len() + AES_GCM_TAG_LEN) as u32;
+        let ct_len = (1 + payload.len() + AES_GCM_TAG_LEN) as u32;
         let nonce_bytes = make_gcm_nonce(&self.write_iv, self.write_seq);
         let aad = make_gcm_aad(self.write_dir, self.write_seq, ct_len);
-        let ciphertext = self
-            .write_cipher
-            .encrypt(
-                Nonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: plain.as_slice(),
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| {
-                self.poisoned = true;
-                io::Error::other("PQ transport AES-256-GCM encryption failed")
-            })?;
-        debug_assert_eq!(ciphertext.len(), ct_len as usize);
-
+        let wire = &mut self.write_wire_buf;
+        wire.clear();
+        wire.reserve(4 + ct_len as usize);
+        wire.extend_from_slice(&ct_len.to_be_bytes());
+        wire.push(frame_type);
+        wire.extend_from_slice(payload);
+        let Ok(tag) = self.write_cipher.encrypt_in_place_detached(
+            Nonce::from_slice(&nonce_bytes),
+            &aad,
+            &mut wire[4..],
+        ) else {
+            self.poison();
+            return Err(io::Error::other(
+                "PQ transport AES-256-GCM encryption failed",
+            ));
+        };
+        wire.extend_from_slice(&tag);
         self.write_seq += 1;
-        self.write_wire_buf.clear();
-        self.write_wire_buf.reserve(4 + ciphertext.len());
-        self.write_wire_buf.extend_from_slice(&ct_len.to_be_bytes());
-        self.write_wire_buf.extend_from_slice(&ciphertext);
         self.write_wire_pos = 0;
         Ok(())
     }
@@ -6250,6 +6267,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for PqTransportStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        this.read_waker = None;
         if this.poisoned {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -6261,16 +6279,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for PqTransportStream<S> {
         }
 
         loop {
-            if this.read_plain_pos < this.read_plain.len() {
-                let avail = this.read_plain.len() - this.read_plain_pos;
+            if this.read_plain_pos != 0 {
+                let avail = this.read_frame.len() - this.read_plain_pos;
                 let to_copy = avail.min(buf.remaining());
-                buf.put_slice(
-                    &this.read_plain[this.read_plain_pos..this.read_plain_pos + to_copy],
-                );
+                buf.put_slice(&this.read_frame[this.read_plain_pos..this.read_plain_pos + to_copy]);
                 this.read_plain_pos += to_copy;
-                if this.read_plain_pos == this.read_plain.len() {
-                    this.read_plain.zeroize();
-                    this.read_plain.clear();
+                if this.read_plain_pos == this.read_frame.len() {
+                    this.read_frame.zeroize();
                     this.read_plain_pos = 0;
                 }
                 return Poll::Ready(Ok(()));
@@ -6288,19 +6303,19 @@ impl<S: AsyncRead + Unpin> AsyncRead for PqTransportStream<S> {
                         .expect("PqTransportStream inner present");
                     let mut hdr_buf = ReadBuf::new(&mut this.read_hdr[this.read_hdr_pos..]);
                     match Pin::new(&mut *inner).poll_read(cx, &mut hdr_buf) {
-                        Poll::Pending => return Poll::Pending,
+                        Poll::Pending => return Self::pending(&mut this.read_waker, cx),
                         Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
                             continue;
                         }
                         Poll::Ready(Err(e)) => {
-                            this.poisoned = true;
+                            this.poison();
                             return Poll::Ready(Err(e));
                         }
                         Poll::Ready(Ok(())) => {}
                     }
                     let n = hdr_buf.filled().len();
                     if n == 0 {
-                        this.poisoned = true;
+                        this.poison();
                         let msg = if this.read_hdr_pos == 0 {
                             "PQ transport closed without authenticated CloseNotify"
                         } else {
@@ -6318,7 +6333,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for PqTransportStream<S> {
                 let min_ct_len = 1 + AES_GCM_TAG_LEN;
                 let max_ct_len = 1 + PQ_TRANSPORT_MAX_CHUNK + AES_GCM_TAG_LEN;
                 if !(min_ct_len..=max_ct_len).contains(&ct_len) {
-                    this.poisoned = true;
+                    this.poison();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("invalid PQ transport frame length: {ct_len}"),
@@ -6328,7 +6343,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for PqTransportStream<S> {
                 this.read_hdr_pos = 0;
                 this.read_ct_expected = ct_len;
                 this.read_ct_pos = 0;
-                this.read_ct_buf.resize(ct_len, 0);
+                this.read_frame.resize(ct_len, 0);
             }
 
             while this.read_ct_pos < this.read_ct_expected {
@@ -6337,21 +6352,21 @@ impl<S: AsyncRead + Unpin> AsyncRead for PqTransportStream<S> {
                     .as_mut()
                     .expect("PqTransportStream inner present");
                 let mut ct_buf =
-                    ReadBuf::new(&mut this.read_ct_buf[this.read_ct_pos..this.read_ct_expected]);
+                    ReadBuf::new(&mut this.read_frame[this.read_ct_pos..this.read_ct_expected]);
                 match Pin::new(&mut *inner).poll_read(cx, &mut ct_buf) {
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Pending => return Self::pending(&mut this.read_waker, cx),
                     Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
                         continue;
                     }
                     Poll::Ready(Err(e)) => {
-                        this.poisoned = true;
+                        this.poison();
                         return Poll::Ready(Err(e));
                     }
                     Poll::Ready(Ok(())) => {}
                 }
                 let n = ct_buf.filled().len();
                 if n == 0 {
-                    this.poisoned = true;
+                    this.poison();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "truncated PQ transport encrypted frame",
@@ -6361,7 +6376,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for PqTransportStream<S> {
             }
 
             if this.read_seq >= PQ_TRANSPORT_MAX_FRAMES {
-                this.poisoned = true;
+                this.poison();
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "PQ transport read AEAD frame limit exhausted",
@@ -6372,72 +6387,62 @@ impl<S: AsyncRead + Unpin> AsyncRead for PqTransportStream<S> {
             let ct_len = this.read_ct_expected;
             let nonce_bytes = make_gcm_nonce(&this.read_iv, frame_seq);
             let aad = make_gcm_aad(this.read_dir, frame_seq, ct_len as u32);
-            let mut plaintext = match this.read_cipher.decrypt(
-                Nonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: &this.read_ct_buf[..ct_len],
-                    aad: &aad,
-                },
-            ) {
-                Ok(pt) => pt,
-                Err(_) => {
-                    this.poisoned = true;
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "PQ transport AES-256-GCM authentication failed",
-                    )));
-                }
-            };
-
+            // The length check above guarantees a type byte and a full tag.
+            let plain_len = ct_len - AES_GCM_TAG_LEN;
+            let (body, tag) = this.read_frame.split_at_mut(plain_len);
+            if this
+                .read_cipher
+                .decrypt_in_place_detached(
+                    Nonce::from_slice(&nonce_bytes),
+                    &aad,
+                    body,
+                    aes_gcm::Tag::from_slice(tag),
+                )
+                .is_err()
+            {
+                this.poison();
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "PQ transport AES-256-GCM authentication failed",
+                )));
+            }
+            this.read_frame.truncate(plain_len);
             this.read_seq += 1;
             this.read_ct_expected = 0;
             this.read_ct_pos = 0;
 
-            if plaintext.is_empty() {
-                this.poisoned = true;
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "PQ transport frame missing type prefix",
-                )));
-            }
-
-            match plaintext[0] {
+            match this.read_frame[0] {
                 FRAME_TYPE_DATA => {
                     if frame_seq >= PQ_TRANSPORT_MAX_DATA_FRAMES {
-                        plaintext.zeroize();
-                        this.poisoned = true;
+                        this.poison();
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "PQ transport rejected application data frame in final sequence slot reserved for CloseNotify",
                         )));
                     }
-                    if plaintext.len() < 2 {
-                        plaintext.zeroize();
-                        this.poisoned = true;
+                    if plain_len < 2 {
+                        this.poison();
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "PQ transport rejected 0-byte data frame",
                         )));
                     }
-                    this.read_plain = plaintext;
                     this.read_plain_pos = 1;
                 }
                 FRAME_TYPE_CLOSE_NOTIFY => {
-                    if plaintext.len() != 1 {
-                        plaintext.zeroize();
-                        this.poisoned = true;
+                    if plain_len != 1 {
+                        this.poison();
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "PQ transport CloseNotify frame must have empty payload",
                         )));
                     }
-                    plaintext.zeroize();
+                    this.read_frame.zeroize();
                     this.read_eof = true;
                     return Poll::Ready(Ok(()));
                 }
                 other => {
-                    plaintext.zeroize();
-                    this.poisoned = true;
+                    this.poison();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("unknown PQ transport frame type: 0x{other:02x}"),
@@ -6455,6 +6460,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PqTransportStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        this.write_waker = None;
         if this.poisoned {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -6482,13 +6488,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PqTransportStream<S> {
         // Any fatal write error poisons the stream inside `drain_write_buf` so plaintext can
         // never be re-encrypted or duplicated on retry.
         match this.drain_write_buf(cx) {
-            Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(take)),
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
+            Poll::Pending => {
+                this.write_waker = None;
+                Poll::Ready(Ok(take))
+            }
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        this.write_waker = None;
         if this.poisoned {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -6502,11 +6513,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PqTransportStream<S> {
             .expect("PqTransportStream inner present");
         loop {
             match Pin::new(&mut *inner).poll_flush(cx) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => return Self::pending(&mut this.write_waker, cx),
                 Poll::Ready(Ok(())) => return Poll::Ready(Ok(())),
                 Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Poll::Ready(Err(e)) => {
-                    this.poisoned = true;
+                    this.poison();
                     return Poll::Ready(Err(e));
                 }
             }
@@ -6515,6 +6526,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PqTransportStream<S> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        this.write_waker = None;
         if this.poisoned {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -6533,22 +6545,22 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PqTransportStream<S> {
             .expect("PqTransportStream inner present");
         loop {
             match Pin::new(&mut *inner).poll_flush(cx) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => return Self::pending(&mut this.write_waker, cx),
                 Poll::Ready(Ok(())) => break,
                 Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Poll::Ready(Err(e)) => {
-                    this.poisoned = true;
+                    this.poison();
                     return Poll::Ready(Err(e));
                 }
             }
         }
         loop {
             match Pin::new(&mut *inner).poll_shutdown(cx) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => return Self::pending(&mut this.write_waker, cx),
                 Poll::Ready(Ok(())) => return Poll::Ready(Ok(())),
                 Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Poll::Ready(Err(e)) => {
-                    this.poisoned = true;
+                    this.poison();
                     return Poll::Ready(Err(e));
                 }
             }
@@ -6564,6 +6576,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PqTransportStream<S> {
 mod tests {
     use super::*;
 
+    use aes_gcm::aead::{Aead, Payload};
     use mpz_common::context::test_st_context;
     use mpz_core::lpn::LpnParameters;
     use mpz_ot::ferret::{self, FerretConfig};
@@ -6867,6 +6880,44 @@ mod tests {
             let sig2 = reloaded.sign(msg).unwrap();
             created.verifying_key().verify(msg, &sig2).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn pending_flush_wakes_on_unauthenticated_eof() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Signal(AtomicBool);
+        impl std::task::Wake for Signal {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (io, mut peer) = tokio::io::duplex(1);
+        let stream = PqTransportStream::new_from_keys(
+            io,
+            true,
+            derive_transport_keys(&[1; 32], &[2; 32], &[3; 32]),
+            None,
+            None,
+            [3; 32],
+        );
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        writer.write_all(b"x").await.unwrap();
+        let signal = Arc::new(Signal(AtomicBool::new(false)));
+        let waker = Waker::from(signal.clone());
+        let mut cx = TaskContext::from_waker(&waker);
+        assert!(Pin::new(&mut writer).poll_flush(&mut cx).is_pending());
+
+        // Half-close only. The peer never drains the full outbound buffer.
+        peer.shutdown().await.unwrap();
+        assert!(!signal.0.load(Ordering::SeqCst));
+        assert_eq!(
+            reader.read_u8().await.unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert!(signal.0.load(Ordering::SeqCst));
+        assert!(matches!(Pin::new(&mut writer).poll_flush(&mut cx),
+            Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe));
     }
 
     #[tokio::test]
@@ -7664,7 +7715,7 @@ mod tests {
             buf, [0xAAu8; 32],
             "reader must not expose any payload bytes from rejected final-slot data frame"
         );
-        assert!(server.read_plain.is_empty());
+        assert!(server.read_frame.is_empty());
         assert!(server.poisoned);
     }
 
@@ -10450,7 +10501,7 @@ mod tests {
         // 2. Pre-existing mode-0000 directory (`created_by_us == false`) MUST NOT be chmod'd
         //    (fails with EACCES when unprivileged).
         if euid != 0 {
-            let err = open_just_created_dir_for_key_publication(
+            let err = open_dir_after_mkdirat(
                 parent_file.as_raw_fd(),
                 child_name,
                 &child_path,
@@ -10472,14 +10523,9 @@ mod tests {
 
         // 3. Just-created mode-0000 directory (`created_by_us == true`) recovers to mode 0o700 and
         //    returns a readable fd for the EXACT same `(st_dev, st_ino)`.
-        let recovered = open_just_created_dir_for_key_publication(
-            parent_file.as_raw_fd(),
-            child_name,
-            &child_path,
-            euid,
-            true,
-        )
-        .expect("just-created mode-0000 directory must recover cleanly");
+        let recovered =
+            open_dir_after_mkdirat(parent_file.as_raw_fd(), child_name, &child_path, euid, true)
+                .expect("just-created mode-0000 directory must recover cleanly");
         let rec_st = fstat_unix(recovered.as_raw_fd()).unwrap();
         assert_eq!((rec_st.st_dev, rec_st.st_ino), (orig_st.st_dev, orig_st.st_ino));
         assert_eq!(rec_st.st_mode & 0o777, 0o700);
@@ -10494,7 +10540,7 @@ mod tests {
         );
         std::os::unix::fs::symlink(base.join("sym-target"), base.join("sym-link")).unwrap();
         assert!(
-            open_just_created_dir_for_key_publication(
+            open_dir_after_mkdirat(
                 parent_file.as_raw_fd(),
                 c"sym-link",
                 &base.join("sym-link"),

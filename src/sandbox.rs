@@ -7,12 +7,12 @@
 //! `x-codex-installation-id`) never leak into attested transcripts or reach the Verifier.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashSet},
     fmt, fs,
     io::Read as _,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::OnceLock,
 };
 
 #[cfg(any(unix, test))]
@@ -29,6 +29,10 @@ use std::os::unix::{
     io::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd, RawFd},
 };
 
+use crate::http::{
+    MAX_CONTENT_ENCODING_LAYERS, MIN_SECRET_SLICE_LEN, TypedSecretLeakMatcher, TypedSecretSlice,
+    content_encoding_tokens, hex_nibble, split_sse_lines,
+};
 use anyhow::{Context, Result, bail};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
@@ -47,26 +51,12 @@ const MAX_PII_HINT_FILE_BYTES: usize = 16 * 1024 * 1024;
 /// to protect the relay against decompression bombs.
 const MAX_DECOMPRESSED_BODY_BYTES: usize = 64 * 1024 * 1024;
 
-/// Maximum number of stacked non-identity `Content-Encoding` decompression layers.
-const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
-
-/// Maximum number of concatenated gzip members allowed in one request body.
-const MAX_GZIP_MEMBERS: usize = 1024;
-
 /// Maximum number of concatenated zstd frames (standard + skippable) inspected in one stream.
 const MAX_ZSTD_FRAMES: usize = 1024;
 
 /// Maximum total byte size of extracted compressed wrapper metadata (gzip `FEXTRA`/`FNAME`/
 /// `FCOMMENT` or zstd RFC 8878 skippable frames); streams exceeding this cap fail closed.
 const MAX_COMPRESSED_WRAPPER_METADATA_BYTES: usize = 256 * 1024;
-
-/// Maximum total DEFLATE blocks allowed per gzip member.
-const MAX_DEFLATE_BLOCKS: usize = 1_000_000;
-
-/// Maximum empty (zero-output) DEFLATE blocks allowed per gzip member.
-/// Mirrors `src/http.rs` so long `Z_SYNC_FLUSH` streaming bodies pass local checks
-/// while still bounding empty-block deflate bombs.
-const MAX_EMPTY_DEFLATE_BLOCKS: usize = 262_144;
 
 /// Maximum recursion depth when unwrapping stringified JSON inside metadata/audit passes.
 const MAX_STRINGIFIED_JSON_DEPTH: usize = 4;
@@ -4882,7 +4872,7 @@ pub struct PiiGuard {
     ephemeral_installation_id: String,
     ephemeral_client_request_id: String,
     ephemeral_turn_id: String,
-    home_dir_prefixes: Vec<String>,
+    home_paths: Vec<(String, String)>,
     scrub_local_paths: bool,
 }
 
@@ -4902,7 +4892,7 @@ impl PiiGuard {
             ephemeral_installation_id: random_uuid_v4(),
             ephemeral_client_request_id: random_uuid_v4(),
             ephemeral_turn_id: random_uuid_v4(),
-            home_dir_prefixes: detect_personal_home_prefixes(),
+            home_paths: home_path_patterns(detect_personal_home_prefixes()),
             scrub_local_paths: true,
         }
     }
@@ -4996,8 +4986,8 @@ impl PiiGuard {
     /// Overrides the detected personal `$HOME` directory prefix (useful for deterministic
     /// testing or explicit sandbox configuration).
     pub fn with_home_dir_prefix(mut self, prefix: Option<String>) -> Self {
-        self.home_dir_prefixes = match prefix {
-            Some(p) => collect_home_prefix_and_canonical(&p),
+        self.home_paths = match prefix {
+            Some(p) => home_path_patterns(collect_home_prefix_and_canonical(&p)),
             None => Vec::new(),
         };
         self
@@ -5042,7 +5032,7 @@ impl PiiGuard {
     }
 
     pub fn home_dir_prefix(&self) -> Option<&str> {
-        self.home_dir_prefixes.first().map(String::as_str)
+        self.home_paths.first().map(|(prefix, _)| prefix.as_str())
     }
 
     pub fn forbidden_literals(&self) -> &[String] {
@@ -5174,9 +5164,9 @@ impl PiiGuard {
         let (final_plain_bytes, modified) = if !json_modified && scrubbed_fields.is_empty() {
             (decoded, false)
         } else {
-            let encoded = serde_json::to_vec(&json_val)
-                .context("re-serialize scrubbed JSON request body")?;
-            (encoded, true)
+            let encoded =
+                serde_json::to_vec(&json_val).context("re-serialize scrubbed JSON request body")?;
+            (Cow::Owned(encoded), true)
         };
 
         let final_text = std::str::from_utf8(&final_plain_bytes)
@@ -5203,11 +5193,11 @@ impl PiiGuard {
         }
 
         if is_single_zstd {
-            let recompressed = zstd::encode_all(final_plain_bytes.as_slice(), 3)
+            let recompressed = zstd::encode_all(final_plain_bytes.as_ref(), 3)
                 .context("re-compress scrubbed request body with zstd")?;
             Ok((recompressed, Some("zstd".to_string()), report))
         } else {
-            Ok((final_plain_bytes, None, report))
+            Ok((final_plain_bytes.into_owned(), None, report))
         }
     }
 
@@ -5348,10 +5338,7 @@ impl PiiGuard {
 
             // 5. Personal `$HOME` path (raw + canonicalized, case-insensitive, plain / JSON-escaped /
             //    URL-encoded) AND generic `/Users/<name>`, `/home/<name>`, `C:\Users\<name>` paths.
-            if self
-                .home_dir_prefixes
-                .iter()
-                .any(|home| contains_personal_home_path(text, home))
+            if contains_personal_home_path(text, &self.home_paths)
                 || contains_generic_home_path(text)
             {
                 push_unique(warnings, "personal_home_path");
@@ -5395,10 +5382,7 @@ impl PiiGuard {
                 if contains_artifacts_tag(&decoded) {
                     push_unique(warnings, "artifacts_block");
                 }
-                if self
-                    .home_dir_prefixes
-                    .iter()
-                    .any(|home| contains_personal_home_path(&decoded, home))
+                if contains_personal_home_path(&decoded, &self.home_paths)
                     || contains_generic_home_path(&decoded)
                 {
                     push_unique(warnings, "personal_home_path");
@@ -5719,9 +5703,9 @@ impl PiiGuard {
         response_headers_redacted: &[(String, String)],
         extra_secret_values: &[&str],
     ) -> Vec<String> {
-        let typed_secrets: Vec<crate::http::TypedSecretSlice<'_>> = extra_secret_values
+        let typed_secrets: Vec<TypedSecretSlice<'_>> = extra_secret_values
             .iter()
-            .map(|s| crate::http::TypedSecretSlice {
+            .map(|s| TypedSecretSlice {
                 header_name: "",
                 value: s.as_bytes(),
             })
@@ -5743,15 +5727,11 @@ impl PiiGuard {
         &self,
         response_body: &[u8],
         response_headers_redacted: &[(String, String)],
-        extra_secrets: &[crate::http::TypedSecretSlice<'_>],
+        extra_secrets: &[TypedSecretSlice<'_>],
     ) -> Vec<String> {
         let run_pii = self.mode != PiiMode::Off;
-        let secret_slices: Vec<crate::http::TypedSecretSlice<'_>> = extra_secrets
-            .iter()
-            .copied()
-            .filter(|s| s.value.len() >= 6)
-            .collect();
-        if !run_pii && secret_slices.is_empty() {
+        let mut secrets = ResponseSecrets::new(extra_secrets);
+        if !run_pii && secrets.is_empty() {
             return Vec::new();
         }
 
@@ -5766,13 +5746,13 @@ impl PiiGuard {
                     self.audit_response_text_into(&decoded, &mut warnings);
                 }
             }
-            if !secret_slices.is_empty() {
+            if !secrets.is_empty() {
                 scan_haystacks_for_extra_secrets(
                     &[
                         ("response_header_name", name.as_bytes()),
                         ("response_header_value", value.as_bytes()),
                     ],
-                    &secret_slices,
+                    &mut secrets,
                     &mut warnings,
                 );
             }
@@ -5781,8 +5761,7 @@ impl PiiGuard {
         if !response_body.is_empty() {
             let mut wrapper_meta: Vec<Vec<u8>> = Vec::new();
             let mut meta_bytes = 0usize;
-            let mut decoded_cow: Option<std::borrow::Cow<'_, [u8]>> =
-                Some(std::borrow::Cow::Borrowed(response_body));
+            let mut decoded_cow: Option<Cow<'_, [u8]>> = Some(Cow::Borrowed(response_body));
             let mut layers = 0usize;
 
             while let Some(current_cow) = decoded_cow.as_ref() {
@@ -5801,7 +5780,7 @@ impl PiiGuard {
                     }
                     match crate::http::zstd_decode_bounded(current, MAX_DECOMPRESSED_BODY_BYTES) {
                         Ok(decoded) => {
-                            decoded_cow = Some(std::borrow::Cow::Owned(decoded));
+                            decoded_cow = Some(Cow::Owned(decoded));
                         }
                         Err(_) => {
                             push_unique(&mut warnings, "response_body_decode_error");
@@ -5822,7 +5801,7 @@ impl PiiGuard {
                         Some((&mut wrapper_meta, &mut meta_bytes)),
                     ) {
                         Ok(decoded) => {
-                            decoded_cow = Some(std::borrow::Cow::Owned(decoded));
+                            decoded_cow = Some(Cow::Owned(decoded));
                         }
                         Err(_) => {
                             push_unique(&mut warnings, "response_body_decode_error");
@@ -5846,10 +5825,10 @@ impl PiiGuard {
                     let meta_text = String::from_utf8_lossy(chunk);
                     self.audit_response_text_into(&meta_text, &mut warnings);
                 }
-                if !secret_slices.is_empty() {
+                if !secrets.is_empty() {
                     scan_haystacks_for_extra_secrets(
                         &[("response_wrapper_meta", chunk.as_slice())],
-                        &secret_slices,
+                        &mut secrets,
                         &mut warnings,
                     );
                 }
@@ -5867,10 +5846,10 @@ impl PiiGuard {
                     let joined_text = String::from_utf8_lossy(&joined);
                     self.audit_response_text_into(&joined_text, &mut warnings);
                 }
-                if !secret_slices.is_empty() {
+                if !secrets.is_empty() {
                     scan_haystacks_for_extra_secrets(
                         &[("response_wrapper_meta_joined", joined.as_slice())],
-                        &secret_slices,
+                        &mut secrets,
                         &mut warnings,
                     );
                 }
@@ -5887,10 +5866,10 @@ impl PiiGuard {
                         }
                     }
                 }
-                if !secret_slices.is_empty() {
+                if !secrets.is_empty() {
                     scan_haystacks_for_extra_secrets(
                         &[("response_body", bytes)],
-                        &secret_slices,
+                        &mut secrets,
                         &mut warnings,
                     );
                 }
@@ -5911,7 +5890,7 @@ impl PiiGuard {
                         scan_json_value_for_extra_secrets(
                             &val,
                             "response_json_string",
-                            &secret_slices,
+                            &mut secrets,
                             &mut warnings,
                         );
                         if matches!(&val, Value::Array(_) | Value::Object(_)) {
@@ -5937,17 +5916,18 @@ impl PiiGuard {
                         let mut sse_data_lines: Vec<&str> = Vec::new();
                         let mut sse_data_bytes: usize = 0;
                         let mut sse_event_over_budget = false;
-                        let flush_sse_event = |data_lines: &mut Vec<&str>,
+                        let flush_sse_event = |secrets: &mut ResponseSecrets<'_>,
+                                               data_lines: &mut Vec<&str>,
                                                data_bytes: &mut usize,
                                                channels: &mut BTreeMap<StreamDeltaChannel, String>,
                                                warnings: &mut Vec<String>| {
                             if data_lines.is_empty() {
                                 return;
                             }
-                            let joined_cow: std::borrow::Cow<'_, str> = if data_lines.len() == 1 {
-                                std::borrow::Cow::Borrowed(data_lines[0])
+                            let joined_cow: Cow<'_, str> = if data_lines.len() == 1 {
+                                Cow::Borrowed(data_lines[0])
                             } else {
-                                std::borrow::Cow::Owned(data_lines.join("\n"))
+                                Cow::Owned(data_lines.join("\n"))
                             };
                             let trimmed = joined_cow.trim();
                             if !trimmed.is_empty() && trimmed != "[DONE]" {
@@ -5959,7 +5939,7 @@ impl PiiGuard {
                                         scan_json_value_for_extra_secrets(
                                             &event_val,
                                             "response_sse_json_string",
-                                            &secret_slices,
+                                            secrets,
                                             warnings,
                                         );
                                         append_streamed_response_deltas(&event_val, channels);
@@ -5988,7 +5968,7 @@ impl PiiGuard {
                                                     scan_json_value_for_extra_secrets(
                                                         &event_val,
                                                         "response_sse_json_string",
-                                                        &secret_slices,
+                                                        secrets,
                                                         warnings,
                                                     );
                                                     append_streamed_response_deltas(
@@ -6022,7 +6002,7 @@ impl PiiGuard {
                         // per WHATWG SSE with zero upfront line-table allocation (`[R8-SC-M4]`:
                         // dispatch ONLY on strictly empty lines `line.is_empty()` and compare
                         // SSE field names literally without trimming leading whitespace).
-                        for line in SseLines::new(text) {
+                        for line in split_sse_lines(text) {
                             if line.is_empty() {
                                 if sse_event_over_budget {
                                     sse_event_over_budget = false;
@@ -6030,6 +6010,7 @@ impl PiiGuard {
                                     sse_data_bytes = 0;
                                 } else {
                                     flush_sse_event(
+                                        &mut secrets,
                                         &mut sse_data_lines,
                                         &mut sse_data_bytes,
                                         &mut sse_channels,
@@ -6087,7 +6068,7 @@ impl PiiGuard {
                                             scan_json_value_for_extra_secrets(
                                                 &event_val,
                                                 "response_ndjson_string",
-                                                &secret_slices,
+                                                &mut secrets,
                                                 &mut warnings,
                                             );
                                             append_streamed_response_deltas(
@@ -6114,6 +6095,7 @@ impl PiiGuard {
                         }
                         if !sse_event_over_budget {
                             flush_sse_event(
+                                &mut secrets,
                                 &mut sse_data_lines,
                                 &mut sse_data_bytes,
                                 &mut sse_channels,
@@ -6131,10 +6113,10 @@ impl PiiGuard {
                         if run_pii {
                             self.audit_response_text_into(buf, &mut warnings);
                         }
-                        if !secret_slices.is_empty() {
+                        if !secrets.is_empty() {
                             scan_haystacks_for_extra_secrets(
                                 &[("response_stream_channel", buf.as_bytes())],
-                                &secret_slices,
+                                &mut secrets,
                                 &mut warnings,
                             );
                         }
@@ -6148,24 +6130,12 @@ impl PiiGuard {
                                     if run_pii {
                                         self.audit_response_json_value(&inner, 0, &mut warnings);
                                     }
-                                    if !secret_slices.is_empty() {
-                                        let mut tool_strings = Vec::new();
-                                        collect_json_strings_for_secret_scan(
-                                            &inner,
-                                            0,
-                                            &mut tool_strings,
-                                            &mut warnings,
-                                        );
-                                        let hay_refs: Vec<(&str, &[u8])> = tool_strings
-                                            .iter()
-                                            .map(|s| ("response_stream_json_field", s.as_bytes()))
-                                            .collect();
-                                        scan_haystacks_for_extra_secrets(
-                                            &hay_refs,
-                                            &secret_slices,
-                                            &mut warnings,
-                                        );
-                                    }
+                                    scan_json_value_for_extra_secrets(
+                                        &inner,
+                                        "response_stream_json_field",
+                                        &mut secrets,
+                                        &mut warnings,
+                                    );
                                 }
                                 Err(StrictJsonParseError::DuplicateKey(_)) => {
                                     push_unique(&mut warnings, "response_duplicate_json_key");
@@ -6186,11 +6156,7 @@ impl PiiGuard {
 
     fn audit_response_text_into(&self, text: &str, warnings: &mut Vec<String>) {
         self.audit_forbidden_literals_into(text, warnings);
-        if self
-            .home_dir_prefixes
-            .iter()
-            .any(|home| contains_personal_home_path(text, home))
-        {
+        if contains_personal_home_path(text, &self.home_paths) {
             push_unique(warnings, "personal_home_path");
         } else if contains_generic_home_path(text) {
             push_unique(warnings, "generic_home_path");
@@ -6204,11 +6170,7 @@ impl PiiGuard {
         if text.contains('%') {
             let decoded = percent_decode_for_scan(text);
             self.audit_forbidden_literals_into(&decoded, warnings);
-            if self
-                .home_dir_prefixes
-                .iter()
-                .any(|home| contains_personal_home_path(&decoded, home))
-            {
+            if contains_personal_home_path(&decoded, &self.home_paths) {
                 push_unique(warnings, "personal_home_path");
             } else if contains_generic_home_path(&decoded) {
                 push_unique(warnings, "generic_home_path");
@@ -6575,14 +6537,7 @@ impl PiiGuard {
                         Err(StrictJsonParseError::Syntax(_)) => {}
                     }
                 }
-                let mut dummy = Vec::new();
-                let (mut next, mut str_changed) = self.scrub_prompt_string(s, &mut dummy);
-                let (no_email, email_changed) = redact_emails(&next);
-                if email_changed {
-                    next = no_email;
-                    str_changed = true;
-                }
-                if str_changed {
+                if let Cow::Owned(next) = self.scrub_json_string(s, true, &mut Vec::new()) {
                     *s = next;
                     Ok(true)
                 } else {
@@ -6763,11 +6718,12 @@ impl PiiGuard {
     ) -> Result<bool> {
         match val {
             Value::String(s) => {
-                let (next, changed) = self.scrub_prompt_string(s, scrubbed);
-                if changed {
+                if let Cow::Owned(next) = self.scrub_prompt_string(s, scrubbed) {
                     *s = next;
+                    Ok(true)
+                } else {
+                    Ok(false)
                 }
-                Ok(changed)
             }
             Value::Array(items) => {
                 let mut changed = false;
@@ -6916,19 +6872,12 @@ impl PiiGuard {
                         }
                     }
                 }
-                let (mut next, mut changed) = self.scrub_prompt_string(s, scrubbed);
-                if in_metadata {
-                    let (no_email, email_changed) = redact_emails(&next);
-                    if email_changed {
-                        next = no_email;
-                        push_unique(scrubbed, "metadata.email");
-                        changed = true;
-                    }
-                }
-                if changed {
+                if let Cow::Owned(next) = self.scrub_json_string(s, in_metadata, scrubbed) {
                     *s = next;
+                    Ok(true)
+                } else {
+                    Ok(false)
                 }
-                Ok(changed)
             }
             Value::Array(items) => {
                 let mut changed = false;
@@ -7243,44 +7192,34 @@ impl PiiGuard {
         in_metadata: bool,
         scrubbed: &mut Vec<String>,
     ) -> Result<bool> {
-        let mut plan: Vec<(String, String, bool)> = Vec::with_capacity(map.len());
-        let mut seen_dest: HashSet<String> = HashSet::with_capacity(map.len());
-        let mut any_renamed = false;
-
-        for k in map.keys() {
-            let (mut new_k, mut k_changed) = self.scrub_prompt_string(k, scrubbed);
-            if in_metadata {
-                let (no_email, email_changed) = redact_emails(&new_k);
-                if email_changed {
-                    new_k = no_email;
-                    push_unique(scrubbed, "metadata.email");
-                    k_changed = true;
-                }
+        let mut renames = Vec::new();
+        for key in map.keys() {
+            if let Cow::Owned(next) = self.scrub_json_string(key, in_metadata, scrubbed)
+                && next != *key
+            {
+                renames.push((key.clone(), next));
             }
-            let renamed = k_changed && new_k != *k;
-            if renamed {
-                any_renamed = true;
-            }
-            if !seen_dest.insert(new_k.clone()) {
+        }
+        if renames.is_empty() {
+            return Ok(false);
+        }
+        // Validate all destinations before mutating the map, including chained renames.
+        let sources: HashSet<_> = renames.iter().map(|(old, _)| old).collect();
+        let mut destinations = HashSet::new();
+        for (_, new) in &renames {
+            if !destinations.insert(new) || (map.contains_key(new) && !sources.contains(new)) {
                 bail!(
                     "PII guard ({} mode, fail-closed) refused JSON object whose scrubbed keys collide (would silently overwrite a value)",
                     self.mode
                 );
             }
-            plan.push((k.clone(), new_k, renamed));
         }
-        if !any_renamed {
-            return Ok(false);
-        }
-        let mut old_map = std::mem::take(map);
-        for (old_k, new_k, renamed) in plan {
-            if let Some(v) = old_map.remove(&old_k) {
-                map.insert(new_k, v);
-                if renamed {
-                    push_unique(scrubbed, "json_key");
-                }
-            }
-        }
+        let moved: Vec<_> = renames
+            .into_iter()
+            .map(|(old, new)| (new, map.remove(&old).expect("key from map")))
+            .collect();
+        map.extend(moved);
+        push_unique(scrubbed, "json_key");
         Ok(true)
     }
 
@@ -7657,127 +7596,85 @@ impl PiiGuard {
         Ok(changed)
     }
 
-    fn scrub_prompt_string(&self, input: &str, scrubbed: &mut Vec<String>) -> (String, bool) {
-        let mut current = input.to_string();
-        let mut changed = false;
-
-        // Step 1: Scrub `<system-reminder>`, `<user_info>`, `<environment_context>`, and
-        // `<developer_instructions>` blocks (attribute-aware & nesting/embedded-close-tag-aware).
-        for tag_name in [
-            "system-reminder",
-            "user_info",
-            "environment_context",
-            "developer_instructions",
-        ] {
-            let (after_tag, tag_changed) =
-                scrub_tagged_blocks(&current, tag_name, true, scrubbed);
-            if tag_changed {
-                current = after_tag;
-                changed = true;
-            }
+    fn scrub_json_string<'a>(
+        &self,
+        input: &'a str,
+        in_metadata: bool,
+        scrubbed: &mut Vec<String>,
+    ) -> Cow<'a, str> {
+        let value = self.scrub_prompt_string(input, scrubbed);
+        if in_metadata && let Cow::Owned(redacted) = redact_emails(&value) {
+            push_unique(scrubbed, "metadata.email");
+            return Cow::Owned(redacted);
         }
+        value
+    }
 
-        // Step 2: Unconditionally strip `<user_rules>`, `<user_information>`, `<skills>`,
-        // and `<artifacts>` blocks (Antigravity global rules, user info, skills, and artifacts).
-        for (tag_name, label) in [
-            ("user_rules", "user_rules_block"),
-            ("user_information", "user_rules_block"),
-            ("skills", "skills_block"),
-            ("artifacts", "artifacts_block"),
-        ] {
-            let (after_strip, strip_changed) =
-                strip_tagged_blocks_unconditionally(&current, tag_name, label, scrubbed);
-            if strip_changed {
-                current = after_strip;
-                changed = true;
-            }
-        }
-
-        // Step 2b: Unconditionally strip any standalone `<RULE[...]>...</RULE>` blocks.
-        let (after_rule, rule_changed) = strip_rule_blocks(&current, scrubbed);
-        if rule_changed {
-            current = after_rule;
-            changed = true;
-        }
-
-        // Step 3: Scrub Codex `# AGENTS.md instructions ... <INSTRUCTIONS>...</INSTRUCTIONS>`,
-        // `<user_instructions>...</user_instructions>`, and `<instructions>...</instructions>`.
-        let (after_codex_agents, agents_changed) =
-            scrub_codex_agents_md_blocks(&current, scrubbed);
-        if agents_changed {
-            current = after_codex_agents;
-            changed = true;
-        }
-
-        // Step 4: Scrub standalone `Contents of ...CLAUDE.md` / `AGENTS.md` / `GEMINI.md` /
-        // `MEMORY.md` / `CLAUDE.local.md` / `AGENTS.override.md` / `.cursorrules`.
-        let (after_contents, contents_changed) =
-            scrub_standalone_contents_of_instructions(&current, scrubbed);
-        if contents_changed {
-            current = after_contents;
-            changed = true;
-        }
-
-        // Step 5: Remove `# userEmail` / `userEmail:` lines and `x-anthropic-billing-header:` lines.
-        let (after_email_lines, email_lines_changed) = remove_user_email_lines(&current);
-        if email_lines_changed {
-            current = after_email_lines;
-            push_unique(scrubbed, "userEmail");
-            changed = true;
-        }
-        // Step 5b: Normalize `<timezone>...</timezone>` -> `<timezone>UTC</timezone>` and
-        // local offset in `The current local time is: YYYY-MM-DDTHH:MM:SS±HH:MM` -> UTC.
-        let (after_tz, tz_changed) = normalize_timezone_and_local_time(&current, scrubbed);
-        if tz_changed {
-            current = after_tz;
-            changed = true;
-        }
-
-        // Step 5c: Redact emails in git/config `Author:`, `Committer:`, `Co-Authored-By:`,
-        // `Signed-off-by:`, and `user.email =` lines.
-        let (after_git_emails, git_emails_changed) = redact_git_and_config_email_lines(&current);
-        if git_emails_changed {
-            current = after_git_emails;
-            push_unique(scrubbed, "git_or_config_email");
-            changed = true;
-        }
-
-        if self.enforces_local_paths() {
-            // Step 6: Replace personal `$HOME` path prefixes (raw + canonicalized, plain /
-            // JSON-escaped / double-escaped / URL-encoded) with `/workspace`.
-            for home in &self.home_dir_prefixes {
-                let (after_home, home_changed) =
-                    replace_personal_home_path(&current, home, SANITIZED_WORKSPACE_PREFIX);
-                if home_changed {
-                    current = after_home;
-                    push_unique(scrubbed, "personal_home_path");
-                    changed = true;
+    fn scrub_prompt_string<'a>(&self, input: &'a str, scrubbed: &mut Vec<String>) -> Cow<'a, str> {
+        let mut current = Cow::Borrowed(input);
+        if input.contains('<') {
+            for tag in [
+                "system-reminder",
+                "user_info",
+                "environment_context",
+                "developer_instructions",
+            ] {
+                if let Cow::Owned(next) = scrub_tagged_blocks(&current, tag, scrubbed) {
+                    current = Cow::Owned(next);
                 }
             }
-
-            // Step 6b: Replace generic `/Users/<name>`, `/home/<name>`, `C:\Users\<name>`,
-            // `C:\\Users\\<name>`, and escaped variants with `/workspace`.
-            let (after_generic_home, generic_home_changed) =
-                replace_generic_home_paths(&current, SANITIZED_WORKSPACE_PREFIX);
-            if generic_home_changed {
-                current = after_generic_home;
-                push_unique(scrubbed, "personal_home_path");
-                changed = true;
+            for (tag, label) in [
+                ("user_rules", "user_rules_block"),
+                ("user_information", "user_rules_block"),
+                ("skills", "skills_block"),
+                ("artifacts", "artifacts_block"),
+            ] {
+                if let Cow::Owned(next) =
+                    strip_tagged_blocks_unconditionally(&current, tag, label, scrubbed)
+                {
+                    current = Cow::Owned(next);
+                }
             }
-
-            // Step 6c: Replace macOS `/private/var/folders/<2>/<hash>/T...`,
-            // `/var/folders/<2>/<hash>/T...`, and hyphen-slugified
-            // `-private-var-folders-<2>-<hash>-T-...` with `/workspace`.
-            let (after_macos_tmp, macos_tmp_changed) =
-                replace_macos_temp_hashes(&current, SANITIZED_WORKSPACE_PREFIX);
-            if macos_tmp_changed {
-                current = after_macos_tmp;
-                push_unique(scrubbed, "macos_temp_hash");
-                changed = true;
+            if let Cow::Owned(next) = strip_rule_blocks(&current, scrubbed) {
+                current = Cow::Owned(next);
             }
         }
-
-        (current, changed)
+        if let Cow::Owned(next) = scrub_codex_agents_md_blocks(&current, scrubbed) {
+            current = Cow::Owned(next);
+        }
+        if let Cow::Owned(next) = scrub_standalone_contents_of_instructions(&current, scrubbed) {
+            current = Cow::Owned(next);
+        }
+        if let Cow::Owned(next) = remove_user_email_lines(&current) {
+            current = Cow::Owned(next);
+            push_unique(scrubbed, "userEmail");
+        }
+        if let Cow::Owned(next) = normalize_timezone_and_local_time(&current, scrubbed) {
+            current = Cow::Owned(next);
+        }
+        if let Cow::Owned(next) = redact_git_and_config_email_lines(&current) {
+            current = Cow::Owned(next);
+            push_unique(scrubbed, "git_or_config_email");
+        }
+        if self.enforces_local_paths() {
+            if let Cow::Owned(next) = replace_personal_home_path(&current, &self.home_paths) {
+                current = Cow::Owned(next);
+                push_unique(scrubbed, "personal_home_path");
+            }
+            if let Cow::Owned(next) =
+                replace_generic_home_paths(&current, SANITIZED_WORKSPACE_PREFIX)
+            {
+                current = Cow::Owned(next);
+                push_unique(scrubbed, "personal_home_path");
+            }
+            if let Cow::Owned(next) =
+                replace_macos_temp_hashes(&current, SANITIZED_WORKSPACE_PREFIX)
+            {
+                current = Cow::Owned(next);
+                push_unique(scrubbed, "macos_temp_hash");
+            }
+        }
+        current
     }
 }
 
@@ -8905,6 +8802,11 @@ pub struct CommandRunOptions {
 /// Prompts above this UTF-8 byte length are streamed to Claude and Codex.
 pub const PROMPT_STDIN_THRESHOLD: usize = 32 * 1024;
 
+/// Codex interprets a literal dash as its stdin marker, even after `--`.
+pub fn codex_prompt_requires_stdin(prompt: &str) -> bool {
+    prompt == "-" || prompt.len() > PROMPT_STDIN_THRESHOLD
+}
+
 pub const MAX_AGY_PROMPT_ARG_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
@@ -9425,7 +9327,7 @@ pub fn build_codex_command_with_run_options(
 
     if let Some(p) = prompt {
         cmd.arg("--");
-        cmd.arg(if p.len() > PROMPT_STDIN_THRESHOLD {
+        cmd.arg(if codex_prompt_requires_stdin(p) {
             "-"
         } else {
             p
@@ -10145,40 +10047,7 @@ fn extract_zstd_skippable_metadata(
 /// Fails closed on truncated, malformed, >4 stacked layers, or oversized (>256 KiB) metadata.
 #[cfg(test)]
 fn extract_compressed_wrapper_metadata(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let mut metadata = Vec::new();
-    let mut total_bytes = 0usize;
-    let mut current = std::borrow::Cow::Borrowed(raw);
-    let mut layers = 0usize;
-
-    loop {
-        if current.starts_with(&GZIP_MAGIC) {
-            if layers >= MAX_CONTENT_ENCODING_LAYERS {
-                bail!(
-                    "compressed stream exceeds maximum stacked layers ({MAX_CONTENT_ENCODING_LAYERS})"
-                );
-            }
-            layers += 1;
-            let decoded = gunzip_bounded_with_metadata(
-                current.as_ref(),
-                MAX_DECOMPRESSED_BODY_BYTES,
-                Some((&mut metadata, &mut total_bytes)),
-            )?;
-            current = std::borrow::Cow::Owned(decoded);
-        } else if is_zstd_frame_magic(current.as_ref()) {
-            if layers >= MAX_CONTENT_ENCODING_LAYERS {
-                bail!(
-                    "compressed stream exceeds maximum stacked layers ({MAX_CONTENT_ENCODING_LAYERS})"
-                );
-            }
-            layers += 1;
-            extract_zstd_skippable_metadata(current.as_ref(), &mut metadata, &mut total_bytes)?;
-            let decoded =
-                crate::http::zstd_decode_bounded(current.as_ref(), MAX_DECOMPRESSED_BODY_BYTES)?;
-            current = std::borrow::Cow::Owned(decoded);
-        } else {
-            break;
-        }
-    }
+    let (_, _, metadata) = decode_request_body(raw, None)?;
     Ok(metadata)
 }
 
@@ -10194,30 +10063,25 @@ fn extract_compressed_wrapper_metadata(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
 /// corrupt compressed stream.
 ///
 /// Returns `(decoded_bytes, is_single_declared_zstd, wrapper_metadata_chunks)`.
-fn decode_request_body(
-    body: &[u8],
+fn decode_request_body<'a>(
+    body: &'a [u8],
     content_encoding: Option<&str>,
-) -> Result<(Vec<u8>, bool, Vec<Vec<u8>>)> {
-    let tokens: Vec<String> = content_encoding
-        .map(|enc| {
-            enc.split(',')
-                .map(|t| t.trim_matches(|c| c == ' ' || c == '\t').to_ascii_lowercase())
-                .filter(|t| !t.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-
+) -> Result<(Cow<'a, [u8]>, bool, Vec<Vec<u8>>)> {
+    let tokens = content_encoding_tokens(content_encoding.unwrap_or_default());
     let mut non_identity_count = 0usize;
-    for tok in &tokens {
-        match tok.as_str() {
-            "identity" => {}
-            "zstd" | "gzip" | "x-gzip" => {
-                non_identity_count += 1;
-            }
-            _ => {
-                bail!("PII guard refused unsupported Content-Encoding");
-            }
+    let mut is_single_declared_zstd = false;
+    for (index, token) in tokens.clone().enumerate() {
+        is_single_declared_zstd = index == 0 && token.eq_ignore_ascii_case("zstd");
+        if token.eq_ignore_ascii_case("identity") {
+            continue;
         }
+        if !["zstd", "gzip", "x-gzip"]
+            .iter()
+            .any(|name| token.eq_ignore_ascii_case(name))
+        {
+            bail!("PII guard refused unsupported Content-Encoding");
+        }
+        non_identity_count += 1;
     }
 
     if non_identity_count > MAX_CONTENT_ENCODING_LAYERS {
@@ -10226,72 +10090,61 @@ fn decode_request_body(
         );
     }
 
-    let mut current = body.to_vec();
+    let mut current = Cow::Borrowed(body);
     let mut wrapper_metadata: Vec<Vec<u8>> = Vec::new();
     let mut wrapper_metadata_bytes = 0usize;
 
-    // RFC 9110 §8.4: encodings are listed in the order applied; decode outermost-first.
-    for coding in tokens.iter().rev() {
-        match coding.as_str() {
-            "identity" => {}
-            "zstd" => {
-                extract_zstd_skippable_metadata(
-                    &current,
-                    &mut wrapper_metadata,
-                    &mut wrapper_metadata_bytes,
-                )
-                .context("PII guard failed to inspect zstd request frame headers")?;
-                current = crate::http::zstd_decode_bounded(&current, MAX_DECOMPRESSED_BODY_BYTES)
-                    .context("PII guard failed to decode zstd request body")?;
-            }
-            "gzip" | "x-gzip" => {
-                current = gunzip_bounded_with_metadata(
-                    &current,
-                    MAX_DECOMPRESSED_BODY_BYTES,
-                    Some((&mut wrapper_metadata, &mut wrapper_metadata_bytes)),
-                )
-                .context("PII guard failed to decode gzip request body")?;
-            }
-            _ => unreachable!("validated above"),
+    // RFC 9110 §8.4 lists codings in application order. Sniff only when none were declared.
+    let sniff = non_identity_count == 0;
+    let mut declared = tokens.rev().filter(|t| !t.eq_ignore_ascii_case("identity"));
+    let mut layers = 0;
+    loop {
+        let is_zstd = if let Some(coding) = declared.next() {
+            coding.eq_ignore_ascii_case("zstd")
+        } else if sniff && is_zstd_frame_magic(&current) {
+            true
+        } else if sniff && current.starts_with(&GZIP_MAGIC) {
+            false
+        } else {
+            break;
+        };
+        layers += 1;
+        if layers > MAX_CONTENT_ENCODING_LAYERS {
+            bail!(
+                "PII guard refused request body exceeding {MAX_CONTENT_ENCODING_LAYERS} sniffed compression layers"
+            );
         }
-    }
-
-    // Magic-byte sniffing when Content-Encoding is absent / empty / identity.
-    let mut sniffed_layers = 0usize;
-    if non_identity_count == 0 {
-        loop {
-            if is_zstd_frame_magic(&current) {
-                sniffed_layers += 1;
-                if sniffed_layers > MAX_CONTENT_ENCODING_LAYERS {
-                    bail!(
-                        "PII guard refused request body exceeding {MAX_CONTENT_ENCODING_LAYERS} sniffed compression layers"
-                    );
-                }
-                extract_zstd_skippable_metadata(
-                    &current,
-                    &mut wrapper_metadata,
-                    &mut wrapper_metadata_bytes,
-                )
-                .context("PII guard failed to inspect magic-sniffed zstd request frame headers")?;
-                current = crate::http::zstd_decode_bounded(&current, MAX_DECOMPRESSED_BODY_BYTES)
-                    .context("PII guard failed to decode magic-sniffed zstd request body")?;
-            } else if current.starts_with(&GZIP_MAGIC) {
-                sniffed_layers += 1;
-                if sniffed_layers > MAX_CONTENT_ENCODING_LAYERS {
-                    bail!(
-                        "PII guard refused request body exceeding {MAX_CONTENT_ENCODING_LAYERS} sniffed compression layers"
-                    );
-                }
-                current = gunzip_bounded_with_metadata(
-                    &current,
-                    MAX_DECOMPRESSED_BODY_BYTES,
-                    Some((&mut wrapper_metadata, &mut wrapper_metadata_bytes)),
-                )
-                .context("PII guard failed to decode magic-sniffed gzip request body")?;
+        let decoded = if is_zstd {
+            extract_zstd_skippable_metadata(
+                &current,
+                &mut wrapper_metadata,
+                &mut wrapper_metadata_bytes,
+            )
+            .context(if sniff {
+                "PII guard failed to inspect magic-sniffed zstd request frame headers"
             } else {
-                break;
-            }
-        }
+                "PII guard failed to inspect zstd request frame headers"
+            })?;
+            crate::http::zstd_decode_bounded(&current, MAX_DECOMPRESSED_BODY_BYTES).context(
+                if sniff {
+                    "PII guard failed to decode magic-sniffed zstd request body"
+                } else {
+                    "PII guard failed to decode zstd request body"
+                },
+            )?
+        } else {
+            gunzip_bounded_with_metadata(
+                &current,
+                MAX_DECOMPRESSED_BODY_BYTES,
+                Some((&mut wrapper_metadata, &mut wrapper_metadata_bytes)),
+            )
+            .context(if sniff {
+                "PII guard failed to decode magic-sniffed gzip request body"
+            } else {
+                "PII guard failed to decode gzip request body"
+            })?
+        };
+        current = Cow::Owned(decoded);
     }
 
     if current.len() > MAX_DECOMPRESSED_BODY_BYTES {
@@ -10302,8 +10155,6 @@ fn decode_request_body(
         );
     }
 
-    let is_single_declared_zstd =
-        tokens.len() == 1 && tokens[0] == "zstd" && sniffed_layers == 0;
     Ok((current, is_single_declared_zstd, wrapper_metadata))
 }
 
@@ -10328,515 +10179,12 @@ fn gunzip_bounded_with_metadata(
     max_bytes: usize,
     mut metadata_out: Option<(&mut Vec<Vec<u8>>, &mut usize)>,
 ) -> Result<Vec<u8>> {
-    let mut pos = 0usize;
-    let mut all_out = Vec::new();
-    let mut member_count = 0usize;
-
-    if data.len() < 18 {
-        bail!("gzip stream too short ({} bytes)", data.len());
-    }
-
-    while pos < data.len() {
-        member_count += 1;
-        if member_count > MAX_GZIP_MEMBERS {
-            bail!("gzip stream exceeds maximum member count ({MAX_GZIP_MEMBERS})");
+    crate::http::decode_gzip(data, max_bytes, |chunk| {
+        if let Some((chunks, total)) = metadata_out.as_mut() {
+            push_wrapper_metadata_chunk(chunks, total, chunk)?;
         }
-        let header_start = pos;
-        if pos.checked_add(18).is_none_or(|end| end > data.len()) {
-            bail!("truncated gzip member header");
-        }
-        if data[pos] != 0x1f || data[pos + 1] != 0x8b {
-            bail!("invalid gzip magic bytes");
-        }
-        if data[pos + 2] != 0x08 {
-            bail!("unsupported gzip compression method {}", data[pos + 2]);
-        }
-        let flg = data[pos + 3];
-        if flg & 0xe0 != 0 {
-            bail!("invalid gzip reserved header flags: {flg:#04x}");
-        }
-        pos += 10;
-
-        if flg & 0x04 != 0 {
-            // FEXTRA
-            if pos.checked_add(2).is_none_or(|end| end > data.len()) {
-                bail!("truncated gzip FEXTRA length");
-            }
-            let xlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
-            pos += 2;
-            if pos.checked_add(xlen).is_none_or(|end| end > data.len()) {
-                bail!("truncated gzip FEXTRA data");
-            }
-            if xlen > 0 {
-                if let Some((meta_vec, meta_bytes)) = metadata_out.as_mut() {
-                    push_wrapper_metadata_chunk(meta_vec, meta_bytes, &data[pos..pos + xlen])?;
-                }
-            }
-            pos += xlen;
-        }
-        if flg & 0x08 != 0 {
-            // FNAME (NUL-terminated)
-            let nul = data[pos..]
-                .iter()
-                .position(|&b| b == 0)
-                .ok_or_else(|| anyhow::anyhow!("unterminated gzip FNAME"))?;
-            if nul > 0 {
-                if let Some((meta_vec, meta_bytes)) = metadata_out.as_mut() {
-                    push_wrapper_metadata_chunk(meta_vec, meta_bytes, &data[pos..pos + nul])?;
-                }
-            }
-            pos += nul + 1;
-        }
-        if flg & 0x10 != 0 {
-            // FCOMMENT (NUL-terminated)
-            let nul = data[pos..]
-                .iter()
-                .position(|&b| b == 0)
-                .ok_or_else(|| anyhow::anyhow!("unterminated gzip FCOMMENT"))?;
-            if nul > 0 {
-                if let Some((meta_vec, meta_bytes)) = metadata_out.as_mut() {
-                    push_wrapper_metadata_chunk(meta_vec, meta_bytes, &data[pos..pos + nul])?;
-                }
-            }
-            pos += nul + 1;
-        }
-        if flg & 0x02 != 0 {
-            // FHCRC: 16-bit LSB of IEEE CRC-32 over header bytes [header_start..pos].
-            if pos.checked_add(2).is_none_or(|end| end > data.len()) {
-                bail!("truncated gzip FHCRC");
-            }
-            let expected_hcrc = u16::from_le_bytes([data[pos], data[pos + 1]]);
-            let actual_hcrc = (crc32_ieee(&data[header_start..pos]) & 0xffff) as u16;
-            if actual_hcrc != expected_hcrc {
-                bail!(
-                    "gzip FHCRC mismatch: expected {expected_hcrc:#06x}, got {actual_hcrc:#06x}"
-                );
-            }
-            pos += 2;
-        }
-
-        let member_start = all_out.len();
-        let consumed = inflate_raw_bounded(&data[pos..], &mut all_out, member_start, max_bytes)?;
-        pos = pos
-            .checked_add(consumed)
-            .ok_or_else(|| anyhow::anyhow!("gzip stream position overflow"))?;
-
-        if pos.checked_add(8).is_none_or(|end| end > data.len()) {
-            bail!("truncated gzip trailer");
-        }
-        let expected_crc =
-            u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
-        let expected_isize =
-            u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]);
-        pos += 8;
-
-        let member_bytes = &all_out[member_start..];
-        let actual_crc = crc32_ieee(member_bytes);
-        let actual_isize = member_bytes.len() as u32;
-        if actual_crc != expected_crc {
-            bail!("gzip CRC32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}");
-        }
-        if actual_isize != expected_isize {
-            bail!("gzip ISIZE mismatch: expected {expected_isize}, got {actual_isize}");
-        }
-    }
-
-    Ok(all_out)
-}
-
-const CRC32_IEEE_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0xedb8_8320;
-            } else {
-                crc >>= 1;
-            }
-            j += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xffff_ffff;
-    for &b in data {
-        let idx = ((crc ^ (b as u32)) & 0xff) as usize;
-        crc = (crc >> 8) ^ CRC32_IEEE_TABLE[idx];
-    }
-    !crc
-}
-
-struct GzipBitReader<'a> {
-    data: &'a [u8],
-    byte_pos: usize,
-    bit_buf: u64,
-    bit_count: u32,
-}
-
-impl<'a> GzipBitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            byte_pos: 0,
-            bit_buf: 0,
-            bit_count: 0,
-        }
-    }
-
-    fn fill(&mut self, n: u32) {
-        while self.bit_count < n && self.byte_pos < self.data.len() {
-            self.bit_buf |= (self.data[self.byte_pos] as u64) << self.bit_count;
-            self.byte_pos += 1;
-            self.bit_count += 8;
-        }
-    }
-
-    fn read_bits(&mut self, n: u32) -> Result<u32> {
-        if n == 0 {
-            return Ok(0);
-        }
-        self.fill(n);
-        if self.bit_count < n {
-            bail!("unexpected EOF in DEFLATE stream");
-        }
-        let val = (self.bit_buf & ((1u64 << n) - 1)) as u32;
-        self.bit_buf >>= n;
-        self.bit_count -= n;
-        Ok(val)
-    }
-
-    fn align_to_byte(&mut self) {
-        let discard = self.bit_count & 7;
-        self.bit_buf >>= discard;
-        self.bit_count -= discard;
-        let whole_bytes = (self.bit_count / 8) as usize;
-        self.byte_pos -= whole_bytes;
-        self.bit_buf = 0;
-        self.bit_count = 0;
-    }
-
-    fn read_aligned_slice(&mut self, len: usize) -> Result<&'a [u8]> {
-        let end = self
-            .byte_pos
-            .checked_add(len)
-            .ok_or_else(|| anyhow::anyhow!("DEFLATE stored block offset overflow"))?;
-        if end > self.data.len() {
-            bail!("unexpected EOF in DEFLATE stored block");
-        }
-        let slice = &self.data[self.byte_pos..end];
-        self.byte_pos = end;
-        Ok(slice)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HuffmanTableKind {
-    CodeLengths,
-    LitLen,
-    Dist,
-}
-
-struct GzipHuffmanTable {
-    counts: [u16; 16],
-    max_len: usize,
-    symbols: Vec<u16>,
-}
-
-impl GzipHuffmanTable {
-    fn from_lengths(lengths: &[u8], kind: HuffmanTableKind) -> Result<Self> {
-        let mut counts = [0u16; 16];
-        let mut max_len = 0usize;
-        for &len in lengths {
-            if len > 15 {
-                bail!("DEFLATE Huffman code length > 15");
-            }
-            if len > 0 {
-                let l = len as usize;
-                counts[l] += 1;
-                if l > max_len {
-                    max_len = l;
-                }
-            }
-        }
-        if max_len == 0 {
-            match kind {
-                HuffmanTableKind::Dist => {
-                    return Ok(Self {
-                        counts,
-                        max_len: 0,
-                        symbols: Vec::new(),
-                    });
-                }
-                HuffmanTableKind::CodeLengths | HuffmanTableKind::LitLen => {
-                    bail!("empty DEFLATE Huffman table");
-                }
-            }
-        }
-        let mut left: i32 = 1;
-        for &c in &counts[1..=max_len] {
-            left = (left << 1) - (c as i32);
-            if left < 0 {
-                bail!("oversubscribed DEFLATE Huffman tree");
-            }
-        }
-        // Match zlib `inftrees.c` completeness validation:
-        // - Code-length trees (`CodeLengths`) must always be complete (`left == 0`).
-        // - Literal/length and distance trees may be incomplete ONLY when there is a single
-        //   1-bit symbol (`max_len == 1`, `counts[1] == 1`), plus unused empty distance trees
-        //   handled above.
-        if left > 0 && (kind == HuffmanTableKind::CodeLengths || max_len != 1) {
-            bail!("incomplete DEFLATE Huffman tree");
-        }
-        let mut offsets = [0usize; 16];
-        let mut total = 0usize;
-        for len in 1..=max_len {
-            offsets[len] = total;
-            total += counts[len] as usize;
-        }
-        let mut symbols = vec![0u16; total];
-        for (sym, &len) in lengths.iter().enumerate() {
-            if len > 0 {
-                let l = len as usize;
-                symbols[offsets[l]] = sym as u16;
-                offsets[l] += 1;
-            }
-        }
-        Ok(Self {
-            counts,
-            max_len,
-            symbols,
-        })
-    }
-
-    fn decode(&self, br: &mut GzipBitReader<'_>) -> Result<u16> {
-        if self.max_len == 0 {
-            bail!("invalid DEFLATE Huffman code (empty distance table)");
-        }
-        let mut code: i32 = 0;
-        let mut first: i32 = 0;
-        let mut index: usize = 0;
-        for &c in &self.counts[1..=self.max_len] {
-            code |= br.read_bits(1)? as i32;
-            let count = c as i32;
-            if code - count < first {
-                return Ok(self.symbols[index + (code - first) as usize]);
-            }
-            index += count as usize;
-            first = (first + count) << 1;
-            code <<= 1;
-        }
-        bail!("invalid DEFLATE Huffman code")
-    }
-}
-
-fn fixed_huffman_tables() -> &'static (GzipHuffmanTable, GzipHuffmanTable) {
-    static FIXED_TABLES: OnceLock<(GzipHuffmanTable, GzipHuffmanTable)> = OnceLock::new();
-    FIXED_TABLES.get_or_init(|| {
-        let mut ll = [0u8; 288];
-        ll[..144].fill(8);
-        ll[144..256].fill(9);
-        ll[256..280].fill(7);
-        ll[280..288].fill(8);
-        let dl = [5u8; 32];
-        (
-            GzipHuffmanTable::from_lengths(&ll, HuffmanTableKind::LitLen)
-                .expect("valid RFC 1951 fixed litlen table"),
-            GzipHuffmanTable::from_lengths(&dl, HuffmanTableKind::Dist)
-                .expect("valid RFC 1951 fixed dist table"),
-        )
+        Ok(())
     })
-}
-
-fn inflate_raw_bounded(
-    input: &[u8],
-    out: &mut Vec<u8>,
-    member_start: usize,
-    max_bytes: usize,
-) -> Result<usize> {
-    const LEN_BASE: [usize; 29] = [
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-        131, 163, 195, 227, 258,
-    ];
-    const LEN_EXTRA: [u32; 29] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-    ];
-    const DIST_BASE: [usize; 30] = [
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-    ];
-    const DIST_EXTRA: [u32; 30] = [
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
-        13, 13,
-    ];
-    const CL_ORDER: [usize; 19] = [
-        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-    ];
-
-    let mut br = GzipBitReader::new(input);
-    let mut total_blocks = 0usize;
-    let mut empty_blocks = 0usize;
-
-    loop {
-        total_blocks += 1;
-        if total_blocks > MAX_DEFLATE_BLOCKS {
-            bail!("DEFLATE stream exceeds maximum block count ({MAX_DEFLATE_BLOCKS})");
-        }
-        let out_before_block = out.len();
-
-        let bfinal = br.read_bits(1)?;
-        let btype = br.read_bits(2)?;
-        match btype {
-            0 => {
-                br.align_to_byte();
-                let hdr = br.read_aligned_slice(4)?;
-                let len = u16::from_le_bytes([hdr[0], hdr[1]]);
-                let nlen = u16::from_le_bytes([hdr[2], hdr[3]]);
-                if len != !nlen {
-                    bail!("corrupt DEFLATE stored block length");
-                }
-                let raw = br.read_aligned_slice(len as usize)?;
-                if out
-                    .len()
-                    .checked_add(raw.len())
-                    .is_none_or(|n| n > max_bytes)
-                {
-                    bail!("DEFLATE output exceeds limit ({max_bytes} B)");
-                }
-                out.extend_from_slice(raw);
-            }
-            1 | 2 => {
-                let dynamic_tables: (GzipHuffmanTable, GzipHuffmanTable);
-                let (litlen_table, dist_table): (&GzipHuffmanTable, &GzipHuffmanTable) =
-                    if btype == 1 {
-                        let (ll, dl) = fixed_huffman_tables();
-                        (ll, dl)
-                    } else {
-                        let hlit = br.read_bits(5)? as usize + 257;
-                        let hdist = br.read_bits(5)? as usize + 1;
-                        let hclen = br.read_bits(4)? as usize + 4;
-                        if hlit > 286 {
-                            bail!("invalid DEFLATE HLIT: {hlit}");
-                        }
-                        let mut cl_lengths = [0u8; 19];
-                        for &slot in &CL_ORDER[..hclen] {
-                            cl_lengths[slot] = br.read_bits(3)? as u8;
-                        }
-                        let cl_table = GzipHuffmanTable::from_lengths(
-                            &cl_lengths,
-                            HuffmanTableKind::CodeLengths,
-                        )?;
-                        let total_codes = hlit + hdist;
-                        let mut lengths = Vec::with_capacity(total_codes);
-                        while lengths.len() < total_codes {
-                            let sym = cl_table.decode(&mut br)?;
-                            match sym {
-                                0..=15 => lengths.push(sym as u8),
-                                16 => {
-                                    let prev = *lengths.last().ok_or_else(|| {
-                                        anyhow::anyhow!(
-                                            "DEFLATE repeat code 16 with no prior length"
-                                        )
-                                    })?;
-                                    let repeat = br.read_bits(2)? as usize + 3;
-                                    if lengths.len() + repeat > total_codes {
-                                        bail!("DEFLATE code length repeat overflow");
-                                    }
-                                    lengths.resize(lengths.len() + repeat, prev);
-                                }
-                                17 => {
-                                    let repeat = br.read_bits(3)? as usize + 3;
-                                    if lengths.len() + repeat > total_codes {
-                                        bail!("DEFLATE zero-repeat 17 overflow");
-                                    }
-                                    lengths.resize(lengths.len() + repeat, 0);
-                                }
-                                18 => {
-                                    let repeat = br.read_bits(7)? as usize + 11;
-                                    if lengths.len() + repeat > total_codes {
-                                        bail!("DEFLATE zero-repeat 18 overflow");
-                                    }
-                                    lengths.resize(lengths.len() + repeat, 0);
-                                }
-                                _ => bail!("invalid DEFLATE code-length symbol {sym}"),
-                            }
-                        }
-                        if lengths[256] == 0 {
-                            bail!("DEFLATE dynamic block missing end-of-block symbol 256");
-                        }
-                        dynamic_tables = (
-                            GzipHuffmanTable::from_lengths(
-                                &lengths[..hlit],
-                                HuffmanTableKind::LitLen,
-                            )?,
-                            GzipHuffmanTable::from_lengths(
-                                &lengths[hlit..],
-                                HuffmanTableKind::Dist,
-                            )?,
-                        );
-                        (&dynamic_tables.0, &dynamic_tables.1)
-                    };
-
-                loop {
-                    let sym = litlen_table.decode(&mut br)? as usize;
-                    if sym < 256 {
-                        if out.len().checked_add(1).is_none_or(|n| n > max_bytes) {
-                            bail!("DEFLATE output exceeds limit ({max_bytes} B)");
-                        }
-                        out.push(sym as u8);
-                    } else if sym == 256 {
-                        break;
-                    } else if sym <= 285 {
-                        let li = sym - 257;
-                        let length = LEN_BASE[li] + br.read_bits(LEN_EXTRA[li])? as usize;
-                        let di = dist_table.decode(&mut br)? as usize;
-                        if di >= DIST_BASE.len() {
-                            bail!("invalid DEFLATE distance symbol {di}");
-                        }
-                        let dist = DIST_BASE[di] + br.read_bits(DIST_EXTRA[di])? as usize;
-                        let member_out_len = out.len() - member_start;
-                        if dist > member_out_len {
-                            bail!(
-                                "DEFLATE back-reference distance {dist} > current member output len {member_out_len}"
-                            );
-                        }
-                        if out.len().checked_add(length).is_none_or(|n| n > max_bytes) {
-                            bail!("DEFLATE output exceeds limit ({max_bytes} B)");
-                        }
-                        for _ in 0..length {
-                            let b = out[out.len() - dist];
-                            out.push(b);
-                        }
-                    } else {
-                        bail!("invalid DEFLATE literal/length symbol {sym}");
-                    }
-                }
-            }
-            _ => bail!("invalid DEFLATE block type 3"),
-        }
-
-        if out.len() == out_before_block {
-            empty_blocks += 1;
-            if empty_blocks > MAX_EMPTY_DEFLATE_BLOCKS {
-                bail!(
-                    "DEFLATE stream exceeds maximum empty block count ({MAX_EMPTY_DEFLATE_BLOCKS})"
-                );
-            }
-        }
-
-        if bfinal == 1 {
-            break;
-        }
-    }
-
-    br.align_to_byte();
-    Ok(br.byte_pos)
 }
 
 fn is_email_key(kl: &str) -> bool {
@@ -11081,15 +10429,6 @@ fn json_to_ascii_header_string(val: &Value) -> Result<String> {
         }
     }
     Ok(out)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn percent_decode_for_scan(input: &str) -> String {
@@ -11509,67 +10848,137 @@ fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
     h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
 }
 
-/// Zero-allocation lazy iterator over SSE/NDJSON lines delimited by CRLF (`\r\n`), LF (`\n`),
-/// AND lone CR (`\r`) in accordance with the WHATWG HTML Server-Sent Events specification.
-struct SseLines<'a> {
-    text: &'a str,
-    pos: usize,
+/// Keep the original source indices for both scan passes. A construction error must be
+/// reported on every nonempty scan, without rebuilding patterns for subsequent events.
+struct ResponseSecrets<'a> {
+    matcher: Result<TypedSecretLeakMatcher, String>,
+    insensitive: Vec<Vec<&'a [u8]>>,
 }
 
-impl<'a> SseLines<'a> {
-    fn new(text: &'a str) -> Self {
-        Self { text, pos: 0 }
+impl<'a> ResponseSecrets<'a> {
+    fn new(secrets: &[TypedSecretSlice<'a>]) -> Self {
+        let eligible: Vec<_> = secrets
+            .iter()
+            .copied()
+            .filter(|s| s.value.len() >= MIN_SECRET_SLICE_LEN)
+            .collect();
+        let matcher = TypedSecretLeakMatcher::new(&eligible);
+        let insensitive = if matcher.is_ok() {
+            eligible.into_iter().map(case_insensitive_needles).collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            matcher,
+            insensitive,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.matcher.is_ok() && self.insensitive.is_empty()
     }
 }
 
-impl<'a> Iterator for SseLines<'a> {
-    type Item = &'a str;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let bytes = self.text.as_bytes();
-        if self.pos >= bytes.len() {
-            return None;
+fn case_insensitive_needles(typed: TypedSecretSlice<'_>) -> Vec<&[u8]> {
+    let sec = typed.value;
+    let norm_hdr = typed.header_name.to_ascii_lowercase().replace('_', "-");
+    let is_request_cookie = norm_hdr == "cookie";
+    let is_response_set_cookie = norm_hdr == "set-cookie";
+    let is_ws_protocol = norm_hdr == "sec-websocket-protocol";
+    let is_untyped = norm_hdr.is_empty();
+    let mut needles: Vec<&[u8]> = Vec::new();
+    fn extract_cookie_val(pair: &[u8]) -> &[u8] {
+        let mut val = if let Some(eq) = pair.iter().position(|&b| b == b'=') {
+            pair[eq + 1..].trim_ascii()
+        } else {
+            pair.trim_ascii()
+        };
+        if val.len() >= 2 && val.first() == Some(&b'"') && val.last() == Some(&b'"') {
+            val = &val[1..val.len() - 1];
         }
-        let start = self.pos;
-        let mut i = start;
-        while i < bytes.len() {
-            if bytes[i] == b'\r' {
-                let line = &self.text[start..i];
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                    self.pos = i + 2;
-                } else {
-                    self.pos = i + 1;
-                }
-                return Some(line);
-            } else if bytes[i] == b'\n' {
-                let line = &self.text[start..i];
-                self.pos = i + 1;
-                return Some(line);
+        val
+    }
+    if is_ws_protocol {
+        if sec.len() >= 8 {
+            needles.push(sec);
+        }
+        for part in sec.split(|&b| b == b',') {
+            let tok = part.trim_ascii();
+            if tok.len() >= 8 && tok != sec {
+                needles.push(tok);
             }
-            i += 1;
         }
-        self.pos = bytes.len();
-        Some(&self.text[start..])
+    } else if is_response_set_cookie {
+        // RFC 6265 §4.1.1: ONLY the first `;`-delimited component is the cookie-pair;
+        // never skip it even if its name matches an attribute like `Path`.
+        if let Some(first_pair) = sec.split(|&b| b == b';').next() {
+            let val = extract_cookie_val(first_pair.trim_ascii());
+            if val.len() >= 8 {
+                needles.push(val);
+            }
+        }
+    } else if is_request_cookie {
+        // RFC 6265 §4.2.1: request `Cookie` headers contain ONLY `name=value` cookie pairs
+        // (never `Set-Cookie` attributes), so cookies named `Path`, `Domain`, etc. MUST be scanned.
+        for pair in sec.split(|&b| b == b';') {
+            let val = extract_cookie_val(pair.trim_ascii());
+            if val.len() >= 8 {
+                needles.push(val);
+            }
+        }
+    } else if is_untyped
+        && sec.contains(&b';')
+        && sec.split(|&b| b == b';').any(|part| part.contains(&b'='))
+    {
+        for (pair_idx, pair) in sec.split(|&b| b == b';').enumerate() {
+            let pair = pair.trim_ascii();
+            if let Some(eq) = pair.iter().position(|&b| b == b'=') {
+                let key = pair[..eq].trim_ascii();
+                let is_attr = pair_idx > 0
+                    && (key.eq_ignore_ascii_case(b"path")
+                        || key.eq_ignore_ascii_case(b"domain")
+                        || key.eq_ignore_ascii_case(b"expires")
+                        || key.eq_ignore_ascii_case(b"max-age")
+                        || key.eq_ignore_ascii_case(b"samesite")
+                        || key.eq_ignore_ascii_case(b"priority"));
+                if is_attr {
+                    continue;
+                }
+                let val = extract_cookie_val(pair);
+                if val.len() >= 8 {
+                    needles.push(val);
+                }
+            }
+        }
+    } else {
+        if sec.len() >= 8 {
+            needles.push(sec);
+        }
+        if let Some(sp) = sec.iter().position(|&b| b == b' ') {
+            let tail = sec[sp + 1..].trim_ascii();
+            if tail.len() >= 8 && tail != sec {
+                needles.push(tail);
+            }
+        }
     }
+    needles
 }
 
 fn scan_json_value_for_extra_secrets(
     val: &Value,
     label: &str,
-    secret_slices: &[crate::http::TypedSecretSlice<'_>],
+    secrets: &mut ResponseSecrets<'_>,
     warnings: &mut Vec<String>,
 ) {
-    if secret_slices.is_empty() {
+    if secrets.is_empty() {
         return;
     }
     let mut json_strings = Vec::new();
     collect_json_strings_for_secret_scan(val, 0, &mut json_strings, warnings);
     if !json_strings.is_empty() {
-        let hay_refs: Vec<(&str, &[u8])> = json_strings
-            .iter()
-            .map(|s| (label, s.as_bytes()))
-            .collect();
-        scan_haystacks_for_extra_secrets(&hay_refs, secret_slices, warnings);
+        let hay_refs: Vec<(&str, &[u8])> =
+            json_strings.iter().map(|s| (label, s.as_bytes())).collect();
+        scan_haystacks_for_extra_secrets(&hay_refs, secrets, warnings);
     }
 }
 
@@ -11628,13 +11037,19 @@ fn collect_json_strings_for_secret_scan(
 
 fn scan_haystacks_for_extra_secrets(
     haystacks: &[(&str, &[u8])],
-    secret_slices: &[crate::http::TypedSecretSlice<'_>],
+    secrets: &mut ResponseSecrets<'_>,
     warnings: &mut Vec<String>,
 ) {
-    if haystacks.is_empty() || secret_slices.is_empty() {
+    if secrets.is_empty() || haystacks.iter().all(|(_, hay)| hay.is_empty()) {
         return;
     }
-    let leaks = crate::http::scan_for_typed_secret_leaks(haystacks, secret_slices);
+    let leaks = match &mut secrets.matcher {
+        Ok(matcher) => matcher.scan(haystacks),
+        Err(reason) => {
+            push_unique(warnings, format!("secret:turn_credential:{reason}"));
+            return;
+        }
+    };
     if !leaks.is_empty() {
         for leak in leaks {
             push_unique(warnings, format!("secret:turn_credential:{leak}"));
@@ -11649,92 +11064,13 @@ fn scan_haystacks_for_extra_secrets(
             continue;
         }
         let hay_pct = if hay.contains(&b'%') {
-            Some(percent_decode_for_scan(&String::from_utf8_lossy(hay)))
+            Some(Zeroizing::new(percent_decode_for_scan(
+                &String::from_utf8_lossy(hay),
+            )))
         } else {
             None
         };
-        for (idx, typed) in secret_slices.iter().enumerate() {
-            let sec = typed.value;
-            let norm_hdr = typed.header_name.to_ascii_lowercase().replace('_', "-");
-            let is_request_cookie = norm_hdr == "cookie";
-            let is_response_set_cookie = norm_hdr == "set-cookie";
-            let is_ws_protocol = norm_hdr == "sec-websocket-protocol";
-            let is_untyped = norm_hdr.is_empty();
-            let mut needles: Vec<&[u8]> = Vec::new();
-            fn extract_cookie_val(pair: &[u8]) -> &[u8] {
-                let mut val = if let Some(eq) = pair.iter().position(|&b| b == b'=') {
-                    pair[eq + 1..].trim_ascii()
-                } else {
-                    pair.trim_ascii()
-                };
-                if val.len() >= 2 && val.first() == Some(&b'"') && val.last() == Some(&b'"') {
-                    val = &val[1..val.len() - 1];
-                }
-                val
-            }
-            if is_ws_protocol {
-                if sec.len() >= 8 {
-                    needles.push(sec);
-                }
-                for part in sec.split(|&b| b == b',') {
-                    let tok = part.trim_ascii();
-                    if tok.len() >= 8 && tok != sec {
-                        needles.push(tok);
-                    }
-                }
-            } else if is_response_set_cookie {
-                // RFC 6265 §4.1.1: ONLY the first `;`-delimited component is the cookie-pair;
-                // never skip it even if its name matches an attribute like `Path`.
-                if let Some(first_pair) = sec.split(|&b| b == b';').next() {
-                    let val = extract_cookie_val(first_pair.trim_ascii());
-                    if val.len() >= 8 {
-                        needles.push(val);
-                    }
-                }
-            } else if is_request_cookie {
-                // RFC 6265 §4.2.1: request `Cookie` headers contain ONLY `name=value` cookie pairs
-                // (never `Set-Cookie` attributes), so cookies named `Path`, `Domain`, etc. MUST be scanned.
-                for pair in sec.split(|&b| b == b';') {
-                    let val = extract_cookie_val(pair.trim_ascii());
-                    if val.len() >= 8 {
-                        needles.push(val);
-                    }
-                }
-            } else if is_untyped
-                && sec.contains(&b';')
-                && sec.split(|&b| b == b';').any(|part| part.contains(&b'='))
-            {
-                for (pair_idx, pair) in sec.split(|&b| b == b';').enumerate() {
-                    let pair = pair.trim_ascii();
-                    if let Some(eq) = pair.iter().position(|&b| b == b'=') {
-                        let key = pair[..eq].trim_ascii();
-                        let is_attr = pair_idx > 0
-                            && (key.eq_ignore_ascii_case(b"path")
-                                || key.eq_ignore_ascii_case(b"domain")
-                                || key.eq_ignore_ascii_case(b"expires")
-                                || key.eq_ignore_ascii_case(b"max-age")
-                                || key.eq_ignore_ascii_case(b"samesite")
-                                || key.eq_ignore_ascii_case(b"priority"));
-                        if is_attr {
-                            continue;
-                        }
-                        let val = extract_cookie_val(pair);
-                        if val.len() >= 8 {
-                            needles.push(val);
-                        }
-                    }
-                }
-            } else {
-                if sec.len() >= 8 {
-                    needles.push(sec);
-                }
-                if let Some(sp) = sec.iter().position(|&b| b == b' ') {
-                    let tail = sec[sp + 1..].trim_ascii();
-                    if tail.len() >= 8 && tail != sec {
-                        needles.push(tail);
-                    }
-                }
-            }
+        for (idx, needles) in secrets.insensitive.iter().enumerate() {
             for needle in needles {
                 let hit = bytes_contain_ignore_ascii_case(hay, needle)
                     || hay_pct
@@ -11792,18 +11128,16 @@ fn is_tag_name_boundary(b: Option<u8>) -> bool {
     }
 }
 
-fn find_tag_start(text: &str, tag_prefix: &str) -> Option<usize> {
+fn find_tag_start(text: &str, name: &str) -> Option<usize> {
     let bytes = text.as_bytes();
-    let mut offset = 0usize;
-    while let Some(rel) = find_ascii_ignore_case(&text[offset..], tag_prefix) {
-        let start = offset + rel;
-        let after = start + tag_prefix.len();
-        if is_tag_name_boundary(bytes.get(after).copied()) {
-            return Some(start);
-        }
-        offset = after;
-    }
-    None
+    text.match_indices('<').find_map(|(start, _)| {
+        let after = start + 1 + name.len();
+        (bytes
+            .get(start + 1..after)?
+            .eq_ignore_ascii_case(name.as_bytes())
+            && is_tag_name_boundary(bytes.get(after).copied()))
+        .then_some(start)
+    })
 }
 
 fn is_rule_close_boundary(b: Option<u8>) -> bool {
@@ -11827,22 +11161,22 @@ fn contains_rule_close_tag(text: &str) -> bool {
 }
 
 fn contains_user_rules_or_info_tag(text: &str) -> bool {
-    find_tag_start(text, "<user_rules").is_some()
-        || find_tag_start(text, "</user_rules").is_some()
-        || find_tag_start(text, "<user_information").is_some()
-        || find_tag_start(text, "</user_information").is_some()
+    find_tag_start(text, "user_rules").is_some()
+        || find_tag_start(text, "/user_rules").is_some()
+        || find_tag_start(text, "user_information").is_some()
+        || find_tag_start(text, "/user_information").is_some()
         || contains_ascii_ignore_case(text, "<rule[")
         || contains_rule_close_tag(text)
 }
 
 fn contains_skills_tag_or_path(text: &str) -> bool {
-    find_tag_start(text, "<skills").is_some()
-        || find_tag_start(text, "</skills").is_some()
+    find_tag_start(text, "skills").is_some()
+        || find_tag_start(text, "/skills").is_some()
         || contains_ascii_ignore_case(text, "/.agents/skills/")
 }
 
 fn contains_artifacts_tag(text: &str) -> bool {
-    find_tag_start(text, "<artifacts").is_some() || find_tag_start(text, "</artifacts").is_some()
+    find_tag_start(text, "artifacts").is_some() || find_tag_start(text, "/artifacts").is_some()
 }
 
 /// Returns `true` if the tag starting at `bytes[lt..]` starts on its own line (only ASCII
@@ -12158,14 +11492,14 @@ fn tokenize_rule_tags(text: &str) -> Vec<BlockTagToken> {
 /// Never silently deletes orphaned closing tags: any surviving unmatched closing tag is
 /// intentionally preserved so post-scrub `audit_for_residual_pii` fails closed instead of
 /// erasing the tag and leaking truncated private content.
-fn strip_tokenized_blocks_unconditionally(
-    text: &str,
+fn strip_tokenized_blocks_unconditionally<'a>(
+    text: &'a str,
     tokens: &[BlockTagToken],
     label: &str,
     scrubbed: &mut Vec<String>,
-) -> (String, bool) {
+) -> Cow<'a, str> {
     if tokens.is_empty() {
-        return (text.to_string(), false);
+        return Cow::Borrowed(text);
     }
 
     let mut stripped_spans: Vec<(usize, usize)> = Vec::new();
@@ -12258,7 +11592,7 @@ fn strip_tokenized_blocks_unconditionally(
     }
 
     if stripped_spans.is_empty() {
-        return (text.to_string(), false);
+        return Cow::Borrowed(text);
     }
 
     let mut out = String::with_capacity(text.len());
@@ -12271,18 +11605,18 @@ fn strip_tokenized_blocks_unconditionally(
         }
     }
     out.push_str(&text[pos..]);
-    (collapse_excess_blank_lines(&out), true)
+    Cow::Owned(collapse_excess_blank_lines(&out))
 }
 
 /// Unconditionally removes every `<tag_name ...>...</tag_name>` block in O(N) time while
 /// leaving standalone orphaned closing `</tag_name>` tags intact so post-scrub
 /// `audit_for_residual_pii` fails closed instead of silently leaking content.
-fn strip_tagged_blocks_unconditionally(
-    text: &str,
+fn strip_tagged_blocks_unconditionally<'a>(
+    text: &'a str,
     tag_name: &str,
     label: &str,
     scrubbed: &mut Vec<String>,
-) -> (String, bool) {
+) -> Cow<'a, str> {
     let tokens = tokenize_named_xml_tags(text, tag_name);
     strip_tokenized_blocks_unconditionally(text, &tokens, label, scrubbed)
 }
@@ -12292,7 +11626,7 @@ fn strip_tagged_blocks_unconditionally(
 ///
 /// Leaves standalone orphaned `</RULE[...]>` / `</RULE>` tags intact so post-scrub
 /// `audit_for_residual_pii` fails closed instead of silently leaking truncated rule content.
-fn strip_rule_blocks(text: &str, scrubbed: &mut Vec<String>) -> (String, bool) {
+fn strip_rule_blocks<'a>(text: &'a str, scrubbed: &mut Vec<String>) -> Cow<'a, str> {
     let tokens = tokenize_rule_tags(text);
     strip_tokenized_blocks_unconditionally(text, &tokens, "user_rules_block", scrubbed)
 }
@@ -12556,53 +11890,44 @@ fn extend_instruction_block_close(
 ///   line-anchored closing tag).
 /// - Otherwise strips `# userEmail` / `userEmail:` lines and redacts email addresses inside it,
 ///   dropping the block wrapper completely if nothing remains inside.
-fn scrub_tagged_blocks(
-    text: &str,
+fn scrub_tagged_blocks<'a>(
+    text: &'a str,
     tag_name: &str,
-    redact_emails_inside: bool,
     scrubbed: &mut Vec<String>,
-) -> (String, bool) {
-    let open_prefix = format!("<{tag_name}");
-    let mut out = String::with_capacity(text.len());
+) -> Cow<'a, str> {
+    if !text.contains('<') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::new();
     let mut pos = 0usize;
-    let mut changed = false;
+    let mut copied_until = 0;
     let mut no_instruction_extend_until = 0usize;
 
-    while let Some(rel_open) = find_tag_start(&text[pos..], &open_prefix) {
+    while let Some(rel_open) = find_tag_start(&text[pos..], tag_name) {
         let open_start = pos + rel_open;
-        let after_name = open_start + open_prefix.len();
-        let (inner_start, is_self_closing) =
-            if let Some(rel_gt) = text[after_name..].find('>') {
-                let gt_pos = after_name + rel_gt;
-                let self_close = text[after_name..gt_pos].trim_end().ends_with('/');
-                (gt_pos + 1, self_close)
-            } else {
-                (text.len(), false)
-            };
+        let after_name = open_start + 1 + tag_name.len();
+        let (inner_start, is_self_closing) = if let Some(rel_gt) = text[after_name..].find('>') {
+            let gt_pos = after_name + rel_gt;
+            let self_close = text[after_name..gt_pos].trim_end().ends_with('/');
+            (gt_pos + 1, self_close)
+        } else {
+            (text.len(), false)
+        };
 
         let open_span = &text[open_start..inner_start];
         let open_attrs = &text[after_name..inner_start];
 
         if is_self_closing {
             if block_contains_personal_instructions(open_attrs) {
-                out.push_str(&text[pos..open_start]);
+                out.push_str(&text[copied_until..open_start]);
+                copied_until = inner_start;
                 push_unique(scrubbed, "system-reminder:instruction-file");
-                changed = true;
-                pos = inner_start;
-                continue;
+            } else if let Cow::Owned(cleaned) = redact_emails(open_span) {
+                out.push_str(&text[copied_until..open_start]);
+                out.push_str(&cleaned);
+                copied_until = inner_start;
+                push_unique(scrubbed, "system-reminder:email");
             }
-            if redact_emails_inside {
-                let (redacted_open, open_email_changed) = redact_emails(open_span);
-                if open_email_changed {
-                    out.push_str(&text[pos..open_start]);
-                    out.push_str(&redacted_open);
-                    push_unique(scrubbed, "system-reminder:email");
-                    changed = true;
-                    pos = inner_start;
-                    continue;
-                }
-            }
-            out.push_str(&text[pos..inner_start]);
             pos = inner_start;
             continue;
         }
@@ -12630,63 +11955,43 @@ fn scrub_tagged_blocks(
                     no_instruction_extend_until = no_instruction_extend_until.max(scanned_until);
                 }
             }
-            out.push_str(&text[pos..open_start]);
+            out.push_str(&text[copied_until..open_start]);
             push_unique(scrubbed, "system-reminder:instruction-file");
-            changed = true;
+            copied_until = block_end;
             pos = block_end;
             continue;
         }
 
-        let (cleaned_open, open_changed) = if redact_emails_inside {
-            let (no_email_open, email_changed) = redact_emails(open_span);
-            if email_changed {
-                push_unique(scrubbed, "system-reminder:email");
-            }
-            (no_email_open, email_changed)
-        } else {
-            (String::new(), false)
-        };
-
-        let (mut cleaned_inner, mut inner_changed) = remove_user_email_lines(inner);
-        if inner_changed {
+        let cleaned_open = redact_emails(open_span);
+        if matches!(cleaned_open, Cow::Owned(_)) {
+            push_unique(scrubbed, "system-reminder:email");
+        }
+        let mut cleaned_inner = remove_user_email_lines(inner);
+        if matches!(cleaned_inner, Cow::Owned(_)) {
             push_unique(scrubbed, "userEmail");
         }
-        if redact_emails_inside {
-            let (no_email, email_changed) = redact_emails(&cleaned_inner);
-            if email_changed {
-                cleaned_inner = no_email;
-                push_unique(scrubbed, "system-reminder:email");
-                inner_changed = true;
-            }
+        if let Cow::Owned(next) = redact_emails(&cleaned_inner) {
+            cleaned_inner = Cow::Owned(next);
+            push_unique(scrubbed, "system-reminder:email");
         }
 
-        if inner_changed || open_changed {
-            changed = true;
-            out.push_str(&text[pos..open_start]);
+        if matches!(cleaned_inner, Cow::Owned(_)) || matches!(cleaned_open, Cow::Owned(_)) {
+            out.push_str(&text[copied_until..open_start]);
             if !cleaned_inner.trim().is_empty() {
-                if open_changed {
-                    out.push_str(&cleaned_open);
-                } else {
-                    out.push_str(open_span);
-                }
+                out.push_str(&cleaned_open);
                 out.push_str(&cleaned_inner);
-                if inner_end < block_end {
-                    out.push_str(&text[inner_end..block_end]);
-                }
+                out.push_str(&text[inner_end..block_end]);
             }
-        } else {
-            out.push_str(&text[pos..block_end]);
+            copied_until = block_end;
         }
-
         pos = block_end;
     }
 
-    if !changed {
-        return (text.to_string(), false);
+    if copied_until == 0 {
+        return Cow::Borrowed(text);
     }
-
-    out.push_str(&text[pos..]);
-    (collapse_excess_blank_lines(&out), true)
+    out.push_str(&text[copied_until..]);
+    Cow::Owned(collapse_excess_blank_lines(&out))
 }
 
 /// Single-pass helper for `scrub_codex_agents_md_blocks`: scans `<` linearly from `search_from`
@@ -12762,58 +12067,32 @@ fn find_codex_agents_block_end(
 
 /// Strips Codex `AGENTS.md` injected blocks (`# AGENTS.md instructions for ... <INSTRUCTIONS>...</INSTRUCTIONS>`
 /// and `<user_instructions>...</user_instructions>` / `<instructions>...</instructions>`) in O(N) time.
-fn scrub_codex_agents_md_blocks(text: &str, scrubbed: &mut Vec<String>) -> (String, bool) {
-    let mut changed = false;
-
-    // 1. Single-pass strip of `# AGENTS.md instructions ... <INSTRUCTIONS>...</INSTRUCTIONS>`
+fn scrub_codex_agents_md_blocks<'a>(text: &'a str, scrubbed: &mut Vec<String>) -> Cow<'a, str> {
     const AGENTS_HDR: &str = "# agents.md instructions";
-    let after_agents: std::borrow::Cow<'_, str> = {
-        let mut out = String::new();
-        let mut pos = 0usize;
-        let mut pass_changed = false;
-        let mut no_extend_until = 0usize;
-
-        while let Some(rel_hdr) = find_ascii_ignore_case(&text[pos..], AGENTS_HDR) {
-            let hdr_start = pos + rel_hdr;
-            let search_from = hdr_start + AGENTS_HDR.len();
-            let end = find_codex_agents_block_end(text, search_from, &mut no_extend_until);
-
-            if !pass_changed {
-                out.reserve(text.len());
-                pass_changed = true;
-            }
-            out.push_str(&text[pos..hdr_start]);
-            pos = end;
-            push_unique(scrubbed, "codex:agents-md-instructions");
-            changed = true;
-        }
-
-        if pass_changed {
-            out.push_str(&text[pos..]);
-            std::borrow::Cow::Owned(out)
-        } else {
-            std::borrow::Cow::Borrowed(text)
-        }
+    let mut out = String::new();
+    let mut pos = 0;
+    let mut no_extend_until = 0;
+    while let Some(rel) = find_ascii_ignore_case(&text[pos..], AGENTS_HDR) {
+        let start = pos + rel;
+        out.push_str(&text[pos..start]);
+        pos = find_codex_agents_block_end(text, start + AGENTS_HDR.len(), &mut no_extend_until);
+        push_unique(scrubbed, "codex:agents-md-instructions");
+    }
+    let mut current = if pos == 0 {
+        Cow::Borrowed(text)
+    } else {
+        out.push_str(&text[pos..]);
+        Cow::Owned(out)
     };
-
-    // 2. `<user_instructions>...</user_instructions>` containing personal instructions or emails.
-    let (mut current, ui_changed) =
-        scrub_tagged_blocks(after_agents.as_ref(), "user_instructions", true, scrubbed);
-    if ui_changed {
-        changed = true;
+    for tag in ["user_instructions", "instructions"] {
+        if let Cow::Owned(next) = scrub_tagged_blocks(&current, tag, scrubbed) {
+            current = Cow::Owned(next);
+        }
     }
-
-    // 3. Bare `<INSTRUCTIONS>...</INSTRUCTIONS>` carrying personal instructions or emails.
-    let (after_inst, inst_changed) = scrub_tagged_blocks(&current, "instructions", true, scrubbed);
-    if inst_changed {
-        current = after_inst;
-        changed = true;
+    match current {
+        Cow::Owned(out) => Cow::Owned(collapse_excess_blank_lines(&out)),
+        borrowed => borrowed,
     }
-
-    if changed {
-        current = collapse_excess_blank_lines(&current);
-    }
-    (current, changed)
 }
 
 const STANDALONE_INSTRUCTION_SENTINEL_TAGS: &[&str] = &[
@@ -12901,11 +12180,11 @@ fn find_standalone_instruction_block_end_cached(
 
 /// Strips standalone `Contents of /.../CLAUDE.md` or `Contents of /.../AGENTS.md` sections
 /// that appear outside `<system-reminder>` wrappers in strictly O(N) time.
-fn scrub_standalone_contents_of_instructions(
-    text: &str,
+fn scrub_standalone_contents_of_instructions<'a>(
+    text: &'a str,
     scrubbed: &mut Vec<String>,
-) -> (String, bool) {
-    let mut out = String::with_capacity(text.len());
+) -> Cow<'a, str> {
+    let mut out = String::new();
     let mut pos = 0usize;
     let mut changed = false;
     let mut sentinel_cache: [Option<Option<usize>>; STANDALONE_INSTRUCTION_SENTINEL_TAGS.len()] =
@@ -12926,39 +12205,54 @@ fn scrub_standalone_contents_of_instructions(
     }
 
     if !changed {
-        return (text.to_string(), false);
+        return Cow::Borrowed(text);
     }
 
     out.push_str(&text[pos..]);
-    (collapse_excess_blank_lines(&out), true)
+    Cow::Owned(collapse_excess_blank_lines(&out))
 }
 
-fn remove_user_email_lines(text: &str) -> (String, bool) {
-    let mut out = String::with_capacity(text.len());
-    let mut changed = false;
-
-    for segment in text.split_inclusive('\n') {
-        let trimmed = segment.trim_start();
-        let is_user_email = contains_ascii_ignore_case(trimmed, "# useremail")
-            || contains_ascii_ignore_case(trimmed, "useremail:");
-        if is_user_email {
-            changed = true;
+fn remove_user_email_lines(text: &str) -> Cow<'_, str> {
+    edit_lines(text, |line| {
+        if contains_user_email_marker(line) {
+            Cow::Borrowed("")
         } else {
-            out.push_str(segment);
+            Cow::Borrowed(line)
         }
-    }
-
-    (out, changed)
+    })
 }
 
-fn normalize_timezone_and_local_time(text: &str, scrubbed: &mut Vec<String>) -> (String, bool) {
-    let mut current = text.to_string();
-    let mut changed = false;
+/// Copy untouched spans only after a line actually changes.
+fn edit_lines(text: &str, edit: impl Fn(&str) -> Cow<'_, str>) -> Cow<'_, str> {
+    let mut out = String::new();
+    let mut pos = 0;
+    let mut copied_until = 0;
+    for line in text.split_inclusive('\n') {
+        let next = edit(line);
+        if next != line {
+            out.push_str(&text[copied_until..pos]);
+            out.push_str(&next);
+            copied_until = pos + line.len();
+        }
+        pos += line.len();
+    }
+    if copied_until == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[copied_until..]);
+    Cow::Owned(out)
+}
+
+fn normalize_timezone_and_local_time<'a>(
+    text: &'a str,
+    scrubbed: &mut Vec<String>,
+) -> Cow<'a, str> {
+    let mut current = Cow::Borrowed(text);
 
     // 1. `<timezone>America/New_York</timezone>` -> `<timezone>UTC</timezone>`
     let mut pos = 0usize;
-    let mut out = String::with_capacity(current.len());
-    let mut tz_changed = false;
+    let mut out = String::new();
+    let mut copied_until = 0;
     while let Some(rel_open) = find_ascii_ignore_case(&current[pos..], "<timezone>") {
         let open_start = pos + rel_open;
         let inner_start = open_start + "<timezone>".len();
@@ -12967,31 +12261,27 @@ fn normalize_timezone_and_local_time(text: &str, scrubbed: &mut Vec<String>) -> 
             let block_end = inner_end + "</timezone>".len();
             let val = current[inner_start..inner_end].trim();
             if !val.eq_ignore_ascii_case("UTC") {
-                out.push_str(&current[pos..inner_start]);
+                out.push_str(&current[copied_until..inner_start]);
                 out.push_str("UTC");
-                out.push_str(&current[inner_end..block_end]);
-                tz_changed = true;
-            } else {
-                out.push_str(&current[pos..block_end]);
+                copied_until = inner_end;
             }
             pos = block_end;
         } else {
             break;
         }
     }
-    if tz_changed {
-        out.push_str(&current[pos..]);
-        current = out;
+    if copied_until != 0 {
+        out.push_str(&current[copied_until..]);
+        current = Cow::Owned(out);
         push_unique(scrubbed, "timezone");
-        changed = true;
     }
 
     // 2. `The current local time is: YYYY-MM-DDTHH:MM:SS±HH:MM` -> convert parsed timestamp to
     //    its exact UTC instant (or redact cleanly if unparseable, never corrupting the instant).
     const LOCAL_TIME_PREFIX: &str = "the current local time is:";
     let mut pos = 0usize;
-    let mut out2 = String::with_capacity(current.len());
-    let mut lt_changed = false;
+    let mut out2 = String::new();
+    let mut copied_until = 0;
     while let Some(rel) = find_ascii_ignore_case(&current[pos..], LOCAL_TIME_PREFIX) {
         let start = pos + rel;
         let line_end = current[start..].find('\n').map_or(current.len(), |r| start + r);
@@ -13059,22 +12349,19 @@ fn normalize_timezone_and_local_time(text: &str, scrubbed: &mut Vec<String>) -> 
             }
         }
         if let Some(rep) = replaced_line {
-            out2.push_str(&current[pos..start]);
+            out2.push_str(&current[copied_until..start]);
             out2.push_str(&rep);
-            lt_changed = true;
-        } else {
-            out2.push_str(&current[pos..line_end]);
+            copied_until = line_end;
         }
         pos = line_end;
     }
-    if lt_changed {
-        out2.push_str(&current[pos..]);
-        current = out2;
+    if copied_until != 0 {
+        out2.push_str(&current[copied_until..]);
+        current = Cow::Owned(out2);
         push_unique(scrubbed, "local_time_offset");
-        changed = true;
     }
 
-    (current, changed)
+    current
 }
 
 fn is_git_or_config_email_line(line: &str) -> bool {
@@ -13096,21 +12383,14 @@ fn contains_git_or_config_email_line(text: &str) -> bool {
         .any(|line| is_git_or_config_email_line(line) && contains_email_address(line))
 }
 
-fn redact_git_and_config_email_lines(text: &str) -> (String, bool) {
-    let mut out = String::with_capacity(text.len());
-    let mut changed = false;
-    for segment in text.split_inclusive('\n') {
-        if is_git_or_config_email_line(segment) {
-            let (cleaned, c) = redact_emails(segment);
-            if c {
-                out.push_str(&cleaned);
-                changed = true;
-                continue;
-            }
+fn redact_git_and_config_email_lines(text: &str) -> Cow<'_, str> {
+    edit_lines(text, |line| {
+        if line.contains('@') && is_git_or_config_email_line(line) {
+            redact_emails(line)
+        } else {
+            Cow::Borrowed(line)
         }
-        out.push_str(segment);
-    }
-    (out, changed)
+    })
 }
 
 fn collapse_excess_blank_lines(text: &str) -> String {
@@ -13177,6 +12457,14 @@ fn is_sandbox_temp_path(tail: &str) -> bool {
         || lower.starts_with("/var/folders/")
         || lower.starts_with("/private/var/folders/");
     in_system_tmp && path_segment.contains("noldor-sandbox-")
+}
+
+fn home_path_patterns(prefixes: Vec<String>) -> Vec<(String, String)> {
+    prefixes
+        .iter()
+        .filter(|prefix| !prefix.is_empty())
+        .flat_map(|prefix| home_prefix_variants(prefix, SANITIZED_WORKSPACE_PREFIX))
+        .collect()
 }
 
 /// Builds the encoded variants of `home_prefix` to detect and replace:
@@ -13249,76 +12537,43 @@ fn is_home_path_boundary_for_pattern(text: &str, after: usize, is_slug: bool) ->
     is_home_path_boundary_at_str(text, after)
 }
 
-fn contains_personal_home_path(text: &str, home_prefix: &str) -> bool {
-    if home_prefix.is_empty() {
-        return false;
-    }
-    for (variant, _) in home_prefix_variants(home_prefix, SANITIZED_WORKSPACE_PREFIX) {
-        let is_slug = is_slug_home_pattern(&variant);
-        let mut offset = 0usize;
-        while let Some((_rel_start, rel_end)) = find_pattern_ignore_case(&text[offset..], &variant)
-        {
-            let after = offset + rel_end;
-            if is_home_path_boundary_for_pattern(text, after, is_slug) {
-                return true;
-            }
-            offset = after;
-        }
-    }
-    false
-}
-
-fn replace_personal_home_path_single(
-    text: &str,
-    pattern: &str,
-    replacement: &str,
-) -> (String, bool) {
+fn find_home_path(text: &str, pattern: &str) -> Option<(usize, usize)> {
     if pattern.is_empty() {
-        return (text.to_string(), false);
+        return None;
     }
     let is_slug = is_slug_home_pattern(pattern);
-    let mut out = String::with_capacity(text.len());
-    let mut pos = 0usize;
-    let mut search = 0usize;
-    let mut changed = false;
-
-    while let Some((rel_start, rel_end)) = find_pattern_ignore_case(&text[search..], pattern) {
-        let start = search + rel_start;
-        let after = search + rel_end;
-        if is_home_path_boundary_for_pattern(text, after, is_slug) {
-            out.push_str(&text[pos..start]);
-            out.push_str(replacement);
-            pos = after;
-            search = after;
-            changed = true;
-        } else {
-            search = after;
+    let mut offset = 0;
+    while let Some((start, end)) = find_pattern_ignore_case(&text[offset..], pattern) {
+        if is_home_path_boundary_for_pattern(text, offset + end, is_slug) {
+            return Some((offset + start, offset + end));
         }
+        offset += end;
     }
-
-    if !changed {
-        return (text.to_string(), false);
-    }
-    out.push_str(&text[pos..]);
-    (out, true)
+    None
 }
 
-fn replace_personal_home_path(text: &str, home_prefix: &str, replacement: &str) -> (String, bool) {
-    if home_prefix.is_empty() {
-        return (text.to_string(), false);
-    }
-    let mut current = text.to_string();
-    let mut any_changed = false;
+fn contains_personal_home_path(text: &str, patterns: &[(String, String)]) -> bool {
+    patterns
+        .iter()
+        .any(|(pattern, _)| find_home_path(text, pattern).is_some())
+}
 
-    for (variant, rep) in home_prefix_variants(home_prefix, replacement) {
-        let (next, changed) = replace_personal_home_path_single(&current, &variant, &rep);
-        if changed {
-            current = next;
-            any_changed = true;
+fn replace_personal_home_path<'a>(text: &'a str, patterns: &[(String, String)]) -> Cow<'a, str> {
+    let mut current = Cow::Borrowed(text);
+    for (pattern, replacement) in patterns {
+        let mut pos = 0;
+        let mut out = String::new();
+        while let Some((start, end)) = find_home_path(&current[pos..], pattern) {
+            out.push_str(&current[pos..pos + start]);
+            out.push_str(replacement);
+            pos += end;
+        }
+        if pos != 0 {
+            out.push_str(&current[pos..]);
+            current = Cow::Owned(out);
         }
     }
-
-    (current, any_changed)
+    current
 }
 
 const MAX_GENERIC_HOME_USERNAME_BYTES: usize = 128;
@@ -13450,8 +12705,8 @@ fn contains_generic_home_path(text: &str) -> bool {
         .any(|prefix| find_next_generic_home_span_for_prefix(text, prefix, 0).is_some())
 }
 
-fn replace_generic_home_paths(text: &str, replacement: &str) -> (String, bool) {
-    let mut out = String::with_capacity(text.len());
+fn replace_generic_home_paths<'a>(text: &'a str, replacement: &str) -> Cow<'a, str> {
+    let mut out = String::new();
     let mut pos = 0usize;
     let mut changed = false;
     let mut cache: [Option<Option<(usize, usize)>>; GENERIC_HOME_PREFIXES.len()] =
@@ -13463,10 +12718,10 @@ fn replace_generic_home_paths(text: &str, replacement: &str) -> (String, bool) {
         changed = true;
     }
     if !changed {
-        return (text.to_string(), false);
+        return Cow::Borrowed(text);
     }
     out.push_str(&text[pos..]);
-    (out, true)
+    Cow::Owned(out)
 }
 
 const MACOS_TEMP_SLASH_PREFIXES: &[&str] = &["/private/var/folders/", "/var/folders/"];
@@ -13660,8 +12915,8 @@ fn contains_macos_temp_hash(text: &str) -> bool {
             .any(|p| find_next_macos_slug_span_for_prefix(text, p, 0).is_some())
 }
 
-fn replace_macos_temp_hashes(text: &str, replacement: &str) -> (String, bool) {
-    let mut out = String::with_capacity(text.len());
+fn replace_macos_temp_hashes<'a>(text: &'a str, replacement: &str) -> Cow<'a, str> {
+    let mut out = String::new();
     let mut pos = 0usize;
     let mut changed = false;
     let mut cache: [Option<Option<(usize, usize)>>; MACOS_TEMP_PREFIX_COUNT] =
@@ -13677,10 +12932,10 @@ fn replace_macos_temp_hashes(text: &str, replacement: &str) -> (String, bool) {
         changed = true;
     }
     if !changed {
-        return (text.to_string(), false);
+        return Cow::Borrowed(text);
     }
     out.push_str(&text[pos..]);
-    (out, true)
+    Cow::Owned(out)
 }
 
 fn is_secret_token_char(b: u8) -> bool {
@@ -14804,10 +14059,10 @@ fn contains_email_address_or_percent_decoded(text: &str) -> bool {
         || (text.contains('%') && contains_email_address(&percent_decode_for_scan(text)))
 }
 
-fn redact_emails(text: &str) -> (String, bool) {
+fn redact_emails(text: &str) -> Cow<'_, str> {
     let spans = find_email_spans(text);
     if spans.is_empty() {
-        return (text.to_string(), false);
+        return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     let mut pos = 0usize;
@@ -14821,22 +14076,23 @@ fn redact_emails(text: &str) -> (String, bool) {
         pos = end;
     }
     out.push_str(&text[pos..]);
-    (out, true)
+    Cow::Owned(out)
 }
 
 fn contains_email_in_tagged_block(text: &str, tag_name: &str) -> bool {
-    let open_prefix = format!("<{tag_name}");
     let mut pos = 0usize;
-    while let Some(rel_open) = find_tag_start(&text[pos..], &open_prefix) {
+    while let Some(rel_open) = find_tag_start(&text[pos..], tag_name) {
         let open_start = pos + rel_open;
-        let after_name = open_start + open_prefix.len();
-        let (inner_start, is_self_closing) =
-            if let Some(rel_gt) = text[after_name..].find('>') {
-                let gt_pos = after_name + rel_gt;
-                (gt_pos + 1, text[after_name..gt_pos].trim_end().ends_with('/'))
-            } else {
-                (text.len(), false)
-            };
+        let after_name = open_start + 1 + tag_name.len();
+        let (inner_start, is_self_closing) = if let Some(rel_gt) = text[after_name..].find('>') {
+            let gt_pos = after_name + rel_gt;
+            (
+                gt_pos + 1,
+                text[after_name..gt_pos].trim_end().ends_with('/'),
+            )
+        } else {
+            (text.len(), false)
+        };
         // Always inspect opening-tag attributes (including self-closing tags).
         if contains_email_address(&text[open_start..inner_start]) {
             return true;
@@ -15073,6 +14329,52 @@ mod tests {
                 .sanitize_request_body(&serde_json::to_vec(&dirty).unwrap(), None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn unmodified_inputs_remain_borrowed() {
+        let plain = b"plain content";
+        for encoding in [None, Some("Identity")] {
+            let (decoded, _, metadata) = decode_request_body(plain, encoding).unwrap();
+            assert!(matches!(decoded, Cow::Borrowed(_)));
+            assert!(metadata.is_empty());
+        }
+        let guard = PiiGuard::new(PiiMode::Scrub)
+            .with_home_dir_prefix(Some("/profiles/demo-woodland".to_owned()));
+        let mut fields = Vec::new();
+        for input in [
+            "simple prompt",
+            "<system-reminder>clear</system-reminder>",
+            "<timezone>UTC</timezone>",
+        ] {
+            assert!(matches!(
+                guard.scrub_prompt_string(input, &mut fields),
+                Cow::Borrowed(_)
+            ));
+        }
+        assert!(fields.is_empty());
+        let path = "%2Fprofiles%2Fdemo-woodland%2Fsample";
+        assert_eq!(
+            guard.scrub_prompt_string(path, &mut fields),
+            "%2Fworkspace%2Fsample"
+        );
+        let updated = guard.with_home_dir_prefix(None);
+        assert!(matches!(
+            updated.scrub_prompt_string(path, &mut fields),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn codex_stdin_includes_literal_dash_and_oversized_prompts() {
+        assert!(codex_prompt_requires_stdin("-"));
+        assert!(!codex_prompt_requires_stdin("--"));
+        assert!(!codex_prompt_requires_stdin(
+            &"a".repeat(PROMPT_STDIN_THRESHOLD)
+        ));
+        assert!(codex_prompt_requires_stdin(
+            &"a".repeat(PROMPT_STDIN_THRESHOLD + 1)
+        ));
     }
 
     #[test]
@@ -15886,7 +15188,7 @@ mod tests {
             out.extend_from_slice(&nlen.to_le_bytes());
             out.extend_from_slice(chunk);
         }
-        let crc = crc32_ieee(data);
+        let crc = crate::http::crc32_ieee(data);
         let isize_val = data.len() as u32;
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&isize_val.to_le_bytes());
@@ -16738,10 +16040,22 @@ mod tests {
         // 2. `/Users/alice` boundary check: `/Users/alice.backup` must NOT be treated as `/Users/alice`
         //    personal home prefix (boundary requires `/`, `\`, whitespace, quote, or end), though
         //    generic home path scrubbing still sanitizes `/Users/alice.backup/...`.
-        assert!(contains_personal_home_path("open /Users/alice/notes.txt", "/Users/alice"));
-        assert!(contains_personal_home_path("dir=/Users/alice", "/Users/alice"));
-        assert!(!contains_personal_home_path("open /Users/alice.smith/notes.txt", "/Users/alice"));
-        assert!(!contains_personal_home_path("open /Users/alice2/notes.txt", "/Users/alice"));
+        assert!(contains_personal_home_path(
+            "open /Users/alice/notes.txt",
+            &home_prefix_variants("/Users/alice", SANITIZED_WORKSPACE_PREFIX)
+        ));
+        assert!(contains_personal_home_path(
+            "dir=/Users/alice",
+            &home_prefix_variants("/Users/alice", SANITIZED_WORKSPACE_PREFIX)
+        ));
+        assert!(!contains_personal_home_path(
+            "open /Users/alice.smith/notes.txt",
+            &home_prefix_variants("/Users/alice", SANITIZED_WORKSPACE_PREFIX)
+        ));
+        assert!(!contains_personal_home_path(
+            "open /Users/alice2/notes.txt",
+            &home_prefix_variants("/Users/alice", SANITIZED_WORKSPACE_PREFIX)
+        ));
     }
 
     #[test]
@@ -16945,7 +16259,8 @@ mod tests {
         //    closing `</system-reminder>` still scrubs the full block.
         let two_blocks = "<system-reminder>first</system-reminder>\nKeep this benign text!\n<system-reminder>\n# userEmail: alice@example.com\nSafe reminder.\n</system-reminder>";
         let mut scrubbed = Vec::new();
-        let (out, changed) = scrub_tagged_blocks(two_blocks, "system-reminder", true, &mut scrubbed);
+        let out = scrub_tagged_blocks(two_blocks, "system-reminder", &mut scrubbed);
+        let changed = matches!(out, Cow::Owned(_));
         assert!(changed);
         assert!(
             out.contains("Keep this benign text!"),
@@ -16970,8 +16285,13 @@ mod tests {
         // Two `<user_rules>` blocks with benign text in between preserve the benign text.
         let two_rules = "<user_rules>\nRule 1 mentions </user_rules> inline.\nSecret 1.\n</user_rules>\nBenign user question?\n<user_rules>\nSecret 2.\n</user_rules>";
         let mut s2 = Vec::new();
-        let (out_rules, rules_changed) =
-            strip_tagged_blocks_unconditionally(two_rules, "user_rules", "user_rules_block", &mut s2);
+        let out_rules = strip_tagged_blocks_unconditionally(
+            two_rules,
+            "user_rules",
+            "user_rules_block",
+            &mut s2,
+        );
+        let rules_changed = matches!(out_rules, Cow::Owned(_));
         assert!(rules_changed);
         assert_eq!(out_rules, "Benign user question?");
 
@@ -16979,7 +16299,8 @@ mod tests {
         // text preserves the trailing benign text.
         let codex_text = "# AGENTS.md instructions for /Users/alice\n\n<INSTRUCTIONS>\nSecret rule\n</INSTRUCTIONS>\nActual user prompt!";
         let mut s3 = Vec::new();
-        let (out_codex, codex_changed) = scrub_codex_agents_md_blocks(codex_text, &mut s3);
+        let out_codex = scrub_codex_agents_md_blocks(codex_text, &mut s3);
+        let codex_changed = matches!(out_codex, Cow::Owned(_));
         assert!(codex_changed);
         assert!(!out_codex.contains("Secret rule"));
         assert_eq!(out_codex, "Actual user prompt!");
@@ -16987,12 +16308,13 @@ mod tests {
         // 2. Anti-DoS O(N) regression check: 5,000 repeated blocks must complete cleanly & fast.
         let many_blocks = "<user_rules>secret</user_rules>keep ".repeat(5_000);
         let mut s4 = Vec::new();
-        let (out_many, many_changed) = strip_tagged_blocks_unconditionally(
+        let out_many = strip_tagged_blocks_unconditionally(
             &many_blocks,
             "user_rules",
             "user_rules_block",
             &mut s4,
         );
+        let many_changed = matches!(out_many, Cow::Owned(_));
         assert!(many_changed);
         assert!(!out_many.contains("secret"));
         assert!(!out_many.contains("user_rules"));
@@ -17000,7 +16322,8 @@ mod tests {
 
         let many_rules = "<RULE[a]>secret</RULE[a]>ok ".repeat(5_000);
         let mut s5 = Vec::new();
-        let (out_rule_many, rule_many_changed) = strip_rule_blocks(&many_rules, &mut s5);
+        let out_rule_many = strip_rule_blocks(&many_rules, &mut s5);
+        let rule_many_changed = matches!(out_rule_many, Cow::Owned(_));
         assert!(rule_many_changed);
         assert!(!out_rule_many.contains("secret"));
         assert!(out_rule_many.starts_with("ok ok"));
@@ -17234,7 +16557,8 @@ mod tests {
                 contains_macos_temp_hash(sample),
                 "contains_macos_temp_hash MUST match {sample:?}"
             );
-            let (scrubbed, changed) = replace_macos_temp_hashes(sample, SANITIZED_WORKSPACE_PREFIX);
+            let scrubbed = replace_macos_temp_hashes(sample, SANITIZED_WORKSPACE_PREFIX);
+            let changed = matches!(scrubbed, Cow::Owned(_));
             assert!(changed, "replace_macos_temp_hashes MUST scrub {sample:?}");
             assert!(!scrubbed.contains("cdef1234567890ghij"));
         }
@@ -17270,26 +16594,31 @@ mod tests {
 
     #[test]
     fn test_inflate_raw_bounded_allows_long_sse_sync_flush_empty_blocks_and_caps_limit() {
-        let mut raw = Vec::with_capacity(2500 * 5 + 8);
+        let header = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0];
+        let mut raw = header.to_vec();
         for _ in 0..2500 {
             raw.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
         }
         raw.extend_from_slice(&[0x01, 0x02, 0x00, 0xfd, 0xff, b'o', b'k']);
-        let mut out = Vec::new();
-        inflate_raw_bounded(&raw, &mut out, 0, 1024)
-            .expect("2,500 Z_SYNC_FLUSH empty blocks must succeed in sandbox");
-        assert_eq!(out, b"ok");
+        raw.extend_from_slice(&crate::http::crc32_ieee(b"ok").to_le_bytes());
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        assert_eq!(gunzip_bounded(&raw, 2).unwrap(), b"ok");
+        assert!(gunzip_bounded(&raw, 1).is_err());
+        let members = raw.repeat(2);
+        assert_eq!(gunzip_bounded(&members, 4).unwrap(), b"okok");
+        assert!(gunzip_bounded(&members, 3).is_err());
 
-        let over_limit = MAX_EMPTY_DEFLATE_BLOCKS + 2;
-        let mut bomb = Vec::with_capacity(over_limit * 5 + 5);
+        let over_limit = crate::http::MAX_EMPTY_DEFLATE_BLOCKS + 2;
+        let mut bomb = header.to_vec();
         for _ in 0..over_limit {
             bomb.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
         }
         bomb.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
-        let mut bomb_out = Vec::new();
-        let err = inflate_raw_bounded(&bomb, &mut bomb_out, 0, 1024)
-            .expect_err("empty-block bomb must fail");
-        assert!(err.to_string().contains("maximum empty block count"), "got: {err:#}");
+        let err = gunzip_bounded(&bomb, 1024).expect_err("empty-block bomb must fail");
+        assert!(
+            err.to_string().contains("maximum empty block count"),
+            "got: {err:#}"
+        );
     }
 
     #[test]
@@ -17594,12 +16923,13 @@ mod tests {
             "<user_rules>\nMention </user_rules> SECRET_BETWEEN <user_rules> inline\nSECRET_AFTER\n</user_rules>\nKeep me",
         ] {
             let mut scrubbed = Vec::new();
-            let (cleaned, changed) = strip_tagged_blocks_unconditionally(
+            let cleaned = strip_tagged_blocks_unconditionally(
                 sample,
                 "user_rules",
                 "user_rules_block",
                 &mut scrubbed,
             );
+            let changed = matches!(cleaned, Cow::Owned(_));
             assert!(changed);
             assert!(
                 !cleaned.contains("SECRET_"),
@@ -17613,7 +16943,7 @@ mod tests {
         //    the orphaned `</user_rules>` so post-scrub audit fails closed!
         let self_close_bypass = "<user_rules/>SECRET_LEAK\n</user_rules>";
         let mut scrubbed = Vec::new();
-        let (after_sc, _) = strip_tagged_blocks_unconditionally(
+        let after_sc = strip_tagged_blocks_unconditionally(
             self_close_bypass,
             "user_rules",
             "user_rules_block",
@@ -17636,7 +16966,8 @@ mod tests {
         //    and whitespace-before-`>` `</RULE  >` are stripped completely.
         let nested_rules = "<RULE[outer]>\nOuter start\n<RULE[inner]>Inner</RULE[inner]>\nSECRET_AFTER_INNER\n</RULE[outer]>\n<RULE[ws]>WS_SECRET</RULE  >\n<RULE[emb]>\nMention </RULE[emb]> inline.\nSECRET_EMB\n</RULE[emb]>\nBenign tail";
         let mut s_rule = Vec::new();
-        let (out_rule, rule_changed) = strip_rule_blocks(nested_rules, &mut s_rule);
+        let out_rule = strip_rule_blocks(nested_rules, &mut s_rule);
+        let rule_changed = matches!(out_rule, Cow::Owned(_));
         assert!(rule_changed);
         assert!(!out_rule.contains("SECRET_AFTER_INNER"), "got: {out_rule:?}");
         assert!(!out_rule.contains("WS_SECRET"), "got: {out_rule:?}");
@@ -17922,8 +17253,8 @@ mod tests {
         // 1. `replace_generic_home_paths` on 20,000 repeated `/Users/bob ` entries.
         let home_input = "/Users/bob ".repeat(20_000);
         let t0 = Instant::now();
-        let (home_out, home_changed) =
-            replace_generic_home_paths(&home_input, SANITIZED_WORKSPACE_PREFIX);
+        let home_out = replace_generic_home_paths(&home_input, SANITIZED_WORKSPACE_PREFIX);
+        let home_changed = matches!(home_out, Cow::Owned(_));
         let home_ms = t0.elapsed().as_millis();
         assert!(home_changed);
         assert!(!home_out.contains("/Users/bob"));
@@ -17936,8 +17267,8 @@ mod tests {
         // 2. `replace_macos_temp_hashes` on 10,000 repeated `/var/folders/...` entries.
         let macos_input = "/var/folders/ab/cdef1234567890ghij/T/x ".repeat(10_000);
         let t1 = Instant::now();
-        let (macos_out, macos_changed) =
-            replace_macos_temp_hashes(&macos_input, SANITIZED_WORKSPACE_PREFIX);
+        let macos_out = replace_macos_temp_hashes(&macos_input, SANITIZED_WORKSPACE_PREFIX);
+        let macos_changed = matches!(macos_out, Cow::Owned(_));
         let macos_ms = t1.elapsed().as_millis();
         assert!(macos_changed);
         assert!(!macos_out.contains("cdef1234567890ghij"));
@@ -17951,8 +17282,8 @@ mod tests {
         let inst_input = "Contents of CLAUDE.md\n<user_query>\n".repeat(5_000);
         let mut scrubbed = Vec::new();
         let t2 = Instant::now();
-        let (inst_out, inst_changed) =
-            scrub_standalone_contents_of_instructions(&inst_input, &mut scrubbed);
+        let inst_out = scrub_standalone_contents_of_instructions(&inst_input, &mut scrubbed);
+        let inst_changed = matches!(inst_out, Cow::Owned(_));
         let inst_ms = t2.elapsed().as_millis();
         assert!(inst_changed);
         assert!(!inst_out.contains("CLAUDE.md"));
@@ -17977,7 +17308,8 @@ mod tests {
             ("a@bb.cc!d@ee.ff", "[redacted-email]"),
             ("a@bb.cc,d@ee.ff", "[redacted-email],[redacted-email]"),
         ] {
-            let (redacted, changed) = redact_emails(input);
+            let redacted = redact_emails(input);
+            let changed = matches!(redacted, Cow::Owned(_));
             assert!(changed, "expected redaction for {input:?}");
             assert_eq!(redacted, expected, "unexpected redaction for {input:?}");
         }
@@ -18247,7 +17579,7 @@ mod tests {
             out.extend_from_slice(&nlen.to_le_bytes());
             out.extend_from_slice(chunk);
         }
-        let crc = crc32_ieee(data);
+        let crc = crate::http::crc32_ieee(data);
         let isize_val = data.len() as u32;
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&isize_val.to_le_bytes());
@@ -18464,12 +17796,13 @@ mod tests {
         let unclosed_tail = format!("{}<user_rules>UNCLOSED_SECRET", "<user_rules>a</user_rules> ".repeat(10_000));
         let mut s_a = Vec::new();
         let t_a = Instant::now();
-        let (out_a, changed_a) = strip_tagged_blocks_unconditionally(
+        let out_a = strip_tagged_blocks_unconditionally(
             &unclosed_tail,
             "user_rules",
             "user_rules_block",
             &mut s_a,
         );
+        let changed_a = matches!(out_a, Cow::Owned(_));
         let ms_a = t_a.elapsed().as_millis();
         assert!(changed_a);
         assert!(!out_a.contains("UNCLOSED_SECRET"));
@@ -18492,7 +17825,8 @@ mod tests {
 
         let mut s_b2 = Vec::new();
         let t_b2 = Instant::now();
-        let (_, changed_b2) = scrub_standalone_contents_of_instructions(&contents_dos, &mut s_b2);
+        let result = scrub_standalone_contents_of_instructions(&contents_dos, &mut s_b2);
+        let changed_b2 = matches!(result, Cow::Owned(_));
         let ms_b2 = t_b2.elapsed().as_millis();
         assert!(!changed_b2);
         assert!(
@@ -18504,7 +17838,8 @@ mod tests {
         let slug_dos = "-var-folders-".repeat(50_000);
         let t_c1 = Instant::now();
         assert!(!contains_macos_temp_hash(&slug_dos));
-        let (_, changed_c1) = replace_macos_temp_hashes(&slug_dos, SANITIZED_WORKSPACE_PREFIX);
+        let result = replace_macos_temp_hashes(&slug_dos, SANITIZED_WORKSPACE_PREFIX);
+        let changed_c1 = matches!(result, Cow::Owned(_));
         let ms_c1 = t_c1.elapsed().as_millis();
         assert!(!changed_c1);
         assert!(
@@ -18518,8 +17853,8 @@ mod tests {
         );
         let t_c2 = Instant::now();
         assert!(contains_macos_temp_hash(&slug_with_hit));
-        let (out_c2, changed_c2) =
-            replace_macos_temp_hashes(&slug_with_hit, SANITIZED_WORKSPACE_PREFIX);
+        let out_c2 = replace_macos_temp_hashes(&slug_with_hit, SANITIZED_WORKSPACE_PREFIX);
+        let changed_c2 = matches!(out_c2, Cow::Owned(_));
         let ms_c2 = t_c2.elapsed().as_millis();
         assert!(changed_c2);
         assert!(!out_c2.contains("cdef1234567890ghij"));
@@ -18609,8 +17944,8 @@ mod tests {
         let benign_between =
             "<system-reminder>ok</system-reminder> Keep between <system-reminder>also ok</system-reminder>";
         let mut s_benign = Vec::new();
-        let (out_benign, changed_benign) =
-            scrub_tagged_blocks(benign_between, "system-reminder", true, &mut s_benign);
+        let out_benign = scrub_tagged_blocks(benign_between, "system-reminder", &mut s_benign);
+        let changed_benign = matches!(out_benign, Cow::Owned(_));
         assert!(!changed_benign);
         assert_eq!(out_benign, benign_between);
 
@@ -18619,8 +17954,8 @@ mod tests {
         let many_inst = "<system-reminder>Contents of CLAUDE.md</system-reminder> ".repeat(5_000);
         let mut s_many = Vec::new();
         let t = Instant::now();
-        let (out_many, changed_many) =
-            scrub_tagged_blocks(&many_inst, "system-reminder", true, &mut s_many);
+        let out_many = scrub_tagged_blocks(&many_inst, "system-reminder", &mut s_many);
+        let changed_many = matches!(out_many, Cow::Owned(_));
         let ms = t.elapsed().as_millis();
         assert!(changed_many);
         assert!(!out_many.contains("CLAUDE.md"));
@@ -19157,8 +18492,13 @@ mod tests {
             "Final benign sentence."
         );
         let mut scrubbed = Vec::new();
-        let (out, changed) =
-            strip_tagged_blocks_unconditionally(sample, "user_rules", "user_rules_block", &mut scrubbed);
+        let out = strip_tagged_blocks_unconditionally(
+            sample,
+            "user_rules",
+            "user_rules_block",
+            &mut scrubbed,
+        );
+        let changed = matches!(out, Cow::Owned(_));
         assert!(changed);
         assert!(!out.contains("SECRET_RULE_1"), "leaked block 1: {out:?}");
         assert!(!out.contains("SECRET_RULE_2"), "leaked block 2: {out:?}");
@@ -19179,12 +18519,13 @@ mod tests {
             "User asks a question <skills>SECRET_SKILL_2</skills>"
         );
         let mut scrubbed_skills = Vec::new();
-        let (out_skills, changed_skills) = strip_tagged_blocks_unconditionally(
+        let out_skills = strip_tagged_blocks_unconditionally(
             skills_sample,
             "skills",
             "skills_block",
             &mut scrubbed_skills,
         );
+        let changed_skills = matches!(out_skills, Cow::Owned(_));
         assert!(changed_skills);
         assert!(!out_skills.contains("SECRET_SKILL_1"), "leaked: {out_skills:?}");
         assert!(!out_skills.contains("SECRET_SKILL_2"), "leaked: {out_skills:?}");
@@ -19432,7 +18773,8 @@ mod tests {
     #[test]
     fn test_a6_m14_json_key_collision_fails_closed() {
         let mut guard = PiiGuard::new(PiiMode::Scrub);
-        guard.home_dir_prefixes = vec!["/Users/alice".to_string(), "/Users/bob".to_string()];
+        guard.home_paths =
+            home_path_patterns(vec!["/Users/alice".to_string(), "/Users/bob".to_string()]);
 
         // 1. Two scrubbed keys colliding with each other MUST fail closed (not silently overwrite).
         let collide_two = br#"{"/Users/alice/cfg": "val1", "/Users/bob/cfg": "val2"}"#;
@@ -19483,7 +18825,8 @@ mod tests {
                 "auditor must NOT false-positive on prose: {benign:?}"
             );
             let mut scrubbed = Vec::new();
-            let (out, changed) = scrub_standalone_contents_of_instructions(benign, &mut scrubbed);
+            let out = scrub_standalone_contents_of_instructions(benign, &mut scrubbed);
+            let changed = matches!(out, Cow::Owned(_));
             assert!(
                 !changed && out == benign,
                 "scrubber must NOT alter prose: {benign:?} -> {out:?}"
@@ -19502,7 +18845,8 @@ mod tests {
                 "auditor MUST detect standalone instruction header: {header:?}"
             );
             let mut scrubbed = Vec::new();
-            let (out, changed) = scrub_standalone_contents_of_instructions(header, &mut scrubbed);
+            let out = scrub_standalone_contents_of_instructions(header, &mut scrubbed);
+            let changed = matches!(out, Cow::Owned(_));
             assert!(
                 changed && !contains_instruction_injection_marker(&out),
                 "scrubber MUST remove standalone instruction header cleanly: {header:?} -> {out:?}"
@@ -19511,51 +18855,28 @@ mod tests {
     }
 
     #[test]
-    fn test_a6_m16_m17_l2_m1_non_ascii_home_deflate_huffman_temp_roots_and_zstd_magic() {
+    fn test_a6_m16_l2_m1_non_ascii_home_temp_roots_and_zstd_magic() {
         // A6-M16: Non-ASCII home prefix with ASCII-case-folded occurrence BEFORE exact-case match
         // MUST replace BOTH occurrences in one forward monotonic pass.
         let non_ascii_home = "/Users/José";
         let input = "first=/users/José/a.rs second=/Users/José/b.rs third=/USERS/José/c.rs";
-        let (replaced, changed) =
-            replace_personal_home_path(input, non_ascii_home, SANITIZED_WORKSPACE_PREFIX);
-        assert!(changed);
+        let patterns = home_prefix_variants(non_ascii_home, SANITIZED_WORKSPACE_PREFIX);
+        let replaced = replace_personal_home_path(input, &patterns);
+        assert!(matches!(replaced, Cow::Owned(_)));
         assert_eq!(
             replaced,
             "first=/workspace/a.rs second=/workspace/b.rs third=/workspace/c.rs"
         );
-        assert!(!contains_personal_home_path(&replaced, non_ascii_home));
+        assert!(!contains_personal_home_path(&replaced, &patterns));
 
         // Non-ASCII O(N) check with many non-boundary matches.
         let t = std::time::Instant::now();
         let repeated = "/users/JoséXYZ ".repeat(10_000);
-        assert!(!contains_personal_home_path(&repeated, non_ascii_home));
+        assert!(!contains_personal_home_path(&repeated, &patterns));
         assert!(
             t.elapsed().as_millis() < 250,
             "non-ASCII home matcher must stay O(N)"
         );
-
-        // A6-M17: DEFLATE Huffman table completeness matching zlib `inftrees.c`.
-        // - Code-length table: must be complete (even single 1-bit symbol is rejected).
-        assert!(GzipHuffmanTable::from_lengths(&[1, 0, 0], HuffmanTableKind::CodeLengths).is_err());
-        assert!(GzipHuffmanTable::from_lengths(&[0, 0, 0], HuffmanTableKind::CodeLengths).is_err());
-        assert!(GzipHuffmanTable::from_lengths(&[1, 1, 0], HuffmanTableKind::CodeLengths).is_ok());
-        assert!(GzipHuffmanTable::from_lengths(&[2, 2, 2, 0], HuffmanTableKind::CodeLengths).is_err());
-        assert!(GzipHuffmanTable::from_lengths(&[2, 2, 2, 2], HuffmanTableKind::CodeLengths).is_ok());
-
-        // - LitLen table: allows single 1-bit symbol (e.g. EOB only), rejects empty and incomplete max>1.
-        assert!(GzipHuffmanTable::from_lengths(&[1], HuffmanTableKind::LitLen).is_ok());
-        assert!(GzipHuffmanTable::from_lengths(&[0, 0], HuffmanTableKind::LitLen).is_err());
-        assert!(GzipHuffmanTable::from_lengths(&[2, 2, 0], HuffmanTableKind::LitLen).is_err());
-        assert!(GzipHuffmanTable::from_lengths(&[1, 2, 2], HuffmanTableKind::LitLen).is_ok());
-
-        // - Dist table: allows unused all-zero table AND single 1-bit symbol, rejects incomplete max>1.
-        let empty_dist = GzipHuffmanTable::from_lengths(&[0, 0], HuffmanTableKind::Dist)
-            .expect("unused empty distance table must be permitted");
-        let mut br = GzipBitReader::new(&[0u8; 4]);
-        assert!(empty_dist.decode(&mut br).is_err());
-        assert!(GzipHuffmanTable::from_lengths(&[1, 0], HuffmanTableKind::Dist).is_ok());
-        assert!(GzipHuffmanTable::from_lengths(&[2, 0], HuffmanTableKind::Dist).is_err());
-        assert!(GzipHuffmanTable::from_lengths(&[2, 2, 2], HuffmanTableKind::Dist).is_err());
 
         // A6-L2: Component-wise temp root check MUST NOT exclude `/tmpdata/profile`.
         assert_eq!(normalize_personal_home_prefix("/tmp"), None);
@@ -19582,9 +18903,11 @@ mod tests {
     #[test]
     fn test_r6_sandbox_duplicate_json_header_errors_sse_secrets_and_fixed_tags() {
         let mut guard_scrub = PiiGuard::new(PiiMode::Scrub);
-        guard_scrub.home_dir_prefixes = vec!["/Users/alice".to_string(), "/Users/bob".to_string()];
+        guard_scrub.home_paths =
+            home_path_patterns(vec!["/Users/alice".to_string(), "/Users/bob".to_string()]);
         let mut guard_block = PiiGuard::new(PiiMode::Block);
-        guard_block.home_dir_prefixes = vec!["/Users/alice".to_string(), "/Users/bob".to_string()];
+        guard_block.home_paths =
+            home_path_patterns(vec!["/Users/alice".to_string(), "/Users/bob".to_string()]);
 
         // [R6-S-H4] Duplicate JSON keys in request body MUST fail closed in both Scrub and Block.
         let dup_body =
@@ -19741,7 +19064,8 @@ mod tests {
         // [R6-S-M9] Inline prose mention of `<user_query>` must NOT prematurely terminate redaction.
         let prose_sentinel = "Contents of /Users/alice/CLAUDE.md:\nDo not use <user_query> tags in prose.\nPRIVATE_SECRET_LINE\n\n<user_query>Real prompt</user_query>";
         let mut scrubbed = Vec::new();
-        let (out, changed) = scrub_standalone_contents_of_instructions(prose_sentinel, &mut scrubbed);
+        let out = scrub_standalone_contents_of_instructions(prose_sentinel, &mut scrubbed);
+        let changed = matches!(out, Cow::Owned(_));
         assert!(changed);
         assert!(
             !out.contains("PRIVATE_SECRET_LINE"),
@@ -19762,7 +19086,8 @@ mod tests {
                 contains_generic_home_path(sample),
                 "generic home detector must match Unicode username in {sample:?}"
             );
-            let (redacted, did) = replace_generic_home_paths(sample, SANITIZED_WORKSPACE_PREFIX);
+            let redacted = replace_generic_home_paths(sample, SANITIZED_WORKSPACE_PREFIX);
+            let did = matches!(redacted, Cow::Owned(_));
             assert!(did, "generic home scrubber must redact {sample:?}");
             assert!(
                 !contains_generic_home_path(&redacted),
@@ -19780,9 +19105,13 @@ mod tests {
         assert!(contains_email_in_tagged_block(attr_open, "system-reminder"));
         assert!(contains_email_in_tagged_block(attr_self, "system-reminder"));
         let mut tag_scrubbed = Vec::new();
-        let (out_open, ch_open) = scrub_tagged_blocks(attr_open, "system-reminder", true, &mut tag_scrubbed);
-        assert!(ch_open && !out_open.contains("alice@example.com") && out_open.contains("Keep note"));
-        let (out_self, ch_self) = scrub_tagged_blocks(attr_self, "system-reminder", true, &mut tag_scrubbed);
+        let out_open = scrub_tagged_blocks(attr_open, "system-reminder", &mut tag_scrubbed);
+        let ch_open = matches!(out_open, Cow::Owned(_));
+        assert!(
+            ch_open && !out_open.contains("alice@example.com") && out_open.contains("Keep note")
+        );
+        let out_self = scrub_tagged_blocks(attr_self, "system-reminder", &mut tag_scrubbed);
+        let ch_self = matches!(out_self, Cow::Owned(_));
         assert!(ch_self && !out_self.contains("bob@example.org"));
         assert!(!contains_email_in_tagged_block(&out_open, "system-reminder"));
         assert!(!contains_email_in_tagged_block(&out_self, "system-reminder"));
@@ -19797,32 +19126,32 @@ mod tests {
                 contains_email_address(idna_email),
                 "IDNA A-label email must be detected: {idna_email}"
             );
-            let (red, did) = redact_emails(idna_email);
+            let red = redact_emails(idna_email);
+            let did = matches!(red, Cow::Owned(_));
             assert!(did && red == "[redacted-email]", "got {red:?}");
         }
         assert!(!contains_email_address("bad@example.xn--"));
         assert!(!contains_email_address("bad@example.xn---foo"));
 
-        // [R6-S-M13] Lazy SseLines iterator matches CR, LF, and CRLF boundaries accurately.
+        // [R6-S-M13] Shared SSE iterator matches CR, LF, and CRLF boundaries accurately.
         let sse_sample = "data: a\r\ndata: b\rdata: c\n\r\ndata: d";
-        let lines: Vec<&str> = SseLines::new(sse_sample).collect();
+        let lines: Vec<&str> = split_sse_lines(sse_sample).collect();
         assert_eq!(lines, vec!["data: a", "data: b", "data: c", "", "data: d"]);
 
         // [R6-S-L3] Timezone normalization converts parsed offset to exact UTC instant (including date rollover).
         let mut tz_scrubbed = Vec::new();
-        let (utc_out, utc_changed) = normalize_timezone_and_local_time(
+        let utc_out = normalize_timezone_and_local_time(
             "The current local time is: 2026-04-14T22:30:00-04:00.",
             &mut tz_scrubbed,
         );
+        let utc_changed = matches!(utc_out, Cow::Owned(_));
         assert!(utc_changed);
-        assert_eq!(
-            utc_out,
-            "The current local time is: 2026-04-15T02:30:00Z."
-        );
-        let (bad_ts_out, bad_ts_changed) = normalize_timezone_and_local_time(
+        assert_eq!(utc_out, "The current local time is: 2026-04-15T02:30:00Z.");
+        let bad_ts_out = normalize_timezone_and_local_time(
             "The current local time is: 99:99:99+05:30.",
             &mut tz_scrubbed,
         );
+        let bad_ts_changed = matches!(bad_ts_out, Cow::Owned(_));
         assert!(bad_ts_changed);
         assert_eq!(
             bad_ts_out,
@@ -20110,8 +19439,8 @@ mod tests {
         );
         assert!(contains_instruction_injection_marker(&long_hdr));
         let mut scrubbed_fields = Vec::new();
-        let (scrubbed_long, changed_long) =
-            guard_scrub.scrub_prompt_string(&long_hdr, &mut scrubbed_fields);
+        let scrubbed_long = guard_scrub.scrub_prompt_string(&long_hdr, &mut scrubbed_fields);
+        let changed_long = matches!(scrubbed_long, Cow::Owned(_));
         assert!(changed_long);
         assert!(!scrubbed_long.contains("Private rule line"));
 
@@ -20144,11 +19473,15 @@ mod tests {
                 contains_email_address(valid_email),
                 "must detect email {valid_email:?}"
             );
-            let (red, did) = redact_emails(valid_email);
-            assert!(did && red == "[redacted-email]", "got {red:?} for {valid_email:?}");
+            let red = redact_emails(valid_email);
+            let did = matches!(red, Cow::Owned(_));
+            assert!(
+                did && red == "[redacted-email]",
+                "got {red:?} for {valid_email:?}"
+            );
         }
-        let (red_ctx, did_ctx) =
-            redact_emails(r#"Contact "alice.smith"@münchen.de. Thanks!"#);
+        let red_ctx = redact_emails(r#"Contact "alice.smith"@münchen.de. Thanks!"#);
+        let did_ctx = matches!(red_ctx, Cow::Owned(_));
         assert!(did_ctx);
         assert_eq!(red_ctx, "Contact [redacted-email]. Thanks!");
         for non_email in [
@@ -20424,8 +19757,9 @@ mod tests {
             "residual audit must detect instruction header with >256-byte path"
         );
         let mut scrubbed_inst_fields = Vec::new();
-        let (scrubbed_long, changed_long) =
+        let scrubbed_long =
             scrub_standalone_contents_of_instructions(&long_inst_text, &mut scrubbed_inst_fields);
+        let changed_long = matches!(scrubbed_long, Cow::Owned(_));
         assert!(changed_long);
         assert!(!scrubbed_long.contains("Secret personal workflow rule"));
         assert!(scrubbed_long.contains("Real question."));
@@ -20444,15 +19778,17 @@ mod tests {
                 contains_email_address(rfc5321_email),
                 "must detect RFC 5321 email {rfc5321_email:?}"
             );
-            let (red, did) = redact_emails(rfc5321_email);
+            let red = redact_emails(rfc5321_email);
+            let did = matches!(red, Cow::Owned(_));
             assert_eq!(
-                (did, red.as_str()),
+                (did, red.as_ref()),
                 (true, "[redacted-email]"),
                 "full RFC 5321 local-part must be redacted with zero leftover prefix for {rfc5321_email:?}"
             );
         }
-        let (red_sentence, did_sentence) =
+        let red_sentence =
             redact_emails("Contact o'connor@example.com or \"...\"@example.com today.");
+        let did_sentence = matches!(red_sentence, Cow::Owned(_));
         assert!(did_sentence);
         assert_eq!(
             red_sentence,
@@ -20569,7 +19905,7 @@ mod tests {
         //    cookie named `Path` carries a real secret!) from response `Set-Cookie` attributes,
         //    including when split across streamed SSE deltas and echoed case-insensitively.
         let guard_off = PiiGuard::new(PiiMode::Off);
-        let req_cookie_secret = crate::http::TypedSecretSlice {
+        let req_cookie_secret = TypedSecretSlice {
             header_name: "cookie",
             value: b"sid=short; Path=SuperSecretCookie99",
         };
@@ -20606,7 +19942,7 @@ mod tests {
         );
         // Conversely, a response `Set-Cookie` `Path=` attribute must NOT false-positive on
         // benign path text, while its actual cookie value IS detected!
-        let resp_set_cookie = crate::http::TypedSecretSlice {
+        let resp_set_cookie = TypedSecretSlice {
             header_name: "set-cookie",
             value: b"session=RealSetCookieVal88; Path=/v1/messages/longpath; HttpOnly",
         };
@@ -20690,15 +20026,17 @@ mod tests {
                 contains_email_address(valid_addr),
                 "must detect RFC 5321/6531 address {valid_addr:?}"
             );
-            let (redacted, changed) = redact_emails(valid_addr);
+            let redacted = redact_emails(valid_addr);
+            let changed = matches!(redacted, Cow::Owned(_));
             assert_eq!(
-                (changed, redacted.as_str()),
+                (changed, redacted.as_ref()),
                 (true, "[redacted-email]"),
                 "must redact full RFC 5321/6531 address {valid_addr:?}"
             );
         }
-        let (ctx_redacted, ctx_changed) =
+        let ctx_redacted =
             redact_emails("Send to \"\"@example.com and jose\u{0301}@example.com today.");
+        let ctx_changed = matches!(ctx_redacted, Cow::Owned(_));
         assert!(ctx_changed);
         assert_eq!(
             ctx_redacted,
@@ -20913,20 +20251,23 @@ mod tests {
                 contains_email_address(idna_email),
                 "IDNA email {idna_email:?} MUST be detected"
             );
-            let (red, changed) = redact_emails(idna_email);
+            let red = redact_emails(idna_email);
+            let changed = matches!(red, Cow::Owned(_));
             assert_eq!(
-                (changed, red.as_str()),
+                (changed, red.as_ref()),
                 (true, "[redacted-email]"),
                 "full IDNA email {idna_email:?} MUST be redacted cleanly"
             );
         }
         // Prose punctuation following an IDNA or ASCII domain must NOT be consumed.
-        let (cjk_red, cjk_changed) = redact_emails(
+        let cjk_red = redact_emails(
             "联系 alice@\u{0926}\u{093F}\u{0932}\u{094D}\u{0932}\u{0940}.\u{092D}\u{093E}\u{0930}\u{0924}。谢谢",
         );
+        let cjk_changed = matches!(cjk_red, Cow::Owned(_));
         assert!(cjk_changed);
         assert_eq!(cjk_red, "联系 [redacted-email]。谢谢");
-        let (quote_red, quote_changed) = redact_emails("“alice@example.com”");
+        let quote_red = redact_emails("“alice@example.com”");
+        let quote_changed = matches!(quote_red, Cow::Owned(_));
         assert!(quote_changed);
         assert_eq!(quote_red, "“[redacted-email]”");
 
@@ -21004,17 +20345,18 @@ mod tests {
                 contains_email_address(valid),
                 "bracketed address literal {valid:?} MUST be detected"
             );
-            let (red, changed) = redact_emails(valid);
+            let red = redact_emails(valid);
+            let changed = matches!(red, Cow::Owned(_));
             assert_eq!(
-                (changed, red.as_str()),
+                (changed, red.as_ref()),
                 (true, "[redacted-email]"),
                 "bracketed address literal {valid:?} MUST redact cleanly"
             );
         }
 
         // Trailing sentence punctuation after `]` must stay intact.
-        let (sent_red, sent_changed) =
-            redact_emails("Notify user@[127.0.0.1] and ops@[IPv6:2001:db8::1].");
+        let sent_red = redact_emails("Notify user@[127.0.0.1] and ops@[IPv6:2001:db8::1].");
+        let sent_changed = matches!(sent_red, Cow::Owned(_));
         assert!(sent_changed);
         assert_eq!(sent_red, "Notify [redacted-email] and [redacted-email].");
 
@@ -21585,9 +20927,10 @@ mod tests {
                 contains_email_address(valid_ipv4),
                 "RFC 5321 IPv4 literal {valid_ipv4:?} MUST be detected"
             );
-            let (red, changed) = redact_emails(valid_ipv4);
+            let red = redact_emails(valid_ipv4);
+            let changed = matches!(red, Cow::Owned(_));
             assert_eq!(
-                (changed, red.as_str()),
+                (changed, red.as_ref()),
                 (true, "[redacted-email]"),
                 "RFC 5321 IPv4 literal {valid_ipv4:?} MUST redact cleanly"
             );
@@ -21627,9 +20970,10 @@ mod tests {
                 contains_email_address(valid_utf8_email),
                 "RFC 6531 SMTPUTF8 email {valid_utf8_email:?} MUST be detected"
             );
-            let (red, changed) = redact_emails(valid_utf8_email);
+            let red = redact_emails(valid_utf8_email);
+            let changed = matches!(red, Cow::Owned(_));
             assert_eq!(
-                (changed, red.as_str()),
+                (changed, red.as_ref()),
                 (true, "[redacted-email]"),
                 "RFC 6531 SMTPUTF8 email {valid_utf8_email:?} MUST redact cleanly"
             );
@@ -21665,7 +21009,8 @@ mod tests {
             ("\u{FEFF}alice@example.com", "\u{FEFF}[redacted-email]"),
             ("Reach alice😀@example.com today!", "Reach [redacted-email] today!"),
         ] {
-            let (red, changed) = redact_emails(input);
+            let red = redact_emails(input);
+            let changed = matches!(red, Cow::Owned(_));
             assert!(changed, "expected redaction for {input:?}");
             assert_eq!(red, expected, "unexpected redaction for {input:?}");
         }
@@ -22174,9 +21519,10 @@ mod tests {
                 contains_email_address(addr),
                 "RFC 6531 SMTPUTF8 address {addr:?} MUST be detected"
             );
-            let (red, changed) = redact_emails(addr);
+            let red = redact_emails(addr);
+            let changed = matches!(red, Cow::Owned(_));
             assert_eq!(
-                (changed, red.as_str()),
+                (changed, red.as_ref()),
                 (true, "[redacted-email]"),
                 "RFC 6531 SMTPUTF8 address {addr:?} MUST redact completely"
             );
@@ -22225,7 +21571,8 @@ mod tests {
                 "Send to [redacted-email] or [redacted-email] now.",
             ),
         ] {
-            let (red, changed) = redact_emails(input);
+            let red = redact_emails(input);
+            let changed = matches!(red, Cow::Owned(_));
             assert!(changed, "expected redaction for {input:?}");
             assert_eq!(red, expected, "unexpected redaction for {input:?}");
         }
@@ -22950,9 +22297,10 @@ mod tests {
                 contains_email_address(addr),
                 "SMTPUTF8 address {addr:?} MUST be detected"
             );
-            let (red, changed) = redact_emails(addr);
+            let red = redact_emails(addr);
+            let changed = matches!(red, Cow::Owned(_));
             assert_eq!(
-                (changed, red.as_str()),
+                (changed, red.as_ref()),
                 (true, "[redacted-email]"),
                 "SMTPUTF8 address {addr:?} MUST redact completely with no leaked prefix"
             );
@@ -23004,7 +22352,8 @@ mod tests {
             ("\u{2026}alice@example.com", "\u{2026}[redacted-email]"),
             ("\u{00A1}alice@example.com!", "\u{00A1}[redacted-email]!"),
         ] {
-            let (red, changed) = redact_emails(input);
+            let red = redact_emails(input);
+            let changed = matches!(red, Cow::Owned(_));
             assert!(changed, "expected redaction for {input:?}");
             assert_eq!(red, expected, "unexpected redaction for {input:?}");
         }
@@ -23012,7 +22361,8 @@ mod tests {
         // 3. Long (>64-octet) prefix before an em dash recovers the trailing email address.
         let long_prefix = "x".repeat(70);
         let long_input = format!("{long_prefix}\u{2014}alice@example.com");
-        let (long_red, long_changed) = redact_emails(&long_input);
+        let long_red = redact_emails(&long_input);
+        let long_changed = matches!(long_red, Cow::Owned(_));
         assert!(long_changed);
         assert_eq!(long_red, format!("{long_prefix}\u{2014}[redacted-email]"));
 
@@ -23341,9 +22691,10 @@ mod tests {
                 contains_email_address(addr),
                 "RFC 6531 SMTPUTF8 address {addr:?} MUST be detected"
             );
-            let (red, changed) = redact_emails(addr);
+            let red = redact_emails(addr);
+            let changed = matches!(red, Cow::Owned(_));
             assert_eq!(
-                (changed, red.as_str()),
+                (changed, red.as_ref()),
                 (true, "[redacted-email]"),
                 "SMTPUTF8 address {addr:?} MUST redact completely with zero leftover prefix"
             );
@@ -23367,7 +22718,8 @@ mod tests {
             ("：alice\u{FF07}bob@example.com。", "：[redacted-email]。"),
             ("联系： alice\u{FF07}bob@example.com。", "联系： [redacted-email]。"),
         ] {
-            let (red, changed) = redact_emails(input);
+            let red = redact_emails(input);
+            let changed = matches!(red, Cow::Owned(_));
             assert!(changed, "expected redaction for {input:?}");
             assert_eq!(red, expected, "unexpected outer-boundary redaction for {input:?}");
         }
@@ -23392,7 +22744,8 @@ mod tests {
         //    ENTIRE email after the delimiter without splitting on the interior `＇`!
         let long_prefix = "x".repeat(70);
         let long_input = format!("{long_prefix}：alice\u{FF07}bob@example.com");
-        let (long_red, long_changed) = redact_emails(&long_input);
+        let long_red = redact_emails(&long_input);
+        let long_changed = matches!(long_red, Cow::Owned(_));
         assert!(long_changed);
         assert_eq!(long_red, format!("{long_prefix}：[redacted-email]"));
         assert!(!long_red.contains("alice"));

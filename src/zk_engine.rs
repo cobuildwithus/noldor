@@ -50,7 +50,7 @@ use std::{
     marker::PhantomData,
     pin::Pin,
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context as TaskContext, Poll, Waker},
@@ -100,11 +100,11 @@ use crate::{
     vole_ghash::{
         AuthElemProver, AuthElemVerifier, Gf128QuadProof, MASCOT_TAU, MascotOleCheckChallenge,
         MascotOleCheckResp, MascotOleP1Msg, MascotOleV1Msg, MascotOleV2Msg, bytes_to_ghash_block,
-        compute_t_pub_prover, compute_t_pub_verifier, gf128_quad_prove, gf128_quad_verify,
-        ghash_block_to_bytes, ghash_mul_bytes, keys_to_ghash_vole, macs_to_ghash_vole,
-        mascot_ole_prover_finish, mascot_ole_prover_prepare_check, mascot_ole_prover_round1,
-        mascot_ole_prover_verify_check, mascot_ole_verifier_check, mascot_ole_verifier_round1,
-        mascot_ole_verifier_round2, zeroize_block,
+        compute_t_pub_prover, compute_t_pub_verifier, gf128_quad_prove_iter,
+        gf128_quad_verify_iter, ghash_block_to_bytes, ghash_mul_bytes, keys_to_ghash_vole,
+        macs_to_ghash_vole, mascot_ole_prover_finish, mascot_ole_prover_prepare_check,
+        mascot_ole_prover_round1, mascot_ole_prover_verify_check, mascot_ole_verifier_check,
+        mascot_ole_verifier_round1, mascot_ole_verifier_round2, zeroize_block,
     },
 };
 
@@ -261,33 +261,11 @@ impl Drop for ZeroizeAuthVerifierVec {
     }
 }
 
-struct ZeroizeQuadProverVec(Vec<(AuthElemProver, AuthElemProver, AuthElemProver)>);
-
-impl Drop for ZeroizeQuadProverVec {
-    fn drop(&mut self) {
-        for (x, y, z) in &mut self.0 {
-            zeroize_block(&mut x.val);
-            zeroize_block(&mut x.mac);
-            zeroize_block(&mut y.val);
-            zeroize_block(&mut y.mac);
-            zeroize_block(&mut z.val);
-            zeroize_block(&mut z.mac);
-        }
-        self.0.clear();
-    }
-}
-
-struct ZeroizeQuadVerifierVec(Vec<(AuthElemVerifier, AuthElemVerifier, AuthElemVerifier)>);
-
-impl Drop for ZeroizeQuadVerifierVec {
-    fn drop(&mut self) {
-        for (x, y, z) in &mut self.0 {
-            zeroize_block(&mut x.key);
-            zeroize_block(&mut y.key);
-            zeroize_block(&mut z.key);
-        }
-        self.0.clear();
-    }
+/// Borrow consecutive powers in transcript order: (H^j, H, H^(j+1)).
+fn h_power_triples<T>(powers: &[T]) -> impl Iterator<Item = (&T, &T, &T)> {
+    powers
+        .windows(2)
+        .map(|pair| (&pair[0], &powers[0], &pair[1]))
 }
 
 struct ZeroizeBlockVec(Vec<Block>);
@@ -2494,6 +2472,14 @@ struct Qs1RecordHandles {
     sec_ks_futs: Vec<(usize, usize, ZeroizeDecodeFuture)>,
 }
 
+/// QS-1 nonces and QS-1/QS-2 block splices share the same immutable circuits.
+fn record_xor_circuit(bytes: usize) -> Arc<Circuit> {
+    static XOR: [OnceLock<Arc<Circuit>>; 16] = [const { OnceLock::new() }; 16];
+    XOR[bytes - 1]
+        .get_or_init(|| Arc::new(xor(bytes * 8)))
+        .clone()
+}
+
 /// Queues `nonce = client_iv_0 ^ seq_be12` (0 AND gates), `E_K(J_0)` (private), and all `m`
 /// AES-CTR blocks (AES-256 or AES-128) for one record on the persistent QS-1 VM.
 fn queue_qs1_record_aes(
@@ -2526,7 +2512,7 @@ fn queue_qs1_record_aes(
     seq_mask[4..12].copy_from_slice(&record_seq.to_be_bytes());
     let seq_mask_ref = alloc_pub_array(vm, seq_mask)?;
     let nonce_ref: Array<U8, 12> = vm.call(
-        Call::builder(Arc::new(xor(12 * 8)))
+        Call::builder(record_xor_circuit(12))
             .arg(client_iv_0_ref)
             .arg(seq_mask_ref)
             .build()?,
@@ -2556,7 +2542,7 @@ fn queue_qs1_record_aes(
         } else {
             let m_pub_ref = alloc_pub_bytes(vm, &masked_inner_plaintext[start..end])?;
             let c_pub_ref: Vector<U8> = vm.call(
-                Call::builder(Arc::new(xor(take * 8)))
+                Call::builder(record_xor_circuit(take))
                     .arg(ks_slice)
                     .arg(m_pub_ref)
                     .build()?,
@@ -2665,7 +2651,7 @@ fn build_qs2_circuit(
     let valid_fut = vm.decode(valid_byte)?;
 
     let byte_map = build_byte_source_map(layout);
-    let xor_128 = Arc::new(xor(128));
+    let xor_128 = record_xor_circuit(16);
     let mut c_block_refs = Vec::with_capacity(ks_secret_blocks.len());
 
     for &(blk, ref ks_padded) in ks_secret_blocks {
@@ -2753,6 +2739,55 @@ pub struct ServerRecord0Out {
     pub qs2_nullifier_hash: Option<[u8; 32]>,
 }
 
+struct RecordBudget {
+    min_next_seq: u64,
+    total_blocks_proven: usize,
+}
+
+impl RecordBudget {
+    fn new(init_blocks: usize) -> Self {
+        Self {
+            min_next_seq: 0,
+            total_blocks_proven: init_blocks,
+        }
+    }
+
+    /// Commit both counters after local validation and before the first ZK/OT operation.
+    /// A failed or cancelled proof must never make a reserved nonce available again.
+    fn reserve(
+        &mut self,
+        role: &str,
+        record_seq: u64,
+        inner_len: usize,
+        secret_blocks: &[usize],
+    ) -> Result<()> {
+        if record_seq < self.min_next_seq {
+            bail!(
+                "QS-1 {role}: AES-GCM nonce reuse/rollback rejected (record_seq {record_seq} < min_next_seq {})",
+                self.min_next_seq
+            );
+        }
+        if record_seq >= MAX_AEAD_RECORDS_PER_KEY {
+            bail!(
+                "QS-1 {role}: AEAD record limit reached (record_seq {record_seq} >= {MAX_AEAD_RECORDS_PER_KEY})"
+            );
+        }
+        let units = qs1_record_vm_block_units(inner_len, inner_len.div_ceil(16), secret_blocks)?;
+        let total = self
+            .total_blocks_proven
+            .checked_add(units)
+            .ok_or_else(|| anyhow!("QS-1 {role}: cumulative block count overflow"))?;
+        if total > MAX_QS1_BLOCKS_PER_CONN {
+            bail!(
+                "QS-1 {role}: connection RAM budget exceeded ({total} > {MAX_QS1_BLOCKS_PER_CONN} blocks; rotate connection)"
+            );
+        }
+        self.min_next_seq = record_seq + 1;
+        self.total_blocks_proven = total;
+        Ok(())
+    }
+}
+
 /// Persistent per-connection QS-1 state on the TLS Verifier / Server (`V`, ZK-Prover in QS-1).
 ///
 /// Created once per TLS 1.3 connection via [`Qs1ServerState::init_connection_with_suite`] (or
@@ -2770,8 +2805,7 @@ pub struct Qs1ServerState {
     h_bytes: [u8; 16],
     delta_v: Delta,
     qs2_sender: BorrowedRcotSender<FerretSender>,
-    min_next_seq: u64,
-    total_blocks_proven: usize,
+    budget: RecordBudget,
     poisoned: Arc<RcotPoisonState>,
 }
 
@@ -2915,8 +2949,7 @@ impl Qs1ServerState {
             h_bytes: *h_bytes,
             delta_v: dual.delta_v,
             qs2_sender: dual.qs2_sender.clone(),
-            min_next_seq: 0,
-            total_blocks_proven: init_blocks,
+            budget: RecordBudget::new(init_blocks),
             poisoned: dual.poisoned.clone(),
         })
     }
@@ -2957,7 +2990,7 @@ impl Qs1ServerState {
     /// Cumulative 16-byte persistent QS-1 VM allocation units charged on this connection
     /// (initialized with key-schedule handshake allocations and incremented per proven record).
     pub fn total_blocks_proven(&self) -> usize {
-        self.total_blocks_proven
+        self.budget.total_blocks_proven
     }
 
     /// Native `client_key_0` slice known to Verifier (`V`): 32 bytes (AES-256) or 16 bytes (AES-128).
@@ -3035,17 +3068,6 @@ impl Qs1ServerState {
         if self.is_poisoned() {
             bail!("QS-1 server: DualFerretServer pool is poisoned and cannot be reused");
         }
-        if record_seq < self.min_next_seq {
-            bail!(
-                "QS-1 server: AES-GCM nonce reuse/rollback rejected (record_seq {record_seq} < min_next_seq {})",
-                self.min_next_seq
-            );
-        }
-        if record_seq >= MAX_AEAD_RECORDS_PER_KEY {
-            bail!(
-                "QS-1 server: AEAD record limit reached (record_seq {record_seq} >= {MAX_AEAD_RECORDS_PER_KEY})"
-            );
-        }
         layout.validate()?;
         if layout.header_len == 0 || layout.header_len > MAX_TLS_PLAINTEXT {
             bail!(
@@ -3064,21 +3086,8 @@ impl Qs1ServerState {
                 );
             }
         }
-        let vm_units = qs1_record_vm_block_units(inner_len, m, &secret_blocks)?;
-        let new_total_blocks = self
-            .total_blocks_proven
-            .checked_add(vm_units)
-            .ok_or_else(|| anyhow!("QS-1 server: cumulative block count overflow"))?;
-        if new_total_blocks > MAX_QS1_BLOCKS_PER_CONN {
-            bail!(
-                "QS-1 server: connection RAM budget exceeded ({new_total_blocks} > {MAX_QS1_BLOCKS_PER_CONN} blocks; rotate connection)"
-            );
-        }
-
-        // Advance monotonic sequence watermark & RAM accounting BEFORE any ZK/OT calls so a
-        // failed or retried turn can NEVER reuse an AES-GCM nonce.
-        self.min_next_seq = record_seq + 1;
-        self.total_blocks_proven = new_total_blocks;
+        self.budget
+            .reserve("server", record_seq, inner_len, &secret_blocks)?;
 
         let guard = PoisonGuard::new(&self.poisoned);
         let out = self
@@ -3250,14 +3259,8 @@ impl Qs1ServerState {
         };
 
         // Prove H^2 = H*H, H^3 = H^2*H, ..., H^{m+2} = H^{m+1}*H under post-commitment quad_seed
-        let quad_triples = ZeroizeQuadProverVec(
-            (0..(m + 1))
-                .map(|j| (h_powers.0[j], h_powers.0[0], h_powers.0[j + 1]))
-                .collect(),
-        );
-        let quad_proof: Gf128QuadProof =
-            gf128_quad_prove(&quad_triples.0, r_mask_auth.0, &quad_seed);
-        drop(quad_triples);
+        let quad_proof =
+            gf128_quad_prove_iter(h_power_triples(&h_powers.0), r_mask_auth.0, &quad_seed);
         drop(r_mask_auth);
         ctx.io_mut()
             .with_limit(128)
@@ -3440,17 +3443,6 @@ impl Qs1ServerState {
         if self.is_poisoned() {
             bail!("QS-1 server: DualFerretServer pool is poisoned and cannot be reused");
         }
-        if record_seq < self.min_next_seq {
-            bail!(
-                "QS-1 server: AES-GCM nonce reuse/rollback rejected (record_seq {record_seq} < min_next_seq {})",
-                self.min_next_seq
-            );
-        }
-        if record_seq >= MAX_AEAD_RECORDS_PER_KEY {
-            bail!(
-                "QS-1 server: AEAD record limit reached (record_seq {record_seq} >= {MAX_AEAD_RECORDS_PER_KEY})"
-            );
-        }
         let inner_len = inner_plaintext.len();
         if inner_len == 0 || inner_len > MAX_TLS_PLAINTEXT + 1 {
             bail!(
@@ -3466,20 +3458,7 @@ impl Qs1ServerState {
             );
         }
         let m = inner_len.div_ceil(16);
-        let vm_units = qs1_record_vm_block_units(inner_len, m, &[])?;
-        let new_total_blocks = self
-            .total_blocks_proven
-            .checked_add(vm_units)
-            .ok_or_else(|| anyhow!("QS-1 server: cumulative block count overflow"))?;
-        if new_total_blocks > MAX_QS1_BLOCKS_PER_CONN {
-            bail!(
-                "QS-1 server: connection RAM budget exceeded ({new_total_blocks} > {MAX_QS1_BLOCKS_PER_CONN} blocks; rotate connection)"
-            );
-        }
-
-        // Advance monotonic sequence watermark & RAM accounting BEFORE any ZK/OT calls.
-        self.min_next_seq = record_seq + 1;
-        self.total_blocks_proven = new_total_blocks;
+        self.budget.reserve("server", record_seq, inner_len, &[])?;
 
         let guard = PoisonGuard::new(&self.poisoned);
         let rec = self
@@ -3599,13 +3578,8 @@ impl Qs1ServerState {
         });
         drop(r_mask_bytes);
 
-        let quad_triples = ZeroizeQuadProverVec(
-            (0..(m + 1))
-                .map(|j| (h_powers.0[j], h_powers.0[0], h_powers.0[j + 1]))
-                .collect(),
-        );
-        let quad_proof = gf128_quad_prove(&quad_triples.0, r_mask_auth.0, &quad_seed);
-        drop(quad_triples);
+        let quad_proof =
+            gf128_quad_prove_iter(h_power_triples(&h_powers.0), r_mask_auth.0, &quad_seed);
         drop(r_mask_auth);
         ctx.io_mut()
             .with_limit(128)
@@ -3655,8 +3629,7 @@ pub struct Qs1ClientState {
     client_iv_0_ref: Array<U8, 12>,
     h_auth: AuthElemVerifier,
     qs2_receiver: BorrowedRcotReceiver<FerretReceiver>,
-    min_next_seq: u64,
-    total_blocks_proven: usize,
+    budget: RecordBudget,
     poisoned: Arc<RcotPoisonState>,
 }
 
@@ -3766,8 +3739,7 @@ impl Qs1ClientState {
             client_iv_0_ref: handles.client_iv_0_ref,
             h_auth,
             qs2_receiver: dual.qs2_receiver.clone(),
-            min_next_seq: 0,
-            total_blocks_proven: init_blocks,
+            budget: RecordBudget::new(init_blocks),
             poisoned: dual.poisoned.clone(),
         })
     }
@@ -3802,7 +3774,7 @@ impl Qs1ClientState {
     /// Cumulative 16-byte persistent QS-1 VM allocation units charged on this connection
     /// (initialized with key-schedule handshake allocations and incremented per verified record).
     pub fn total_blocks_proven(&self) -> usize {
-        self.total_blocks_proven
+        self.budget.total_blocks_proven
     }
 
     /// Verifies Record 0 for turn `record_seq` on the persistent QS-1 VM, proves secret header
@@ -3837,17 +3809,6 @@ impl Qs1ClientState {
         if self.is_poisoned() {
             bail!("QS-1 client: DualFerretClient pool is poisoned and cannot be reused");
         }
-        if record_seq < self.min_next_seq {
-            bail!(
-                "QS-1 client: AES-GCM nonce reuse/rollback rejected (record_seq {record_seq} < min_next_seq {})",
-                self.min_next_seq
-            );
-        }
-        if record_seq >= MAX_AEAD_RECORDS_PER_KEY {
-            bail!(
-                "QS-1 client: AEAD record limit reached (record_seq {record_seq} >= {MAX_AEAD_RECORDS_PER_KEY})"
-            );
-        }
         layout.validate()?;
         if layout.header_len == 0 || layout.header_len > MAX_TLS_PLAINTEXT {
             bail!(
@@ -3874,20 +3835,8 @@ impl Qs1ClientState {
                 );
             }
         }
-        let vm_units = qs1_record_vm_block_units(inner_len, m, &secret_blocks)?;
-        let new_total_blocks = self
-            .total_blocks_proven
-            .checked_add(vm_units)
-            .ok_or_else(|| anyhow!("QS-1 client: cumulative block count overflow"))?;
-        if new_total_blocks > MAX_QS1_BLOCKS_PER_CONN {
-            bail!(
-                "QS-1 client: connection RAM budget exceeded ({new_total_blocks} > {MAX_QS1_BLOCKS_PER_CONN} blocks; rotate connection)"
-            );
-        }
-
-        // Advance monotonic sequence watermark & RAM accounting BEFORE any ZK/OT calls.
-        self.min_next_seq = record_seq + 1;
-        self.total_blocks_proven = new_total_blocks;
+        self.budget
+            .reserve("client", record_seq, inner_len, &secret_blocks)?;
 
         let guard = PoisonGuard::new(&self.poisoned);
         let out = self
@@ -4024,20 +3973,14 @@ impl Qs1ClientState {
             .expect_next()
             .await
             .context("recv Gf128QuadProof")?;
-        let quad_triples = ZeroizeQuadVerifierVec(
-            (0..(m + 1))
-                .map(|j| (k_h_powers.0[j], k_h_powers.0[0], k_h_powers.0[j + 1]))
-                .collect(),
-        );
-        gf128_quad_verify(
-            &quad_triples.0,
+        gf128_quad_verify_iter(
+            h_power_triples(&k_h_powers.0),
             r_mask_auth.0,
             self.delta_p.into_inner(),
             &quad_proof,
             &quad_seed,
         )
         .context("verify Gf128QuadProof for H^2..H^{m+2}")?;
-        drop(quad_triples);
         drop(r_mask_auth);
 
         let aad_block = tls13_record_aad_block(inner_len + 16);
@@ -4173,6 +4116,7 @@ impl Qs1ClientState {
                 &v1_msg,
                 s_seed,
             )?;
+        drop(v1_msg);
         drop(rcot_choices);
         drop(rcot_macs);
         ctx.io_mut()
@@ -4255,17 +4199,6 @@ impl Qs1ClientState {
         if self.is_poisoned() {
             bail!("QS-1 client: DualFerretClient pool is poisoned and cannot be reused");
         }
-        if record_seq < self.min_next_seq {
-            bail!(
-                "QS-1 client: AES-GCM nonce reuse/rollback rejected (record_seq {record_seq} < min_next_seq {})",
-                self.min_next_seq
-            );
-        }
-        if record_seq >= MAX_AEAD_RECORDS_PER_KEY {
-            bail!(
-                "QS-1 client: AEAD record limit reached (record_seq {record_seq} >= {MAX_AEAD_RECORDS_PER_KEY})"
-            );
-        }
         let inner_len = inner_plaintext.len();
         if inner_len == 0 || inner_len > MAX_TLS_PLAINTEXT + 1 {
             bail!(
@@ -4281,20 +4214,7 @@ impl Qs1ClientState {
             );
         }
         let m = inner_len.div_ceil(16);
-        let vm_units = qs1_record_vm_block_units(inner_len, m, &[])?;
-        let new_total_blocks = self
-            .total_blocks_proven
-            .checked_add(vm_units)
-            .ok_or_else(|| anyhow!("QS-1 client: cumulative block count overflow"))?;
-        if new_total_blocks > MAX_QS1_BLOCKS_PER_CONN {
-            bail!(
-                "QS-1 client: connection RAM budget exceeded ({new_total_blocks} > {MAX_QS1_BLOCKS_PER_CONN} blocks; rotate connection)"
-            );
-        }
-
-        // Advance monotonic sequence watermark & RAM accounting BEFORE any ZK/OT calls.
-        self.min_next_seq = record_seq + 1;
-        self.total_blocks_proven = new_total_blocks;
+        self.budget.reserve("client", record_seq, inner_len, &[])?;
 
         let guard = PoisonGuard::new(&self.poisoned);
         let rec = self
@@ -4390,20 +4310,14 @@ impl Qs1ClientState {
             .expect_next()
             .await
             .context("recv body Gf128QuadProof")?;
-        let quad_triples = ZeroizeQuadVerifierVec(
-            (0..(m + 1))
-                .map(|j| (k_h_powers.0[j], k_h_powers.0[0], k_h_powers.0[j + 1]))
-                .collect(),
-        );
-        gf128_quad_verify(
-            &quad_triples.0,
+        gf128_quad_verify_iter(
+            h_power_triples(&k_h_powers.0),
             r_mask_auth.0,
             self.delta_p.into_inner(),
             &quad_proof,
             &quad_seed,
         )
         .context("verify body Gf128QuadProof")?;
-        drop(quad_triples);
         drop(r_mask_auth);
 
         let aad_block = tls13_record_aad_block(inner_len + 16);
@@ -4575,6 +4489,7 @@ mod tests {
         pq::{EphemeralX25519MlKem768, encapsulate_x25519_mlkem768_for_test},
         tls13::{decrypt_tls13_record, decrypt_tls13_record_256, derive_all_native_secrets},
         types::SecretSpan,
+        vole_ghash::{gf128_quad_prove, gf128_quad_verify},
         ws::parse_and_split_ws_upgrade,
     };
 
@@ -6724,8 +6639,8 @@ mod tests {
 
         // With only 1 block of headroom left, a 1-block plaintext record (cost = 8 units > 1)
         // MUST be rejected on BOTH client and server (pre-fix would have accepted it for cost=1!).
-        qs1_v.total_blocks_proven = MAX_QS1_BLOCKS_PER_CONN - 1;
-        qs1_p.total_blocks_proven = MAX_QS1_BLOCKS_PER_CONN - 1;
+        qs1_v.budget.total_blocks_proven = MAX_QS1_BLOCKS_PER_CONN - 1;
+        qs1_p.budget.total_blocks_proven = MAX_QS1_BLOCKS_PER_CONN - 1;
 
         let tiny_inner = [CONTENT_APPLICATION_DATA];
         let sid = [0x44u8; 32];
@@ -6742,8 +6657,8 @@ mod tests {
 
         assert_eq!(qs1_v.total_blocks_proven(), MAX_QS1_BLOCKS_PER_CONN - 1);
         assert_eq!(qs1_p.total_blocks_proven(), MAX_QS1_BLOCKS_PER_CONN - 1);
-        assert_eq!(qs1_v.min_next_seq, 0);
-        assert_eq!(qs1_p.min_next_seq, 0);
+        assert_eq!(qs1_v.budget.min_next_seq, 0);
+        assert_eq!(qs1_p.budget.min_next_seq, 0);
         assert!(!qs1_v.is_poisoned() && !qs1_p.is_poisoned());
 
         // Same enforcement on Record 0 path when headroom < fixed + per-block cost.
@@ -6751,8 +6666,8 @@ mod tests {
         let rec0_units =
             qs1_record_vm_block_units(layout.inner_len(), layout.num_blocks(), &[])?;
         assert!(rec0_units > layout.num_blocks());
-        qs1_v.total_blocks_proven = MAX_QS1_BLOCKS_PER_CONN - layout.num_blocks();
-        qs1_p.total_blocks_proven = MAX_QS1_BLOCKS_PER_CONN - layout.num_blocks();
+        qs1_v.budget.total_blocks_proven = MAX_QS1_BLOCKS_PER_CONN - layout.num_blocks();
+        qs1_p.budget.total_blocks_proven = MAX_QS1_BLOCKS_PER_CONN - layout.num_blocks();
         assert!(qs1_v.prove_record0(&mut ctx_v, 0, &layout, sid).await.is_err());
         assert!(
             qs1_p

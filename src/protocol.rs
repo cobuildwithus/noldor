@@ -46,9 +46,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::{
     http::{
         HttpResponseStreamTracker, SplitRequest, TypedSecretSlice, decode_body_delta,
-        encode_body_delta, parse_and_split_http_request,
+        encode_body_delta, hex_nibble, parse_and_split_http_request,
         parse_request_model_and_summary, read_http_request, redact_headers_for_receipt,
-        scan_for_typed_secret_leaks, verifier_validate_record0_layout, zstd_decode_bounded,
+        scan_for_typed_secret_leaks, trim_http_ows, verifier_validate_record0_layout, zstd_decode_bounded,
     },
     jwt_nullifier::{
         AsyncNullifierStore, JwtClaimKey, JwtNullifierSpec, NullifierStore, StoreBinding,
@@ -1364,15 +1364,6 @@ pub fn verify_receipt_policy(
     verify_receipt_policy_with_turn(rcpt, verified, policy, false)
 }
 
-fn hex_nibble_ascii(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Strictly validates an HTTP/WS request target (origin-form `/...`, no `#` fragment, no
 /// `?fields` / `?$fields` partial-response field-mask query parameters including percent-encoded
 /// or `;`-separated forms, valid percent escapes in query names and path, no control/non-ASCII or
@@ -1398,8 +1389,8 @@ fn validate_canonical_http_target_path(target: &str) -> Option<String> {
                         if i + 2 >= bytes.len() {
                             return None;
                         }
-                        let hi = hex_nibble_ascii(bytes[i + 1])?;
-                        let lo = hex_nibble_ascii(bytes[i + 2])?;
+                        let hi = hex_nibble(bytes[i + 1])?;
+                        let lo = hex_nibble(bytes[i + 2])?;
                         decoded_name.push((hi << 4) | lo);
                         i += 3;
                     }
@@ -1435,8 +1426,8 @@ fn validate_canonical_http_target_path(target: &str) -> Option<String> {
             if i + 2 >= bytes.len() {
                 return None;
             }
-            let hi = hex_nibble_ascii(bytes[i + 1])?;
-            let lo = hex_nibble_ascii(bytes[i + 2])?;
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
             let dec = (hi << 4) | lo;
             if !(0x21..=0x7e).contains(&dec)
                 || matches!(dec, b'/' | b'\\' | b';' | b'?' | b'#' | b'.' | b'%')
@@ -1658,7 +1649,8 @@ pub fn verify_receipt_policy_with_turn_opts(
 ) -> Result<()> {
     verify_policy_with_predecessor(
         rcpt,
-        verified,
+        &verified.request_body,
+        &verified.response_body,
         policy,
         is_first_turn,
         allow_attested_warmup_prev_id,
@@ -1668,7 +1660,8 @@ pub fn verify_receipt_policy_with_turn_opts(
 
 fn verify_policy_with_predecessor(
     rcpt: &SignedReceipt,
-    verified: &VerifiedReceiptData,
+    request_body: &[u8],
+    response_body: &[u8],
     policy: &ModelPolicy,
     is_first_turn: bool,
     allow_attested_warmup_prev_id: bool,
@@ -1705,13 +1698,13 @@ fn verify_policy_with_predecessor(
             rcpt.payload.host
         );
     };
-    if verified.request_body.len() != rcpt.payload.request_body_bytes
-        || hex::encode(sha384_bytes(&verified.request_body)) != rcpt.payload.request_body_sha384
+    if request_body.len() != rcpt.payload.request_body_bytes
+        || hex::encode(sha384_bytes(request_body)) != rcpt.payload.request_body_sha384
     {
         bail!("POLICY_REJECTED: verified request_body does not match receipt SHA-384/length");
     }
-    if verified.response_body.len() != rcpt.payload.response_body_bytes
-        || hex::encode(sha384_bytes(&verified.response_body)) != rcpt.payload.response_body_sha384
+    if response_body.len() != rcpt.payload.response_body_bytes
+        || hex::encode(sha384_bytes(response_body)) != rcpt.payload.response_body_sha384
     {
         bail!("POLICY_REJECTED: verified response_body does not match receipt SHA-384/length");
     }
@@ -1723,7 +1716,7 @@ fn verify_policy_with_predecessor(
         );
     }
     let decoded_req = decode_request_body_for_json(
-        &verified.request_body,
+        request_body,
         &rcpt.payload.request_body_encoding,
     )
     .map_err(|e| anyhow!("POLICY_REJECTED: failed to decode receipt request body: {e:#}"))?;
@@ -1824,7 +1817,7 @@ fn verify_policy_with_predecessor(
     let resp_info = policy.validate_response_with_status_and_framing(
         &req_info,
         Some(&rcpt.payload.response_status),
-        &verified.response_body,
+        response_body,
         rcpt.payload.response_model.as_deref(),
         response_framing,
         is_codex_ws_warmup,
@@ -2096,7 +2089,29 @@ impl StreamingReceiptChainVerifier {
     ) -> Result<()> {
         verify_policy_with_predecessor(
             receipt,
-            verified,
+            &verified.request_body,
+            &verified.response_body,
+            policy,
+            is_first_turn,
+            allow_warmup,
+            self.prev_turn.as_ref().filter(|_| self.all_ok),
+        )
+    }
+
+    /// Borrowed zero-copy variant of [`Self::verify_next_policy`] operating directly on an
+    /// already-authenticated receipt without cloning decoded request/response bodies.
+    pub fn verify_next_policy_authenticated(
+        &self,
+        receipt: &SignedReceipt,
+        auth: &AuthenticatedReceipt,
+        policy: &ModelPolicy,
+        is_first_turn: bool,
+        allow_warmup: bool,
+    ) -> Result<()> {
+        verify_policy_with_predecessor(
+            receipt,
+            auth.request_body(),
+            auth.response_body(),
             policy,
             is_first_turn,
             allow_warmup,
@@ -2435,20 +2450,16 @@ impl StreamingReceiptChainVerifier {
                     prev_t.effective_canonical_model == curr_turn.effective_canonical_model;
                 let prev_t_opt = (!prev_t.target.is_empty()).then_some(prev_t.target.as_str());
                 let curr_t_opt = (!curr_turn.target.is_empty()).then_some(curr_turn.target.as_str());
-                let prev_is_anth_messages =
-                    is_anthropic_messages_endpoint(pv, Some(&prev_t.host), prev_t_opt);
-                let allow_anthropic_harness_nudge = prev_is_anth_messages
-                    && is_anthropic_messages_endpoint(cv, Some(&curr_turn.host), curr_t_opt);
-                let prev_tool_defaults_mask = if prev_is_anth_messages {
-                    extract_anthropic_verified_tool_defaults_mask(pv)
-                } else {
-                    0
-                };
-                let defaults_endpoint_ok =
-                    prev_tool_defaults_mask == 0 || allow_anthropic_harness_nudge;
-                let ctx_ok = primary_request_contexts_match(pv, cv)
-                    && effective_model_ok
-                    && defaults_endpoint_ok;
+                let pair = RequestPair::new(
+                    pv,
+                    cv,
+                    Some(&prev_t.host),
+                    prev_t_opt,
+                    Some(&curr_turn.host),
+                    curr_t_opt,
+                );
+                let defaults_endpoint_ok = pair.defaults_endpoint_ok();
+                let ctx_ok = effective_model_ok && pair.context_matches();
                 // [M-10] Reject any non-null `/request/previous_response_id` (matching TurnContinuityAnchor).
                 if cv
                     .pointer("/request/previous_response_id")
@@ -2550,81 +2561,23 @@ impl StreamingReceiptChainVerifier {
                             if self.chain_used_response_id_delta || opaque_state_bad {
                                 (None, None, None, false, false, false)
                             } else {
-                                match extract_transcript_array_pair(pv, cv) {
-                                    TranscriptPair::Matched {
-                                        field: field_name,
-                                        prev: pa,
-                                        curr: ca,
-                                    } => {
-                                        // [A2-H3 / A2-M18] Compare scoped-normalized canonicalized
-                                        // JSON (integer/float & key-order parity with live anchor!).
-                                        let prefix_ok = !pa.is_empty()
-                                            && ca.len() > pa.len()
-                                            && pa.iter().zip(ca.iter()).all(|(p_it, c_it)| {
-                                                canonicalize_json_value(&normalize_transcript_item(
-                                                    p_it, field_name,
-                                                )) == canonicalize_json_value(
-                                                    &normalize_transcript_item(c_it, field_name),
-                                                )
-                                            });
-                                        let prev_primary_cwd = if allow_anthropic_harness_nudge
-                                            && field_name == "messages"
-                                        {
-                                            extract_latest_attested_primary_cwd(&pa)
-                                        } else {
-                                            None
-                                        };
-                                        let attested_mcp_server_hashes =
-                                            if allow_anthropic_harness_nudge
-                                                && field_name == "messages"
-                                            {
-                                                extract_attested_anthropic_mcp_server_hashes(pv)
-                                            } else {
-                                                Vec::new()
-                                            };
-                                        let tool_defaults_mask = if allow_anthropic_harness_nudge {
-                                            prev_tool_defaults_mask
-                                        } else {
-                                            0
-                                        };
-                                        let asst_ok = defaults_endpoint_ok
-                                            && prev_t.status_ok
-                                            && result_transcript_is_scoped(
-                                                cv,
-                                                Some(&curr_turn.host),
-                                                curr_t_opt,
-                                            )
-                                            && verify_assistant_turn_continuity_with_framing(
-                                                &prev_t.response_body,
-                                                &prev_t.response_text_preview,
-                                                prev_t.response_framing,
-                                                field_name,
-                                                &pa,
-                                                &ca[pa.len().min(ca.len())..],
-                                                prev_anchor.as_ref().map(|a| &a.anthropic_replay),
-                                                allow_anthropic_harness_nudge,
-                                                prev_primary_cwd.as_deref(),
-                                                &prev_t.inherited_file_path_hashes,
-                                                &attested_mcp_server_hashes,
-                                                tool_defaults_mask,
-                                            );
-                                        (
-                                            Some(field_name.to_string()),
-                                            Some(pa.len()),
-                                            Some(ca.len()),
-                                            prefix_ok,
-                                            ctx_ok,
-                                            asst_ok,
-                                        )
-                                    }
-                                    TranscriptPair::Ambiguous => {
-                                        (None, None, None, false, false, false)
-                                    }
-                                    // [L-5] Fail closed when no recognized structured transcript array exists!
-                                    TranscriptPair::None => {
-                                        (None, None, None, false, ctx_ok, false)
-                                    }
-                                }
+                                let comparison = pair.compare_transcript(
+                                    ctx_ok,
+                                    &prev_t.response_body,
+                                    &prev_t.response_text_preview,
+                                    prev_t.response_framing,
+                                    prev_t.status_ok,
+                                    prev_anchor.as_ref().map(|a| &a.anthropic_replay),
+                                    &prev_t.inherited_file_path_hashes,
+                                );
+                                (
+                                    comparison.field.map(str::to_owned),
+                                    comparison.prev_len,
+                                    comparison.curr_len,
+                                    comparison.prefix,
+                                    comparison.context,
+                                    comparison.assistant,
+                                )
                             }
                         }
                         Some(_) => (
@@ -2736,18 +2689,8 @@ pub fn verify_receipt_chain(
     verifier.finish()
 }
 
-enum SingleTranscript {
-    Found(&'static str, Vec<Value>),
-    None,
-    Ambiguous,
-}
-
-enum TranscriptPair {
-    Matched {
-        field: &'static str,
-        prev: Vec<Value>,
-        curr: Vec<Value>,
-    },
+enum SingleTranscript<'a> {
+    Found(&'static str, Cow<'a, [Value]>),
     None,
     Ambiguous,
 }
@@ -2755,40 +2698,40 @@ enum TranscriptPair {
 /// Rejects JSON objects containing MORE THAN ONE competing transcript key among
 /// `["messages", "input", "contents", "/request/contents"]`, and treats an OpenAI
 /// Responses string `"input": "..."` as a 1-item user message array.
-fn extract_single_transcript(v: &Value) -> SingleTranscript {
+fn extract_single_transcript(v: &Value) -> SingleTranscript<'_> {
     let Some(obj) = v.as_object() else {
         return SingleTranscript::None;
     };
-    let mut found: Option<(&'static str, Vec<Value>)> = None;
+    let mut found: Option<(&'static str, Cow<'_, [Value]>)> = None;
     let mut key_count = 0usize;
 
     if let Some(m) = obj.get("messages").filter(|x| !x.is_null()) {
         key_count += 1;
         if let Some(arr) = m.as_array() {
-            found = Some(("messages", arr.clone()));
+            found = Some(("messages", Cow::Borrowed(arr.as_slice())));
         }
     }
     if let Some(inp) = obj.get("input").filter(|x| !x.is_null()) {
         key_count += 1;
         if let Some(arr) = inp.as_array() {
-            found = Some(("input", arr.clone()));
+            found = Some(("input", Cow::Borrowed(arr.as_slice())));
         } else if let Some(s) = inp.as_str() {
             found = Some((
                 "input",
-                vec![serde_json::json!({ "role": "user", "content": s })],
+                Cow::Owned(vec![serde_json::json!({ "role": "user", "content": s })]),
             ));
         }
     }
     if let Some(rc) = v.pointer("/request/contents").filter(|x| !x.is_null()) {
         key_count += 1;
         if let Some(arr) = rc.as_array() {
-            found = Some(("request.contents", arr.clone()));
+            found = Some(("request.contents", Cow::Borrowed(arr.as_slice())));
         }
     }
     if let Some(c) = obj.get("contents").filter(|x| !x.is_null()) {
         key_count += 1;
         if let Some(arr) = c.as_array() {
-            found = Some(("contents", arr.clone()));
+            found = Some(("contents", Cow::Borrowed(arr.as_slice())));
         }
     }
 
@@ -2806,22 +2749,125 @@ fn extract_single_transcript(v: &Value) -> SingleTranscript {
     }
 }
 
-fn extract_transcript_array_pair(pv: &Value, cv: &Value) -> TranscriptPair {
-    match (extract_single_transcript(pv), extract_single_transcript(cv)) {
-        (SingleTranscript::Ambiguous, _) | (_, SingleTranscript::Ambiguous) => {
-            TranscriptPair::Ambiguous
+/// The offline chain reports prefix and assistant matches independently, even
+/// when one fails. Live admission requires both.
+#[derive(Default)]
+struct TranscriptComparison {
+    field: Option<&'static str>,
+    prev_len: Option<usize>,
+    curr_len: Option<usize>,
+    prefix: bool,
+    context: bool,
+    assistant: bool,
+}
+
+struct RequestPair<'a> {
+    prev: &'a Value,
+    curr: &'a Value,
+    curr_host: Option<&'a str>,
+    curr_target: Option<&'a str>,
+    allow_nudge: bool,
+    defaults_mask: u8,
+}
+
+impl<'a> RequestPair<'a> {
+    fn new(
+        prev: &'a Value,
+        curr: &'a Value,
+        prev_host: Option<&str>,
+        prev_target: Option<&str>,
+        curr_host: Option<&'a str>,
+        curr_target: Option<&'a str>,
+    ) -> Self {
+        let anthropic = is_anthropic_messages_endpoint(prev, prev_host, prev_target);
+        Self {
+            prev,
+            curr,
+            curr_host,
+            curr_target,
+            allow_nudge: anthropic && is_anthropic_messages_endpoint(curr, curr_host, curr_target),
+            defaults_mask: if anthropic {
+                extract_anthropic_verified_tool_defaults_mask(prev)
+            } else {
+                0
+            },
         }
-        (SingleTranscript::Found(pf, pa), SingleTranscript::Found(cf, ca)) if pf == cf => {
-            TranscriptPair::Matched {
-                field: pf,
-                prev: pa,
-                curr: ca,
+    }
+
+    fn defaults_endpoint_ok(&self) -> bool {
+        self.defaults_mask == 0 || self.allow_nudge
+    }
+
+    fn context_matches(&self) -> bool {
+        self.defaults_endpoint_ok() && primary_request_contexts_match(self.prev, self.curr)
+    }
+
+    fn compare_transcript(
+        &self,
+        context: bool,
+        response: &[u8],
+        preview: &str,
+        framing: ResponseBodyFraming,
+        status_ok: bool,
+        replay: Option<&AnthropicReplay>,
+        prior_files: &[[u8; 48]],
+    ) -> TranscriptComparison {
+        let (field, prev, curr) = match (
+            extract_single_transcript(self.prev),
+            extract_single_transcript(self.curr),
+        ) {
+            (SingleTranscript::Found(pf, pa), SingleTranscript::Found(cf, ca)) if pf == cf => {
+                (pf, pa, ca)
             }
+            (SingleTranscript::None, SingleTranscript::None) => {
+                return TranscriptComparison {
+                    context,
+                    ..Default::default()
+                };
+            }
+            _ => return TranscriptComparison::default(),
+        };
+        let prefix = !prev.is_empty()
+            && curr.len() > prev.len()
+            && prev.iter().zip(curr.iter()).all(|(p, c)| {
+                canonicalize_json_value(&normalize_transcript_item(p, field))
+                    == canonicalize_json_value(&normalize_transcript_item(c, field))
+            });
+        let cwd = if self.allow_nudge && field == "messages" {
+            extract_latest_attested_primary_cwd(&prev)
+        } else {
+            None
+        };
+        let attested_mcp_server_hashes = if self.allow_nudge && field == "messages" {
+            extract_attested_anthropic_mcp_server_hashes(self.prev)
+        } else {
+            Vec::new()
+        };
+        let assistant = self.defaults_endpoint_ok()
+            && status_ok
+            && result_transcript_is_scoped(self.curr, self.curr_host, self.curr_target)
+            && verify_assistant_turn_continuity_with_framing(
+                response,
+                preview,
+                framing,
+                field,
+                &prev,
+                &curr[prev.len().min(curr.len())..],
+                replay,
+                self.allow_nudge,
+                cwd.as_deref(),
+                prior_files,
+                &attested_mcp_server_hashes,
+                self.defaults_mask,
+            );
+        TranscriptComparison {
+            field: Some(field),
+            prev_len: Some(prev.len()),
+            curr_len: Some(curr.len()),
+            prefix,
+            context,
+            assistant,
         }
-        (SingleTranscript::Found(_, _), SingleTranscript::Found(_, _))
-        | (SingleTranscript::Found(_, _), SingleTranscript::None)
-        | (SingleTranscript::None, SingleTranscript::Found(_, _)) => TranscriptPair::Ambiguous,
-        (SingleTranscript::None, SingleTranscript::None) => TranscriptPair::None,
     }
 }
 
@@ -3459,7 +3505,8 @@ fn primary_request_extends_previous_with_endpoint_framing_and_files(
     {
         return false;
     }
-    if !primary_request_contexts_match(&pv, &cv) {
+    let pair = RequestPair::new(&pv, &cv, host, prev_target, host, curr_target);
+    if !pair.context_matches() {
         return false;
     }
     if host.is_some() || prev_target.is_some() || curr_target.is_some() {
@@ -3469,65 +3516,16 @@ fn primary_request_extends_previous_with_endpoint_framing_and_files(
             return false;
         }
     }
-    let TranscriptPair::Matched {
-        field: field_name,
-        prev: pa,
-        curr: ca,
-    } = extract_transcript_array_pair(&pv, &cv)
-    else {
-        return false;
-    };
-    if pa.is_empty() || ca.len() <= pa.len() {
-        return false;
-    }
-    // [A2-H3 / A2-M18] Compare scoped-normalized canonicalized JSON (integer/float parity!).
-    if !pa.iter().zip(ca.iter()).all(|(p_it, c_it)| {
-        canonicalize_json_value(&normalize_transcript_item(p_it, field_name))
-            == canonicalize_json_value(&normalize_transcript_item(c_it, field_name))
-    }) {
-        return false;
-    }
-    let prev_is_anth_messages =
-        prev_target.is_some_and(|pt| is_anthropic_messages_endpoint(&pv, host, Some(pt)));
-    let allow_anthropic_harness_nudge =
-        prev_is_anth_messages && is_anthropic_messages_endpoint(&cv, host, curr_target);
-    let prev_tool_defaults_mask = if prev_is_anth_messages {
-        extract_anthropic_verified_tool_defaults_mask(&pv)
-    } else {
-        0
-    };
-    if prev_tool_defaults_mask != 0 && !allow_anthropic_harness_nudge {
-        return false;
-    }
-    let prev_primary_cwd = if allow_anthropic_harness_nudge && field_name == "messages" {
-        extract_latest_attested_primary_cwd(&pa)
-    } else {
-        None
-    };
-    let attested_mcp_server_hashes = if allow_anthropic_harness_nudge && field_name == "messages" {
-        extract_attested_anthropic_mcp_server_hashes(&pv)
-    } else {
-        Vec::new()
-    };
-    let tool_defaults_mask = if allow_anthropic_harness_nudge {
-        prev_tool_defaults_mask
-    } else {
-        0
-    };
-    verify_assistant_turn_continuity_with_framing(
+    let comparison = pair.compare_transcript(
+        true,
         prev_response_body.unwrap_or_default(),
         prev_response_preview,
         prev_response_framing,
-        field_name,
-        &pa,
-        &ca[pa.len()..],
+        true,
         replay,
-        allow_anthropic_harness_nudge,
-        prev_primary_cwd.as_deref(),
         prior_attested_file_path_hashes,
-        &attested_mcp_server_hashes,
-        tool_defaults_mask,
-    )
+    );
+    comparison.prefix && comparison.assistant
 }
 
 #[cfg(test)]
@@ -3691,37 +3689,47 @@ fn extract_response_id_from_response_with_framing(
     response_body: &[u8],
     framing: ResponseBodyFraming,
 ) -> Option<String> {
-    fn observe_verbatim_id(
-        found: &mut Option<String>,
-        invalidated: &mut bool,
-        id: &str,
-    ) {
-        if *invalidated || id.is_empty() {
+    if let Some(val) = try_parse_whole_response_json(response_body, framing) {
+        return ResponseIds::whole(&val);
+    }
+    let mut ids = ResponseIds::default();
+    for_each_sse_or_ndjson_json_event_with_framing(response_body, framing, |meta, ev| {
+        ids.observe(meta, ev);
+    });
+    ids.found
+}
+
+#[derive(Default)]
+struct ResponseIds {
+    found: Option<String>,
+    invalidated: bool,
+}
+
+impl ResponseIds {
+    fn observe_id(&mut self, id: &str) {
+        if self.invalidated || id.is_empty() {
             return;
         }
         if id.len() > MAX_ANCHOR_RESPONSE_ID_BYTES {
-            *found = None;
-            *invalidated = true;
-        } else if let Some(existing) = found.as_deref() {
+            self.found = None;
+            self.invalidated = true;
+        } else if let Some(existing) = self.found.as_deref() {
             if existing != id {
-                *found = None;
-                *invalidated = true;
+                self.found = None;
+                self.invalidated = true;
             }
         } else {
-            *found = Some(id.to_string());
+            self.found = Some(id.to_string());
         }
     }
 
-    if response_body.is_empty() {
-        return None;
-    }
-    if let Some(val) = try_parse_whole_response_json(response_body, framing) {
+    fn whole(val: &Value) -> Option<String> {
         if let Some(ev_type) = val.get("type").and_then(Value::as_str) {
             if crate::ws::is_authoritative_response_lifecycle_event(ev_type) {
                 // [R15-WS-H1] Use shared three-state lifecycle observer so a conflict between
                 // `/response/id` and `/response_id` (or an oversized ID) ALWAYS latches failure
                 // instead of falling back to top-level `/response_id`.
-                return match crate::ws::observe_authoritative_lifecycle_response_id(&val) {
+                return match crate::ws::observe_authoritative_lifecycle_response_id(val) {
                     crate::ws::LifecycleResponseId::Valid(id) => Some(id),
                     crate::ws::LifecycleResponseId::Absent
                     | crate::ws::LifecycleResponseId::Conflict => None,
@@ -3729,8 +3737,7 @@ fn extract_response_id_from_response_with_framing(
             }
             return None;
         }
-        let mut found: Option<String> = None;
-        let mut invalidated = false;
+        let mut ids = Self::default();
         for candidate in [
             val.pointer("/response/id").and_then(Value::as_str),
             val.get("id").and_then(Value::as_str),
@@ -3740,16 +3747,13 @@ fn extract_response_id_from_response_with_framing(
         .flatten()
         .filter(|s| !s.is_empty())
         {
-            observe_verbatim_id(&mut found, &mut invalidated, candidate);
+            ids.observe_id(candidate);
         }
-        return if invalidated { None } else { found };
-    } else if framing == ResponseBodyFraming::Json {
-        return None;
+        ids.found
     }
-    let mut found: Option<String> = None;
-    let mut invalidated = false;
-    for_each_sse_or_ndjson_json_event_with_framing(response_body, framing, |meta, ev| {
-        if invalidated {
+
+    fn observe(&mut self, meta: &PolicyEventMeta, ev: &Value) {
+        if self.invalidated {
             return;
         }
         let Some(ev_type) = meta.resolved_event_type.as_deref() else {
@@ -3763,15 +3767,14 @@ fn extract_response_id_from_response_with_framing(
         match crate::ws::observe_authoritative_lifecycle_response_id(ev) {
             crate::ws::LifecycleResponseId::Absent => {}
             crate::ws::LifecycleResponseId::Conflict => {
-                found = None;
-                invalidated = true;
+                self.found = None;
+                self.invalidated = true;
             }
             crate::ws::LifecycleResponseId::Valid(id) => {
-                observe_verbatim_id(&mut found, &mut invalidated, &id);
+                self.observe_id(&id);
             }
         }
-    });
-    if invalidated { None } else { found }
+    }
 }
 
 #[cfg(test)]
@@ -4216,6 +4219,7 @@ fn collect_anthropic_thinking_blocks_from_json(
 /// (`data`) blocks from either a non-streaming Anthropic JSON response or a streaming Anthropic
 /// SSE event stream (`content_block_start` + `thinking_delta` / `signature_delta`) respecting
 /// the authenticated [`ResponseBodyFraming`] (`[R9-Pr-H2]`).
+#[cfg(test)]
 fn extract_anthropic_thinking_blocks_from_response_with_framing(
     response_body: &[u8],
     framing: ResponseBodyFraming,
@@ -4231,11 +4235,22 @@ fn extract_anthropic_thinking_blocks_from_response_with_framing(
         return Vec::new();
     }
 
-    let mut blocks: Vec<CanonicalAnthropicThinkingBlock> = Vec::new();
-    let mut index_map: HashMap<u64, usize> = HashMap::new();
-    let mut next_synthetic_idx: u64 = 1_000_000;
-
+    let mut stream = ThinkingStream::default();
     for_each_sse_or_ndjson_json_event_with_framing(response_body, framing, |meta, ev| {
+        stream.observe(meta, ev);
+    });
+    stream.finish()
+}
+
+#[derive(Default)]
+struct ThinkingStream {
+    blocks: Vec<CanonicalAnthropicThinkingBlock>,
+    index_map: HashMap<u64, usize>,
+    next_synthetic_idx: u64,
+}
+
+impl ThinkingStream {
+    fn observe(&mut self, meta: &PolicyEventMeta, ev: &Value) {
         if !meta.is_recognized_output_event {
             return;
         }
@@ -4244,14 +4259,14 @@ fn extract_anthropic_thinking_blocks_from_response_with_framing(
             && let Some(cb) = ev.get("content_block").and_then(Value::as_object)
         {
             let idx = ev.get("index").and_then(Value::as_u64).unwrap_or_else(|| {
-                let s = next_synthetic_idx;
-                next_synthetic_idx += 1;
+                let s = 1_000_000 + self.next_synthetic_idx;
+                self.next_synthetic_idx += 1;
                 s
             });
             match cb.get("type").and_then(Value::as_str) {
                 Some("thinking") => {
-                    let pos = blocks.len();
-                    blocks.push(CanonicalAnthropicThinkingBlock::Thinking {
+                    let pos = self.blocks.len();
+                    self.blocks.push(CanonicalAnthropicThinkingBlock::Thinking {
                         thinking: cb
                             .get("thinking")
                             .and_then(Value::as_str)
@@ -4263,15 +4278,16 @@ fn extract_anthropic_thinking_blocks_from_response_with_framing(
                             .unwrap_or("")
                             .to_string(),
                     });
-                    index_map.insert(idx, pos);
+                    self.index_map.insert(idx, pos);
                 }
                 Some("redacted_thinking") => {
                     if let Some(data) = cb.get("data").and_then(Value::as_str) {
-                        let pos = blocks.len();
-                        blocks.push(CanonicalAnthropicThinkingBlock::RedactedThinking {
-                            data: data.to_string(),
-                        });
-                        index_map.insert(idx, pos);
+                        let pos = self.blocks.len();
+                        self.blocks
+                            .push(CanonicalAnthropicThinkingBlock::RedactedThinking {
+                                data: data.to_string(),
+                            });
+                        self.index_map.insert(idx, pos);
                     }
                 }
                 _ => {}
@@ -4284,9 +4300,9 @@ fn extract_anthropic_thinking_blocks_from_response_with_framing(
             let target_pos = if let Some(idx_val) = ev.get("index").filter(|v| !v.is_null()) {
                 idx_val
                     .as_u64()
-                    .and_then(|idx| index_map.get(&idx).copied())
+                    .and_then(|idx| self.index_map.get(&idx).copied())
             } else {
-                blocks.len().checked_sub(1)
+                self.blocks.len().checked_sub(1)
             };
             let Some(pos) = target_pos else {
                 return;
@@ -4295,16 +4311,15 @@ fn extract_anthropic_thinking_blocks_from_response_with_framing(
                 Some("thinking_delta") => {
                     if let Some(t) = delta.get("thinking").and_then(Value::as_str)
                         && let Some(CanonicalAnthropicThinkingBlock::Thinking { thinking, .. }) =
-                            blocks.get_mut(pos)
+                            self.blocks.get_mut(pos)
                     {
                         thinking.push_str(t);
                     }
                 }
                 Some("signature_delta") => {
                     if let Some(sig) = delta.get("signature").and_then(Value::as_str)
-                        && let Some(CanonicalAnthropicThinkingBlock::Thinking {
-                            signature, ..
-                        }) = blocks.get_mut(pos)
+                        && let Some(CanonicalAnthropicThinkingBlock::Thinking { signature, .. }) =
+                            self.blocks.get_mut(pos)
                     {
                         signature.push_str(sig);
                     }
@@ -4312,8 +4327,11 @@ fn extract_anthropic_thinking_blocks_from_response_with_framing(
                 _ => {}
             }
         }
-    });
-    blocks
+    }
+
+    fn finish(self) -> Vec<CanonicalAnthropicThinkingBlock> {
+        self.blocks
+    }
 }
 
 #[cfg(test)]
@@ -4450,6 +4468,7 @@ fn extract_openai_reasoning_digests_from_json_value(val: &Value) -> Option<Vec<[
 ///
 /// Returns `None` (fail-closed unanchorable) if the response contains more than
 /// [`MAX_ANCHOR_REASONING_ITEMS`] (256) reasoning items.
+#[cfg(test)]
 fn extract_openai_reasoning_digests_from_response_with_framing(
     response_body: &[u8],
     framing: ResponseBodyFraming,
@@ -4463,26 +4482,37 @@ fn extract_openai_reasoning_digests_from_response_with_framing(
         return Some(Vec::new());
     }
 
-    let mut completed_digests: Option<Vec<[u8; 48]>> = None;
-    let mut done_item_digests: Vec<[u8; 48]> = Vec::new();
-    let mut overflow = false;
-
+    let mut stream = ReasoningStream::default();
     for_each_sse_or_ndjson_json_event_with_framing(response_body, framing, |meta, ev| {
-        if overflow || !meta.is_recognized_output_event {
+        stream.observe(meta, ev, framing);
+    });
+    stream.finish()
+}
+
+#[derive(Default)]
+struct ReasoningStream {
+    completed_digests: Option<Vec<[u8; 48]>>,
+    done_item_digests: Vec<[u8; 48]>,
+    overflow: bool,
+}
+
+impl ReasoningStream {
+    fn observe(&mut self, meta: &PolicyEventMeta, ev: &Value, framing: ResponseBodyFraming) {
+        if self.overflow || !meta.is_recognized_output_event {
             return;
         }
         if let Value::Array(_) = ev {
             match extract_openai_reasoning_digests_from_json_value(ev) {
                 Some(sub) => {
-                    if done_item_digests.len().saturating_add(sub.len())
+                    if self.done_item_digests.len().saturating_add(sub.len())
                         > MAX_ANCHOR_REASONING_ITEMS
                     {
-                        overflow = true;
+                        self.overflow = true;
                     } else {
-                        done_item_digests.extend(sub);
+                        self.done_item_digests.extend(sub);
                     }
                 }
-                None => overflow = true,
+                None => self.overflow = true,
             }
             return;
         }
@@ -4496,8 +4526,8 @@ fn extract_openai_reasoning_digests_from_response_with_framing(
         ) && let Some(output) = extract_openai_responses_output_array(meta, ev)
         {
             match extract_openai_reasoning_digests_from_output_array(output) {
-                Some(v) => completed_digests = Some(v),
-                None => overflow = true,
+                Some(v) => self.completed_digests = Some(v),
+                None => self.overflow = true,
             }
             return;
         }
@@ -4505,10 +4535,11 @@ fn extract_openai_reasoning_digests_from_response_with_framing(
             && let Some(item) = ev.get("item")
             && is_openai_reasoning_item(item)
         {
-            if done_item_digests.len() >= MAX_ANCHOR_REASONING_ITEMS {
-                overflow = true;
+            if self.done_item_digests.len() >= MAX_ANCHOR_REASONING_ITEMS {
+                self.overflow = true;
             } else {
-                done_item_digests.push(hash_openai_reasoning_item_sha384(item));
+                self.done_item_digests
+                    .push(hash_openai_reasoning_item_sha384(item));
             }
             return;
         }
@@ -4519,23 +4550,25 @@ fn extract_openai_reasoning_digests_from_response_with_framing(
         {
             match extract_openai_reasoning_digests_from_output_array(output) {
                 Some(sub) => {
-                    if done_item_digests.len().saturating_add(sub.len())
+                    if self.done_item_digests.len().saturating_add(sub.len())
                         > MAX_ANCHOR_REASONING_ITEMS
                     {
-                        overflow = true;
+                        self.overflow = true;
                     } else {
-                        done_item_digests.extend(sub);
+                        self.done_item_digests.extend(sub);
                     }
                 }
-                None => overflow = true,
+                None => self.overflow = true,
             }
         }
-    });
-
-    if overflow {
-        return None;
     }
-    Some(completed_digests.unwrap_or(done_item_digests))
+
+    fn finish(self) -> Option<Vec<[u8; 48]>> {
+        if self.overflow {
+            return None;
+        }
+        Some(self.completed_digests.unwrap_or(self.done_item_digests))
+    }
 }
 
 #[cfg(test)]
@@ -4561,7 +4594,19 @@ fn verify_assistant_turn_continuity_with_framing(
     attested_mcp_server_hashes: &[[u8; 48]],
     tool_defaults_mask: u8,
 ) -> bool {
-    let expected_tools = extract_tool_calls_from_response_with_framing(prev_response_body, framing);
+    let Some(ContinuityResponse {
+        text,
+        thought: expected_thought,
+        thinking: expected_anthropic_thinking,
+        reasoning: expected_reasoning_digests,
+        tools: expected_tools,
+        ordered: expected_segments,
+        ..
+    }) = ContinuityResponse::extract(prev_response_body, prev_response_preview, framing, None)
+    else {
+        return false;
+    };
+    let expected_ref = text.trim();
     let expected_bash_cwd_updates =
         if allow_anthropic_harness_nudge && transcript_field == "messages" {
             let initial_primary_cwd = extract_initial_attested_primary_cwd(prev_transcript_items);
@@ -4612,25 +4657,6 @@ fn verify_assistant_turn_continuity_with_framing(
         return false;
     };
 
-    // [R8-Pr-M6 / R9-Pr-H2] Preserve an empty canonical assistant answer whenever
-    // `prev_response_body` is non-empty and extract with authenticated `ResponseBodyFraming`;
-    // ONLY fall back to `prev_response_preview` when `prev_response_body` is empty.
-    let expected = extract_assistant_text_from_response_with_framing(prev_response_body, framing);
-    let expected_ref = if prev_response_body.is_empty() {
-        prev_response_preview.trim()
-    } else {
-        expected.trim()
-    };
-    let expected_thought =
-        extract_gemini_thought_metadata_from_response_with_framing(prev_response_body, framing);
-    let expected_anthropic_thinking =
-        extract_anthropic_thinking_blocks_from_response_with_framing(prev_response_body, framing);
-    let Some(expected_reasoning_digests) =
-        extract_openai_reasoning_digests_from_response_with_framing(prev_response_body, framing)
-    else {
-        return false;
-    };
-
     // [A2-M16] Verify Gemini `thoughtSignature` exact sequence equality and ensure any echoed
     // `thought: true` text was actually emitted by the previous response (dropping thought summary
     // text is permitted, forging/modifying thought text or thoughtSignature is rejected!).
@@ -4660,14 +4686,6 @@ fn verify_assistant_turn_continuity_with_framing(
     {
         return false;
     }
-
-    let Some(expected_segments) = extract_ordered_assistant_segments_from_response_with_framing(
-        prev_response_body,
-        prev_response_preview,
-        framing,
-    ) else {
-        return false;
-    };
 
     if expected_ref.is_empty() {
         if !actual.text.trim().is_empty() {
@@ -5425,35 +5443,189 @@ fn extract_tool_calls_from_json_response(val: &Value) -> Vec<CanonicalToolCall> 
     extract_tool_calls_from_recognized_json_object(&meta, val)
 }
 
+#[derive(Default)]
+struct PendingChatTool {
+    kind: Option<String>,
+    name: Option<String>,
+    call_id: Option<String>,
+    server_label: Option<String>,
+    args_buf: String,
+    raw_args_val: Option<Value>,
+    alias_conflict: bool,
+}
+
+impl PendingChatTool {
+    fn append_args(&mut self, args: Option<&Value>) {
+        if let Some(v) = args {
+            if let Some(s) = v.as_str() {
+                self.args_buf.push_str(s);
+            } else {
+                self.raw_args_val = Some(v.clone());
+            }
+        }
+    }
+
+    fn finish(self, legacy: bool) -> Option<CanonicalToolCall> {
+        let args_canonical = canonicalize_tool_args_str(&self.args_buf).or_else(|| {
+            self.raw_args_val
+                .as_ref()
+                .and_then(canonicalize_tool_args_value)
+        });
+        if self.name.is_none()
+            && self.call_id.is_none()
+            && args_canonical.is_none()
+            && !self.alias_conflict
+        {
+            return None;
+        }
+        let (kind, fallback) = if legacy {
+            ("legacy_function_call".to_string(), "function_call")
+        } else {
+            (
+                self.kind.unwrap_or_else(|| "function".to_string()),
+                "tool_call",
+            )
+        };
+        Some(CanonicalToolCall {
+            kind,
+            name: self.name.unwrap_or_else(|| fallback.to_string()),
+            call_id: self.call_id,
+            server_label: self.server_label,
+            args_canonical,
+            alias_conflict: self.alias_conflict,
+        })
+    }
+}
+
+fn primary_chat_choice(event: &Value) -> Option<&Value> {
+    let choices = event.get("choices")?.as_array()?;
+    choices
+        .iter()
+        .enumerate()
+        .find(|(pos, choice)| {
+            choice
+                .get("index")
+                .and_then(Value::as_u64)
+                .unwrap_or(*pos as u64)
+                == 0
+        })
+        .map(|(_, choice)| choice)
+        .filter(|choice| !chat_choice_has_non_assistant_role(choice))
+}
+
+/// Only the primary choice contributes. Keep indexed calls in index order,
+/// followed by the legacy function call, including indexless continuations.
+#[derive(Default)]
+struct ChatToolAccumulator {
+    tools: BTreeMap<u64, PendingChatTool>,
+    legacy: Option<PendingChatTool>,
+    last_index: u64,
+    synthetic_count: u64,
+}
+
+impl ChatToolAccumulator {
+    fn observe(&mut self, meta: &PolicyEventMeta, ev: &Value) {
+        if meta.is_recognized_output_event
+            && meta.envelope_family == Some(RequestResponseFamily::OpenAiChatCompletions)
+            && let Some(choice) = primary_chat_choice(ev)
+            && choice.get("delta").is_some_and(Value::is_object)
+        {
+            self.observe_delta(choice);
+        }
+    }
+
+    fn observe_delta(&mut self, c: &Value) {
+        if let Some(tcs) = c.pointer("/delta/tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                let tc_idx = tc.get("index").and_then(Value::as_u64).unwrap_or_else(|| {
+                    if tc
+                        .pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        let index = 1_000_000 + self.synthetic_count;
+                        self.synthetic_count += 1;
+                        index
+                    } else {
+                        self.last_index
+                    }
+                });
+                self.last_index = tc_idx;
+                let entry = self.tools.entry(tc_idx).or_default();
+                if let Some(ty) = tc
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                {
+                    entry.kind = Some(ty);
+                }
+                let eff_kind = entry.kind.as_deref().unwrap_or("function");
+                if tool_call_has_conflicting_aliases(tc, eff_kind) {
+                    entry.alias_conflict = true;
+                }
+                if let Some(sl) = extract_tool_server_label_from_obj(tc) {
+                    entry.server_label = Some(sl);
+                }
+                match extract_tool_call_id_for_kind(tc, eff_kind) {
+                    ToolCallIdState::Absent => {}
+                    ToolCallIdState::Valid(id) => {
+                        if entry.call_id.as_deref().is_some_and(|prev| prev != id) {
+                            entry.alias_conflict = true;
+                        } else {
+                            entry.call_id = Some(id);
+                        }
+                    }
+                    ToolCallIdState::Malformed => {
+                        entry.alias_conflict = true;
+                    }
+                }
+                // [R12-Pr-H2] Use wire-format-authoritative `/function/name` and
+                // `/function/arguments` for Chat Completions `"function"` deltas.
+                let name_val = if eff_kind == "function" {
+                    tc.pointer("/function/name").and_then(Value::as_str)
+                } else {
+                    tc.get("name").and_then(Value::as_str)
+                };
+                if let Some(name) = name_val.filter(|s| !s.trim().is_empty()) {
+                    entry.name = Some(name.to_string());
+                }
+                let args_opt = if eff_kind == "function" {
+                    tc.pointer("/function/arguments").filter(|v| !v.is_null())
+                } else {
+                    tc.get("arguments").filter(|v| !v.is_null())
+                };
+                entry.append_args(args_opt);
+            }
+        }
+        if let Some(fc) = c.pointer("/delta/function_call").filter(|v| v.is_object()) {
+            let entry = self.legacy.get_or_insert_with(PendingChatTool::default);
+            if tool_call_has_conflicting_aliases(fc, "legacy_function_call") {
+                entry.alias_conflict = true;
+            }
+            if let Some(name) = fc
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                entry.name = Some(name.to_string());
+            }
+            entry.append_args(fc.get("arguments").filter(|v| !v.is_null()));
+        }
+    }
+
+    fn finish(self) -> impl Iterator<Item = CanonicalToolCall> {
+        self.tools
+            .into_values()
+            .filter_map(|entry| entry.finish(false))
+            .chain(self.legacy.and_then(|entry| entry.finish(true)))
+    }
+}
+
 fn extract_tool_calls_from_response_with_framing(
     response_body: &[u8],
     framing: ResponseBodyFraming,
 ) -> Vec<CanonicalToolCall> {
-    struct PendingAnthropicTool {
-        index: u64,
-        kind: String,
-        name: String,
-        call_id: Option<String>,
-        server_label: Option<String>,
-        initial_input: Option<String>,
-        partial_json: String,
-        alias_conflict: bool,
-    }
-    struct PendingChatTool {
-        kind: Option<String>,
-        name: Option<String>,
-        call_id: Option<String>,
-        server_label: Option<String>,
-        args_buf: String,
-        raw_args_val: Option<Value>,
-        alias_conflict: bool,
-    }
-    struct PendingResponsesAddedTool {
-        call: CanonicalToolCall,
-        args_buf: String,
-        has_args_buf: bool,
-    }
-
     if response_body.is_empty() {
         return Vec::new();
     }
@@ -5466,34 +5638,58 @@ fn extract_tool_calls_from_response_with_framing(
         return Vec::new();
     }
 
-    let mut anthropic_tools: Vec<PendingAnthropicTool> = Vec::new();
-    let mut anthropic_index_map: HashMap<u64, usize> = HashMap::new();
-    let mut next_anthropic_synthetic_idx: u64 = 1_000_000;
+    let mut stream = ToolStream::default();
+    let mut chat = ChatToolAccumulator::default();
+    for_each_sse_or_ndjson_json_event_with_framing(response_body, framing, |meta, ev| {
+        chat.observe(meta, ev);
+        stream.observe(meta, ev, framing);
+    });
+    stream.finish(chat.finish())
+}
 
-    let mut chat_tools: BTreeMap<(u64, u64), PendingChatTool> = BTreeMap::new();
-    let mut chat_legacy_fn: BTreeMap<u64, PendingChatTool> = BTreeMap::new();
-    // [R7-Pr-M18] O(1) lookup of most recent tool call index per choice for indexless continuations.
-    let mut last_chat_tool_idx_by_choice: HashMap<u64, u64> = HashMap::new();
-    let mut next_chat_synthetic_idx: u64 = 1_000_000;
+struct PendingAnthropicTool {
+    index: u64,
+    kind: String,
+    name: String,
+    call_id: Option<String>,
+    server_label: Option<String>,
+    initial_input: Option<String>,
+    partial_json: String,
+    alias_conflict: bool,
+}
+struct PendingResponsesAddedTool {
+    call: CanonicalToolCall,
+    args_buf: String,
+    has_args_buf: bool,
+}
 
-    let mut direct_record_tools: Vec<CanonicalToolCall> = Vec::new();
-    let mut done_item_tools: Vec<CanonicalToolCall> = Vec::new();
-    let mut added_item_tools: Vec<PendingResponsesAddedTool> = Vec::new();
+#[derive(Default)]
+struct ToolStream {
+    anthropic_tools: Vec<PendingAnthropicTool>,
+    anthropic_index_map: HashMap<u64, usize>,
+    next_anthropic_synthetic_idx: u64,
+
+    direct_record_tools: Vec<CanonicalToolCall>,
+    done_item_tools: Vec<CanonicalToolCall>,
+    added_item_tools: Vec<PendingResponsesAddedTool>,
     // [R6-Pr-M20] O(1) indexes mapping `(output_index, item_id)` combinations to the most recently
     // added `PendingResponsesAddedTool` position, avoiding O(N^2) reverse scans on streaming args.
-    let mut added_by_output_idx: HashMap<u64, usize> = HashMap::new();
-    let mut added_by_item_id: HashMap<String, usize> = HashMap::new();
-    let mut added_by_pair: HashMap<(u64, String), usize> = HashMap::new();
-    let mut added_by_output_idx_no_id: HashMap<u64, usize> = HashMap::new();
-    let mut added_by_item_id_no_idx: HashMap<String, usize> = HashMap::new();
-    let mut completed_tools: Option<Vec<CanonicalToolCall>> = None;
+    added_by_output_idx: HashMap<u64, usize>,
+    added_by_item_id: HashMap<String, usize>,
+    added_by_pair: HashMap<(u64, String), usize>,
+    added_by_output_idx_no_id: HashMap<u64, usize>,
+    added_by_item_id_no_idx: HashMap<String, usize>,
+    completed_tools: Option<Vec<CanonicalToolCall>>,
+}
 
-    for_each_sse_or_ndjson_json_event_with_framing(response_body, framing, |meta, ev| {
+impl ToolStream {
+    fn observe(&mut self, meta: &PolicyEventMeta, ev: &Value, framing: ResponseBodyFraming) {
         if !meta.is_recognized_output_event {
             return;
         }
         if let Value::Array(_) = ev {
-            direct_record_tools.extend(extract_tool_calls_from_json_response(ev));
+            self.direct_record_tools
+                .extend(extract_tool_calls_from_json_response(ev));
             return;
         }
         let ev_type = meta.resolved_event_type.as_deref();
@@ -5506,11 +5702,11 @@ fn extract_tool_calls_from_response_with_framing(
             && is_tool_call_type(t)
         {
             let idx = ev.get("index").and_then(Value::as_u64).unwrap_or_else(|| {
-                let s = next_anthropic_synthetic_idx;
-                next_anthropic_synthetic_idx += 1;
+                let s = 1_000_000 + self.next_anthropic_synthetic_idx;
+                self.next_anthropic_synthetic_idx += 1;
                 s
             });
-            let pos = anthropic_tools.len();
+            let pos = self.anthropic_tools.len();
             let kind = canonical_tool_kind_from_obj(blk, t);
             let initial_input = extract_tool_args_for_kind(blk, &kind);
             let mut alias_conflict = tool_call_has_conflicting_aliases(blk, &kind);
@@ -5522,7 +5718,7 @@ fn extract_tool_calls_from_response_with_framing(
                     None
                 }
             };
-            anthropic_tools.push(PendingAnthropicTool {
+            self.anthropic_tools.push(PendingAnthropicTool {
                 index: idx,
                 name: extract_tool_name_for_kind(blk, &kind, t),
                 call_id,
@@ -5532,7 +5728,7 @@ fn extract_tool_calls_from_response_with_framing(
                 alias_conflict,
                 kind,
             });
-            anthropic_index_map.insert(idx, pos);
+            self.anthropic_index_map.insert(idx, pos);
             return;
         }
         // Anthropic SSE: content_block_delta with input_json_delta accumulates partial_json by index.
@@ -5545,12 +5741,12 @@ fn extract_tool_calls_from_response_with_framing(
             let target_pos = if let Some(idx_val) = ev.get("index").filter(|v| !v.is_null()) {
                 idx_val
                     .as_u64()
-                    .and_then(|idx| anthropic_index_map.get(&idx).copied())
+                    .and_then(|idx| self.anthropic_index_map.get(&idx).copied())
             } else {
-                anthropic_tools.len().checked_sub(1)
+                self.anthropic_tools.len().checked_sub(1)
             };
             if let Some(pos) = target_pos
-                && let Some(entry) = anthropic_tools.get_mut(pos)
+                && let Some(entry) = self.anthropic_tools.get_mut(pos)
             {
                 let _ = entry.index;
                 entry.partial_json.push_str(pj);
@@ -5567,7 +5763,7 @@ fn extract_tool_calls_from_response_with_framing(
             )
             && let Some(output) = extract_openai_responses_output_array(meta, ev)
         {
-            completed_tools = Some(
+            self.completed_tools = Some(
                 extract_openai_responses_tool_calls_with_item_ids_from_output(output)
                     .into_iter()
                     .map(|(_, tc)| tc)
@@ -5582,7 +5778,8 @@ fn extract_tool_calls_from_response_with_framing(
             && let Some(t) = item.get("type").and_then(Value::as_str)
             && is_tool_call_type(t)
         {
-            done_item_tools.push(extract_tool_call_from_obj(item, t));
+            self.done_item_tools
+                .push(extract_tool_call_from_obj(item, t));
             return;
         }
         if ev_type == Some("response.output_item.added")
@@ -5591,30 +5788,30 @@ fn extract_tool_calls_from_response_with_framing(
             && let Some(t) = item.get("type").and_then(Value::as_str)
             && is_tool_call_type(t)
         {
-            let pos = added_item_tools.len();
+            let pos = self.added_item_tools.len();
             let out_idx = ev.get("output_index").and_then(Value::as_u64);
             let item_id = item
                 .get("id")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            added_item_tools.push(PendingResponsesAddedTool {
+            self.added_item_tools.push(PendingResponsesAddedTool {
                 call: extract_tool_call_from_obj(item, t),
                 args_buf: String::new(),
                 has_args_buf: false,
             });
             match (out_idx, item_id) {
                 (Some(k), Some(id)) => {
-                    added_by_output_idx.insert(k, pos);
-                    added_by_item_id.insert(id.clone(), pos);
-                    added_by_pair.insert((k, id), pos);
+                    self.added_by_output_idx.insert(k, pos);
+                    self.added_by_item_id.insert(id.clone(), pos);
+                    self.added_by_pair.insert((k, id), pos);
                 }
                 (Some(k), None) => {
-                    added_by_output_idx.insert(k, pos);
-                    added_by_output_idx_no_id.insert(k, pos);
+                    self.added_by_output_idx.insert(k, pos);
+                    self.added_by_output_idx_no_id.insert(k, pos);
                 }
                 (None, Some(id)) => {
-                    added_by_item_id.insert(id.clone(), pos);
-                    added_by_item_id_no_idx.insert(id, pos);
+                    self.added_by_item_id.insert(id.clone(), pos);
+                    self.added_by_item_id_no_idx.insert(id, pos);
                 }
                 (None, None) => {}
             }
@@ -5632,20 +5829,20 @@ fn extract_tool_calls_from_response_with_framing(
             let target_pos = if has_out_idx || has_item_id {
                 match (out_idx, item_id) {
                     (Some(k), Some(id)) => {
-                        let p_both = added_by_pair.get(&(k, id.to_string())).copied();
-                        let p_idx = added_by_output_idx_no_id.get(&k).copied();
-                        let p_id = added_by_item_id_no_idx.get(id).copied();
+                        let p_both = self.added_by_pair.get(&(k, id.to_string())).copied();
+                        let p_idx = self.added_by_output_idx_no_id.get(&k).copied();
+                        let p_id = self.added_by_item_id_no_idx.get(id).copied();
                         [p_both, p_idx, p_id].into_iter().flatten().max()
                     }
-                    (Some(k), None) => added_by_output_idx.get(&k).copied(),
-                    (None, Some(id)) => added_by_item_id.get(id).copied(),
+                    (Some(k), None) => self.added_by_output_idx.get(&k).copied(),
+                    (None, Some(id)) => self.added_by_item_id.get(id).copied(),
                     (None, None) => None,
                 }
             } else {
-                added_item_tools.len().checked_sub(1)
+                self.added_item_tools.len().checked_sub(1)
             };
             if let Some(pos) = target_pos
-                && let Some(entry) = added_item_tools.get_mut(pos)
+                && let Some(entry) = self.added_item_tools.get_mut(pos)
             {
                 entry.args_buf.push_str(delta);
                 entry.has_args_buf = true;
@@ -5662,20 +5859,20 @@ fn extract_tool_calls_from_response_with_framing(
             let target_pos = if has_out_idx || has_item_id {
                 match (out_idx, item_id) {
                     (Some(k), Some(id)) => {
-                        let p_both = added_by_pair.get(&(k, id.to_string())).copied();
-                        let p_idx = added_by_output_idx_no_id.get(&k).copied();
-                        let p_id = added_by_item_id_no_idx.get(id).copied();
+                        let p_both = self.added_by_pair.get(&(k, id.to_string())).copied();
+                        let p_idx = self.added_by_output_idx_no_id.get(&k).copied();
+                        let p_id = self.added_by_item_id_no_idx.get(id).copied();
                         [p_both, p_idx, p_id].into_iter().flatten().max()
                     }
-                    (Some(k), None) => added_by_output_idx.get(&k).copied(),
-                    (None, Some(id)) => added_by_item_id.get(id).copied(),
+                    (Some(k), None) => self.added_by_output_idx.get(&k).copied(),
+                    (None, Some(id)) => self.added_by_item_id.get(id).copied(),
                     (None, None) => None,
                 }
             } else {
-                added_item_tools.len().checked_sub(1)
+                self.added_item_tools.len().checked_sub(1)
             };
             if let Some(pos) = target_pos
-                && let Some(entry) = added_item_tools.get_mut(pos)
+                && let Some(entry) = self.added_item_tools.get_mut(pos)
             {
                 entry.args_buf = args.to_string();
                 entry.has_args_buf = true;
@@ -5692,20 +5889,20 @@ fn extract_tool_calls_from_response_with_framing(
             let target_pos = if has_out_idx || has_item_id {
                 match (out_idx, item_id) {
                     (Some(k), Some(id)) => {
-                        let p_both = added_by_pair.get(&(k, id.to_string())).copied();
-                        let p_idx = added_by_output_idx_no_id.get(&k).copied();
-                        let p_id = added_by_item_id_no_idx.get(id).copied();
+                        let p_both = self.added_by_pair.get(&(k, id.to_string())).copied();
+                        let p_idx = self.added_by_output_idx_no_id.get(&k).copied();
+                        let p_id = self.added_by_item_id_no_idx.get(id).copied();
                         [p_both, p_idx, p_id].into_iter().flatten().max()
                     }
-                    (Some(k), None) => added_by_output_idx.get(&k).copied(),
-                    (None, Some(id)) => added_by_item_id.get(id).copied(),
+                    (Some(k), None) => self.added_by_output_idx.get(&k).copied(),
+                    (None, Some(id)) => self.added_by_item_id.get(id).copied(),
                     (None, None) => None,
                 }
             } else {
-                added_item_tools.len().checked_sub(1)
+                self.added_item_tools.len().checked_sub(1)
             };
             if let Some(pos) = target_pos
-                && let Some(entry) = added_item_tools.get_mut(pos)
+                && let Some(entry) = self.added_item_tools.get_mut(pos)
             {
                 entry.args_buf = input.to_string();
                 entry.has_args_buf = true;
@@ -5718,145 +5915,14 @@ fn extract_tool_calls_from_response_with_framing(
         // `delta` choices; delegate complete `message` choices (e.g. Chat Completions records
         // inside `application/json-seq` or NDJSON) to the whole-response extractor!
         if meta.envelope_family == Some(RequestResponseFamily::OpenAiChatCompletions)
-            && let Some(choices) = ev.get("choices").and_then(Value::as_array)
+            && ev.get("choices").is_some_and(Value::is_array)
         {
-            let mut has_final_message_choice = false;
-            for (pos, c) in choices.iter().enumerate() {
-                let choice_idx = c
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(pos as u64);
-                if choice_idx != 0 {
-                    continue;
-                }
-                if chat_choice_has_non_assistant_role(c) {
-                    break;
-                }
-                if c.get("delta").is_some_and(Value::is_object) {
-                    if let Some(tcs) = c.pointer("/delta/tool_calls").and_then(Value::as_array) {
-                        for tc in tcs {
-                            let tc_idx =
-                                tc.get("index").and_then(Value::as_u64).unwrap_or_else(|| {
-                                    let has_new_name = tc
-                                        .pointer("/function/name")
-                                        .and_then(Value::as_str)
-                                        .is_some_and(|s| !s.trim().is_empty());
-                                    if has_new_name {
-                                        let s = next_chat_synthetic_idx;
-                                        next_chat_synthetic_idx += 1;
-                                        s
-                                    } else {
-                                        last_chat_tool_idx_by_choice
-                                            .get(&choice_idx)
-                                            .copied()
-                                            .unwrap_or(0)
-                                    }
-                                });
-                            last_chat_tool_idx_by_choice.insert(choice_idx, tc_idx);
-                            let entry =
-                                chat_tools.entry((choice_idx, tc_idx)).or_insert_with(|| {
-                                    PendingChatTool {
-                                        kind: None,
-                                        name: None,
-                                        call_id: None,
-                                        server_label: None,
-                                        args_buf: String::new(),
-                                        raw_args_val: None,
-                                        alias_conflict: false,
-                                    }
-                                });
-                            if let Some(ty) = tc
-                                .get("type")
-                                .and_then(Value::as_str)
-                                .map(|s| s.trim().to_ascii_lowercase())
-                                .filter(|s| !s.is_empty())
-                            {
-                                entry.kind = Some(ty);
-                            }
-                            let eff_kind = entry.kind.as_deref().unwrap_or("function");
-                            if tool_call_has_conflicting_aliases(tc, eff_kind) {
-                                entry.alias_conflict = true;
-                            }
-                            if let Some(sl) = extract_tool_server_label_from_obj(tc) {
-                                entry.server_label = Some(sl);
-                            }
-                            match extract_tool_call_id_for_kind(tc, eff_kind) {
-                                ToolCallIdState::Absent => {}
-                                ToolCallIdState::Valid(id) => {
-                                    if entry.call_id.as_deref().is_some_and(|prev| prev != id) {
-                                        entry.alias_conflict = true;
-                                    } else {
-                                        entry.call_id = Some(id);
-                                    }
-                                }
-                                ToolCallIdState::Malformed => {
-                                    entry.alias_conflict = true;
-                                }
-                            }
-                            // [R12-Pr-H2] Use wire-format-authoritative `/function/name` and
-                            // `/function/arguments` for Chat Completions `"function"` deltas.
-                            let name_val = if eff_kind == "function" {
-                                tc.pointer("/function/name").and_then(Value::as_str)
-                            } else {
-                                tc.get("name").and_then(Value::as_str)
-                            };
-                            if let Some(name) = name_val.filter(|s| !s.trim().is_empty()) {
-                                entry.name = Some(name.to_string());
-                            }
-                            let args_opt = if eff_kind == "function" {
-                                tc.pointer("/function/arguments")
-                                    .filter(|v| !v.is_null())
-                            } else {
-                                tc.get("arguments").filter(|v| !v.is_null())
-                            };
-                            if let Some(args_v) = args_opt {
-                                if let Some(s) = args_v.as_str() {
-                                    entry.args_buf.push_str(s);
-                                } else {
-                                    entry.raw_args_val = Some(args_v.clone());
-                                }
-                            }
-                        }
-                    }
-                    if let Some(fc) = c
-                        .pointer("/delta/function_call")
-                        .filter(|v| v.is_object())
-                    {
-                        let entry =
-                            chat_legacy_fn.entry(choice_idx).or_insert_with(|| PendingChatTool {
-                                kind: None,
-                                name: None,
-                                call_id: None,
-                                server_label: None,
-                                args_buf: String::new(),
-                                raw_args_val: None,
-                                alias_conflict: false,
-                            });
-                        if tool_call_has_conflicting_aliases(fc, "legacy_function_call") {
-                            entry.alias_conflict = true;
-                        }
-                        if let Some(name) = fc
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty())
-                        {
-                            entry.name = Some(name.to_string());
-                        }
-                        if let Some(args_v) = fc.get("arguments").filter(|v| !v.is_null()) {
-                            if let Some(s) = args_v.as_str() {
-                                entry.args_buf.push_str(s);
-                            } else {
-                                entry.raw_args_val = Some(args_v.clone());
-                            }
-                        }
-                    }
-                } else if c.get("message").is_some_and(Value::is_object) {
-                    has_final_message_choice = true;
-                }
-                break;
-            }
-            if has_final_message_choice {
-                direct_record_tools.extend(extract_tool_calls_from_recognized_json_object(meta, ev));
+            if primary_chat_choice(ev).is_some_and(|choice| {
+                !choice.get("delta").is_some_and(Value::is_object)
+                    && choice.get("message").is_some_and(Value::is_object)
+            }) {
+                self.direct_record_tools
+                    .extend(extract_tool_calls_from_recognized_json_object(meta, ev));
             }
             return;
         }
@@ -5886,10 +5952,11 @@ fn extract_tool_calls_from_response_with_framing(
                             (Some(fc), Some(_)) => {
                                 let mut tc = extract_gemini_function_call(fc);
                                 tc.alias_conflict = true;
-                                direct_record_tools.push(tc);
+                                self.direct_record_tools.push(tc);
                             }
                             (Some(fc), None) | (None, Some(fc)) => {
-                                direct_record_tools.push(extract_gemini_function_call(fc));
+                                self.direct_record_tools
+                                    .push(extract_gemini_function_call(fc));
                             }
                             (None, None) => {}
                         }
@@ -5903,98 +5970,55 @@ fn extract_tool_calls_from_response_with_framing(
             framing,
             ResponseBodyFraming::JsonSeq | ResponseBodyFraming::Ndjson | ResponseBodyFraming::Auto
         ) {
-            direct_record_tools.extend(extract_tool_calls_from_recognized_json_object(meta, ev));
+            self.direct_record_tools
+                .extend(extract_tool_calls_from_recognized_json_object(meta, ev));
         }
-    });
-
-    if let Some(tools) = completed_tools {
-        return tools;
     }
 
-    let mut sse_tools: Vec<CanonicalToolCall> = Vec::new();
-    for entry in anthropic_tools {
-        let args_canonical = if !entry.partial_json.trim().is_empty() {
-            canonicalize_tool_args_str(&entry.partial_json)
+    fn finish(self, chat: impl Iterator<Item = CanonicalToolCall>) -> Vec<CanonicalToolCall> {
+        if let Some(tools) = self.completed_tools {
+            return tools;
+        }
+
+        let mut sse_tools: Vec<CanonicalToolCall> = Vec::new();
+        for entry in self.anthropic_tools {
+            let args_canonical = if !entry.partial_json.trim().is_empty() {
+                canonicalize_tool_args_str(&entry.partial_json)
+            } else {
+                entry.initial_input
+            };
+            sse_tools.push(CanonicalToolCall {
+                kind: entry.kind,
+                name: entry.name,
+                call_id: entry.call_id,
+                server_label: entry.server_label,
+                args_canonical,
+                alias_conflict: entry.alias_conflict,
+            });
+        }
+        sse_tools.extend(chat);
+        sse_tools.extend(self.direct_record_tools);
+
+        if !sse_tools.is_empty() {
+            sse_tools
+        } else if !self.done_item_tools.is_empty() {
+            self.done_item_tools
         } else {
-            entry.initial_input
-        };
-        sse_tools.push(CanonicalToolCall {
-            kind: entry.kind,
-            name: entry.name,
-            call_id: entry.call_id,
-            server_label: entry.server_label,
-            args_canonical,
-            alias_conflict: entry.alias_conflict,
-        });
-    }
-    for (_, entry) in chat_tools {
-        let args_canonical = canonicalize_tool_args_str(&entry.args_buf)
-            .or_else(|| entry.raw_args_val.as_ref().and_then(canonicalize_tool_args_value));
-        let kind = entry.kind.unwrap_or_else(|| "function".to_string());
-        if let Some(name) = entry.name {
-            sse_tools.push(CanonicalToolCall {
-                kind,
-                name,
-                call_id: entry.call_id,
-                server_label: entry.server_label,
-                args_canonical,
-                alias_conflict: entry.alias_conflict,
-            });
-        } else if entry.call_id.is_some() || args_canonical.is_some() || entry.alias_conflict {
-            sse_tools.push(CanonicalToolCall {
-                kind,
-                name: "tool_call".to_string(),
-                call_id: entry.call_id,
-                server_label: entry.server_label,
-                args_canonical,
-                alias_conflict: entry.alias_conflict,
-            });
-        }
-    }
-    for (_, entry) in chat_legacy_fn {
-        let args_canonical = canonicalize_tool_args_str(&entry.args_buf)
-            .or_else(|| entry.raw_args_val.as_ref().and_then(canonicalize_tool_args_value));
-        if let Some(name) = entry.name {
-            sse_tools.push(CanonicalToolCall {
-                kind: "legacy_function_call".to_string(),
-                name,
-                call_id: None,
-                server_label: None,
-                args_canonical,
-                alias_conflict: entry.alias_conflict,
-            });
-        } else if args_canonical.is_some() || entry.alias_conflict {
-            sse_tools.push(CanonicalToolCall {
-                kind: "legacy_function_call".to_string(),
-                name: "function_call".to_string(),
-                call_id: None,
-                server_label: None,
-                args_canonical,
-                alias_conflict: entry.alias_conflict,
-            });
-        }
-    }
-    sse_tools.extend(direct_record_tools);
-
-    if !sse_tools.is_empty() {
-        sse_tools
-    } else if !done_item_tools.is_empty() {
-        done_item_tools
-    } else {
-        added_item_tools
-            .into_iter()
-            .map(|mut e| {
-                if e.call.kind == "custom_tool_call" {
-                    if e.has_args_buf {
-                        e.call.args_canonical =
-                            Some(canonicalize_json_value(&Value::String(e.args_buf)));
+            self.added_item_tools
+                .into_iter()
+                .map(|mut e| {
+                    if e.call.kind == "custom_tool_call" {
+                        if e.has_args_buf {
+                            e.call.args_canonical =
+                                Some(canonicalize_json_value(&Value::String(e.args_buf)));
+                        }
+                    } else if !e.args_buf.trim().is_empty() {
+                        e.call.args_canonical = canonicalize_tool_args_str(&e.args_buf);
                     }
-                } else if !e.args_buf.trim().is_empty() {
-                    e.call.args_canonical = canonicalize_tool_args_str(&e.args_buf);
-                }
-                e.call
-            })
-            .collect()
+                    e.call
+                })
+                .collect()
+        }
     }
 }
 
@@ -6066,6 +6090,7 @@ fn collect_gemini_thought_metadata_from_json(val: &Value, out: &mut GeminiThough
     collect_gemini_thought_metadata_from_recognized_json_object(val, out);
 }
 
+#[cfg(test)]
 fn extract_gemini_thought_metadata_from_response_with_framing(
     response_body: &[u8],
     framing: ResponseBodyFraming,
@@ -6122,16 +6147,28 @@ fn extract_assistant_text_from_response_with_framing(
     //    (`for_each_policy_event_json_with_meta`), using `meta.resolved_event_type` and requiring
     //    `meta.is_recognized_output_event` so custom SSE events never contribute assistant text
     //    while SSE `event:`-only Responses/Anthropic streams extract properly.
-    let mut sse_text = String::new();
-    let mut done_fallback = String::new();
-    let mut completed_fallback: Option<String> = None;
+    let mut stream = AssistantTextStream::default();
     for_each_sse_or_ndjson_json_event_with_framing(response_body, framing, |meta, ev| {
+        stream.observe(meta, ev, framing);
+    });
+    stream.finish()
+}
+
+#[derive(Default)]
+struct AssistantTextStream {
+    sse_text: String,
+    done_fallback: String,
+    completed_fallback: Option<String>,
+}
+
+impl AssistantTextStream {
+    fn observe(&mut self, meta: &PolicyEventMeta, ev: &Value, framing: ResponseBodyFraming) {
         if !meta.is_recognized_output_event {
             return;
         }
         if let Value::Array(_) = ev {
             if let Some(s) = extract_assistant_text_from_json_response(ev) {
-                sse_text.push_str(&s);
+                self.sse_text.push_str(&s);
             }
             return;
         }
@@ -6144,7 +6181,7 @@ fn extract_assistant_text_from_response_with_framing(
                 .and_then(|d| d.get("text"))
                 .and_then(Value::as_str)
         {
-            sse_text.push_str(t);
+            self.sse_text.push_str(t);
             return;
         }
         // OpenAI Responses API (HTTP SSE & Codex WebSocket NDJSON):
@@ -6154,7 +6191,7 @@ fn extract_assistant_text_from_response_with_framing(
             && !ev.as_object().is_some_and(obj_has_explicit_non_assistant_role)
             && let Some(t) = ev.get("delta").and_then(Value::as_str)
         {
-            sse_text.push_str(t);
+            self.sse_text.push_str(t);
             return;
         }
         // OpenAI Responses output_text.done fallback
@@ -6163,7 +6200,7 @@ fn extract_assistant_text_from_response_with_framing(
             && !ev.as_object().is_some_and(obj_has_explicit_non_assistant_role)
             && let Some(t) = ev.get("text").and_then(Value::as_str)
         {
-            done_fallback.push_str(t);
+            self.done_fallback.push_str(t);
             return;
         }
         // OpenAI Responses completed/done/incomplete fallback (HTTP SSE & Codex WebSocket NDJSON)
@@ -6175,7 +6212,7 @@ fn extract_assistant_text_from_response_with_framing(
             && let Some(resp) = ev.get("response")
             && let Some(s) = extract_openai_responses_output_text(resp)
         {
-            completed_fallback = Some(s);
+            self.completed_fallback = Some(s);
             return;
         }
         // OpenAI Chat Completions & legacy Completions SSE:
@@ -6217,7 +6254,7 @@ fn extract_assistant_text_from_response_with_framing(
                         .flatten()
                     })
                 {
-                    sse_text.push_str(t);
+                    self.sse_text.push_str(t);
                 }
                 break;
             }
@@ -6228,7 +6265,7 @@ fn extract_assistant_text_from_response_with_framing(
         if meta.envelope_family == Some(RequestResponseFamily::GoogleGenerateContent)
             && let Some(s) = extract_gemini_candidates_text(gemini_candidates_root(ev))
         {
-            sse_text.push_str(&s);
+            self.sse_text.push_str(&s);
             return;
         }
         // [R7-Pr-M4 / R12-Pol-H5] Legacy Anthropic Completions SSE: ONLY when the resolved event
@@ -6237,7 +6274,7 @@ fn extract_assistant_text_from_response_with_framing(
             && ev_type == Some("completion")
             && let Some(t) = ev.get("completion").and_then(Value::as_str)
         {
-            sse_text.push_str(t);
+            self.sse_text.push_str(t);
             return;
         }
         if matches!(
@@ -6245,16 +6282,18 @@ fn extract_assistant_text_from_response_with_framing(
             ResponseBodyFraming::JsonSeq | ResponseBodyFraming::Ndjson | ResponseBodyFraming::Auto
         ) && let Some(s) = extract_assistant_text_from_recognized_json_object(meta, ev)
         {
-            sse_text.push_str(&s);
+            self.sse_text.push_str(&s);
         }
-    });
+    }
 
-    if !sse_text.is_empty() {
-        sse_text
-    } else if let Some(s) = completed_fallback {
-        s
-    } else {
-        done_fallback
+    fn finish(self) -> String {
+        if !self.sse_text.is_empty() {
+            self.sse_text
+        } else if let Some(s) = self.completed_fallback {
+            s
+        } else {
+            self.done_fallback
+        }
     }
 }
 
@@ -6851,6 +6890,7 @@ fn extract_ordered_assistant_segments_from_json_value(val: &Value) -> Vec<Ordere
 /// [`ResponseBodyFraming`] and falling back to `response_preview` ONLY when `response_body` is
 /// empty. Returns `None` (fail-closed) when a tools-only completion snapshot cannot be
 /// unambiguously merged into streamed tool output slots.
+#[cfg(test)]
 fn extract_ordered_assistant_segments_from_response_with_framing(
     response_body: &[u8],
     response_preview: &str,
@@ -6880,113 +6920,114 @@ fn extract_ordered_assistant_segments_from_response_with_framing(
 }
 
 #[inline(never)]
+#[cfg(test)]
 fn extract_ordered_assistant_segments_from_stream_with_framing(
     response_body: &[u8],
     framing: ResponseBodyFraming,
 ) -> Option<Vec<OrderedAssistantSegment>> {
 
-    enum AnthropicSlot {
-        Text(String),
-        Tool {
-            kind: String,
-            name: String,
-            call_id: Option<String>,
-            server_label: Option<String>,
-            initial_input: Option<String>,
-            partial_json: String,
-            alias_conflict: bool,
-        },
-    }
-    struct PendingChatTool {
-        kind: Option<String>,
-        name: Option<String>,
+    let mut stream = OrderedStream::default();
+    let mut chat = ChatToolAccumulator::default();
+    for_each_sse_or_ndjson_json_event_with_framing(response_body, framing, |meta, ev| {
+        chat.observe(meta, ev);
+        stream.observe(meta, ev, framing);
+    });
+    stream.finish(chat.finish())
+}
+
+enum AnthropicSlot {
+    Text(String),
+    Tool {
+        kind: String,
+        name: String,
         call_id: Option<String>,
         server_label: Option<String>,
-        args_buf: String,
-        raw_args_val: Option<Value>,
+        initial_input: Option<String>,
+        partial_json: String,
         alias_conflict: bool,
-    }
-    enum ResponsesSlot {
-        Message {
-            output_index: Option<u64>,
-            output_index_conflict: bool,
-            item_id: Option<String>,
-            delta_text: String,
-            done_text: String,
-            finalized_text: Option<String>,
-        },
-        Tool {
-            output_index: Option<u64>,
-            output_index_conflict: bool,
-            item_id: Option<String>,
-            call: CanonicalToolCall,
-            args_buf: String,
-            has_args_buf: bool,
-            finalized: Option<CanonicalToolCall>,
-        },
-    }
-    struct CompletedOutputSnapshot {
-        output_len: usize,
-        tools: Vec<(u64, Option<String>, CanonicalToolCall)>,
-        message_slots: HashMap<u64, Option<String>>,
-    }
+    },
+}
+enum ResponsesSlot {
+    Message {
+        output_index: Option<u64>,
+        output_index_conflict: bool,
+        item_id: Option<String>,
+        delta_text: String,
+        done_text: String,
+        finalized_text: Option<String>,
+    },
+    Tool {
+        output_index: Option<u64>,
+        output_index_conflict: bool,
+        item_id: Option<String>,
+        call: CanonicalToolCall,
+        args_buf: String,
+        has_args_buf: bool,
+        finalized: Option<CanonicalToolCall>,
+    },
+}
+struct CompletedOutputSnapshot {
+    output_len: usize,
+    tools: Vec<(u64, Option<String>, CanonicalToolCall)>,
+    message_slots: HashMap<u64, Option<String>>,
+}
 
-    let mut anthropic_slots: Vec<AnthropicSlot> = Vec::new();
-    let mut anthropic_index_map: HashMap<u64, usize> = HashMap::new();
-    let mut next_anthropic_synthetic_idx: u64 = 1_000_000;
+#[derive(Default)]
+struct OrderedStream {
+    anthropic_slots: Vec<AnthropicSlot>,
+    anthropic_index_map: HashMap<u64, usize>,
+    next_anthropic_synthetic_idx: u64,
 
-    let mut chat_text = String::new();
-    let mut chat_tools: BTreeMap<(u64, u64), PendingChatTool> = BTreeMap::new();
-    let mut chat_legacy_fn: BTreeMap<u64, PendingChatTool> = BTreeMap::new();
-    let mut last_chat_tool_idx_by_choice: HashMap<u64, u64> = HashMap::new();
-    let mut next_chat_synthetic_idx: u64 = 1_000_000;
+    chat_text: String,
+    direct_segments: Vec<OrderedAssistantSegment>,
 
-    let mut direct_segments: Vec<OrderedAssistantSegment> = Vec::new();
+    responses_slots: Vec<ResponsesSlot>,
+    resp_by_output_idx: HashMap<u64, usize>,
+    resp_by_item_id: HashMap<String, usize>,
+    resp_by_pair: HashMap<(u64, String), usize>,
+    resp_by_output_idx_no_id: HashMap<u64, usize>,
+    resp_by_item_id_no_idx: HashMap<String, usize>,
+    completed_segments: Option<Vec<OrderedAssistantSegment>>,
+    completed_snapshot: Option<CompletedOutputSnapshot>,
+}
 
-    let mut responses_slots: Vec<ResponsesSlot> = Vec::new();
-    let mut resp_by_output_idx: HashMap<u64, usize> = HashMap::new();
-    let mut resp_by_item_id: HashMap<String, usize> = HashMap::new();
-    let mut resp_by_pair: HashMap<(u64, String), usize> = HashMap::new();
-    let mut resp_by_output_idx_no_id: HashMap<u64, usize> = HashMap::new();
-    let mut resp_by_item_id_no_idx: HashMap<String, usize> = HashMap::new();
-    let mut completed_segments: Option<Vec<OrderedAssistantSegment>> = None;
-    let mut completed_snapshot: Option<CompletedOutputSnapshot> = None;
-
-    let find_resp_slot = |ev: &Value,
-                          slots: &[ResponsesSlot],
-                          by_out: &HashMap<u64, usize>,
-                          by_id: &HashMap<String, usize>,
-                          by_pair: &HashMap<(u64, String), usize>,
-                          by_out_no_id: &HashMap<u64, usize>,
-                          by_id_no_out: &HashMap<String, usize>|
-     -> Option<usize> {
-        let has_out_idx = ev.get("output_index").is_some_and(|v| !v.is_null());
-        let has_item_id = ev.get("item_id").is_some_and(|v| !v.is_null());
-        let out_idx = ev.get("output_index").and_then(Value::as_u64);
-        let item_id = ev.get("item_id").and_then(Value::as_str);
-        if has_out_idx || has_item_id {
-            match (out_idx, item_id) {
-                (Some(k), Some(id)) => {
-                    let p_both = by_pair.get(&(k, id.to_string())).copied();
-                    let p_idx = by_out_no_id.get(&k).copied();
-                    let p_id = by_id_no_out.get(id).copied();
-                    [p_both, p_idx, p_id].into_iter().flatten().max()
+impl OrderedStream {
+    fn observe(&mut self, meta: &PolicyEventMeta, ev: &Value, framing: ResponseBodyFraming) {
+        let find_resp_slot = |ev: &Value,
+                              slots: &[ResponsesSlot],
+                              by_out: &HashMap<u64, usize>,
+                              by_id: &HashMap<String, usize>,
+                              by_pair: &HashMap<(u64, String), usize>,
+                              by_out_no_id: &HashMap<u64, usize>,
+                              by_id_no_out: &HashMap<String, usize>|
+         -> Option<usize> {
+            let has_out_idx = ev.get("output_index").is_some_and(|v| !v.is_null());
+            let has_item_id = ev.get("item_id").is_some_and(|v| !v.is_null());
+            let out_idx = ev.get("output_index").and_then(Value::as_u64);
+            let item_id = ev.get("item_id").and_then(Value::as_str);
+            if has_out_idx || has_item_id {
+                match (out_idx, item_id) {
+                    (Some(k), Some(id)) => {
+                        let p_both = by_pair.get(&(k, id.to_string())).copied();
+                        let p_idx = by_out_no_id.get(&k).copied();
+                        let p_id = by_id_no_out.get(id).copied();
+                        [p_both, p_idx, p_id].into_iter().flatten().max()
+                    }
+                    (Some(k), None) => by_out.get(&k).copied(),
+                    (None, Some(id)) => by_id.get(id).copied(),
+                    (None, None) => None,
                 }
-                (Some(k), None) => by_out.get(&k).copied(),
-                (None, Some(id)) => by_id.get(id).copied(),
-                (None, None) => None,
+            } else {
+                slots.len().checked_sub(1)
             }
-        } else {
-            slots.len().checked_sub(1)
-        }
-    };
+        };
 
-    for_each_sse_or_ndjson_json_event_with_framing(response_body, framing, |meta, ev| {
         if !meta.is_recognized_output_event {
             return;
         }
         if let Value::Array(_) = ev {
-            direct_segments.extend(extract_ordered_assistant_segments_from_json_value(ev));
+            self.direct_segments
+                .extend(extract_ordered_assistant_segments_from_json_value(ev));
             return;
         }
         let ev_type = meta.resolved_event_type.as_deref();
@@ -6997,14 +7038,14 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
             && let Some(blk) = ev.get("content_block")
         {
             let idx = ev.get("index").and_then(Value::as_u64).unwrap_or_else(|| {
-                let s = next_anthropic_synthetic_idx;
-                next_anthropic_synthetic_idx += 1;
+                let s = 1_000_000 + self.next_anthropic_synthetic_idx;
+                self.next_anthropic_synthetic_idx += 1;
                 s
             });
             if let Some(t) = blk.get("type").and_then(Value::as_str)
                 && is_tool_call_type(t)
             {
-                let pos = anthropic_slots.len();
+                let pos = self.anthropic_slots.len();
                 let kind = canonical_tool_kind_from_obj(blk, t);
                 let initial_input = extract_tool_args_for_kind(blk, &kind);
                 let mut alias_conflict = tool_call_has_conflicting_aliases(blk, &kind);
@@ -7016,7 +7057,7 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                         None
                     }
                 };
-                anthropic_slots.push(AnthropicSlot::Tool {
+                self.anthropic_slots.push(AnthropicSlot::Tool {
                     name: extract_tool_name_for_kind(blk, &kind, t),
                     call_id,
                     server_label: extract_tool_server_label_from_obj(blk),
@@ -7025,21 +7066,21 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                     alias_conflict,
                     kind,
                 });
-                anthropic_index_map.insert(idx, pos);
+                self.anthropic_index_map.insert(idx, pos);
             } else if blk
                 .get("type")
                 .and_then(Value::as_str)
                 .is_none_or(|t| matches!(t, "text" | "output_text"))
                 && blk.get("thought").and_then(Value::as_bool) != Some(true)
             {
-                let pos = anthropic_slots.len();
+                let pos = self.anthropic_slots.len();
                 let init_txt = blk
                     .get("text")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                anthropic_slots.push(AnthropicSlot::Text(init_txt));
-                anthropic_index_map.insert(idx, pos);
+                self.anthropic_slots.push(AnthropicSlot::Text(init_txt));
+                self.anthropic_index_map.insert(idx, pos);
             }
             return;
         }
@@ -7053,13 +7094,13 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                 let target_pos = if let Some(idx_val) = ev.get("index").filter(|v| !v.is_null()) {
                     idx_val
                         .as_u64()
-                        .and_then(|idx| anthropic_index_map.get(&idx).copied())
+                        .and_then(|idx| self.anthropic_index_map.get(&idx).copied())
                 } else {
-                    anthropic_slots.len().checked_sub(1)
+                    self.anthropic_slots.len().checked_sub(1)
                 };
                 if let Some(pos) = target_pos
                     && let Some(AnthropicSlot::Tool { partial_json, .. }) =
-                        anthropic_slots.get_mut(pos)
+                        self.anthropic_slots.get_mut(pos)
                 {
                     partial_json.push_str(pj);
                 }
@@ -7069,24 +7110,25 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                 let target_pos = if let Some(idx_val) = ev.get("index").filter(|v| !v.is_null()) {
                     idx_val
                         .as_u64()
-                        .and_then(|idx| anthropic_index_map.get(&idx).copied())
+                        .and_then(|idx| self.anthropic_index_map.get(&idx).copied())
                 } else {
-                    anthropic_slots.len().checked_sub(1)
+                    self.anthropic_slots.len().checked_sub(1)
                 };
                 if let Some(pos) = target_pos
-                    && let Some(AnthropicSlot::Text(buf)) = anthropic_slots.get_mut(pos)
+                    && let Some(AnthropicSlot::Text(buf)) = self.anthropic_slots.get_mut(pos)
                 {
                     buf.push_str(t);
                 } else if ev.get("index").is_none_or(Value::is_null)
                     || ev
                         .get("index")
                         .and_then(Value::as_u64)
-                        .is_some_and(|idx| !anthropic_index_map.contains_key(&idx))
+                        .is_some_and(|idx| !self.anthropic_index_map.contains_key(&idx))
                 {
-                    let pos = anthropic_slots.len();
-                    anthropic_slots.push(AnthropicSlot::Text(t.to_string()));
+                    let pos = self.anthropic_slots.len();
+                    self.anthropic_slots
+                        .push(AnthropicSlot::Text(t.to_string()));
                     if let Some(idx) = ev.get("index").and_then(Value::as_u64) {
-                        anthropic_index_map.insert(idx, pos);
+                        self.anthropic_index_map.insert(idx, pos);
                     }
                 }
                 return;
@@ -7108,8 +7150,8 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.is_empty())
             {
-                completed_segments = Some(extract_openai_responses_ordered_segments(resp));
-                completed_snapshot = resp.get("output").and_then(Value::as_array).map(|arr| {
+                self.completed_segments = Some(extract_openai_responses_ordered_segments(resp));
+                self.completed_snapshot = resp.get("output").and_then(Value::as_array).map(|arr| {
                     let mut tools = Vec::new();
                     let mut message_slots = HashMap::new();
                     for (idx, item) in arr.iter().enumerate() {
@@ -7196,21 +7238,21 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                 None
             };
             if let Some(slot) = slot_opt {
-                let pos = responses_slots.len();
-                responses_slots.push(slot);
+                let pos = self.responses_slots.len();
+                self.responses_slots.push(slot);
                 match (out_idx, item_id) {
                     (Some(k), Some(id)) => {
-                        resp_by_output_idx.insert(k, pos);
-                        resp_by_item_id.insert(id.clone(), pos);
-                        resp_by_pair.insert((k, id), pos);
+                        self.resp_by_output_idx.insert(k, pos);
+                        self.resp_by_item_id.insert(id.clone(), pos);
+                        self.resp_by_pair.insert((k, id), pos);
                     }
                     (Some(k), None) => {
-                        resp_by_output_idx.insert(k, pos);
-                        resp_by_output_idx_no_id.insert(k, pos);
+                        self.resp_by_output_idx.insert(k, pos);
+                        self.resp_by_output_idx_no_id.insert(k, pos);
                     }
                     (None, Some(id)) => {
-                        resp_by_item_id.insert(id.clone(), pos);
-                        resp_by_item_id_no_idx.insert(id, pos);
+                        self.resp_by_item_id.insert(id.clone(), pos);
+                        self.resp_by_item_id_no_idx.insert(id, pos);
                     }
                     (None, None) => {}
                 }
@@ -7230,13 +7272,13 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                 .filter(|s| !s.is_empty());
             let existing_pos = match (out_idx, item_id) {
                 (Some(k), Some(id)) => {
-                    let p_both = resp_by_pair.get(&(k, id.to_string())).copied();
-                    let p_idx = resp_by_output_idx_no_id.get(&k).copied();
-                    let p_id = resp_by_item_id_no_idx.get(id).copied();
+                    let p_both = self.resp_by_pair.get(&(k, id.to_string())).copied();
+                    let p_idx = self.resp_by_output_idx_no_id.get(&k).copied();
+                    let p_id = self.resp_by_item_id_no_idx.get(id).copied();
                     [p_both, p_idx, p_id].into_iter().flatten().max()
                 }
-                (Some(k), None) => resp_by_output_idx.get(&k).copied(),
-                (None, Some(id)) => resp_by_item_id.get(id).copied(),
+                (Some(k), None) => self.resp_by_output_idx.get(&k).copied(),
+                (None, Some(id)) => self.resp_by_item_id.get(id).copied(),
                 (None, None) => None,
             };
             if let Some(t) = item_obj.get("type").and_then(Value::as_str)
@@ -7250,7 +7292,7 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                         item_id: slot_item_id,
                         finalized,
                         ..
-                    }) = responses_slots.get_mut(pos)
+                    }) = self.responses_slots.get_mut(pos)
                 {
                     if let Some(k) = out_idx {
                         if let Some(prev) = *slot_out_idx {
@@ -7268,8 +7310,8 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                     }
                     *finalized = Some(tc);
                 } else {
-                    let pos = responses_slots.len();
-                    responses_slots.push(ResponsesSlot::Tool {
+                    let pos = self.responses_slots.len();
+                    self.responses_slots.push(ResponsesSlot::Tool {
                         output_index: out_idx,
                         output_index_conflict: false,
                         item_id: item_id.map(str::to_string),
@@ -7279,10 +7321,10 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                         finalized: Some(tc),
                     });
                     if let Some(k) = out_idx {
-                        resp_by_output_idx.insert(k, pos);
+                        self.resp_by_output_idx.insert(k, pos);
                     }
                     if let Some(id) = item_id {
-                        resp_by_item_id.insert(id.to_string(), pos);
+                        self.resp_by_item_id.insert(id.to_string(), pos);
                     }
                 }
             } else if item_obj
@@ -7298,7 +7340,7 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                         item_id: slot_item_id,
                         finalized_text,
                         ..
-                    }) = responses_slots.get_mut(pos)
+                    }) = self.responses_slots.get_mut(pos)
                 {
                     if let Some(k) = out_idx {
                         if let Some(prev) = *slot_out_idx {
@@ -7316,8 +7358,8 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                     }
                     *finalized_text = Some(txt);
                 } else {
-                    let pos = responses_slots.len();
-                    responses_slots.push(ResponsesSlot::Message {
+                    let pos = self.responses_slots.len();
+                    self.responses_slots.push(ResponsesSlot::Message {
                         output_index: out_idx,
                         output_index_conflict: false,
                         item_id: item_id.map(str::to_string),
@@ -7326,10 +7368,10 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                         finalized_text: Some(txt),
                     });
                     if let Some(k) = out_idx {
-                        resp_by_output_idx.insert(k, pos);
+                        self.resp_by_output_idx.insert(k, pos);
                     }
                     if let Some(id) = item_id {
-                        resp_by_item_id.insert(id.to_string(), pos);
+                        self.resp_by_item_id.insert(id.to_string(), pos);
                     }
                 }
             }
@@ -7342,12 +7384,12 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
         {
             let target_pos = find_resp_slot(
                 ev,
-                &responses_slots,
-                &resp_by_output_idx,
-                &resp_by_item_id,
-                &resp_by_pair,
-                &resp_by_output_idx_no_id,
-                &resp_by_item_id_no_idx,
+                &self.responses_slots,
+                &self.resp_by_output_idx,
+                &self.resp_by_item_id,
+                &self.resp_by_pair,
+                &self.resp_by_output_idx_no_id,
+                &self.resp_by_item_id_no_idx,
             );
             let out_idx = ev.get("output_index").and_then(Value::as_u64);
             let item_id = ev
@@ -7362,7 +7404,7 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                     item_id: slot_item_id,
                     delta_text,
                     ..
-                }) = responses_slots.get_mut(pos)
+                }) = self.responses_slots.get_mut(pos)
             {
                 if let Some(k) = out_idx {
                     if let Some(prev) = *slot_out_idx {
@@ -7380,8 +7422,8 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                 }
                 delta_text.push_str(t);
             } else {
-                let pos = responses_slots.len();
-                responses_slots.push(ResponsesSlot::Message {
+                let pos = self.responses_slots.len();
+                self.responses_slots.push(ResponsesSlot::Message {
                     output_index: out_idx,
                     output_index_conflict: false,
                     item_id: item_id.clone(),
@@ -7391,17 +7433,17 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                 });
                 match (out_idx, item_id) {
                     (Some(k), Some(id)) => {
-                        resp_by_output_idx.insert(k, pos);
-                        resp_by_item_id.insert(id.clone(), pos);
-                        resp_by_pair.insert((k, id), pos);
+                        self.resp_by_output_idx.insert(k, pos);
+                        self.resp_by_item_id.insert(id.clone(), pos);
+                        self.resp_by_pair.insert((k, id), pos);
                     }
                     (Some(k), None) => {
-                        resp_by_output_idx.insert(k, pos);
-                        resp_by_output_idx_no_id.insert(k, pos);
+                        self.resp_by_output_idx.insert(k, pos);
+                        self.resp_by_output_idx_no_id.insert(k, pos);
                     }
                     (None, Some(id)) => {
-                        resp_by_item_id.insert(id.clone(), pos);
-                        resp_by_item_id_no_idx.insert(id, pos);
+                        self.resp_by_item_id.insert(id.clone(), pos);
+                        self.resp_by_item_id_no_idx.insert(id, pos);
                     }
                     (None, None) => {}
                 }
@@ -7415,12 +7457,12 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
         {
             let target_pos = find_resp_slot(
                 ev,
-                &responses_slots,
-                &resp_by_output_idx,
-                &resp_by_item_id,
-                &resp_by_pair,
-                &resp_by_output_idx_no_id,
-                &resp_by_item_id_no_idx,
+                &self.responses_slots,
+                &self.resp_by_output_idx,
+                &self.resp_by_item_id,
+                &self.resp_by_pair,
+                &self.resp_by_output_idx_no_id,
+                &self.resp_by_item_id_no_idx,
             );
             let out_idx = ev.get("output_index").and_then(Value::as_u64);
             let item_id = ev
@@ -7435,7 +7477,7 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                     item_id: slot_item_id,
                     done_text,
                     ..
-                }) = responses_slots.get_mut(pos)
+                }) = self.responses_slots.get_mut(pos)
             {
                 if let Some(k) = out_idx {
                     if let Some(prev) = *slot_out_idx {
@@ -7453,8 +7495,8 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                 }
                 done_text.push_str(t);
             } else {
-                let pos = responses_slots.len();
-                responses_slots.push(ResponsesSlot::Message {
+                let pos = self.responses_slots.len();
+                self.responses_slots.push(ResponsesSlot::Message {
                     output_index: out_idx,
                     output_index_conflict: false,
                     item_id: item_id.clone(),
@@ -7463,10 +7505,10 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                     finalized_text: None,
                 });
                 if let Some(k) = out_idx {
-                    resp_by_output_idx.insert(k, pos);
+                    self.resp_by_output_idx.insert(k, pos);
                 }
                 if let Some(id) = item_id {
-                    resp_by_item_id.insert(id, pos);
+                    self.resp_by_item_id.insert(id, pos);
                 }
             }
             return;
@@ -7480,17 +7522,17 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
         {
             if let Some(pos) = find_resp_slot(
                 ev,
-                &responses_slots,
-                &resp_by_output_idx,
-                &resp_by_item_id,
-                &resp_by_pair,
-                &resp_by_output_idx_no_id,
-                &resp_by_item_id_no_idx,
+                &self.responses_slots,
+                &self.resp_by_output_idx,
+                &self.resp_by_item_id,
+                &self.resp_by_pair,
+                &self.resp_by_output_idx_no_id,
+                &self.resp_by_item_id_no_idx,
             ) && let Some(ResponsesSlot::Tool {
                 args_buf,
                 has_args_buf,
                 ..
-            }) = responses_slots.get_mut(pos)
+            }) = self.responses_slots.get_mut(pos)
             {
                 args_buf.push_str(delta);
                 *has_args_buf = true;
@@ -7503,17 +7545,17 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
         {
             if let Some(pos) = find_resp_slot(
                 ev,
-                &responses_slots,
-                &resp_by_output_idx,
-                &resp_by_item_id,
-                &resp_by_pair,
-                &resp_by_output_idx_no_id,
-                &resp_by_item_id_no_idx,
+                &self.responses_slots,
+                &self.resp_by_output_idx,
+                &self.resp_by_item_id,
+                &self.resp_by_pair,
+                &self.resp_by_output_idx_no_id,
+                &self.resp_by_item_id_no_idx,
             ) && let Some(ResponsesSlot::Tool {
                 args_buf,
                 has_args_buf,
                 ..
-            }) = responses_slots.get_mut(pos)
+            }) = self.responses_slots.get_mut(pos)
             {
                 *args_buf = args.to_string();
                 *has_args_buf = true;
@@ -7526,17 +7568,17 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
         {
             if let Some(pos) = find_resp_slot(
                 ev,
-                &responses_slots,
-                &resp_by_output_idx,
-                &resp_by_item_id,
-                &resp_by_pair,
-                &resp_by_output_idx_no_id,
-                &resp_by_item_id_no_idx,
+                &self.responses_slots,
+                &self.resp_by_output_idx,
+                &self.resp_by_item_id,
+                &self.resp_by_pair,
+                &self.resp_by_output_idx_no_id,
+                &self.resp_by_item_id_no_idx,
             ) && let Some(ResponsesSlot::Tool {
                 args_buf,
                 has_args_buf,
                 ..
-            }) = responses_slots.get_mut(pos)
+            }) = self.responses_slots.get_mut(pos)
             {
                 *args_buf = input.to_string();
                 *has_args_buf = true;
@@ -7551,155 +7593,20 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                 RequestResponseFamily::OpenAiChatCompletions
                     | RequestResponseFamily::OpenAiTextCompletions
             )
-        ) && let Some(choices) = ev.get("choices").and_then(Value::as_array)
+        ) && ev.get("choices").is_some_and(Value::is_array)
         {
-            let allow_tools =
-                meta.envelope_family == Some(RequestResponseFamily::OpenAiChatCompletions);
-            let mut has_final_message_choice = false;
-            for (pos, c) in choices.iter().enumerate() {
-                let choice_idx = c
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(pos as u64);
-                if choice_idx != 0 {
-                    continue;
-                }
-                if chat_choice_has_non_assistant_role(c) {
-                    break;
-                }
+            if let Some(c) = primary_chat_choice(ev) {
                 if c.get("delta").is_some_and(Value::is_object) {
                     if let Some(t) = c.pointer("/delta/content").and_then(Value::as_str) {
-                        chat_text.push_str(t);
-                    }
-                    if allow_tools
-                        && let Some(tcs) = c.pointer("/delta/tool_calls").and_then(Value::as_array)
-                    {
-                        for tc in tcs {
-                            let tc_idx =
-                                tc.get("index").and_then(Value::as_u64).unwrap_or_else(|| {
-                                    let has_new_name = tc
-                                        .pointer("/function/name")
-                                        .and_then(Value::as_str)
-                                        .is_some_and(|s| !s.trim().is_empty());
-                                    if has_new_name {
-                                        let s = next_chat_synthetic_idx;
-                                        next_chat_synthetic_idx += 1;
-                                        s
-                                    } else {
-                                        last_chat_tool_idx_by_choice
-                                            .get(&choice_idx)
-                                            .copied()
-                                            .unwrap_or(0)
-                                    }
-                                });
-                            last_chat_tool_idx_by_choice.insert(choice_idx, tc_idx);
-                            let entry =
-                                chat_tools.entry((choice_idx, tc_idx)).or_insert_with(|| {
-                                    PendingChatTool {
-                                        kind: None,
-                                        name: None,
-                                        call_id: None,
-                                        server_label: None,
-                                        args_buf: String::new(),
-                                        raw_args_val: None,
-                                        alias_conflict: false,
-                                    }
-                                });
-                            if let Some(ty) = tc
-                                .get("type")
-                                .and_then(Value::as_str)
-                                .map(|s| s.trim().to_ascii_lowercase())
-                                .filter(|s| !s.is_empty())
-                            {
-                                entry.kind = Some(ty);
-                            }
-                            let eff_kind = entry.kind.as_deref().unwrap_or("function");
-                            if tool_call_has_conflicting_aliases(tc, eff_kind) {
-                                entry.alias_conflict = true;
-                            }
-                            if let Some(sl) = extract_tool_server_label_from_obj(tc) {
-                                entry.server_label = Some(sl);
-                            }
-                            match extract_tool_call_id_for_kind(tc, eff_kind) {
-                                ToolCallIdState::Absent => {}
-                                ToolCallIdState::Valid(id) => {
-                                    if entry.call_id.as_deref().is_some_and(|prev| prev != id) {
-                                        entry.alias_conflict = true;
-                                    } else {
-                                        entry.call_id = Some(id);
-                                    }
-                                }
-                                ToolCallIdState::Malformed => {
-                                    entry.alias_conflict = true;
-                                }
-                            }
-                            let name_val = if eff_kind == "function" {
-                                tc.pointer("/function/name").and_then(Value::as_str)
-                            } else {
-                                tc.get("name").and_then(Value::as_str)
-                            };
-                            if let Some(name) = name_val.filter(|s| !s.trim().is_empty()) {
-                                entry.name = Some(name.to_string());
-                            }
-                            let args_opt = if eff_kind == "function" {
-                                tc.pointer("/function/arguments")
-                                    .filter(|v| !v.is_null())
-                            } else {
-                                tc.get("arguments").filter(|v| !v.is_null())
-                            };
-                            if let Some(args_v) = args_opt {
-                                if let Some(s) = args_v.as_str() {
-                                    entry.args_buf.push_str(s);
-                                } else {
-                                    entry.raw_args_val = Some(args_v.clone());
-                                }
-                            }
-                        }
-                    }
-                    if allow_tools
-                        && let Some(fc) = c
-                            .pointer("/delta/function_call")
-                            .filter(|v| v.is_object())
-                    {
-                        let entry =
-                            chat_legacy_fn.entry(choice_idx).or_insert_with(|| PendingChatTool {
-                                kind: None,
-                                name: None,
-                                call_id: None,
-                                server_label: None,
-                                args_buf: String::new(),
-                                raw_args_val: None,
-                                alias_conflict: false,
-                            });
-                        if tool_call_has_conflicting_aliases(fc, "legacy_function_call") {
-                            entry.alias_conflict = true;
-                        }
-                        if let Some(name) = fc
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty())
-                        {
-                            entry.name = Some(name.to_string());
-                        }
-                        if let Some(args_v) = fc.get("arguments").filter(|v| !v.is_null()) {
-                            if let Some(s) = args_v.as_str() {
-                                entry.args_buf.push_str(s);
-                            } else {
-                                entry.raw_args_val = Some(args_v.clone());
-                            }
-                        }
+                        self.chat_text.push_str(t);
                     }
                 } else if c.get("message").is_some_and(Value::is_object) {
-                    has_final_message_choice = true;
+                    self.direct_segments.extend(
+                        extract_ordered_assistant_segments_from_recognized_json_object(meta, ev),
+                    );
                 } else if let Some(t) = c.get("text").and_then(Value::as_str) {
-                    chat_text.push_str(t);
+                    self.chat_text.push_str(t);
                 }
-                break;
-            }
-            if has_final_message_choice {
-                direct_segments.extend(extract_ordered_assistant_segments_from_recognized_json_object(
-                    meta, ev,
-                ));
             }
             return;
         }
@@ -7709,9 +7616,8 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
         if meta.envelope_family == Some(RequestResponseFamily::GoogleGenerateContent)
             && cand_root.get("candidates").and_then(Value::as_array).is_some()
         {
-            direct_segments.extend(extract_ordered_assistant_segments_from_recognized_json_object(
-                meta, ev,
-            ));
+            self.direct_segments
+                .extend(extract_ordered_assistant_segments_from_recognized_json_object(meta, ev));
             return;
         }
 
@@ -7720,7 +7626,8 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
             && ev_type == Some("completion")
             && let Some(t) = ev.get("completion").and_then(Value::as_str)
         {
-            direct_segments.push(OrderedAssistantSegment::Text(t.to_string()));
+            self.direct_segments
+                .push(OrderedAssistantSegment::Text(t.to_string()));
             return;
         }
 
@@ -7728,36 +7635,316 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
             framing,
             ResponseBodyFraming::JsonSeq | ResponseBodyFraming::Ndjson | ResponseBodyFraming::Auto
         ) {
-            direct_segments.extend(extract_ordered_assistant_segments_from_recognized_json_object(
+            self.direct_segments.extend(extract_ordered_assistant_segments_from_recognized_json_object(
                 meta, ev,
             ));
         }
-    });
+    }
 
-    if let Some(cs) = completed_segments {
-        let norm_cs = normalize_ordered_assistant_segments(cs);
-        let cs_has_text = norm_cs
-            .iter()
-            .any(|s| matches!(s, OrderedAssistantSegment::Text(_)));
-        if cs_has_text || responses_slots.is_empty() {
-            return Some(norm_cs);
+    fn finish(self, chat: impl Iterator<Item = CanonicalToolCall>) -> Option<Vec<OrderedAssistantSegment>> {
+
+        if let Some(cs) = self.completed_segments {
+            let norm_cs = normalize_ordered_assistant_segments(cs);
+            let cs_has_text = norm_cs
+                .iter()
+                .any(|s| matches!(s, OrderedAssistantSegment::Text(_)));
+            if cs_has_text || self.responses_slots.is_empty() {
+                return Some(norm_cs);
+            }
+            // [R13-Pr-M3 / R14-Pr-M6 / R15-Pr-M2] Merge streamed messages, streamed tools, and
+            // completion-only tools strictly by validated `output_index` (rejecting conflicting,
+            // duplicate, or unresolved positions rather than dropping completion-only tools or relying
+            // on stream insertion order!).
+            let mut streamed_texts: Vec<(Option<u64>, bool, Option<String>, String)> = Vec::new();
+            let mut streamed_tools: Vec<(Option<u64>, bool, Option<String>, CanonicalToolCall)> =
+                Vec::new();
+            for slot in self.responses_slots {
+                match slot {
+                    ResponsesSlot::Message {
+                        output_index,
+                        output_index_conflict,
+                        item_id,
+                        delta_text,
+                        done_text,
+                        finalized_text,
+                    } => {
+                        let txt = if !delta_text.is_empty() {
+                            delta_text
+                        } else if let Some(ft) = finalized_text
+                            && !ft.is_empty()
+                        {
+                            ft
+                        } else {
+                            done_text
+                        };
+                        if !txt.is_empty() {
+                            streamed_texts.push((
+                                output_index,
+                                output_index_conflict,
+                                item_id,
+                                txt,
+                            ));
+                        }
+                    }
+                    ResponsesSlot::Tool {
+                        output_index,
+                        output_index_conflict,
+                        item_id,
+                        call,
+                        finalized,
+                        ..
+                    } => {
+                        let slot_call = finalized.unwrap_or(call);
+                        streamed_tools.push((
+                            output_index,
+                            output_index_conflict,
+                            item_id,
+                            slot_call,
+                        ));
+                    }
+                }
+            }
+            if norm_cs.is_empty() && streamed_tools.is_empty() {
+                if streamed_texts.iter().any(|(_, conflict, _, _)| *conflict) {
+                    return None;
+                }
+                let any_indexed = streamed_texts.iter().any(|(idx, _, _, _)| idx.is_some());
+                let all_indexed = streamed_texts.iter().all(|(idx, _, _, _)| idx.is_some());
+                if any_indexed && !all_indexed {
+                    return None;
+                }
+                if all_indexed && !streamed_texts.is_empty() {
+                    let mut seen = HashSet::with_capacity(streamed_texts.len());
+                    let mut ordered: Vec<(u64, String)> = Vec::with_capacity(streamed_texts.len());
+                    for (idx_opt, _, _, txt) in streamed_texts {
+                        let idx = idx_opt.unwrap();
+                        if !seen.insert(idx) {
+                            return None;
+                        }
+                        ordered.push((idx, txt));
+                    }
+                    ordered.sort_by_key(|(idx, _)| *idx);
+                    let only_text: Vec<OrderedAssistantSegment> = ordered
+                        .into_iter()
+                        .map(|(_, txt)| OrderedAssistantSegment::Text(txt))
+                        .collect();
+                    return Some(normalize_ordered_assistant_segments(only_text));
+                }
+                let only_text: Vec<OrderedAssistantSegment> = streamed_texts
+                    .into_iter()
+                    .map(|(_, _, _, txt)| OrderedAssistantSegment::Text(txt))
+                    .collect();
+                return Some(normalize_ordered_assistant_segments(only_text));
+            }
+            if streamed_texts.is_empty() && streamed_tools.is_empty() {
+                return Some(norm_cs);
+            }
+            let Some(snap) = self.completed_snapshot else {
+                return None;
+            };
+            if snap.tools.is_empty() || streamed_tools.len() > snap.tools.len() {
+                return None;
+            }
+            let mut seen_msg_indices: HashSet<u64> = HashSet::with_capacity(streamed_texts.len());
+            let mut validated_texts: Vec<(u64, Option<String>, String)> =
+                Vec::with_capacity(streamed_texts.len());
+            for (out_idx_opt, conflict, slot_item_id, txt) in streamed_texts {
+                if conflict {
+                    return None;
+                }
+                let Some(msg_idx) = out_idx_opt else {
+                    return None;
+                };
+                if !seen_msg_indices.insert(msg_idx) {
+                    return None;
+                }
+                validated_texts.push((msg_idx, slot_item_id, txt));
+            }
+            let require_index_alignment =
+                streamed_tools.len() < snap.tools.len() || !snap.message_slots.is_empty();
+            let mut claimed = vec![false; snap.tools.len()];
+            let mut matched_streamed_tools: Vec<(Option<u64>, usize)> =
+                Vec::with_capacity(streamed_tools.len());
+            for (slot_out_idx, conflict, slot_item_id, slot_call) in streamed_tools {
+                if conflict || slot_call.has_invalid_metadata() {
+                    return None;
+                }
+                let mut candidates: Vec<usize> = Vec::new();
+                for (j, (comp_out_idx, comp_item_id, comp_call)) in snap.tools.iter().enumerate() {
+                    if claimed[j] || comp_call.has_invalid_metadata() {
+                        continue;
+                    }
+                    if require_index_alignment
+                        && let Some(s_idx) = slot_out_idx
+                        && s_idx != *comp_out_idx
+                    {
+                        continue;
+                    }
+                    if comp_call.kind != slot_call.kind || comp_call.name != slot_call.name {
+                        continue;
+                    }
+                    if let Some(ref scid) = slot_call.call_id {
+                        if comp_call.call_id.as_deref() != Some(scid.as_str()) {
+                            continue;
+                        }
+                    } else if let Some(ref siid) = slot_item_id {
+                        if comp_item_id.as_deref() != Some(siid.as_str()) {
+                            continue;
+                        }
+                    } else if comp_call.call_id.is_some() || comp_item_id.is_some() {
+                        continue;
+                    }
+                    if let (Some(siid), Some(ciid)) =
+                        (slot_item_id.as_deref(), comp_item_id.as_deref())
+                        && siid != ciid
+                    {
+                        continue;
+                    }
+                    candidates.push(j);
+                }
+                if candidates.len() != 1 {
+                    return None;
+                }
+                let matched_idx = candidates[0];
+                claimed[matched_idx] = true;
+                matched_streamed_tools.push((slot_out_idx, matched_idx));
+            }
+            let all_tools_claimed = claimed.iter().all(|&c| c);
+            if all_tools_claimed && snap.message_slots.is_empty() {
+                let mut seen_tool_indices: HashSet<u64> =
+                    HashSet::with_capacity(matched_streamed_tools.len());
+                let mut ordered_tools: Vec<(u64, usize)> =
+                    Vec::with_capacity(matched_streamed_tools.len());
+                for (slot_out_idx_opt, matched_j) in matched_streamed_tools {
+                    let Some(tool_idx) = slot_out_idx_opt else {
+                        return None;
+                    };
+                    if seen_msg_indices.contains(&tool_idx) || !seen_tool_indices.insert(tool_idx) {
+                        return None;
+                    }
+                    ordered_tools.push((tool_idx, matched_j));
+                }
+                ordered_tools.sort_by_key(|(tool_idx, _)| *tool_idx);
+                let mut last_matched_j: Option<usize> = None;
+                for &(_, matched_j) in &ordered_tools {
+                    if last_matched_j.is_some_and(|prev| matched_j <= prev) {
+                        return None;
+                    }
+                    last_matched_j = Some(matched_j);
+                }
+                let mut indexed_segments: Vec<(u64, usize, OrderedAssistantSegment)> =
+                    Vec::with_capacity(validated_texts.len() + ordered_tools.len());
+                let mut seq = 0usize;
+                for (msg_idx, _, txt) in validated_texts {
+                    indexed_segments.push((msg_idx, seq, OrderedAssistantSegment::Text(txt)));
+                    seq += 1;
+                }
+                for (tool_idx, matched_j) in ordered_tools {
+                    indexed_segments.push((
+                        tool_idx,
+                        seq,
+                        OrderedAssistantSegment::Tool(snap.tools[matched_j].2.clone()),
+                    ));
+                    seq += 1;
+                }
+                indexed_segments.sort_by_key(|(out_idx, order, _)| (*out_idx, *order));
+                let combined: Vec<OrderedAssistantSegment> = indexed_segments
+                    .into_iter()
+                    .map(|(_, _, seg)| seg)
+                    .collect();
+                return Some(normalize_ordered_assistant_segments(combined));
+            }
+            // Index-aligned merge (required whenever completion-only tools exist OR `response.output`
+            // includes message slots): validate every streamed message and streamed tool against
+            // `snap`'s output array indices, then emit all messages + all completion tools ordered by
+            // validated `output_index`.
+            let tool_indices: HashSet<u64> = snap.tools.iter().map(|(idx, _, _)| *idx).collect();
+            for &(slot_out_idx_opt, matched_j) in &matched_streamed_tools {
+                let comp_out_idx = snap.tools[matched_j].0;
+                if let Some(s_idx) = slot_out_idx_opt
+                    && s_idx != comp_out_idx
+                {
+                    return None;
+                }
+                if seen_msg_indices.contains(&comp_out_idx) {
+                    return None;
+                }
+            }
+            let mut indexed_segments: Vec<(u64, usize, OrderedAssistantSegment)> =
+                Vec::with_capacity(validated_texts.len() + snap.tools.len());
+            let mut seq = 0usize;
+            for (msg_idx, slot_item_id, txt) in validated_texts {
+                if tool_indices.contains(&msg_idx) || (msg_idx as usize) >= snap.output_len {
+                    return None;
+                }
+                let Some(comp_msg_item_id) = snap.message_slots.get(&msg_idx) else {
+                    return None;
+                };
+                if let (Some(siid), Some(ciid)) =
+                    (slot_item_id.as_deref(), comp_msg_item_id.as_deref())
+                    && siid != ciid
+                {
+                    return None;
+                }
+                indexed_segments.push((msg_idx, seq, OrderedAssistantSegment::Text(txt)));
+                seq += 1;
+            }
+            for (tool_idx, _, tool_call) in snap.tools {
+                if seen_msg_indices.contains(&tool_idx) {
+                    return None;
+                }
+                indexed_segments.push((tool_idx, seq, OrderedAssistantSegment::Tool(tool_call)));
+                seq += 1;
+            }
+            indexed_segments.sort_by_key(|(out_idx, order, _)| (*out_idx, *order));
+            let combined: Vec<OrderedAssistantSegment> = indexed_segments
+                .into_iter()
+                .map(|(_, _, seg)| seg)
+                .collect();
+            return Some(normalize_ordered_assistant_segments(combined));
         }
-        // [R13-Pr-M3 / R14-Pr-M6 / R15-Pr-M2] Merge streamed messages, streamed tools, and
-        // completion-only tools strictly by validated `output_index` (rejecting conflicting,
-        // duplicate, or unresolved positions rather than dropping completion-only tools or relying
-        // on stream insertion order!).
-        let mut streamed_texts: Vec<(Option<u64>, bool, Option<String>, String)> = Vec::new();
-        let mut streamed_tools: Vec<(Option<u64>, bool, Option<String>, CanonicalToolCall)> =
-            Vec::new();
-        for slot in responses_slots {
+
+        let mut out: Vec<OrderedAssistantSegment> = Vec::new();
+        for slot in self.anthropic_slots {
+            match slot {
+                AnthropicSlot::Text(s) => out.push(OrderedAssistantSegment::Text(s)),
+                AnthropicSlot::Tool {
+                    kind,
+                    name,
+                    call_id,
+                    server_label,
+                    initial_input,
+                    partial_json,
+                    alias_conflict,
+                } => {
+                    let args_canonical = if !partial_json.trim().is_empty() {
+                        canonicalize_tool_args_str(&partial_json)
+                    } else {
+                        initial_input
+                    };
+                    out.push(OrderedAssistantSegment::Tool(CanonicalToolCall {
+                        kind,
+                        name,
+                        call_id,
+                        server_label,
+                        args_canonical,
+                        alias_conflict,
+                    }));
+                }
+            }
+        }
+        if !self.chat_text.is_empty() {
+            out.push(OrderedAssistantSegment::Text(self.chat_text));
+        }
+        out.extend(chat.map(OrderedAssistantSegment::Tool));
+        out.extend(self.direct_segments);
+        for slot in self.responses_slots {
             match slot {
                 ResponsesSlot::Message {
-                    output_index,
-                    output_index_conflict,
-                    item_id,
                     delta_text,
                     done_text,
                     finalized_text,
+                    ..
                 } => {
                     let txt = if !delta_text.is_empty() {
                         delta_text
@@ -7769,346 +7956,35 @@ fn extract_ordered_assistant_segments_from_stream_with_framing(
                         done_text
                     };
                     if !txt.is_empty() {
-                        streamed_texts.push((output_index, output_index_conflict, item_id, txt));
+                        out.push(OrderedAssistantSegment::Text(txt));
                     }
                 }
                 ResponsesSlot::Tool {
-                    output_index,
-                    output_index_conflict,
-                    item_id,
-                    call,
+                    mut call,
+                    args_buf,
+                    has_args_buf,
                     finalized,
                     ..
                 } => {
-                    let slot_call = finalized.unwrap_or(call);
-                    streamed_tools.push((output_index, output_index_conflict, item_id, slot_call));
-                }
-            }
-        }
-        if norm_cs.is_empty() && streamed_tools.is_empty() {
-            if streamed_texts.iter().any(|(_, conflict, _, _)| *conflict) {
-                return None;
-            }
-            let any_indexed = streamed_texts.iter().any(|(idx, _, _, _)| idx.is_some());
-            let all_indexed = streamed_texts.iter().all(|(idx, _, _, _)| idx.is_some());
-            if any_indexed && !all_indexed {
-                return None;
-            }
-            if all_indexed && !streamed_texts.is_empty() {
-                let mut seen = HashSet::with_capacity(streamed_texts.len());
-                let mut ordered: Vec<(u64, String)> = Vec::with_capacity(streamed_texts.len());
-                for (idx_opt, _, _, txt) in streamed_texts {
-                    let idx = idx_opt.unwrap();
-                    if !seen.insert(idx) {
-                        return None;
-                    }
-                    ordered.push((idx, txt));
-                }
-                ordered.sort_by_key(|(idx, _)| *idx);
-                let only_text: Vec<OrderedAssistantSegment> = ordered
-                    .into_iter()
-                    .map(|(_, txt)| OrderedAssistantSegment::Text(txt))
-                    .collect();
-                return Some(normalize_ordered_assistant_segments(only_text));
-            }
-            let only_text: Vec<OrderedAssistantSegment> = streamed_texts
-                .into_iter()
-                .map(|(_, _, _, txt)| OrderedAssistantSegment::Text(txt))
-                .collect();
-            return Some(normalize_ordered_assistant_segments(only_text));
-        }
-        if streamed_texts.is_empty() && streamed_tools.is_empty() {
-            return Some(norm_cs);
-        }
-        let Some(snap) = completed_snapshot else {
-            return None;
-        };
-        if snap.tools.is_empty() || streamed_tools.len() > snap.tools.len() {
-            return None;
-        }
-        let mut seen_msg_indices: HashSet<u64> = HashSet::with_capacity(streamed_texts.len());
-        let mut validated_texts: Vec<(u64, Option<String>, String)> =
-            Vec::with_capacity(streamed_texts.len());
-        for (out_idx_opt, conflict, slot_item_id, txt) in streamed_texts {
-            if conflict {
-                return None;
-            }
-            let Some(msg_idx) = out_idx_opt else {
-                return None;
-            };
-            if !seen_msg_indices.insert(msg_idx) {
-                return None;
-            }
-            validated_texts.push((msg_idx, slot_item_id, txt));
-        }
-        let require_index_alignment =
-            streamed_tools.len() < snap.tools.len() || !snap.message_slots.is_empty();
-        let mut claimed = vec![false; snap.tools.len()];
-        let mut matched_streamed_tools: Vec<(Option<u64>, usize)> =
-            Vec::with_capacity(streamed_tools.len());
-        for (slot_out_idx, conflict, slot_item_id, slot_call) in streamed_tools {
-            if conflict || slot_call.has_invalid_metadata() {
-                return None;
-            }
-            let mut candidates: Vec<usize> = Vec::new();
-            for (j, (comp_out_idx, comp_item_id, comp_call)) in snap.tools.iter().enumerate() {
-                if claimed[j] || comp_call.has_invalid_metadata() {
-                    continue;
-                }
-                if require_index_alignment
-                    && let Some(s_idx) = slot_out_idx
-                    && s_idx != *comp_out_idx
-                {
-                    continue;
-                }
-                if comp_call.kind != slot_call.kind || comp_call.name != slot_call.name {
-                    continue;
-                }
-                if let Some(ref scid) = slot_call.call_id {
-                    if comp_call.call_id.as_deref() != Some(scid.as_str()) {
-                        continue;
-                    }
-                } else if let Some(ref siid) = slot_item_id {
-                    if comp_item_id.as_deref() != Some(siid.as_str()) {
-                        continue;
-                    }
-                } else if comp_call.call_id.is_some() || comp_item_id.is_some() {
-                    continue;
-                }
-                if let (Some(siid), Some(ciid)) = (slot_item_id.as_deref(), comp_item_id.as_deref())
-                    && siid != ciid
-                {
-                    continue;
-                }
-                candidates.push(j);
-            }
-            if candidates.len() != 1 {
-                return None;
-            }
-            let matched_idx = candidates[0];
-            claimed[matched_idx] = true;
-            matched_streamed_tools.push((slot_out_idx, matched_idx));
-        }
-        let all_tools_claimed = claimed.iter().all(|&c| c);
-        if all_tools_claimed && snap.message_slots.is_empty() {
-            let mut seen_tool_indices: HashSet<u64> =
-                HashSet::with_capacity(matched_streamed_tools.len());
-            let mut ordered_tools: Vec<(u64, usize)> =
-                Vec::with_capacity(matched_streamed_tools.len());
-            for (slot_out_idx_opt, matched_j) in matched_streamed_tools {
-                let Some(tool_idx) = slot_out_idx_opt else {
-                    return None;
-                };
-                if seen_msg_indices.contains(&tool_idx) || !seen_tool_indices.insert(tool_idx) {
-                    return None;
-                }
-                ordered_tools.push((tool_idx, matched_j));
-            }
-            ordered_tools.sort_by_key(|(tool_idx, _)| *tool_idx);
-            let mut last_matched_j: Option<usize> = None;
-            for &(_, matched_j) in &ordered_tools {
-                if last_matched_j.is_some_and(|prev| matched_j <= prev) {
-                    return None;
-                }
-                last_matched_j = Some(matched_j);
-            }
-            let mut indexed_segments: Vec<(u64, usize, OrderedAssistantSegment)> =
-                Vec::with_capacity(validated_texts.len() + ordered_tools.len());
-            let mut seq = 0usize;
-            for (msg_idx, _, txt) in validated_texts {
-                indexed_segments.push((msg_idx, seq, OrderedAssistantSegment::Text(txt)));
-                seq += 1;
-            }
-            for (tool_idx, matched_j) in ordered_tools {
-                indexed_segments.push((
-                    tool_idx,
-                    seq,
-                    OrderedAssistantSegment::Tool(snap.tools[matched_j].2.clone()),
-                ));
-                seq += 1;
-            }
-            indexed_segments.sort_by_key(|(out_idx, order, _)| (*out_idx, *order));
-            let combined: Vec<OrderedAssistantSegment> = indexed_segments
-                .into_iter()
-                .map(|(_, _, seg)| seg)
-                .collect();
-            return Some(normalize_ordered_assistant_segments(combined));
-        }
-        // Index-aligned merge (required whenever completion-only tools exist OR `response.output`
-        // includes message slots): validate every streamed message and streamed tool against
-        // `snap`'s output array indices, then emit all messages + all completion tools ordered by
-        // validated `output_index`.
-        let tool_indices: HashSet<u64> = snap.tools.iter().map(|(idx, _, _)| *idx).collect();
-        for &(slot_out_idx_opt, matched_j) in &matched_streamed_tools {
-            let comp_out_idx = snap.tools[matched_j].0;
-            if let Some(s_idx) = slot_out_idx_opt
-                && s_idx != comp_out_idx
-            {
-                return None;
-            }
-            if seen_msg_indices.contains(&comp_out_idx) {
-                return None;
-            }
-        }
-        let mut indexed_segments: Vec<(u64, usize, OrderedAssistantSegment)> =
-            Vec::with_capacity(validated_texts.len() + snap.tools.len());
-        let mut seq = 0usize;
-        for (msg_idx, slot_item_id, txt) in validated_texts {
-            if tool_indices.contains(&msg_idx) || (msg_idx as usize) >= snap.output_len {
-                return None;
-            }
-            let Some(comp_msg_item_id) = snap.message_slots.get(&msg_idx) else {
-                return None;
-            };
-            if let (Some(siid), Some(ciid)) = (slot_item_id.as_deref(), comp_msg_item_id.as_deref())
-                && siid != ciid
-            {
-                return None;
-            }
-            indexed_segments.push((msg_idx, seq, OrderedAssistantSegment::Text(txt)));
-            seq += 1;
-        }
-        for (tool_idx, _, tool_call) in snap.tools {
-            if seen_msg_indices.contains(&tool_idx) {
-                return None;
-            }
-            indexed_segments.push((tool_idx, seq, OrderedAssistantSegment::Tool(tool_call)));
-            seq += 1;
-        }
-        indexed_segments.sort_by_key(|(out_idx, order, _)| (*out_idx, *order));
-        let combined: Vec<OrderedAssistantSegment> = indexed_segments
-            .into_iter()
-            .map(|(_, _, seg)| seg)
-            .collect();
-        return Some(normalize_ordered_assistant_segments(combined));
-    }
-
-    let mut out: Vec<OrderedAssistantSegment> = Vec::new();
-    for slot in anthropic_slots {
-        match slot {
-            AnthropicSlot::Text(s) => out.push(OrderedAssistantSegment::Text(s)),
-            AnthropicSlot::Tool {
-                kind,
-                name,
-                call_id,
-                server_label,
-                initial_input,
-                partial_json,
-                alias_conflict,
-            } => {
-                let args_canonical = if !partial_json.trim().is_empty() {
-                    canonicalize_tool_args_str(&partial_json)
-                } else {
-                    initial_input
-                };
-                out.push(OrderedAssistantSegment::Tool(CanonicalToolCall {
-                    kind,
-                    name,
-                    call_id,
-                    server_label,
-                    args_canonical,
-                    alias_conflict,
-                }));
-            }
-        }
-    }
-    if !chat_text.is_empty() {
-        out.push(OrderedAssistantSegment::Text(chat_text));
-    }
-    for (_, entry) in chat_tools {
-        let args_canonical = canonicalize_tool_args_str(&entry.args_buf)
-            .or_else(|| entry.raw_args_val.as_ref().and_then(canonicalize_tool_args_value));
-        let kind = entry.kind.unwrap_or_else(|| "function".to_string());
-        if let Some(name) = entry.name {
-            out.push(OrderedAssistantSegment::Tool(CanonicalToolCall {
-                kind,
-                name,
-                call_id: entry.call_id,
-                server_label: entry.server_label,
-                args_canonical,
-                alias_conflict: entry.alias_conflict,
-            }));
-        } else if entry.call_id.is_some() || args_canonical.is_some() || entry.alias_conflict {
-            out.push(OrderedAssistantSegment::Tool(CanonicalToolCall {
-                kind,
-                name: "tool_call".to_string(),
-                call_id: entry.call_id,
-                server_label: entry.server_label,
-                args_canonical,
-                alias_conflict: entry.alias_conflict,
-            }));
-        }
-    }
-    for (_, entry) in chat_legacy_fn {
-        let args_canonical = canonicalize_tool_args_str(&entry.args_buf)
-            .or_else(|| entry.raw_args_val.as_ref().and_then(canonicalize_tool_args_value));
-        if let Some(name) = entry.name {
-            out.push(OrderedAssistantSegment::Tool(CanonicalToolCall {
-                kind: "legacy_function_call".to_string(),
-                name,
-                call_id: None,
-                server_label: None,
-                args_canonical,
-                alias_conflict: entry.alias_conflict,
-            }));
-        } else if args_canonical.is_some() || entry.alias_conflict {
-            out.push(OrderedAssistantSegment::Tool(CanonicalToolCall {
-                kind: "legacy_function_call".to_string(),
-                name: "function_call".to_string(),
-                call_id: None,
-                server_label: None,
-                args_canonical,
-                alias_conflict: entry.alias_conflict,
-            }));
-        }
-    }
-    out.extend(direct_segments);
-    for slot in responses_slots {
-        match slot {
-            ResponsesSlot::Message {
-                delta_text,
-                done_text,
-                finalized_text,
-                ..
-            } => {
-                let txt = if !delta_text.is_empty() {
-                    delta_text
-                } else if let Some(ft) = finalized_text
-                    && !ft.is_empty()
-                {
-                    ft
-                } else {
-                    done_text
-                };
-                if !txt.is_empty() {
-                    out.push(OrderedAssistantSegment::Text(txt));
-                }
-            }
-            ResponsesSlot::Tool {
-                mut call,
-                args_buf,
-                has_args_buf,
-                finalized,
-                ..
-            } => {
-                if let Some(fin) = finalized {
-                    out.push(OrderedAssistantSegment::Tool(fin));
-                } else {
-                    if call.kind == "custom_tool_call" {
-                        if has_args_buf {
-                            call.args_canonical =
-                                Some(canonicalize_json_value(&Value::String(args_buf)));
+                    if let Some(fin) = finalized {
+                        out.push(OrderedAssistantSegment::Tool(fin));
+                    } else {
+                        if call.kind == "custom_tool_call" {
+                            if has_args_buf {
+                                call.args_canonical =
+                                    Some(canonicalize_json_value(&Value::String(args_buf)));
+                            }
+                        } else if !args_buf.trim().is_empty() {
+                            call.args_canonical = canonicalize_tool_args_str(&args_buf);
                         }
-                    } else if !args_buf.trim().is_empty() {
-                        call.args_canonical = canonicalize_tool_args_str(&args_buf);
+                        out.push(OrderedAssistantSegment::Tool(call));
                     }
-                    out.push(OrderedAssistantSegment::Tool(call));
                 }
             }
         }
-    }
 
-    Some(normalize_ordered_assistant_segments(out))
+        Some(normalize_ordered_assistant_segments(out))
+    }
 }
 
 const MAX_PENDING_SERVER_CALLS: usize = 64;
@@ -8147,144 +8023,157 @@ fn anthropic_replay_digest(mut blocks: Vec<Value>, tool_defaults_mask: u8) -> Op
     ))
 }
 
-impl AnthropicReplay {
-    fn from_response(
-        body: &[u8],
-        framing: ResponseBodyFraming,
-        inherited: &[[u8; 48]],
-        tool_defaults_mask: u8,
-    ) -> Option<Self> {
-        if inherited.len() > MAX_PENDING_SERVER_CALLS {
-            return None;
+#[derive(Default)]
+struct ReplayStream {
+    blocks: Vec<Value>,
+    stop_was_pause: Option<bool>,
+    required: bool,
+    valid: bool,
+    input_json: Zeroizing<String>,
+    active: Option<u64>,
+}
+
+impl ReplayStream {
+    fn new() -> Self {
+        Self {
+            valid: true,
+            ..Default::default()
         }
-        let mut blocks = Vec::new();
-        let mut stop_was_pause = None;
-        let mut required = false;
-        let mut valid = true;
-        let mut input_json = Zeroizing::new(String::new());
-        let mut active = None;
-        for_each_policy_event_json_with_meta(body, framing, |meta, ev| {
-            if !meta.is_recognized_output_event
-                || !(meta.resolved_event_type.is_none()
-                    && ev["stop_reason"].is_string()
-                    && ev["content"].is_array()
-                    || matches!(
-                        meta.resolved_event_type.as_deref(),
-                        Some(
-                            "message"
-                                | "message_start"
-                                | "message_delta"
-                                | "message_stop"
-                                | "content_block_start"
-                                | "content_block_delta"
-                                | "content_block_stop"
-                        )
-                    ))
-            {
-                return;
+    }
+
+    fn observe(&mut self, meta: &PolicyEventMeta, ev: &Value) {
+        if !meta.is_recognized_output_event
+            || !(meta.resolved_event_type.is_none()
+                && ev["stop_reason"].is_string()
+                && ev["content"].is_array()
+                || matches!(
+                    meta.resolved_event_type.as_deref(),
+                    Some(
+                        "message"
+                            | "message_start"
+                            | "message_delta"
+                            | "message_stop"
+                            | "content_block_start"
+                            | "content_block_delta"
+                            | "content_block_stop"
+                    )
+                ))
+        {
+            return;
+        }
+        let reason = match meta.resolved_event_type.as_deref() {
+            Some("message_delta") => ev.pointer("/delta/stop_reason"),
+            None | Some("message") => ev.get("stop_reason"),
+            _ => None,
+        };
+        if let Some(reason) = reason.and_then(Value::as_str) {
+            let pause = reason.trim().eq_ignore_ascii_case("pause_turn");
+            self.valid &= self.stop_was_pause.is_none();
+            self.stop_was_pause = Some(pause);
+            self.required |= pause;
+        }
+        if let Some(arr) = ev
+            .get("content")
+            .or_else(|| ev.pointer("/message/content"))
+            .and_then(Value::as_array)
+        {
+            self.required |= arr
+                .iter()
+                .any(|b| b["type"].as_str().is_some_and(anthropic_server_result));
+            self.valid &= self.blocks.is_empty();
+            self.blocks.extend(arr.iter().cloned());
+        }
+        match meta.resolved_event_type.as_deref() {
+            Some("content_block_start") => {
+                let Some(block) = ev.get("content_block").filter(|b| b.is_object()) else {
+                    self.valid = false;
+                    return;
+                };
+                self.required |= block["type"].as_str().is_some_and(anthropic_server_result);
+                self.valid &=
+                    self.active.is_none() && ev["index"].as_u64() == Some(self.blocks.len() as u64);
+                self.active = Some(self.blocks.len() as u64);
+                self.blocks.push(block.clone());
             }
-            let reason = match meta.resolved_event_type.as_deref() {
-                Some("message_delta") => ev.pointer("/delta/stop_reason"),
-                None | Some("message") => ev.get("stop_reason"),
-                _ => None,
-            };
-            if let Some(reason) = reason.and_then(Value::as_str) {
-                let pause = reason.trim().eq_ignore_ascii_case("pause_turn");
-                valid &= stop_was_pause.is_none();
-                stop_was_pause = Some(pause);
-                required |= pause;
-            }
-            if let Some(arr) = ev
-                .get("content")
-                .or_else(|| ev.pointer("/message/content"))
-                .and_then(Value::as_array)
-            {
-                required |= arr
-                    .iter()
-                    .any(|b| b["type"].as_str().is_some_and(anthropic_server_result));
-                valid &= blocks.is_empty();
-                blocks.extend(arr.iter().cloned());
-            }
-            match meta.resolved_event_type.as_deref() {
-                Some("content_block_start") => {
-                    let Some(block) = ev.get("content_block").filter(|b| b.is_object()) else {
-                        valid = false;
-                        return;
-                    };
-                    required |= block["type"].as_str().is_some_and(anthropic_server_result);
-                    valid &= active.is_none() && ev["index"].as_u64() == Some(blocks.len() as u64);
-                    active = Some(blocks.len() as u64);
-                    blocks.push(block.clone());
-                }
-                Some("content_block_delta") => {
-                    valid &= active.is_some() && active == ev["index"].as_u64();
-                    let Some(block) = blocks.last_mut().filter(|b| b.is_object()) else {
-                        valid = false;
-                        return;
-                    };
-                    let delta = &ev["delta"];
-                    match delta["type"].as_str() {
-                        Some("input_json_delta") => {
-                            if let Some(s) = delta["partial_json"].as_str() {
-                                input_json.push_str(s);
-                            } else {
-                                valid = false;
-                            }
-                        }
-                        Some("text_delta" | "thinking_delta" | "signature_delta") => {
-                            let key = delta["type"].as_str().unwrap().trim_end_matches("_delta");
-                            if block.get(key).is_none() {
-                                block[key] = Value::String(String::new());
-                            }
-                            if let (Some(Value::String(out)), Some(s)) =
-                                (block.get_mut(key), delta[key].as_str())
-                            {
-                                out.push_str(s);
-                            } else {
-                                valid = false;
-                            }
-                        }
-                        Some("citations_delta") if delta["citation"].is_object() => {
-                            if block.get("citations").is_none() {
-                                block["citations"] = Value::Array(Vec::new());
-                            }
-                            if let Some(c) = block["citations"].as_array_mut() {
-                                c.push(delta["citation"].clone());
-                            } else {
-                                valid = false;
-                            }
-                        }
-                        _ => valid = false,
-                    }
-                }
-                Some("content_block_stop") => {
-                    valid &= active.is_some() && active.take() == ev["index"].as_u64();
-                    if !input_json.is_empty() {
-                        if let (Some(block), Ok(input)) = (
-                            blocks.last_mut().filter(|b| b.is_object()),
-                            parse_json_value_no_duplicate_keys(input_json.as_bytes()),
-                        ) {
-                            if block
-                                .get("input")
-                                .is_none_or(|v| v.as_object().is_none_or(|m| !m.is_empty()))
-                            {
-                                valid = false;
-                            }
-                            block["input"] = input;
+            Some("content_block_delta") => {
+                self.valid &= self.active.is_some() && self.active == ev["index"].as_u64();
+                let Some(block) = self.blocks.last_mut().filter(|b| b.is_object()) else {
+                    self.valid = false;
+                    return;
+                };
+                let delta = &ev["delta"];
+                match delta["type"].as_str() {
+                    Some("input_json_delta") => {
+                        if let Some(s) = delta["partial_json"].as_str() {
+                            self.input_json.push_str(s);
                         } else {
-                            valid = false;
+                            self.valid = false;
                         }
-                        input_json.zeroize();
                     }
+                    Some("text_delta" | "thinking_delta" | "signature_delta") => {
+                        let key = delta["type"].as_str().unwrap().trim_end_matches("_delta");
+                        if block.get(key).is_none() {
+                            block[key] = Value::String(String::new());
+                        }
+                        if let (Some(Value::String(out)), Some(s)) =
+                            (block.get_mut(key), delta[key].as_str())
+                        {
+                            out.push_str(s);
+                        } else {
+                            self.valid = false;
+                        }
+                    }
+                    Some("citations_delta") if delta["citation"].is_object() => {
+                        if block.get("citations").is_none() {
+                            block["citations"] = Value::Array(Vec::new());
+                        }
+                        if let Some(c) = block["citations"].as_array_mut() {
+                            c.push(delta["citation"].clone());
+                        } else {
+                            self.valid = false;
+                        }
+                    }
+                    _ => self.valid = false,
                 }
-                _ => {}
             }
-        });
+            Some("content_block_stop") => {
+                self.valid &= self.active.is_some() && self.active.take() == ev["index"].as_u64();
+                if !self.input_json.is_empty() {
+                    if let (Some(block), Ok(input)) = (
+                        self.blocks.last_mut().filter(|b| b.is_object()),
+                        parse_json_value_no_duplicate_keys(self.input_json.as_bytes()),
+                    ) {
+                        if block
+                            .get("input")
+                            .is_none_or(|v| v.as_object().is_none_or(|m| !m.is_empty()))
+                        {
+                            self.valid = false;
+                        }
+                        block["input"] = input;
+                    } else {
+                        self.valid = false;
+                    }
+                    self.input_json.zeroize();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(self, inherited: &[[u8; 48]], tool_defaults_mask: u8) -> Option<AnthropicReplay> {
+        let Self {
+            blocks,
+            stop_was_pause,
+            required,
+            valid,
+            active,
+            ..
+        } = self;
         let paused = stop_was_pause == Some(true);
         let has_server_call = blocks.iter().any(|b| b["type"] == "server_tool_use");
         let mut pending = inherited.to_vec();
         if !required && !has_server_call && pending.is_empty() {
-            return Some(Self::default());
+            return Some(AnthropicReplay::default());
         }
         if !valid || active.is_some() || (required && blocks.is_empty()) {
             return None;
@@ -8309,7 +8198,7 @@ impl AnthropicReplay {
                 completed.insert(hash);
             }
         }
-        Some(Self {
+        Some(AnthropicReplay {
             digest: if required {
                 Some(anthropic_replay_digest(blocks, tool_defaults_mask)?)
             } else {
@@ -8319,6 +8208,23 @@ impl AnthropicReplay {
             pending_server_calls: pending,
             tool_defaults_mask: if required { tool_defaults_mask } else { 0 },
         })
+    }
+
+}
+
+impl AnthropicReplay {
+    fn from_response(
+        body: &[u8],
+        framing: ResponseBodyFraming,
+        inherited: &[[u8; 48]],
+        tool_defaults_mask: u8,
+    ) -> Option<Self> {
+        if inherited.len() > MAX_PENDING_SERVER_CALLS {
+            return None;
+        }
+        let mut stream = ReplayStream::new();
+        for_each_policy_event_json_with_meta(body, framing, |meta, ev| stream.observe(meta, ev));
+        stream.finish(inherited, tool_defaults_mask)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11613,7 +11519,10 @@ fn hash_thought_text_sha384(trimmed_text: &str) -> Option<[u8; 48]> {
 }
 
 fn compute_transcript_prefix_hash_sha384(items: &[Value], field: &str) -> [u8; 48] {
-    let mut acc = sha384_bytes(PREFIX_CHAIN_SEED_DOMAIN);
+    fold_transcript_suffix(sha384_bytes(PREFIX_CHAIN_SEED_DOMAIN), items, field)
+}
+
+fn fold_transcript_suffix(mut acc: [u8; 48], items: &[Value], field: &str) -> [u8; 48] {
     for item in items {
         let item_hash = hash_normalized_transcript_item_sha384(item, field);
         let mut hasher = Sha384::new();
@@ -11882,10 +11791,150 @@ struct TurnContinuityAnchor {
     last_response_id_sha384: Option<[u8; 48]>,
 }
 
+struct ContinuityResponse {
+    text: String,
+    thought: GeminiThoughtMetadata,
+    thinking: Vec<CanonicalAnthropicThinkingBlock>,
+    reasoning: Vec<[u8; 48]>,
+    tools: Vec<CanonicalToolCall>,
+    ordered: Vec<OrderedAssistantSegment>,
+    response_id: Option<String>,
+}
+
+/// Feed each policy event to the consumers immediately. Never retain a list of
+/// parsed events. Whole JSON takes precedence per projection, including Auto's
+/// single-event fallback for missing text, empty tools or empty segments.
+impl ContinuityResponse {
+    fn extract(
+        body: &[u8],
+        preview: &str,
+        framing: ResponseBodyFraming,
+        mut replay: Option<&mut ReplayStream>,
+    ) -> Option<Self> {
+        if body.len() > MAX_BODY_BYTES {
+            return None;
+        }
+        let whole = try_parse_whole_response_json(body, framing);
+        let stream_only = whole.is_none() && framing != ResponseBodyFraming::Json;
+        let whole_text = whole
+            .as_ref()
+            .and_then(extract_assistant_text_from_json_response);
+        let whole_tools = whole
+            .as_ref()
+            .map(extract_tool_calls_from_json_response)
+            .unwrap_or_default();
+        let whole_ordered = whole
+            .as_ref()
+            .map(|value| {
+                normalize_ordered_assistant_segments(
+                    extract_ordered_assistant_segments_from_json_value(value),
+                )
+            })
+            .unwrap_or_default();
+        let fallback = framing != ResponseBodyFraming::Json;
+        let stream_tools = fallback && whole_tools.is_empty();
+        let stream_ordered = fallback && whole_ordered.is_empty();
+        let mut text = AssistantTextStream::default();
+        let mut thought = GeminiThoughtMetadata::default();
+        let mut thinking = ThinkingStream::default();
+        let mut reasoning = ReasoningStream::default();
+        let mut chat = ChatToolAccumulator::default();
+        let mut tools = ToolStream::default();
+        let mut ordered = OrderedStream::default();
+        let mut ids = ResponseIds::default();
+
+        for_each_policy_event_json_with_meta(body, framing, |meta, ev| {
+            if let Some(replay) = replay.as_deref_mut() {
+                replay.observe(meta, ev);
+            }
+            if stream_only {
+                ids.observe(meta, ev);
+                if meta.is_recognized_output_event {
+                    collect_gemini_thought_metadata_from_recognized_json_object(ev, &mut thought);
+                }
+                thinking.observe(meta, ev);
+                reasoning.observe(meta, ev, framing);
+            }
+            if fallback && whole_text.is_none() {
+                text.observe(meta, ev, framing);
+            }
+            if stream_tools || stream_ordered {
+                chat.observe(meta, ev);
+            }
+            if stream_tools {
+                tools.observe(meta, ev, framing);
+            }
+            if stream_ordered {
+                ordered.observe(meta, ev, framing);
+            }
+        });
+
+        let (thinking, reasoning, response_id) = if let Some(value) = whole.as_ref() {
+            collect_gemini_thought_metadata_from_json(value, &mut thought);
+            let mut blocks = Vec::new();
+            collect_anthropic_thinking_blocks_from_json(value, &mut blocks);
+            (
+                blocks,
+                extract_openai_reasoning_digests_from_json_value(value)?,
+                ResponseIds::whole(value),
+            )
+        } else {
+            (thinking.finish(), reasoning.finish()?, ids.found)
+        };
+        let chat: Vec<_> = chat.finish().collect();
+        let tools = if stream_tools {
+            tools.finish(chat.iter().cloned())
+        } else {
+            whole_tools
+        };
+        if tools.len() > MAX_ANCHOR_TOOL_CALLS {
+            return None;
+        }
+        let ordered = if body.is_empty() && !preview.trim().is_empty() {
+            vec![OrderedAssistantSegment::Text(preview.trim().to_owned())]
+        } else if stream_ordered {
+            ordered.finish(chat.into_iter())?
+        } else {
+            whole_ordered
+        };
+        let text = if body.is_empty() {
+            preview.to_owned()
+        } else {
+            whole_text.unwrap_or_else(|| text.finish())
+        };
+        Some(Self {
+            text,
+            thought,
+            thinking,
+            reasoning,
+            tools,
+            ordered,
+            response_id,
+        })
+    }
+}
+
+/// A checked prefix travels with the exact immutable request it came from.
+/// New turns and response-ID continuations start from the domain seed.
+#[derive(Clone, Copy)]
+struct AnchorRequest<'a> {
+    value: &'a Value,
+    prefix: Option<(usize, [u8; 48])>,
+}
+
+impl<'a> From<&'a Value> for AnchorRequest<'a> {
+    fn from(value: &'a Value) -> Self {
+        Self {
+            value,
+            prefix: None,
+        }
+    }
+}
+
 impl TurnContinuityAnchor {
     #[allow(clippy::too_many_arguments)]
-    fn from_turn_with_opts(
-        req_val: &Value,
+    fn from_turn_with_opts<'a>(
+        request: impl Into<AnchorRequest<'a>>,
         host: Option<&str>,
         target: Option<&str>,
         resp_bytes: &[u8],
@@ -11897,6 +11946,10 @@ impl TurnContinuityAnchor {
         inherited_server_calls: &[[u8; 48]],
         prior_attested_file_path_hashes: &[[u8; 48]],
     ) -> Option<Self> {
+        let AnchorRequest {
+            value: req_val,
+            prefix,
+        } = request.into();
         if !req_val.is_object() {
             return None;
         }
@@ -11916,7 +11969,10 @@ impl TurnContinuityAnchor {
                 let prev_primary_cwd = (field == "messages")
                     .then(|| extract_latest_attested_primary_cwd(&items))
                     .flatten();
-                let prefix_hash = compute_transcript_prefix_hash_sha384(&items, field);
+                let prefix_hash = match prefix {
+                    Some((count, digest)) => fold_transcript_suffix(digest, &items[count..], field),
+                    None => compute_transcript_prefix_hash_sha384(&items, field),
+                };
                 let len = items.len();
                 let prev_messages = (field == "messages").then_some(items);
                 (Some(field), prefix_hash, len, prev_primary_cwd, prev_messages)
@@ -11942,13 +11998,25 @@ impl TurnContinuityAnchor {
         // [R8-Pr-M6 / R9-Pr-H2] Preserve an empty canonical assistant answer whenever `resp_bytes`
         // is non-empty using authenticated `response_framing`; ONLY fall back to `resp_preview`
         // when `resp_bytes` is empty.
-        let extracted =
-            extract_assistant_text_from_response_with_framing(resp_bytes, response_framing);
-        let expected_ref = if resp_bytes.is_empty() {
-            resp_preview.trim()
-        } else {
-            extracted.trim()
-        };
+        if inherited_server_calls.len() > MAX_PENDING_SERVER_CALLS {
+            return None;
+        }
+        let mut replay = ReplayStream::new();
+        let ContinuityResponse {
+            text,
+            thought: thought_meta,
+            thinking: anthropic_thinking,
+            reasoning: reasoning_digests_sha384,
+            tools: raw_tools,
+            ordered: raw_ordered,
+            response_id,
+        } = ContinuityResponse::extract(
+            resp_bytes,
+            resp_preview,
+            response_framing,
+            Some(&mut replay),
+        )?;
+        let expected_ref = text.trim();
         let (expected_assistant_text_sha384, expected_assistant_empty) =
             if expected_ref.is_empty() {
                 (None, true)
@@ -11956,26 +12024,12 @@ impl TurnContinuityAnchor {
                 (Some(hash_assistant_text_sha384(expected_ref)), false)
             };
 
-        let thought_meta =
-            extract_gemini_thought_metadata_from_response_with_framing(resp_bytes, response_framing);
         let expected_thought_signatures_sha384 =
             hash_thought_signatures_sha384(&thought_meta.thought_signatures);
         let expected_thought_text_sha384 =
             hash_thought_text_sha384(thought_meta.thought_text.trim());
-        let anthropic_thinking = extract_anthropic_thinking_blocks_from_response_with_framing(
-            resp_bytes,
-            response_framing,
-        );
         let expected_anthropic_thinking_sha384 =
             hash_anthropic_thinking_sha384(&anthropic_thinking);
-        // [R8-Pr-H4 / R9-Pr-H2] Extract bounded ordered SHA-384 digests of OpenAI Responses
-        // `reasoning` items (returning `None` fail-closed unanchorable if > `MAX_ANCHOR_REASONING_ITEMS`).
-        let reasoning_digests_sha384 =
-            extract_openai_reasoning_digests_from_response_with_framing(
-                resp_bytes,
-                response_framing,
-            )?;
-
         let is_anth_messages_endpoint = is_anthropic_messages_endpoint(req_val, host, target);
         let anthropic_tool_defaults_mask = if is_anth_messages_endpoint {
             extract_anthropic_verified_tool_defaults_mask(req_val)
@@ -11983,19 +12037,10 @@ impl TurnContinuityAnchor {
             0
         };
 
-        let raw_tools = extract_tool_calls_from_response_with_framing(resp_bytes, response_framing);
-        if raw_tools.len() > MAX_ANCHOR_TOOL_CALLS {
-            return None;
-        }
         let expected_tool_calls: Vec<AnchorToolCall> = raw_tools
             .iter()
             .map(|tc| AnchorToolCall::from_canonical(tc, anthropic_tool_defaults_mask))
             .collect();
-        let raw_ordered = extract_ordered_assistant_segments_from_response_with_framing(
-            resp_bytes,
-            resp_preview,
-            response_framing,
-        )?;
         let mut expected_ordered_segments: Vec<AnchorSegmentSlot> =
             Vec::with_capacity(raw_ordered.len());
         let mut ordered_tool_idx = 0usize;
@@ -12024,10 +12069,7 @@ impl TurnContinuityAnchor {
                     .then(|| hash_response_id_sha384(&id))
             }
             ResponseIdSource::Authoritative(None) => None,
-            ResponseIdSource::ExtractFromBody => {
-                extract_response_id_from_response_with_framing(resp_bytes, response_framing)
-                    .map(|id| hash_response_id_sha384(&id))
-            }
+            ResponseIdSource::ExtractFromBody => response_id.map(|id| hash_response_id_sha384(&id)),
         };
 
         let expected_bash_cwd_updates = if is_anth_messages_endpoint {
@@ -12059,12 +12101,8 @@ impl TurnContinuityAnchor {
             };
 
         Some(Self {
-            anthropic_replay: AnthropicReplay::from_response(
-                resp_bytes,
-                response_framing,
-                inherited_server_calls,
-                anthropic_tool_defaults_mask,
-            )?,
+            anthropic_replay: replay
+                .finish(inherited_server_calls, anthropic_tool_defaults_mask)?,
             is_anthropic_messages_endpoint: is_anth_messages_endpoint,
             anthropic_tool_defaults_mask,
             expected_bash_cwd_updates,
@@ -12138,6 +12176,17 @@ impl TurnContinuityAnchor {
         target: Option<&str>,
         allow_previous_response_id: bool,
     ) -> Result<(), &'static str> {
+        self.check_continuation_with_prefix(curr_val, host, target, allow_previous_response_id)
+            .map(|_| ())
+    }
+
+    fn check_continuation_with_prefix<'a>(
+        &self,
+        curr_val: &'a Value,
+        host: Option<&str>,
+        target: Option<&str>,
+        allow_previous_response_id: bool,
+    ) -> Result<AnchorRequest<'a>, &'static str> {
         if !curr_val.is_object() || !result_transcript_is_scoped(curr_val, host, target) {
             return Err("context_digest_mismatch");
         }
@@ -12188,7 +12237,7 @@ impl TurnContinuityAnchor {
                         .ct_eq(&self.context_digest_sha384),
                 ) && !delta_input_has_disallowed_roles(curr_val)
                     && request_has_opaque_server_state_for_target(curr_val, target, true).is_none())
-                .then_some(())
+                .then_some(AnchorRequest::from(curr_val))
                 .ok_or("context_digest_mismatch")
             }
             Some(Value::Null) | None => {
@@ -12342,13 +12391,19 @@ impl TurnContinuityAnchor {
                             &actual.ordered_segments,
                             tool_defaults_mask,
                         )
-                        .then_some(())
+                        .then_some(AnchorRequest {
+                            value: curr_val,
+                            prefix: Some((self.item_count, actual_prefix_hash)),
+                        })
                         .ok_or("assistant_turn_mismatch");
                     }
                     return (actual.has_assistant
                         && actual.tool_calls.is_empty()
                         && actual.ordered_segments.is_empty())
-                    .then_some(())
+                    .then_some(AnchorRequest {
+                        value: curr_val,
+                        prefix: Some((self.item_count, actual_prefix_hash)),
+                    })
                     .ok_or("assistant_turn_mismatch");
                 }
                 let Some(exp_text_hash) = self.expected_assistant_text_sha384 else {
@@ -12379,7 +12434,10 @@ impl TurnContinuityAnchor {
                     &actual.ordered_segments,
                     tool_defaults_mask,
                 )
-                .then_some(())
+                .then_some(AnchorRequest {
+                    value: curr_val,
+                    prefix: Some((self.item_count, actual_prefix_hash)),
+                })
                 .ok_or("assistant_turn_mismatch")
             }
             Some(_) => Err("assistant_turn_mismatch"),
@@ -12431,7 +12489,7 @@ fn extract_initial_user_prompt_text(req_val: &Value) -> Option<String> {
             let allow_omitted_role_as_user =
                 matches!(field, "contents" | "request.contents");
             let mut wrapper = None;
-            for item in &items {
+            for item in items.iter() {
                 let role = item
                     .get("role")
                     .and_then(Value::as_str)
@@ -12628,7 +12686,7 @@ fn gunzip_bounded(compressed: &[u8]) -> Result<Vec<u8>> {
 fn decode_request_body_for_json<'a>(body: &'a [u8], encoding: &str) -> Result<Cow<'a, [u8]>> {
     let tokens: Vec<String> = encoding
         .split(',')
-        .map(|t| t.trim_matches(|c| c == ' ' || c == '\t').to_ascii_lowercase())
+        .map(|t| trim_http_ows(t).to_ascii_lowercase())
         .filter(|t| !t.is_empty())
         .collect();
 
@@ -12796,6 +12854,8 @@ pub struct TurnExecutionResult {
     pub strict_body_zk: bool,
     pub keep_alive_pooled: bool,
     pub response_keep_alive: bool,
+    /// First local write or flush failure. Verification and audit results remain valid.
+    pub local_delivery_error: Option<Arc<std::io::Error>>,
     pub anti_body_tamper_ok: Option<bool>,
     pub closed_audit: Option<ConnectionAuditReport>,
     pub prior_closed_audits: Vec<ConnectionAuditReport>,
@@ -12877,6 +12937,10 @@ impl fmt::Debug for TurnExecutionResult {
             .field("strict_body_zk", &self.strict_body_zk)
             .field("keep_alive_pooled", &self.keep_alive_pooled)
             .field("response_keep_alive", &self.response_keep_alive)
+            .field(
+                "local_delivery_error",
+                &self.local_delivery_error.as_ref().map(|e| e.kind()),
+            )
             .field("anti_body_tamper_ok", &self.anti_body_tamper_ok)
             .field("closed_audit", &self.closed_audit)
             .field("prior_closed_audits", &self.prior_closed_audits)
@@ -15830,6 +15894,65 @@ fn connection_uid(nonce: &[u8; 32], handshake_hash: &[u8], conn_id: u64) -> Stri
     hex::encode(hash.finalize())
 }
 
+/// Keep a typed handle for the PostgreSQL admission query when a concrete
+/// store is installed. Already-erased and custom stores use the trait's two
+/// read operations. All registrations go through the same store.
+#[derive(Clone)]
+pub struct VerifierStore {
+    store: Arc<dyn AsyncNullifierStore>,
+    #[cfg(feature = "postgres")]
+    postgres: Option<Arc<crate::postgres_nullifier::PostgresNullifierStore>>,
+}
+
+impl<T: AsyncNullifierStore + 'static> From<Arc<T>> for VerifierStore {
+    fn from(store: Arc<T>) -> Self {
+        Self {
+            #[cfg(feature = "postgres")]
+            postgres: (&store as &dyn std::any::Any).downcast_ref().cloned(),
+            store,
+        }
+    }
+}
+
+impl From<Arc<dyn AsyncNullifierStore>> for VerifierStore {
+    fn from(store: Arc<dyn AsyncNullifierStore>) -> Self {
+        Self {
+            store,
+            #[cfg(feature = "postgres")]
+            postgres: None,
+        }
+    }
+}
+
+impl std::ops::Deref for VerifierStore {
+    type Target = Arc<dyn AsyncNullifierStore>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.store
+    }
+}
+
+impl VerifierStore {
+    async fn check_ws_admission(
+        &self,
+        task: &str,
+        nullifier: &str,
+        quota: Option<&str>,
+    ) -> Result<bool> {
+        #[cfg(feature = "postgres")]
+        if let Some(store) = &self.postgres {
+            return store.check_ws_admission(task, nullifier, quota).await;
+        }
+        let duplicate = self.store.contains(task, nullifier).await?;
+        if !duplicate {
+            self.store
+                .check_capacity_for_new_entry(task, nullifier, quota)
+                .await?;
+        }
+        Ok(duplicate)
+    }
+}
+
 /// Configuration for the Verifier daemon handler.
 #[derive(Clone)]
 pub struct VerifierConfig {
@@ -15849,7 +15972,7 @@ pub struct VerifierConfig {
     /// Pluggable uniqueness store tracking attested `(task_id, nullifier)` pairs.
     /// Startup key/epoch binding (`verify_binding`) and membership-independent pre-auth capacity
     /// checks (`check_capacity_pre_auth`) dispatch directly through this trait object (`[R7-Pr-M11]`).
-    pub async_nullifier_store: Arc<dyn AsyncNullifierStore>,
+    pub async_nullifier_store: VerifierStore,
     nullifier_hmac_master_key: Option<Zeroizing<[u8; 32]>>,
     pub skip_per_conn_binding_check: bool,
     pq_handshake_sign_sem: Arc<Semaphore>,
@@ -15932,7 +16055,7 @@ impl VerifierConfig {
             prewarm_qs2_cots: DEFAULT_PREWARM_QS2_COTS,
             nullifier_epoch: DEFAULT_NULLIFIER_EPOCH.to_string(),
             enforce_unique_task_nullifier: false,
-            async_nullifier_store: Arc::new(SyncNullifierStoreAdapter(reg)),
+            async_nullifier_store: Arc::new(SyncNullifierStoreAdapter(reg)).into(),
             nullifier_hmac_master_key: None,
             skip_per_conn_binding_check: false,
             pq_handshake_sign_sem: Arc::new(Semaphore::new((cpus / 2).max(1))),
@@ -15969,8 +16092,8 @@ impl VerifierConfig {
         self.with_async_nullifier_store(Arc::new(SyncNullifierStoreAdapter(store)))
     }
 
-    pub fn with_async_nullifier_store(mut self, store: Arc<dyn AsyncNullifierStore>) -> Self {
-        self.async_nullifier_store = store;
+    pub fn with_async_nullifier_store(mut self, store: impl Into<VerifierStore>) -> Self {
+        self.async_nullifier_store = store.into();
         self.skip_per_conn_binding_check = false;
         self
     }
@@ -16221,15 +16344,6 @@ impl Drop for ZeroizingCow<'_> {
     }
 }
 
-fn link_anchor_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Canonicalizes an HTTP or WebSocket request target into a normalized path key for
 /// [`LinkAnchorCache`] consistently with `policy::normalize_target_path`: strips query/fragment,
 /// percent-decodes valid printable ASCII `%XX` bytes (excluding separator/dot/delimiters `/`, `\`,
@@ -16243,10 +16357,7 @@ fn normalize_link_anchor_target_path(target: &str) -> String {
         let b = bytes[i];
         if b == b'%'
             && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (
-                link_anchor_hex_nibble(bytes[i + 1]),
-                link_anchor_hex_nibble(bytes[i + 2]),
-            )
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
         {
             let dec = (hi << 4) | lo;
             if (0x21..=0x7e).contains(&dec)
@@ -17176,7 +17287,8 @@ fn process_ws_idle_control_bytes(
     let ws_msgs = decoder
         .feed(&completed_pt)
         .map_err(|e| format!("WS idle server frame decode error: {e:#}"))?;
-    if decoder.has_buffered_incomplete()
+    if decoder.has_pending_messages()
+        || decoder.has_buffered_incomplete()
         || ws_msgs
             .iter()
             .any(|m| matches!(m, WsMessage::Text(_) | WsMessage::Binary(_)))
@@ -17260,8 +17372,8 @@ struct ActiveTlsSession {
     client_seq: u64,
     server_traffic: Option<ServerTrafficState>,
     post_hs_buf: Vec<u8>,
-    last_request_body: Option<Vec<u8>>,
-    last_primary_request_body: Option<Vec<u8>>,
+    last_request_body: Option<Arc<Zeroizing<Vec<u8>>>>,
+    last_primary_request_body: Option<Arc<Zeroizing<Vec<u8>>>>,
     last_primary_target: Option<String>,
     last_primary_response_body: Option<Vec<u8>>,
     last_primary_response_preview: String,
@@ -17297,14 +17409,35 @@ struct ActiveTlsSession {
 }
 
 impl ActiveTlsSession {
-    /// Returns total raw request/response body bytes currently retained on this session across
-    /// all four retained buffers (`last_request_body`, `last_primary_request_body`,
+    fn process_post_handshake(&mut self, plaintext: &[u8], context: &str) -> Result<(), String> {
+        if self.post_hs_buf.len().saturating_add(plaintext.len()) > MAX_POST_HS_BUF_BYTES {
+            return Err(format!(
+                "post-handshake buffer exceeded {MAX_POST_HS_BUF_BYTES} bytes"
+            ));
+        }
+        self.post_hs_buf.extend_from_slice(plaintext);
+        drain_post_handshake_messages(
+            &mut self.post_hs_buf,
+            self.server_traffic
+                .as_mut()
+                .expect("server_traffic present"),
+            &mut self.force_close_after_turn,
+        )
+        .map_err(|e| format!("{context}post-handshake message error: {e:#}"))
+    }
+
+    /// Count logical retention slots independently even when WS requests share one allocation.
+    /// The four slots are (`last_request_body`, `last_primary_request_body`,
     /// `last_primary_response_body`, and `ws_state.last_response_body`).
     fn retained_body_bytes(&self) -> usize {
         self.last_request_body
             .as_ref()
-            .map_or(0, Vec::len)
-            .saturating_add(self.last_primary_request_body.as_ref().map_or(0, Vec::len))
+            .map_or(0, |body| body.len())
+            .saturating_add(
+                self.last_primary_request_body
+                    .as_ref()
+                    .map_or(0, |body| body.len()),
+            )
             .saturating_add(self.last_primary_response_body.as_ref().map_or(0, Vec::len))
             .saturating_add(
                 self.ws_state
@@ -17318,8 +17451,8 @@ impl ActiveTlsSession {
     /// `ws_state.last_response_body`) while preserving compact SHA-384 continuity anchors and
     /// `summary` metadata.
     fn clear_retained_turn_bodies(&mut self) {
-        zeroize_opt_vec(&mut self.last_request_body);
-        zeroize_opt_vec(&mut self.last_primary_request_body);
+        self.last_request_body = None;
+        self.last_primary_request_body = None;
         zeroize_opt_vec(&mut self.last_primary_response_body);
         self.last_primary_response_preview.zeroize();
         self.last_primary_response_preview.shrink_to_fit();
@@ -17792,6 +17925,220 @@ async fn run_verifier_connection_with_timeouts(
             }
         }
         send_ctrl_with_timeout(&mut ctrl.stream, msg, dur).await
+    }
+
+    async fn handle_turn_post_handshake(
+        ctrl: &mut VerifierCtrl,
+        session: &mut ActiveTlsSession,
+        plaintext: &[u8],
+        first_ordinal: u64,
+        conn_id: u64,
+        turn_id: u64,
+    ) -> Result<Option<String>> {
+        if let Err(message) = session.process_post_handshake(plaintext, "") {
+            session.close_for_turns();
+            return Ok(Some(message));
+        }
+        send_ctrl(
+            ctrl,
+            &ServerMsg::ResponseChunk {
+                first_ordinal,
+                consumed_through: session.record_ordinal,
+                conn_id,
+                turn_id,
+                plaintext: Vec::new(),
+                is_complete: false,
+                upstream_closed: false,
+            },
+        )
+        .await?;
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_record0<'a>(
+        session: &'a mut ActiveTlsSession,
+        ctrl: &VerifierCtrl,
+        seq: u64,
+        layout: &'a Record0Layout,
+        sid: [u8; 32],
+        task_id: Option<&str>,
+        spec: Option<&'a JwtNullifierSpec>,
+        salt: Option<[u8; 32]>,
+        label: &'static str,
+    ) -> Result<impl Future<Output = Result<crate::zk_engine::ServerRecord0Out>> + 'a> {
+        let jwt = spec.zip(salt).map(|(spec, salt)| {
+            (
+                spec,
+                derive_effective_qs2_salt(&session.host, task_id.unwrap_or_default(), &salt),
+            )
+        });
+        let dur = verifier_link_timeout_or_err(
+            ctrl.link_started,
+            ctrl.max_link_lifetime,
+            ctrl.op_timeout,
+        )?;
+        let state = session
+            .qs1_state
+            .as_mut()
+            .context("missing qs1_state on active session")?;
+        let ctx = session
+            .qs1_ctx
+            .as_mut()
+            .context("missing qs1_ctx on active session")?;
+        Ok(async move {
+            timeout(
+                dur,
+                state.prove_record0_with_nullifier(ctx, seq, layout, sid, jwt),
+            )
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "{label}prove_record0_with_nullifier timed out ({}s)",
+                    dur.as_secs()
+                )
+            })?
+        })
+    }
+
+    // Iterate in connection order, protecting every proof still referenced by
+    // a live session, a pending summary or a reconnect anchor.
+    fn warmup_proofs_to_evict<'a>(
+        ids: impl ExactSizeIterator<Item = &'a u64>,
+        limit: usize,
+        completed: &BTreeMap<u64, FinalizedSummaryState>,
+        sessions: &HashMap<u64, ActiveTlsSession>,
+        anchors: &LinkAnchorCache,
+    ) -> Vec<u64> {
+        let excess = ids.len().saturating_sub(limit);
+        ids.copied()
+            .filter(|&cid| {
+                !completed
+                    .values()
+                    .any(|s| s.inherited_fast_body_source_conn_id == Some(cid))
+                    && !sessions
+                        .values()
+                        .any(|s| s.summary.inherited_fast_body_source_conn_id == Some(cid))
+                    && !anchors
+                        .entries
+                        .iter()
+                        .any(|(_, e)| e.is_warmup_anchor && e.source_conn_id == cid)
+            })
+            .take(excess)
+            .collect()
+    }
+
+    struct TurnCompletion<'a> {
+        facts: &'a TurnSummaryInput,
+        kind: TurnKind,
+        request: &'a [u8],
+        response: &'a [u8],
+        body_commit_sha384: [u8; 48],
+        keep_alive_ok: bool,
+        buffered_plaintext: Zeroizing<Vec<u8>>,
+        upstream_closed: bool,
+        prev_z_forbidden: bool,
+    }
+
+    // Sign and size-check terminal evidence before releasing CBD bytes. Keep Z
+    // forbidden until the entire response chunk has been sent successfully.
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_turn(
+        ctrl: &mut VerifierCtrl,
+        session: &mut ActiveTlsSession,
+        anchors: &mut LinkAnchorCache,
+        turns_signed: &mut u64,
+        keypair: &Arc<PqDualKeypair>,
+        config: &VerifierConfig,
+        policy: ReleasePolicy,
+        turn: TurnCompletion<'_>,
+    ) -> Result<()> {
+        let TurnCompletion {
+            facts,
+            kind,
+            request,
+            response,
+            body_commit_sha384,
+            keep_alive_ok,
+            mut buffered_plaintext,
+            upstream_closed,
+            prev_z_forbidden,
+        } = turn;
+        let (conn_id, turn_id) = (facts.conn_id, facts.turn_index);
+        let mut turn_complete_msg = release_turn(
+            policy,
+            facts,
+            kind,
+            &session.summary,
+            request,
+            response,
+            body_commit_sha384,
+            keep_alive_ok,
+            keypair,
+            config,
+        )
+        .await?;
+        *turns_signed += u64::from(matches!(turn_complete_msg, ServerMsg::TurnComplete { .. }));
+        if bincode::serialized_size(&turn_complete_msg)? > MAX_CTRL_MSG_BYTES as u64 {
+            if let ServerMsg::TurnComplete {
+                signed_receipt_json,
+                ..
+            } = &mut turn_complete_msg
+            {
+                signed_receipt_json.zeroize();
+            }
+            session.close_for_error_and_evict(anchors);
+            send_ctrl(
+                ctrl,
+                &ServerMsg::Error {
+                    conn_id: Some(conn_id),
+                    message: "TurnComplete receipt exceeds MAX_CTRL_MSG_BYTES".into(),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+        if facts.commit_before_decrypt {
+            let first_ordinal = ctrl
+                .window
+                .as_ref()
+                .unwrap()
+                .credited
+                .checked_add(1)
+                .context("ordinal overflow")?;
+            let mut chunk_msg = ServerMsg::ResponseChunk {
+                first_ordinal,
+                consumed_through: session.record_ordinal,
+                conn_id,
+                turn_id,
+                plaintext: std::mem::take(&mut *buffered_plaintext),
+                is_complete: true,
+                upstream_closed,
+            };
+            let send_chunk_res = send_ctrl(ctrl, &chunk_msg).await;
+            if config.zero_retention
+                && let ServerMsg::ResponseChunk {
+                    ref mut plaintext, ..
+                } = chunk_msg
+            {
+                plaintext.zeroize();
+            }
+            send_chunk_res?;
+            session.z_disclosure_forbidden = prev_z_forbidden;
+        }
+
+        let send_tc_res = send_ctrl(ctrl, &turn_complete_msg).await;
+        if config.zero_retention {
+            if let ServerMsg::TurnComplete {
+                ref mut signed_receipt_json,
+                ..
+            } = turn_complete_msg
+            {
+                signed_receipt_json.zeroize();
+            }
+            session.clear_retained_turn_bodies();
+        }
+        send_tc_res
     }
 
     let link_started = Instant::now();
@@ -18957,7 +19304,7 @@ async fn run_verifier_connection_with_timeouts(
                 }
 
                 let body = Zeroizing::new(
-                    match decode_body_delta(session.last_request_body.as_deref(), &body_delta) {
+                    match decode_body_delta(session.last_request_body.as_ref().map(|body| body.as_slice()), &body_delta) {
                         Ok(b) => b,
                         Err(e) => {
                             consecutive_noop_msgs += 1;
@@ -19391,23 +19738,18 @@ async fn run_verifier_connection_with_timeouts(
                 } else {
                     None
                 };
-                let matched_reconnect_entry = if matched_reconnect_key.is_some() {
-                    parsed_req_val.as_ref().ok().and_then(|val| {
-                        link_last_primary_anchor
-                            .get_unreserved(&session.host, &task_id, false, &validated.target)
-                            .filter(|entry| {
-                                entry.anchor.verify_continuation_with_endpoint(
-                                    val,
-                                    Some(&session.host),
-                                    Some(&validated.target),
-                                    false,
-                                )
-                            })
-                            .cloned()
-                    })
-                } else {
-                    None
+                let check_anchor = |anchor: &TurnContinuityAnchor, allow_id| {
+                    anchor.check_continuation_with_prefix(
+                        parsed_req_val.as_ref().ok()?, Some(&session.host), Some(&validated.target), allow_id,
+                    ).ok()
                 };
+                let (matched_reconnect_entry, checked_reconnect) = matched_reconnect_key.as_ref()
+                    .and_then(|_| link_last_primary_anchor.get_unreserved(&session.host, &task_id, false, &validated.target))
+                    .and_then(|entry| {
+                        let checked = check_anchor(&entry.anchor, false)?;
+                        Some((entry.clone(), checked))
+                    })
+                    .unzip();
                 let is_reconnect_continuation = matched_reconnect_entry.is_some();
                 let turn_expected_reconnect_nullifier: Option<(String, String)> =
                     matched_reconnect_entry
@@ -19420,6 +19762,12 @@ async fn run_verifier_connection_with_timeouts(
                 let is_first_primary_turn =
                     session.summary.turns_count == 0 && !is_reconnect_continuation;
 
+                let checked_request = checked_reconnect.or_else(|| {
+                    if !is_primary || is_first_primary_turn || session.continuity_anchor_unavailable {
+                        return None;
+                    }
+                    check_anchor(session.continuity_anchor.as_ref()?, true)
+                });
                 let replay_anchor = matched_reconnect_entry.as_ref().map(|entry| &entry.anchor).or(session.continuity_anchor.as_ref());
                 let attested_pause = replay_anchor.is_some_and(|a| a.anthropic_replay.paused && parsed_req_val.as_ref().is_ok_and(|v|
                     anthropic_message_transcript(v, Some(&session.host), Some(&validated.target)) &&
@@ -19561,16 +19909,7 @@ async fn run_verifier_connection_with_timeouts(
                     // continuity anchor (e.g. tool-call cap exceeded).
                     false
                 } else {
-                    parsed_req_val.as_ref().is_ok_and(|val| {
-                        session.continuity_anchor.as_ref().is_some_and(|a| {
-                            a.verify_continuation_with_endpoint(
-                                val,
-                                Some(&session.host),
-                                Some(&validated.target),
-                                true,
-                            )
-                        })
-                    })
+                    checked_request.is_some()
                 };
 
                 // A valid response can finish at TLS close_notify, which clears the session
@@ -19634,6 +19973,11 @@ async fn run_verifier_connection_with_timeouts(
                     // forwarding, even when retained raw bodies are present!
                     let anchor_check = (|| {
                         if session.continuity_anchor_unavailable { return Err("assistant_turn_mismatch"); }
+                        // A same-session full transcript was already checked against this
+                        // exact anchor. Delta requests still require the stricter HTTP check.
+                        if !is_reconnect_continuation && checked_request.is_some_and(|r| r.prefix.is_some()) {
+                            return Ok(());
+                        }
                         let req = parsed_req_val.as_ref().map_err(|_| "prefix_hash_mismatch")?;
                         session.continuity_anchor.as_ref().ok_or("assistant_turn_mismatch")?
                             .check_continuation(req, Some(&session.host), Some(&validated.target),false)
@@ -19984,7 +20328,7 @@ async fn run_verifier_connection_with_timeouts(
                         sessions.get(&conn_id).map_or(0, |s| {
                             s.last_primary_request_body
                                 .as_ref()
-                                .map_or(0, Vec::len)
+                                .map_or(0, |body| body.len())
                                 .saturating_add(
                                     s.last_primary_response_body.as_ref().map_or(0, Vec::len),
                                 )
@@ -20105,13 +20449,13 @@ async fn run_verifier_connection_with_timeouts(
                 }
 
                 if config.zero_retention {
-                    zeroize_opt_vec(&mut session.last_request_body);
+                    session.last_request_body = None;
                 } else {
                     if is_primary {
-                        zeroize_opt_vec(&mut session.last_primary_request_body);
+                        session.last_primary_request_body = None;
                         zeroize_opt_vec(&mut session.last_primary_response_body);
                     }
-                    session.last_request_body = Some(body.to_vec());
+                    session.last_request_body = Some(Arc::new(Zeroizing::new(body.to_vec())));
                 }
                 if is_primary || task_id.is_some() {
                     session.bound_task_id.get_or_insert_with(|| task_id.clone());
@@ -20153,47 +20497,10 @@ async fn run_verifier_connection_with_timeouts(
                 .await?;
 
                 // 1. Record 0: 100% preventive Dual-QuickSilver + MASCOT OLE-GHASH (+ optional QS-2 JWT nullifier)!
-                let effective_tid = task_id.as_deref().unwrap_or("");
-                let jwt_arg = match (jwt_nullifier_spec.as_ref(), nullifier_salt) {
-                    (Some(spec), Some(salt)) => Some((
-                        spec,
-                        derive_effective_qs2_salt(&session.host, effective_tid, &salt),
-                    )),
-                    _ => None,
-                };
-                let rec0_timeout = verifier_link_timeout_or_err(
-                    link_started,
-                    max_link_lifetime,
-                    ctrl_op_timeout,
-                )?;
-                let rec0_res = {
-                    let qs1_state = session
-                        .qs1_state
-                        .as_mut()
-                        .ok_or_else(|| anyhow!("missing qs1_state on active session"))?;
-                    let qs1_ctx = session
-                        .qs1_ctx
-                        .as_mut()
-                        .ok_or_else(|| anyhow!("missing qs1_ctx on active session"))?;
-                    match timeout(
-                        rec0_timeout,
-                        qs1_state.prove_record0_with_nullifier(
-                            qs1_ctx,
-                            record0_seq,
-                            &layout,
-                            sid,
-                            jwt_arg,
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(res) => res,
-                        Err(_) => Err(anyhow!(
-                            "prove_record0_with_nullifier timed out ({}s)",
-                            rec0_timeout.as_secs()
-                        )),
-                    }
-                };
+                let rec0_res = prepare_record0(
+                    session, &ctrl, record0_seq, &layout, sid, task_id.as_deref(),
+                    jwt_nullifier_spec.as_ref(), nullifier_salt, "",
+                )?.await;
                 let rec0_out = match rec0_res {
                     Ok(out) => out,
                     Err(e) => {
@@ -20540,31 +20847,10 @@ async fn run_verifier_connection_with_timeouts(
                                 ));
                                 break;
                             }
-                            if session.post_hs_buf.len().saturating_add(pt.len())
-                                > MAX_POST_HS_BUF_BYTES
-                            {
+                            if let Err(message) = session.process_post_handshake(&pt, "pre-request ") {
                                 ctrl.window = None;
                                 session.close_for_error_and_evict(&mut link_last_primary_anchor);
-                                turn_error = Some(format!(
-                                    "post-handshake buffer exceeded {} bytes",
-                                    MAX_POST_HS_BUF_BYTES
-                                ));
-                                break;
-                            }
-                            session.post_hs_buf.extend_from_slice(&pt);
-                            if let Err(e) = drain_post_handshake_messages(
-                                &mut session.post_hs_buf,
-                                session
-                                    .server_traffic
-                                    .as_mut()
-                                    .expect("server_traffic present"),
-                                &mut session.force_close_after_turn,
-                            ) {
-                                ctrl.window = None;
-                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
-                                turn_error = Some(format!(
-                                    "pre-request post-handshake message error: {e:#}"
-                                ));
+                                turn_error = Some(message);
                                 break;
                             }
                             send_ctrl(
@@ -20616,41 +20902,12 @@ async fn run_verifier_connection_with_timeouts(
 
                             match inner_type {
                                 CONTENT_HANDSHAKE => {
-                                    if session.post_hs_buf.len().saturating_add(pt.len())
-                                        > MAX_POST_HS_BUF_BYTES
-                                    {
-                                        session.close_for_turns();
-                                        turn_error = Some(format!(
-                                            "post-handshake buffer exceeded {} bytes",
-                                            MAX_POST_HS_BUF_BYTES
-                                        ));
+                                    turn_error = handle_turn_post_handshake(
+                                        &mut ctrl, session, &pt, first_ordinal, conn_id, turn_id,
+                                    ).await?;
+                                    if turn_error.is_some() {
                                         break;
                                     }
-                                    session.post_hs_buf.extend_from_slice(&pt);
-                                    if let Err(e) = drain_post_handshake_messages(
-                                        &mut session.post_hs_buf,
-                                        session
-                                            .server_traffic
-                                            .as_mut()
-                                            .expect("server_traffic present"),
-                                        &mut session.force_close_after_turn,
-                                    ) {
-                                        session.close_for_turns();
-                                        turn_error =
-                                            Some(format!("post-handshake message error: {e:#}"));
-                                        break;
-                                    }
-                                    send_ctrl(
-                                        &mut ctrl,
-                                        &ServerMsg::ResponseChunk {
-                                            first_ordinal, consumed_through: session.record_ordinal, conn_id,
-                                            turn_id,
-                                            plaintext: Vec::new(),
-                                            is_complete: false,
-                                            upstream_closed: false,
-                                        },
-                                    )
-                                    .await?;
                                 }
                                 CONTENT_ALERT => {
                                     // [M-1] Require exact TLS 1.3 warning close_notify `[1, 0]`.
@@ -21529,7 +21786,7 @@ async fn run_verifier_connection_with_timeouts(
                                     &[]
                                 };
                                 let anchor = TurnContinuityAnchor::from_turn_with_opts(
-                                    val,
+                                    checked_request.unwrap_or_else(|| val.into()),
                                     Some(&session.host),
                                     Some(&validated.target),
                                     &receipt_resp_body,
@@ -21596,18 +21853,18 @@ async fn run_verifier_connection_with_timeouts(
                             // the link over 64 MiB, drop them on this session while leaving the
                             // O(1) `session.continuity_anchor` intact for monotonic verification!
                             let projected_total = other_retained_after_seal
-                                .saturating_add(session.last_request_body.as_ref().map_or(0, Vec::len))
+                                .saturating_add(session.last_request_body.as_ref().map_or(0, |body| body.len()))
                                 .saturating_add(decoded_req_body.len())
                                 .saturating_add(receipt_resp_body.len());
                             if projected_total <= MAX_LINK_RETAINED_BODY_BYTES {
                                 session.last_primary_request_body =
-                                    Some(decoded_req_body.into_owned_vec());
+                                    Some(Arc::new(Zeroizing::new(decoded_req_body.into_owned_vec())));
                                 session.last_primary_response_body =
                                     Some(receipt_resp_body.to_vec());
                                 session.last_primary_response_preview =
                                     parsed_resp.response_text_preview.clone();
                             } else {
-                                zeroize_opt_vec(&mut session.last_primary_request_body);
+                                session.last_primary_request_body = None;
                                 zeroize_opt_vec(&mut session.last_primary_response_body);
                                 session.last_primary_response_preview.zeroize();
                                 session.last_primary_response_preview.shrink_to_fit();
@@ -21787,55 +22044,21 @@ async fn run_verifier_connection_with_timeouts(
                 // ModelPolicy check, Dual-PQ receipt signature, AND TurnComplete wire-size check
                 // have ALL succeeded! Restore `z_disclosure_forbidden` ONLY AFTER sending ResponseChunk!
                 let kind = if is_eligible_generation { TurnKind::Primary } else { TurnKind::Auxiliary };
-                let mut turn_complete_msg = release_turn(
-                    negotiated.release_policy, &facts, kind, &session.summary, &body, &receipt_resp_body,
-                    body_commit_sha384, keep_alive_ok, &keypair, &config,
-                ).await?;
-                turns_signed += u64::from(matches!(turn_complete_msg, ServerMsg::TurnComplete { .. }));
-                if bincode::serialized_size(&turn_complete_msg)? > MAX_CTRL_MSG_BYTES as u64 {
-                    if let ServerMsg::TurnComplete { signed_receipt_json, .. } = &mut turn_complete_msg {
-                        signed_receipt_json.zeroize();
-                    }
-                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
-                    send_ctrl(&mut ctrl, &ServerMsg::Error { conn_id: Some(conn_id), message: "TurnComplete receipt exceeds MAX_CTRL_MSG_BYTES".into() }).await?;
-                    continue;
-                }
-                if commit_before_decrypt {
-                    let first_ordinal = ctrl.window.as_ref().unwrap().credited.checked_add(1).context("ordinal overflow")?;
-                    let mut chunk_msg = ServerMsg::ResponseChunk {
-                        first_ordinal, consumed_through: session.record_ordinal, conn_id,
-                        turn_id,
-                        plaintext: std::mem::take(&mut *buffered_plaintext),
-                        is_complete: true,
+                finish_turn(
+                    &mut ctrl, session, &mut link_last_primary_anchor, &mut turns_signed,
+                    &keypair, &config, negotiated.release_policy,
+                    TurnCompletion {
+                        facts: &facts,
+                        kind,
+                        request: &body,
+                        response: &receipt_resp_body,
+                        body_commit_sha384,
+                        keep_alive_ok,
+                        buffered_plaintext,
                         upstream_closed,
-                    };
-                    let send_chunk_res = send_ctrl(&mut ctrl, &chunk_msg).await;
-                    if config.zero_retention
-                        && let ServerMsg::ResponseChunk {
-                            ref mut plaintext, ..
-                        } = chunk_msg
-                    {
-                        plaintext.zeroize();
-                    }
-                    send_chunk_res?;
-                    session.z_disclosure_forbidden = prev_z_forbidden;
-                }
-
-                let send_tc_res = send_ctrl(&mut ctrl, &turn_complete_msg).await;
-                if config.zero_retention {
-                    if let ServerMsg::TurnComplete {
-                        ref mut signed_receipt_json,
-                        ..
-                    } = turn_complete_msg
-                    {
-                        signed_receipt_json.zeroize();
-                    }
-
-
-
-                    session.clear_retained_turn_bodies();
-                }
-                send_tc_res?;
+                        prev_z_forbidden,
+                    },
+                ).await?;
             }
 
             ClientMsg::StartWsUpgrade {
@@ -22248,47 +22471,10 @@ async fn run_verifier_connection_with_timeouts(
                 )
                 .await?;
 
-                let effective_tid = task_id.as_deref().unwrap_or("");
-                let jwt_arg = match (jwt_nullifier_spec.as_ref(), nullifier_salt) {
-                    (Some(spec), Some(salt)) => Some((
-                        spec,
-                        derive_effective_qs2_salt(&session.host, effective_tid, &salt),
-                    )),
-                    _ => None,
-                };
-                let rec0_timeout = verifier_link_timeout_or_err(
-                    link_started,
-                    max_link_lifetime,
-                    ctrl_op_timeout,
-                )?;
-                let rec0_res = {
-                    let qs1_state = session
-                        .qs1_state
-                        .as_mut()
-                        .ok_or_else(|| anyhow!("missing qs1_state on active session"))?;
-                    let qs1_ctx = session
-                        .qs1_ctx
-                        .as_mut()
-                        .ok_or_else(|| anyhow!("missing qs1_ctx on active session"))?;
-                    match timeout(
-                        rec0_timeout,
-                        qs1_state.prove_record0_with_nullifier(
-                            qs1_ctx,
-                            record0_seq,
-                            &layout,
-                            sid,
-                            jwt_arg,
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(res) => res,
-                        Err(_) => Err(anyhow!(
-                            "WS prove_record0_with_nullifier timed out ({}s)",
-                            rec0_timeout.as_secs()
-                        )),
-                    }
-                };
+                let rec0_res = prepare_record0(
+                    session, &ctrl, record0_seq, &layout, sid, task_id.as_deref(),
+                    jwt_nullifier_spec.as_ref(), nullifier_salt, "WS ",
+                )?.await;
                 let rec0_out = match rec0_res {
                     Ok(out) => out,
                     Err(e) => {
@@ -22443,28 +22629,9 @@ async fn run_verifier_connection_with_timeouts(
 
                             match inner_type {
                                 CONTENT_HANDSHAKE => {
-                                    if session.post_hs_buf.len().saturating_add(pt.len())
-                                        > MAX_POST_HS_BUF_BYTES
-                                    {
+                                    if let Err(message) = session.process_post_handshake(&pt, "") {
                                         session.close_for_turns();
-                                        upgrade_error = Some(format!(
-                                            "post-handshake buffer exceeded {} bytes",
-                                            MAX_POST_HS_BUF_BYTES
-                                        ));
-                                        break;
-                                    }
-                                    session.post_hs_buf.extend_from_slice(&pt);
-                                    if let Err(e) = drain_post_handshake_messages(
-                                        &mut session.post_hs_buf,
-                                        session
-                                            .server_traffic
-                                            .as_mut()
-                                            .expect("server_traffic present"),
-                                        &mut session.force_close_after_turn,
-                                    ) {
-                                        session.close_for_turns();
-                                        upgrade_error =
-                                            Some(format!("post-handshake message error: {e:#}"));
+                                        upgrade_error = Some(message);
                                         break;
                                     }
                                     send_ctrl(
@@ -22715,48 +22882,20 @@ async fn run_verifier_connection_with_timeouts(
                             .await?;
                             continue;
                         }
-                        match config.async_nullifier_store.contains(tid, nullifier)
+                        let rejection = match config.async_nullifier_store
+                            .check_ws_admission(tid, nullifier, account_quota_key.as_deref())
                             .await
                         {
-                            Ok(true) => {
-                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
-                                send_ctrl(
-                                    &mut ctrl,
-                                    &ServerMsg::Error {
-                                        conn_id: Some(conn_id),
-                                        message: "SYBIL_DUPLICATE: task_id_already_used. Resume the original attested transcript".to_string(),
-                                    },
-                                )
-                                .await?;
-                                continue;
-                            }
-                            Ok(false) => {}
-                            Err(e) => {
-                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
-                                send_ctrl(
-                                    &mut ctrl,
-                                    &ServerMsg::Error {
-                                        conn_id: Some(conn_id),
-                                        message: format!("nullifier store error: {e:#}"),
-                                    },
-                                )
-                                .await?;
-                                continue;
-                            }
-                        }
-                        let cap_res = config.async_nullifier_store
-                            .check_capacity_for_new_entry(tid, nullifier, account_quota_key.as_deref())
-                            .await;
-                        if let Err(e) = cap_res {
+                            Ok(false) => None,
+                            Ok(true) => Some("SYBIL_DUPLICATE: task_id_already_used. Resume the original attested transcript".to_string()),
+                            Err(e) => Some(format!("nullifier store error: {e:#}")),
+                        };
+                        if let Some(message) = rejection {
                             session.close_for_error_and_evict(&mut link_last_primary_anchor);
-                            send_ctrl(
-                                &mut ctrl,
-                                &ServerMsg::Error {
-                                    conn_id: Some(conn_id),
-                                    message: format!("nullifier store error: {e:#}"),
-                                },
-                            )
-                            .await?;
+                            send_ctrl(&mut ctrl, &ServerMsg::Error {
+                                conn_id: Some(conn_id),
+                                message,
+                            }).await?;
                             continue;
                         }
                     }
@@ -23028,7 +23167,7 @@ async fn run_verifier_connection_with_timeouts(
                 }
 
                 let body = Zeroizing::new(
-                    match decode_body_delta(session.last_request_body.as_deref(), &body_delta) {
+                    match decode_body_delta(session.last_request_body.as_ref().map(|body| body.as_slice()), &body_delta) {
                         Ok(b) => b,
                         Err(e) => {
                             consecutive_noop_msgs += 1;
@@ -23262,23 +23401,18 @@ async fn run_verifier_connection_with_timeouts(
                 } else {
                     None
                 };
-                let matched_ws_reconnect_entry = if matched_ws_reconnect_key.is_some() {
-                    parsed_ws_req_val.as_ref().ok().and_then(|val| {
-                        link_last_primary_anchor
-                            .get_unreserved(&session.host, &ws_bound_task_id, true, &ws_target)
-                            .filter(|entry| {
-                                entry.anchor.verify_continuation_with_endpoint(
-                                    val,
-                                    Some(&session.host),
-                                    Some(&ws_target),
-                                    true,
-                                )
-                            })
-                            .cloned()
-                    })
-                } else {
-                    None
+                let check_anchor = |anchor: &TurnContinuityAnchor, allow_id| {
+                    anchor.check_continuation_with_prefix(
+                        parsed_ws_req_val.as_ref().ok()?, Some(&session.host), Some(&ws_target), allow_id,
+                    ).ok()
                 };
+                let (matched_ws_reconnect_entry, checked_reconnect) = matched_ws_reconnect_key.as_ref()
+                    .and_then(|_| link_last_primary_anchor.get_unreserved(&session.host, &ws_bound_task_id, true, &ws_target))
+                    .and_then(|entry| {
+                        let checked = check_anchor(&entry.anchor, true)?;
+                        Some((entry.clone(), checked))
+                    })
+                    .unzip();
                 let is_reconnect_continuation = matched_ws_reconnect_entry.is_some();
                 let resumed_from_ws_warmup = matched_ws_reconnect_entry
                     .as_ref()
@@ -23304,6 +23438,13 @@ async fn run_verifier_connection_with_timeouts(
                 }
                 let is_first_ws_turn = session.summary.turns_count == 0
                     && (!is_reconnect_continuation || resumed_from_ws_warmup);
+
+                let checked_request = checked_reconnect.or_else(|| {
+                    if !after_ws_warmup && (is_first_ws_turn || session.continuity_anchor_unavailable) {
+                        return None;
+                    }
+                    check_anchor(session.continuity_anchor.as_ref()?, true)
+                });
 
                 let req_policy_info: Option<ExtractedRequestPolicyInfo> = if let Some(ref mp) =
                     config.model_policy
@@ -23401,15 +23542,7 @@ async fn run_verifier_connection_with_timeouts(
                                 }
                                 continue;
                             }
-                            if after_ws_warmup
-                                && !session.continuity_anchor.as_ref().is_some_and(|a| {
-                                    a.verify_continuation_with_endpoint(
-                                        val,
-                                        Some(&session.host),
-                                        Some(&ws_target),
-                                        true,
-                                    )
-                                })
+                            if after_ws_warmup && checked_request.is_none()
                             {
                                 consecutive_noop_msgs += 1;
                                 session.close_for_error_and_evict(&mut link_last_primary_anchor);
@@ -23501,14 +23634,7 @@ async fn run_verifier_connection_with_timeouts(
                                 allow_attested_warmup_prev_id,
                             )
                             .is_none()
-                            && session.continuity_anchor.as_ref().is_some_and(|a| {
-                                a.verify_continuation_with_endpoint(
-                                    val,
-                                    Some(&session.host),
-                                    Some(&ws_target),
-                                    true,
-                                )
-                            })
+                            && checked_request.is_some()
                     })
                 } else if is_first_ws_turn {
                     parsed_ws_req_val.as_ref().is_ok_and(|val| {
@@ -23525,16 +23651,7 @@ async fn run_verifier_connection_with_timeouts(
                     // [R6-Pr-H7] Fail closed when a prior WS turn could not build a usable anchor.
                     false
                 } else {
-                    parsed_ws_req_val.as_ref().is_ok_and(|curr_val| {
-                        session.continuity_anchor.as_ref().is_some_and(|a| {
-                            a.verify_continuation_with_endpoint(
-                                curr_val,
-                                Some(&session.host),
-                                Some(&ws_target),
-                                true,
-                            )
-                        })
-                    })
+                    checked_request.is_some()
                 };
 
                 // [Audit1 CRITICAL-4 / Audit2 #1 / Audit2 CRITICAL-2 & HIGH-2 / C-4 / LOW-2 / A2-H2 / A2-H4 / R6-Pr-H7 / R7-Pr-H2]
@@ -23562,7 +23679,7 @@ async fn run_verifier_connection_with_timeouts(
                             {
                                 return false;
                             }
-                            let Some(prev_req_bytes) = session.last_primary_request_body.as_deref()
+                            let Some(prev_req_bytes) = session.last_primary_request_body.as_ref().map(|body| body.as_slice())
                             else {
                                 return false;
                             };
@@ -23932,14 +24049,14 @@ async fn run_verifier_connection_with_timeouts(
                 }
 
                 if config.zero_retention {
-                    zeroize_opt_vec(&mut session.last_request_body);
+                    session.last_request_body = None;
                 } else {
-                    zeroize_opt_vec(&mut session.last_primary_request_body);
+                    session.last_primary_request_body = None;
                     zeroize_opt_vec(&mut session.last_primary_response_body);
                     if let Some(ref mut ws) = session.ws_state {
                         zeroize_opt_vec(&mut ws.last_response_body);
                     }
-                    session.last_request_body = Some(body.to_vec());
+                    session.last_request_body = Some(Arc::new(Zeroizing::new(body.to_vec())));
                 }
 
                 // [Audit1 CRITICAL-3 / Audit2 #2] Forbid Z disclosure BEFORE handing out any
@@ -24191,41 +24308,12 @@ async fn run_verifier_connection_with_timeouts(
 
                             match inner_type {
                                 CONTENT_HANDSHAKE => {
-                                    if session.post_hs_buf.len().saturating_add(pt.len())
-                                        > MAX_POST_HS_BUF_BYTES
-                                    {
-                                        session.close_for_turns();
-                                        turn_error = Some(format!(
-                                            "post-handshake buffer exceeded {} bytes",
-                                            MAX_POST_HS_BUF_BYTES
-                                        ));
+                                    turn_error = handle_turn_post_handshake(
+                                        &mut ctrl, session, &pt, first_ordinal, conn_id, turn_id,
+                                    ).await?;
+                                    if turn_error.is_some() {
                                         break;
                                     }
-                                    session.post_hs_buf.extend_from_slice(&pt);
-                                    if let Err(e) = drain_post_handshake_messages(
-                                        &mut session.post_hs_buf,
-                                        session
-                                            .server_traffic
-                                            .as_mut()
-                                            .expect("server_traffic present"),
-                                        &mut session.force_close_after_turn,
-                                    ) {
-                                        session.close_for_turns();
-                                        turn_error =
-                                            Some(format!("post-handshake message error: {e:#}"));
-                                        break;
-                                    }
-                                    send_ctrl(
-                                        &mut ctrl,
-                                        &ServerMsg::ResponseChunk {
-                                            first_ordinal, consumed_through: session.record_ordinal, conn_id,
-                                            turn_id,
-                                            plaintext: Vec::new(),
-                                            is_complete: false,
-                                            upstream_closed: false,
-                                        },
-                                    )
-                                    .await?;
                                 }
                                 CONTENT_ALERT => {
                                     upstream_closed = true;
@@ -24315,13 +24403,9 @@ async fn run_verifier_connection_with_timeouts(
                                     }
                                     let is_complete = tracker.is_complete();
                                     // [Audit3 HIGH-5] Reject any partial/incomplete trailing frame buffered after terminal event!
-                                    if is_complete
-                                        && session
-                                            .ws_state
-                                            .as_ref()
-                                            .unwrap()
-                                            .server_decoder
-                                            .has_buffered_incomplete()
+                                    let decoder = &session.ws_state.as_ref().unwrap().server_decoder;
+                                    let has_buffered = decoder.has_pending_messages() || decoder.has_buffered_incomplete();
+                                    if is_complete && has_buffered
                                     {
                                         session.close_for_turns();
                                         turn_error = Some(response_policy_error(commit_before_decrypt, || "unexpected trailing incomplete WebSocket frame buffered after Codex turn completed".into()));
@@ -24340,13 +24424,7 @@ async fn run_verifier_connection_with_timeouts(
                                     // observed inside an incomplete fragmented frame until the
                                     // buffered chunk releases) so Relay can corroborate EVERY
                                     // streaming Ping locally BEFORE writing Pong upstream!
-                                    let has_incomplete_non_cbd = !commit_before_decrypt
-                                        && session
-                                            .ws_state
-                                            .as_ref()
-                                            .unwrap()
-                                            .server_decoder
-                                            .has_buffered_incomplete();
+                                    let has_incomplete_non_cbd = !commit_before_decrypt && has_buffered;
                                     let sent_non_cbd_chunk_before_pong =
                                         !commit_before_decrypt && !has_incomplete_non_cbd;
                                     let candidate_pong = if !commit_before_decrypt
@@ -24826,7 +24904,7 @@ async fn run_verifier_connection_with_timeouts(
                     continue;
                 }
 
-                let resp_body = Zeroizing::new(tracker.canonical_response_bytes());
+                let resp_body = tracker.canonical_response_bytes_ref();
                 let resp_preview = tracker.response_text_preview();
                 let req_metadata_failed = is_eligible_ws_generation && req_policy_info.is_none();
                 let req_expected_choice_count =
@@ -24846,7 +24924,7 @@ async fn run_verifier_connection_with_timeouts(
                     .is_some_and(|i| i.allow_cloudcode_numeric_thinking_level);
                 let resp_policy_info =
                     extract_response_model_and_effort_for_request_with_family_and_cloudcode_numeric(
-                        &resp_body,
+                        resp_body,
                         ResponseBodyFraming::Auto,
                         req_expected_choice_count,
                         is_ws_warmup,
@@ -24887,7 +24965,7 @@ async fn run_verifier_connection_with_timeouts(
                     if let Err(e) = mp.validate_response_with_status_and_framing(
                         req_info_ref,
                         Some(&ws_status_line),
-                        &resp_body,
+                        resp_body,
                         resp_policy_info.raw_model.as_deref(),
                         ResponseBodyFraming::Auto,
                         is_ws_warmup,
@@ -24908,7 +24986,7 @@ async fn run_verifier_connection_with_timeouts(
                 let receipt_resp_body = Zeroizing::new(
                     sanitize_response_body_for_receipt_with_framing(
                         &session.host,
-                        &resp_body,
+                        resp_body,
                         ResponseBodyFraming::Auto,
                     ),
                 );
@@ -24950,7 +25028,7 @@ async fn run_verifier_connection_with_timeouts(
                 let new_primary_anchor = if ws_anchor_eligible {
                     parsed_ws_req_val.as_ref().ok().and_then(|val| {
                         TurnContinuityAnchor::from_turn_with_opts(
-                            val,
+                            checked_request.unwrap_or_else(|| val.into()),
                             Some(&session.host),
                             Some(&ws_target),
                             &receipt_resp_body,
@@ -24986,7 +25064,7 @@ async fn run_verifier_connection_with_timeouts(
                 // otherwise drop raw buffers while preserving the O(1) `continuity_anchor`.
                 let retain_ws_raw_bodies = !config.zero_retention
                     && other_retained_after_seal
-                        .saturating_add(session.last_request_body.as_ref().map_or(0, Vec::len))
+                        .saturating_add(session.last_request_body.as_ref().map_or(0, |body| body.len()))
                         .saturating_add(body.len())
                         .saturating_add(receipt_resp_body.len())
                         <= MAX_LINK_RETAINED_BODY_BYTES;
@@ -25010,9 +25088,10 @@ async fn run_verifier_connection_with_timeouts(
                 if config.zero_retention {
                     session.clear_retained_turn_bodies();
                 } else if retain_ws_raw_bodies {
-                    session.last_primary_request_body = Some(body.to_vec());
+                    // Charge both slots above, but scrub the shared bytes only on final release.
+                    session.last_primary_request_body = session.last_request_body.clone();
                 } else {
-                    zeroize_opt_vec(&mut session.last_primary_request_body);
+                    session.last_primary_request_body = None;
                     zeroize_opt_vec(&mut session.last_primary_response_body);
                     session.last_primary_response_preview.zeroize();
                     session.last_primary_response_preview.shrink_to_fit();
@@ -25112,7 +25191,7 @@ async fn run_verifier_connection_with_timeouts(
                 // warm-up anchor so disconnecting before Turn 1 can resume cleanly under
                 // `--enforce-unique-task-nullifier`!
                 if is_eligible_ws_generation {
-                    let activity = observed_tool_activity(parsed_ws_req_val.as_ref().ok(), &resp_body, ResponseBodyFraming::Auto, (200..300).contains(&facts.response_status_code) && raw_response_valid);
+                    let activity = observed_tool_activity(parsed_ws_req_val.as_ref().ok(), resp_body, ResponseBodyFraming::Auto, (200..300).contains(&facts.response_status_code) && raw_response_valid);
                     session.summary.tool_calls_seen = merge_activity(session.summary.tool_calls_seen, activity);
                     session.summary.any_tools_seen |= activity == Some(true);
                     if !is_ws_warmup {
@@ -25223,55 +25302,21 @@ async fn run_verifier_connection_with_timeouts(
                 }
 
                 let kind = if !is_eligible_ws_generation { TurnKind::Auxiliary } else if is_ws_warmup { TurnKind::WsWarmup } else { TurnKind::Primary };
-                let mut turn_complete_msg = release_turn(
-                    negotiated.release_policy, &facts, kind, &session.summary, &body, &receipt_resp_body,
-                    body_commit_sha384, keep_alive_ok, &keypair, &config,
-                ).await?;
-                turns_signed += u64::from(matches!(turn_complete_msg, ServerMsg::TurnComplete { .. }));
-                if bincode::serialized_size(&turn_complete_msg)? > MAX_CTRL_MSG_BYTES as u64 {
-                    if let ServerMsg::TurnComplete { signed_receipt_json, .. } = &mut turn_complete_msg {
-                        signed_receipt_json.zeroize();
-                    }
-                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
-                    send_ctrl(&mut ctrl, &ServerMsg::Error { conn_id: Some(conn_id), message: "TurnComplete receipt exceeds MAX_CTRL_MSG_BYTES".into() }).await?;
-                    continue;
-                }
-                if commit_before_decrypt {
-                    let first_ordinal = ctrl.window.as_ref().unwrap().credited.checked_add(1).context("ordinal overflow")?;
-                    let mut chunk_msg = ServerMsg::ResponseChunk {
-                        first_ordinal, consumed_through: session.record_ordinal, conn_id,
-                        turn_id,
-                        plaintext: std::mem::take(&mut *buffered_plaintext),
-                        is_complete: true,
+                finish_turn(
+                    &mut ctrl, session, &mut link_last_primary_anchor, &mut turns_signed,
+                    &keypair, &config, negotiated.release_policy,
+                    TurnCompletion {
+                        facts: &facts,
+                        kind,
+                        request: &body,
+                        response: &receipt_resp_body,
+                        body_commit_sha384,
+                        keep_alive_ok,
+                        buffered_plaintext,
                         upstream_closed,
-                    };
-                    let send_chunk_res = send_ctrl(&mut ctrl, &chunk_msg).await;
-                    if config.zero_retention
-                        && let ServerMsg::ResponseChunk {
-                            ref mut plaintext, ..
-                        } = chunk_msg
-                    {
-                        plaintext.zeroize();
-                    }
-                    send_chunk_res?;
-                    session.z_disclosure_forbidden = prev_z_forbidden;
-                }
-
-                let send_tc_res = send_ctrl(&mut ctrl, &turn_complete_msg).await;
-                if config.zero_retention {
-                    if let ServerMsg::TurnComplete {
-                        ref mut signed_receipt_json,
-                        ..
-                    } = turn_complete_msg
-                    {
-                        signed_receipt_json.zeroize();
-                    }
-
-
-
-                    session.clear_retained_turn_bodies();
-                }
-                send_tc_res?;
+                        prev_z_forbidden,
+                    },
+                ).await?;
             }
 
             ClientMsg::WsSendControl {
@@ -25622,41 +25667,12 @@ async fn run_verifier_connection_with_timeouts(
 
                 match inner_type {
                     CONTENT_HANDSHAKE => {
-                        if session.post_hs_buf.len().saturating_add(pt.len())
-                            > MAX_POST_HS_BUF_BYTES
-                        {
+                        if let Err(message) = session.process_post_handshake(&pt, "") {
                             session.close_for_error_and_evict(&mut link_last_primary_anchor);
                             send_ctrl(
                                 &mut ctrl,
-                                &ServerMsg::Error {
-                                    conn_id: Some(conn_id),
-                                    message: format!(
-                                        "post-handshake buffer exceeded {} bytes",
-                                        MAX_POST_HS_BUF_BYTES
-                                    ),
-                                },
-                            )
-                            .await?;
-                            continue;
-                        }
-                        session.post_hs_buf.extend_from_slice(&pt);
-                        if let Err(e) = drain_post_handshake_messages(
-                            &mut session.post_hs_buf,
-                            session
-                                .server_traffic
-                                .as_mut()
-                                .expect("server_traffic present"),
-                            &mut session.force_close_after_turn,
-                        ) {
-                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
-                            send_ctrl(
-                                &mut ctrl,
-                                &ServerMsg::Error {
-                                    conn_id: Some(conn_id),
-                                    message: format!("post-handshake message error: {e:#}"),
-                                },
-                            )
-                            .await?;
+                                &ServerMsg::Error { conn_id: Some(conn_id), message },
+                            ).await?;
                             continue;
                         }
                         let partial_frame_pending = !session
@@ -25944,23 +25960,11 @@ async fn run_verifier_connection_with_timeouts(
                         if evicted_old {
                             // [R14-Pr-M13 / R15-Pr-M5] Reclaim any excess unreferenced warm-up
                             // audit proofs AFTER inserting the closing summary.
-                            while verified_warmup_close_audits.len() > MAX_COMPLETED_SUMMARIES {
-                                if let Some(&evict_cid) = verified_warmup_close_audits.iter().find(|&&cid| {
-                                    !completed_summaries
-                                        .values()
-                                        .any(|s| s.inherited_fast_body_source_conn_id == Some(cid))
-                                        && !sessions
-                                            .values()
-                                            .any(|s| s.summary.inherited_fast_body_source_conn_id == Some(cid))
-                                        && !link_last_primary_anchor
-                                            .entries
-                                            .iter()
-                                            .any(|(_, e)| e.is_warmup_anchor && e.source_conn_id == cid)
-                                }) {
-                                    verified_warmup_close_audits.remove(&evict_cid);
-                                } else {
-                                    break;
-                                }
+                            for cid in warmup_proofs_to_evict(
+                                verified_warmup_close_audits.iter(), MAX_COMPLETED_SUMMARIES,
+                                &completed_summaries, &sessions, &link_last_primary_anchor,
+                            ) {
+                                verified_warmup_close_audits.remove(&cid);
                             }
                         }
                     } else if completed_ws_warmup && any_fast_body_record_sent && !z_forbidden {
@@ -25970,23 +25974,11 @@ async fn run_verifier_connection_with_timeouts(
                         // MAC before any reconnected successor can sign
                         // `"relay-attested-close-audit"`, never evicting entries still referenced
                         // by any unfinalized summary, live session, or active warm-up anchor!
-                        while pending_warmup_close_audits.len() >= MAX_COMPLETED_SUMMARIES {
-                            if let Some(&oldest_cid) = pending_warmup_close_audits.keys().find(|&&cid| {
-                                !completed_summaries
-                                    .values()
-                                    .any(|s| s.inherited_fast_body_source_conn_id == Some(cid))
-                                    && !sessions
-                                        .values()
-                                        .any(|s| s.summary.inherited_fast_body_source_conn_id == Some(cid))
-                                    && !link_last_primary_anchor
-                                        .entries
-                                        .iter()
-                                        .any(|(_, e)| e.is_warmup_anchor && e.source_conn_id == cid)
-                            }) {
-                                pending_warmup_close_audits.remove(&oldest_cid);
-                            } else {
-                                break;
-                            }
+                        for cid in warmup_proofs_to_evict(
+                            pending_warmup_close_audits.keys(), MAX_COMPLETED_SUMMARIES - 1,
+                            &completed_summaries, &sessions, &link_last_primary_anchor,
+                        ) {
+                            pending_warmup_close_audits.remove(&cid);
                         }
                         pending_warmup_close_audits.insert(
                             conn_id,
@@ -26150,23 +26142,11 @@ async fn run_verifier_connection_with_timeouts(
                         } else {
                             verified_warmup_close_audits.remove(&src_cid)
                         };
-                        while verified_warmup_close_audits.len() > MAX_COMPLETED_SUMMARIES {
-                            if let Some(&evict_cid) = verified_warmup_close_audits.iter().find(|&&cid| {
-                                !completed_summaries
-                                    .values()
-                                    .any(|s| s.inherited_fast_body_source_conn_id == Some(cid))
-                                    && !sessions
-                                        .values()
-                                        .any(|s| s.summary.inherited_fast_body_source_conn_id == Some(cid))
-                                    && !link_last_primary_anchor
-                                        .entries
-                                        .iter()
-                                        .any(|(_, e)| e.is_warmup_anchor && e.source_conn_id == cid)
-                            }) {
-                                verified_warmup_close_audits.remove(&evict_cid);
-                            } else {
-                                break;
-                            }
+                        for cid in warmup_proofs_to_evict(
+                            verified_warmup_close_audits.iter(), MAX_COMPLETED_SUMMARIES,
+                            &completed_summaries, &sessions, &link_last_primary_anchor,
+                        ) {
+                            verified_warmup_close_audits.remove(&cid);
                         }
                         ok
                     }
@@ -26366,23 +26346,11 @@ async fn run_verifier_connection_with_timeouts(
                 // [R14-Pr-M13] Evict ONLY unreferenced warm-up close-audit proofs so churn can
                 // never drop an acknowledgement still needed by an unfinalized primary summary,
                 // live session, or active warm-up reconnect anchor!
-                while verified_warmup_close_audits.len() >= MAX_COMPLETED_SUMMARIES {
-                    if let Some(&evict_cid) = verified_warmup_close_audits.iter().find(|&&cid| {
-                        !completed_summaries
-                            .values()
-                            .any(|s| s.inherited_fast_body_source_conn_id == Some(cid))
-                            && !sessions
-                                .values()
-                                .any(|s| s.summary.inherited_fast_body_source_conn_id == Some(cid))
-                            && !link_last_primary_anchor
-                                .entries
-                                .iter()
-                                .any(|(_, e)| e.is_warmup_anchor && e.source_conn_id == cid)
-                    }) {
-                        verified_warmup_close_audits.remove(&evict_cid);
-                    } else {
-                        break;
-                    }
+                for cid in warmup_proofs_to_evict(
+                    verified_warmup_close_audits.iter(), MAX_COMPLETED_SUMMARIES - 1,
+                    &completed_summaries, &sessions, &link_last_primary_anchor,
+                ) {
+                    verified_warmup_close_audits.remove(&cid);
                 }
                 verified_warmup_close_audits.insert(conn_id);
                 send_ctrl(&mut ctrl, &ServerMsg::Ack).await?;
@@ -27219,13 +27187,46 @@ async fn write_all_and_flush_with_timeout<W: AsyncWrite + Unpin>(
     dur: Duration,
     label: &str,
 ) -> Result<()> {
+    timed_write_and_flush(writer, bytes, dur)
+        .await
+        .with_context(|| format!("{label} (timeout {}s)", dur.as_secs()))
+}
+
+async fn timed_write_and_flush<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+    dur: Duration,
+) -> std::io::Result<()> {
     timeout(dur, async {
         writer.write_all(bytes).await?;
         writer.flush().await
     })
     .await
-    .map_err(|_| anyhow!("{label} timed out after {}s", dur.as_secs()))?
-    .map_err(|e| anyhow!("{label}: {e}"))
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write/flush timed out"))?
+}
+
+/// A failed write may already have delivered a prefix. Never retry it or lose its error.
+struct LocalDelivery<'a, W> {
+    writer: &'a mut W,
+    error: Option<Arc<std::io::Error>>,
+}
+
+impl<'a, W: AsyncWrite + Unpin> LocalDelivery<'a, W> {
+    fn new(writer: &'a mut W) -> Self {
+        Self {
+            writer,
+            error: None,
+        }
+    }
+
+    async fn send(&mut self, bytes: &[u8]) {
+        if self.error.is_none()
+            && let Err(e) = timed_write_and_flush(self.writer, bytes, RELAY_WRITE_TIMEOUT).await
+        {
+            tracing::warn!(kind = ?e.kind(), "local response delivery failed");
+            self.error = Some(Arc::new(e));
+        }
+    }
 }
 
 /// Bounded vectored write + `flush` for a sequence of TLS [`RawRecord`]s without allocating a
@@ -29145,19 +29146,7 @@ impl RelayDaemonInner {
         Ok(())
     }
 
-    async fn execute_turn_locked<W, FPre, FResp>(
-        &mut self,
-        split: &SplitRequest,
-        local_writer: &mut W,
-        pre_send_admitted: FPre,
-        mut on_response_head_or_trailer: FResp,
-    ) -> Result<TurnExecutionResult>
-    where
-        W: AsyncWrite + Unpin,
-        FPre: FnOnce() -> Result<()>,
-        FResp: FnMut(&[u8]) -> Result<()>,
-    {
-        self.absorb_cancelled_closes();
+    async fn ensure_daemon_ready(&mut self) -> Result<()> {
         // [C-6] Recover automatically if a prior turn/error broke the daemon link or poisoned Ferret.
         if self.daemon_broken || self.ferret.is_poisoned() {
             if let Some(pooled) = self.active_upstream.take() {
@@ -29181,6 +29170,23 @@ impl RelayDaemonInner {
             }
             self.reconnect_daemon().await?;
         }
+        Ok(())
+    }
+
+    async fn execute_turn_locked<W, FPre, FResp>(
+        &mut self,
+        split: &SplitRequest,
+        local_writer: &mut W,
+        pre_send_admitted: FPre,
+        mut on_response_head_or_trailer: FResp,
+    ) -> Result<TurnExecutionResult>
+    where
+        W: AsyncWrite + Unpin,
+        FPre: FnOnce() -> Result<()>,
+        FResp: FnMut(&[u8]) -> Result<()>,
+    {
+        self.absorb_cancelled_closes();
+        self.ensure_daemon_ready().await?;
 
         let turn_start_instant = Instant::now();
         let turn_start_wire = self.wire_counter.snapshot();
@@ -30718,7 +30724,7 @@ impl RelayDaemonInner {
         let mut buffered_local_plaintext = Zeroizing::new(Vec::<u8>::new());
         let mut response_wire_bytes = 0usize;
         let mut wrote_any_local_byte = false;
-        let mut local_write_broken = false;
+        let mut delivery = LocalDelivery::new(local_writer);
         let mut ttfb_recorded = false;
         let mut head_notified_through = 0usize;
         let mut trailer_head_notified = false;
@@ -30816,7 +30822,9 @@ impl RelayDaemonInner {
                                 )));
                             }
                             buffered_local_plaintext.extend_from_slice(&plaintext);
-                        } else if !local_write_broken && forward_limit > local_forwarded_wire_len {
+                        } else if delivery.error.is_none()
+                            && forward_limit > local_forwarded_wire_len
+                        {
                             // [R7-Pr-M15 / R13-SC-H1] Forward ONLY validated bytes whose head and
                             // trailer callbacks have already succeeded (holding partial/unscanned
                             // header or trailer lines until complete), latching BEFORE writing.
@@ -30829,19 +30837,7 @@ impl RelayDaemonInner {
                                     .as_mut()
                                     .expect("active upstream present during turn")
                                     .plaintext_released_to_local = true;
-                                if let Err(e) = write_all_and_flush_with_timeout(
-                                    local_writer,
-                                    to_forward,
-                                    RELAY_WRITE_TIMEOUT,
-                                    "write/flush HTTP stream chunk to local client",
-                                )
-                                .await
-                                {
-                                    tracing::warn!(
-                                        "local client write/flush failed mid-stream: {e:#}"
-                                    );
-                                    local_write_broken = true;
-                                }
+                                delivery.send(to_forward).await;
                             }
                             local_forwarded_wire_len = forward_limit;
                         }
@@ -31023,6 +31019,12 @@ impl RelayDaemonInner {
             .as_ref()
             .and_then(|u| u.verifier_conn_uid.clone());
 
+        let local_http_resp_framing = response_body_framing_from_headers(&local_resp.headers);
+        let sanitized_local_resp_body = sanitize_response_body_for_receipt_with_framing(
+            &pooled_host,
+            &local_resp.body,
+            local_http_resp_framing,
+        );
         let deferred_payload;
         let p = match &evidence {
             TurnEvidence::SignedReceipt(signed) => {
@@ -31031,11 +31033,6 @@ impl RelayDaemonInner {
             }
             TurnEvidence::Deferred(ack) => {
                 let up = self.active_upstream.as_ref().unwrap();
-                let resp = sanitize_response_body_for_receipt_with_framing(
-                    &up.host,
-                    &local_resp.body,
-                    response_body_framing_from_headers(&local_resp.headers),
-                );
                 deferred_payload = Some(
                     ack.local_payload(
                         up,
@@ -31046,7 +31043,7 @@ impl RelayDaemonInner {
                         split.content_encoding.as_deref().unwrap_or("identity"),
                         &split.body,
                         redact_headers_for_receipt(&local_resp.headers),
-                        &resp,
+                        &sanitized_local_resp_body,
                         local_resp.response_text_preview.clone(),
                     )
                     .map_err(TurnFailure::Fatal)?,
@@ -31067,12 +31064,6 @@ impl RelayDaemonInner {
             let expected_req_body_sha = hex::encode(sha384_bytes(&split.body));
             let expected_req_encoding = split.content_encoding.as_deref().unwrap_or("identity");
             let expected_resp_headers = redact_headers_for_receipt(&local_resp.headers);
-            let local_http_resp_framing = response_body_framing_from_headers(&local_resp.headers);
-            let sanitized_local_resp_body = sanitize_response_body_for_receipt_with_framing(
-                &pooled_host,
-                &local_resp.body,
-                local_http_resp_framing,
-            );
             let expected_resp_body_sha = hex::encode(sha384_bytes(&sanitized_local_resp_body));
             let expected_body_commit_hex = hex::encode(expected_body_commit_sha384);
 
@@ -31580,29 +31571,6 @@ impl RelayDaemonInner {
             && !window.saw_upstream_eof()
             && !window.has_deferred_read_error();
 
-        // [C-2] On keep-alive turns under `commit_before_decrypt`, flush buffered response plaintext
-        // ONLY AFTER `TurnComplete` + `SignedReceipt::verify` + ground-truth checks pass!
-        if should_keep_alive
-            && commit_before_decrypt
-            && !buffered_local_plaintext.is_empty()
-            && !local_write_broken
-        {
-            self.active_upstream
-                .as_mut()
-                .expect("active upstream present on keep-alive turn")
-                .plaintext_released_to_local = true;
-            if let Err(e) = write_all_and_flush_with_timeout(
-                local_writer,
-                &buffered_local_plaintext,
-                RELAY_WRITE_TIMEOUT,
-                "flush keep-alive CBD HTTP response to local client",
-            )
-            .await
-            {
-                tracing::warn!("local client write/flush error flushing CBD response: {e:#}");
-            }
-        }
-
         // If connection will NOT be kept alive, close TCP socket NOW and run Close-Time Audit!
         let (anti_body_tamper_ok, closed_audit) = if !should_keep_alive {
             let audit = self
@@ -31619,20 +31587,6 @@ impl RelayDaemonInner {
                     a.error.as_deref().unwrap_or("unknown audit error")
                 )));
             }
-            // [C-2] On non-keep-alive CBD turns, flush buffered plaintext ONLY AFTER both
-            // `SignedReceipt::verify` AND close-time Z-audit succeeded!
-            if commit_before_decrypt && !buffered_local_plaintext.is_empty() && !local_write_broken {
-                if let Err(e) = write_all_and_flush_with_timeout(
-                    local_writer,
-                    &buffered_local_plaintext,
-                    RELAY_WRITE_TIMEOUT,
-                    "flush closing CBD HTTP response to local client",
-                )
-                .await
-                {
-                    tracing::warn!("local client write/flush error flushing CBD response: {e:#}");
-                }
-            }
             let ok = audit
                 .as_ref()
                 .map(|a| a.anti_body_tamper_ok)
@@ -31643,6 +31597,17 @@ impl RelayDaemonInner {
         } else {
             (None, None)
         };
+
+        // CBD release follows verification and, on retiring connections, the close audit.
+        if commit_before_decrypt && !buffered_local_plaintext.is_empty() {
+            if should_keep_alive {
+                self.active_upstream
+                    .as_mut()
+                    .unwrap()
+                    .plaintext_released_to_local = true;
+            }
+            delivery.send(&buffered_local_plaintext).await;
+        }
 
         Ok(TurnExecutionResult {
             response_body_bytes: p.response_body_bytes,
@@ -31657,7 +31622,11 @@ impl RelayDaemonInner {
             record0_secret_blocks: secret_blocks,
             strict_body_zk,
             keep_alive_pooled: should_keep_alive,
-            response_keep_alive: server_keep_alive_ok && local_resp.keep_alive && !audit_rotate,
+            response_keep_alive: delivery.error.is_none()
+                && server_keep_alive_ok
+                && local_resp.keep_alive
+                && !audit_rotate,
+            local_delivery_error: delivery.error,
             anti_body_tamper_ok,
             closed_audit,
             prior_closed_audits: Vec::new(),
@@ -31694,28 +31663,7 @@ impl RelayDaemonInner {
             upgrade_split,
         )?;
 
-        if self.daemon_broken || self.ferret.is_poisoned() {
-            if let Some(pooled) = self.active_upstream.take() {
-                let unaudited_fast_body = pooled.unaudited_fast_body_count();
-                let unaudited_server_batches = pooled.server_audit_log.len();
-                if pooled.has_unaudited_activity() {
-                    let msg = format!(
-                        "dropping conn={} with {unaudited_fast_body} unaudited fast-body turn(s) and {unaudited_server_batches} server-record batch(es) due to broken verifier link",
-                        pooled.conn_id,
-                    );
-                    tracing::error!("{msg}");
-                    self.record_synthetic_audit_failure(
-                        pooled.conn_id,
-                        pooled.host.clone(),
-                        pooled.cipher_suite,
-                        pooled.key_exchange_group,
-                        pooled.turns_completed,
-                        msg,
-                    );
-                }
-            }
-            self.reconnect_daemon().await?;
-        }
+        self.ensure_daemon_ready().await?;
 
         let upgrade_start = Instant::now();
         let start_wire = self.wire_counter.snapshot();
@@ -32307,15 +32255,9 @@ impl RelayDaemonInner {
             return Err(e);
         }
 
-        let (resp_up, resp_down) = self.wire_counter.delta(before_resp);
-        wire.response_up_bytes = resp_up;
-        wire.response_down_bytes = resp_down;
-        let (tot_up, tot_down) = self.wire_counter.delta(start_wire);
-        wire.total_up_bytes = tot_up;
-        wire.total_down_bytes = tot_down;
         timings.upstream_ttfb_s = t_upstream.elapsed().as_secs_f64();
         timings.upstream_stream_s = timings.upstream_ttfb_s;
-        timings.total_s = upgrade_start.elapsed().as_secs_f64();
+
 
         let upgrade_headers_masked = render_masked_headers(&upgrade_split.record0_layout);
         let upgrade_record0_masked_sha384 =
@@ -32348,6 +32290,14 @@ impl RelayDaemonInner {
                 }
             }
         }
+        let (resp_up, resp_down) = self.wire_counter.delta(before_resp);
+        wire.response_up_bytes = resp_up;
+        wire.response_down_bytes = resp_down;
+        let (tot_up, tot_down) = self.wire_counter.delta(start_wire);
+        wire.total_up_bytes = tot_up;
+        wire.total_down_bytes = tot_down;
+        timings.total_s = upgrade_start.elapsed().as_secs_f64();
+
         let ws_host = pooled.host.clone();
         let ws_conn_id = pooled.conn_id;
         let ws_link_gen = self.link_generation;
@@ -32921,7 +32871,7 @@ impl RelayDaemonInner {
         // intermediate raw server records across empty `ResponseChunk`s into ONE `ServerAuditBatch`!
         let mut non_cbd_local_ws_buf = Zeroizing::new(Vec::<u8>::new());
         let mut response_wire_bytes = 0usize;
-        let mut local_write_broken = false;
+        let mut delivery = LocalDelivery::new(local_writer);
         let mut ttfb_recorded = false;
         let mut saw_upstream_closed = false;
         let mut turn_pongs_sent: usize = 0;
@@ -33116,7 +33066,8 @@ impl RelayDaemonInner {
                                 "Byzantine Verifier sent active-turn WsTurnPing not backed by any authenticated upstream Ping frame"
                             );
                         }
-                        let has_incomplete = ws.local_server_decoder.has_buffered_incomplete();
+                        let has_incomplete = ws.local_server_decoder.has_pending_messages()
+                            || ws.local_server_decoder.has_buffered_incomplete();
                         // [Audit3 HIGH-5] Reject any partial/incomplete trailing frame buffered after terminal event!
                         if local_tracker.is_complete() && has_incomplete {
                             self.daemon_broken = true;
@@ -33150,7 +33101,7 @@ impl RelayDaemonInner {
                                 );
                             }
                             buffered_local_plaintext.extend_from_slice(&plaintext);
-                        } else if !local_write_broken {
+                        } else if delivery.error.is_none() {
                             // [R7-Pr-M5] Hold incomplete/fragmented WS frame bytes locally
                             // until frame type & fragmentation state complete validation!
                             if has_incomplete {
@@ -33165,14 +33116,8 @@ impl RelayDaemonInner {
                                 non_cbd_local_ws_buf.extend_from_slice(&plaintext);
                             } else {
                                 ws.upstream.as_mut().unwrap().plaintext_released_to_local = true;
-                                let flush_res = if non_cbd_local_ws_buf.is_empty() {
-                                    write_all_and_flush_with_timeout(
-                                        local_writer,
-                                        &plaintext,
-                                        RELAY_WRITE_TIMEOUT,
-                                        "write/flush WS turn chunk to local client",
-                                    )
-                                    .await
+                                if non_cbd_local_ws_buf.is_empty() {
+                                    delivery.send(&plaintext).await;
                                 } else {
                                     if non_cbd_local_ws_buf.len().saturating_add(plaintext.len())
                                         > MAX_COMMIT_BEFORE_DECRYPT_BYTES
@@ -33183,21 +33128,8 @@ impl RelayDaemonInner {
                                         );
                                     }
                                     non_cbd_local_ws_buf.extend_from_slice(&plaintext);
-                                    let to_write = std::mem::take(&mut *non_cbd_local_ws_buf);
-                                    let to_write = Zeroizing::new(to_write);
-                                    write_all_and_flush_with_timeout(
-                                        local_writer,
-                                        &to_write,
-                                        RELAY_WRITE_TIMEOUT,
-                                        "write/flush WS turn chunk to local client",
-                                    )
-                                    .await
-                                };
-                                if let Err(e) = flush_res {
-                                    tracing::warn!(
-                                        "local WS client write/flush failed mid-turn: {e:#}"
-                                    );
-                                    local_write_broken = true;
+                                    delivery.send(&non_cbd_local_ws_buf).await;
+                                    non_cbd_local_ws_buf.zeroize();
                                 }
                             }
                         }
@@ -33321,6 +33253,12 @@ impl RelayDaemonInner {
         // [Audit3 MEDIUM-6 / R6-H-M10 / R7-Pr-M6 / R7-Pr-M7] Complete WS SignedReceipt signature +
         // ground-truth checks (including canonical `response_model` and mandatory task-bound
         // nullifier checks); mark daemon_broken on ANY verification or ground-truth mismatch!
+        let local_canonical_resp = local_tracker.canonical_response_bytes_ref();
+        let local_resp_bytes = sanitize_response_body_for_receipt_with_framing(
+            &ws.upstream.as_ref().unwrap().host,
+            local_canonical_resp,
+            ResponseBodyFraming::Auto,
+        );
         let deferred_payload;
         let p = match &evidence {
             TurnEvidence::SignedReceipt(signed) => {
@@ -33329,11 +33267,6 @@ impl RelayDaemonInner {
             }
             TurnEvidence::Deferred(ack) => {
                 let up = ws.upstream.as_ref().unwrap();
-                let resp = sanitize_response_body_for_receipt_with_framing(
-                    &up.host,
-                    &local_tracker.canonical_response_bytes(),
-                    ResponseBodyFraming::Auto,
-                );
                 deferred_payload = Some(ack.local_payload(
                     up,
                     format!("WS {} HTTP/1.1", ws.target),
@@ -33343,7 +33276,7 @@ impl RelayDaemonInner {
                     "identity",
                     req_bytes,
                     ws.upgrade_headers_redacted.clone(),
-                    &resp,
+                    &local_resp_bytes,
                     local_tracker.response_text_preview().to_string(),
                 )?);
                 deferred_payload.as_ref().unwrap()
@@ -33402,13 +33335,12 @@ impl RelayDaemonInner {
                         local_req_val.as_ref(),
                     )
                 });
-            let local_canonical_resp = local_tracker.canonical_response_bytes();
             let local_allow_cloudcode_numeric_thinking = local_req_policy_info
                 .as_ref()
                 .is_some_and(|i| i.allow_cloudcode_numeric_thinking_level);
             let local_resp_policy_info =
                 extract_response_model_and_effort_for_request_with_family_and_cloudcode_numeric(
-                    &local_canonical_resp,
+                    local_canonical_resp,
                     ResponseBodyFraming::Auto,
                     local_expected_choice_count,
                     local_is_ws_warmup,
@@ -33498,11 +33430,6 @@ impl RelayDaemonInner {
                     expected_resp_effort
                 );
             }
-            let local_resp_bytes = sanitize_response_body_for_receipt_with_framing(
-                &ws_up.host,
-                &local_canonical_resp,
-                ResponseBodyFraming::Auto,
-            );
             let expected_resp_sha = hex::encode(sha384_bytes(&local_resp_bytes));
             let expected_terminal = local_tracker.terminal_event_type().unwrap_or("unknown");
             let expected_status = format!("WS 101 Switching Protocols ({expected_terminal})");
@@ -33627,7 +33554,7 @@ impl RelayDaemonInner {
                     TurnKind::Primary
                 },
                 local_req_val.as_ref(),
-                &local_canonical_resp,
+                local_canonical_resp,
                 &local_resp_bytes,
                 ResponseBodyFraming::Auto,
                 local_resp_policy_info.has_error_or_incomplete,
@@ -33639,6 +33566,8 @@ impl RelayDaemonInner {
             self.daemon_broken = true;
             return Err(e);
         }
+
+        timings.receipt_sign_verify_s = t_rcpt.elapsed().as_secs_f64();
 
         if let Some(ref mut ws_up) = ws.upstream {
             if let Some(idx) = fast_body_idx {
@@ -33708,48 +33637,21 @@ impl RelayDaemonInner {
                     a.error.as_deref().unwrap_or("unknown audit error")
                 );
             }
-            if commit_before_decrypt && !buffered_local_plaintext.is_empty() && !local_write_broken
-            {
-                if let Err(e) = write_all_and_flush_with_timeout(
-                    local_writer,
-                    &buffered_local_plaintext,
-                    RELAY_WRITE_TIMEOUT,
-                    "flush closing CBD WS response to local client",
-                )
-                .await
-                {
-                    tracing::warn!(
-                        "local WS client write/flush error flushing CBD response: {e:#}"
-                    );
-                }
-            }
             ws.pre_audited_report = audit.clone();
             let ok = audit.as_ref().map(|a| a.anti_body_tamper_ok).or(Some(true));
             (ok, audit)
         } else {
-            // [C-2] Flush buffered WS plaintext under `commit_before_decrypt` ONLY AFTER
-            // `TurnComplete` + `SignedReceipt::verify` + ground-truth checks have ALL passed!
-            if commit_before_decrypt && !buffered_local_plaintext.is_empty() && !local_write_broken
-            {
-                ws.upstream.as_mut().unwrap().plaintext_released_to_local = true;
-                if let Err(e) = write_all_and_flush_with_timeout(
-                    local_writer,
-                    &buffered_local_plaintext,
-                    RELAY_WRITE_TIMEOUT,
-                    "flush keep-alive CBD WS response to local client",
-                )
-                .await
-                {
-                    tracing::warn!(
-                        "local WS client write/flush error flushing CBD response: {e:#}"
-                    );
-                }
-            }
             (if strict_body_zk { Some(true) } else { None }, None)
         };
 
+        if commit_before_decrypt && !buffered_local_plaintext.is_empty() {
+            if alive {
+                ws.upstream.as_mut().unwrap().plaintext_released_to_local = true;
+            }
+            delivery.send(&buffered_local_plaintext).await;
+        }
+
         ctrl_guard.disarm();
-        timings.receipt_sign_verify_s = t_rcpt.elapsed().as_secs_f64();
         timings.total_s = turn_start.elapsed().as_secs_f64();
         let (tot_up, tot_down) = self.wire_counter.delta(turn_start_wire);
         wire.total_up_bytes = tot_up;
@@ -33768,7 +33670,8 @@ impl RelayDaemonInner {
             record0_secret_blocks: 0,
             strict_body_zk,
             keep_alive_pooled: alive,
-            response_keep_alive: alive,
+            response_keep_alive: alive && delivery.error.is_none(),
+            local_delivery_error: delivery.error,
             anti_body_tamper_ok,
             closed_audit,
             prior_closed_audits: Vec::new(),
@@ -34591,25 +34494,36 @@ impl RelayDaemonInner {
                 close_sig_mldsa87,
             }) if cid == conn_id => {
                 let z = Zeroizing::new(z);
-                let mut report = match Self::verify_closed_connection_audit(
-                    &self.verifier_pubkey,
-                    conn_id,
-                    host.clone(),
-                    expected_suite,
-                    expected_group,
-                    key_exchange_group,
-                    turns_completed,
-                    &h_ch_sh,
-                    &h_ch_sf,
-                    &expected_s_hs_traffic,
-                    &fast_body_log,
-                    &server_audit_log,
-                    server_audit_overflowed,
-                    unbatched_observed_server_records,
-                    cipher_suite,
-                    &z,
-                    &close_sig_mldsa87,
-                ) {
+                let ack_turns = fast_body_log.len() as u32;
+                let verifier_key = self.verifier_pubkey.clone();
+                let audit_host = host.clone();
+                // Keep the close guard and all state transitions on the daemon task.
+                let replay = tokio::task::spawn_blocking(move || {
+                    let report = Self::verify_closed_connection_audit(
+                        &verifier_key,
+                        conn_id,
+                        audit_host,
+                        expected_suite,
+                        expected_group,
+                        key_exchange_group,
+                        turns_completed,
+                        &h_ch_sh,
+                        &h_ch_sf,
+                        &expected_s_hs_traffic,
+                        &fast_body_log,
+                        &server_audit_log,
+                        server_audit_overflowed,
+                        unbatched_observed_server_records,
+                        cipher_suite,
+                        &z,
+                        &close_sig_mldsa87,
+                    )?;
+                    Ok::<_, anyhow::Error>((report, z))
+                })
+                .await
+                .context("close-time audit replay task failed")
+                .and_then(|result| result);
+                let (mut report, z) = match replay {
                     Ok(rep) => rep,
                     Err(e) => {
                         cancel_guard.disarm();
@@ -34632,7 +34546,6 @@ impl RelayDaemonInner {
                 // Verifier's `completed_summaries` eligibility so utility-only / warmup-only closes
                 // NEVER evict a finalizable fast-body summary's ack!).
                 if report.anti_body_tamper_ok && primary_turns_completed > 0 {
-                    let ack_turns = fast_body_log.len() as u32;
                     let ack_records = report.body_records_audited as u32;
                     let z_key = derive_close_audit_ack_z_key(&z);
                     let ack_mac =
@@ -34650,16 +34563,12 @@ impl RelayDaemonInner {
                             ack_mac,
                         },
                     );
-                } else if report.anti_body_tamper_ok
-                    && completed_ws_warmup
-                    && !fast_body_log.is_empty()
-                {
+                } else if report.anti_body_tamper_ok && completed_ws_warmup && ack_turns != 0 {
                     // [R8-Pr-H3 / R8-NS-H1 / R9-Pr-M6 / R10-Pr-M7] Keep `cancel_guard` ARMED
                     // through sending AND awaiting the `Ack` for `ClientMsg::AckWarmupCloseAudit`,
                     // and record + latch the failed audit outcome BEFORE any error return!
                     cancel_guard.link_invalidation_armed = true;
                     cancel_guard.record_audit_on_cancel = true;
-                    let ack_turns = fast_body_log.len() as u32;
                     let ack_records = report.body_records_audited as u32;
                     let z_key = derive_close_audit_ack_z_key(&z);
                     let ack_mac =
@@ -35760,6 +35669,15 @@ pub struct SelfBenchConfig {
     pub prewarm: bool,
 }
 
+impl SelfBenchConfig {
+    fn verifier_config(&self) -> VerifierConfig {
+        let mut config = VerifierConfig::production(self.prewarm);
+        config.streaming_window_records = self.window_records;
+        config.allow_local_sim_no_webpki = true;
+        config
+    }
+}
+
 /// Per-turn stats emitted by [`run_self_bench`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelfBenchTurnStat {
@@ -35781,6 +35699,8 @@ pub struct SelfBenchTurnStat {
 /// Full end-to-end benchmark report returned by [`run_self_bench`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelfBenchReport {
+    /// Record window granted by the benchmark verifier.
+    pub negotiated_window_records: u32,
     pub dual_pq_signatures_issued: u64,
     pub total_up_bytes: usize,
     pub total_down_bytes: usize,
@@ -35857,16 +35777,21 @@ pub async fn run_self_bench(cfg: SelfBenchConfig) -> Result<SelfBenchReport> {
     // 1. Start simulated RFC 8446 PQ TLS 1.3 upstream server on loopback.
     let upstream_listener = TcpListener::bind("127.0.0.1:0").await?;
     let upstream_addr = upstream_listener.local_addr()?;
-    let upstream_task = tokio::spawn(async move {
+    let mut services = tokio::task::JoinSet::new();
+    services.spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
         loop {
-            let Ok((sock, _)) = upstream_listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                if let Err(e) = serve_simulated_tls13_upstream(sock).await {
-                    tracing::debug!("sim upstream connection ended: {e:#}");
+            tokio::select! {
+                accepted = upstream_listener.accept() => {
+                    let (sock, _) = accepted?;
+                    connections.spawn(serve_simulated_tls13_upstream(sock));
                 }
-            });
+                Some(result) = connections.join_next(), if !connections.is_empty() => {
+                    if let Err(e) = result? {
+                        tracing::debug!("sim upstream connection ended: {e:#}");
+                    }
+                }
+            }
         }
     });
 
@@ -35879,7 +35804,7 @@ pub async fn run_self_bench(cfg: SelfBenchConfig) -> Result<SelfBenchReport> {
         let proxy = TcpListener::bind("127.0.0.1:0").await?;
         let addr = proxy.local_addr()?;
         let delay = Duration::from_millis(cfg.simulated_rtt_ms) / 2;
-        tokio::spawn(async move {
+        services.spawn(async move {
             let (relay, _) = proxy.accept().await?;
             let verifier = TcpStream::connect(verifier_addr).await?;
             relay.set_nodelay(true)?;
@@ -35890,17 +35815,17 @@ pub async fn run_self_bench(cfg: SelfBenchConfig) -> Result<SelfBenchReport> {
                 bench_delayed_copy(rr, vw, delay),
                 bench_delayed_copy(vr, rw, delay)
             )?;
-            Ok::<_, std::io::Error>(())
+            Ok::<_, anyhow::Error>(None)
         });
         addr
     };
     let kp_clone = keypair.clone();
-    let prewarm = cfg.prewarm;
-    let verifier_task = tokio::spawn(async move {
+    let vcfg = cfg.verifier_config();
+    services.spawn(async move {
         let (sock, _) = verifier_listener.accept().await?;
-        let mut vcfg = VerifierConfig::production(prewarm);
-        vcfg.allow_local_sim_no_webpki = true;
-        run_verifier_connection(sock, kp_clone, vcfg).await
+        run_verifier_connection(sock, kp_clone, vcfg)
+            .await
+            .map(Some)
     });
 
     // 3. Connect real RelayDaemon with pinned Verifier dual-PQ verifying key.
@@ -36059,9 +35984,20 @@ pub async fn run_self_bench(cfg: SelfBenchConfig) -> Result<SelfBenchReport> {
         all_audits_ok = false;
     }
 
-    let verifier_stats = verifier_task.await??;
-    let (total_up_bytes, total_down_bytes) = daemon.inner.lock().await.wire_counter.snapshot();
-    upstream_task.abort();
+    let verifier_stats = loop {
+        let completed = services
+            .join_next()
+            .await
+            .context("benchmark verifier missing")?;
+        if let Some(stats) = completed?? {
+            break stats;
+        }
+    };
+    services.shutdown().await;
+    let inner = daemon.inner.lock().await;
+    let (total_up_bytes, total_down_bytes) = inner.wire_counter.snapshot();
+    let negotiated_window_records = inner.negotiated.streaming_window_records;
+    drop(inner);
 
     let chain_verified = if cfg.summary_only {
         summary_chain_verified
@@ -36071,6 +36007,7 @@ pub async fn run_self_bench(cfg: SelfBenchConfig) -> Result<SelfBenchReport> {
     let first = &turn_stats[0];
 
     Ok(SelfBenchReport {
+        negotiated_window_records,
         dual_pq_signatures_issued: verifier_stats.turns_signed + verifier_stats.summaries_signed,
         total_up_bytes,
         total_down_bytes,
@@ -38922,12 +38859,91 @@ data: {}
         Ok(())
     }
 
+    struct FailingWriter {
+        remaining: usize,
+        attempts: usize,
+    }
+
+    impl FailingWriter {
+        fn after(bytes: usize) -> Self {
+            Self {
+                remaining: bytes,
+                attempts: 0,
+            }
+        }
+    }
+
+    impl AsyncWrite for FailingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.attempts += 1;
+            if self.remaining == 0 {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            let n = self.remaining.min(bytes.len());
+            self.remaining -= n;
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            self.attempts += 1;
+            Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn local_delivery_latches_partial_write_and_flush_failures() {
+        for (limit, expected) in [
+            (3, io::ErrorKind::BrokenPipe),
+            (6, io::ErrorKind::ConnectionReset),
+        ] {
+            let mut writer = FailingWriter::after(limit);
+            let mut delivery = LocalDelivery::new(&mut writer);
+            delivery.send(b"abcdef").await;
+            delivery.send(b"next").await;
+            assert_eq!(delivery.error.unwrap().kind(), expected);
+            assert_eq!(writer.attempts, 2);
+        }
+    }
+
+    #[test]
+    fn self_bench_window_negotiation_uses_verifier_cap() -> Result<()> {
+        let cfg = SelfBenchConfig {
+            summary_only: false,
+            window_records: 128,
+            simulated_rtt_ms: 0,
+            turns: 1,
+            prefer_aes128: false,
+            strict_body_zk: false,
+            keep_alive: true,
+            prewarm: false,
+        };
+        let mut relay = test_relay_config();
+        relay.streaming_window_records = cfg.window_records;
+        let requested = relay.link_options()?;
+        let grant = requested.negotiate(cfg.verifier_config().link_options()?);
+        ensure_link_grant(requested, grant)?;
+        assert_eq!(grant.streaming_window_records, 128);
+        assert_eq!(
+            VerifierConfig::production(false).streaming_window_records,
+            64
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn end_to_end_self_bench_two_turns_cnsa2() -> Result<()> {
         for summary_only in [false, true] {
             let report = run_self_bench(SelfBenchConfig {
                 summary_only,
-                window_records: if summary_only { 64 } else { 1 },
+                window_records: if summary_only { 128 } else { 1 },
                 simulated_rtt_ms: u64::from(summary_only),
                 turns: 2,
                 prefer_aes128: false,
@@ -38937,6 +38953,14 @@ data: {}
             })
             .await?;
 
+            assert_eq!(
+                VerifierConfig::production(false).streaming_window_records,
+                64
+            );
+            assert_eq!(
+                report.negotiated_window_records,
+                if summary_only { 128 } else { 1 }
+            );
             assert_eq!(
                 report.dual_pq_signatures_issued,
                 if summary_only { 1 } else { 2 }
@@ -39479,10 +39503,16 @@ data: {}
             ]
         })
         .to_string();
-        let mut sink2 = Vec::new();
+        let mut sink2 = FailingWriter::after(1);
         let res2 = daemon1
             .execute_ws_turn(&mut ws1, &turn2_req, &mut sink2)
             .await?;
+        assert_eq!(sink2.attempts, 2);
+        assert_eq!(
+            res2.local_delivery_error.as_ref().unwrap().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(!res2.response_keep_alive);
         res2.signed_receipt().unwrap().verify(Some(&vk))?;
         assert!(res2.payload().reused_tls_connection);
         assert_eq!(res2.record0_secret_blocks, 0);
@@ -39757,9 +39787,14 @@ data: {}
             { "role": "assistant", "content": res1.payload().response_text_preview.clone() },
             { "role": "user", "content": "HTTP turn 2 follow-up" }
         ]))?;
-        let mut sink2 = Vec::new();
+        let mut sink2 = FailingWriter::after(1);
         let res2 = daemon1.execute_turn(&split2, &mut sink2).await?;
-        assert!(!sink2.is_empty());
+        assert_eq!(sink2.attempts, 2);
+        assert_eq!(
+            res2.local_delivery_error.as_ref().unwrap().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(!res2.response_keep_alive);
         res2.signed_receipt().unwrap().verify(Some(&vk))?;
         assert!(res2.payload().reused_tls_connection);
         assert!(res2.payload().commit_before_decrypt);
@@ -42695,8 +42730,8 @@ data: {}
             client_seq: 1,
             server_traffic: Some(st),
             post_hs_buf: vec![1, 2, 3, 4],
-            last_request_body: Some(vec![b'x'; 1024]),
-            last_primary_request_body: Some(vec![b'y'; 1024]),
+            last_request_body: Some(Arc::new(Zeroizing::new(vec![b'x'; 1024]))),
+            last_primary_request_body: Some(Arc::new(Zeroizing::new(vec![b'y'; 1024]))),
             last_primary_target: Some("/v1/responses".to_string()),
             last_primary_response_body: Some(vec![b'z'; 1024]),
             last_primary_response_preview: "some preview".to_string(),
@@ -42751,8 +42786,14 @@ data: {}
             closed_after_transient: false,
             z_disclosure_forbidden: false,
         };
+        let charged = session.retained_body_bytes();
+        session.last_primary_request_body = session.last_request_body.clone();
+        let shared = Arc::downgrade(session.last_request_body.as_ref().unwrap());
+        assert_eq!(shared.strong_count(), 2);
+        assert_eq!(session.retained_body_bytes(), charged);
         session.z_disclosure_forbidden = true;
         session.close_after_transient();
+        assert!(shared.upgrade().is_none());
         assert!(session.z_disclosure_forbidden && session.summary.had_session_abort_or_error);
         assert!(!session.evict_anchor_on_close());
         assert!(session.closed_for_turns);
@@ -48525,7 +48566,7 @@ data: {}
                 client_seq: 0,
                 server_traffic: None,
                 post_hs_buf: Vec::new(),
-                last_request_body: Some(vec![0u8; 1024]),
+                last_request_body: Some(Arc::new(Zeroizing::new(vec![0u8; 1024]))),
                 last_primary_request_body: None,
                 last_primary_target: None,
                 last_primary_response_body: None,
@@ -49381,8 +49422,8 @@ data: {}
                 client_seq: 0,
                 server_traffic: None,
                 post_hs_buf: Vec::new(),
-                last_request_body: Some(vec![0u8; 100]),
-                last_primary_request_body: Some(vec![0u8; 200]),
+                last_request_body: Some(Arc::new(Zeroizing::new(vec![0u8; 100]))),
+                last_primary_request_body: Some(Arc::new(Zeroizing::new(vec![0u8; 200]))),
                 last_primary_target: None,
                 last_primary_response_body: Some(vec![0u8; 300]),
                 last_primary_response_preview: String::new(),
@@ -49439,7 +49480,7 @@ data: {}
             };
             assert_eq!(s1.retained_body_bytes(), 1000);
             // Resetting `last_request_body` to 0 bytes MUST NOT hide the other 3 retained buffers!
-            s1.last_request_body = Some(Vec::new());
+            s1.last_request_body = Some(Arc::new(Zeroizing::new(Vec::new())));
             assert_eq!(s1.retained_body_bytes(), 900);
             let mut smap = HashMap::new();
             smap.insert(1u64, s1);
@@ -49850,6 +49891,147 @@ data: {}
             "CHAIN_CTX_POINTERS MUST detect /request/extraBody mutation"
         );
         Ok(())
+    }
+
+    #[test]
+    fn continuity_borrows_arrays_and_folds_only_the_verified_suffix() {
+        let first = serde_json::json!({"messages":[{"role":"user","content":"rain gauge"}]});
+        let mut next = serde_json::json!({"messages":[
+            {"role":"user","content":"rain gauge"},
+            {"role":"assistant","content":"millimeters"},
+            {"role":"user","content":"convert to inches"}
+        ]});
+        assert!(matches!(
+            extract_single_transcript(&first),
+            SingleTranscript::Found("messages", Cow::Borrowed(_))
+        ));
+        assert!(matches!(
+            extract_single_transcript(&serde_json::json!({"input":"barometer"})),
+            SingleTranscript::Found("input", Cow::Owned(_))
+        ));
+        let prior =
+            TurnContinuityAnchor::from_turn(&first, b"", "millimeters", None, true).unwrap();
+        let checked = prior
+            .check_continuation_with_prefix(&next, None, None, false)
+            .unwrap();
+        assert_eq!(checked.prefix, Some((1, prior.prefix_hash_sha384)));
+        let folded = TurnContinuityAnchor::from_turn_with_opts(
+            checked,
+            None,
+            None,
+            b"",
+            "",
+            ResponseBodyFraming::Auto,
+            ResponseIdSource::ExtractFromBody,
+            false,
+            false,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let full = TurnContinuityAnchor::from_turn(&next, b"", "", None, true).unwrap();
+        assert_eq!(folded.prefix_hash_sha384, full.prefix_hash_sha384);
+        assert_eq!(folded.item_count, 3);
+        next["messages"][0]["content"] = Value::from("weather vane");
+        assert_eq!(
+            prior.check_continuation(&next, None, None, false),
+            Err("prefix_hash_mismatch")
+        );
+    }
+
+    #[test]
+    fn continuity_projections_preserve_stream_and_whole_document_fallbacks() {
+        let cases = [
+            (ResponseBodyFraming::Auto, ""),
+            (
+                ResponseBodyFraming::Json,
+                r#"{"role":"assistant","content":[{"type":"text","text":"north"}],"stop_reason":"end_turn"}"#,
+            ),
+            (
+                ResponseBodyFraming::Auto,
+                r#"{"type":"response.output_text.delta","delta":"west"}"#,
+            ),
+            (
+                ResponseBodyFraming::Json,
+                r#"{"type":"response.output_text.delta","delta":"west"}"#,
+            ),
+            (
+                ResponseBodyFraming::Sse,
+                concat!(
+                    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"compass\"}}\n\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                ),
+            ),
+            (
+                ResponseBodyFraming::Ndjson,
+                concat!(
+                    r#"{"choices":[{"index":0,"delta":{"content":"bearing","tool_calls":[{"index":0,"id":"calc","type":"function","function":{"name":"azimuth","arguments":"{"}}]}}]}"#,
+                    "\n",
+                    r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"}"}}]}}]}"#,
+                    "\n",
+                ),
+            ),
+            (
+                ResponseBodyFraming::JsonSeq,
+                concat!(
+                    "\x1e",
+                    r#"{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"axis","thoughtSignature":"token"},{"text":"east"}]}}]}"#,
+                    "\n",
+                ),
+            ),
+            (
+                ResponseBodyFraming::Auto,
+                concat!(
+                    r#"{"type":"response.created","response":{"id":"direction"}}"#,
+                    "\n",
+                    r#"{"type":"response.completed","response":{"id":"direction","output":[{"type":"reasoning","id":"step","summary":[]}]}}"#,
+                    "\n",
+                ),
+            ),
+        ];
+        for (framing, body) in cases {
+            let bytes = body.as_bytes();
+            let mut replay = ReplayStream::new();
+            let parts =
+                ContinuityResponse::extract(bytes, "fallback", framing, Some(&mut replay)).unwrap();
+            let text = if bytes.is_empty() {
+                "fallback".to_owned()
+            } else {
+                extract_assistant_text_from_response_with_framing(bytes, framing)
+            };
+            assert_eq!(parts.text, text);
+            assert_eq!(
+                parts.tools,
+                extract_tool_calls_from_response_with_framing(bytes, framing)
+            );
+            assert_eq!(
+                Some(parts.ordered),
+                extract_ordered_assistant_segments_from_response_with_framing(
+                    bytes, "fallback", framing
+                )
+            );
+            let thought =
+                extract_gemini_thought_metadata_from_response_with_framing(bytes, framing);
+            assert_eq!(parts.thought.thought_text, thought.thought_text);
+            assert_eq!(parts.thought.thought_signatures, thought.thought_signatures);
+            assert_eq!(
+                parts.thinking,
+                extract_anthropic_thinking_blocks_from_response_with_framing(bytes, framing)
+            );
+            assert_eq!(
+                Some(parts.reasoning),
+                extract_openai_reasoning_digests_from_response_with_framing(bytes, framing)
+            );
+            assert_eq!(
+                parts.response_id,
+                extract_response_id_from_response_with_framing(bytes, framing)
+            );
+            assert_eq!(
+                replay.finish(&[], 0),
+                AnthropicReplay::from_response(bytes, framing, &[], 0)
+            );
+        }
     }
 
     #[test]

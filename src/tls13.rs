@@ -212,6 +212,12 @@ impl RawRecord {
     }
 
     /// Reads one raw TLS record from an async byte stream.
+    ///
+    /// # Cancel safety
+    ///
+    /// This operation is not cancellation safe. A partial header or payload may
+    /// already have been consumed. On cancellation, timeout, or error, discard
+    /// the stream. Retrying on it could interpret payload bytes as a new header.
     pub async fn read_record<R: AsyncRead + Unpin>(r: &mut R) -> Result<RawRecord> {
         let mut hdr = [0u8; 5];
         r.read_exact(&mut hdr).await?;
@@ -268,6 +274,11 @@ pub fn validate_app_record_bounds(rec: &RawRecord) -> Result<()> {
 }
 
 /// Convenience module-level alias for [`RawRecord::read_record`].
+///
+/// # Cancel safety
+///
+/// A cancelled or failed read may have consumed part of a record. Discard the
+/// stream on cancellation, timeout, or error instead of retrying on it.
 pub async fn read_record<R: AsyncRead + Unpin>(r: &mut R) -> Result<RawRecord> {
     RawRecord::read_record(r).await
 }
@@ -417,6 +428,37 @@ pub fn hkdf_label_msg(length: u16, label: &[u8], context: &[u8]) -> Vec<u8> {
     out
 }
 
+/// RFC 5869 §2.3. All but the last block are complete, so the output itself
+/// supplies T(i-1). Only the requested bytes of the last block leave the guard.
+fn expand_label<M: Mac + hmac::digest::KeyInit>(
+    secret: &[u8],
+    label: &[u8],
+    context: &[u8],
+    len: usize,
+) -> Zeroizing<Vec<u8>> {
+    if len == 0 {
+        return Zeroizing::new(Vec::new());
+    }
+    let length = u16::try_from(len).expect("HKDF-Expand-Label length exceeds u16::MAX");
+    let hash_len = M::output_size();
+    let blocks = len.div_ceil(hash_len);
+    assert!(blocks <= 255, "HKDF-Expand length exceeds 255 * HashLen");
+    let mut info = hkdf_label_msg(length, label, context);
+    let mut okm = Zeroizing::new(Vec::with_capacity(len));
+    for counter in 1..=blocks as u8 {
+        let mut mac = <M as Mac>::new_from_slice(secret).expect("HMAC accepts any key length");
+        if counter > 1 {
+            mac.update(&okm[okm.len() - hash_len..]);
+        }
+        *info.last_mut().expect("HKDF block counter") = counter;
+        mac.update(&info);
+        let block = ZeroizeRawGuard::new(mac.finalize().into_bytes());
+        let take = (len - okm.len()).min(hash_len);
+        okm.extend_from_slice(&block[..take]);
+    }
+    okm
+}
+
 /// Internal zeroizing variant of [`hkdf_expand_label`] returning `Zeroizing<Vec<u8>>`
 /// so intermediate TLS 1.3 key/IV/Finished buffers are wiped on drop.
 pub fn hkdf_expand_label_zeroizing(
@@ -425,41 +467,13 @@ pub fn hkdf_expand_label_zeroizing(
     context: &[u8],
     len: usize,
 ) -> Zeroizing<Vec<u8>> {
-    if len == 0 {
-        return Zeroizing::new(Vec::new());
-    }
-    let length_u16 = u16::try_from(len).expect("HKDF-Expand-Label length exceeds u16::MAX");
-    if len <= 32 {
-        let info = hkdf_label_msg(length_u16, label, context);
-        let full = Zeroizing::new(hmac_sha256_native(secret, &info));
-        return Zeroizing::new(full[..len].to_vec());
-    }
-    // General multi-block HKDF-Expand (RFC 5869 §2.3) for len > 32.
-    let n_blocks = len.div_ceil(32);
-    assert!(n_blocks <= 255, "HKDF-Expand length exceeds 255 * HashLen");
-    let info_with_one = hkdf_label_msg(length_u16, label, context);
-    let hkdf_label = &info_with_one[..info_with_one.len() - 1];
-    let mut okm = Zeroizing::new(Vec::with_capacity(n_blocks * 32));
-    let mut prev = Zeroizing::new([0u8; 32]);
-    for counter in 1..=(n_blocks as u8) {
-        let mut mac =
-            <HmacSha256 as Mac>::new_from_slice(secret).expect("HMAC accepts any key length");
-        if counter > 1 {
-            mac.update(&*prev);
-        }
-        mac.update(hkdf_label);
-        mac.update(&[counter]);
-        *prev = mac.finalize().into_bytes().into();
-        okm.extend_from_slice(&*prev);
-    }
-    okm.truncate(len);
-    okm
+    expand_label::<HmacSha256>(secret, label, context, len)
 }
 
 /// RFC 8446 §7.1 `HKDF-Expand-Label(Secret, Label, Context, Length)`.
 pub fn hkdf_expand_label(secret: &[u8; 32], label: &[u8], context: &[u8], len: usize) -> Vec<u8> {
-    let okm = hkdf_expand_label_zeroizing(secret, label, context, len);
-    okm.to_vec()
+    let mut okm = hkdf_expand_label_zeroizing(secret, label, context, len);
+    std::mem::take(&mut *okm)
 }
 
 /// Single-block raw SHA-256 compression function `Compress(state, block)`.
@@ -636,36 +650,7 @@ pub fn hkdf_expand_label_384_zeroizing(
     context: &[u8],
     len: usize,
 ) -> Zeroizing<Vec<u8>> {
-    if len == 0 {
-        return Zeroizing::new(Vec::new());
-    }
-    let length_u16 = u16::try_from(len).expect("HKDF-Expand-Label length exceeds u16::MAX");
-    if len <= 48 {
-        let info = hkdf_label_msg(length_u16, label, context);
-        let full = Zeroizing::new(hmac_sha384_native(secret, &info));
-        return Zeroizing::new(full[..len].to_vec());
-    }
-    // General multi-block HKDF-Expand (RFC 5869 §2.3) for len > 48.
-    let n_blocks = len.div_ceil(48);
-    assert!(n_blocks <= 255, "HKDF-Expand length exceeds 255 * HashLen");
-    let info_with_one = hkdf_label_msg(length_u16, label, context);
-    let hkdf_label = &info_with_one[..info_with_one.len() - 1];
-    let mut okm = Zeroizing::new(Vec::with_capacity(n_blocks * 48));
-    let mut prev = Zeroizing::new([0u8; 48]);
-    for counter in 1..=(n_blocks as u8) {
-        let mut mac =
-            <HmacSha384 as Mac>::new_from_slice(secret).expect("HMAC accepts any key length");
-        if counter > 1 {
-            mac.update(&*prev);
-        }
-        mac.update(hkdf_label);
-        mac.update(&[counter]);
-        let block = mac.finalize().into_bytes();
-        prev.copy_from_slice(&block);
-        okm.extend_from_slice(&*prev);
-    }
-    okm.truncate(len);
-    okm
+    expand_label::<HmacSha384>(secret, label, context, len)
 }
 
 /// RFC 8446 §7.1 `HKDF-Expand-Label(Secret, Label, Context, Length)` using HMAC-SHA384.
@@ -675,8 +660,8 @@ pub fn hkdf_expand_label_384(
     context: &[u8],
     len: usize,
 ) -> Vec<u8> {
-    let okm = hkdf_expand_label_384_zeroizing(secret, label, context, len);
-    okm.to_vec()
+    let mut okm = hkdf_expand_label_384_zeroizing(secret, label, context, len);
+    std::mem::take(&mut *okm)
 }
 
 /// Computes RFC 8446 §7.1 `derived_early = Derive-Secret(HKDF-Extract(0, 0), "derived", "")` for SHA-384.
@@ -880,12 +865,11 @@ fn try_frame_client_hello_records(hs: &[u8]) -> Result<Vec<u8>> {
         // RFC 8446 §5.1 recommends legacy_record_version = 0x0301 for the initial ClientHello
         // record and requires 0x0303 for subsequent records.
         let version = if idx == 0 { [0x03, 0x01] } else { [0x03, 0x03] };
-        let rec = RawRecord {
-            typ: CONTENT_HANDSHAKE,
-            version,
-            payload: chunk.to_vec(),
-        };
-        wire.extend_from_slice(&rec.try_to_wire()?);
+        let len = u16::try_from(chunk.len())?;
+        wire.push(CONTENT_HANDSHAKE);
+        wire.extend_from_slice(&version);
+        wire.extend_from_slice(&len.to_be_bytes());
+        wire.extend_from_slice(chunk);
     }
     Ok(wire)
 }
@@ -904,131 +888,14 @@ pub fn try_build_client_hello_x25519(
     x25519_pub: &[u8; 32],
     alpn: &[&[u8]],
 ) -> Result<(Vec<u8>, Vec<u8>)> {
-    let sni_bytes = precheck_client_hello_sni(host)?;
-    let alpn_list_len = precheck_client_hello_alpn(alpn)?;
-
-    let groups: &[u16] = &[GROUP_X25519];
-    let algs = OFFERED_SIGNATURE_ALGORITHMS;
-    let total_exts_len = sni_bytes.map_or(0usize, |hb| 4 + 5 + hb.len())
-        + 4 // extended_master_secret (0x0017)
-        + (4 + 2) // ec_point_formats (0x000b)
-        + (4 + 2 + groups.len() * 2) // supported_groups (0x000a)
-        + (4 + 2 + algs.len() * 2) // signature_algorithms (0x000d)
-        + if alpn.is_empty() { 0 } else { 4 + 2 + alpn_list_len } // ALPN (0x0010)
-        + (4 + 2) // psk_key_exchange_modes (0x002d)
-        + (4 + 3) // supported_versions (0x002b)
-        + (4 + 2 + 4 + 32); // key_share (0x0033)
-    let exts_len_u16 = u16::try_from(total_exts_len).map_err(|_| {
-        anyhow!(
-            "ClientHello extensions length ({total_exts_len} bytes) exceeds u16::MAX ({})",
-            u16::MAX
-        )
-    })?;
-
-    let ciphers: &[u16] = &[
-        CIPHER_TLS_AES_128_GCM_SHA256,
-        CIPHER_TLS_AES_256_GCM_SHA384,
-    ];
-    let mut body = Vec::with_capacity(2 + 32 + 1 + 32 + 2 + ciphers.len() * 2 + 2 + 2 + total_exts_len);
-    body.extend_from_slice(&[0x03, 0x03]); // legacy_version = TLS 1.2
-    body.extend_from_slice(client_random);
-    body.push(32); // legacy_session_id length
-    body.extend_from_slice(session_id);
-
-    // Cipher suites: only offer implemented AES-GCM TLS 1.3 suites.
-    body.extend_from_slice(&((ciphers.len() * 2) as u16).to_be_bytes());
-    for &c in ciphers {
-        body.extend_from_slice(&c.to_be_bytes());
-    }
-
-    // legacy_compression_methods: [null (0)]
-    body.extend_from_slice(&[0x01, 0x00]);
-
-    // Extensions
-    let mut exts = Vec::with_capacity(total_exts_len);
-
-    // 1. server_name (0x0000) — omitted for literal IP addresses per RFC 6066 §3
-    if let Some(hb) = sni_bytes {
-        let mut sni = Vec::with_capacity(hb.len() + 5);
-        sni.extend_from_slice(&((hb.len() + 3) as u16).to_be_bytes());
-        sni.push(0x00); // host_name
-        sni.extend_from_slice(&(hb.len() as u16).to_be_bytes());
-        sni.extend_from_slice(hb);
-        try_push_ext(&mut exts, 0x0000, &sni)?;
-    }
-
-    // 2. extended_master_secret (0x0017)
-    try_push_ext(&mut exts, 0x0017, &[])?;
-
-    // 3. ec_point_formats (0x000b): [uncompressed (0)]
-    try_push_ext(&mut exts, 0x000b, &[0x01, 0x00])?;
-
-    // 4. supported_groups (0x000a): [x25519] (only advertise groups with an offered key_share)
-    {
-        let mut sg = Vec::with_capacity(2 + groups.len() * 2);
-        sg.extend_from_slice(&((groups.len() * 2) as u16).to_be_bytes());
-        for &g in groups {
-            sg.extend_from_slice(&g.to_be_bytes());
-        }
-        try_push_ext(&mut exts, 0x000a, &sg)?;
-    }
-
-    // 5. signature_algorithms (0x000d)
-    {
-        let mut sa = Vec::with_capacity(2 + algs.len() * 2);
-        sa.extend_from_slice(&((algs.len() * 2) as u16).to_be_bytes());
-        for &a in algs {
-            sa.extend_from_slice(&a.to_be_bytes());
-        }
-        try_push_ext(&mut exts, 0x000d, &sa)?;
-    }
-
-    // 6. application_layer_protocol_negotiation (0x0010), when non-empty
-    if !alpn.is_empty() {
-        let mut alpn_ext = Vec::with_capacity(2 + alpn_list_len);
-        alpn_ext.extend_from_slice(&(alpn_list_len as u16).to_be_bytes());
-        for &proto in alpn {
-            alpn_ext.push(proto.len() as u8);
-            alpn_ext.extend_from_slice(proto);
-        }
-        try_push_ext(&mut exts, 0x0010, &alpn_ext)?;
-    }
-
-    // 7. psk_key_exchange_modes (0x002d): [psk_dhe_ke (1)]
-    try_push_ext(&mut exts, 0x002d, &[0x01, 0x01])?;
-
-    // 8. supported_versions (0x002b): [TLS 1.3 (0x0304)]
-    try_push_ext(&mut exts, 0x002b, &[0x02, 0x03, 0x04])?;
-
-    // 9. key_share (0x0033): [X25519(x25519_pub)]
-    {
-        let mut ks = Vec::with_capacity(2 + 4 + 32);
-        ks.extend_from_slice(&((4 + 32) as u16).to_be_bytes());
-        ks.extend_from_slice(&GROUP_X25519.to_be_bytes());
-        ks.extend_from_slice(&(32u16).to_be_bytes());
-        ks.extend_from_slice(x25519_pub);
-        try_push_ext(&mut exts, 0x0033, &ks)?;
-    }
-
-    debug_assert_eq!(exts.len(), total_exts_len);
-    body.extend_from_slice(&exts_len_u16.to_be_bytes());
-    body.extend_from_slice(&exts);
-
-    // Handshake framing: type(1) || len(3) || body
-    let blen = body.len();
-    if blen > 0x00ff_ffff {
-        bail!("ClientHello handshake body length ({blen} bytes) exceeds 24-bit TLS limit");
-    }
-    let mut hs = Vec::with_capacity(4 + blen);
-    hs.push(HS_CLIENT_HELLO);
-    hs.push(((blen >> 16) & 0xff) as u8);
-    hs.push(((blen >> 8) & 0xff) as u8);
-    hs.push((blen & 0xff) as u8);
-    hs.extend_from_slice(&body);
-
-    let wire = try_frame_client_hello_records(&hs)?;
-
-    Ok((hs, wire))
+    encode_client_hello(
+        host,
+        client_random,
+        session_id,
+        &[(GROUP_X25519, x25519_pub)],
+        alpn,
+        false,
+    )
 }
 
 /// Builds a wire-identical TLS 1.3 `ClientHello` offering X25519 key share and standard
@@ -1074,16 +941,37 @@ pub fn try_build_client_hello_pq_cnsa2(
             x25519_mlkem768_share.len()
         );
     }
+    encode_client_hello(
+        host,
+        client_random,
+        session_id,
+        &[
+            (GROUP_X25519_MLKEM768, x25519_mlkem768_share),
+            (GROUP_X25519, x25519_pub),
+        ],
+        alpn,
+        prefer_aes256_sha384,
+    )
+}
+
+/// The public constructors supply one or two fixed-size, length-checked key shares.
+fn encode_client_hello(
+    host: &str,
+    client_random: &[u8; 32],
+    session_id: &[u8; 32],
+    shares: &[(u16, &[u8])],
+    alpn: &[&[u8]],
+    prefer_aes256_sha384: bool,
+) -> Result<(Vec<u8>, Vec<u8>)> {
     let sni_bytes = precheck_client_hello_sni(host)?;
     let alpn_list_len = precheck_client_hello_alpn(alpn)?;
 
-    let groups: &[u16] = &[GROUP_X25519_MLKEM768, GROUP_X25519];
     let algs = OFFERED_SIGNATURE_ALGORITHMS;
-    let shares_len = (4 + x25519_mlkem768_share.len()) + (4 + 32);
+    let shares_len: usize = shares.iter().map(|(_, key)| 4 + key.len()).sum();
     let total_exts_len = sni_bytes.map_or(0usize, |hb| 4 + 5 + hb.len())
         + 4 // extended_master_secret (0x0017)
         + (4 + 2) // ec_point_formats (0x000b)
-        + (4 + 2 + groups.len() * 2) // supported_groups (0x000a)
+        + (4 + 2 + shares.len() * 2) // supported_groups (0x000a)
         + (4 + 2 + algs.len() * 2) // signature_algorithms (0x000d)
         + if alpn.is_empty() { 0 } else { 4 + 2 + alpn_list_len } // ALPN (0x0010)
         + (4 + 2) // psk_key_exchange_modes (0x002d)
@@ -1109,22 +997,28 @@ pub fn try_build_client_hello_pq_cnsa2(
         ]
     };
 
-    let mut body = Vec::with_capacity(2 + 32 + 1 + 32 + 2 + ciphers.len() * 2 + 2 + 2 + total_exts_len);
-    body.extend_from_slice(&[0x03, 0x03]); // legacy_version = TLS 1.2
-    body.extend_from_slice(client_random);
-    body.push(32); // legacy_session_id length
-    body.extend_from_slice(session_id);
+    let body_len = 2 + 32 + 1 + 32 + 2 + ciphers.len() * 2 + 2 + 2 + total_exts_len;
+    if body_len > 0x00ff_ffff {
+        bail!("ClientHello handshake body length ({body_len} bytes) exceeds 24-bit TLS limit");
+    }
+    let mut hs = Vec::with_capacity(4 + body_len);
+    hs.push(HS_CLIENT_HELLO);
+    hs.extend_from_slice(&(body_len as u32).to_be_bytes()[1..]);
+    hs.extend_from_slice(&[0x03, 0x03]); // legacy_version = TLS 1.2
+    hs.extend_from_slice(client_random);
+    hs.push(32); // legacy_session_id length
+    hs.extend_from_slice(session_id);
 
-    body.extend_from_slice(&((ciphers.len() * 2) as u16).to_be_bytes());
+    hs.extend_from_slice(&((ciphers.len() * 2) as u16).to_be_bytes());
     for &c in ciphers {
-        body.extend_from_slice(&c.to_be_bytes());
+        hs.extend_from_slice(&c.to_be_bytes());
     }
 
     // legacy_compression_methods: [null (0)]
-    body.extend_from_slice(&[0x01, 0x00]);
+    hs.extend_from_slice(&[0x01, 0x00]);
 
     // Extensions
-    let mut exts = Vec::with_capacity(total_exts_len);
+    hs.extend_from_slice(&exts_len_u16.to_be_bytes());
 
     // 1. server_name (0x0000) — omitted for literal IP addresses per RFC 6066 §3
     if let Some(hb) = sni_bytes {
@@ -1133,23 +1027,23 @@ pub fn try_build_client_hello_pq_cnsa2(
         sni.push(0x00); // host_name
         sni.extend_from_slice(&(hb.len() as u16).to_be_bytes());
         sni.extend_from_slice(hb);
-        try_push_ext(&mut exts, 0x0000, &sni)?;
+        try_push_ext(&mut hs, 0x0000, &sni)?;
     }
 
     // 2. extended_master_secret (0x0017)
-    try_push_ext(&mut exts, 0x0017, &[])?;
+    try_push_ext(&mut hs, 0x0017, &[])?;
 
     // 3. ec_point_formats (0x000b): [uncompressed (0)]
-    try_push_ext(&mut exts, 0x000b, &[0x01, 0x00])?;
+    try_push_ext(&mut hs, 0x000b, &[0x01, 0x00])?;
 
-    // 4. supported_groups (0x000a): [X25519MLKEM768, x25519] (only advertise groups with an offered key_share)
+    // 4. supported_groups (0x000a): only advertise groups with an offered key_share
     {
-        let mut sg = Vec::with_capacity(2 + groups.len() * 2);
-        sg.extend_from_slice(&((groups.len() * 2) as u16).to_be_bytes());
-        for &g in groups {
+        let mut sg = Vec::with_capacity(2 + shares.len() * 2);
+        sg.extend_from_slice(&((shares.len() * 2) as u16).to_be_bytes());
+        for &(g, _) in shares {
             sg.extend_from_slice(&g.to_be_bytes());
         }
-        try_push_ext(&mut exts, 0x000a, &sg)?;
+        try_push_ext(&mut hs, 0x000a, &sg)?;
     }
 
     // 5. signature_algorithms (0x000d)
@@ -1159,7 +1053,7 @@ pub fn try_build_client_hello_pq_cnsa2(
         for &a in algs {
             sa.extend_from_slice(&a.to_be_bytes());
         }
-        try_push_ext(&mut exts, 0x000d, &sa)?;
+        try_push_ext(&mut hs, 0x000d, &sa)?;
     }
 
     // 6. application_layer_protocol_negotiation (0x0010), when non-empty
@@ -1170,48 +1064,29 @@ pub fn try_build_client_hello_pq_cnsa2(
             alpn_ext.push(proto.len() as u8);
             alpn_ext.extend_from_slice(proto);
         }
-        try_push_ext(&mut exts, 0x0010, &alpn_ext)?;
+        try_push_ext(&mut hs, 0x0010, &alpn_ext)?;
     }
 
     // 7. psk_key_exchange_modes (0x002d): [psk_dhe_ke (1)]
-    try_push_ext(&mut exts, 0x002d, &[0x01, 0x01])?;
+    try_push_ext(&mut hs, 0x002d, &[0x01, 0x01])?;
 
     // 8. supported_versions (0x002b): [TLS 1.3 (0x0304)]
-    try_push_ext(&mut exts, 0x002b, &[0x02, 0x03, 0x04])?;
+    try_push_ext(&mut hs, 0x002b, &[0x02, 0x03, 0x04])?;
 
-    // 9. key_share (0x0033): [X25519MLKEM768 (1216 B), X25519 (32 B)]
+    // 9. key_share (0x0033): in the same order as supported_groups
     {
         let mut ks = Vec::with_capacity(2 + shares_len);
         ks.extend_from_slice(&(shares_len as u16).to_be_bytes());
-        // Entry 1: X25519MLKEM768 (0x11EC)
-        ks.extend_from_slice(&GROUP_X25519_MLKEM768.to_be_bytes());
-        ks.extend_from_slice(&(x25519_mlkem768_share.len() as u16).to_be_bytes());
-        ks.extend_from_slice(x25519_mlkem768_share);
-        // Entry 2: X25519 (0x001D)
-        ks.extend_from_slice(&GROUP_X25519.to_be_bytes());
-        ks.extend_from_slice(&(32u16).to_be_bytes());
-        ks.extend_from_slice(x25519_pub);
-        try_push_ext(&mut exts, 0x0033, &ks)?;
+        for &(group, key) in shares {
+            ks.extend_from_slice(&group.to_be_bytes());
+            ks.extend_from_slice(&(key.len() as u16).to_be_bytes());
+            ks.extend_from_slice(key);
+        }
+        try_push_ext(&mut hs, 0x0033, &ks)?;
     }
 
-    debug_assert_eq!(exts.len(), total_exts_len);
-    body.extend_from_slice(&exts_len_u16.to_be_bytes());
-    body.extend_from_slice(&exts);
-
-    // Handshake framing: type(1) || len(3) || body
-    let blen = body.len();
-    if blen > 0x00ff_ffff {
-        bail!("ClientHello handshake body length ({blen} bytes) exceeds 24-bit TLS limit");
-    }
-    let mut hs = Vec::with_capacity(4 + blen);
-    hs.push(HS_CLIENT_HELLO);
-    hs.push(((blen >> 16) & 0xff) as u8);
-    hs.push(((blen >> 8) & 0xff) as u8);
-    hs.push((blen & 0xff) as u8);
-    hs.extend_from_slice(&body);
-
+    debug_assert_eq!(hs.len(), 4 + body_len);
     let wire = try_frame_client_hello_records(&hs)?;
-
     Ok((hs, wire))
 }
 
@@ -2213,6 +2088,51 @@ pub fn decrypt_and_verify_server_handshake(
     enc_records: &[RawRecord],
     s_hs_traffic: &[u8; 32],
 ) -> Result<VerifiedServerHandshake> {
+    let (s_hs_key, s_hs_iv) = {
+        let (k, iv) = derive_key_iv(s_hs_traffic);
+        (Zeroizing::new(k), Zeroizing::new(iv))
+    };
+    let flight = verify_server_handshake::<Sha256>(
+        host,
+        ch_hs,
+        sh_hs,
+        enc_records,
+        |seq, rec| {
+            decrypt_tls13_record(&s_hs_key, &s_hs_iv, seq, rec)
+                .with_context(|| format!("decrypt server handshake record seq={seq}"))
+        },
+        |hash| {
+            let key = hkdf_expand_label_zeroizing(s_hs_traffic, b"finished", b"", 32);
+            hmac_sha256_native(&key, hash).into()
+        },
+    )?;
+    Ok(VerifiedServerHandshake {
+        transcript_ch_sf: flight.transcript_ch_sf,
+        h_ch_sf: flight.h_ch_sf.into(),
+        server_certs_der: flight.server_certs_der,
+        alpn: flight.alpn,
+        alpn_bytes: flight.alpn_bytes,
+    })
+}
+
+struct VerifiedFlight<D: Digest> {
+    transcript_ch_sf: Vec<u8>,
+    h_ch_sf: sha2::digest::Output<D>,
+    server_certs_der: Vec<Vec<u8>>,
+    alpn: Option<String>,
+    alpn_bytes: Option<Vec<u8>>,
+}
+
+/// Both suites authenticate the same ordered flight. Only the record cipher,
+/// transcript digest and Finished MAC depend on the negotiated suite.
+fn verify_server_handshake<D: Digest + Clone>(
+    host: &str,
+    ch_hs: &[u8],
+    sh_hs: &[u8],
+    enc_records: &[RawRecord],
+    decrypt: impl Fn(u64, &RawRecord) -> Result<(u8, Vec<u8>)>,
+    finished_mac: impl Fn(&[u8]) -> sha2::digest::Output<D>,
+) -> Result<VerifiedFlight<D>> {
     let ch_offers = extract_client_hello_offers(ch_hs)?;
     if enc_records.len() > MAX_SERVER_HANDSHAKE_RECORDS {
         bail!(
@@ -2220,10 +2140,6 @@ pub fn decrypt_and_verify_server_handshake(
             enc_records.len()
         );
     }
-    let (s_hs_key, s_hs_iv) = {
-        let (k, iv) = derive_key_iv(s_hs_traffic);
-        (Zeroizing::new(k), Zeroizing::new(iv))
-    };
     let mut hs_bytes = Vec::new();
     let mut scanned_offset: usize = 0;
     let mut seq: u64 = 0;
@@ -2248,8 +2164,7 @@ pub fn decrypt_and_verify_server_handshake(
         if saw_finished_record {
             bail!("unexpected record after server Finished under handshake keys");
         }
-        let (inner_type, pt) = decrypt_tls13_record(&s_hs_key, &s_hs_iv, seq, rec)
-            .with_context(|| format!("decrypt server handshake record seq={seq}"))?;
+        let (inner_type, pt) = decrypt(seq, rec)?;
         seq = seq
             .checked_add(1)
             .ok_or_else(|| anyhow!("TLS 1.3 handshake sequence number overflow"))?;
@@ -2270,7 +2185,7 @@ pub fn decrypt_and_verify_server_handshake(
         .map_err(|e| anyhow!("system clock before UNIX_EPOCH: {e}"))?
         .as_secs();
 
-    let mut transcript = Vec::new();
+    let mut transcript_hash = D::new();
     let mut saw_ee = false;
     let mut alpn_bytes: Option<Vec<u8>> = None;
     let mut server_certs_der: Option<Vec<Vec<u8>>> = None;
@@ -2291,10 +2206,8 @@ pub fn decrypt_and_verify_server_handshake(
                     parse_encrypted_extensions_alpn(raw_msg, &ch_offers.extensions)?;
                 alpn_bytes = select_verified_alpn(&ch_offers.alpn, selected_alpn_bytes)?;
                 saw_ee = true;
-                transcript.reserve(ch_hs.len() + sh_hs.len() + hs_bytes.len());
-                transcript.extend_from_slice(ch_hs);
-                transcript.extend_from_slice(sh_hs);
-                transcript.extend_from_slice(raw_msg);
+                transcript_hash.update(ch_hs);
+                transcript_hash.update(sh_hs);
             }
             HS_CERTIFICATE_REQUEST => {
                 bail!(
@@ -2313,7 +2226,6 @@ pub fn decrypt_and_verify_server_handshake(
                 verify_server_cert_with_verifier(verifier.as_ref(), host, &chain, now_unix)?;
                 verify_leaf_cert_key_usage_for_tls13(&chain[0])?;
                 server_certs_der = Some(chain);
-                transcript.extend_from_slice(raw_msg);
             }
             HS_CERTIFICATE_VERIFY => {
                 let chain = server_certs_der
@@ -2328,10 +2240,10 @@ pub fn decrypt_and_verify_server_handshake(
                         "CertificateVerify used unoffered signature scheme 0x{scheme_u16:04x}"
                     );
                 }
-                let th_cert = sha256_bytes(&transcript);
+                let th_cert = transcript_hash.clone().finalize();
 
                 // RFC 8446 §4.4.3: 64 * 0x20 || "TLS 1.3, server CertificateVerify\0" || Transcript-Hash
-                let mut signed_msg = Vec::with_capacity(64 + 34 + 32);
+                let mut signed_msg = Vec::with_capacity(64 + 34 + th_cert.len());
                 signed_msg.extend_from_slice(&[0x20u8; 64]);
                 signed_msg.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
                 signed_msg.extend_from_slice(&th_cert);
@@ -2342,33 +2254,27 @@ pub fn decrypt_and_verify_server_handshake(
                     .verify_tls13_signature(&signed_msg, &TlsCoreCert(chain[0].clone()), &dss)
                     .map_err(|e| anyhow!("CertificateVerify TLS 1.3 signature check failed: {e}"))?;
                 verified_cv = true;
-                transcript.extend_from_slice(raw_msg);
             }
             HS_FINISHED => {
                 if !verified_cv {
                     bail!("server Finished arrived before CertificateVerify");
                 }
-                if raw_msg.len() != 36 {
+                if raw_msg.len() != 4 + <D as Digest>::output_size() {
                     bail!("server Finished unexpected length {}", raw_msg.len());
                 }
-                let th_cv = sha256_bytes(&transcript);
-                let sf_key = Zeroizing::new(
-                    <[u8; 32]>::try_from(
-                        hkdf_expand_label_zeroizing(s_hs_traffic, b"finished", b"", 32).as_slice(),
-                    )
-                    .unwrap(),
-                );
-                let expected = hmac_sha256_native(&*sf_key, &th_cv);
+                let th_cv = transcript_hash.clone().finalize();
+                let expected = finished_mac(&th_cv);
                 if !bool::from(raw_msg[4..].ct_eq(&expected)) {
                     bail!("server Finished verify_data mismatch");
                 }
                 verified_sf = true;
-                transcript.extend_from_slice(raw_msg);
             }
             other => {
                 bail!("unexpected handshake message type {other} in server handshake flight");
             }
         }
+        // CertificateVerify and Finished authenticate only the preceding messages.
+        transcript_hash.update(raw_msg);
     }
 
     if !verified_sf {
@@ -2376,13 +2282,13 @@ pub fn decrypt_and_verify_server_handshake(
     }
     let server_certs_der =
         server_certs_der.ok_or_else(|| anyhow!("server handshake flight missing Certificate"))?;
-    let h_ch_sf = sha256_bytes(&transcript);
+    let h_ch_sf = transcript_hash.finalize();
     let alpn = alpn_bytes
         .as_deref()
         .map(|b| String::from_utf8_lossy(b).into_owned());
 
-    Ok(VerifiedServerHandshake {
-        transcript_ch_sf: transcript,
+    Ok(VerifiedFlight {
+        transcript_ch_sf: [ch_hs, sh_hs, &hs_bytes].concat(),
         h_ch_sf,
         server_certs_der,
         alpn,
@@ -2424,181 +2330,30 @@ pub fn decrypt_and_verify_server_handshake_384(
     enc_records: &[RawRecord],
     s_hs_traffic: &[u8; 48],
 ) -> Result<VerifiedServerHandshake384> {
-    let ch_offers = extract_client_hello_offers(ch_hs)?;
-    if enc_records.len() > MAX_SERVER_HANDSHAKE_RECORDS {
-        bail!(
-            "server handshake flight exceeded maximum record count ({} > {MAX_SERVER_HANDSHAKE_RECORDS})",
-            enc_records.len()
-        );
-    }
     let (s_hs_key, s_hs_iv) = {
         let (k, iv) = derive_key_iv_256(s_hs_traffic);
         (Zeroizing::new(k), Zeroizing::new(iv))
     };
-    let mut hs_bytes = Vec::new();
-    let mut scanned_offset: usize = 0;
-    let mut seq: u64 = 0;
-    let mut saw_finished_record = false;
-
-    for rec in enc_records {
-        // RFC 8446 §5: middlebox compatibility ChangeCipherSpec MUST have payload [0x01]
-        // and NEVER appear after server Finished; multiple legal CCS records before Finished
-        // are ignored within the handshake flight record cap.
-        if rec.typ == CONTENT_CHANGE_CIPHER_SPEC {
-            if saw_finished_record {
-                bail!("unexpected ChangeCipherSpec record after server Finished");
-            }
-            if rec.payload != [0x01] {
-                bail!(
-                    "invalid TLS 1.3 ChangeCipherSpec payload: expected 1-byte [0x01], got {} bytes",
-                    rec.payload.len()
-                );
-            }
-            continue;
-        }
-        if saw_finished_record {
-            bail!("unexpected record after server Finished under handshake keys");
-        }
-        let (inner_type, pt) = decrypt_tls13_record_256(&s_hs_key, &s_hs_iv, seq, rec)
-            .with_context(|| format!("decrypt server handshake (AES-256-GCM) record seq={seq}"))?;
-        seq = seq
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("TLS 1.3 handshake sequence number overflow"))?;
-        match inner_type {
-            CONTENT_HANDSHAKE => {
-                hs_bytes.extend_from_slice(&pt);
-                if advance_complete_finished(&hs_bytes, &mut scanned_offset) {
-                    saw_finished_record = true;
-                }
-            }
-            CONTENT_ALERT => bail!("server sent TLS alert during handshake: {pt:?}"),
-            other => bail!("unexpected inner content type {other} in server handshake flight"),
-        }
-    }
-
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| anyhow!("system clock before UNIX_EPOCH: {e}"))?
-        .as_secs();
-
-    let mut transcript = Vec::new();
-    let mut saw_ee = false;
-    let mut alpn_bytes: Option<Vec<u8>> = None;
-    let mut server_certs_der: Option<Vec<Vec<u8>>> = None;
-    let mut verified_cv = false;
-    let mut verified_sf = false;
-
-    for msg_res in iter_handshake_messages(&hs_bytes) {
-        let (typ, raw_msg) = msg_res?;
-        if verified_sf {
-            bail!("unexpected handshake message (typ={typ}) after server Finished under handshake keys");
-        }
-        match typ {
-            HS_ENCRYPTED_EXTENSIONS => {
-                if saw_ee {
-                    bail!("duplicate EncryptedExtensions in server handshake");
-                }
-                let selected_alpn_bytes =
-                    parse_encrypted_extensions_alpn(raw_msg, &ch_offers.extensions)?;
-                alpn_bytes = select_verified_alpn(&ch_offers.alpn, selected_alpn_bytes)?;
-                saw_ee = true;
-                transcript.reserve(ch_hs.len() + sh_hs.len() + hs_bytes.len());
-                transcript.extend_from_slice(ch_hs);
-                transcript.extend_from_slice(sh_hs);
-                transcript.extend_from_slice(raw_msg);
-            }
-            HS_CERTIFICATE_REQUEST => {
-                bail!(
-                    "server requested TLS 1.3 client certificate authentication (HS_CERTIFICATE_REQUEST unsupported)"
-                );
-            }
-            HS_CERTIFICATE => {
-                if !saw_ee {
-                    bail!("Certificate arrived before EncryptedExtensions");
-                }
-                if server_certs_der.is_some() {
-                    bail!("duplicate Certificate in server handshake");
-                }
-                let chain = parse_tls13_certificates(raw_msg, &ch_offers.extensions)?;
-                let verifier = mozilla_cert_verifier()?;
-                verify_server_cert_with_verifier(verifier.as_ref(), host, &chain, now_unix)?;
-                verify_leaf_cert_key_usage_for_tls13(&chain[0])?;
-                server_certs_der = Some(chain);
-                transcript.extend_from_slice(raw_msg);
-            }
-            HS_CERTIFICATE_VERIFY => {
-                let chain = server_certs_der
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("CertificateVerify arrived before Certificate"))?;
-                if verified_cv {
-                    bail!("duplicate CertificateVerify in server handshake");
-                }
-                let (scheme_u16, sig) = parse_certificate_verify(raw_msg)?;
-                if !ch_offers.signature_algorithms.contains(&scheme_u16) {
-                    bail!(
-                        "CertificateVerify used unoffered signature scheme 0x{scheme_u16:04x}"
-                    );
-                }
-                let th_cert = sha384_bytes(&transcript);
-
-                // RFC 8446 §4.4.3: 64 * 0x20 || "TLS 1.3, server CertificateVerify\0" || SHA-384(CH..Cert)
-                let mut signed_msg = Vec::with_capacity(64 + 34 + 48);
-                signed_msg.extend_from_slice(&[0x20u8; 64]);
-                signed_msg.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
-                signed_msg.extend_from_slice(&th_cert);
-
-                let dss = DigitallySignedStruct::new(SignatureScheme::from(scheme_u16), sig);
-                let sig_verifier = WebPkiVerifier::new(TlsCoreRootStore::empty(), None);
-                sig_verifier
-                    .verify_tls13_signature(&signed_msg, &TlsCoreCert(chain[0].clone()), &dss)
-                    .map_err(|e| anyhow!("CertificateVerify TLS 1.3 signature check failed: {e}"))?;
-                verified_cv = true;
-                transcript.extend_from_slice(raw_msg);
-            }
-            HS_FINISHED => {
-                if !verified_cv {
-                    bail!("server Finished arrived before CertificateVerify");
-                }
-                if raw_msg.len() != 52 {
-                    bail!("server Finished (SHA-384) unexpected length {}", raw_msg.len());
-                }
-                let th_cv = sha384_bytes(&transcript);
-                let sf_key = Zeroizing::new(
-                    <[u8; 48]>::try_from(
-                        hkdf_expand_label_384_zeroizing(s_hs_traffic, b"finished", b"", 48)
-                            .as_slice(),
-                    )
-                    .unwrap(),
-                );
-                let expected = hmac_sha384_native(&*sf_key, &th_cv);
-                if !bool::from(raw_msg[4..].ct_eq(&expected)) {
-                    bail!("server Finished (SHA-384) verify_data mismatch");
-                }
-                verified_sf = true;
-                transcript.extend_from_slice(raw_msg);
-            }
-            other => {
-                bail!("unexpected handshake message type {other} in server handshake flight");
-            }
-        }
-    }
-
-    if !verified_sf {
-        bail!("server handshake flight missing Finished");
-    }
-    let server_certs_der =
-        server_certs_der.ok_or_else(|| anyhow!("server handshake flight missing Certificate"))?;
-    let h_ch_sf = sha384_bytes(&transcript);
-    let alpn = alpn_bytes
-        .as_deref()
-        .map(|b| String::from_utf8_lossy(b).into_owned());
-
+    let flight = verify_server_handshake::<Sha384>(
+        host,
+        ch_hs,
+        sh_hs,
+        enc_records,
+        |seq, rec| {
+            decrypt_tls13_record_256(&s_hs_key, &s_hs_iv, seq, rec)
+                .with_context(|| format!("decrypt server handshake (AES-256-GCM) record seq={seq}"))
+        },
+        |hash| {
+            let key = hkdf_expand_label_384_zeroizing(s_hs_traffic, b"finished", b"", 48);
+            hmac_sha384_native(&key, hash).into()
+        },
+    )?;
     Ok(VerifiedServerHandshake384 {
-        transcript_ch_sf: transcript,
-        h_ch_sf,
-        server_certs_der,
-        alpn,
-        alpn_bytes,
+        transcript_ch_sf: flight.transcript_ch_sf,
+        h_ch_sf: flight.h_ch_sf.into(),
+        server_certs_der: flight.server_certs_der,
+        alpn: flight.alpn,
+        alpn_bytes: flight.alpn_bytes,
     })
 }
 
@@ -2991,6 +2746,45 @@ mod tests {
         // Reject low-order all-zero peer key (RFC 7748 contributory check).
         let (d_priv, _) = EphemeralX25519::generate().unwrap();
         assert!(d_priv.agree(&[0u8; 32]).is_err());
+    }
+
+    #[test]
+    fn expand_label_matches_ring_across_block_boundaries() {
+        use ring::hkdf::{self, KeyType};
+
+        struct Length(usize);
+        impl KeyType for Length {
+            fn len(&self) -> usize {
+                self.0
+            }
+        }
+
+        for (algorithm, width) in [(hkdf::HKDF_SHA256, 32), (hkdf::HKDF_SHA384, 48)] {
+            let prk = hkdf::Prk::new_less_safe(algorithm, &vec![0x37; width]);
+            for len in [
+                0,
+                1,
+                width - 1,
+                width,
+                width + 1,
+                3 * width + 5,
+                255 * width,
+            ] {
+                let mut label = hkdf_label_msg(len as u16, b"test", b"context");
+                label.pop(); // ring supplies the counter.
+                let mut expected = vec![0; len];
+                prk.expand(&[&label], Length(len))
+                    .unwrap()
+                    .fill(&mut expected)
+                    .unwrap();
+                let actual = if width == 32 {
+                    hkdf_expand_label(&[0x37; 32], b"test", b"context", len)
+                } else {
+                    hkdf_expand_label_384(&[0x37; 48], b"test", b"context", len)
+                };
+                assert_eq!(actual, expected);
+            }
+        }
     }
 
     #[test]
