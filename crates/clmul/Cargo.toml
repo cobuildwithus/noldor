@@ -1,0 +1,13 @@
+[package]
+name = "clmul"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(clmul_force_soft)'] }
+
+[dependencies]
+# Pin the original backend for non-ARM builds and the portable fallback.
+upstream = { package = "clmul", git = "https://github.com/tlsnotary/mpz2", rev = "23e2cc08ed11ae86d71f72fb968f1273d70c9e88", version = "=0.1.0-beta.1" }

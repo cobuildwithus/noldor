@@ -5,6 +5,13 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.6] - 2026-12-12
+
+- Accelerate proof generation and verification on ARM64 with runtime checks for field arithmetic. The verifier image also enables hardware hashing on compatible ARM CPUs.
+- Reuse TLS key schedules, reduce copying and serialization of proof and control messages, and avoid repeated parsing of verified HTTP and WebSocket responses.
+- Pipeline PostgreSQL checks to reduce round trips during startup, admission and registration. Preserve transaction durability, cancellation and retry handling.
+- Stabilize Linux loopback tests for mock database and proxy traffic. The signed receipt schemas and daemon protocol version 6 remain unchanged.
+
 ## [0.4.5] - 2026-12-12
 
 - Fixed response previews that could echo user text, lose completed output or display output from a failed stream.

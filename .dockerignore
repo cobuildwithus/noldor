@@ -1,5 +1,9 @@
 *
 !/Cargo.toml
 !/Cargo.lock
+!/crates/clmul/Cargo.toml
+!/crates/clmul/src/lib.rs
+!/crates/mpz-fields/Cargo.toml
+!/crates/mpz-fields/src/lib.rs
 !/src
 !/src/**

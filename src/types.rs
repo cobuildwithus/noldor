@@ -8,6 +8,46 @@ use serde::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+/// Bincode 1 encodes byte buffers and sequences of u8 identically. Process
+/// each buffer in bulk while keeping the existing JSON array representation.
+pub(crate) mod wire_bytes {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            bytes.serialize(s)
+        } else {
+            s.serialize_bytes(bytes)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        if d.is_human_readable() {
+            return Vec::deserialize(d);
+        }
+        struct Bytes;
+        impl Visitor<'_> for Bytes {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a byte buffer")
+            }
+
+            fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<Vec<u8>, E> {
+                Ok(bytes.to_vec())
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, bytes: Vec<u8>) -> Result<Vec<u8>, E> {
+                Ok(bytes)
+            }
+        }
+
+        // Control frames are size-bounded slices. Bincode verifies the entire
+        // buffer is present before allocating space for the owned copy.
+        d.deserialize_byte_buf(Bytes)
+    }
+}
+
 /// Maximum TLS 1.3 single-record plaintext length (RFC 8446 §5.1, `2^14` bytes).
 const MAX_TLS_PLAINTEXT: usize = 16384;
 
@@ -639,12 +679,12 @@ impl Record0Layout {
 }
 
 /// Exact delta encoding of an HTTP request body relative to the previous turn on the same session.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Zeroize)]
 pub enum BodyPayload {
     /// Raw uncompressed body bytes.
-    Raw(Vec<u8>),
+    Raw(#[serde(with = "wire_bytes")] Vec<u8>),
     /// Zstd-compressed full body (used on Turn 1 when beneficial).
-    ZstdFull(Vec<u8>),
+    ZstdFull(#[serde(with = "wire_bytes")] Vec<u8>),
     /// Delta against previous turn's exact body bytes:
     /// `new_body = prev_body[..prefix_len] || middle || prev_body[prev_len - suffix_len..]`,
     /// where `middle` is zstd-compressed if `middle_zstd` is true.
@@ -653,6 +693,7 @@ pub enum BodyPayload {
         prefix_len: usize,
         suffix_len: usize,
         middle_zstd: bool,
+        #[serde(with = "wire_bytes")]
         middle: Vec<u8>,
     },
 }
@@ -712,6 +753,62 @@ pub struct WireMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_bytes_keep_wire_lengths_layout_and_json() -> anyhow::Result<()> {
+        use crate::tls13::RawRecord;
+        for n in [0, 127, 16_384, 65_536] {
+            let bytes: Vec<u8> = (0..n).map(|i| i as u8).collect();
+            let record = RawRecord {
+                typ: 23,
+                version: [3, 3],
+                payload: bytes.clone(),
+            };
+            let old = bincode::serialize(&(record.typ, record.version, &bytes))?;
+            assert_eq!(bincode::serialize(&record)?, old);
+            assert_eq!(bincode::deserialize::<RawRecord>(&old)?.payload, bytes);
+
+            let delta = BodyPayload::PrefixSuffixDelta {
+                prev_body_sha256: [7; 32],
+                prefix_len: 4,
+                suffix_len: 8,
+                middle_zstd: false,
+                middle: bytes.clone(),
+            };
+            let cases = [
+                (
+                    BodyPayload::Raw(bytes.clone()),
+                    bincode::serialize(&(0u32, &bytes))?,
+                ),
+                (
+                    BodyPayload::ZstdFull(bytes.clone()),
+                    bincode::serialize(&(1u32, &bytes))?,
+                ),
+                (
+                    delta,
+                    bincode::serialize(&(2u32, [7u8; 32], 4usize, 8usize, false, &bytes))?,
+                ),
+            ];
+            for (payload, old) in cases {
+                assert_eq!(bincode::serialized_size(&payload)?, old.len() as u64);
+                assert_eq!(bincode::serialize(&payload)?, old);
+                assert_eq!(
+                    bincode::serialize(&bincode::deserialize::<BodyPayload>(&old)?)?,
+                    old
+                );
+                assert!(bincode::deserialize::<BodyPayload>(&old[..old.len() - 1]).is_err());
+            }
+        }
+        let malformed = bincode::serialize(&(0u32, u64::MAX))?;
+        assert!(bincode::deserialize::<BodyPayload>(&malformed).is_err());
+        let json = r#"{"Raw":[0,129,255]}"#;
+        assert_eq!(
+            serde_json::to_string(&serde_json::from_str::<BodyPayload>(json)?)?,
+            json
+        );
+        assert!(serde_json::from_str::<BodyPayload>(r#"{"Raw":"abc"}"#).is_err());
+        Ok(())
+    }
 
     #[test]
     fn test_record0_layout_bounds_and_no_panic_on_unvalidated() {

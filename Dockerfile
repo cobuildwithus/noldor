@@ -16,19 +16,29 @@ FROM rust:1.97-bookworm AS builder
 ARG SOURCE_DATE_EPOCH=0
 ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
 ENV CARGO_TERM_COLOR=never
-ENV RUSTFLAGS="--remap-path-prefix=/build=/src --remap-path-prefix=/usr/local/cargo=/cargo"
+# RUSTFLAGS overrides Cargo's target flags. The pinned ARM detectors expect
+# AES/PMULL and SHA3/SHA512 in pairs. Use --build-arg ARM_CRYPTO_FLAGS=
+# for portable images where only one member of a pair may be available.
+ARG ARM_CRYPTO_FLAGS="--cfg aes_armv8 --cfg polyval_armv8 --cfg noldor_arm_hashes"
+ENV RUSTFLAGS="${ARM_CRYPTO_FLAGS} --remap-path-prefix=/build=/src --remap-path-prefix=/usr/local/cargo=/cargo"
 
 WORKDIR /build
 
 # Copy manifests and source for locked reproducible build.
 COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
 COPY src ./src
 
+# Cargo compares source mtimes with cached outputs. COPY can restore older
+# mtimes when switching branches, so invalidate the local crates on a layer
+# miss and smoke-test the stripped verifier before copying it to the image.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/build/target,sharing=locked \
-    cargo build --release --locked --features postgres --bin noldor \
-    && strip -o /build/noldor /build/target/release/noldor
+    touch src/lib.rs src/main.rs crates/clmul/src/lib.rs crates/mpz-fields/src/lib.rs \
+    && cargo build --release --locked --features postgres --bin noldor \
+    && strip -o /build/noldor /build/target/release/noldor \
+    && /build/noldor verifier --help >/dev/null
 
 # Minimal non-root runtime image (zero shell, zero SSH, zero cloud SDKs).
 # Pin to `gcr.io/distroless/cc-debian12:nonroot@sha256:...` for reproducible enclave measurements.

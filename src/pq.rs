@@ -6285,7 +6285,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for PqTransportStream<S> {
                 buf.put_slice(&this.read_frame[this.read_plain_pos..this.read_plain_pos + to_copy]);
                 this.read_plain_pos += to_copy;
                 if this.read_plain_pos == this.read_frame.len() {
-                    this.read_frame.zeroize();
+                    // Every completed frame scrubs its full plaintext. Wiping the
+                    // allocation's high-water mark here would also clear tens of
+                    // kilobytes for each following small mux header.
+                    this.read_frame.as_mut_slice().zeroize();
+                    this.read_frame.clear();
                     this.read_plain_pos = 0;
                 }
                 return Poll::Ready(Ok(()));
@@ -6406,6 +6410,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for PqTransportStream<S> {
                     "PQ transport AES-256-GCM authentication failed",
                 )));
             }
+            tag.zeroize();
             this.read_frame.truncate(plain_len);
             this.read_seq += 1;
             this.read_ct_expected = 0;
@@ -7667,6 +7672,25 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn pq_transport_reuses_frame_storage_across_partial_reads() -> Result<()> {
+        let (c_io, s_io) = tokio::io::duplex(2 * PQ_TRANSPORT_MAX_CHUNK);
+        let (mut client, mut server) =
+            tokio::try_join!(client_connect_pq(c_io), server_accept_pq(s_io))?;
+        for n in [PQ_TRANSPORT_MAX_CHUNK, 14, 1, 1025, 16] {
+            let bytes = vec![0xa3; n];
+            client.write_all(&bytes).await?;
+            let mut out = vec![0; n];
+            server.read_exact(&mut out[..1]).await?;
+            server.read_exact(&mut out[1..]).await?;
+            assert_eq!(out, bytes);
+            assert!(server.read_frame.is_empty());
+            assert_eq!(server.read_plain_pos, 0);
+            assert!(server.read_frame.capacity() >= 1 + PQ_TRANSPORT_MAX_CHUNK + AES_GCM_TAG_LEN);
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -168,6 +168,26 @@ Run the built-in local end-to-end CNSA 2.0 protocol benchmark (no API keys requi
 ./target/release/noldor self-bench --turns 10 --prewarm
 ```
 
+#### ARM64 verifier performance
+
+The verifier detects PMULL at runtime for MPZ field arithmetic. The Docker build
+also enables RustCrypto acceleration for the server fleet. Its pinned Linux
+detectors expect AES and PMULL to be exposed together, and likewise SHA3 and
+SHA512. For a portable image on systems that may expose only one instruction
+set in either pair, build with `docker build --build-arg ARM_CRYPTO_FLAGS= .`.
+
+For a direct Linux ARM64 build on compatible CPUs, use the same flags as the
+server image. Compare repeated runs on the same machine and check the receipt
+chain and tamper audit in the report. The loopback benchmark runs the relay,
+verifier, and simulated upstream in one process.
+
+```bash
+RUSTFLAGS="--cfg aes_armv8 --cfg polyval_armv8 --cfg noldor_arm_hashes" \
+  cargo build --release --locked --features postgres --bin noldor
+./target/release/noldor self-bench --turns 20 --summary-only
+./target/release/noldor self-bench --turns 20 --summary-only --simulated-rtt-ms 40
+```
+
 ### 1. Start a Persistent Verifier
 
 ```bash
@@ -332,7 +352,7 @@ Summary receipts classify every session honestly into one of three `AssuranceTie
 
 | Axis | Current Value | Where | Compatibility Contract |
 |---|---|---|---|
-| **Crate & CLI SemVer** | `0.4.5` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
+| **Crate & CLI SemVer** | `0.4.6` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
 | **Receipt Schemas** | `noldor-cnsa2-v1`, `noldor-cnsa2-summary-v1` | `NoldorReceipt.protocol`, `NoldorSummaryReceipt.protocol` | Additive optional fields stay on `v1`; separate Dual-PQ signing domains prevent cross-schema replay. |
 | **Daemon Wire Protocol** | `6` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Checked during `DaemonHello`; incompatible Relay/Verifier wire versions fail fast with an explicit mismatch error. |
 

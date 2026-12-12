@@ -158,6 +158,21 @@ const GOOGLE_NESTED_RESPONSE_THINKING_CONFIG_POINTERS: &[&str] = &[
     "/response/generation_config/thinkingConfig",
 ];
 
+// First path components of all response effort pointers, checked in tests.
+const RESPONSE_EFFORT_ROOTS: &[&str] = &[
+    "response",
+    "message",
+    "reasoning",
+    "reasoning_effort",
+    "output_config",
+    "thinking",
+    "thinkingConfig",
+    "thinking_config",
+    "generationConfig",
+    "generation_config",
+    "request",
+];
+
 /// Non-Google fields that explicitly disable thinking. Google containers are checked alongside these.
 const RESPONSE_DISABLED_OBJECT_POINTERS: &[&str] = &[
     "/response/reasoning",
@@ -194,7 +209,7 @@ fn google_response_fields<'a>(
     keys: [&'static str; 2],
 ) -> impl Iterator<Item = (&'static str, String, &'a Value)> {
     google_response_configs().flat_map(move |path| {
-        let config = response.pointer(path);
+        let config = policy_field(response, path);
         keys.into_iter().filter_map(move |key| {
             let value = config?.get(key)?;
             Some((path, format!("{path}/{key}"), value))
@@ -295,25 +310,27 @@ impl<'de> Visitor<'de> for StrictJsonValueVisitor<'_> {
     {
         let mut out = serde_json::Map::new();
         while let Some(key) = map.next_key::<String>()? {
-            if out.contains_key(&key) {
-                return Err(serde::de::Error::custom(format!(
-                    "duplicate JSON key {:?}",
-                    key
-                )));
+            match out.entry(key) {
+                serde_json::map::Entry::Occupied(entry) => {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate JSON key {:?}",
+                        entry.key()
+                    )));
+                }
+                serde_json::map::Entry::Vacant(entry) => {
+                    entry.insert(map.next_value_seed(StrictJsonValueSeed { nodes: self.nodes })?);
+                }
             }
-            let val = map.next_value_seed(StrictJsonValueSeed { nodes: self.nodes })?;
-            out.insert(key, val);
         }
         Ok(Value::Object(out))
     }
 }
 
-fn parse_json_value_no_duplicate_keys_with_budget(
-    bytes: &[u8],
-    nodes: &mut usize,
+fn parse_strict_json<'de, R: serde_json::de::Read<'de>>(
+    mut de: serde_json::Deserializer<R>,
 ) -> Result<Value> {
-    let mut de = serde_json::Deserializer::from_slice(bytes);
-    let value = StrictJsonValueSeed { nodes }
+    let mut nodes = 0;
+    let value = StrictJsonValueSeed { nodes: &mut nodes }
         .deserialize(&mut de)
         .map_err(|err| anyhow::anyhow!("strict JSON parse error: {err}"))?;
     de.end()
@@ -325,13 +342,12 @@ fn parse_json_value_no_duplicate_keys_with_budget(
 /// keys at every nesting depth, trailing non-whitespace tokens, and documents exceeding
 /// [`MAX_JSON_NODES`] visited values.
 pub fn parse_json_value_no_duplicate_keys(bytes: &[u8]) -> Result<Value> {
-    let mut nodes = 0usize;
-    parse_json_value_no_duplicate_keys_with_budget(bytes, &mut nodes)
+    parse_strict_json(serde_json::Deserializer::from_slice(bytes))
 }
 
-/// Convenience wrapper around [`parse_json_value_no_duplicate_keys`] for `&str`.
+/// Apply the same strict checks without revalidating UTF-8 in string tokens.
 pub fn parse_json_str_no_duplicate_keys(s: &str) -> Result<Value> {
-    parse_json_value_no_duplicate_keys(s.as_bytes())
+    parse_strict_json(serde_json::Deserializer::from_str(s))
 }
 
 /// Ordered reasoning effort tiers across OpenAI, Anthropic, and Google providers.
@@ -902,14 +918,25 @@ impl ModelPolicy {
             validate_response_status(status)?;
         }
 
-        let mut scan = inspect_response_body_with_options(
+        let scan = inspect_response_body_with_options(
             response_body,
             framing,
             req_info.expected_choice_count,
             allow_empty_warmup_output,
             req_info.allow_cloudcode_numeric_thinking_level,
-        )?;
+        )
+        .map_err(|(err, _)| err)?;
+        Ok(self
+            .validate_response_scan(req_info, scan, response_model_hint)?
+            .info)
+    }
 
+    fn validate_response_scan(
+        &self,
+        req_info: &ExtractedRequestPolicyInfo,
+        mut scan: ResponseScan,
+        response_model_hint: Option<&str>,
+    ) -> Result<ResponseScan> {
         if self.is_active()
             && let Some(ref reason) = scan.info.error_reason
         {
@@ -1060,7 +1087,7 @@ impl ModelPolicy {
             }
         }
 
-        Ok(scan.info)
+        Ok(scan)
     }
 }
 
@@ -2752,7 +2779,7 @@ fn find_disallowed_control_input_item(req_val: &Value) -> Option<(&'static str, 
     None
 }
 
-fn extract_request_model_and_effort_from_value(
+pub(crate) fn extract_request_model_and_effort_from_value(
     host: Option<&str>,
     target: Option<&str>,
     val: &Value,
@@ -6201,7 +6228,7 @@ pub fn classify_policy_event_for_extraction(
     classify_policy_event_meta(ev, sse_event, sse_event.is_some(), allow_empty_warmup_output)
 }
 
-fn emit_json_object_or_array_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
+pub(crate) fn emit_json_object_or_array_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
     val: &Value,
     allow_empty_warmup_output: bool,
     f: &mut F,
@@ -6220,13 +6247,20 @@ fn emit_json_object_or_array_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
     }
 }
 
+// SSE permits replacement characters. Keep a borrowed string for valid input
+// so an auto-detected NDJSON stream can still require strict UTF-8.
+fn stream_text<'a>(body: &'a [u8], strict: Option<&'a str>) -> Cow<'a, str> {
+    strict
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|| String::from_utf8_lossy(body))
+}
+
 fn scan_policy_stream_with_meta<F: FnMut(&PolicyEventMeta, &Value)>(
-    body: &[u8],
+    text: Cow<'_, str>,
     framing: ResponseBodyFraming,
     allow_empty_warmup_output: bool,
     f: &mut F,
 ) {
-    let text = String::from_utf8_lossy(body);
     for frame in SseFrames::new(&text, framing) {
         match frame {
             Ok(StreamFrame::Ndjson { .. }) => {
@@ -6368,7 +6402,12 @@ pub fn for_each_policy_event_json_with_meta_opts<F: FnMut(&PolicyEventMeta, &Val
             }
         }
         ResponseBodyFraming::Sse => {
-            scan_policy_stream_with_meta(body_no_bom, framing, allow_empty_warmup_output, &mut f);
+            scan_policy_stream_with_meta(
+                stream_text(body_no_bom, strict_utf8),
+                framing,
+                allow_empty_warmup_output,
+                &mut f,
+            );
         }
         ResponseBodyFraming::Auto => {
             if let Some(strict_text) = strict_utf8 {
@@ -6391,7 +6430,12 @@ pub fn for_each_policy_event_json_with_meta_opts<F: FnMut(&PolicyEventMeta, &Val
                 }
             }
 
-            scan_policy_stream_with_meta(body_no_bom, framing, allow_empty_warmup_output, &mut f);
+            scan_policy_stream_with_meta(
+                stream_text(body_no_bom, strict_utf8),
+                framing,
+                allow_empty_warmup_output,
+                &mut f,
+            );
         }
     }
 }
@@ -8464,6 +8508,24 @@ fn inspect_anthropic_fallback_block(
     Ok(())
 }
 
+// Each event checks all provider-specific field paths. Borrow ordinary object
+// keys without allocating two unescaped strings per component. Delegate arrays
+// and escaped tokens to serde_json so JSON Pointer semantics stay identical.
+#[inline]
+fn policy_field<'a>(root: &'a Value, pointer: &str) -> Option<&'a Value> {
+    let Some(path) = pointer.strip_prefix('/') else {
+        return root.pointer(pointer);
+    };
+    let mut value = root;
+    for key in path.split('/') {
+        if value.is_array() || key.as_bytes().contains(&b'~') {
+            return root.pointer(pointer);
+        }
+        value = value.get(key)?;
+    }
+    Some(value)
+}
+
 fn inspect_response_value(
     val: &Value,
     sse_event_name: Option<&str>,
@@ -8503,8 +8565,7 @@ fn inspect_response_value(
         }
         if state.error_event.is_none() {
             for ptr in ["/object", "/response/object"] {
-                if val
-                    .pointer(ptr)
+                if policy_field(val, ptr)
                     .and_then(Value::as_str)
                     .is_some_and(|o| o.trim().eq_ignore_ascii_case("response.compaction"))
                 {
@@ -8533,7 +8594,7 @@ fn inspect_response_value(
     // [R10-Pol-H6] Reject explicitly non-assistant roles BEFORE crediting completion or model.
     // [R10-Pol-H7] Restrict standalone Anthropic final `message` completion to non-SSE framing.
     // [R11-Pol-H1] Require `is_recognized_gen_envelope` on EVERY event granting lifecycle/terminal credit.
-    let anth_msg_id = extract_non_empty_json_str(val.pointer("/message/id"));
+    let anth_msg_id = extract_non_empty_json_str(policy_field(val, "/message/id"));
     let anth_has_bad_role = val.as_object().is_some_and(has_explicit_non_assistant_role);
     let anth_start_has_bad_role = val
         .as_object()
@@ -8572,7 +8633,7 @@ fn inspect_response_value(
     let is_anth_delta = resolved_ev == Some("message_delta");
     let is_anth_stop = resolved_ev == Some("message_stop");
 
-    let anth_legacy_compl_id = extract_non_empty_json_str(val.pointer("/id"));
+    let anth_legacy_compl_id = extract_non_empty_json_str(policy_field(val, "/id"));
     let mut is_valid_anth_legacy_completion = false;
     if is_anth_legacy_completion_event {
         state.saw_anthropic_legacy_complete_lifecycle = true;
@@ -8631,7 +8692,7 @@ fn inspect_response_value(
             state.saw_anthropic_non_streaming = true;
             if state.anthropic_active_id.is_none() {
                 state.anthropic_active_id =
-                    extract_non_empty_json_str(val.pointer("/id")).map(str::to_string);
+                    extract_non_empty_json_str(policy_field(val, "/id")).map(str::to_string);
             }
         }
     } else if is_anth_start {
@@ -8993,7 +9054,7 @@ fn inspect_response_value(
     // object before clearing pending status or crediting terminal completion.
     let mut saw_incomplete_details = false;
     for ptr in ["/incomplete_details", "/response/incomplete_details"] {
-        if let Some(v) = val.pointer(ptr)
+        if let Some(v) = policy_field(val, ptr)
             && !v.is_null()
         {
             saw_incomplete_details = true;
@@ -9012,7 +9073,7 @@ fn inspect_response_value(
     let mut saw_bad_status = false;
     let mut saw_completed_status = false;
     for ptr in ["/response/status", "/status"] {
-        let Some(raw_st) = val.pointer(ptr) else {
+        let Some(raw_st) = policy_field(val, ptr) else {
             continue;
         };
         if raw_st.is_null() {
@@ -9228,7 +9289,7 @@ fn inspect_response_value(
 
     if state.error_event.is_none() {
         for ptr in ["/error", "/response/error"] {
-            if let Some(v) = val.pointer(ptr)
+            if let Some(v) = policy_field(val, ptr)
                 && !v.is_null()
             {
                 state.error_event = Some(format!("non-null {ptr}"));
@@ -9249,7 +9310,7 @@ fn inspect_response_value(
             "/response/promptFeedback/block_reason",
             "/response/prompt_feedback/blockReason",
         ] {
-            if let Some(v) = val.pointer(ptr) {
+            if let Some(v) = policy_field(val, ptr) {
                 match v {
                     Value::Null => {}
                     Value::String(s) => {
@@ -9275,10 +9336,9 @@ fn inspect_response_value(
     // candidate envelopes, and drive response ID, candidate indices, lifecycle accounting, and
     // `STOP` terminal credit strictly from the SINGLE target selected by `classify_generation_envelope`
     // while still scanning all candidate arrays for negative evidence!
-    let has_root_candidates = val.pointer("/candidates").is_some_and(|v| !v.is_null());
-    let has_nested_candidates = val
-        .pointer("/response/candidates")
-        .is_some_and(|v| !v.is_null());
+    let has_root_candidates = policy_field(val, "/candidates").is_some_and(|v| !v.is_null());
+    let has_nested_candidates =
+        policy_field(val, "/response/candidates").is_some_and(|v| !v.is_null());
     if has_root_candidates && has_nested_candidates && state.error_event.is_none() {
         state.error_event = Some(
             "competing root /candidates and nested /response/candidates in a single Google response event"
@@ -9293,7 +9353,7 @@ fn inspect_response_value(
         _ => None,
     };
     for cand_ptr in ["/candidates", "/response/candidates"] {
-        if let Some(Value::Array(cands)) = val.pointer(cand_ptr)
+        if let Some(Value::Array(cands)) = policy_field(val, cand_ptr)
             && !cands.is_empty()
         {
             let is_classified_google_target = google_classified_cand_ptr == Some(cand_ptr);
@@ -9470,7 +9530,7 @@ fn inspect_response_value(
         state.error_event = Some("missing /stop_reason on final Anthropic message".to_string());
     }
     for ptr in ["/stop_reason", "/delta/stop_reason", "/message/stop_reason"] {
-        if let Some(v) = val.pointer(ptr) {
+        if let Some(v) = policy_field(val, ptr) {
             match v {
                 Value::Null => {
                     if require_final_anth_stop_reason
@@ -9904,7 +9964,7 @@ fn inspect_response_value(
             }
             if state.error_event.is_none() {
                 for ref_ptr in ["/message/refusal", "/delta/refusal"] {
-                    if let Some(v) = choice.pointer(ref_ptr)
+                    if let Some(v) = policy_field(choice, ref_ptr)
                         && is_non_empty_refusal_value(v)
                     {
                         state.error_event =
@@ -9990,8 +10050,7 @@ fn inspect_response_value(
             state.error_event = Some(
                 "OpenAI response event carries explicit non-assistant role".to_string(),
             );
-        } else if val
-            .pointer("/response")
+        } else if policy_field(val, "/response")
             .and_then(Value::as_object)
             .is_some_and(has_explicit_non_assistant_role)
         {
@@ -10007,7 +10066,7 @@ fn inspect_response_value(
             if state.error_event.is_some() {
                 break;
             }
-            if let Some(Value::Array(items)) = val.pointer(out_ptr) {
+            if let Some(Value::Array(items)) = policy_field(val, out_ptr) {
                 if is_compaction_only_output(items) {
                     state.error_event = Some(format!(
                         "{out_ptr} contains only compaction items without assistant output"
@@ -10061,7 +10120,7 @@ fn inspect_response_value(
         }
     }
     if state.error_event.is_none()
-        && let Some(part) = val.pointer("/part")
+        && let Some(part) = policy_field(val, "/part")
     {
         if part.as_object().is_some_and(has_explicit_non_assistant_role) {
             state.error_event = Some("/part carries explicit non-assistant role".to_string());
@@ -10070,7 +10129,7 @@ fn inspect_response_value(
         }
     }
     if state.error_event.is_none()
-        && let Some(item) = val.pointer("/item")
+        && let Some(item) = policy_field(val, "/item")
     {
         if item.as_object().is_some_and(has_explicit_non_assistant_role) {
             state.error_event = Some("/item carries explicit non-assistant role".to_string());
@@ -10104,7 +10163,7 @@ fn inspect_response_value(
         classified_envelope.map_or(&[], RecognizedEnvelopeKind::authoritative_model_pointers);
     let mut picked_primary = false;
     for &ptr in auth_model_ptrs {
-        if inspect_serving_model_value(val.pointer(ptr), state, ptr, !picked_primary)? {
+        if inspect_serving_model_value(policy_field(val, ptr), state, ptr, !picked_primary)? {
             picked_primary = true;
         }
     }
@@ -10112,18 +10171,18 @@ fn inspect_response_value(
         if auth_model_ptrs.contains(&ptr) {
             continue;
         }
-        inspect_serving_model_value(val.pointer(ptr), state, ptr, false)?;
+        inspect_serving_model_value(policy_field(val, ptr), state, ptr, false)?;
     }
 
     // Anthropic mid-output fallback content blocks (`/content_block`, `/delta`, `/content[*]`,
     // `/message/content[*]`, `/response/content[*]`) and `usage.iterations[*].model`.
     for ptr in ["/content_block", "/delta"] {
-        if let Some(blk) = val.pointer(ptr) {
+        if let Some(blk) = policy_field(val, ptr) {
             inspect_anthropic_fallback_block(blk, state, ptr)?;
         }
     }
     for arr_ptr in ["/content", "/message/content", "/response/content"] {
-        if let Some(Value::Array(blocks)) = val.pointer(arr_ptr) {
+        if let Some(Value::Array(blocks)) = policy_field(val, arr_ptr) {
             for (idx, blk) in blocks.iter().enumerate() {
                 inspect_anthropic_fallback_block(blk, state, &format!("{arr_ptr}/{idx}"))?;
             }
@@ -10135,7 +10194,7 @@ fn inspect_response_value(
         "/delta/usage/iterations",
         "/response/usage/iterations",
     ] {
-        if let Some(Value::Array(iters)) = val.pointer(iter_ptr) {
+        if let Some(Value::Array(iters)) = policy_field(val, iter_ptr) {
             for (idx, it) in iters.iter().enumerate() {
                 if let Some(obj) = it.as_object() {
                     for key in ["model", "fallback_model"] {
@@ -10149,6 +10208,15 @@ fn inspect_response_value(
                 }
             }
         }
+    }
+
+    // The remaining checks only inspect effort echoes. Most streamed deltas
+    // have none of these fields. All provider and conflict checks above still run.
+    if !RESPONSE_EFFORT_ROOTS
+        .iter()
+        .any(|key| val.get(*key).is_some())
+    {
+        return Ok(());
     }
 
     // [R10-Pol-M6 / R11-Pol-M8 / R13-Pol-H1] Promote effort to authoritative `state.echoed_effort`
@@ -10172,7 +10240,7 @@ fn inspect_response_value(
         .chain(google_response_configs())
     {
         if matches!(
-            val.pointer(ptr),
+            policy_field(val, ptr),
             Some(Value::Null | Value::Bool(false))
         ) {
             record_observed_effort(
@@ -10184,7 +10252,7 @@ fn inspect_response_value(
     }
 
     for &ptr in RESPONSE_THINKING_TYPE_POINTERS {
-        let Some(type_val) = val.pointer(ptr) else {
+        let Some(type_val) = policy_field(val, ptr) else {
             continue;
         };
         let is_auth = auth_effort_ptrs.thinking_type.contains(&ptr);
@@ -10208,7 +10276,7 @@ fn inspect_response_value(
     }
 
     for &ptr in RESPONSE_THINKING_BUDGET_POINTERS {
-        let Some(budget_val) = val.pointer(ptr) else {
+        let Some(budget_val) = policy_field(val, ptr) else {
             continue;
         };
         let eff = parse_budget_value(budget_val, ptr).map_err(|err| {
@@ -10218,7 +10286,7 @@ fn inspect_response_value(
     }
 
     for &ptr in RESPONSE_EFFORT_POINTERS {
-        let Some(eff_val) = val.pointer(ptr) else {
+        let Some(eff_val) = policy_field(val, ptr) else {
             continue;
         };
         let is_auth = auth_effort_ptrs.effort.contains(&ptr);
@@ -10730,12 +10798,11 @@ fn inspect_json_seq_body(
 }
 
 fn inspect_response_stream(
-    body: &[u8],
+    text: Cow<'_, str>,
     framing: ResponseBodyFraming,
     allow_empty_warmup_output: bool,
     state: &mut ResponseScanState,
 ) -> Result<()> {
-    let text = String::from_utf8_lossy(body);
     let mut frames = SseFrames::new(&text, framing);
     while let Some(frame) = frames.next() {
         state.saw_sse_framing |= frames.saw_sse;
@@ -10846,7 +10913,12 @@ fn inspect_response_body_into_state(
             }
         }
         ResponseBodyFraming::Sse => {
-            inspect_response_stream(body_no_bom, framing, allow_empty_warmup_output, state)?;
+            inspect_response_stream(
+                stream_text(body_no_bom, strict_utf8),
+                framing,
+                allow_empty_warmup_output,
+                state,
+            )?;
         }
         ResponseBodyFraming::Auto => {
             let mut parsed_whole_json_or_seq = false;
@@ -10874,7 +10946,12 @@ fn inspect_response_body_into_state(
             }
 
             if !parsed_whole_json_or_seq {
-                inspect_response_stream(body_no_bom, framing, allow_empty_warmup_output, state)?;
+                inspect_response_stream(
+                    stream_text(body_no_bom, strict_utf8),
+                    framing,
+                    allow_empty_warmup_output,
+                    state,
+                )?;
             }
         }
     }
@@ -11005,25 +11082,98 @@ fn finalize_response_scan(mut state: ResponseScanState) -> ResponseScan {
     }
 }
 
+// A hard parse error still carries any conflict established by earlier events.
+type ResponseScanResult = Result<ResponseScan, (anyhow::Error, Option<String>)>;
+
+/// Keep raw evidence available for live transport checks, strict enforcement and
+/// receipt extraction, in that order. The receipt's fallback family and synthetic
+/// error reasons must never affect the strict policy's rejection reason.
+pub(crate) struct LiveResponseInspection<'a> {
+    request: Option<&'a ExtractedRequestPolicyInfo>,
+    scan: ResponseScanResult,
+}
+
+impl<'a> LiveResponseInspection<'a> {
+    pub(crate) fn new(
+        request: Option<&'a ExtractedRequestPolicyInfo>,
+        response_body: &[u8],
+        framing: ResponseBodyFraming,
+        allow_empty_warmup_output: bool,
+    ) -> Self {
+        let scan = inspect_response_body_with_options(
+            response_body,
+            framing,
+            request.and_then(|i| i.expected_choice_count),
+            allow_empty_warmup_output,
+            request.is_some_and(|i| i.allow_cloudcode_numeric_thinking_level),
+        );
+        Self { request, scan }
+    }
+
+    pub(crate) fn has_model_conflict(&self) -> bool {
+        match &self.scan {
+            Ok(scan) => scan.model_conflict.is_some(),
+            Err((_, conflict)) => conflict.is_some(),
+        }
+    }
+
+    pub(crate) fn raw_model(&self) -> Option<&str> {
+        self.scan.as_ref().ok()?.info.raw_model.as_deref()
+    }
+
+    pub(crate) fn validate(
+        self,
+        policy: &ModelPolicy,
+        status: &str,
+        response_model_hint: Option<&str>,
+    ) -> Result<Self> {
+        let request = self.request.expect("req_policy_info validated before send");
+        if policy.is_active() {
+            validate_response_status(status)?;
+        }
+        let scan = self.scan.map_err(|(err, _)| err)?;
+        let scan = policy.validate_response_scan(request, scan, response_model_hint)?;
+        Ok(Self {
+            scan: Ok(scan),
+            ..self
+        })
+    }
+
+    pub(crate) fn into_info(
+        self,
+        expected_family: Option<RequestResponseFamily>,
+    ) -> ExtractedResponsePolicyInfo {
+        response_info_from_scan(self.scan, expected_family)
+    }
+}
+
 fn inspect_response_body_with_options(
     response_body: &[u8],
     framing: ResponseBodyFraming,
     expected_choice_count: Option<u32>,
     allow_empty_warmup_output: bool,
     allow_cloudcode_numeric_thinking_level: bool,
-) -> Result<ResponseScan> {
+) -> ResponseScanResult {
     let mut state = ResponseScanState {
         expected_choice_count,
         allow_cloudcode_numeric_thinking_level,
         ..ResponseScanState::default()
     };
-    inspect_response_body_into_state(response_body, framing, allow_empty_warmup_output, &mut state)?;
+    if let Err(err) = inspect_response_body_into_state(
+        response_body,
+        framing,
+        allow_empty_warmup_output,
+        &mut state,
+    ) {
+        return Err((err, state.model_conflict));
+    }
     Ok(finalize_response_scan(state))
 }
 
 #[cfg(test)]
 fn inspect_response_body(response_body: &[u8]) -> Result<ResponseScan> {
     inspect_response_body_with_options(response_body, ResponseBodyFraming::Auto, None, false, false)
+        .map_err(|(err, _)| err)
 }
 
 /// Best-effort extraction of served model and echoed reasoning effort from an attested upstream
@@ -11087,19 +11237,22 @@ pub fn extract_response_model_and_effort_for_request_with_family_and_cloudcode_n
     expected_family: Option<RequestResponseFamily>,
     allow_cloudcode_numeric_thinking_level: bool,
 ) -> ExtractedResponsePolicyInfo {
-    let mut state = ResponseScanState {
-        expected_choice_count,
-        allow_cloudcode_numeric_thinking_level,
-        ..ResponseScanState::default()
-    };
-    match inspect_response_body_into_state(
+    let scan = inspect_response_body_with_options(
         response_body,
         framing,
+        expected_choice_count,
         allow_empty_warmup_output,
-        &mut state,
-    ) {
-        Ok(()) => {
-            let mut scan = finalize_response_scan(state);
+        allow_cloudcode_numeric_thinking_level,
+    );
+    response_info_from_scan(scan, expected_family)
+}
+
+fn response_info_from_scan(
+    scan: ResponseScanResult,
+    expected_family: Option<RequestResponseFamily>,
+) -> ExtractedResponsePolicyInfo {
+    match scan {
+        Ok(mut scan) => {
             if scan.parsed_json_events == 0 && !scan.info.has_error_or_incomplete {
                 scan.info.has_error_or_incomplete = true;
                 scan.info.error_reason = Some("empty or unparseable response body".to_string());
@@ -11129,10 +11282,10 @@ pub fn extract_response_model_and_effort_for_request_with_family_and_cloudcode_n
             scan.info.model_conflict = scan.model_conflict;
             scan.info
         }
-        Err(err) => ExtractedResponsePolicyInfo {
+        Err((err, model_conflict)) => ExtractedResponsePolicyInfo {
             has_error_or_incomplete: true,
             error_reason: Some(format!("{err:#}")),
-            model_conflict: state.model_conflict,
+            model_conflict,
             ..Default::default()
         },
     }
@@ -11158,6 +11311,112 @@ pub fn extract_response_model_and_effort_for_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_response_inspection_matches_separate_extraction_and_enforcement() {
+        use ResponseBodyFraming::{Auto, Json, Sse};
+
+        let policy = ModelPolicy {
+            min_reasoning_effort: Some(ReasoningEffort::Low),
+            ..Default::default()
+        };
+        let compare = |request: &ExtractedRequestPolicyInfo,
+                       body: &[u8],
+                       framing,
+                       status: &str,
+                       hint: Option<&str>,
+                       warmup,
+                       fallback| {
+            let family = request.expected_response_family.or(fallback);
+            let extracted =
+                extract_response_model_and_effort_for_request_with_family_and_cloudcode_numeric(
+                    body,
+                    framing,
+                    request.expected_choice_count,
+                    warmup,
+                    family,
+                    request.allow_cloudcode_numeric_thinking_level,
+                );
+            let inspect = || LiveResponseInspection::new(Some(request), body, framing, warmup);
+            let scan = inspect();
+            assert_eq!(
+                scan.has_model_conflict(),
+                extracted.model_conflict.is_some()
+            );
+            assert_eq!(scan.raw_model(), extracted.raw_model.as_deref());
+            assert_eq!(inspect().into_info(family), extracted);
+            let strict = policy.validate_response_with_status_and_framing(
+                request,
+                Some(status),
+                body,
+                hint,
+                framing,
+                warmup,
+            );
+            let checked = scan.validate(&policy, status, hint);
+            assert_eq!(
+                checked.as_ref().err().map(|err| format!("{err:#}")),
+                strict.as_ref().err().map(|err| format!("{err:#}")),
+            );
+            if let Ok(validated) = checked {
+                assert_eq!(validated.into_info(family), extracted);
+            }
+            (extracted, strict.is_ok())
+        };
+
+        let http = "HTTP/1.1 200 OK";
+        let chat = br#"{"object":"chat.completion","model":"sable","choices":[{"index":0,"message":{"role":"assistant","content":"dune"},"finish_reason":"stop"}]}"#;
+        let mut request = ExtractedRequestPolicyInfo {
+            expected_choice_count: Some(1),
+            ..Default::default()
+        };
+        // Endpoint fallback affects only extraction. Strict policy uses the authenticated family.
+        let family = Some(RequestResponseFamily::OpenAiResponses);
+        let (info, accepted) = compare(&request, chat, Json, http, None, false, family);
+        assert!(info.has_error_or_incomplete && accepted);
+        assert_eq!(
+            LiveResponseInspection::new(None, chat, Json, false).into_info(family),
+            info
+        );
+        request.expected_response_family = Some(RequestResponseFamily::OpenAiChatCompletions);
+        for (hint, allowed) in [
+            (Some("sable"), true),
+            (Some("birch"), false),
+            (Some("sable-none"), false),
+        ] {
+            let (info, accepted) = compare(&request, chat, Json, http, hint, false, None);
+            assert!(!info.has_error_or_incomplete);
+            assert_eq!(accepted, allowed);
+        }
+        request.expected_choice_count = Some(2);
+        assert!(!compare(&request, chat, Json, http, None, false, None).1);
+        let broken = b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"r7\",\"model\":\"sable\"}}\n\n\
+                       data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"r7\",\"model\":\"birch\"}}\n\n\
+                       data: {\"id\":5,\"id\":6}\n\n";
+        for status in [http, "HTTP/1.1 503 Unavailable"] {
+            let (info, accepted) = compare(&request, broken, Sse, status, None, false, None);
+            assert!(!accepted && info.model_conflict.is_some() && info.raw_model.is_none());
+            assert!(!compare(&request, b"", Json, status, None, false, None).1);
+        }
+
+        let ws = "WS 101 Switching Protocols (response.completed)";
+        let empty = br#"{"type":"response.completed","response":{"id":"r8","model":"sable","status":"completed","output":[]}}"#;
+        request.expected_choice_count = None;
+        request.expected_response_family = family;
+        for warmup in [false, true] {
+            let (_, accepted) = compare(&request, empty, Auto, ws, Some("sable"), warmup, None);
+            assert_eq!(accepted, warmup);
+        }
+        let failed_ws = "WS 101 Switching Protocols (response.failed)";
+        assert!(!compare(&request, empty, Auto, failed_ws, None, true, None).1);
+        request.expected_response_family = Some(RequestResponseFamily::GoogleGenerateContent);
+        let numeric = br#"{"response":{"modelVersion":"gemini-sage","thinkingConfig":{"thinkingLevel":100},"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"leaf"}]},"finishReason":"STOP"}]}}"#;
+        for allow in [false, true] {
+            request.allow_cloudcode_numeric_thinking_level = allow;
+            let (_, accepted) = compare(&request, numeric, Json, http, None, false, None);
+            assert_eq!(accepted, allow);
+        }
+    }
 
     #[test]
     fn v041_gemini_results_and_invocation_visibility_are_strictly_scoped() {
@@ -11214,6 +11473,89 @@ mod tests {
         let target = "/v1beta/models/gemini-3.1-pro:generateContent";
         assert!(validate_request_anti_forcing_with_options("generativelanguage.googleapis.com",target,
             &json!({"contents":[{"role":"user","parts":[{"text":"glaze"}]}],"generationConfig":{"temperature":0}}),true,false,false).is_err());
+    }
+
+    #[test]
+    fn strict_json_string_and_byte_paths_agree() {
+        for input in [
+            r#"{"list":[{"key":"\u2603"},true,null,71.25]}"#,
+            r#"{"obj":{"key":0,"k\u0065y":3}}"#,
+            r#"{"one":1} {"two":2}"#,
+            r#"["\ud800"]"#,
+        ] {
+            let bytes = parse_json_value_no_duplicate_keys(input.as_bytes());
+            let text = parse_json_str_no_duplicate_keys(input);
+            assert_eq!(
+                bytes.map_err(|e| e.to_string()),
+                text.map_err(|e| e.to_string())
+            );
+        }
+        // Reject a duplicate before traversing its value.
+        let duplicate = parse_json_str_no_duplicate_keys(r#"{"k":1,"\u006b":"#).unwrap_err();
+        assert!(duplicate.to_string().contains("duplicate JSON key"));
+    }
+
+    #[test]
+    fn effort_prefilter_covers_all_pointer_roots() {
+        let paths = [
+            RESPONSE_DISABLED_OBJECT_POINTERS,
+            RESPONSE_THINKING_TYPE_POINTERS,
+            RESPONSE_THINKING_BUDGET_POINTERS,
+            RESPONSE_EFFORT_POINTERS,
+        ]
+        .into_iter()
+        .flatten()
+        .copied()
+        .chain(google_response_configs());
+        let mut roots = std::collections::BTreeSet::new();
+        for path in paths {
+            let root = path.strip_prefix('/').unwrap().split('/').next().unwrap();
+            assert!(!root.contains('~'), "escaped root in {path}");
+            roots.insert(root);
+        }
+        assert_eq!(roots, RESPONSE_EFFORT_ROOTS.iter().copied().collect());
+    }
+
+    #[test]
+    fn response_field_lookup_matches_json_pointer() {
+        let event = serde_json::json!({
+            "response": {"reasoning": {"effort": "high"}, "items": [{"k/v": [7]}]},
+            "request": {"generation_config": {"thinking_config": {"thinking_level": null}}},
+            "message": {"thinking": {"type": "enabled"}},
+            "~": {"": {"1": true}},
+            "": {"": "leaf"},
+        });
+        for keys in [GOOGLE_LEVEL_KEYS, GOOGLE_BUDGET_KEYS] {
+            for (container, path, value) in google_response_fields(&event, keys) {
+                assert!(path.starts_with(container));
+                assert_eq!(event.pointer(&path), Some(value));
+            }
+        }
+        for paths in [
+            RESPONSE_MODEL_POINTERS,
+            RESPONSE_DISABLED_OBJECT_POINTERS,
+            RESPONSE_THINKING_TYPE_POINTERS,
+            RESPONSE_THINKING_BUDGET_POINTERS,
+            RESPONSE_EFFORT_POINTERS,
+            GOOGLE_TOP_LEVEL_THINKING_CONFIG_POINTERS,
+            GOOGLE_NESTED_RESPONSE_THINKING_CONFIG_POINTERS,
+            GOOGLE_REQUEST_THINKING_CONFIG_POINTERS,
+            &[
+                "",
+                "/",
+                "//",
+                "invalid",
+                "/~0//1",
+                "/response/items/0/k~1v/0",
+                "/response/items/01",
+                "/response/items/0/k~1v/0/child",
+                "/response/reasoning/effort/missing",
+            ],
+        ] {
+            for &path in paths {
+                assert_eq!(policy_field(&event, path), event.pointer(path), "{path}");
+            }
+        }
     }
 
     #[test]

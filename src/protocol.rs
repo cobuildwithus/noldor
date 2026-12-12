@@ -23,10 +23,7 @@ use std::{
 
 use anyhow::{Context as AnyhowContext, Result, anyhow, bail};
 use futures::{AsyncReadExt as _, AsyncWriteExt as _};
-use mpz_common::{
-    Context as MpzContext, Session as MpzSession, ThreadPool, ThreadPoolBuildError, io::Io,
-    mux::Mux,
-};
+use mpz_common::{Context as MpzContext, Session as MpzSession, io::Io, mux::Mux};
 use pin_project_lite::pin_project;
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -45,11 +42,12 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     http::{
-        HttpResponseStreamTracker, SplitRequest, TypedSecretSlice, decode_body_delta,
+        HttpResponseStreamTracker, SplitRequest, TypedSecretSlice, decode_body_delta_owned,
         encode_body_delta, hex_nibble, parse_and_split_http_request,
         parse_request_model_and_summary, read_http_request, redact_headers_for_receipt,
-        scan_for_typed_secret_leaks, trim_http_ows, verifier_validate_record0_layout,
-        visible_response_item_text_parts, visible_response_text_parts, zstd_decode_bounded,
+        request_model_and_summary_from_value, scan_for_typed_secret_leaks,
+        verifier_validate_record0_layout, visible_response_item_text_parts,
+        visible_response_text_parts, zstd_decode_bounded,
     },
     jwt_nullifier::{
         AsyncNullifierStore, JwtClaimKey, JwtNullifierSpec, NullifierStore, StoreBinding,
@@ -64,12 +62,14 @@ use crate::{
         canonical_policy_hash_sha384_hex, canonicalize_model_id, chat_choice_has_invalid_role,
         classify_policy_event_for_extraction, extract_google_url_path_model,
         extract_request_model_and_effort_for_endpoint,
+        extract_request_model_and_effort_from_value,
         extract_response_model_and_effort_for_request_with_family_and_cloudcode_numeric,
         find_first_turn_opaque_server_state_for_endpoint, find_first_turn_server_continuation,
         for_each_policy_event_json_with_meta, gemini_candidate_has_invalid_role,
         has_explicit_non_assistant_role, host_matches_canonical_model_provider,
         is_codex_ws_warmup_request, is_supported_generation_path_for_host,
-        parse_json_value_no_duplicate_keys, request_has_tools, request_is_pure_single_user_turn,
+        parse_json_str_no_duplicate_keys, parse_json_value_no_duplicate_keys, request_has_tools,
+        request_is_pure_single_user_turn,
         resolve_expected_response_family_for_endpoint, validate_request_anti_forcing_with_options,
         visible_assistant_block_text,
     },
@@ -97,6 +97,7 @@ use crate::{
         CONTENT_APPLICATION_DATA, CONTENT_CHANGE_CIPHER_SPEC, CONTENT_HANDSHAKE, EphemeralX25519,
         GROUP_X25519, HS_CLIENT_HELLO, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED, HS_KEY_UPDATE,
         HS_NEW_SESSION_TICKET, HS_SERVER_HELLO, MAX_TLS_CIPHERTEXT, MAX_TLS_PLAINTEXT, RawRecord,
+        TlsRecordCipher,
         build_client_finished_record, build_client_finished_record_384,
         decrypt_and_verify_server_handshake,
         decrypt_and_verify_server_handshake_384, decrypt_tls13_record, decrypt_tls13_record_256,
@@ -111,8 +112,8 @@ use crate::{
     types::{BodyPayload, Record0Layout, WireMetrics},
     ws::{
         CodexWsTurnTracker, MAX_ANCHOR_RESPONSE_ID_BYTES, MAX_WS_FRAME_BYTES, ValidatedWsUpgrade,
-        Ws101Response, WsMessage, WsOpcode, WsStreamDecoder, encode_ws_message,
-        encode_ws_message_with_mask, is_codex_ws_turn_request,
+        Ws101Response, WsMessage, WsOpcode, WsStreamDecoder, encode_ws_frame, encode_ws_message,
+        encode_ws_message_with_mask, is_codex_ws_turn_request, parse_codex_ws_turn_request,
         parse_and_verify_ws_101_with_protocol_digests,
         parse_and_verify_ws_101_with_protocol_digests_incremental, record0_has_masked_ws_protocol,
         sample_ws_mask_key, validate_ws_upgrade_layout,
@@ -433,10 +434,27 @@ impl Drop for MuxDriver {
     }
 }
 
+// Buffer only wire bytes under the authenticated transport. The mux writes
+// its header and payload separately, then flushes at every frame boundary.
+fn buffered_link(
+    sock: TcpStream,
+    counter: WireCounter,
+) -> tokio::io::BufStream<CountingStream<TcpStream>> {
+    tokio::io::BufStream::with_capacity(
+        8192,
+        crate::pq::PQ_TRANSPORT_MAX_CHUNK + 128,
+        CountingStream::new(sock, counter),
+    )
+}
+
 fn spawn_mux<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     stream: S,
 ) -> Result<(MuxHandleInner, MuxDriver)> {
-    let mut conn = MuxConnection::new(stream.compat(), Default::default());
+    // Match one large mux payload to one authenticated transport chunk.
+    let config = tlsn_mux::Config::builder()
+        .split_send_size(crate::pq::PQ_TRANSPORT_MAX_CHUNK)
+        .build()?;
+    let mut conn = MuxConnection::new(stream.compat(), config);
     let handle = conn.handle()?;
     let should_close = Arc::new(AtomicBool::new(false));
     let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
@@ -465,33 +483,38 @@ fn spawn_mux<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
 }
 
 fn build_mpz_session(handle: MuxHandleInner) -> MpzSession {
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(8);
-    match ThreadPool::builder().num_threads(cores).build_global() {
-        Ok(()) | Err(ThreadPoolBuildError::AlreadyInitialized) => {}
-        Err(e) => panic!("failed to initialize mpz global ThreadPool: {e}"),
-    }
+    // MPZ initializes its global pool once and reuses it across daemon links.
     MpzSession::builder()
-        .pool(ThreadPool::global())
         .build(MuxWrapper { handle })
         .expect("mpz session should build")
+}
+
+// The mux turns each write into a frame. Keep the length prefix and payload
+// together so a short control message needs just one mux frame.
+fn encode_ctrl_frame<T: Serialize>(buf: &mut Vec<u8>, len: u32, msg: &T) -> Result<()> {
+    debug_assert!(buf.is_empty());
+    let frame_len = 4 + len as usize;
+    buf.reserve(frame_len);
+    buf.extend_from_slice(&len.to_be_bytes());
+    bincode::serialize_into(&mut *buf, msg)?;
+    if buf.len() != frame_len {
+        bail!("control message changed size during serialization");
+    }
+    Ok(())
 }
 
 async fn send_ctrl_raw<W: futures::AsyncWrite + Unpin, T: Serialize>(
     w: &mut W,
     msg: &T,
 ) -> Result<()> {
-    let data = Zeroizing::new(bincode::serialize(msg)?);
-    if data.len() > MAX_CTRL_MSG_BYTES {
-        bail!(
-            "outbound control message too large: {} B (max {MAX_CTRL_MSG_BYTES} B)",
-            data.len()
-        );
+    let len = bincode::serialized_size(msg)?;
+    if len > MAX_CTRL_MSG_BYTES as u64 {
+        bail!("outbound control message too large: {len} B (max {MAX_CTRL_MSG_BYTES} B)");
     }
-    let len = u32::try_from(data.len()).context("control message exceeds u32::MAX")?;
-    w.write_all(&len.to_be_bytes()).await?;
-    w.write_all(&data).await?;
+    let len = u32::try_from(len).context("control message exceeds u32::MAX")?;
+    let mut frame = Zeroizing::new(Vec::new());
+    encode_ctrl_frame(&mut frame, len, msg)?;
+    w.write_all(&frame).await?;
     w.flush().await?;
     Ok(())
 }
@@ -510,45 +533,83 @@ async fn send_ctrl<W: futures::AsyncWrite + Unpin, T: Serialize>(w: &mut W, msg:
     send_ctrl_with_timeout(w, msg, CTRL_READ_TIMEOUT).await
 }
 
-async fn read_exact_chunked<R: futures::AsyncRead + Unpin>(
-    r: &mut R,
-    len: usize,
-) -> Result<Vec<u8>> {
-    const CHUNK_BYTES: usize = 64 * 1024;
-    let mut buf = Vec::with_capacity(len.min(CHUNK_BYTES));
-    while buf.len() < len {
-        let remaining = len - buf.len();
-        let step = remaining.min(CHUNK_BYTES);
-        let old_len = buf.len();
-        buf.resize(old_len + step, 0);
-        let n = r.read(&mut buf[old_len..]).await?;
-        buf.truncate(old_len + n);
-        if n == 0 {
-            bail!(
-                "unexpected EOF while reading control message ({} / {len} bytes received)",
-                buf.len()
-            );
+/// Offset includes the four-byte header. A losing select branch can resume
+/// without re-reading bytes or clearing the unfilled tail on each short read.
+#[derive(Default)]
+struct CtrlFrameReader {
+    header: [u8; 4],
+    filled: usize,
+    payload: Zeroizing<Vec<u8>>,
+}
+
+impl CtrlFrameReader {
+    async fn read_opt<R: futures::AsyncRead + Unpin, T: serde::de::DeserializeOwned>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<Option<T>> {
+        const CHUNK_BYTES: usize = 64 * 1024;
+        while self.filled < 4 {
+            let n = reader.read(&mut self.header[self.filled..]).await?;
+            if n == 0 {
+                if self.filled == 0 {
+                    return Ok(None);
+                }
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            }
+            self.filled += n;
         }
+        let len = u32::from_be_bytes(self.header) as usize;
+        if len > MAX_CTRL_MSG_BYTES {
+            bail!("control message too large: {len} B (max {MAX_CTRL_MSG_BYTES} B)");
+        }
+        while self.filled - 4 < len {
+            let offset = self.filled - 4;
+            if offset == self.payload.len() {
+                // Keep the first allocation bounded even when reusing an
+                // odd-sized buffer. Doubling from a non-power of two could
+                // otherwise reserve almost twice the maximum frame size.
+                if offset == 0 {
+                    self.payload
+                        .reserve_exact(len.min(CHUNK_BYTES).next_power_of_two());
+                }
+                self.payload.resize(len.min(offset + CHUNK_BYTES), 0);
+            }
+            let n = reader.read(&mut self.payload[offset..]).await?;
+            if n == 0 {
+                bail!(
+                    "unexpected EOF while reading control message ({offset} / {len} bytes received)"
+                );
+            }
+            self.filled += n;
+        }
+        let result = bincode::deserialize(&self.payload);
+        self.filled = 0;
+        if self.payload.capacity() > CHUNK_BYTES {
+            self.payload = Zeroizing::default();
+        } else {
+            self.payload.as_mut_slice().zeroize();
+            self.payload.clear();
+        }
+        Ok(Some(result?))
     }
-    Ok(buf)
+
+    async fn read<R: futures::AsyncRead + Unpin, T: serde::de::DeserializeOwned>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<T> {
+        self.read_opt(reader)
+            .await?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof).into())
+    }
 }
 
 async fn recv_ctrl_with_timeout<R: futures::AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
     r: &mut R,
     dur: Duration,
 ) -> Result<T> {
-    timeout(dur, async {
-        let mut len_buf = [0u8; 4];
-        r.read_exact(&mut len_buf).await?;
-        let len = u32::from_be_bytes(len_buf) as usize;
-        if len > MAX_CTRL_MSG_BYTES {
-            bail!("control message too large: {len} B (max {MAX_CTRL_MSG_BYTES} B)");
-        }
-        let buf = Zeroizing::new(read_exact_chunked(r, len).await?);
-        Ok(bincode::deserialize(&buf)?)
-    })
-    .await
-    .map_err(|_| anyhow!("timeout waiting for control message ({}s)", dur.as_secs()))?
+    timeout(dur, CtrlFrameReader::default().read(r))
+        .await
+        .map_err(|_| anyhow!("timeout waiting for control message ({}s)", dur.as_secs()))?
 }
 
 async fn recv_ctrl<R: futures::AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
@@ -561,22 +622,9 @@ async fn recv_ctrl_opt_with_timeout<R: futures::AsyncRead + Unpin, T: for<'de> D
     r: &mut R,
     dur: Duration,
 ) -> Result<Option<T>> {
-    timeout(dur, async {
-        let mut len_buf = [0u8; 4];
-        let first = r.read(&mut len_buf[..1]).await?;
-        if first == 0 {
-            return Ok(None);
-        }
-        r.read_exact(&mut len_buf[1..]).await?;
-        let len = u32::from_be_bytes(len_buf) as usize;
-        if len > MAX_CTRL_MSG_BYTES {
-            bail!("control message too large: {len} B (max {MAX_CTRL_MSG_BYTES} B)");
-        }
-        let buf = Zeroizing::new(read_exact_chunked(r, len).await?);
-        Ok(Some(bincode::deserialize(&buf)?))
-    })
-    .await
-    .map_err(|_| anyhow!("timeout waiting for control message ({}s)", dur.as_secs()))?
+    timeout(dur, CtrlFrameReader::default().read_opt(r))
+        .await
+        .map_err(|_| anyhow!("timeout waiting for control message ({}s)", dur.as_secs()))?
 }
 
 async fn read_tls_record_opt<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<RawRecord>> {
@@ -3145,11 +3193,7 @@ fn extract_effective_canonical_model_from_value(
     target: Option<&str>,
     req_val: &Value,
 ) -> Option<String> {
-    if !req_val.is_object() {
-        return None;
-    }
-    let bytes = serde_json::to_vec(req_val).ok()?;
-    extract_request_model_and_effort_for_endpoint(host, target, &bytes)
+    extract_request_model_and_effort_from_value(host, target, req_val)
         .ok()
         .and_then(|info| info.canonical_model)
         .filter(|m| !m.is_empty())
@@ -3498,7 +3542,7 @@ fn try_parse_whole_response_json(
     if trimmed.is_empty() {
         return None;
     }
-    parse_json_value_no_duplicate_keys(trimmed.as_bytes()).ok()
+    parse_json_str_no_duplicate_keys(trimmed).ok()
 }
 
 /// [A3-M12 / R9-Pr-H2 / R10-Pr-M4 / R11-Pr-H4] Delegates directly to
@@ -3709,7 +3753,7 @@ fn canonicalize_tool_args_str(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(val) = parse_json_value_no_duplicate_keys(trimmed.as_bytes()) {
+    if let Ok(val) = parse_json_str_no_duplicate_keys(trimmed) {
         Some(canonicalize_json_value(&val))
     } else {
         Some(format!("raw:{trimmed}"))
@@ -3942,7 +3986,7 @@ fn normalize_anthropic_tool_use_defaults_for_continuity<'a>(
     if (tool_defaults_mask & bit) == 0 || !raw.contains(default_key) {
         return Some(std::borrow::Cow::Borrowed(raw));
     }
-    let Ok(Value::Object(mut map)) = parse_json_value_no_duplicate_keys(raw.as_bytes()) else {
+    let Ok(Value::Object(mut map)) = parse_json_str_no_duplicate_keys(raw) else {
         return Some(std::borrow::Cow::Borrowed(raw));
     };
     if strip_verified_anthropic_tool_default(&tc.name, &mut map, tool_defaults_mask) {
@@ -7796,7 +7840,7 @@ impl ReplayStream {
                 if !self.input_json.is_empty() {
                     if let (Some(block), Ok(input)) = (
                         self.blocks.last_mut().filter(|b| b.is_object()),
-                        parse_json_value_no_duplicate_keys(self.input_json.as_bytes()),
+                        parse_json_str_no_duplicate_keys(&self.input_json),
                     ) {
                         if block
                             .get("input")
@@ -10310,9 +10354,16 @@ pub(crate) fn observed_tool_activity(
     let mut seen = None;
     if let Some(req) = request {
         seen = match extract_single_transcript(req) {
-            SingleTranscript::Found(_, items) => items
-                .iter()
-                .fold(Some(false), |a, i| merge_activity(a, item_activity(i))),
+            SingleTranscript::Found(_, items) => {
+                let mut activity = Some(false);
+                for item in items.iter() {
+                    activity = merge_activity(activity, item_activity(item));
+                    if activity == Some(true) {
+                        return activity;
+                    }
+                }
+                activity
+            }
             SingleTranscript::None if req.get("prompt").is_some_and(Value::is_string) => {
                 Some(false)
             }
@@ -10369,6 +10420,9 @@ pub(crate) fn observed_tool_activity(
     let mut response_search_model = None;
     let mut events = 0;
     for_each_policy_event_json_with_meta(body, framing, |meta, event| {
+        if seen == Some(true) {
+            return;
+        }
         if meta.resolved_event_type.as_deref() == Some("ping")
             && event
                 .as_object()
@@ -11501,7 +11555,7 @@ impl ContinuityResponse {
         let mut ordered = OrderedStream::default();
         let mut ids = ResponseIds::default();
 
-        for_each_policy_event_json_with_meta(body, framing, |meta, ev| {
+        let mut observe = |meta: &PolicyEventMeta, ev: &Value| {
             if let Some(replay) = replay.as_deref_mut() {
                 replay.observe(meta, ev);
             }
@@ -11525,7 +11579,14 @@ impl ContinuityResponse {
             if stream_ordered {
                 ordered.observe(meta, ev, framing);
             }
-        });
+        };
+        if let Some(value) = &whole {
+            // Replay and Auto fallback use the same strict, duplicate-checked
+            // document. Never parse it a second time just to emit its events.
+            crate::policy::emit_json_object_or_array_with_meta(value, false, &mut observe);
+        } else if stream_only {
+            for_each_policy_event_json_with_meta(body, framing, observe);
+        }
 
         let (thinking, reasoning, response_id) = if let Some(value) = whole.as_ref() {
             collect_gemini_thought_metadata_from_json(value, &mut thought);
@@ -11572,11 +11633,12 @@ impl ContinuityResponse {
     }
 }
 
-/// A checked prefix travels with the exact immutable request it came from.
+/// The context digest and checked prefix travel with their exact immutable request.
 /// New turns and response-ID continuations start from the domain seed.
 #[derive(Clone, Copy)]
 struct AnchorRequest<'a> {
     value: &'a Value,
+    context_digest_sha384: [u8; 48],
     prefix: Option<(usize, [u8; 48])>,
 }
 
@@ -11584,6 +11646,7 @@ impl<'a> From<&'a Value> for AnchorRequest<'a> {
     fn from(value: &'a Value) -> Self {
         Self {
             value,
+            context_digest_sha384: compute_request_context_digest_sha384(value),
             prefix: None,
         }
     }
@@ -11604,14 +11667,46 @@ impl TurnContinuityAnchor {
         inherited_server_calls: &[[u8; 48]],
         prior_attested_file_path_hashes: &[[u8; 48]],
     ) -> Option<Self> {
+        Self::from_turn_with_output(
+            request,
+            host,
+            target,
+            resp_bytes,
+            resp_preview,
+            response_framing,
+            response_id_source,
+            prev_was_delta,
+            prev_was_empty_warmup,
+            inherited_server_calls,
+            prior_attested_file_path_hashes,
+        )
+        .map(|(anchor, ..)| anchor)
+    }
+
+    /// Return the untrimmed answer and canonical calls separately so the live summary
+    /// can consume them immediately without adding plaintext to the retained anchor.
+    #[allow(clippy::too_many_arguments)]
+    fn from_turn_with_output<'a>(
+        request: impl Into<AnchorRequest<'a>>,
+        host: Option<&str>,
+        target: Option<&str>,
+        resp_bytes: &[u8],
+        resp_preview: &str,
+        response_framing: ResponseBodyFraming,
+        response_id_source: ResponseIdSource,
+        prev_was_delta: bool,
+        prev_was_empty_warmup: bool,
+        inherited_server_calls: &[[u8; 48]],
+        prior_attested_file_path_hashes: &[[u8; 48]],
+    ) -> Option<(Self, String, Vec<CanonicalToolCall>)> {
         let AnchorRequest {
             value: req_val,
+            context_digest_sha384,
             prefix,
         } = request.into();
         if !req_val.is_object() {
             return None;
         }
-        let context_digest_sha384 = compute_request_context_digest_sha384(req_val);
         let effective_canonical_model_sha384 =
             extract_effective_canonical_model_from_value(host, target, req_val)
                 .as_deref()
@@ -11758,7 +11853,7 @@ impl TurnContinuityAnchor {
                 Vec::new()
             };
 
-        Some(Self {
+        let anchor = Self {
             anthropic_replay: replay
                 .finish(inherited_server_calls, anthropic_tool_defaults_mask)?,
             is_anthropic_messages_endpoint: is_anth_messages_endpoint,
@@ -11781,7 +11876,8 @@ impl TurnContinuityAnchor {
             expected_tool_calls,
             expected_ordered_segments,
             last_response_id_sha384,
-        })
+        };
+        Some((anchor, text, raw_tools))
     }
 
     #[cfg(test)]
@@ -11876,6 +11972,16 @@ impl TurnContinuityAnchor {
         if self.anthropic_tool_defaults_mask != 0 && !allow_anthropic_harness_nudge {
             return Err("context_digest_mismatch");
         }
+        let check_context = || {
+            let request = AnchorRequest::from(curr_val);
+            bool::from(
+                request
+                    .context_digest_sha384
+                    .ct_eq(&self.context_digest_sha384),
+            )
+            .then_some(request)
+            .ok_or("context_digest_mismatch")
+        };
         match curr_val.get("previous_response_id") {
             Some(Value::String(prev_rid)) => {
                 if !allow_previous_response_id {
@@ -11890,12 +11996,10 @@ impl TurnContinuityAnchor {
                 if !bool::from(hash_response_id_sha384(prev_rid).ct_eq(&exp_rid_hash)) {
                     return Err("assistant_turn_mismatch");
                 }
-                (bool::from(
-                    compute_request_context_digest_sha384(curr_val)
-                        .ct_eq(&self.context_digest_sha384),
-                ) && !delta_input_has_disallowed_roles(curr_val)
+                let request = check_context()?;
+                (!delta_input_has_disallowed_roles(curr_val)
                     && request_has_opaque_server_state_for_target(curr_val, target, true).is_none())
-                .then_some(AnchorRequest::from(curr_val))
+                .then_some(request)
                 .ok_or("context_digest_mismatch")
             }
             Some(Value::Null) | None => {
@@ -11909,12 +12013,7 @@ impl TurnContinuityAnchor {
                 {
                     return Err("assistant_turn_mismatch");
                 }
-                if !bool::from(
-                    compute_request_context_digest_sha384(curr_val)
-                        .ct_eq(&self.context_digest_sha384),
-                ) {
-                    return Err("context_digest_mismatch");
-                }
+                let mut request = check_context()?;
                 let SingleTranscript::Found(cf, ca) = extract_single_transcript(curr_val) else {
                     return Err("prefix_hash_mismatch");
                 };
@@ -11929,6 +12028,7 @@ impl TurnContinuityAnchor {
                 if !bool::from(actual_prefix_hash.ct_eq(&self.prefix_hash_sha384)) {
                     return Err("prefix_hash_mismatch");
                 }
+                request.prefix = Some((self.item_count, actual_prefix_hash));
                 let tool_defaults_mask = if allow_anthropic_harness_nudge {
                     self.anthropic_tool_defaults_mask
                 } else {
@@ -12049,19 +12149,13 @@ impl TurnContinuityAnchor {
                             &actual.ordered_segments,
                             tool_defaults_mask,
                         )
-                        .then_some(AnchorRequest {
-                            value: curr_val,
-                            prefix: Some((self.item_count, actual_prefix_hash)),
-                        })
+                        .then_some(request)
                         .ok_or("assistant_turn_mismatch");
                     }
                     return (actual.has_assistant
                         && actual.tool_calls.is_empty()
                         && actual.ordered_segments.is_empty())
-                    .then_some(AnchorRequest {
-                        value: curr_val,
-                        prefix: Some((self.item_count, actual_prefix_hash)),
-                    })
+                    .then_some(request)
                     .ok_or("assistant_turn_mismatch");
                 }
                 let Some(exp_text_hash) = self.expected_assistant_text_sha384 else {
@@ -12092,10 +12186,7 @@ impl TurnContinuityAnchor {
                     &actual.ordered_segments,
                     tool_defaults_mask,
                 )
-                .then_some(AnchorRequest {
-                    value: curr_val,
-                    prefix: Some((self.item_count, actual_prefix_hash)),
-                })
+                .then_some(request)
                 .ok_or("assistant_turn_mismatch")
             }
             Some(_) => Err("assistant_turn_mismatch"),
@@ -12227,10 +12318,31 @@ fn extract_initial_user_prompt_text(req_val: &Value) -> Option<String> {
     }
 }
 
+struct LeafToolCalls {
+    digest_sha384: String,
+    present: bool,
+}
+
+impl LeafToolCalls {
+    fn new(calls: &[CanonicalToolCall]) -> Self {
+        Self {
+            digest_sha384: compute_tool_calls_digest_sha384(calls),
+            present: !calls.is_empty(),
+        }
+    }
+
+    fn from_body(body: &[u8], framing: ResponseBodyFraming) -> Self {
+        Self::new(&extract_tool_calls_from_response_with_framing(
+            body, framing,
+        ))
+    }
+}
+
 /// Canonical shared builder for [`TurnLeafRecord`] called identically by BOTH Verifier (when
 /// accumulating `transcript_merkle_root_sha384`) AND Relay/CLI (via
 /// [`compute_turn_leaf_from_receipt`] when populating the local encrypted `audit.enc` archive),
 /// guaranteeing 100% bit-identical Merkle roots for offline selective turn reveal.
+/// The second return value indicates whether the committed response contained tool calls.
 #[allow(clippy::too_many_arguments)]
 fn build_turn_leaf_record(
     turn_index: u64,
@@ -12241,9 +12353,8 @@ fn build_turn_leaf_record(
     request_model: Option<&str>,
     request_reasoning_effort: Option<&str>,
     response_reasoning_effort: Option<&str>,
-    receipt_resp_body: &[u8],
-    response_framing: ResponseBodyFraming,
-) -> TurnLeafRecord {
+    tool_calls: LeafToolCalls,
+) -> (TurnLeafRecord, bool) {
     let canonical_model = response_model
         .or(request_model)
         .map(|m| bound_canonical_model_id(&canonicalize_model_id(m).0))
@@ -12265,9 +12376,6 @@ fn build_turn_leaf_record(
         (Some(req), None) => req.as_str().to_string(),
         (None, _) => "unspecified".to_string(),
     };
-    let tool_calls = extract_tool_calls_from_response_with_framing(receipt_resp_body, response_framing);
-    let tool_calls_digest_sha384 = compute_tool_calls_digest_sha384(&tool_calls);
-
     // [R7-N-M8] Bound `request_line` to shared `MAX_LEAF_REQUEST_LINE_BYTES` (16 KiB) on a UTF-8
     // boundary so generated encrypted archives never reject their own deserialized leaves.
     let bounded_request_line = if request_line.len() <= MAX_LEAF_REQUEST_LINE_BYTES {
@@ -12280,15 +12388,16 @@ fn build_turn_leaf_record(
         request_line[..end].to_string()
     };
 
-    TurnLeafRecord {
+    let leaf = TurnLeafRecord {
         turn_index,
         request_line: bounded_request_line,
         request_body_sha384: request_body_sha384.to_string(),
         response_body_sha384: response_body_sha384.to_string(),
         canonical_model,
         reasoning_effort,
-        tool_calls_digest_sha384,
-    }
+        tool_calls_digest_sha384: tool_calls.digest_sha384,
+    };
+    (leaf, tool_calls.present)
 }
 
 /// Computes the exact [`TurnLeafRecord`] that Verifier committed into a session's
@@ -12316,9 +12425,9 @@ pub fn compute_turn_leaf_from_payload(
         payload.request_model.as_deref(),
         payload.request_reasoning_effort.as_deref(),
         payload.response_reasoning_effort.as_deref(),
-        decoded_resp_body,
-        response_framing,
+        LeafToolCalls::from_body(decoded_resp_body, response_framing),
     )
+    .0
 }
 
 /// Bounded RFC 1952 gzip decompression reusing `crate::http::gunzip` directly
@@ -12342,15 +12451,14 @@ fn gunzip_bounded(compressed: &[u8]) -> Result<Vec<u8>> {
 /// Returns `Cow::Borrowed` when no decompression is needed (avoiding 64 MiB clones on hot paths),
 /// and fails closed on corrupted compressed payloads or unsupported encodings.
 fn decode_request_body_for_json<'a>(body: &'a [u8], encoding: &str) -> Result<Cow<'a, [u8]>> {
-    let tokens: Vec<String> = encoding
-        .split(',')
-        .map(|t| trim_http_ows(t).to_ascii_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
-
-    let non_identity = tokens.iter().filter(|t| t.as_str() != "identity").count();
-    if non_identity > 4 {
-        bail!("request Content-Encoding exceeds maximum stacked layers ({non_identity} > 4)");
+    let tokens = crate::http::content_encoding_tokens(encoding)
+        .filter(|t| !t.eq_ignore_ascii_case("identity"));
+    let non_identity = tokens.clone().count();
+    if non_identity > crate::http::MAX_CONTENT_ENCODING_LAYERS {
+        bail!(
+            "request Content-Encoding exceeds maximum stacked layers ({non_identity} > {})",
+            crate::http::MAX_CONTENT_ENCODING_LAYERS
+        );
     }
 
     if body.is_empty() {
@@ -12371,23 +12479,39 @@ fn decode_request_body_for_json<'a>(body: &'a [u8], encoding: &str) -> Result<Co
         return Ok(Cow::Borrowed(body));
     }
 
-    let mut current = body.to_vec();
-    for coding in tokens.iter().rev() {
-        match coding.as_str() {
-            "identity" => {}
-            "zstd" => {
-                current = zstd_decode_bounded(&current, MAX_BODY_BYTES)
-                    .context("zstd decode request body")?;
-            }
-            "gzip" | "x-gzip" => {
-                current = gunzip_bounded(&current).context("gzip decode request body")?;
-            }
-            other => {
-                bail!("unsupported request Content-Encoding {other:?}");
-            }
-        }
+    // Borrow the first compressed layer and wipe intermediate decodings,
+    // including when a later layer fails validation.
+    let mut current = ZeroizingCow(Cow::Borrowed(body));
+    for coding in tokens.rev() {
+        let next = if coding.eq_ignore_ascii_case("zstd") {
+            zstd_decode_bounded(&current, MAX_BODY_BYTES).context("zstd decode request body")?
+        } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+            gunzip_bounded(&current).context("gzip decode request body")?
+        } else {
+            let other = coding.to_ascii_lowercase();
+            bail!("unsupported request Content-Encoding {other:?}");
+        };
+        current = ZeroizingCow(Cow::Owned(next));
     }
-    Ok(Cow::Owned(current))
+    Ok(std::mem::take(&mut current.0))
+}
+
+/// Reuse the strict policy parse when the preview uses the same decoding.
+/// With explicit identity-only headers the preview skips compression sniffing.
+/// The byte path also handles a leading BOM rejected by the policy parser.
+fn http_request_summary(
+    body: &[u8],
+    encoding: Option<&str>,
+    parsed: Option<&Value>,
+) -> (Option<String>, String) {
+    if let Some(value) = parsed
+        && encoding.is_none_or(|enc| {
+            crate::http::content_encoding_tokens(enc).any(|c| !c.eq_ignore_ascii_case("identity"))
+        })
+    {
+        return request_model_and_summary_from_value(value);
+    }
+    parse_request_model_and_summary(body, encoding)
 }
 
 /// Phase-by-phase wall-clock timings for a single attested turn.
@@ -13045,6 +13169,7 @@ enum ServerMsg {
         conn_id: u64,
         turn_id: u64,
         first_body_seq: u64,
+        #[serde(with = "crate::types::wire_bytes")]
         ws_frame_bytes: Vec<u8>,
         record_count: usize,
         v_nonce: [u8; 32],
@@ -13056,11 +13181,13 @@ enum ServerMsg {
         ws_mask_key: [u8; 4],
         records: Vec<RawRecord>,
         body_commit_sha384: Vec<u8>,
+        #[serde(with = "crate::types::wire_bytes")]
         commit_sig_mldsa87: Vec<u8>,
     },
     WsControlReady {
         conn_id: u64,
         first_seq: u64,
+        #[serde(with = "crate::types::wire_bytes")]
         ws_frame_bytes: Vec<u8>,
         record_count: usize,
         v_nonce: [u8; 32],
@@ -13068,13 +13195,16 @@ enum ServerMsg {
     WsControlRecords {
         conn_id: u64,
         first_seq: u64,
+        #[serde(with = "crate::types::wire_bytes")]
         ws_frame_bytes: Vec<u8>,
         records: Vec<RawRecord>,
         body_commit_sha384: Vec<u8>,
+        #[serde(with = "crate::types::wire_bytes")]
         commit_sig_mldsa87: Vec<u8>,
     },
     WsIdleChunk {
         conn_id: u64,
+        #[serde(with = "crate::types::wire_bytes")]
         plaintext: Vec<u8>,
         upstream_closed: bool,
         needs_pong: Option<Vec<u8>>,
@@ -13090,6 +13220,7 @@ enum ServerMsg {
         first_body_seq: u64,
         records: Vec<RawRecord>,
         body_commit_sha384: Vec<u8>,
+        #[serde(with = "crate::types::wire_bytes")]
         commit_sig_mldsa87: Vec<u8>,
     },
     WindowCredit {
@@ -13103,6 +13234,7 @@ enum ServerMsg {
         turn_id: u64,
         first_ordinal: u64,
         consumed_through: u64,
+        #[serde(with = "crate::types::wire_bytes")]
         plaintext: Vec<u8>,
         is_complete: bool,
         upstream_closed: bool,
@@ -13114,6 +13246,7 @@ enum ServerMsg {
         /// Canonical JSON bytes of [`SignedReceipt`] (transported as JSON so
         /// `#[serde(default, skip_serializing_if = "Option::is_none")]` on
         /// [`NoldorReceipt`] never conflicts with non-self-describing `bincode`).
+        #[serde(with = "crate::types::wire_bytes")]
         signed_receipt_json: Vec<u8>,
         keep_alive_ok: bool,
     },
@@ -13121,6 +13254,7 @@ enum ServerMsg {
         conn_id: u64,
         cipher_suite: u16,
         z: Vec<u8>,
+        #[serde(with = "crate::types::wire_bytes")]
         close_sig_mldsa87: Vec<u8>,
     },
     SummaryReceipt {
@@ -13128,6 +13262,7 @@ enum ServerMsg {
         /// Canonical JSON bytes of [`crate::summary::SignedSummaryReceipt`] (transported as JSON
         /// so `skip_serializing_if` and internally-tagged `TeeAttestationBundle` never conflict
         /// with non-self-describing `bincode`).
+        #[serde(with = "crate::types::wire_bytes")]
         signed_summary_json: Vec<u8>,
     },
     Ack,
@@ -13543,13 +13678,22 @@ fn compute_body_commit_sha384(
     body: &[u8],
     records: &[RawRecord],
 ) -> [u8; 48] {
-    let body_hash = sha384_bytes(body);
+    body_commit_from_digest(conn_id, turn_id, &sha384_bytes(body), records)
+}
+
+fn body_commit_from_digest(
+    conn_id: u64,
+    turn_id: u64,
+    body_hash: &[u8; 48],
+    records: &[RawRecord],
+) -> [u8; 48] {
     let mut rec_hasher = Sha384::new();
-    rec_hasher.update(&(records.len() as u64).to_be_bytes());
+    rec_hasher.update((records.len() as u64).to_be_bytes());
     for r in records {
-        let wire = r.to_wire();
-        rec_hasher.update(&(wire.len() as u64).to_be_bytes());
-        rec_hasher.update(&wire);
+        let header = r.header();
+        rec_hasher.update(((header.len() + r.payload.len()) as u64).to_be_bytes());
+        rec_hasher.update(header);
+        rec_hasher.update(&r.payload);
     }
     let recs_hash = rec_hasher.finalize();
 
@@ -13557,7 +13701,7 @@ fn compute_body_commit_sha384(
     commit.update(b"noldor/body-commit/v1");
     commit.update(&conn_id.to_be_bytes());
     commit.update(&turn_id.to_be_bytes());
-    commit.update(&body_hash);
+    commit.update(body_hash);
     commit.update(&recs_hash);
     let digest = commit.finalize();
     let mut out = [0u8; 48];
@@ -13782,6 +13926,95 @@ fn push_bounded_str(buf: &mut String, s: &str, max_bytes: usize) -> bool {
     true
 }
 
+/// Validate every record, but only materialize output after the first
+/// change. The prefix then consists of the original, already-checked bytes.
+/// Return None on overflow so the caller can apply its framing-specific marker.
+fn sanitize_json_records<'a>(
+    mode: ResponseSanitizeMode,
+    original: &'a [u8],
+    text: &str,
+    framing: ResponseBodyFraming,
+    cap: usize,
+) -> Option<Cow<'a, [u8]>> {
+    let unchanged = || (original.len() <= cap).then_some(Cow::Borrowed(original));
+    if trim_json_whitespace(text).is_empty() {
+        return unchanged();
+    }
+
+    let sequence = framing == ResponseBodyFraming::JsonSeq;
+    let prefix = if sequence { "\x1e" } else { "" };
+    let mut cursor = 0;
+    let mut output: Option<Zeroizing<String>> = None;
+    let mut record = |len: usize, json: Option<&str>, ending: &str| -> Option<()> {
+        let start = cursor;
+        cursor += len;
+        let mut replace = |parts: &[&str]| {
+            let out = output.get_or_insert_with(|| {
+                let mut buf = String::with_capacity(text.len().min(cap));
+                buf.push_str(&text[..start]);
+                Zeroizing::new(buf)
+            });
+            parts
+                .iter()
+                .all(|part| push_bounded_str(out, part, cap))
+                .then_some(())
+        };
+        match json {
+            Some("") => {}
+            Some(t) => {
+                let Ok(mut value) = parse_json_str_no_duplicate_keys(t) else {
+                    return replace(&[prefix, REDACTED_UNPARSEABLE_RECORD_MARKER, ending]);
+                };
+                if mode == ResponseSanitizeMode::OpenAi && is_dropped_openai_event(&value) {
+                    return replace(&[]);
+                }
+                if sanitize_json_value(mode, &mut value) {
+                    let encoded = Zeroizing::new(
+                        serde_json::to_string(&value)
+                            .expect("serde_json::Value serialization is infallible"),
+                    );
+                    return replace(&[prefix, &encoded, ending]);
+                }
+            }
+            // Malformed record framing must never pass through verbatim.
+            None => return replace(&[prefix, REDACTED_UNPARSEABLE_RECORD_MARKER, ending]),
+        }
+        if let Some(out) = &mut output {
+            push_bounded_str(out, &text[start..cursor], cap).then_some(())
+        } else {
+            (cursor <= cap).then_some(())
+        }
+    };
+
+    if sequence {
+        for segment in text.strip_prefix('\x1e')?.split('\x1e') {
+            let trimmed = trim_json_whitespace(segment);
+            // Nonempty RFC 7464 records require a trailing LF.
+            let valid = trimmed.is_empty() || segment.ends_with('\n');
+            record(1 + segment.len(), valid.then_some(trimmed), "\n")?;
+        }
+    } else {
+        for segment in text.split_inclusive('\n') {
+            let (content, ending) = if let Some(content) = segment.strip_suffix("\r\n") {
+                (content, "\r\n")
+            } else if let Some(content) = segment.strip_suffix('\n') {
+                (content, "\n")
+            } else {
+                (segment, "")
+            };
+            let trimmed = trim_json_whitespace(content);
+            // NDJSON permits only object/array records here and rejects bare CR.
+            let valid =
+                !content.contains('\r') && (trimmed.is_empty() || trimmed.starts_with(['{', '[']));
+            record(segment.len(), valid.then_some(trimmed), ending)?;
+        }
+    }
+    match output {
+        Some(mut out) => Some(Cow::Owned(std::mem::take(&mut *out).into_bytes())),
+        None => unchanged(),
+    }
+}
+
 /// Framing-aware version of [`sanitize_response_body_for_receipt`] (`[R11-Pr-M6 / R11-Pr-M7 /
 /// R11-Pr-M8 / R12-Pr-M3 / R12-Pr-M4]`):
 /// - Respects authenticated [`ResponseBodyFraming`] (`Sse` ALWAYS runs the WHATWG EventSource SSE
@@ -13812,12 +14045,24 @@ fn sanitize_response_body_for_receipt_with_framing_and_cap(
     framing: ResponseBodyFraming,
     max_output_bytes: usize,
 ) -> Vec<u8> {
+    sanitized_receipt_body(host, response_body, framing, max_output_bytes).into_owned()
+}
+
+/// Keep an unchanged response in its existing guarded buffer. Callers that
+/// need ownership still obtain the same exact bytes through the public API.
+fn sanitized_receipt_body<'a>(
+    host: &str,
+    response_body: &'a [u8],
+    framing: ResponseBodyFraming,
+    max_output_bytes: usize,
+) -> Cow<'a, [u8]> {
     let mode = response_sanitize_mode(host);
     if response_body.is_empty() {
-        return Vec::new();
+        return Cow::Borrowed(&[]);
     }
-    let json_seq_overflow = || format!("\x1e{REDACTED_UNPARSEABLE_RECORD_MARKER}\n").into_bytes();
-    let body_overflow = || REDACTED_UNPARSEABLE_RECORD_MARKER.as_bytes().to_vec();
+    let json_seq_overflow =
+        || Cow::Owned(format!("\x1e{REDACTED_UNPARSEABLE_RECORD_MARKER}\n").into_bytes());
+    let body_overflow = || Cow::Borrowed(REDACTED_UNPARSEABLE_RECORD_MARKER.as_bytes());
     if mode == ResponseSanitizeMode::PassThrough {
         if response_body.len() > max_output_bytes {
             return if framing == ResponseBodyFraming::JsonSeq {
@@ -13826,7 +14071,7 @@ fn sanitize_response_body_for_receipt_with_framing_and_cap(
                 body_overflow()
             };
         }
-        return response_body.to_vec();
+        return Cow::Borrowed(response_body);
     }
 
     // [R7-Pr-M13 / R10-Pr-H2] Strip at most ONE leading UTF-8 BOM once before all format detection.
@@ -13837,101 +14082,19 @@ fn sanitize_response_body_for_receipt_with_framing_and_cap(
         .unwrap_or(response_body);
     let strict_utf8 = std::str::from_utf8(body_no_bom).ok();
 
-    let sanitize_json_seq = |strict_utf8: Option<&str>| -> Vec<u8> {
-        let Some(strict_text) = strict_utf8 else {
-            return json_seq_overflow();
-        };
-        if trim_json_whitespace(strict_text).is_empty() {
-            return if response_body.len() <= max_output_bytes {
-                response_body.to_vec()
-            } else {
-                json_seq_overflow()
-            };
-        }
-        let Some(rest) = strict_text.strip_prefix('\x1e') else {
-            return json_seq_overflow();
-        };
-        let mut out = String::with_capacity(strict_text.len().min(max_output_bytes));
-        let mut any_changed = false;
-        for segment in rest.split('\x1e') {
-            if let Some(without_lf) = segment.strip_suffix('\n') {
-                let trimmed = trim_json_whitespace(without_lf);
-                if trimmed.is_empty() {
-                    if !push_bounded_str(&mut out, "\x1e", max_output_bytes)
-                        || !push_bounded_str(&mut out, segment, max_output_bytes)
-                    {
-                        return json_seq_overflow();
-                    }
-                    continue;
-                }
-                if let Ok(mut val) = parse_json_value_no_duplicate_keys(trimmed.as_bytes()) {
-                    if mode == ResponseSanitizeMode::OpenAi && is_dropped_openai_event(&val) {
-                        any_changed = true;
-                        continue;
-                    }
-                    if sanitize_json_value(mode, &mut val) {
-                        any_changed = true;
-                        let serialized = serde_json::to_string(&val)
-                            .expect("serde_json::Value serialization is infallible");
-                        if !push_bounded_str(&mut out, "\x1e", max_output_bytes)
-                            || !push_bounded_str(&mut out, &serialized, max_output_bytes)
-                            || !push_bounded_str(&mut out, "\n", max_output_bytes)
-                        {
-                            return json_seq_overflow();
-                        }
-                        continue;
-                    }
-                    if !push_bounded_str(&mut out, "\x1e", max_output_bytes)
-                        || !push_bounded_str(&mut out, segment, max_output_bytes)
-                    {
-                        return json_seq_overflow();
-                    }
-                } else {
-                    any_changed = true;
-                    if !push_bounded_str(&mut out, "\x1e", max_output_bytes)
-                        || !push_bounded_str(
-                            &mut out,
-                            REDACTED_UNPARSEABLE_RECORD_MARKER,
-                            max_output_bytes,
-                        )
-                        || !push_bounded_str(&mut out, "\n", max_output_bytes)
-                    {
-                        return json_seq_overflow();
-                    }
-                }
-            } else if trim_json_whitespace(segment).is_empty() {
-                if !push_bounded_str(&mut out, "\x1e", max_output_bytes)
-                    || !push_bounded_str(&mut out, segment, max_output_bytes)
-                {
-                    return json_seq_overflow();
-                }
-            } else {
-                any_changed = true;
-                if !push_bounded_str(&mut out, "\x1e", max_output_bytes)
-                    || !push_bounded_str(
-                        &mut out,
-                        REDACTED_UNPARSEABLE_RECORD_MARKER,
-                        max_output_bytes,
-                    )
-                    || !push_bounded_str(&mut out, "\n", max_output_bytes)
-                {
-                    return json_seq_overflow();
-                }
-            }
-        }
-        if any_changed {
-            out.into_bytes()
-        } else if response_body.len() <= max_output_bytes {
-            response_body.to_vec()
-        } else {
-            json_seq_overflow()
-        }
+    let records = |framing| {
+        strict_utf8.and_then(|text| {
+            sanitize_json_records(mode, response_body, text, framing, max_output_bytes)
+        })
     };
+    let sanitize_json_seq =
+        || records(ResponseBodyFraming::JsonSeq).unwrap_or_else(json_seq_overflow);
+    let sanitize_ndjson = || records(ResponseBodyFraming::Ndjson).unwrap_or_else(body_overflow);
 
-    let sanitize_sse = |stream_text: &str| -> Vec<u8> {
+    let sanitize_sse = |stream_text: &str| -> Cow<'a, [u8]> {
         if trim_json_whitespace(stream_text).is_empty() {
             return if response_body.len() <= max_output_bytes {
-                response_body.to_vec()
+                Cow::Borrowed(response_body)
             } else {
                 body_overflow()
             };
@@ -14091,7 +14254,7 @@ fn sanitize_response_body_for_receipt_with_framing_and_cap(
                     {
                         return body_overflow();
                     }
-                } else if let Ok(mut val) = parse_json_value_no_duplicate_keys(payload.as_bytes()) {
+                } else if let Ok(mut val) = parse_json_str_no_duplicate_keys(payload) {
                     if mode == ResponseSanitizeMode::OpenAi && is_dropped_openai_event(&val) {
                         if !ensure_out(&mut out, block_start) {
                             return body_overflow();
@@ -14236,7 +14399,7 @@ fn sanitize_response_body_for_receipt_with_framing_and_cap(
                     {
                         return body_overflow();
                     }
-                } else if let Ok(mut val) = parse_json_value_no_duplicate_keys(payload.as_bytes()) {
+                } else if let Ok(mut val) = parse_json_str_no_duplicate_keys(payload) {
                     if mode == ResponseSanitizeMode::OpenAi && is_dropped_openai_event(&val) {
                         if !ensure_out(&mut out, block_start) {
                             return body_overflow();
@@ -14323,84 +14486,9 @@ fn sanitize_response_body_for_receipt_with_framing_and_cap(
         }
 
         match out {
-            Some(buf) => buf.into_bytes(),
-            None if response_body.len() <= max_output_bytes => response_body.to_vec(),
+            Some(buf) => Cow::Owned(buf.into_bytes()),
+            None if response_body.len() <= max_output_bytes => Cow::Borrowed(response_body),
             None => body_overflow(),
-        }
-    };
-
-    let sanitize_ndjson = |strict_utf8: Option<&str>| -> Vec<u8> {
-        let Some(strict_text) = strict_utf8 else {
-            return body_overflow();
-        };
-        if trim_json_whitespace(strict_text).is_empty() {
-            return if response_body.len() <= max_output_bytes {
-                response_body.to_vec()
-            } else {
-                body_overflow()
-            };
-        }
-        let mut out = String::with_capacity(strict_text.len().min(max_output_bytes));
-        let mut any_changed = false;
-        for segment in strict_text.split_inclusive('\n') {
-            let (content, ending) = if let Some(stripped) = segment.strip_suffix("\r\n") {
-                (stripped, "\r\n")
-            } else if let Some(stripped) = segment.strip_suffix('\n') {
-                (stripped, "\n")
-            } else {
-                (segment, "")
-            };
-            let t = trim_json_whitespace(content);
-            if t.is_empty() && !content.contains('\r') {
-                if !push_bounded_str(&mut out, content, max_output_bytes)
-                    || !push_bounded_str(&mut out, ending, max_output_bytes)
-                {
-                    return body_overflow();
-                }
-                continue;
-            }
-            if !content.contains('\r')
-                && (t.starts_with('{') || t.starts_with('['))
-                && let Ok(mut val) = parse_json_value_no_duplicate_keys(t.as_bytes())
-            {
-                if mode == ResponseSanitizeMode::OpenAi && is_dropped_openai_event(&val) {
-                    any_changed = true;
-                    continue;
-                }
-                if sanitize_json_value(mode, &mut val) {
-                    any_changed = true;
-                    let serialized = serde_json::to_string(&val)
-                        .expect("serde_json::Value serialization is infallible");
-                    if !push_bounded_str(&mut out, &serialized, max_output_bytes)
-                        || !push_bounded_str(&mut out, ending, max_output_bytes)
-                    {
-                        return body_overflow();
-                    }
-                    continue;
-                }
-                if !push_bounded_str(&mut out, content, max_output_bytes)
-                    || !push_bounded_str(&mut out, ending, max_output_bytes)
-                {
-                    return body_overflow();
-                }
-                continue;
-            }
-            // [R11-Pr-M7 / R12-Pr-M4] Unparseable / duplicate-key / bare-CR record for
-            // redaction-enabled provider: emit bounded redacted failure marker.
-            any_changed = true;
-            if !push_bounded_str(&mut out, REDACTED_UNPARSEABLE_RECORD_MARKER, max_output_bytes)
-                || !push_bounded_str(&mut out, ending, max_output_bytes)
-            {
-                return body_overflow();
-            }
-        }
-
-        if any_changed {
-            out.into_bytes()
-        } else if response_body.len() <= max_output_bytes {
-            response_body.to_vec()
-        } else {
-            body_overflow()
         }
     };
 
@@ -14412,20 +14500,20 @@ fn sanitize_response_body_for_receipt_with_framing_and_cap(
             let trimmed = trim_json_whitespace(strict_text);
             if trimmed.is_empty() {
                 return if response_body.len() <= max_output_bytes {
-                    response_body.to_vec()
+                    Cow::Borrowed(response_body)
                 } else {
                     body_overflow()
                 };
             }
-            let Ok(mut val) = parse_json_value_no_duplicate_keys(trimmed.as_bytes()) else {
+            let Ok(mut val) = parse_json_str_no_duplicate_keys(trimmed) else {
                 return body_overflow();
             };
             if mode == ResponseSanitizeMode::OpenAi && is_dropped_openai_event(&val) {
-                return Vec::new();
+                return Cow::Borrowed(&[]);
             }
             if !sanitize_json_value(mode, &mut val) {
                 return if response_body.len() <= max_output_bytes {
-                    response_body.to_vec()
+                    Cow::Borrowed(response_body)
                 } else {
                     body_overflow()
                 };
@@ -14442,7 +14530,7 @@ fn sanitize_response_body_for_receipt_with_framing_and_cap(
             if out.len() > max_output_bytes {
                 body_overflow()
             } else {
-                out
+                Cow::Owned(out)
             }
         }
         ResponseBodyFraming::Sse => {
@@ -14452,26 +14540,26 @@ fn sanitize_response_body_for_receipt_with_framing_and_cap(
             };
             sanitize_sse(stream_cow.as_ref())
         }
-        ResponseBodyFraming::JsonSeq => sanitize_json_seq(strict_utf8),
-        ResponseBodyFraming::Ndjson => sanitize_ndjson(strict_utf8),
+        ResponseBodyFraming::JsonSeq => sanitize_json_seq(),
+        ResponseBodyFraming::Ndjson => sanitize_ndjson(),
         ResponseBodyFraming::Auto => {
             // 1. Whole-document JSON or RFC 7464 JsonSeq (strict UTF-8).
             if let Some(strict_text) = strict_utf8 {
                 let trimmed = trim_json_whitespace(strict_text);
                 if trimmed.is_empty() {
                     return if response_body.len() <= max_output_bytes {
-                        response_body.to_vec()
+                        Cow::Borrowed(response_body)
                     } else {
                         body_overflow()
                     };
                 }
-                if let Ok(mut val) = parse_json_value_no_duplicate_keys(trimmed.as_bytes()) {
+                if let Ok(mut val) = parse_json_str_no_duplicate_keys(trimmed) {
                     if mode == ResponseSanitizeMode::OpenAi && is_dropped_openai_event(&val) {
-                        return Vec::new();
+                        return Cow::Borrowed(&[]);
                     }
                     if !sanitize_json_value(mode, &mut val) {
                         return if response_body.len() <= max_output_bytes {
-                            response_body.to_vec()
+                            Cow::Borrowed(response_body)
                         } else {
                             body_overflow()
                         };
@@ -14488,11 +14576,11 @@ fn sanitize_response_body_for_receipt_with_framing_and_cap(
                     return if out.len() > max_output_bytes {
                         body_overflow()
                     } else {
-                        out
+                        Cow::Owned(out)
                     };
                 }
                 if strict_text.starts_with('\x1e') {
-                    return sanitize_json_seq(Some(strict_text));
+                    return sanitize_json_seq();
                 }
             }
 
@@ -14504,7 +14592,7 @@ fn sanitize_response_body_for_receipt_with_framing_and_cap(
             let stream_text = stream_cow.as_ref();
             if trim_json_whitespace(stream_text).is_empty() {
                 return if response_body.len() <= max_output_bytes {
-                    response_body.to_vec()
+                    Cow::Borrowed(response_body)
                 } else {
                     body_overflow()
                 };
@@ -14535,7 +14623,7 @@ fn sanitize_response_body_for_receipt_with_framing_and_cap(
             if is_sse {
                 sanitize_sse(stream_text)
             } else {
-                sanitize_ndjson(strict_utf8)
+                sanitize_ndjson()
             }
         }
     }
@@ -15867,43 +15955,51 @@ impl ClientKeyMaterial {
             }
         }
     }
+
+    /// All chunks in one fast-body batch use the same traffic key.
+    fn encrypt_app_records(&self, seq: &mut u64, body: &[u8]) -> Result<Vec<RawRecord>> {
+        if body.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self {
+            Self::Aes256 { key, iv } => {
+                TlsRecordCipher::aes256(key).encrypt_app_records(iv, seq, body)
+            }
+            Self::Aes128 { key, iv } => {
+                TlsRecordCipher::aes128(key).encrypt_app_records(iv, seq, body)
+            }
+        }
+    }
 }
 
-#[derive(Zeroize, ZeroizeOnDrop)]
+// TlsRecordCipher scrubs its own expanded key on replacement and drop.
+#[derive(ZeroizeOnDrop)]
 enum ServerTrafficState {
     Aes256Sha384 {
         app_secret: [u8; 48],
-        key: [u8; 32],
+        #[zeroize(skip)]
+        cipher: Box<TlsRecordCipher<aes_gcm::Aes256Gcm>>,
         iv: [u8; 12],
         seq: u64,
     },
     Aes128Sha256 {
         app_secret: [u8; 32],
-        key: [u8; 16],
+        #[zeroize(skip)]
+        cipher: Box<TlsRecordCipher<aes_gcm::Aes128Gcm>>,
         iv: [u8; 12],
         seq: u64,
     },
 }
 
 impl ServerTrafficState {
-    fn decrypt_record(&mut self, rec: &RawRecord) -> Result<(u8, Vec<u8>)> {
+    fn decrypt_record(&mut self, rec: Cow<'_, RawRecord>) -> Result<(u8, Vec<u8>)> {
         match self {
-            Self::Aes256Sha384 { key, iv, seq, .. } => {
-                let next_seq = seq
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow!("TLS 1.3 server sequence number overflow (u64::MAX)"))?;
-                let res = decrypt_tls13_record_256(key, iv, *seq, rec)?;
-                *seq = next_seq;
-                Ok(res)
-            }
-            Self::Aes128Sha256 { key, iv, seq, .. } => {
-                let next_seq = seq
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow!("TLS 1.3 server sequence number overflow (u64::MAX)"))?;
-                let res = decrypt_tls13_record(key, iv, *seq, rec)?;
-                *seq = next_seq;
-                Ok(res)
-            }
+            Self::Aes256Sha384 {
+                cipher, iv, seq, ..
+            } => cipher.decrypt_next(iv, seq, rec),
+            Self::Aes128Sha256 {
+                cipher, iv, seq, ..
+            } => cipher.decrypt_next(iv, seq, rec),
         }
     }
 
@@ -15911,25 +16007,27 @@ impl ServerTrafficState {
         match self {
             Self::Aes256Sha384 {
                 app_secret,
-                key,
+                cipher,
                 iv,
                 seq,
             } => {
                 *app_secret = derive_next_app_secret_384(app_secret);
-                let (k, i) = derive_key_iv_256(app_secret);
-                *key = k;
+                let (mut key, i) = derive_key_iv_256(app_secret);
+                **cipher = TlsRecordCipher::aes256(&key);
+                key.zeroize();
                 *iv = i;
                 *seq = 0;
             }
             Self::Aes128Sha256 {
                 app_secret,
-                key,
+                cipher,
                 iv,
                 seq,
             } => {
                 *app_secret = derive_next_app_secret(app_secret);
-                let (k, i) = derive_key_iv(app_secret);
-                *key = k;
+                let (mut key, i) = derive_key_iv(app_secret);
+                **cipher = TlsRecordCipher::aes128(&key);
+                key.zeroize();
                 *iv = i;
                 *seq = 0;
             }
@@ -15974,15 +16072,29 @@ fn zeroize_opt_vec(buf: &mut Option<Vec<u8>>) {
     }
 }
 
+/// Decompressors can grow geometrically. Avoid retaining megabytes of
+/// unused capacity between turns while keeping transient bodies zero-copy.
+/// Use a guarded copy for compaction so the old allocation is wiped.
+fn share_request_body(body: Zeroizing<Vec<u8>>, retain: bool) -> Arc<Zeroizing<Vec<u8>>> {
+    if retain && body.capacity() - body.len() > 64 * 1024 {
+        Arc::new(Zeroizing::new(body.to_vec()))
+    } else {
+        Arc::new(body)
+    }
+}
+
 /// Wrapper around `Cow<'a, [u8]>` that deterministically zeroizes `Cow::Owned` buffers on drop.
 struct ZeroizingCow<'a>(Cow<'a, [u8]>);
 
 impl<'a> ZeroizingCow<'a> {
-    fn into_owned_vec(mut self) -> Vec<u8> {
-        match &mut self.0 {
+    fn into_retained_body(mut self, wire: &Arc<Zeroizing<Vec<u8>>>) -> Arc<Zeroizing<Vec<u8>>> {
+        // Keep charging the full logical size of both retained buffers.
+        let bytes = match &mut self.0 {
+            Cow::Borrowed(s) if std::ptr::eq(*s, wire.as_slice()) => return Arc::clone(wire),
             Cow::Borrowed(s) => s.to_vec(),
             Cow::Owned(v) => std::mem::take(v),
-        }
+        };
+        share_request_body(Zeroizing::new(bytes), true)
     }
 }
 
@@ -16351,6 +16463,35 @@ fn summary_models_agree(request: Option<&str>, response: Option<&str>) -> bool {
             .is_none_or(|model| model.is_empty() || model == actual)
 }
 
+/// One turn only. Bind the projection to the same immutable receipt bytes and
+/// framing. Keep no call arguments or unbounded answer text while observing raw tools.
+struct SummaryProjection<'a> {
+    body: &'a [u8],
+    framing: ResponseBodyFraming,
+    tools: LeafToolCalls,
+    answer_sha384: String,
+    answer: Option<Zeroizing<String>>,
+}
+
+impl<'a> SummaryProjection<'a> {
+    fn new(
+        body: &'a [u8],
+        framing: ResponseBodyFraming,
+        tools: LeafToolCalls,
+        answer: String,
+        redact: bool,
+    ) -> Self {
+        let answer = Zeroizing::new(answer);
+        Self {
+            body,
+            framing,
+            tools,
+            answer_sha384: hex::encode(sha384_bytes(answer.as_bytes())),
+            answer: (!redact && answer.len() <= MAX_SUMMARY_PLAINTEXT_BYTES).then_some(answer),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct SessionSummaryAccumulator {
     host: String,
@@ -16501,12 +16642,57 @@ impl SessionSummaryAccumulator {
         }
     }
 
+    /// Positive evidence is permanent. Further turns still run all policy,
+    /// continuity and receipt checks, but cannot change this aggregate.
+    fn observe_tools(
+        &mut self,
+        request: Option<&Value>,
+        response: &[u8],
+        framing: ResponseBodyFraming,
+        clean: bool,
+    ) {
+        if self.tool_calls_seen != Some(true) {
+            let activity = observed_tool_activity(request, response, framing, clean);
+            self.tool_calls_seen = merge_activity(self.tool_calls_seen, activity);
+            self.any_tools_seen |= activity == Some(true);
+        }
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn record_primary_turn(
         &mut self,
         receipt_payload: &TurnSummaryInput,
         req_val: Option<&Value>,
         receipt_resp_body: &[u8],
+        request_effort: Option<ReasoningEffort>,
+        response_effort: Option<ReasoningEffort>,
+        turn_anti_forcing_ok: bool,
+        turn_chain_ok: bool,
+        resp_has_error_or_incomplete: bool,
+        redact_summary_text: bool,
+    ) -> Result<()> {
+        self.record_primary_turn_with_projection(
+            receipt_payload,
+            req_val,
+            receipt_resp_body,
+            None,
+            request_effort,
+            response_effort,
+            turn_anti_forcing_ok,
+            turn_chain_ok,
+            resp_has_error_or_incomplete,
+            redact_summary_text,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_primary_turn_with_projection<'a>(
+        &mut self,
+        receipt_payload: &TurnSummaryInput,
+        req_val: Option<&Value>,
+        receipt_resp_body: &'a [u8],
+        projection: Option<SummaryProjection<'a>>,
         request_effort: Option<ReasoningEffort>,
         response_effort: Option<ReasoningEffort>,
         turn_anti_forcing_ok: bool,
@@ -16525,7 +16711,27 @@ impl SessionSummaryAccumulator {
             );
         }
         let response_framing = receipt_payload.framing();
-        let leaf = build_turn_leaf_record(
+        // An empty body lets continuity use preview text. Summaries must always use
+        // the exact untrimmed answer from the authenticated receipt framing.
+        let output = projection
+            .filter(|p| {
+                !receipt_resp_body.is_empty()
+                    && std::ptr::eq(p.body, receipt_resp_body)
+                    && p.framing == response_framing
+            })
+            .unwrap_or_else(|| {
+                SummaryProjection::new(
+                    receipt_resp_body,
+                    response_framing,
+                    LeafToolCalls::from_body(receipt_resp_body, response_framing),
+                    extract_assistant_text_from_response_with_framing(
+                        receipt_resp_body,
+                        response_framing,
+                    ),
+                    redact_summary_text,
+                )
+            });
+        let (leaf, resp_tools) = build_turn_leaf_record(
             receipt_payload.turn_index,
             &receipt_payload.request_line,
             &receipt_payload.request_body_sha384,
@@ -16534,8 +16740,7 @@ impl SessionSummaryAccumulator {
             receipt_payload.request_model.as_deref(),
             receipt_payload.request_reasoning_effort.as_deref(),
             receipt_payload.response_reasoning_effort.as_deref(),
-            receipt_resp_body,
-            response_framing,
+            output.tools,
         );
         self.merkle_frontier
             .push(compute_turn_leaf_sha384(&leaf))?;
@@ -16617,9 +16822,6 @@ impl SessionSummaryAccumulator {
         }
 
         let req_tools = req_val.is_some_and(request_has_tools);
-        let resp_tools =
-            !extract_tool_calls_from_response_with_framing(receipt_resp_body, response_framing)
-                .is_empty();
         self.any_tools_seen |= req_tools || resp_tools;
 
         if self.turns_count == 0 || !self.initial_prompt_captured {
@@ -16651,16 +16853,12 @@ impl SessionSummaryAccumulator {
         // [R6-N-M6 / R9-Pr-H2] Hash the exact extracted assistant answer using the authenticated
         // `ResponseBodyFraming`; NEVER replace empty/whitespace extracted output with
         // `response_text_preview` (which can pull Gemini thought parts or truncated text).
-        let mut output_str =
-            extract_assistant_text_from_response_with_framing(receipt_resp_body, response_framing);
-        self.final_output_sha384 = hex::encode(sha384_bytes(output_str.as_bytes()));
+        self.final_output_sha384 = output.answer_sha384;
         if let Some(mut old) = self.final_output_text.take() {
             old.zeroize();
         }
-        if !redact_summary_text && output_str.len() <= MAX_SUMMARY_PLAINTEXT_BYTES {
-            self.final_output_text = Some(output_str);
-        } else {
-            output_str.zeroize();
+        if !redact_summary_text {
+            self.final_output_text = output.answer.map(|mut text| std::mem::take(&mut *text));
         }
 
         self.turns_count += 1;
@@ -17076,23 +17274,23 @@ impl ActiveTlsSession {
         .map_err(|e| format!("{context}post-handshake message error: {e:#}"))
     }
 
-    fn decrypt_ws_idle_record(&mut self, record: &RawRecord) -> Result<(u8, Zeroizing<Vec<u8>>)> {
+    fn decrypt_ws_idle_record(&mut self, record: RawRecord) -> Result<(u8, Zeroizing<Vec<u8>>)> {
         if record.typ == CONTENT_CHANGE_CIPHER_SPEC {
             bail!("unexpected post-handshake ChangeCipherSpec during WS idle");
         }
-        validate_app_record_bounds(record).context("invalid WS idle server TLS record bounds")?;
+        validate_app_record_bounds(&record).context("invalid WS idle server TLS record bounds")?;
         let (typ, bytes) = self
             .server_traffic
             .as_mut()
             .context("server traffic state dropped")?
-            .decrypt_record(record)
+            .decrypt_record(Cow::Owned(record))
             .context("WS idle server record decrypt failed")?;
         Ok((typ, Zeroizing::new(bytes)))
     }
 
     /// The turn has already consumed admission and committed its request sequence numbers.
     /// Never carry an unfinished handshake or frame across the request boundary.
-    fn classify_ws_pre_send(&mut self, record: &RawRecord) -> Result<ServerMsg> {
+    fn classify_ws_pre_send(&mut self, record: RawRecord) -> Result<ServerMsg> {
         let (typ, mut pt) = self.decrypt_ws_idle_record(record)?;
         let (plaintext, needs_pong) = match typ {
             CONTENT_HANDSHAKE => {
@@ -17834,54 +18032,42 @@ async fn run_verifier_connection_with_timeouts(
 
     struct TurnCompletion<'a> {
         facts: &'a TurnSummaryInput,
-        kind: TurnKind,
-        request: &'a [u8],
-        response: &'a [u8],
-        body_commit_sha384: [u8; 48],
-        keep_alive_ok: bool,
+        evidence: ServerMsg,
         buffered_plaintext: Zeroizing<Vec<u8>>,
         upstream_closed: bool,
         prev_z_forbidden: bool,
     }
 
-    // Sign and size-check terminal evidence before releasing CBD bytes. Keep Z
+    // The response owns the only retained wire buffer during the send. Scrub it
+    // even when a timeout or cancellation drops the future before it returns.
+    struct BufferedResponse(ServerMsg);
+
+    impl Drop for BufferedResponse {
+        fn drop(&mut self) {
+            if let ServerMsg::ResponseChunk { plaintext, .. } = &mut self.0 {
+                plaintext.zeroize();
+            }
+        }
+    }
+
+    // Size-check the prepared evidence before releasing CBD bytes. Keep Z
     // forbidden until the entire response chunk has been sent successfully.
-    #[allow(clippy::too_many_arguments)]
     async fn finish_turn(
         ctrl: &mut VerifierCtrl,
         session: &mut ActiveTlsSession,
         anchors: &mut LinkAnchorCache,
         turns_signed: &mut u64,
-        keypair: &Arc<PqDualKeypair>,
         config: &VerifierConfig,
-        policy: ReleasePolicy,
         turn: TurnCompletion<'_>,
     ) -> Result<()> {
         let TurnCompletion {
             facts,
-            kind,
-            request,
-            response,
-            body_commit_sha384,
-            keep_alive_ok,
+            evidence: mut turn_complete_msg,
             mut buffered_plaintext,
             upstream_closed,
             prev_z_forbidden,
         } = turn;
         let (conn_id, turn_id) = (facts.conn_id, facts.turn_index);
-        let mut turn_complete_msg = release_turn(
-            policy,
-            facts,
-            kind,
-            &session.summary,
-            request,
-            response,
-            body_commit_sha384,
-            keep_alive_ok,
-            keypair,
-            config,
-        )
-        .await?;
         *turns_signed += u64::from(matches!(turn_complete_msg, ServerMsg::TurnComplete { .. }));
         if bincode::serialized_size(&turn_complete_msg)? > MAX_CTRL_MSG_BYTES as u64 {
             if let ServerMsg::TurnComplete {
@@ -17910,7 +18096,7 @@ async fn run_verifier_connection_with_timeouts(
                 .credited
                 .checked_add(1)
                 .context("ordinal overflow")?;
-            let mut chunk_msg = ServerMsg::ResponseChunk {
+            let chunk = BufferedResponse(ServerMsg::ResponseChunk {
                 first_ordinal,
                 consumed_through: session.record_ordinal,
                 conn_id,
@@ -17918,16 +18104,8 @@ async fn run_verifier_connection_with_timeouts(
                 plaintext: std::mem::take(&mut *buffered_plaintext),
                 is_complete: true,
                 upstream_closed,
-            };
-            let send_chunk_res = send_ctrl(ctrl, &chunk_msg).await;
-            if config.zero_retention
-                && let ServerMsg::ResponseChunk {
-                    ref mut plaintext, ..
-                } = chunk_msg
-            {
-                plaintext.zeroize();
-            }
-            send_chunk_res?;
+            });
+            send_ctrl(ctrl, &chunk.0).await?;
             session.z_disclosure_forbidden = prev_z_forbidden;
         }
 
@@ -17969,7 +18147,7 @@ async fn run_verifier_connection_with_timeouts(
     }
     sock.set_nodelay(true)?;
     let counter = WireCounter::new();
-    let counting = CountingStream::new(sock, counter.clone());
+    let counting = buffered_link(sock, counter.clone());
 
     // Compute deterministic policy hash + TEE key binding digest and obtain optional hardware
     // TEE attestation bundle (NoopTeeAttester returns Ok(None) with zero wire changes).
@@ -18714,7 +18892,7 @@ async fn run_verifier_connection_with_timeouts(
                         };
                         let srv = ServerTrafficState::Aes256Sha384 {
                             app_secret: native.server_app_0,
-                            key: native.server_key_0,
+                            cipher: Box::new(TlsRecordCipher::aes256(&native.server_key_0)),
                             iv: native.server_iv_0,
                             seq: 0,
                         };
@@ -18768,7 +18946,7 @@ async fn run_verifier_connection_with_timeouts(
                         };
                         let srv = ServerTrafficState::Aes128Sha256 {
                             app_secret: native.server_app_0,
-                            key: native.server_key_0,
+                            cipher: Box::new(TlsRecordCipher::aes128(&native.server_key_0)),
                             iv: native.server_iv_0,
                             seq: 0,
                         };
@@ -19107,8 +19285,11 @@ async fn run_verifier_connection_with_timeouts(
                     bail!("DualFerretServer poisoned before StartTurn; terminating link");
                 }
 
-                let body = Zeroizing::new(
-                    match decode_body_delta(session.last_request_body.as_ref().map(|body| body.as_slice()), &body_delta) {
+                let body = share_request_body(
+                    match decode_body_delta_owned(
+                        session.last_request_body.as_ref().map(|body| body.as_slice()),
+                        body_delta,
+                    ) {
                         Ok(b) => b,
                         Err(e) => {
                             consecutive_noop_msgs += 1;
@@ -19127,6 +19308,7 @@ async fn run_verifier_connection_with_timeouts(
                             continue;
                         }
                     },
+                    !config.zero_retention,
                 );
 
                 let validated =
@@ -19609,12 +19791,14 @@ async fn run_verifier_connection_with_timeouts(
                         }
                     }
                 } else {
-                    extract_request_model_and_effort_for_endpoint(
-                        Some(&session.host),
-                        Some(&validated.target),
-                        &decoded_req_body,
-                    )
-                    .ok()
+                    parsed_req_val.as_ref().ok().and_then(|val| {
+                        extract_request_model_and_effort_from_value(
+                            Some(&session.host),
+                            Some(&validated.target),
+                            val,
+                        )
+                        .ok()
+                    })
                 };
 
                 // Track anti-forcing compliance honestly even when `model_policy` is `None` or
@@ -20259,7 +20443,7 @@ async fn run_verifier_connection_with_timeouts(
                         session.last_primary_request_body = None;
                         zeroize_opt_vec(&mut session.last_primary_response_body);
                     }
-                    session.last_request_body = Some(Arc::new(Zeroizing::new(body.to_vec())));
+                    session.last_request_body = Some(Arc::clone(&body));
                 }
                 if is_primary || task_id.is_some() {
                     session.bound_task_id.get_or_insert_with(|| task_id.clone());
@@ -20395,6 +20579,8 @@ async fn run_verifier_connection_with_timeouts(
                 }
 
                 // 2. Body Records (Records 1..K)
+                // The HTTP receipt and the body commitment cover the same wire bytes.
+                let request_body_sha384 = sha384_bytes(&body);
                 let body_commit_sha384: [u8; 48];
                 let mut body_proof_duration = None;
                 if strict_body_zk {
@@ -20469,19 +20655,12 @@ async fn run_verifier_connection_with_timeouts(
                         );
                     }
                     body_commit_sha384 =
-                        compute_body_commit_sha384(conn_id, turn_id, &body, &body_records);
+                        body_commit_from_digest(conn_id, turn_id, &request_body_sha384, &body_records);
                 } else {
                     let first_body_seq = session.client_seq;
-                    let mut body_records = Vec::with_capacity(body_record_count);
-                    for chunk in body.chunks(MAX_TLS_PLAINTEXT) {
-                        let seq = session.client_seq;
-                        session.client_seq = session
-                            .client_seq
-                            .checked_add(1)
-                            .ok_or_else(|| anyhow!("TLS client sequence number overflow"))?;
-                        let rec = session.client_key_mat.encrypt_app_record(seq, chunk)?;
-                        body_records.push(rec);
-                    }
+                    let body_records = session
+                        .client_key_mat
+                        .encrypt_app_records(&mut session.client_seq, &body)?;
                     if !body_records.is_empty() {
                         session.any_fast_body_record_sent = true;
                         session.fast_body_turns_sent =
@@ -20491,7 +20670,7 @@ async fn run_verifier_connection_with_timeouts(
                             .saturating_add(body_records.len() as u32);
                     }
                     body_commit_sha384 =
-                        compute_body_commit_sha384(conn_id, turn_id, &body, &body_records);
+                        body_commit_from_digest(conn_id, turn_id, &request_body_sha384, &body_records);
                     let commit_msg = fast_body_commit_signing_msg(
                         conn_id,
                         turn_id,
@@ -20521,7 +20700,6 @@ async fn run_verifier_connection_with_timeouts(
 
                 // 3. Live streaming (or commit_before_decrypt buffered) response decryption loop
                 let mut tracker = HttpResponseStreamTracker::for_method(&validated.method);
-                let mut buffered_plaintext = Zeroizing::new(Vec::<u8>::new());
                 // [R6-Pr-H4 / R6-N-M4 / R7-Pr-H3 / R7-N-M2] In non-CBD mode, buffer fragmented
                 // HTTP response header records while a post-auth reconnect-account, bound-account,
                 // or mandatory identity / nullifier check is pending; release them as ONE accounted
@@ -20633,7 +20811,7 @@ async fn run_verifier_connection_with_timeouts(
                                 .server_traffic
                                 .as_mut()
                                 .ok_or_else(|| anyhow!("server traffic state dropped"))
-                                .and_then(|st| st.decrypt_record(&record))
+                                .and_then(|st| st.decrypt_record(Cow::Owned(record)))
                             {
                                 Ok(v) => v,
                                 Err(e) => {
@@ -20701,7 +20879,7 @@ async fn run_verifier_connection_with_timeouts(
                                 .server_traffic
                                 .as_mut()
                                 .ok_or_else(|| anyhow!("server traffic state dropped"))
-                                .and_then(|st| st.decrypt_record(&record))
+                                .and_then(|st| st.decrypt_record(Cow::Owned(record)))
                             {
                                 Ok(v) => v,
                                 Err(e) => {
@@ -20780,7 +20958,7 @@ async fn run_verifier_connection_with_timeouts(
 
                                     // [C-5 CRITICAL / Audit1 HIGH-3 / A2-M8 / A3-M4]
                                     // At upstream HTTP 2xx response headers (BEFORE releasing ANY
-                                    // `ResponseChunk` or `buffered_plaintext`!):
+                                    // `ResponseChunk` or buffered response bytes!):
                                     // 1. If a reconnect anchor is reserved (`reserved_reconnect_pending`),
                                     //    verify account match first! On cross-account mismatch, unreserve
                                     //    WITHOUT sealing `source_conn_id`; on match, consume & schedule
@@ -20993,16 +21171,14 @@ async fn run_verifier_connection_with_timeouts(
 
                                     let is_complete = tracker.is_complete();
                                     if commit_before_decrypt {
-                                        if buffered_plaintext.len().saturating_add(pt.len())
-                                            > MAX_COMMIT_BEFORE_DECRYPT_BYTES
-                                        {
+                                        // The tracker already holds every application byte, including this record.
+                                        if tracker.total_wire_bytes() > MAX_COMMIT_BEFORE_DECRYPT_BYTES {
                                             session.close_for_turns();
                                             turn_error = Some(format!(
                                                 "commit_before_decrypt response exceeded buffer limit ({MAX_COMMIT_BEFORE_DECRYPT_BYTES} B)"
                                             ));
                                             break;
                                         }
-                                        buffered_plaintext.extend_from_slice(&pt);
                                         if is_complete {
                                             break;
                                         }
@@ -21202,7 +21378,7 @@ async fn run_verifier_connection_with_timeouts(
 
                 // 4. Parse response, compute Anti-Sybil nullifier & enforce NullifierStore
                 //    BEFORE releasing buffered plaintext (in commit_before_decrypt mode) or signing!
-                let mut parsed_resp = match tracker.parsed_summary() {
+                let (parsed_resp, parsed_resp_body) = match tracker.into_summary_and_body(commit_before_decrypt) {
                     Ok(p) => p,
                     Err(e) => {
                         session.close_for_error_and_evict(&mut link_last_primary_anchor);
@@ -21217,7 +21393,6 @@ async fn run_verifier_connection_with_timeouts(
                         continue;
                     }
                 };
-                let parsed_resp_body = Zeroizing::new(std::mem::take(&mut parsed_resp.body));
                 let resp_is_2xx = (200..300).contains(&parsed_resp.status_code);
 
                 // Capture Google Cloud Code `cloudaicompanionProject` from `:loadCodeAssist` response.
@@ -21460,8 +21635,6 @@ async fn run_verifier_connection_with_timeouts(
                 // extraction, propagate model conflicts, and clear `response_model = None` on conflict.
                 let http_resp_framing = ResponseBodyFraming::from_headers(&parsed_resp.headers);
                 let req_metadata_failed = is_eligible_generation && req_policy_info.is_none();
-                let req_expected_choice_count =
-                    req_policy_info.as_ref().and_then(|i| i.expected_choice_count);
                 let req_expected_family = req_policy_info
                     .as_ref()
                     .and_then(|i| i.expected_response_family)
@@ -21472,24 +21645,14 @@ async fn run_verifier_connection_with_timeouts(
                             parsed_req_val.as_ref().ok(),
                         )
                     });
-                let req_allow_cloudcode_numeric_thinking = req_policy_info
-                    .as_ref()
-                    .is_some_and(|i| i.allow_cloudcode_numeric_thinking_level);
-                let resp_policy_info =
-                    extract_response_model_and_effort_for_request_with_family_and_cloudcode_numeric(
-                        &parsed_resp_body,
-                        http_resp_framing,
-                        req_expected_choice_count,
-                        false,
-                        req_expected_family,
-                        req_allow_cloudcode_numeric_thinking,
-                    );
+                let mut inspection = crate::policy::LiveResponseInspection::new(
+                    req_policy_info.as_ref(),
+                    &parsed_resp_body,
+                    http_resp_framing,
+                    false,
+                );
                 let has_model_conflict = parsed_resp.response_model_conflict
-                    || resp_policy_info.model_conflict.is_some();
-                let resp_has_error_or_incomplete = resp_policy_info.has_error_or_incomplete
-                    || has_model_conflict
-                    || req_metadata_failed;
-                let raw_response_valid = !resp_has_error_or_incomplete;
+                    || inspection.has_model_conflict();
                 if is_primary
                     && let Some(ref mp) = config.model_policy
                     && mp.is_active()
@@ -21507,37 +21670,38 @@ async fn run_verifier_connection_with_timeouts(
                         .await?;
                         continue;
                     }
-                    let req_info_ref = req_policy_info
-                        .as_ref()
-                        .expect("req_policy_info validated before send");
-                    if let Err(e) = mp.validate_response_with_status_and_framing(
-                        req_info_ref,
-                        Some(&parsed_resp.status_line),
-                        &parsed_resp_body,
+                    inspection = match inspection.validate(
+                        mp,
+                        &parsed_resp.status_line,
                         parsed_resp.response_model.as_deref(),
-                        http_resp_framing,
-                        false,
                     ) {
-                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
-                        send_ctrl(
-                            &mut ctrl,
-                            &ServerMsg::Error {
-                                conn_id: Some(conn_id),
-                                message: response_policy_error(commit_before_decrypt, || ensure_policy_rejected_prefix(e)),
-                            },
-                        )
-                        .await?;
-                        continue;
-                    }
+                        Ok(validated) => validated,
+                        Err(e) => {
+                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                            send_ctrl(
+                                &mut ctrl,
+                                &ServerMsg::Error {
+                                    conn_id: Some(conn_id),
+                                    message: response_policy_error(commit_before_decrypt, || ensure_policy_rejected_prefix(e)),
+                                },
+                            )
+                            .await?;
+                            continue;
+                        }
+                    };
                 }
+                let resp_policy_info = inspection.into_info(req_expected_family);
+                let resp_has_error_or_incomplete = resp_policy_info.has_error_or_incomplete
+                    || has_model_conflict
+                    || req_metadata_failed;
+                let raw_response_valid = !resp_has_error_or_incomplete;
 
-                let receipt_resp_body = Zeroizing::new(
-                    sanitize_response_body_for_receipt_with_framing(
-                        &session.host,
-                        &parsed_resp_body,
-                        http_resp_framing,
-                    ),
-                );
+                let receipt_resp_body = ZeroizingCow(sanitized_receipt_body(
+                    &session.host,
+                    &parsed_resp_body,
+                    http_resp_framing,
+                    MAX_BODY_BYTES,
+                ));
 
                 // [Audit3 CRITICAL-1 / A2-H2 / A2-H4 / R6-Pr-H7] Defense-in-depth: never overwrite
                 // continuity baseline if a registered task session somehow saw task_id == None, and
@@ -21550,6 +21714,7 @@ async fn run_verifier_connection_with_timeouts(
                     || consumed_reconnect_entry
                         .as_ref()
                         .is_some_and(|e| e.anchor.is_delta_anchor);
+                let mut summary_projection = None;
                 let new_primary_anchor: Option<TurnContinuityAnchor> =
                     if is_eligible_generation
                         && !(session.registered_task_nullifier.is_some() && task_id.is_none())
@@ -21598,7 +21763,7 @@ async fn run_verifier_connection_with_timeouts(
                                 } else {
                                     &[]
                                 };
-                                let anchor = TurnContinuityAnchor::from_turn_with_opts(
+                                let (anchor, answer, calls) = TurnContinuityAnchor::from_turn_with_output(
                                     checked_request.unwrap_or_else(|| val.into()),
                                     Some(&session.host),
                                     Some(&validated.target),
@@ -21611,7 +21776,17 @@ async fn run_verifier_connection_with_timeouts(
                                     inherited,
                                     inherited_file_paths,
                                 )?;
-                                if parsed_resp_body.as_slice() != receipt_resp_body.as_slice() {
+                                let output = SummaryProjection::new(
+                                    &receipt_resp_body,
+                                    http_resp_framing,
+                                    LeafToolCalls::new(&calls),
+                                    answer,
+                                    config.redact_summary_text,
+                                );
+                                drop(calls);
+                                if !std::ptr::eq(&*parsed_resp_body, &*receipt_resp_body)
+                                    && *parsed_resp_body != *receipt_resp_body
+                                {
                                     if anthropic_message_transcript(
                                         val,
                                         Some(&session.host),
@@ -21639,6 +21814,7 @@ async fn run_verifier_connection_with_timeouts(
                                         return None;
                                     }
                                 }
+                                summary_projection = Some(output);
                                 Some(anchor)
                             })
                         } else {
@@ -21671,7 +21847,7 @@ async fn run_verifier_connection_with_timeouts(
                                 .saturating_add(receipt_resp_body.len());
                             if projected_total <= MAX_LINK_RETAINED_BODY_BYTES {
                                 session.last_primary_request_body =
-                                    Some(Arc::new(Zeroizing::new(decoded_req_body.into_owned_vec())));
+                                    Some(decoded_req_body.into_retained_body(&body));
                                 session.last_primary_response_body =
                                     Some(receipt_resp_body.to_vec());
                                 session.last_primary_response_preview =
@@ -21701,9 +21877,10 @@ async fn run_verifier_connection_with_timeouts(
                 let reused_tls_connection = session.turns_completed > 0;
                 session.turns_completed += 1;
 
-                let (parsed_req_model, req_prompt_preview) = parse_request_model_and_summary(
+                let (parsed_req_model, req_prompt_preview) = http_request_summary(
                     &body,
                     validated.content_encoding.as_deref(),
+                    parsed_req_val.as_ref().ok(),
                 );
                 let req_model = parsed_req_model.or_else(|| {
                     req_policy_info
@@ -21741,7 +21918,7 @@ async fn run_verifier_connection_with_timeouts(
                         &layout.masked_inner_plaintext,
                     )),
                     secret_header_names: validated.secret_header_names,
-                    request_body_sha384: hex::encode(sha384_bytes(&body)),
+                    request_body_sha384: hex::encode(request_body_sha384),
                     request_body_bytes: body.len(),
                     request_model: req_model,
                     request_prompt_preview: req_prompt_preview,
@@ -21791,13 +21968,17 @@ async fn run_verifier_connection_with_timeouts(
                         session.summary.tool_calls_seen = merge_activity(session.summary.tool_calls_seen,entry.tool_calls_seen);
                         session.summary.any_tools_seen |= entry.tool_calls_seen == Some(true);
                     }
-                    let activity = observed_tool_activity(parsed_req_val.as_ref().ok(), &parsed_resp_body, http_resp_framing, resp_is_2xx && raw_response_valid);
-                    session.summary.tool_calls_seen = merge_activity(session.summary.tool_calls_seen, activity);
-                    session.summary.any_tools_seen |= activity == Some(true);
-                    if let Err(e) = session.summary.record_primary_turn(
+                    session.summary.observe_tools(
+                        parsed_req_val.as_ref().ok(),
+                        &parsed_resp_body,
+                        http_resp_framing,
+                        resp_is_2xx && raw_response_valid,
+                    );
+                    if let Err(e) = session.summary.record_primary_turn_with_projection(
                         &facts,
                         parsed_req_val.as_ref().ok(),
                         &receipt_resp_body,
+                        summary_projection,
                         req_effort_opt,
                         resp_effort_opt,
                         turn_anti_forcing_ok,
@@ -21857,16 +22038,32 @@ async fn run_verifier_connection_with_timeouts(
                 // ModelPolicy check, Dual-PQ receipt signature, AND TurnComplete wire-size check
                 // have ALL succeeded! Restore `z_disclosure_forbidden` ONLY AFTER sending ResponseChunk!
                 let kind = if is_eligible_generation { TurnKind::Primary } else { TurnKind::Auxiliary };
+                let evidence = release_turn(
+                    negotiated.release_policy,
+                    &facts,
+                    kind,
+                    &session.summary,
+                    &body,
+                    &receipt_resp_body,
+                    body_commit_sha384,
+                    keep_alive_ok,
+                    &keypair,
+                    &config,
+                )
+                .await?;
+                drop(receipt_resp_body);
+                let buffered_plaintext = if commit_before_decrypt {
+                    parsed_resp_body.into_wire()
+                } else {
+                    drop(parsed_resp_body);
+                    Zeroizing::default()
+                };
                 finish_turn(
                     &mut ctrl, session, &mut link_last_primary_anchor, &mut turns_signed,
-                    &keypair, &config, negotiated.release_policy,
+                    &config,
                     TurnCompletion {
                         facts: &facts,
-                        kind,
-                        request: &body,
-                        response: &receipt_resp_body,
-                        body_commit_sha384,
-                        keep_alive_ok,
+                        evidence,
                         buffered_plaintext,
                         upstream_closed,
                         prev_z_forbidden,
@@ -22427,7 +22624,7 @@ async fn run_verifier_connection_with_timeouts(
                                 .server_traffic
                                 .as_mut()
                                 .ok_or_else(|| anyhow!("server traffic state dropped"))
-                                .and_then(|st| st.decrypt_record(&record))
+                                .and_then(|st| st.decrypt_record(Cow::Owned(record)))
                             {
                                 Ok(v) => v,
                                 Err(e) => {
@@ -22979,8 +23176,11 @@ async fn run_verifier_connection_with_timeouts(
                     continue;
                 }
 
-                let body = Zeroizing::new(
-                    match decode_body_delta(session.last_request_body.as_ref().map(|body| body.as_slice()), &body_delta) {
+                let body = share_request_body(
+                    match decode_body_delta_owned(
+                        session.last_request_body.as_ref().map(|body| body.as_slice()),
+                        body_delta,
+                    ) {
                         Ok(b) => b,
                         Err(e) => {
                             consecutive_noop_msgs += 1;
@@ -22999,6 +23199,7 @@ async fn run_verifier_connection_with_timeouts(
                             continue;
                         }
                     },
+                    !config.zero_retention,
                 );
 
                 // [Audit3 HIGH-3] Bound WS client turn payload BEFORE UTF-8 / JSON parsing!
@@ -23093,7 +23294,7 @@ async fn run_verifier_connection_with_timeouts(
                         continue;
                     }
                 };
-                if !is_codex_ws_turn_request(body_str) {
+                let Some(ref ws_request) = parse_codex_ws_turn_request(body_str) else {
                     consecutive_noop_msgs += 1;
                     session.mark_error(&mut link_last_primary_anchor);
                     send_ctrl(
@@ -23108,10 +23309,9 @@ async fn run_verifier_connection_with_timeouts(
                         break;
                     }
                     continue;
-                }
+                };
 
                 // Live endpoint-aware ModelPolicy request check BEFORE WsTurnReady / WsClientRecords!
-                let parsed_ws_req_val = parse_json_value_no_duplicate_keys(&body);
                 let ws_target = session
                     .ws_state
                     .as_ref()
@@ -23153,9 +23353,7 @@ async fn run_verifier_connection_with_timeouts(
                     session.ws_state.as_ref().unwrap().warmup_response_id.clone();
                 let is_ws_warmup = session.summary.turns_count == 0
                     && !ws_warmup_completed
-                    && parsed_ws_req_val
-                        .as_ref()
-                        .is_ok_and(is_codex_ws_warmup_request);
+                    && is_codex_ws_warmup_request(ws_request);
                 // [R8-NS-M10] Enforce `MAX_SUMMARY_TURNS` BEFORE admitting WS turn
                 // `MAX_SUMMARY_TURNS + 1` on a summary-eligible connection (without tainting
                 // already-completed turns) so Verifier never signs an unverifiable summary.
@@ -23179,16 +23377,15 @@ async fn run_verifier_connection_with_timeouts(
                     }
                     continue;
                 }
-                let req_prev_resp_id = parsed_ws_req_val.as_ref().ok().and_then(|v| {
-                    if v.pointer("/request/previous_response_id")
-                        .is_some_and(|p| !p.is_null())
-                    {
-                        return None;
-                    }
-                    v.get("previous_response_id")
+                let req_prev_resp_id = if ws_request.pointer("/request/previous_response_id")
+                    .is_some_and(|p| !p.is_null())
+                {
+                    None
+                } else {
+                    ws_request.get("previous_response_id")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
-                });
+                };
                 let allow_same_conn_warmup_prev_id = session.summary.turns_count == 0
                     && !is_ws_warmup
                     && ws_warmup_response_id
@@ -23216,7 +23413,7 @@ async fn run_verifier_connection_with_timeouts(
                 };
                 let check_anchor = |anchor: &TurnContinuityAnchor, allow_id| {
                     anchor.check_continuation_with_prefix(
-                        parsed_ws_req_val.as_ref().ok()?, Some(&session.host), Some(&ws_target), allow_id,
+                        ws_request, Some(&session.host), Some(&ws_target), allow_id,
                     ).ok()
                 };
                 let (matched_ws_reconnect_entry, checked_reconnect) = matched_ws_reconnect_key.as_ref()
@@ -23263,10 +23460,10 @@ async fn run_verifier_connection_with_timeouts(
                     config.model_policy
                     && mp.is_active()
                 {
-                    match mp.validate_request_for_endpoint_with_turn_opts(
+                    match mp.validate_request_json_with_options(
                         Some(&session.host),
                         Some(&ws_target),
-                        &body,
+                        ws_request,
                         is_first_ws_turn,
                         is_ws_warmup,
                         allow_attested_warmup_prev_id,
@@ -23297,25 +23494,23 @@ async fn run_verifier_connection_with_timeouts(
                         }
                     }
                 } else {
-                    extract_request_model_and_effort_for_endpoint(
+                    extract_request_model_and_effort_from_value(
                         Some(&session.host),
                         Some(&ws_target),
-                        &body,
+                        ws_request,
                     )
                     .ok()
                 };
 
-                let turn_anti_forcing_ok = parsed_ws_req_val.as_ref().is_ok_and(|val| {
-                    validate_request_anti_forcing_with_options(
-                        &session.host,
-                        &ws_target,
-                        val,
-                        is_first_ws_turn,
-                        is_ws_warmup,
-                        allow_attested_warmup_prev_id,
-                    )
-                    .is_ok()
-                });
+                let turn_anti_forcing_ok = validate_request_anti_forcing_with_options(
+                    &session.host,
+                    &ws_target,
+                    ws_request,
+                    is_first_ws_turn,
+                    is_ws_warmup,
+                    allow_attested_warmup_prev_id,
+                )
+                .is_ok();
 
                 // [Audit2 HIGH-2 / C-4] Reject opaque server-side state references (`previous_response_id`
                 // unless attested warmup on this exact WS connection, `response.append`, `conversation`,
@@ -23328,69 +23523,46 @@ async fn run_verifier_connection_with_timeouts(
                         || config.enforce_unique_task_nullifier
                         || config.model_policy.as_ref().is_some_and(|m| m.is_active()))
                 {
-                    match &parsed_ws_req_val {
-                        Ok(val) => {
-                            if let Some(field) =
-                                request_has_first_turn_opaque_server_state_for_endpoint(
-                                    val,
-                                    Some(&session.host),
-                                    Some(&ws_target),
-                                    allow_attested_warmup_prev_id,
-                                )
-                            {
-                                consecutive_noop_msgs += 1;
-                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
-                                send_ctrl(
-                                    &mut ctrl,
-                                    &ServerMsg::Error {
-                                        conn_id: Some(conn_id),
-                                        message: format!(
-                                            "POLICY_REJECTED: Turn 1 WebSocket turn must not reference opaque server-side state ({field})"
-                                        ),
-                                    },
-                                )
-                                .await?;
-                                if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
-                                    break;
-                                }
-                                continue;
-                            }
-                            if after_ws_warmup && checked_request.is_none()
-                            {
-                                consecutive_noop_msgs += 1;
-                                session.close_for_error_and_evict(&mut link_last_primary_anchor);
-                                send_ctrl(
-                                    &mut ctrl,
-                                    &ServerMsg::Error {
-                                        conn_id: Some(conn_id),
-                                        message: "POLICY_REJECTED: WebSocket turn after warm-up must continue attested warm-up continuity anchor".to_string(),
-                                    },
-                                )
-                                .await?;
-                                if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
-                                    break;
-                                }
-                                continue;
-                            }
+                    if let Some(field) =
+                        request_has_first_turn_opaque_server_state_for_endpoint(
+                            ws_request,
+                            Some(&session.host),
+                            Some(&ws_target),
+                            allow_attested_warmup_prev_id,
+                        )
+                    {
+                        consecutive_noop_msgs += 1;
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                        send_ctrl(
+                            &mut ctrl,
+                            &ServerMsg::Error {
+                                conn_id: Some(conn_id),
+                                message: format!(
+                                    "POLICY_REJECTED: Turn 1 WebSocket turn must not reference opaque server-side state ({field})"
+                                ),
+                            },
+                        )
+                        .await?;
+                        if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                            break;
                         }
-                        Err(e) => {
-                            consecutive_noop_msgs += 1;
-                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
-                            send_ctrl(
-                                &mut ctrl,
-                                &ServerMsg::Error {
-                                    conn_id: Some(conn_id),
-                                    message: format!(
-                                        "POLICY_REJECTED: invalid or duplicate-key JSON in WS turn payload: {e:#}"
-                                    ),
-                                },
-                            )
-                            .await?;
-                            if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
-                                break;
-                            }
-                            continue;
+                        continue;
+                    }
+                    if after_ws_warmup && checked_request.is_none() {
+                        consecutive_noop_msgs += 1;
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                        send_ctrl(
+                            &mut ctrl,
+                            &ServerMsg::Error {
+                                conn_id: Some(conn_id),
+                                message: "POLICY_REJECTED: WebSocket turn after warm-up must continue attested warm-up continuity anchor".to_string(),
+                            },
+                        )
+                        .await?;
+                        if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS {
+                            break;
                         }
+                        continue;
                     }
                 }
 
@@ -23438,28 +23610,22 @@ async fn run_verifier_connection_with_timeouts(
                 let turn_chain_ok = if is_reconnect_continuation {
                     true
                 } else if after_ws_warmup {
-                    parsed_ws_req_val.as_ref().is_ok_and(|val| {
-                        val.is_object()
-                            && request_has_first_turn_opaque_server_state_for_endpoint(
-                                val,
-                                Some(&session.host),
-                                Some(&ws_target),
-                                allow_attested_warmup_prev_id,
-                            )
-                            .is_none()
-                            && checked_request.is_some()
-                    })
+                    request_has_first_turn_opaque_server_state_for_endpoint(
+                        ws_request,
+                        Some(&session.host),
+                        Some(&ws_target),
+                        allow_attested_warmup_prev_id,
+                    )
+                    .is_none()
+                        && checked_request.is_some()
                 } else if is_first_ws_turn {
-                    parsed_ws_req_val.as_ref().is_ok_and(|val| {
-                        val.is_object()
-                            && request_has_first_turn_opaque_server_state_for_endpoint(
-                                val,
-                                Some(&session.host),
-                                Some(&ws_target),
-                                false,
-                            )
-                            .is_none()
-                    })
+                    request_has_first_turn_opaque_server_state_for_endpoint(
+                        ws_request,
+                        Some(&session.host),
+                        Some(&ws_target),
+                        false,
+                    )
+                    .is_none()
                 } else if session.continuity_anchor_unavailable {
                     // [R6-Pr-H7] Fail closed when a prior WS turn could not build a usable anchor.
                     false
@@ -23483,9 +23649,7 @@ async fn run_verifier_connection_with_timeouts(
                         true
                     } else {
                         (|| -> bool {
-                            let Ok(curr_val) = &parsed_ws_req_val else {
-                                return false;
-                            };
+                            let curr_val = ws_request;
                             if curr_val
                                 .pointer("/request/previous_response_id")
                                 .is_some_and(|v| !v.is_null())
@@ -23566,7 +23730,10 @@ async fn run_verifier_connection_with_timeouts(
                         })()
                     };
                     if !continuity_ok {
-                        let message = rejection_message("SYBIL_DUPLICATE", parsed_ws_req_val.as_ref().ok().and_then(|v| session.continuity_anchor.as_ref()?.check_continuation(v, Some(&session.host), Some(&ws_target), true).err()).unwrap_or("assistant_turn_mismatch"));
+                        let cause = session.continuity_anchor.as_ref().and_then(|anchor| {
+                            anchor.check_continuation(ws_request, Some(&session.host), Some(&ws_target), true).err()
+                        });
+                        let message = rejection_message("SYBIL_DUPLICATE", cause.unwrap_or("assistant_turn_mismatch"));
                         consecutive_noop_msgs += 1;
                         session.close_for_error_and_evict(&mut link_last_primary_anchor);
                         send_ctrl(
@@ -23586,7 +23753,7 @@ async fn run_verifier_connection_with_timeouts(
 
                 let ws_mask_key = sample_ws_mask_key()?;
                 let ws_frame_bytes = Zeroizing::new(
-                    match encode_ws_message_with_mask(&WsMessage::Text(body_str.to_string()), ws_mask_key) {
+                    match encode_ws_frame(WsOpcode::Text, body_str.as_bytes(), Some(ws_mask_key)) {
                         Ok(f) => f,
                         Err(e) => {
                             consecutive_noop_msgs += 1;
@@ -23869,7 +24036,7 @@ async fn run_verifier_connection_with_timeouts(
                     if let Some(ref mut ws) = session.ws_state {
                         zeroize_opt_vec(&mut ws.last_response_body);
                     }
-                    session.last_request_body = Some(Arc::new(Zeroizing::new(body.to_vec())));
+                    session.last_request_body = Some(Arc::clone(&body));
                 }
 
                 // [Audit1 CRITICAL-3 / Audit2 #2] Forbid Z disclosure BEFORE handing out any
@@ -23982,16 +24149,9 @@ async fn run_verifier_connection_with_timeouts(
                     body_commit_sha384 =
                         compute_body_commit_sha384(conn_id, turn_id, &ws_frame_bytes, &records);
                 } else {
-                    let mut records = Vec::with_capacity(record_count);
-                    for chunk in ws_frame_bytes.chunks(MAX_TLS_PLAINTEXT) {
-                        let seq = session.client_seq;
-                        session.client_seq = session
-                            .client_seq
-                            .checked_add(1)
-                            .ok_or_else(|| anyhow!("TLS client sequence number overflow"))?;
-                        let rec = session.client_key_mat.encrypt_app_record(seq, chunk)?;
-                        records.push(rec);
-                    }
+                    let records = session
+                        .client_key_mat
+                        .encrypt_app_records(&mut session.client_seq, &ws_frame_bytes)?;
                     if !records.is_empty() {
                         session.any_fast_body_record_sent = true;
                         session.fast_body_turns_sent =
@@ -24034,6 +24194,9 @@ async fn run_verifier_connection_with_timeouts(
                     };
                     send_ctrl(&mut ctrl, &records_msg).await?;
                 }
+
+                // The masked request can be large. Release it before waiting for upstream.
+                drop(ws_frame_bytes);
 
                 // Streaming server WS record decryption & CodexWsTurnTracker loop
                 let mut tracker = CodexWsTurnTracker::new_with_warmup(is_ws_warmup);
@@ -24101,7 +24264,7 @@ async fn run_verifier_connection_with_timeouts(
                                 window.observe(ordinal, &record)?;
                                 window.acknowledge();
                                 session.record_ordinal = ordinal;
-                                session.classify_ws_pre_send(&record)
+                                session.classify_ws_pre_send(record)
                             };
                             match result {
                                 Ok(mut chunk) => {
@@ -24178,7 +24341,7 @@ async fn run_verifier_connection_with_timeouts(
                                 .server_traffic
                                 .as_mut()
                                 .ok_or_else(|| anyhow!("server traffic state dropped"))
-                                .and_then(|st| st.decrypt_record(&record))
+                                .and_then(|st| st.decrypt_record(Cow::Owned(record)))
                             {
                                 Ok(v) => v,
                                 Err(e) => {
@@ -24616,8 +24779,6 @@ async fn run_verifier_connection_with_timeouts(
                 let resp_body = tracker.canonical_response_bytes_ref();
                 let resp_preview = tracker.response_text_preview();
                 let req_metadata_failed = is_eligible_ws_generation && req_policy_info.is_none();
-                let req_expected_choice_count =
-                    req_policy_info.as_ref().and_then(|i| i.expected_choice_count);
                 let req_expected_family = req_policy_info
                     .as_ref()
                     .and_then(|i| i.expected_response_family)
@@ -24625,27 +24786,17 @@ async fn run_verifier_connection_with_timeouts(
                         resolve_expected_response_family_for_endpoint(
                             Some(&session.host),
                             Some(&ws_target),
-                            parsed_ws_req_val.as_ref().ok(),
+                            Some(ws_request),
                         )
                     });
-                let req_allow_cloudcode_numeric_thinking = req_policy_info
-                    .as_ref()
-                    .is_some_and(|i| i.allow_cloudcode_numeric_thinking_level);
-                let resp_policy_info =
-                    extract_response_model_and_effort_for_request_with_family_and_cloudcode_numeric(
-                        resp_body,
-                        ResponseBodyFraming::Auto,
-                        req_expected_choice_count,
-                        is_ws_warmup,
-                        req_expected_family,
-                        req_allow_cloudcode_numeric_thinking,
-                    );
+                let mut inspection = crate::policy::LiveResponseInspection::new(
+                    req_policy_info.as_ref(),
+                    resp_body,
+                    ResponseBodyFraming::Auto,
+                    is_ws_warmup,
+                );
                 let has_model_conflict = tracker.model_conflict().is_some()
-                    || resp_policy_info.model_conflict.is_some();
-                let resp_has_error_or_incomplete = resp_policy_info.has_error_or_incomplete
-                    || has_model_conflict
-                    || req_metadata_failed;
-                let raw_response_valid = !resp_has_error_or_incomplete;
+                    || inspection.has_model_conflict();
                 let terminal = tracker.terminal_event_type().unwrap_or("unknown");
                 let ws_status_line = format!("WS 101 Switching Protocols ({terminal})");
 
@@ -24655,7 +24806,7 @@ async fn run_verifier_connection_with_timeouts(
                 if let Some(message) = ws_response_model_error(
                     tracker.model_conflict(),
                     tracker.response_model(),
-                    resp_policy_info.raw_model.as_deref(),
+                    inspection.raw_model(),
                     commit_before_decrypt,
                 ) {
                     session.close_for_error_and_evict(&mut link_last_primary_anchor);
@@ -24668,37 +24819,35 @@ async fn run_verifier_connection_with_timeouts(
                 if let Some(ref mp) = config.model_policy
                     && mp.is_active()
                 {
-                    let req_info_ref = req_policy_info
-                        .as_ref()
-                        .expect("req_policy_info validated before send");
-                    if let Err(e) = mp.validate_response_with_status_and_framing(
-                        req_info_ref,
-                        Some(&ws_status_line),
-                        resp_body,
-                        resp_policy_info.raw_model.as_deref(),
-                        ResponseBodyFraming::Auto,
-                        is_ws_warmup,
-                    ) {
-                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
-                        send_ctrl(
-                            &mut ctrl,
-                            &ServerMsg::Error {
-                                conn_id: Some(conn_id),
-                                message: response_policy_error(commit_before_decrypt, || ensure_policy_rejected_prefix(e)),
-                            },
-                        )
-                        .await?;
-                        continue;
-                    }
+                    let model_hint = inspection.raw_model().map(str::to_owned);
+                    inspection = match inspection.validate(mp, &ws_status_line, model_hint.as_deref()) {
+                        Ok(validated) => validated,
+                        Err(e) => {
+                            session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                            send_ctrl(
+                                &mut ctrl,
+                                &ServerMsg::Error {
+                                    conn_id: Some(conn_id),
+                                    message: response_policy_error(commit_before_decrypt, || ensure_policy_rejected_prefix(e)),
+                                },
+                            )
+                            .await?;
+                            continue;
+                        }
+                    };
                 }
+                let resp_policy_info = inspection.into_info(req_expected_family);
+                let resp_has_error_or_incomplete = resp_policy_info.has_error_or_incomplete
+                    || has_model_conflict
+                    || req_metadata_failed;
+                let raw_response_valid = !resp_has_error_or_incomplete;
 
-                let receipt_resp_body = Zeroizing::new(
-                    sanitize_response_body_for_receipt_with_framing(
-                        &session.host,
-                        resp_body,
-                        ResponseBodyFraming::Auto,
-                    ),
-                );
+                let receipt_resp_body = ZeroizingCow(sanitized_receipt_body(
+                    &session.host,
+                    resp_body,
+                    ResponseBodyFraming::Auto,
+                    MAX_BODY_BYTES,
+                ));
 
                 // [R6-H-H1 / R6-Pr-H7] Use authoritative tracker response_id (NEVER scrape the
                 // receipt body when `tracker.response_id_invalidated()` is true or absent!) and
@@ -24734,33 +24883,42 @@ async fn run_verifier_connection_with_timeouts(
                     &receipt_resp_body,
                 );
                 let ws_anchor_eligible = raw_response_valid && ws_status_ok;
+                let mut summary_projection = None;
                 let new_primary_anchor = if ws_anchor_eligible {
-                    parsed_ws_req_val.as_ref().ok().and_then(|val| {
-                        TurnContinuityAnchor::from_turn_with_opts(
-                            checked_request.unwrap_or_else(|| val.into()),
-                            Some(&session.host),
-                            Some(&ws_target),
-                            &receipt_resp_body,
-                            &resp_preview,
-                            ResponseBodyFraming::Auto,
-                            ResponseIdSource::Authoritative(ws_response_id.clone()),
-                            prev_was_delta,
-                            prev_was_empty_warmup,
-                            &[],
-                            &[],
-                        )
+                    TurnContinuityAnchor::from_turn_with_output(
+                        checked_request.unwrap_or_else(|| ws_request.into()),
+                        Some(&session.host),
+                        Some(&ws_target),
+                        &receipt_resp_body,
+                        &resp_preview,
+                        ResponseBodyFraming::Auto,
+                        ResponseIdSource::Authoritative(ws_response_id.clone()),
+                        prev_was_delta,
+                        prev_was_empty_warmup,
+                        &[],
+                        &[],
+                    )
+                    .map(|(anchor, answer, calls)| {
+                        if is_eligible_ws_generation && !is_ws_warmup {
+                            summary_projection = Some(SummaryProjection::new(
+                                &receipt_resp_body,
+                                ResponseBodyFraming::Auto,
+                                LeafToolCalls::new(&calls),
+                                answer,
+                                config.redact_summary_text,
+                            ));
+                        }
+                        anchor
                     })
                 } else {
                     None
                 };
-                let req_entered_delta = parsed_ws_req_val.as_ref().is_ok_and(|val| {
-                    request_is_response_append(val).is_some()
-                        || (!prev_was_empty_warmup
-                            && (val.get("previous_response_id").is_some_and(|v| !v.is_null())
-                                || val
-                                    .pointer("/request/previous_response_id")
-                                    .is_some_and(|v| !v.is_null())))
-                });
+                let req_entered_delta = request_is_response_append(ws_request).is_some()
+                    || (!prev_was_empty_warmup
+                        && (ws_request.get("previous_response_id").is_some_and(|v| !v.is_null())
+                            || ws_request
+                                .pointer("/request/previous_response_id")
+                                .is_some_and(|v| !v.is_null())));
                 session.sticky_delta_mode = prev_was_delta
                     || req_entered_delta
                     || new_primary_anchor.as_ref().is_some_and(|a| a.is_delta_anchor);
@@ -24812,7 +24970,7 @@ async fn run_verifier_connection_with_timeouts(
                 session.turns_completed += 1;
 
                 let (parsed_req_model, req_prompt_preview) =
-                    parse_request_model_and_summary(&body, None);
+                    request_model_and_summary_from_value(ws_request);
                 let req_model = parsed_req_model.or_else(|| {
                     req_policy_info
                         .as_ref()
@@ -24900,14 +25058,18 @@ async fn run_verifier_connection_with_timeouts(
                 // warm-up anchor so disconnecting before Turn 1 can resume cleanly under
                 // `--enforce-unique-task-nullifier`!
                 if is_eligible_ws_generation {
-                    let activity = observed_tool_activity(parsed_ws_req_val.as_ref().ok(), resp_body, ResponseBodyFraming::Auto, (200..300).contains(&facts.response_status_code) && raw_response_valid);
-                    session.summary.tool_calls_seen = merge_activity(session.summary.tool_calls_seen, activity);
-                    session.summary.any_tools_seen |= activity == Some(true);
+                    session.summary.observe_tools(
+                        Some(ws_request),
+                        resp_body,
+                        ResponseBodyFraming::Auto,
+                        (200..300).contains(&facts.response_status_code) && raw_response_valid,
+                    );
                     if !is_ws_warmup {
-                        if let Err(e) = session.summary.record_primary_turn(
+                        if let Err(e) = session.summary.record_primary_turn_with_projection(
                             &facts,
-                            parsed_ws_req_val.as_ref().ok(),
+                            Some(ws_request),
                             &receipt_resp_body,
+                            summary_projection,
                             req_effort_opt,
                             resp_effort_opt,
                             turn_anti_forcing_ok,
@@ -24963,7 +25125,7 @@ async fn run_verifier_connection_with_timeouts(
                         session.completed_ws_warmup = true;
                         session.summary.record_ws_warmup(
                             &facts,
-                            parsed_ws_req_val.as_ref().ok(),
+                            Some(ws_request),
                             &receipt_resp_body,
                             turn_anti_forcing_ok,
                             turn_chain_ok,
@@ -25011,16 +25173,27 @@ async fn run_verifier_connection_with_timeouts(
                 }
 
                 let kind = if !is_eligible_ws_generation { TurnKind::Auxiliary } else if is_ws_warmup { TurnKind::WsWarmup } else { TurnKind::Primary };
+                let evidence = release_turn(
+                    negotiated.release_policy,
+                    &facts,
+                    kind,
+                    &session.summary,
+                    &body,
+                    &receipt_resp_body,
+                    body_commit_sha384,
+                    keep_alive_ok,
+                    &keypair,
+                    &config,
+                )
+                .await?;
+                drop(receipt_resp_body);
+                drop(tracker);
                 finish_turn(
                     &mut ctrl, session, &mut link_last_primary_anchor, &mut turns_signed,
-                    &keypair, &config, negotiated.release_policy,
+                    &config,
                     TurnCompletion {
                         facts: &facts,
-                        kind,
-                        request: &body,
-                        response: &receipt_resp_body,
-                        body_commit_sha384,
-                        keep_alive_ok,
+                        evidence,
                         buffered_plaintext,
                         upstream_closed,
                         prev_z_forbidden,
@@ -25231,16 +25404,9 @@ async fn run_verifier_connection_with_timeouts(
                         session.close_for_turns();
                     }
                 } else {
-                    let mut records = Vec::with_capacity(record_count);
-                    for chunk in ws_frame_bytes.chunks(MAX_TLS_PLAINTEXT) {
-                        let seq = session.client_seq;
-                        session.client_seq = session
-                            .client_seq
-                            .checked_add(1)
-                            .ok_or_else(|| anyhow!("TLS client sequence number overflow"))?;
-                        let rec = session.client_key_mat.encrypt_app_record(seq, chunk)?;
-                        records.push(rec);
-                    }
+                    let records = session
+                        .client_key_mat
+                        .encrypt_app_records(&mut session.client_seq, &ws_frame_bytes)?;
                     if !records.is_empty() {
                         session.any_fast_body_record_sent = true;
                         session.fast_body_turns_sent =
@@ -25327,7 +25493,7 @@ async fn run_verifier_connection_with_timeouts(
                 }
                 consecutive_noop_msgs = 0;
                 session.record_ordinal = session.record_ordinal.checked_add(1).context("ordinal overflow")?;
-                let (inner_type, mut pt) = match session.decrypt_ws_idle_record(&record) {
+                let (inner_type, mut pt) = match session.decrypt_ws_idle_record(record) {
                     Ok(v) => v,
                     Err(e) => {
                         session.close_for_error_and_evict(&mut link_last_primary_anchor);
@@ -27136,7 +27302,7 @@ async fn establish_daemon_link(
     sock.set_nodelay(true)?;
 
     let hs_before = wire_counter.snapshot();
-    let counting = CountingStream::new(sock, wire_counter.clone());
+    let counting = buffered_link(sock, wire_counter.clone());
 
     let pq_stream = timeout(
         PQ_HANDSHAKE_TIMEOUT,
@@ -28444,10 +28610,11 @@ impl RelayDaemonInner {
             framing,
             (200..300).contains(&p.response_status_code) && p.raw_response_valid != Some(false),
         );
-        let turn_has_tools = request.is_some_and(request_has_tools)
-            || !extract_tool_calls_from_response_with_framing(response, framing).is_empty()
-            || turn_activity == Some(true);
+        let turn_has_tools = request.is_some_and(request_has_tools) || turn_activity == Some(true);
         if kind == TurnKind::WsWarmup {
+            // Warmups have no leaf, so inspect their response here.
+            let turn_has_tools = turn_has_tools
+                || !extract_tool_calls_from_response_with_framing(response, framing).is_empty();
             let status_ok =
                 ws_receipt_status_is_ok(&p.response_status, p.response_status_code, response);
             let warmup_2xx_ok = status_ok && model_ok && !resp_has_error_or_incomplete;
@@ -28546,7 +28713,7 @@ impl RelayDaemonInner {
             pins.output = hex::encode(sha384_bytes(
                 extract_assistant_text_from_response_with_framing(response, framing).as_bytes(),
             ));
-            let leaf = build_turn_leaf_record(
+            let (leaf, resp_tools) = build_turn_leaf_record(
                 p.turn_index,
                 &p.request_line,
                 &p.request_body_sha384,
@@ -28555,8 +28722,7 @@ impl RelayDaemonInner {
                 p.request_model.as_deref(),
                 p.request_reasoning_effort.as_deref(),
                 p.response_reasoning_effort.as_deref(),
-                response,
-                framing,
+                LeafToolCalls::from_body(response, framing),
             );
             // [R14-Pr-H4] Mirror `SessionSummaryAccumulator::record_primary_turn` EXACTLY for both
             // first-seen `models_used` order AND `min_reasoning_effort` (including unspecified).
@@ -28586,7 +28752,7 @@ impl RelayDaemonInner {
                 && !resp_has_error_or_incomplete
                 && p.raw_response_valid != Some(false);
             pins.tool_calls_seen = merge_activity(pins.tool_calls_seen, turn_activity);
-            pins.tools_seen |= turn_has_tools;
+            pins.tools_seen |= turn_has_tools || resp_tools;
             pins.frontier.push(compute_turn_leaf_sha384(&leaf))?;
             pins.frontier.last_leaf()
         } else {
@@ -34544,7 +34710,7 @@ impl RelayDaemonInner {
                     },
                     ServerTrafficState::Aes256Sha384 {
                         app_secret: native.server_app_0,
-                        key: native.server_key_0,
+                        cipher: Box::new(TlsRecordCipher::aes256(&native.server_key_0)),
                         iv: native.server_iv_0,
                         seq: 0,
                     },
@@ -34574,7 +34740,7 @@ impl RelayDaemonInner {
                     },
                     ServerTrafficState::Aes128Sha256 {
                         app_secret: native.server_app_0,
-                        key: native.server_key_0,
+                        cipher: Box::new(TlsRecordCipher::aes128(&native.server_key_0)),
                         iv: native.server_iv_0,
                         seq: 0,
                     },
@@ -34670,7 +34836,7 @@ impl RelayDaemonInner {
                         records_audited,
                     ));
                 }
-                let (inner_type, pt_raw) = match server_traffic.decrypt_record(rec) {
+                let (inner_type, pt_raw) = match server_traffic.decrypt_record(Cow::Borrowed(rec)) {
                     Ok(v) => v,
                     Err(e) => {
                         return Ok(make_fail(
@@ -36279,6 +36445,7 @@ pub async fn read_local_http_request<R: AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::decode_body_delta;
     use crate::policy::{
         extract_response_model_and_effort,
         extract_response_model_and_effort_for_request_with_family,
@@ -36293,6 +36460,273 @@ mod tests {
                 .expect("test leaf count within StreamingMerkleFrontier capacity");
         }
         frontier
+    }
+
+    #[test]
+    fn traffic_keys_reuse_buffers_and_rotate_only_on_update() -> Result<()> {
+        let secret256 = [0x3d; 48];
+        let secret128 = [0x7a; 32];
+        let (key256, iv256) = derive_key_iv_256(&secret256);
+        let (key128, iv128) = derive_key_iv(&secret128);
+        let cases = [
+            (
+                ClientKeyMaterial::Aes256 {
+                    key: key256,
+                    iv: iv256,
+                },
+                ServerTrafficState::Aes256Sha384 {
+                    app_secret: secret256,
+                    cipher: Box::new(TlsRecordCipher::aes256(&key256)),
+                    iv: iv256,
+                    seq: 0,
+                },
+            ),
+            (
+                ClientKeyMaterial::Aes128 {
+                    key: key128,
+                    iv: iv128,
+                },
+                ServerTrafficState::Aes128Sha256 {
+                    app_secret: secret128,
+                    cipher: Box::new(TlsRecordCipher::aes128(&key128)),
+                    iv: iv128,
+                    seq: 0,
+                },
+            ),
+        ];
+        let body = vec![0x92; MAX_TLS_PLAINTEXT * 2 + 17];
+        for (key, mut state) in cases {
+            let mut seq = 0;
+            assert!(key.encrypt_app_records(&mut seq, &[])?.is_empty());
+            let records = key.encrypt_app_records(&mut seq, &body)?;
+            assert_eq!(seq, 3);
+            assert_eq!(records.len(), 3);
+            for (i, record) in records.into_iter().enumerate() {
+                let chunk = body.chunks(MAX_TLS_PLAINTEXT).nth(i).unwrap();
+                assert_eq!(
+                    record.to_wire(),
+                    key.encrypt_app_record(i as u64, chunk)?.to_wire()
+                );
+                let mut damaged = record.clone();
+                damaged.payload[0] ^= 1;
+                assert!(state.decrypt_record(Cow::Owned(damaged)).is_err());
+                let ptr = record.payload.as_ptr();
+                let (kind, plaintext) = state.decrypt_record(Cow::Owned(record))?;
+                assert_eq!(kind, CONTENT_APPLICATION_DATA);
+                assert_eq!(ptr, plaintext.as_ptr());
+                assert_eq!(plaintext, chunk);
+            }
+
+            state.apply_key_update();
+            let stale = key.encrypt_app_record(0, b"stale")?;
+            assert!(state.decrypt_record(Cow::Borrowed(&stale)).is_err());
+            let next = match &key {
+                ClientKeyMaterial::Aes256 { .. } => {
+                    let (key, iv) = derive_key_iv_256(&derive_next_app_secret_384(&secret256));
+                    ClientKeyMaterial::Aes256 { key, iv }
+                }
+                ClientKeyMaterial::Aes128 { .. } => {
+                    let (key, iv) = derive_key_iv(&derive_next_app_secret(&secret128));
+                    ClientKeyMaterial::Aes128 { key, iv }
+                }
+            };
+            let fresh = next.encrypt_app_record(0, b"fresh")?;
+            let ciphertext = fresh.to_wire();
+            let (_, plaintext) = state.decrypt_record(Cow::Borrowed(&fresh))?;
+            assert_eq!(plaintext, b"fresh");
+            assert_eq!(fresh.to_wire(), ciphertext);
+            assert!(state.decrypt_record(Cow::Owned(fresh)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_receipt_borrows_exact_framed_bytes() {
+        let cases: &[(ResponseBodyFraming, &[u8])] = &[
+            (
+                ResponseBodyFraming::Json,
+                b"\xef\xbb\xbf { \"count\": 7 }\r\n",
+            ),
+            (ResponseBodyFraming::JsonSeq, b"\x1e{\"count\":7}\n"),
+            (ResponseBodyFraming::Ndjson, b"{}\r\n{\"count\":7}\n"),
+            (ResponseBodyFraming::Sse, b"data: {\"count\":7}\n\n"),
+            (ResponseBodyFraming::Auto, b"{}\n{}\n"),
+        ];
+        for &(framing, input) in cases {
+            let output = sanitized_receipt_body("api.openai.com", input, framing, input.len());
+            assert!(matches!(output, Cow::Borrowed(bytes) if std::ptr::eq(input, bytes)));
+            let capped = sanitized_receipt_body("api.openai.com", input, framing, input.len() - 1);
+            assert_ne!(&*capped, input);
+        }
+        let dirty = b"data: {\"type\":\"codex.rate_limits\"}\n\ndata: {}\n\n";
+        let clean = sanitized_receipt_body("api.openai.com", dirty, ResponseBodyFraming::Sse, 128);
+        assert_eq!(&*clean, b"data: {}\n\n");
+    }
+
+    #[test]
+    fn receipt_records_copy_validated_prefix_only_after_an_edit() {
+        for framing in [ResponseBodyFraming::JsonSeq, ResponseBodyFraming::Ndjson] {
+            let seq = framing == ResponseBodyFraming::JsonSeq;
+            let rs = if seq { "\x1e" } else { "" };
+            let first = format!("{rs} {{ \"n\" : 5 }}\r\n");
+            let dropped = format!("{rs}{{\"type\":\"codex.rate_limits\"}}\n");
+            let changed = format!("{rs}{{\"user\":42,\"n\":6}}\r\n");
+            let last = format!("{rs}[]\n");
+            let input = format!("\u{feff}{first}{dropped}{changed}{last}");
+            let ending = if seq { "\n" } else { "\r\n" };
+            let expected = format!("{first}{rs}{{\"n\":6}}{ending}{last}");
+            let sanitize =
+                |cap| sanitized_receipt_body("api.openai.com", input.as_bytes(), framing, cap);
+            assert_eq!(&*sanitize(expected.len()), expected.as_bytes());
+            let marker = if seq {
+                format!("\x1e{REDACTED_UNPARSEABLE_RECORD_MARKER}\n")
+            } else {
+                REDACTED_UNPARSEABLE_RECORD_MARKER.to_owned()
+            };
+            assert_eq!(&*sanitize(expected.len() - 1), marker.as_bytes());
+            let invalid = format!("{first}{rs}{{\"n\":4,\"n\":9}}\n");
+            let expected = format!("{first}{rs}{REDACTED_UNPARSEABLE_RECORD_MARKER}\n");
+            let result = sanitized_receipt_body("api.openai.com", invalid.as_bytes(), framing, 512);
+            assert_eq!(&*result, expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn streamed_body_commit_matches_length_prefixed_records() {
+        let body = b"synthetic payload";
+        let records = [0, 17, 16384].map(|size| RawRecord {
+            typ: CONTENT_APPLICATION_DATA,
+            version: [3, 3],
+            payload: vec![0xab; size],
+        });
+        let mut wire = (records.len() as u64).to_be_bytes().to_vec();
+        for record in &records {
+            let bytes = record.to_wire();
+            wire.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+            wire.extend_from_slice(&bytes);
+        }
+        let digest = sha384_bytes(body);
+        let expected = sha384_bytes(
+            &[
+                b"noldor/body-commit/v1".as_slice(),
+                &17u64.to_be_bytes(),
+                &3u64.to_be_bytes(),
+                &digest,
+                &sha384_bytes(&wire),
+            ]
+            .concat(),
+        );
+        assert_eq!(body_commit_from_digest(17, 3, &digest, &records), expected);
+        assert_eq!(compute_body_commit_sha384(17, 3, body, &records), expected);
+    }
+
+    #[test]
+    fn compact_only_oversized_retained_request_allocations() {
+        for retain in [true, false] {
+            let mut bytes = Zeroizing::new(Vec::with_capacity(256 * 1024));
+            bytes.resize(16 * 1024, 0x53);
+            let ptr = bytes.as_ptr();
+            let body = share_request_body(bytes, retain);
+            assert_eq!(body.len(), 16 * 1024);
+            assert!(body.iter().all(|&b| b == 0x53));
+            if retain {
+                assert_eq!(body.capacity(), body.len());
+            } else {
+                assert_eq!(body.as_ptr(), ptr);
+            }
+        }
+    }
+
+    #[test]
+    fn retained_request_shares_only_the_exact_wire_body() -> Result<()> {
+        let wire = Arc::new(Zeroizing::new(vec![0x42; 2048]));
+        let decoded = decode_request_body_for_json(&wire, " IDENTITY, ,\tIdentity")?;
+        let retained = ZeroizingCow(decoded).into_retained_body(&wire);
+        assert!(Arc::ptr_eq(&wire, &retained));
+
+        let prefix = ZeroizingCow(Cow::Borrowed(&wire[..1024])).into_retained_body(&wire);
+        assert!(!Arc::ptr_eq(&wire, &prefix));
+        assert_eq!(prefix.as_slice(), &wire[..1024]);
+
+        let compressed = Arc::new(Zeroizing::new(zstd::encode_all(wire.as_slice(), 1)?));
+        let decoded = decode_request_body_for_json(&compressed, "zstd, identity")?;
+        let ptr = decoded.as_ptr();
+        let retained = ZeroizingCow(decoded).into_retained_body(&compressed);
+        assert_eq!(retained.as_slice(), wire.as_slice());
+        assert_eq!(ptr, retained.as_ptr());
+        assert!(decode_request_body_for_json(&compressed, "br, zstd").is_err());
+        assert!(decode_request_body_for_json(&[], "zstd, gzip, gzip, gzip, zstd").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verifier_http_summary_reuse_preserves_decoding() -> Result<()> {
+        let plain = br#"{"model":"example-model","input":"Sort these tiles."}"#;
+        let compressed = zstd::encode_all(plain.as_slice(), 3)?;
+        let stacked = zstd::encode_all(compressed.as_slice(), 3)?;
+        let with_bom = [b"\xef\xbb\xbf".as_slice(), plain.as_slice()].concat();
+        for (body, encoding) in [
+            (plain.as_slice(), None),
+            (plain.as_slice(), Some("identity")),
+            (compressed.as_slice(), None),
+            (compressed.as_slice(), Some("zstd")),
+            (compressed.as_slice(), Some("identity")),
+            (stacked.as_slice(), Some("zstd, identity, ZSTD")),
+            (with_bom.as_slice(), None),
+            (br#"{"model":"a","model":"b"}"#.as_slice(), None),
+        ] {
+            let decoded = decode_request_body_for_json(body, encoding.unwrap_or("identity"))?;
+            let parsed = parse_json_value_no_duplicate_keys(&decoded).ok();
+            assert_eq!(
+                http_request_summary(body, encoding, parsed.as_ref()),
+                parse_request_model_and_summary(body, encoding)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verifier_ws_request_reuses_strict_json() -> Result<()> {
+        for invalid in [
+            r#"{"type":"response.create","input":{"x":1,"x":2}}"#,
+            r#"{"type":"response.create","type":"response.append"}"#,
+            r#"{"type":"response.append"} []"#,
+            r#"{"type":"response.completed"}"#,
+        ] {
+            assert!(parse_codex_ws_turn_request(invalid).is_none());
+        }
+
+        let raw = r#"{"type":"response.create","model":"gpt-4.1","input":"Count the triangles."}"#;
+        let request = parse_codex_ws_turn_request(raw).expect("valid WS request");
+        let host = Some("api.openai.com");
+        let target = Some("/v1/responses");
+        let policy = ModelPolicy {
+            allowed_models: vec!["gpt-4.1".into()],
+            allow_output_forcing: true,
+            ..Default::default()
+        };
+        let expected = policy.validate_request_for_endpoint_with_turn_opts(
+            host,
+            target,
+            raw.as_bytes(),
+            true,
+            false,
+            false,
+        )?;
+        assert_eq!(
+            policy
+                .validate_request_json_with_options(host, target, &request, true, false, false)?,
+            expected
+        );
+        assert_eq!(
+            extract_effective_canonical_model_from_value(host, target, &request),
+            expected.canonical_model
+        );
+        assert_eq!(
+            request_model_and_summary_from_value(&request),
+            parse_request_model_and_summary(raw.as_bytes(), None)
+        );
+        Ok(())
     }
 
     #[test]
@@ -42723,7 +43157,7 @@ data: {}
         // 3. `drain_post_handshake_messages` rejects unknown post-handshake handshake types!
         let mut st = ServerTrafficState::Aes256Sha384 {
             app_secret: [0u8; 48],
-            key: [0u8; 32],
+            cipher: Box::new(TlsRecordCipher::aes256(&[0u8; 32])),
             iv: [0u8; 12],
             seq: 0,
         };
@@ -42780,7 +43214,7 @@ data: {}
             client_seq: 1,
             server_traffic: Some(ServerTrafficState::Aes256Sha384 {
                 app_secret: [0; 48],
-                key: [0; 32],
+                cipher: Box::new(TlsRecordCipher::aes256(&[0; 32])),
                 iv: [0; 12],
                 seq: 0,
             }),
@@ -42874,7 +43308,7 @@ data: {}
                 partial_frame_pending: false,
                 needs_pong,
                 ..
-            } = session.classify_ws_pre_send(&rec)?
+            } = session.classify_ws_pre_send(rec)?
             else {
                 bail!("expected complete pre-send control chunk");
             };
@@ -42907,7 +43341,7 @@ data: {}
             vec![0xc9, 0],
         ] {
             let rec = encrypt(0, CONTENT_APPLICATION_DATA, &bytes)?;
-            assert!(test_active_ws_session().classify_ws_pre_send(&rec).is_err());
+            assert!(test_active_ws_session().classify_ws_pre_send(rec).is_err());
         }
         let mut tampered = encrypt(0, CONTENT_APPLICATION_DATA, &[0x89, 0])?;
         tampered.payload[0] ^= 1;
@@ -42924,7 +43358,7 @@ data: {}
                 payload: vec![1],
             },
         ] {
-            assert!(test_active_ws_session().classify_ws_pre_send(&rec).is_err());
+            assert!(test_active_ws_session().classify_ws_pre_send(rec).is_err());
         }
         Ok(())
     }
@@ -44947,6 +45381,33 @@ data: {}
         assert!(verify_receipt_policy_with_turn(&prefill, &prefill_ver, &policy, true).is_err());
         verify_receipt_policy_with_turn(&prefill, &prefill_ver, &policy, false)?;
         Ok(())
+    }
+
+    #[test]
+    fn leaf_tool_presence_tracks_only_dispatched_calls() {
+        let event = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_u9","name":"convert_units","input":{}}}"#;
+        for (body, expected) in [
+            (format!("data: {event}\n\n"), true),
+            (format!("data: {event}\n"), false),
+            (format!("{event}\n\n"), false),
+        ] {
+            let (leaf, has_tools) = build_turn_leaf_record(
+                1,
+                "POST /v1/messages HTTP/1.1",
+                "aa",
+                "bb",
+                None,
+                None,
+                None,
+                None,
+                LeafToolCalls::from_body(body.as_bytes(), ResponseBodyFraming::Sse),
+            );
+            assert_eq!(has_tools, expected);
+            assert_eq!(
+                leaf.tool_calls_digest_sha384 != compute_tool_calls_digest_sha384(&[]),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -50066,6 +50527,8 @@ data: {}
         )
         .unwrap();
         let full = TurnContinuityAnchor::from_turn(&next, b"", "", None, true).unwrap();
+        assert_eq!(checked.context_digest_sha384, full.context_digest_sha384);
+        assert_eq!(folded.context_digest_sha384, full.context_digest_sha384);
         assert_eq!(folded.prefix_hash_sha384, full.prefix_hash_sha384);
         assert_eq!(folded.item_count, 3);
         next["messages"][0]["content"] = Value::from("weather vane");
@@ -50073,6 +50536,154 @@ data: {}
             prior.check_continuation(&next, None, None, false),
             Err("prefix_hash_mismatch")
         );
+    }
+
+    #[test]
+    fn continuity_delta_reuses_verified_context_without_a_prefix() {
+        let first = serde_json::json!({"input":"circle","instructions":"list shapes"});
+        let prior =
+            TurnContinuityAnchor::from_turn(&first, b"", "", Some("shape-1".into()), true).unwrap();
+        let mut delta = serde_json::json!({
+            "input":"ellipse","instructions":"list shapes","previous_response_id":"shape-1",
+        });
+        let checked = prior
+            .check_continuation_with_prefix(&delta, None, None, true)
+            .unwrap();
+        assert!(checked.prefix.is_none());
+        assert_eq!(checked.context_digest_sha384, prior.context_digest_sha384);
+        let advanced = TurnContinuityAnchor::from_turn_with_opts(
+            checked,
+            None,
+            None,
+            b"",
+            "",
+            ResponseBodyFraming::Auto,
+            ResponseIdSource::ExtractFromBody,
+            false,
+            false,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(advanced.is_delta_anchor);
+        assert_eq!(
+            advanced.context_digest_sha384,
+            compute_request_context_digest_sha384(&delta)
+        );
+        delta["instructions"] = Value::from("list colors");
+        assert_eq!(
+            prior.check_continuation(&delta, None, None, true),
+            Err("context_digest_mismatch")
+        );
+    }
+
+    #[test]
+    fn continuity_summary_projection_matches_receipt_leaf_and_answer() -> Result<()> {
+        let request = serde_json::json!({"messages":[{"role":"user","content":"weigh pebbles"}]});
+        let mut payload = make_synthetic_signed_receipt(
+            &PqDualKeypair::generate()?,
+            2,
+            1,
+            "2027-05-08T09:15:00Z",
+            &request,
+            "preview only",
+        )?
+        .payload;
+        let json = br#"{"type":"message","role":"assistant","content":[{"type":"text","text":"  slate  "},{"type":"tool_use","name":"weigh","id":"stone","input":{"grams":7}}],"stop_reason":"tool_use"}"#;
+        let event = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\" granite \"}\n\n";
+        let delta = br#"{"type":"response.output_text.delta","delta":" basalt "}"#;
+        for (body, media, framing, has_calls) in [
+            (
+                json.as_slice(),
+                "application/json",
+                ResponseBodyFraming::Json,
+                true,
+            ),
+            (
+                event.as_slice(),
+                "text/event-stream",
+                ResponseBodyFraming::Sse,
+                false,
+            ),
+            (delta.as_slice(), "", ResponseBodyFraming::Auto, false),
+            (
+                event.as_slice(),
+                "application/json",
+                ResponseBodyFraming::Sse,
+                false,
+            ),
+            (
+                b"".as_slice(),
+                "application/json",
+                ResponseBodyFraming::Json,
+                false,
+            ),
+        ] {
+            payload.response_headers_redacted = vec![("content-type".into(), media.into())];
+            payload.response_body_sha384 = hex::encode(sha384_bytes(body));
+            payload.response_body_bytes = body.len();
+            let facts = TurnSummaryInput::from(&payload);
+            let leaf = compute_turn_leaf_from_payload(&payload, body);
+            let expected = extract_assistant_text_from_response_with_framing(body, facts.framing());
+            for redact in [true, false] {
+                let (_, answer, calls) = TurnContinuityAnchor::from_turn_with_output(
+                    &request,
+                    None,
+                    None,
+                    body,
+                    &facts.response_text_preview,
+                    framing,
+                    ResponseIdSource::ExtractFromBody,
+                    false,
+                    false,
+                    &[],
+                    &[],
+                )
+                .expect("usable anchor");
+                let output = SummaryProjection::new(
+                    body,
+                    framing,
+                    LeafToolCalls::new(&calls),
+                    answer,
+                    redact,
+                );
+                assert_eq!(output.answer.is_none(), redact);
+                let mut summary = SessionSummaryAccumulator::new(
+                    "unit.invalid",
+                    2,
+                    CIPHER_TLS_AES_128_GCM_SHA256,
+                    GROUP_X25519,
+                    [4; 48],
+                    false,
+                );
+                summary.record_primary_turn_with_projection(
+                    &facts,
+                    Some(&request),
+                    body,
+                    Some(output),
+                    None,
+                    None,
+                    true,
+                    true,
+                    false,
+                    redact,
+                )?;
+                assert_eq!(
+                    summary.merkle_frontier.last_leaf(),
+                    Some(compute_turn_leaf_sha384(&leaf))
+                );
+                assert_eq!(summary.any_tools_seen, has_calls);
+                assert_eq!(
+                    summary.final_output_sha384,
+                    hex::encode(sha384_bytes(expected.as_bytes()))
+                );
+                assert_eq!(
+                    summary.final_output_text.as_deref(),
+                    (!redact).then_some(expected.as_str())
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -52285,7 +52896,7 @@ data: {}
                                 ctx,
                                 ServerTrafficState::Aes256Sha384 {
                                     app_secret: native.server_app_0,
-                                    key: native.server_key_0,
+                                    cipher: Box::new(TlsRecordCipher::aes256(&native.server_key_0)),
                                     iv: native.server_iv_0,
                                     seq: 0,
                                 },
@@ -52364,7 +52975,8 @@ data: {}
                                         record,
                                         ..
                                     } => {
-                                        let (_, pt) = srv.decrypt_record(&record).unwrap();
+                                        let (_, pt) =
+                                            srv.decrypt_record(Cow::Borrowed(&record)).unwrap();
                                         let _ = send_ctrl(
                                             &mut ctrl,
                                             &ServerMsg::ResponseChunk {
@@ -54218,7 +54830,7 @@ data: {}
             assert_eq!(extract_assistant_text_from_response(multi_gem_json), "Cand zero");
 
             // L5: build_turn_leaf_record effective reasoning effort parity!
-            let leaf_min = build_turn_leaf_record(
+            let (leaf_min, _) = build_turn_leaf_record(
                 1,
                 "POST /v1/responses HTTP/1.1",
                 "aa",
@@ -54227,11 +54839,10 @@ data: {}
                 Some("gpt-6.3-astra"),
                 Some("high"),
                 Some("low"),
-                b"{}",
-                ResponseBodyFraming::Auto,
+                LeafToolCalls::from_body(b"{}", ResponseBodyFraming::Auto),
             );
             assert_eq!(leaf_min.reasoning_effort, "low");
-            let leaf_unspec = build_turn_leaf_record(
+            let (leaf_unspec, _) = build_turn_leaf_record(
                 1,
                 "POST /v1/responses HTTP/1.1",
                 "aa",
@@ -54240,8 +54851,7 @@ data: {}
                 Some("gpt-6.3-astra"),
                 None,
                 Some("high"),
-                b"{}",
-                ResponseBodyFraming::Auto,
+                LeafToolCalls::from_body(b"{}", ResponseBodyFraming::Auto),
             );
             assert_eq!(leaf_unspec.reasoning_effort, "unspecified");
         }
@@ -55772,7 +56382,7 @@ data: {}
         //    `MAX_LEAF_REQUEST_LINE_BYTES` on a UTF-8 char boundary.
         {
             let line_12k = format!("POST /v1/responses?q={} HTTP/1.1", "a".repeat(12_000));
-            let leaf_12k = build_turn_leaf_record(
+            let (leaf_12k, _) = build_turn_leaf_record(
                 1,
                 &line_12k,
                 "aa",
@@ -55781,8 +56391,7 @@ data: {}
                 Some("gpt-6.3-astra"),
                 Some("high"),
                 Some("high"),
-                b"{}",
-                ResponseBodyFraming::Auto,
+                LeafToolCalls::from_body(b"{}", ResponseBodyFraming::Auto),
             );
             assert_eq!(leaf_12k.request_line, line_12k);
 
@@ -55792,7 +56401,7 @@ data: {}
                 "a".repeat(MAX_LEAF_REQUEST_LINE_BYTES - 2),
                 "b".repeat(100)
             );
-            let leaf_bounded = build_turn_leaf_record(
+            let (leaf_bounded, _) = build_turn_leaf_record(
                 2,
                 &overlong,
                 "aa",
@@ -55801,8 +56410,7 @@ data: {}
                 Some("gpt-6.3-astra"),
                 None,
                 None,
-                b"{}",
-                ResponseBodyFraming::Auto,
+                LeafToolCalls::from_body(b"{}", ResponseBodyFraming::Auto),
             );
             assert!(leaf_bounded.request_line.len() <= MAX_LEAF_REQUEST_LINE_BYTES);
             assert_eq!(
@@ -65650,7 +66258,9 @@ Content-Length: 2\r\n\r\n";
                                     ctx,
                                     ServerTrafficState::Aes256Sha384 {
                                         app_secret: native.server_app_0,
-                                        key: native.server_key_0,
+                                        cipher: Box::new(TlsRecordCipher::aes256(
+                                            &native.server_key_0,
+                                        )),
                                         iv: native.server_iv_0,
                                         seq: 0,
                                     },
@@ -65738,7 +66348,7 @@ Content-Length: 2\r\n\r\n";
                                 else {
                                     bail!("expected ServerRecord");
                                 };
-                                let (_, pt) = srv.decrypt_record(&record)?;
+                                let (_, pt) = srv.decrypt_record(Cow::Borrowed(&record))?;
                                 send_ctrl(
                                     &mut ctrl,
                                     &ServerMsg::ResponseChunk {
@@ -66490,7 +67100,9 @@ Content-Length: 2\r\n\r\n";
                                     ctx,
                                     ServerTrafficState::Aes256Sha384 {
                                         app_secret: native.server_app_0,
-                                        key: native.server_key_0,
+                                        cipher: Box::new(TlsRecordCipher::aes256(
+                                            &native.server_key_0,
+                                        )),
                                         iv: native.server_iv_0,
                                         seq: 0,
                                     },
@@ -66530,7 +67142,7 @@ Content-Length: 2\r\n\r\n";
                             }
                             ClientMsg::WsServerRecord { conn_id, record } => {
                                 let (_, _, srv) = active.as_mut().unwrap();
-                                let (inner_ty, pt) = srv.decrypt_record(&record)?;
+                                let (inner_ty, pt) = srv.decrypt_record(Cow::Borrowed(&record))?;
                                 if inner_ty != CONTENT_APPLICATION_DATA {
                                     send_ctrl(
                                         &mut ctrl,

@@ -2,44 +2,7 @@
 
 use super::*;
 
-/// Partial frame bytes and write offsets survive a losing select branch. Reads stop
-/// exactly at a frame boundary so the same link can immediately switch to Pong or MPC.
-#[derive(Default)]
-struct CtrlFrameReader {
-    bytes: Zeroizing<Vec<u8>>,
-}
-
-impl CtrlFrameReader {
-    async fn read<R: futures::AsyncRead + Unpin, T: serde::de::DeserializeOwned>(
-        &mut self,
-        reader: &mut R,
-    ) -> Result<T> {
-        loop {
-            let target = if self.bytes.len() < 4 {
-                4
-            } else {
-                let len = u32::from_be_bytes(self.bytes[..4].try_into()?) as usize;
-                if len > MAX_CTRL_MSG_BYTES {
-                    bail!("oversize control frame");
-                }
-                4 + len
-            };
-            if self.bytes.len() == target {
-                let result = bincode::deserialize(&self.bytes[4..])?;
-                self.bytes.zeroize();
-                return Ok(result);
-            }
-            let mut chunk = [0; 16384];
-            let want = (target - self.bytes.len()).min(chunk.len());
-            let n = reader.read(&mut chunk[..want]).await?;
-            if n == 0 {
-                bail!("unexpected EOF in control frame");
-            }
-            self.bytes.extend_from_slice(&chunk[..n]);
-        }
-    }
-}
-
+/// Partial write offsets survive a losing select branch.
 #[derive(Default)]
 struct CtrlFrameWriter {
     bytes: Vec<u8>,
@@ -55,9 +18,7 @@ impl CtrlFrameWriter {
         if len as usize > MAX_CTRL_MSG_BYTES {
             bail!("oversize outbound frame");
         }
-        self.bytes.extend_from_slice(&len.to_be_bytes());
-        bincode::serialize_into(&mut self.bytes, msg)?;
-        Ok(())
+        encode_ctrl_frame(&mut self.bytes, len, msg)
     }
 
     async fn flush<W: futures::AsyncWrite + Unpin>(&mut self, writer: &mut W) -> Result<()> {
@@ -84,6 +45,7 @@ pub(super) struct VerifierWindow {
     pub(super) bytes: u64,
     last_credit: Instant,
     pub(super) staged: VecDeque<ClientMsg>,
+    reader: CtrlFrameReader,
 }
 
 impl VerifierWindow {
@@ -97,6 +59,7 @@ impl VerifierWindow {
             bytes: 0,
             last_credit: Instant::now(),
             staged: VecDeque::new(),
+            reader: CtrlFrameReader::default(),
         }
     }
 
@@ -142,25 +105,24 @@ impl VerifierWindow {
         if let Some(msg) = self.staged.pop_front() {
             return Ok(Some(msg));
         }
-        if self.consumed == self.credited {
-            return recv_ctrl_opt_with_timeout(stream, dur).await;
-        }
-        let (mut read, mut write) = futures::AsyncReadExt::split(stream);
-        let result = {
-            let incoming = recv_ctrl_opt_with_timeout(&mut read, dur);
-            tokio::pin!(incoming);
+        // The reader owns any partially received frame. Pause it for a credit
+        // write without splitting and locking the stream for every TLS record.
+        let deadline = tokio::time::Instant::now() + dur;
+        let timed_out = |_| anyhow!("timeout waiting for control message ({}s)", dur.as_secs());
+        if self.consumed != self.credited {
             tokio::select! {
                 biased;
-                msg = &mut incoming => msg,
+                msg = tokio::time::timeout_at(deadline, self.reader.read_opt(stream)) => {
+                    return msg.map_err(timed_out)?;
+                }
                 _ = tokio::time::sleep(Duration::from_secs(30).saturating_sub(self.last_credit.elapsed())) => {
-                    send_ctrl_with_timeout(&mut write, &self.credit(), dur).await?;
-                    incoming.await
+                    send_ctrl_with_timeout(stream, &self.credit(), dur).await?;
                 }
             }
-        };
-        read.reunite(write)
-            .map_err(|_| anyhow!("unpaired verifier control halves"))?;
-        result
+        }
+        tokio::time::timeout_at(deadline, self.reader.read_opt(stream))
+            .await
+            .map_err(timed_out)?
     }
 
     pub(super) async fn wait_pong<R: futures::AsyncRead + Unpin>(
@@ -554,6 +516,141 @@ impl RelayWindow {
 mod tests {
     use super::*;
     use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    #[tokio::test]
+    async fn control_frame_is_one_write_with_the_original_wire_bytes() -> Result<()> {
+        #[derive(Default)]
+        struct Sink {
+            writes: Vec<Vec<u8>>,
+            flushes: usize,
+        }
+
+        impl io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.writes.push(bytes.to_vec());
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let msg = ServerMsg::ResponseChunk {
+            conn_id: 2,
+            turn_id: 3,
+            first_ordinal: 5,
+            consumed_through: 7,
+            plaintext: vec![0x80; 300],
+            is_complete: false,
+            upstream_closed: false,
+        };
+        // Legacy ResponseChunk discriminant and fields, independent of wire_bytes.
+        let payload = bincode::serialize(&(
+            19u32,
+            2u64,
+            3u64,
+            5u64,
+            7u64,
+            vec![0x80u8; 300],
+            false,
+            false,
+        ))?;
+        let mut expected = u32::try_from(payload.len())?.to_be_bytes().to_vec();
+        expected.extend_from_slice(&payload);
+        let mut sink = futures::io::AllowStdIo::new(Sink::default());
+        send_ctrl_raw(&mut sink, &msg).await?;
+        assert_eq!(sink.get_ref().writes, [expected]);
+        assert_eq!(sink.get_ref().flushes, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn control_frames_survive_fragmented_prefix_and_payload() -> Result<()> {
+        // Smaller than the length prefix. Both writers must resume short writes.
+        let (tx, rx) = tokio::io::duplex(2);
+        let (mut tx, mut rx) = (tx.compat(), rx.compat());
+        let mut queued = CtrlFrameWriter::default();
+        let mut reader = CtrlFrameReader::default();
+        let msg = ClientMsg::ServerEof {
+            conn_id: 4,
+            turn_id: 8,
+            after_ordinal: 12,
+        };
+        queued.queue(&msg)?;
+        let send = async {
+            queued.flush(&mut tx).await?;
+            send_ctrl_raw(&mut tx, &ClientMsg::Shutdown).await
+        };
+        let receive = async {
+            let decoded: ClientMsg = reader.read(&mut rx).await?;
+            assert_eq!(bincode::serialize(&decoded)?, bincode::serialize(&msg)?);
+            assert!(matches!(recv_ctrl(&mut rx).await?, ClientMsg::Shutdown));
+            Ok::<(), anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(2), async {
+            tokio::try_join!(send, receive)
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn control_read_resumes_after_cancellation_at_any_boundary() -> Result<()> {
+        use futures::FutureExt;
+        let payload = vec![0x39u8; 130_000];
+        let mut frame = Vec::new();
+        encode_ctrl_frame(
+            &mut frame,
+            bincode::serialized_size(&payload)? as u32,
+            &payload,
+        )?;
+        for split in [1, 3, 4, 18, 65539, 65540, frame.len() - 1] {
+            let (mut tx, rx) = tokio::io::duplex(frame.len() + 8);
+            let mut rx = rx.compat();
+            let mut reader = CtrlFrameReader::default();
+            tokio::io::AsyncWriteExt::write_all(&mut tx, &frame[..split]).await?;
+            assert!(reader.read::<_, Vec<u8>>(&mut rx).now_or_never().is_none());
+            assert_eq!(reader.filled, split);
+            tokio::io::AsyncWriteExt::write_all(&mut tx, &frame[split..]).await?;
+            tokio::io::AsyncWriteExt::write_all(&mut tx, &[0; 4]).await?;
+            drop(tx);
+            assert_eq!(reader.read::<_, Vec<u8>>(&mut rx).await?, payload);
+            assert_eq!(reader.payload.capacity(), 0);
+            assert_eq!(reader.read_opt::<_, ()>(&mut rx).await?, Some(()));
+            assert_eq!(reader.read_opt::<_, ()>(&mut rx).await?, None);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn control_read_bounds_growth_after_an_odd_sized_frame() -> Result<()> {
+        let mut reader = CtrlFrameReader::default();
+        let msg = vec![0x51u8; 48 * 1024 - 8];
+        let mut frame = Vec::new();
+        encode_ctrl_frame(&mut frame, bincode::serialized_size(&msg)? as u32, &msg)?;
+        assert_eq!(reader.read::<_, Vec<u8>>(&mut &frame[..]).await?, msg);
+        let prefix = (MAX_CTRL_MSG_BYTES as u32).to_be_bytes();
+        assert!(reader.read::<_, ()>(&mut &prefix[..]).await.is_err());
+        assert_eq!(reader.payload.capacity(), 64 * 1024);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn control_read_bounds_allocations_and_rejects_truncation() {
+        for (length, limit) in [(MAX_CTRL_MSG_BYTES + 1, 0), (MAX_CTRL_MSG_BYTES, 65536)] {
+            let mut reader = CtrlFrameReader::default();
+            let prefix = (length as u32).to_be_bytes();
+            let result = reader.read_opt::<_, ()>(&mut &prefix[..]).await;
+            assert!(result.is_err());
+            assert!(reader.payload.capacity() <= limit);
+        }
+        for n in 1..4 {
+            let mut reader = CtrlFrameReader::default();
+            assert!(reader.read_opt::<_, ()>(&mut &[0; 4][..n]).await.is_err());
+        }
+    }
 
     #[tokio::test]
     async fn r14_window_speculative_clean_eof_and_post_release_ws_turn_ping() -> Result<()> {
