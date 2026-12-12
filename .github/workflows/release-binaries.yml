@@ -1,0 +1,42 @@
+name: Release binaries
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: Build and package native CLI
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          test "$(rustc -vV | awk '/^host:/ {print $2}')" = "$TARGET"
+          cargo build --release --locked --bin noldor
+          version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
+          test "$(target/release/noldor --version)" = "noldor $version"
+          tar -czf "noldor-v$version-$TARGET.tar.gz" -C target/release noldor
+      - uses: actions/upload-artifact@v4
+        with:
+          name: noldor-${{ matrix.target }}
+          path: noldor-v*.tar.gz
+          if-no-files-found: error
+          retention-days: 3

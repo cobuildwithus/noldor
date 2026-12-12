@@ -10343,6 +10343,33 @@ fn is_clean_gemini_usage_only_event(meta: &PolicyEventMeta, event: &Value) -> bo
     }
 }
 
+// Codex includes the catalog in the input array. Only recognize the exact
+// request-side declaration and audio message shapes. Unknown response items
+// and unexpected content still go through the conservative activity parser.
+fn codex_input_activity(item: &Value) -> Option<bool> {
+    let fields = item.as_object()?;
+    if fields.get("id").is_none_or(Value::is_string) {
+        if item["type"] == "additional_tools"
+            && item["role"] == "developer"
+            && item["tools"].as_array().is_some_and(|v| v.iter().all(Value::is_object))
+            && fields.keys().all(|k| matches!(k.as_str(), "id" | "role" | "type" | "tools"))
+        {
+            return Some(false);
+        }
+        if item["type"] == "message"
+            && item["role"] == "user"
+            && fields.keys().all(|k| matches!(k.as_str(), "id" | "role" | "type" | "content"))
+            && let Some([audio, text]) = item["content"].as_array().map(Vec::as_slice)
+            && audio["type"] == "input_audio"
+            && audio.as_object()?.len() == 2
+            && audio["audio_url"].is_string()
+        {
+            return item_activity(text);
+        }
+    }
+    item_activity(item)
+}
+
 pub(crate) fn observed_tool_activity(
     request: Option<&Value>,
     body: &[u8],
@@ -10354,10 +10381,15 @@ pub(crate) fn observed_tool_activity(
     let mut seen = None;
     if let Some(req) = request {
         seen = match extract_single_transcript(req) {
-            SingleTranscript::Found(_, items) => {
+            SingleTranscript::Found(field, items) => {
                 let mut activity = Some(false);
                 for item in items.iter() {
-                    activity = merge_activity(activity, item_activity(item));
+                    let current = if field == "input" {
+                        codex_input_activity(item)
+                    } else {
+                        item_activity(item)
+                    };
+                    activity = merge_activity(activity, current);
                     if activity == Some(true) {
                         return activity;
                     }
@@ -16511,6 +16543,7 @@ struct SessionSummaryAccumulator {
     policy_verified: bool,
     strict_anti_forcing_ok: bool,
     pure_single_user_turn: bool,
+    audio_request: Option<crate::audio_request::AudioRequest>,
     warmup_disqualifies_pure_inference: bool,
     all_turns_completed_2xx: bool,
     is_reconnect_continuation: bool,
@@ -16573,6 +16606,7 @@ impl SessionSummaryAccumulator {
             policy_verified: policy_active,
             strict_anti_forcing_ok: true,
             pure_single_user_turn: false,
+            audio_request: None,
             warmup_disqualifies_pure_inference: false,
             all_turns_completed_2xx: true,
             is_reconnect_continuation: false,
@@ -16784,6 +16818,12 @@ impl SessionSummaryAccumulator {
             && receipt_payload.raw_response_valid != Some(false);
 
         if self.turns_count == 0 {
+            self.audio_request = crate::audio_request::commitment(
+                receipt_payload.task_id.as_deref(),
+                &receipt_payload.host,
+                &receipt_payload.request_line,
+                req_val,
+            );
             self.pure_single_user_turn = !self.is_reconnect_continuation
                 && !self.warmup_disqualifies_pure_inference
                 && req_val.is_some_and(request_is_pure_single_user_turn);
@@ -16898,6 +16938,14 @@ impl SessionSummaryAccumulator {
             },
             policy_verified: self.policy_verified && self.turns_count > 0,
             strict_anti_forcing_ok: self.strict_anti_forcing_ok && self.turns_count > 0,
+            audio_request: if self.turns_count == 1
+                && !self.is_reconnect_continuation
+                && !self.warmup_disqualifies_pure_inference
+            {
+                self.audio_request.take()
+            } else {
+                None
+            },
             pure_single_user_turn: self.pure_single_user_turn
                 && self.turns_count == 1
                 && !self.is_reconnect_continuation
@@ -16945,6 +16993,7 @@ struct FinalizedSummaryState {
     policy_verified: bool,
     strict_anti_forcing_ok: bool,
     pure_single_user_turn: bool,
+    audio_request: Option<crate::audio_request::AudioRequest>,
     all_turns_completed_2xx: bool,
     had_session_abort_or_error: bool,
     chain_verified: bool,
@@ -26069,6 +26118,7 @@ async fn run_verifier_connection_with_timeouts(
                     verifier_require_commit_before_decrypt: config.require_commit_before_decrypt,
                     zero_retention: config.zero_retention,
                     tool_calls_seen: fin.tool_calls_seen,
+                    audio_request: fin.audio_request.take(),
                     tools_seen: Some(fin.any_tools_seen),
                     task_id: fin.task_id.take(),
                     account_nullifier_sha384: fin.account_nullifier_sha384.take(),
@@ -28095,6 +28145,7 @@ struct SummaryPins {
     warmup_disqualifies_pure_inference: bool,
     is_reconnect_continuation: bool,
     pure_single_user_turn: bool,
+    audio_request: Option<crate::audio_request::AudioRequest>,
     models_used: Vec<String>,
     models_used_set: HashSet<String>,
     min_reasoning_effort: Option<ReasoningEffort>,
@@ -28131,10 +28182,11 @@ enum WarmupInheritanceResolution {
 impl SummaryPins {
     fn verify(&self, p: &NoldorSummaryReceipt) -> Result<()> {
         let expected_all_2xx = self.all_turns_completed_2xx && !self.frontier.is_empty();
-        let expected_pure_single_user_turn = self.pure_single_user_turn
-            && self.frontier.len() == 1
+        let isolated = self.frontier.len() == 1
             && !self.is_reconnect_continuation
             && !self.warmup_disqualifies_pure_inference;
+        let expected_pure_single_user_turn = isolated && self.pure_single_user_turn;
+        let expected_audio = if isolated { self.audio_request.as_ref() } else { None };
         let expected_min_effort =
             if self.all_primary_requests_had_effort && !self.frontier.is_empty() {
                 self.min_reasoning_effort.map(|e| e.as_str().to_string())
@@ -28164,6 +28216,7 @@ impl SummaryPins {
             || p.strict_body_zk_all_turns != Some(self.strict)
             || p.all_turns_completed_2xx != expected_all_2xx
             || p.pure_single_user_turn != expected_pure_single_user_turn
+            || p.audio_request.as_ref() != expected_audio
             || p.tools_seen != Some(self.tools_seen)
             || !tool_calls_ok
             || p.models_used != self.models_used
@@ -28576,6 +28629,7 @@ impl RelayDaemonInner {
                 warmup_disqualifies_pure_inference: false,
                 is_reconnect_continuation: false,
                 pure_single_user_turn: false,
+                audio_request: None,
                 models_used: Vec::new(),
                 models_used_set: HashSet::new(),
                 min_reasoning_effort: None,
@@ -28688,6 +28742,12 @@ impl RelayDaemonInner {
                 pins.task = p.task_id.clone();
                 pins.nullifier = p.account_nullifier_sha384.clone();
                 pins.source = p.nullifier_source.clone();
+                pins.audio_request = crate::audio_request::commitment(
+                    p.task_id.as_deref(),
+                    &p.host,
+                    &p.request_line,
+                    request,
+                );
                 pins.pure_single_user_turn = !pins.is_reconnect_continuation
                     && !pins.warmup_disqualifies_pure_inference
                     && request.is_some_and(request_is_pure_single_user_turn);
@@ -38608,6 +38668,7 @@ data: {}
             warmup_disqualifies_pure_inference: false,
             is_reconnect_continuation: false,
             pure_single_user_turn: receipt.pure_single_user_turn,
+            audio_request: None,
             models_used: receipt.models_used.clone(),
             models_used_set: receipt.models_used.iter().cloned().collect(),
             min_reasoning_effort: expected_effort,
@@ -38732,6 +38793,48 @@ data: {}
                 &close_sig,
             )?;
             assert_eq!(result.anti_body_tamper_ok, valid);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn audio_request_requires_an_isolated_turn() -> Result<()> {
+        let key = PqDualKeypair::generate()?;
+        let request = crate::audio_request::tests::example();
+        let sample = make_synthetic_signed_receipt(
+            &key, 9, 1, "2026-01-01T00:00:00Z", &request, "label",
+        )?;
+        let mut catalog = serde_json::json!({
+            "type":"additional_tools", "role":"developer", "tools":[{"type":"namespace"}]
+        });
+        assert_eq!(codex_input_activity(&catalog), Some(false));
+        assert_eq!(item_activity(&catalog), None);
+        assert_eq!(codex_input_activity(&request["input"][1]), Some(false));
+        catalog["tool_calls"] = serde_json::json!([{}]);
+        assert_eq!(codex_input_activity(&catalog), Some(true));
+        let mut facts = TurnSummaryInput::from(&sample.payload);
+        facts.host = "chatgpt.com".into();
+        facts.task_id = Some("audio-v1:demo".into());
+        facts.request_line = "POST /backend-api/codex/responses HTTP/1.1".into();
+        let body = sample.verify(None)?;
+        for (count, resumed, steered) in [
+            (1, false, false), (2, false, false), (1, true, false), (1, false, true),
+        ] {
+            let mut acc = SessionSummaryAccumulator::new(
+                &facts.host, 9, CIPHER_TLS_AES_128_GCM_SHA256, GROUP_X25519, [3; 48], true,
+            );
+            acc.is_reconnect_continuation = resumed;
+            acc.warmup_disqualifies_pure_inference = steered;
+            for _ in 0..count {
+                acc.record_primary_turn(
+                    &facts, Some(&request), &body.response_body, None, None,
+                    true, true, false, true,
+                )?;
+            }
+            let result = acc.into_finalized(true, false);
+            assert_eq!(result.audio_request.is_some(), count == 1 && !resumed && !steered);
+            assert!(result.initial_prompt_text.is_none());
+            assert_eq!(result.initial_prompt_sha384, hex::encode(sha384_bytes(b"Classify this sample.")));
         }
         Ok(())
     }
@@ -55884,6 +55987,7 @@ data: {}
                             policy_verified: true,
                             strict_anti_forcing_ok: true,
                             pure_single_user_turn: true,
+                            audio_request: None,
                             all_turns_completed_2xx: true,
                             had_session_abort_or_error: false,
                             chain_verified: true,
@@ -65431,6 +65535,7 @@ Content-Length: 2\r\n\r\n";
                 warmup_disqualifies_pure_inference: false,
                 is_reconnect_continuation: false,
                 pure_single_user_turn: receipt.pure_single_user_turn,
+                audio_request: None,
                 models_used: vec!["gpt-6.3-astra".to_string(), "gpt-6.2-sol".to_string()],
                 models_used_set: ["gpt-6.3-astra", "gpt-6.2-sol"]
                     .into_iter()
@@ -67475,6 +67580,7 @@ Content-Length: 2\r\n\r\n";
                             warmup_disqualifies_pure_inference: false,
                             is_reconnect_continuation: false,
                             pure_single_user_turn: false,
+                            audio_request: None,
                             models_used: Vec::new(),
                             models_used_set: HashSet::new(),
                             min_reasoning_effort: None,
@@ -67523,6 +67629,7 @@ Content-Length: 2\r\n\r\n";
                                 warmup_disqualifies_pure_inference: false,
                                 is_reconnect_continuation: false,
                                 pure_single_user_turn: false,
+                                audio_request: None,
                                 models_used: vec!["gpt-5.4-codex".to_string()],
                                 models_used_set: ["gpt-5.4-codex".to_string()].into_iter().collect(),
                                 min_reasoning_effort: None,
@@ -67776,6 +67883,7 @@ Content-Length: 2\r\n\r\n";
                 warmup_disqualifies_pure_inference: false,
                 is_reconnect_continuation: false,
                 pure_single_user_turn: true,
+                audio_request: None,
                 models_used: receipt.models_used.clone(),
                 models_used_set: receipt.models_used.iter().cloned().collect(),
                 min_reasoning_effort: expected_effort,
@@ -69432,6 +69540,7 @@ Content-Length: 2\r\n\r\n";
                         warmup_disqualifies_pure_inference: false,
                         is_reconnect_continuation: false,
                         pure_single_user_turn: sample.pure_single_user_turn,
+                        audio_request: None,
                         models_used: sample.models_used.clone(),
                         models_used_set: sample.models_used.iter().cloned().collect(),
                         min_reasoning_effort: eff,

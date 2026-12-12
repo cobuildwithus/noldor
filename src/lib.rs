@@ -2,6 +2,7 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod agy_proxy;
+pub mod audio_request;
 mod base64;
 pub mod cnsa2_circuits;
 pub mod http;

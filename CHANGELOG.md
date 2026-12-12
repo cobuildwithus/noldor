@@ -5,6 +5,11 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.7] - 2026-12-12
+
+- Added opt-in signed recording and request context digests for isolated Codex audio turns. The relay checks the same digests independently, and local reveal verification checks both against the recorded turn.
+- Distinguished an inline Codex tool catalog and an audio input from tool execution. The daemon wire protocol remains at version 6.
+
 ## [0.4.6] - 2026-12-12
 
 - Accelerate proof generation and verification on ARM64 with runtime checks for field arithmetic. The verifier image also enables hardware hashing on compatible ARM CPUs.
