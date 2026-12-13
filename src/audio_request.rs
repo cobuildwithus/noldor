@@ -55,6 +55,36 @@ fn normalize_metadata(metadata: &mut Value) -> Option<()> {
     Some(())
 }
 
+pub(crate) fn encoded_audio(user: &Value) -> Option<&str> {
+    if user.get("type")? != "message" || user.get("role")? != "user" {
+        return None;
+    }
+    let [audio, text] = user.get("content")?.as_array()?.as_slice() else {
+        return None;
+    };
+    if audio.get("type")? != "input_audio"
+        || audio.as_object()?.len() != 2
+        || text.get("type")? != "input_text"
+        || text.as_object()?.len() != 2
+        || text.get("text")?.as_str()?.trim().is_empty()
+    {
+        return None;
+    }
+    audio
+        .get("audio_url")?
+        .as_str()?
+        .strip_prefix("data:audio/mpeg;base64,")
+}
+
+pub(crate) fn isolated_input(body: &Value) -> Option<(&Value, &[Value], &str)> {
+    let (user, prefix) = body.get("input")?.as_array()?.split_last()?;
+    let audio = encoded_audio(user)?;
+    prefix
+        .iter()
+        .all(|item| item["role"] == "developer")
+        .then_some((user, prefix, audio))
+}
+
 pub(crate) fn commitment(
     task: Option<&str>,
     host: &str,
@@ -68,28 +98,7 @@ pub(crate) fn commitment(
         return None;
     }
     let body = request?;
-    let (user, prefix) = body.get("input")?.as_array()?.split_last()?;
-    if user.get("type")? != "message"
-        || user.get("role")? != "user"
-        || prefix
-            .iter()
-            .any(|item| item.get("role").and_then(Value::as_str) != Some("developer"))
-    {
-        return None;
-    }
-    let [audio, text] = user.get("content")?.as_array()?.as_slice() else {
-        return None;
-    };
-    if audio.get("type")? != "input_audio"
-        || text.get("type")? != "input_text"
-        || text.get("text")?.as_str()?.trim().is_empty()
-    {
-        return None;
-    }
-    let encoded = audio
-        .get("audio_url")?
-        .as_str()?
-        .strip_prefix("data:audio/mpeg;base64,")?;
+    let (user, prefix, encoded) = isolated_input(body)?;
     let bytes = Zeroizing::new(base64::decode(encoded).ok()?);
     if bytes.is_empty() || Zeroizing::new(base64::encode(&bytes)).as_str() != encoded {
         return None;
@@ -119,9 +128,6 @@ pub(crate) fn commitment(
             serde_json::json!({"type":"input_text"}),
         ]),
     );
-    if audio.as_object()?.len() != 2 || text.as_object()?.len() != 2 {
-        return None;
-    }
     items.push(Value::Object(last));
     for item in &mut items {
         if let Some(id) = item.get_mut("id") {

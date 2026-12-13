@@ -6788,6 +6788,33 @@ impl PiiGuard {
         }
     }
 
+    // Remember only a standalone Codex instruction injection immediately before
+    // a single audio turn. An already empty message is still a separate turn.
+    fn audio_instruction_index(items: &[Value]) -> Option<usize> {
+        let [prefix @ .., context, user] = items else {
+            return None;
+        };
+        crate::audio_request::encoded_audio(user)?;
+        let [text] = context.get("content")?.as_array()?.as_slice() else {
+            return None;
+        };
+        let s = text.get("text")?.as_str()?.trim();
+        (prefix.iter().all(|item| item["role"] == "developer")
+            && context["type"] == "message"
+            && context["role"] == "user"
+            && context.get("id").is_none_or(Value::is_string)
+            && context
+                .as_object()?
+                .keys()
+                .all(|k| matches!(k.as_str(), "id" | "type" | "role" | "content"))
+            && text.as_object()?.len() == 2
+            && text["type"] == "input_text"
+            && s.starts_with("# AGENTS.md instructions")
+            && s.contains("<INSTRUCTIONS>")
+            && s.ends_with("</INSTRUCTIONS>"))
+        .then_some(prefix.len())
+    }
+
     fn scrub_json_root(&self, root: &mut Value, scrubbed: &mut Vec<String>) -> Result<bool> {
         let Some(map) = root.as_object_mut() else {
             return Ok(false);
@@ -6817,7 +6844,20 @@ impl PiiGuard {
         if let Some(request) = map.get_mut("request").and_then(Value::as_object_mut) {
             changed |= self.scrub_json_object(request, true, false, false, 0, scrubbed)?;
         }
+        let instructions = map
+            .get("input")
+            .and_then(Value::as_array)
+            .and_then(|items| Self::audio_instruction_index(items));
         changed |= self.scrub_json_object(map, true, false, true, 0, scrubbed)?;
+        // Remove the wrapper only when the normal privacy scrubber removed all
+        // its text. The verifier still commits to every message sent upstream.
+        if let Some(index) = instructions
+            && let Some(items) = map.get_mut("input").and_then(Value::as_array_mut)
+            && items[index]["content"][0]["text"] == ""
+        {
+            items.remove(index);
+            changed = true;
+        }
         Ok(changed)
     }
 
@@ -14722,6 +14762,61 @@ mod tests {
             .sanitize_request_body(&leaked_prompt, None)
             .expect("Off mode passes untouched");
         assert_eq!(off_out, leaked_prompt);
+    }
+
+    #[test]
+    fn audio_scrub_drops_only_a_fully_redacted_instruction_wrapper() {
+        let guard = PiiGuard::new(PiiMode::Scrub).with_home_dir_prefix(None);
+        let scrub = |body: &Value| -> Value {
+            let bytes = serde_json::to_vec(body).unwrap();
+            let (out, _, _) = guard.sanitize_request_body(&bytes, None).unwrap();
+            serde_json::from_slice(&out).unwrap()
+        };
+        let original = crate::audio_request::tests::example();
+        let inject = |text: &str| {
+            let mut req = original.clone();
+            req["input"].as_array_mut().unwrap().insert(
+                1,
+                json!({
+                    "type":"message","role":"user","content":[{"type":"input_text","text":text}]
+                }),
+            );
+            req
+        };
+        let rules = "# AGENTS.md instructions\n<INSTRUCTIONS>\nUse a compass.\n</INSTRUCTIONS>";
+        let body = inject(rules);
+        assert_eq!(scrub(&body), original);
+        for text in [
+            "",
+            "Another prompt.",
+            &format!("{rules}\nDescribe the coast."),
+        ] {
+            let cleaned = scrub(&inject(text));
+            assert_eq!(cleaned["input"].as_array().unwrap().len(), 3);
+            assert!(crate::audio_request::isolated_input(&cleaned).is_none());
+        }
+        let mut extra = body.clone();
+        extra["input"][1]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"input_text","text":"Count the waves."}));
+        let mut fields = body.clone();
+        fields["input"][1]["extra"] = json!(true);
+        let mut ordinary = body.clone();
+        ordinary["input"][2]["content"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        let mut history = body.clone();
+        history["input"][0]["role"] = json!("user");
+        for req in [extra, fields, ordinary, history] {
+            assert_eq!(scrub(&req)["input"].as_array().unwrap().len(), 3);
+        }
+        assert!(
+            PiiGuard::new(PiiMode::Block)
+                .sanitize_request_body(&serde_json::to_vec(&body).unwrap(), None)
+                .is_err()
+        );
     }
 
     #[test]

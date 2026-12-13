@@ -10370,6 +10370,42 @@ fn codex_input_activity(item: &Value) -> Option<bool> {
     item_activity(item)
 }
 
+// Codex streams a prompt moderation record alongside Responses API output.
+// It is never generation evidence. Recognize only the passive, prompt-only
+// shape for this response, with both tool sections present and empty.
+fn codex_prompt_metadata(event: &Value, response_id: &str) -> bool {
+    let object = |v: &Value, n| v.as_object().is_some_and(|m| m.len() == n);
+    let metadata = &event["metadata"];
+    let moderation = &metadata["openai_chatgpt_moderation_metadata"];
+    let prompt = &moderation["prompt"];
+    let model = &prompt["omnimod"];
+    let Some([output]) = model["outputs"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    let Some([result]) = output["results"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    object(event, 4)
+        && event["type"] == "response.metadata"
+        && event["sequence_number"].is_u64()
+        && !response_id.is_empty()
+        && event["response_id"] == response_id
+        && object(metadata, 1)
+        && object(moderation, 4)
+        && object(&moderation["generation"], 0)
+        && object(&moderation["tool_call"], 0)
+        && object(&moderation["tool_response"], 0)
+        && object(prompt, 1)
+        && object(model, 2)
+        && model["protection_type"].is_string()
+        && object(output, 2)
+        && output["is_blocked"] == false
+        && object(result, 1)
+        && result["category_flags"]
+            .as_object()
+            .is_some_and(|flags| !flags.is_empty() && flags.values().all(Value::is_boolean))
+}
+
 pub(crate) fn observed_tool_activity(
     request: Option<&Value>,
     body: &[u8],
@@ -10447,6 +10483,11 @@ pub(crate) fn observed_tool_activity(
     }
     let mut saw_chat_choices = false;
     let is_sse_body = is_sse_framing_for_body(body, framing);
+    let audio_stream = is_sse_body
+        && request
+            .and_then(crate::audio_request::isolated_input)
+            .is_some();
+    let mut audio_response_id = None;
     let mut saw_gemini_nested_response = false;
     let mut skipped_gemini_metadata_trailer = false;
     let mut response_search_model = None;
@@ -10454,6 +10495,21 @@ pub(crate) fn observed_tool_activity(
     for_each_policy_event_json_with_meta(body, framing, |meta, event| {
         if seen == Some(true) {
             return;
+        }
+        if audio_stream {
+            match meta.resolved_event_type.as_deref() {
+                Some("response.created") if meta.is_recognized_output_event => {
+                    audio_response_id = event["response"]["id"].as_str().map(str::to_owned);
+                }
+                Some("response.metadata")
+                    if audio_response_id
+                        .as_deref()
+                        .is_some_and(|id| codex_prompt_metadata(event, id)) =>
+                {
+                    return;
+                }
+                _ => {}
+            }
         }
         if meta.resolved_event_type.as_deref() == Some("ping")
             && event
@@ -38795,6 +38851,71 @@ data: {}
             assert_eq!(result.anti_body_tamper_ok, valid);
         }
         Ok(())
+    }
+
+    #[test]
+    fn audio_prompt_metadata_is_passive_only_on_the_matching_responses_stream() {
+        use serde_json::json;
+        let request = crate::audio_request::tests::example();
+        let created =
+            json!({"type":"response.created","response":{"id":"resp_9","model":"test-model"}});
+        let completed = json!({"type":"response.completed","response":{
+            "id":"resp_9","model":"test-model","status":"completed","output":[{
+                "type":"message","role":"assistant","content":[{"type":"output_text","text":"Bell"}]
+            }]
+        }});
+        let record = json!({
+            "type":"response.metadata","response_id":"resp_9","sequence_number":4,
+            "metadata":{"openai_chatgpt_moderation_metadata":{
+                "prompt":{"omnimod":{"protection_type":"sample","outputs":[{
+                    "is_blocked":false,"results":[{"category_flags":{"test":false}}]
+                }]}},
+                "generation":{}, "tool_call":{}, "tool_response":{}
+            }}
+        });
+        let stream = |event: &Value| {
+            format!(
+                "data: {created}\n\nevent: response.metadata\ndata: {event}\n\ndata: {completed}\n\n"
+            )
+        };
+        let activity = |req: &Value, s: &str, clean| {
+            observed_tool_activity(Some(req), s.as_bytes(), ResponseBodyFraming::Sse, clean)
+        };
+        assert_eq!(activity(&request, &stream(&record), true), Some(false));
+        assert_eq!(activity(&request, &stream(&record), false), None);
+        let ordinary = json!({"input":[{"role":"user","content":"Find the label."}]});
+        assert_eq!(activity(&ordinary, &stream(&record), true), None);
+        assert_eq!(
+            activity(&request, &format!("data: {record}\n\n"), true),
+            None
+        );
+        for (field, value) in [
+            ("type", json!("response.custom")),
+            ("response_id", json!("resp_10")),
+            ("sequence_number", json!("4")),
+            ("item", json!({"type":"function_call"})),
+            ("output", json!([])),
+        ] {
+            let mut invalid = record.clone();
+            invalid[field] = value;
+            assert_eq!(activity(&request, &stream(&invalid), true), None, "{field}");
+        }
+        for key in ["tool_call", "tool_response", "generation", "unknown"] {
+            let mut invalid = record.clone();
+            invalid["metadata"]["openai_chatgpt_moderation_metadata"][key] = json!({"detail":1});
+            assert_eq!(activity(&request, &stream(&invalid), true), None, "{key}");
+        }
+        let mut invalid = record.clone();
+        invalid["metadata"]["openai_chatgpt_moderation_metadata"]["prompt"]["omnimod"]["outputs"]
+            [0]["is_blocked"] = json!(true);
+        assert_eq!(activity(&request, &stream(&invalid), true), None);
+        let call = json!({"type":"response.output_item.done","output_index":0,
+            "item":{"type":"function_call","name":"test","arguments":"{}","call_id":"check"}});
+        let calls = stream(&record).replace(
+            "event: response.metadata",
+            &format!("data: {call}\n\nevent: response.metadata"),
+        );
+        assert_eq!(activity(&request, &calls, true), Some(true));
     }
 
     #[test]
