@@ -1620,12 +1620,13 @@ checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
 name = "noldor"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
  "anyhow",
  "async-trait",
+ "base64 0.23.1",
  "bincode",
  "blake3",
  "chrono",

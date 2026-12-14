@@ -5,6 +5,10 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.10] - 2026-12-14
+
+- Stream canonical Base64 audio into SHA-384 in the relay, verifier and offline proof checker. The decoder uses a 12 KiB scratch buffer and clears it on drop. Single-turn and two-turn digests, receipt layout and daemon protocol version 6 are unchanged.
+
 ## [0.4.9] - 2026-12-14
 
 - Added opt-in two-turn Codex audio proofs. The verifier and relay check the opening instruction, first reply, audio and follow-up instruction, and final reply in one continuous session. Private audits can reveal either turn.

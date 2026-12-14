@@ -2,11 +2,15 @@
 //! recording handoff. The relying party pins the context and checks the
 //! expected prompts, intermediate answer, signer, audio digest, task and output.
 
-use crate::base64;
 use crate::policy::parse_json_value_no_duplicate_keys;
 use crate::tls13::sha384_bytes;
+use ::base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha384};
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,12 +126,27 @@ pub(crate) fn commitment(
     })
 }
 
+// Decode complete quartets directly into a reusable, zeroized buffer. Only
+// the final block may have padding. Both engines reject nonzero trailing bits.
+const AUDIO_BLOCK: usize = 16 * 1024;
+
 fn audio_digest(encoded: &str) -> Option<String> {
-    let bytes = Zeroizing::new(base64::decode(encoded).ok()?);
-    if bytes.is_empty() || Zeroizing::new(base64::encode(&bytes)).as_str() != encoded {
+    if encoded.is_empty() || !encoded.len().is_multiple_of(4) {
         return None;
     }
-    Some(hex::encode(sha384_bytes(&bytes)))
+    let mut bytes = Zeroizing::new(vec![0_u8; AUDIO_BLOCK / 4 * 3]);
+    let mut hash = Sha384::new();
+    let mut blocks = encoded.as_bytes().chunks(AUDIO_BLOCK).peekable();
+    while let Some(block) = blocks.next() {
+        let engine = if blocks.peek().is_some() {
+            &STANDARD_NO_PAD
+        } else {
+            &STANDARD
+        };
+        let len = engine.decode_slice(block, &mut bytes).ok()?;
+        hash.update(&bytes[..len]);
+    }
+    Some(hex::encode(hash.finalize()))
 }
 
 // Both handoff requests must project to the same audio template. The user
@@ -369,6 +388,7 @@ impl AudioRequest {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::base64;
     use serde_json::json;
 
     const ENDPOINT: &str = "POST /backend-api/codex/responses HTTP/1.1";
@@ -482,6 +502,46 @@ pub(crate) mod tests {
         );
         record(&mut partial, 1, &second);
         assert!(partial.evidence(true).is_none());
+    }
+
+    #[test]
+    fn streamed_audio_digest_matches_canonical_encoding_across_block_edges() {
+        let quantum = AUDIO_BLOCK / 4 * 3;
+        for len in [
+            1,
+            2,
+            3,
+            257,
+            quantum - 2,
+            quantum - 1,
+            quantum,
+            quantum + 1,
+            2 * quantum - 1,
+            2 * quantum,
+            2 * quantum + 2,
+            1_000_003,
+        ] {
+            let source: Vec<_> = (0..len).map(|n| (n % 256) as u8).collect();
+            let encoded = base64::encode(&source);
+            assert_eq!(
+                audio_digest(&encoded),
+                Some(hex::encode(sha384_bytes(&source)))
+            );
+        }
+    }
+
+    #[test]
+    fn streamed_audio_preserves_strict_alphabet_padding_and_trailing_bits() {
+        for invalid in [
+            "", "YQ", "YQ=", "YQ===", "YQ==\n", "YQ==    ", "Y Q=", "YR==", "YWJ=", "YQ==YWJj",
+            "-_8=", "éé", "====",
+        ] {
+            assert_eq!(audio_digest(invalid), None);
+        }
+        let prefix = "QUJD".repeat(AUDIO_BLOCK / 4 - 1);
+        for tail in ["YQ==QUJD", "YWI=QUJD", "QUJDYR==", "QUJD-S8=", "QUJDQQ  "] {
+            assert_eq!(audio_digest(&format!("{prefix}{tail}")), None);
+        }
     }
 
     #[test]
