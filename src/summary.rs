@@ -2392,8 +2392,15 @@ impl SignedSummaryReceipt {
                     decode_sha384_hex(&last.context_sha384).context("invalid continuation context digest")?;
                     decode_sha384_hex(&last.audio_output_sha384).context("invalid audio answer digest")?;
                     decode_sha384_hex(&last.prompt_sha384).context("invalid follow-up prompt digest")?;
-                    self.payload.turns_count == 3 && self.payload.chain_verified
-                        && crate::audio_request::is_follow_up(task)
+                    if let Some(next) = &last.continuation {
+                        decode_sha384_hex(&next.output_sha384).context("invalid follow-up answer digest")?;
+                        decode_sha384_hex(&next.prompt_sha384).context("invalid continuation prompt digest")?;
+                        self.payload.turns_count == 4 && self.payload.chain_verified
+                            && crate::audio_request::has_continuation(task)
+                    } else {
+                        self.payload.turns_count == 3 && self.payload.chain_verified
+                            && task.is_some_and(|id| id.starts_with("audio-v3:"))
+                    }
                 } else {
                     self.payload.turns_count == 2 && crate::audio_request::is_handoff(task)
                 }
@@ -14519,14 +14526,22 @@ pub(crate) mod tests {
 
     #[test]
     fn websocket_audio_follow_up_binds_each_revealed_answer() -> Result<()> {
+        for fourth in [false, true] {
+            verify_audio_turns(fourth)?;
+        }
+        Ok(())
+    }
+
+    fn verify_audio_turns(fourth: bool) -> Result<()> {
         let keys = PqDualKeypair::generate()?;
         let vk = keys.verifying_key();
-        let requests = crate::audio_request::tests::follow_up_turns();
+        let requests = crate::audio_request::tests::continuation_turns();
+        let count = if fourth { 4 } else { 3 };
         let mut session = crate::audio_request::AudioSession::default();
         let mut turns = Vec::new();
-        let task = Some("audio-v3:illustration");
+        let task = Some(if fourth { "audio-v4:illustration" } else { "audio-v3:illustration" });
         let line = "WS /backend-api/codex/responses HTTP/1.1";
-        for (index, (request, answer)) in requests.iter().zip(["Stripe", "Reed", "Three"]).enumerate() {
+        for (index, (request, answer)) in requests[..count].iter().zip(["Stripe", "Reed", "Three", "Coda"]).enumerate() {
             let response = serde_json::json!({"type":"response.completed","response":{
                 "id":format!("resp_{}", index + 1),"model":"test-model","status":"completed",
                 "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":answer}]}]
@@ -14537,7 +14552,8 @@ pub(crate) mod tests {
             session.record(index, task, "chatgpt.com", line, Some(request), &hex::encode(sha384_bytes(answer.as_bytes())));
         }
         let root = compute_merkle_root_sha384(&turns.iter().map(|t| compute_turn_leaf_sha384(&t.leaf)).collect::<Vec<_>>());
-        let mut payload = make_sample_summary(3, root, requests[0]["input"][1]["content"][0]["text"].as_str(), Some("Three"));
+        let mut payload = make_sample_summary(count, root, requests[0]["input"][1]["content"][0]["text"].as_str(),
+            Some(if fourth { "Coda" } else { "Three" }));
         payload.host = "chatgpt.com".into();
         payload.task_id = task.map(str::to_owned);
         payload.initial_prompt_text = None;
@@ -14551,13 +14567,22 @@ pub(crate) mod tests {
             turns,
         };
         let signed = SignedSummaryReceipt::sign(payload.clone(), &keys)?;
-        for indices in [&[1][..], &[2], &[3], &[1, 2, 3]] {
+        let all = [1, 2, 3, 4];
+        for indices in all[..count].chunks(1).chain(std::iter::once(&all[..count])) {
             let bundle = reveal_turns_from_archive(&signed, &archive, indices)?;
             assert_eq!(verify_revealed_turns(&signed, &bundle, Some(&vk))?, indices.len());
         }
         let mut truncated = payload.clone();
         truncated.turns_count = 2;
         assert!(SignedSummaryReceipt::sign(truncated, &keys)?.verify(Some(&vk)).is_err());
+        if fourth {
+            let bundle = reveal_turns_from_archive(&signed, &archive, &[3])?;
+            let mut tampered = payload.clone();
+            let follow = tampered.audio_request.as_mut().unwrap().handoff.as_mut().unwrap().follow_up.as_mut().unwrap();
+            follow.continuation.as_mut().unwrap().output_sha384 = "a".repeat(96);
+            let changed = SignedSummaryReceipt::sign(tampered, &keys)?;
+            assert!(verify_revealed_turns(&changed, &bundle, Some(&vk)).is_err());
+        }
         let bundle = reveal_turns_from_archive(&signed, &archive, &[2])?;
         let handoff = payload.audio_request.as_mut().unwrap().handoff.as_mut().unwrap();
         handoff.follow_up.as_mut().unwrap().audio_output_sha384 = "f".repeat(96);

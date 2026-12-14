@@ -526,7 +526,7 @@ struct RelayArgs {
     forbid_pii: Vec<String>,
     /// Optional anti-Sybil task identifier bound into attested receipts and per-task account nullifiers.
     /// For Codex audio use audio-v1: for a single request or audio-v2: for a two-turn handoff.
-    /// Use audio-v3: for a WebSocket handoff followed by a text turn in the same thread.
+    /// Use audio-v3: for one text follow-up or audio-v4: for two after a WebSocket audio handoff.
     #[arg(long)]
     task_id: Option<String>,
     /// Hold decrypted response plaintext on Verifier until nullifier checks and Dual-PQ signing succeed.
@@ -8391,7 +8391,7 @@ async fn handle_local_ws_socket(
         );
 
         let mut local_decoder = WsStreamDecoder::new(true);
-        let mut audio_turns = noldor::audio_request::FollowUpGuard::default();
+        let mut audio_turns = noldor::audio_request::FollowUpGuard::for_task(ws_session.task_id());
         loop {
             enum WsLoopEvent {
                 Shutdown,
@@ -9496,7 +9496,7 @@ async fn handle_local_relay_socket(
         {
             raw_head.zeroize();
             write_json_http_error(&mut local_sock, "409 Conflict", "audio_session_required",
-                "audio-v3 requires one continuous WebSocket session").await;
+                "Audio follow-ups require one continuous WebSocket session").await;
             break;
         }
         if is_websocket_upgrade_request(&raw_head) {

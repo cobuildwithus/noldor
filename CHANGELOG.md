@@ -5,6 +5,10 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.13] - 2026-12-14
+
+- Support two sequential text follow-ups after one audio upload with `audio-v4:`. The summary and selective proofs bind each answer and the next question. Existing audio proofs retain their original format.
+
 ## [0.4.12] - 2026-12-14
 
 - Add optional `audio-v3:` proofs for a text follow-up after a single MP3 upload. The relay and verifier check all three turns on one Codex WebSocket. The signed summary binds the listening response and the follow-up to the recording. Existing audio modes and daemon protocol v6 remain compatible.

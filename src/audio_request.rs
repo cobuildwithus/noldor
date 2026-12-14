@@ -37,6 +37,17 @@ pub struct AudioFollowUp {
     pub context_sha384: String,
     pub audio_output_sha384: String,
     pub prompt_sha384: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<AudioContinuation>,
+}
+
+/// The preceding answer and the question asked after it. The last answer
+/// remains in the summary's final_output_sha384.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioContinuation {
+    pub output_sha384: String,
+    pub prompt_sha384: String,
 }
 
 const ENDPOINT: &str = "POST /backend-api/codex/responses HTTP/1.1";
@@ -51,7 +62,11 @@ pub fn is_handoff(task: Option<&str>) -> bool {
 }
 
 pub fn is_follow_up(task: Option<&str>) -> bool {
-    task.is_some_and(|id| id.starts_with("audio-v3:"))
+    task.is_some_and(|id| id.starts_with("audio-v3:")) || has_continuation(task)
+}
+
+pub(crate) fn has_continuation(task: Option<&str>) -> bool {
+    task.is_some_and(|id| id.starts_with("audio-v4:"))
 }
 
 fn uuid(s: &str) -> bool {
@@ -340,7 +355,7 @@ impl Opening {
     }
 }
 
-// The opening carries the developer prefix. Both continuations must be
+// The opening carries the developer prefix. Continuations must be
 // one-item deltas. Never accept a repeated transcript, even on reconnect.
 fn ws_input(index: usize, body: &Value) -> Option<(&[Value], &Value, &str)> {
     if body["type"] != "response.create" || body.get("generate").is_some() {
@@ -359,7 +374,7 @@ fn ws_input(index: usize, body: &Value) -> Option<(&[Value], &Value, &str)> {
             encoded_audio(user)?;
             user["content"][1]["text"].as_str()?
         }
-        2 => opening_text(user)?,
+        2 | 3 => opening_text(user)?,
         _ => return None,
     };
     Some((&[], user, text))
@@ -371,9 +386,14 @@ fn ws_input(index: usize, body: &Value) -> Option<(&[Value], &Value, &str)> {
 pub struct FollowUpGuard {
     next: usize,
     warmed: bool,
+    continuation: bool,
 }
 
 impl FollowUpGuard {
+    pub fn for_task(task: Option<&str>) -> Self {
+        Self { continuation: has_continuation(task), ..Self::default() }
+    }
+
     pub fn accept(&mut self, bytes: &[u8]) -> bool {
         let Ok(request) = parse_json_value_no_duplicate_keys(bytes) else {
             return false;
@@ -382,7 +402,7 @@ impl FollowUpGuard {
             self.warmed = true;
             return true;
         }
-        if ws_input(self.next, &request).is_none() {
+        if (self.next == 3 && !self.continuation) || ws_input(self.next, &request).is_none() {
             return false;
         }
         self.next += 1;
@@ -406,7 +426,7 @@ pub(crate) struct AudioSession {
 }
 
 impl AudioSession {
-    fn record_ws(&mut self, index: usize, body: &Value, answer: &str) -> Option<()> {
+    fn record_ws(&mut self, index: usize, body: &Value, answer: &str, continuation: bool) -> Option<()> {
         let prior = self.ws.take();
         let (prefix, user, prompt) = ws_input(index, body)?;
         let template = template_digest(body, prefix, user, true)?;
@@ -425,16 +445,31 @@ impl AudioSession {
                             context_sha384: template,
                             audio_output_sha384: answer.to_owned(),
                             prompt_sha384: String::new(),
+                            continuation: None,
                         }),
                     },
                 });
             }
-            (2, Some(WsProgress::Heard { context, audio, mut handoff })) => {
-                let last = handoff.follow_up.as_mut()?;
-                if last.context_sha384 != template {
+            (2 | 3, Some(WsProgress::Heard { context, audio, mut handoff })) => {
+                let follow = handoff.follow_up.as_mut()?;
+                if follow.context_sha384 != template {
                     return None;
                 }
-                last.prompt_sha384 = digest(prompt);
+                match (index, &mut follow.continuation) {
+                    (2, None) => {
+                        follow.prompt_sha384 = digest(prompt);
+                        if continuation {
+                            follow.continuation = Some(AudioContinuation {
+                                output_sha384: answer.to_owned(),
+                                prompt_sha384: String::new(),
+                            });
+                            self.ws = Some(WsProgress::Heard { context, audio, handoff });
+                            return Some(());
+                        }
+                    }
+                    (3, Some(next)) if continuation => next.prompt_sha384 = digest(prompt),
+                    _ => return None,
+                }
                 self.evidence = Some(AudioRequest {
                     context_sha384: context,
                     audio_sha384: audio,
@@ -459,7 +494,7 @@ impl AudioSession {
         let prior = self.opening.take();
         if is_follow_up(task) {
             if let Some(body) = body.filter(|_| host == "chatgpt.com" && line == WS_ENDPOINT) {
-                self.record_ws(index, body, answer);
+                self.record_ws(index, body, answer, has_continuation(task));
             } else {
                 self.ws = None;
             }
@@ -517,7 +552,10 @@ impl AudioRequest {
                 0 => digest(text) == initial && answer == handoff.first_output_sha384,
                 1 => digest(text) == handoff.audio_prompt_sha384 && answer == last.audio_output_sha384
                     && encoded_audio(user).and_then(audio_digest).as_ref() == Some(&self.audio_sha384),
-                2 => digest(text) == last.prompt_sha384 && answer == output,
+                2 => digest(text) == last.prompt_sha384
+                    && answer == last.continuation.as_ref().map_or(output, |next| next.output_sha384.as_str()),
+                3 => last.continuation.as_ref().is_some_and(|next| digest(text) == next.prompt_sha384)
+                    && answer == output,
                 _ => false,
             };
         }
@@ -588,6 +626,50 @@ pub(crate) mod tests {
         let last = json!({"type":"response.create","previous_response_id":"resp_2",
             "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Which octave?"}]}]});
         [first, audio, last]
+    }
+
+    pub(crate) fn continuation_turns() -> [Value; 4] {
+        let [first, audio, third] = follow_up_turns();
+        let fourth = json!({"type":"response.create","previous_response_id":"resp_3",
+            "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Mark the changes."}]}]});
+        [first, audio, third, fourth]
+    }
+
+    #[test]
+    fn continuation_requires_four_ordered_turns_and_the_same_template() {
+        let task = Some("audio-v4:fixture");
+        let turns = continuation_turns();
+        let mut gate = FollowUpGuard::for_task(task);
+        let send = |g: &mut FollowUpGuard, req: &Value| g.accept(&serde_json::to_vec(req).unwrap());
+        for req in &turns[..3] {
+            assert!(send(&mut gate, req));
+        }
+        assert!(!send(&mut gate, &turns[1]));
+        assert!(send(&mut gate, &turns[3]));
+        assert!(!send(&mut gate, &turns[3]));
+
+        let record = |requests: &[Value]| {
+            let mut state = AudioSession::default();
+            for (i, req) in requests.iter().enumerate() {
+                state.record(i, task, "chatgpt.com", WS_ENDPOINT, Some(req), &digest(&format!("cue {i}")));
+            }
+            state.evidence(true).cloned()
+        };
+        assert!(record(&turns[..3]).is_none());
+        let signed = record(&turns).unwrap();
+        let follow = signed.handoff.unwrap().follow_up.unwrap();
+        assert_eq!(follow.audio_output_sha384, digest("cue 1"));
+        let last = follow.continuation.unwrap();
+        assert_eq!(last.output_sha384, digest("cue 2"));
+        assert_eq!(last.prompt_sha384, digest("Mark the changes."));
+        let mut extra = turns.to_vec();
+        extra.push(turns[3].clone());
+        assert!(record(&extra).is_none());
+        let mut changed = turns.clone();
+        changed[3]["instructions"] = json!("Different template");
+        assert!(record(&changed).is_none());
+        changed[3] = turns[1].clone();
+        assert!(record(&changed).is_none());
     }
 
     #[test]
