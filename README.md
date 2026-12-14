@@ -356,6 +356,32 @@ The two requests must project to the same reviewed audio template. Each user mes
 
 Check the context against an independently reviewed template digest, check the expected prompt and task, and require an explicit negative tool activity result if tool use is forbidden. This evidence does not confer the pure-inference tier. It does not authenticate the conversation that launched the client or establish the source of the recording.
 
+### Signed public HTTPS downloads
+
+Use `noldor fetch` for a public resource that an agent or script needs. Enable this on a verifier with `noldor verifier --artifacts` in addition to its existing options. The local process opens a connection to the public host on port 443. The pinned verifier performs TLS 1.3 with WebPKI certificate checks, sends a credential-free HTTP/1.1 GET, checks the response and signs its digest. The client checks the signature, requested operation and output before writing new private files.
+
+For example, use an independently trusted public key and a fresh task ID in a private directory.
+
+```sh
+url=https://www.rfc-editor.org/rfc/rfc9110.txt
+task=$(openssl rand -hex 16)
+noldor fetch --verifier verifier.westmarch.org:9444 --verifier-pubkey ./pin.json \
+  --task-id "$task" --source "$url" --out ./spec.txt
+noldor verify-artifact --verifier-pubkey ./pin.json --receipt ./spec.txt.receipt.json \
+  --file ./spec.txt --task-id "$task" --source "$url" \
+  --policy https-get-v1 --transform identity-v1
+```
+
+- Only explicit fetches get a receipt. Other processes and tool calls remain outside its scope. The public URL (including the query), task ID and byte counts appear in the receipt. The verifier sees the entire response. Use public data only. Keep secrets, temporary download links and private identifiers out of these arguments.
+- The default policy accepts a direct, complete HTTP 200 response with identity encoding and either Content-Length or chunked framing. It rejects redirects, partial content, empty bodies and files over 24 MiB. Use a lowercase DNS name and an unescaped path. Exit code 3 indicates an unsupported or unavailable source. Code 4 indicates a busy verifier or a rate limit.
+- The `noldor-artifact-v1` receipt signs the ordered JSON payload prefixed by the protocol name and a zero byte. It uses the same two signing keys as model receipts. The default identity transform preserves the SHA-384 digest and length. Omitting `--file` checks only the signed statement. Pin the expected task, URL, policy and transform when accepting someone else's proof. Link it to another receipt by checking that receipt's task and signed input digest against the output digest here.
+
+#### Optional media support
+
+The `youtube-opus-251-v1` policy accepts a canonical public watch URL. It requires the matching playable video, a single original Opus stream and a direct media URL issued in the authenticated page. It fetches the complete stream and checks the advertised byte count. A page without a usable direct address cannot establish the media source. The temporary media URL stays out of the receipt.
+
+For `--transform mp3-160k-v1`, run the [conversion worker](scripts/noldor-artifact-worker.service) under its own unprivileged system account with FFmpeg installed. Give only the verifier supplementary membership in the worker's group. Set `--artifact-worker /run/noldor-codec/worker.sock` on the verifier to enable downloads and conversion. Keep the worker isolated from signing keys and the network. The signed input identifies the WebM bytes, and the signed output identifies the exact MP3. The default GET requires no worker or media tooling.
+
 ## Security Model & Scope
 
 - **What a compromised Verifier CANNOT do:** steal user OAuth tokens / API keys / cookies (never leave the user's machine; hidden in QS-2 + MASCOT OLE-GHASH), forge Record 0 headers, or silently tamper with request bodies (detected by signed close-time `Z`-audit, or prevented outright under `--strict-body-zk`).
@@ -371,7 +397,7 @@ Check the context against an independently reviewed template digest, check the e
 
 | Axis | Current Value | Where | Compatibility Contract |
 |---|---|---|---|
-| **Crate & CLI SemVer** | `0.4.10` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
+| **Crate & CLI SemVer** | `0.4.11` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
 | **Receipt Schemas** | `noldor-cnsa2-v1`, `noldor-cnsa2-summary-v1` | `NoldorReceipt.protocol`, `NoldorSummaryReceipt.protocol` | Additive optional fields stay on `v1`; separate Dual-PQ signing domains prevent cross-schema replay. |
 | **Daemon Wire Protocol** | `6` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Checked during `DaemonHello`; incompatible Relay/Verifier wire versions fail fast with an explicit mismatch error. |
 

@@ -346,6 +346,37 @@ enum Cmd {
     /// Run the persistent Post-Quantum Verifier daemon (`ML-DSA-87 + SLH-DSA-SHA2-256f`).
     Verifier(VerifierArgs),
 
+    /// Fetch a public HTTPS artifact and verify a signed receipt for its exact bytes.
+    Fetch(FetchArgs),
+
+    /// Verify a public artifact receipt and optional output file offline.
+    VerifyArtifact {
+        #[arg(long)]
+        receipt: PathBuf,
+        #[arg(long)]
+        verifier_pubkey: PathBuf,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Require the signed URL to match this exact public source.
+        #[arg(long)]
+        source: Option<String>,
+        /// Require this task, for example a reservation or challenge.
+        #[arg(long)]
+        task_id: Option<String>,
+        /// Require the expected source policy.
+        #[arg(long)]
+        policy: Option<String>,
+        /// Require the expected output transform.
+        #[arg(long)]
+        transform: Option<String>,
+    },
+
+    /// Run an isolated, unprivileged local transform worker.
+    ArtifactWorker {
+        #[arg(long)]
+        socket: PathBuf,
+    },
+
     /// Run the local HTTP/1.1 & WebSocket Relay for Claude Code / Codex / Antigravity with persistent upstream TLS 1.3 pooling.
     Relay(RelayArgs),
 
@@ -364,7 +395,40 @@ enum Cmd {
 }
 
 #[derive(clap::Args)]
+struct FetchArgs {
+    /// A public HTTPS URL. The full URL is signed and disclosed, including its query.
+    #[arg(long)]
+    source: String,
+    /// Bind the proof to a caller-assigned task. Defaults to a fresh random ID.
+    #[arg(long)]
+    task_id: Option<String>,
+    /// Source policy. The default sends a single public GET with no credentials.
+    #[arg(long, default_value = noldor::artifact::GET)]
+    policy: String,
+    /// Output transform. The default returns the original bytes.
+    #[arg(long, default_value = noldor::artifact::IDENTITY)]
+    transform: String,
+    #[arg(long, default_value = "127.0.0.1:7443")]
+    verifier: String,
+    /// Independently trusted verifier public key.
+    #[arg(long)]
+    verifier_pubkey: PathBuf,
+    /// New output file. Existing files are never overwritten.
+    #[arg(long)]
+    out: PathBuf,
+    /// Defaults to the output name followed by .receipt.json.
+    #[arg(long)]
+    receipt: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
 struct VerifierArgs {
+    /// Enable receipts for credential-free public HTTPS fetches.
+    #[arg(long)]
+    artifacts: bool,
+    /// Enable artifacts and use a separate Unix socket worker for audio conversion.
+    #[arg(long)]
+    artifact_worker: Option<PathBuf>,
     #[command(flatten)]
     fleet: FleetOptions,
     /// TCP listen address for Relay daemon connections.
@@ -759,12 +823,104 @@ async fn run_cli() -> Result<()> {
 
     match cli.cmd {
         Cmd::Verifier(args) => cmd_verifier(args).await,
+        Cmd::Fetch(args) => match cmd_fetch(args).await {
+            Err(error) if error.is::<noldor::artifact::Unavailable>() => {
+                eprintln!("public artifact unavailable or unsupported");
+                std::process::exit(3);
+            }
+            Err(error) if error.is::<noldor::artifact::Busy>() => {
+                eprintln!("verifier busy or public source rate limited");
+                std::process::exit(4);
+            }
+            result => result,
+        },
+        Cmd::ArtifactWorker { socket } => noldor::artifact::codec::serve(&socket).await,
+        Cmd::VerifyArtifact {
+            receipt,
+            verifier_pubkey,
+            file,
+            source,
+            task_id,
+            policy,
+            transform,
+        } => {
+            let key = load_verifying_key(&verifier_pubkey)?;
+            let raw = read_bounded_regular_file_nofollow(&receipt, 256 << 10)?;
+            let proof: noldor::artifact::SignedReceipt = serde_json::from_slice(&raw)
+                .map_err(|_| anyhow::anyhow!("invalid artifact receipt"))?;
+            let p = &proof.payload;
+            for (expected, actual) in [
+                (source, &p.source),
+                (task_id, &p.task_id),
+                (policy, &p.policy),
+                (transform, &p.transform),
+            ] {
+                if expected.as_ref().is_some_and(|value| value != actual) {
+                    bail!("artifact does not match the expected request");
+                }
+            }
+            let output = file
+                .as_ref()
+                .map(|path| {
+                    read_bounded_regular_file_nofollow(path, noldor::artifact::MAX_OUTPUT)
+                        .map(Zeroizing::new)
+                })
+                .transpose()?;
+            proof.verify(&key, output.as_ref().map(|b| b.as_slice()))?;
+            println!(
+                "{}",
+                serde_json::json!({"verified":true,"file_checked":file.is_some(),"output_sha384":proof.payload.output_sha384})
+            );
+            Ok(())
+        }
         Cmd::Relay(args) => cmd_relay(args).await,
         Cmd::Run(args) => cmd_run(args).await,
         Cmd::Verify(args) => cmd_verify(args),
         Cmd::Reveal(args) => cmd_reveal(args),
         Cmd::SelfBench(args) => cmd_self_bench(args).await,
     }
+}
+
+async fn cmd_fetch(args: FetchArgs) -> Result<()> {
+    let key = load_verifying_key(&args.verifier_pubkey)?;
+    let receipt_path = args.receipt.unwrap_or_else(|| {
+        let mut name = args.out.as_os_str().to_os_string();
+        name.push(".receipt.json");
+        PathBuf::from(name)
+    });
+    validate_distinct_paths(&[
+        ("--out", &args.out),
+        ("--receipt", &receipt_path),
+        ("--verifier-pubkey", &args.verifier_pubkey),
+    ])?;
+    for path in [&args.out, &receipt_path] {
+        ensure_not_reserved_run_lock_target(path, "artifact file")?;
+        if path.try_exists()? {
+            bail!("artifact output already exists");
+        }
+    }
+    let request = noldor::artifact::Request {
+        source: args.source,
+        task_id: args
+            .task_id
+            .unwrap_or_else(|| hex::encode(rand::random::<[u8; 16]>())),
+        policy: args.policy,
+        transform: args.transform,
+    };
+    let spec = parse_verifier_endpoint_spec(&args.verifier)?;
+    let verifier = resolve_verifier_endpoint_spec(&spec).await?;
+    let (proof, output) = request.fetch(verifier, &key).await?;
+    noldor::summary::write_new_private_file_synced(&args.out, &output, "artifact")?;
+    noldor::summary::write_new_private_file_synced(
+        &receipt_path,
+        &serde_json::to_vec(&proof)?,
+        "artifact receipt",
+    )?;
+    println!(
+        "{}",
+        serde_json::json!({"verified":true,"output_bytes":output.len(),"output_sha384":proof.payload.output_sha384})
+    );
+    Ok(())
 }
 
 // ============================================================================
@@ -1544,6 +1700,8 @@ impl Drop for PerIpConnGuard {
 
 async fn cmd_verifier(args: VerifierArgs) -> Result<()> {
     let VerifierArgs {
+        artifacts,
+        artifact_worker,
         mut fleet,
         listen,
         key_file,
@@ -1656,6 +1814,9 @@ async fn cmd_verifier(args: VerifierArgs) -> Result<()> {
         .with_model_policy(model_policy.clone())
         .with_zero_retention(summary_only)
         .with_redact_summary_text(redact_summary_text);
+    if artifacts || artifact_worker.is_some() {
+        config = config.with_artifact(Arc::new(noldor::artifact::Config::new(artifact_worker)));
+    }
     if fleet.prewarm_qs1_cots > noldor::protocol::MAX_PREWARM_QS1_COTS
         || fleet.prewarm_qs2_cots > noldor::protocol::MAX_PREWARM_QS2_COTS
     {

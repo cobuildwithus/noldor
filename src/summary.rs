@@ -7808,7 +7808,7 @@ where
 }
 
 
-fn write_new_private_file_synced(path: &Path, data: &[u8], label: &str) -> Result<()> {
+pub fn write_new_private_file_synced(path: &Path, data: &[u8], label: &str) -> Result<()> {
     #[cfg(not(unix))]
     {
         let _ = (data, label);

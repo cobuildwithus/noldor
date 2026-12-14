@@ -1,0 +1,36 @@
+[Unit]
+Description=Noldor isolated audio conversion worker
+
+[Service]
+Type=exec
+User=noldor-codec
+Group=noldor-codec
+RuntimeDirectory=noldor-codec
+RuntimeDirectoryMode=0750
+UMask=0007
+ExecStart=/usr/local/bin/noldor artifact-worker --socket /run/noldor-codec/worker.sock
+ExecStartPost=/bin/sh -c 'until test -S /run/noldor-codec/worker.sock; do sleep 0.1; done'
+TimeoutStartSec=10
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+LimitCORE=0
+MemoryMax=384M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

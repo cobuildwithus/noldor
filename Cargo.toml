@@ -1,6 +1,6 @@
 [package]
 name = "noldor"
-version = "0.4.10"
+version = "0.4.11"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -20,14 +20,14 @@ clmul = { path = "crates/clmul" }
 mpz-fields = { path = "crates/mpz-fields" }
 
 [features]
-postgres = ["dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:deadpool-postgres", "dep:rustls", "dep:webpki-roots", "dep:rustls-pemfile"]
+postgres = ["dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:deadpool-postgres", "dep:rustls", "dep:rustls-pemfile"]
 
 [dependencies]
 tokio-postgres = { version = "0.7", optional = true }
 tokio-postgres-rustls = { version = "0.13", optional = true }
 deadpool-postgres = { version = "0.14", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
-webpki-roots = { version = "1", optional = true }
+webpki-roots = "1"
 rustls-pemfile = { version = "2", optional = true }
 tlsn-core = { git = "https://github.com/tlsnotary/tlsn", rev = "40a069565a2eaecbb5e691dbc634be20e8498daf", features = ["mozilla-certs"] }
 tlsn-tls-core = { git = "https://github.com/tlsnotary/tlsn", rev = "40a069565a2eaecbb5e691dbc634be20e8498daf" }

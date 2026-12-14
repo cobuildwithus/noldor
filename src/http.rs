@@ -3828,8 +3828,7 @@ impl HttpResponseStreamTracker {
         self.framing_only
     }
 
-    #[cfg(test)]
-    fn with_limits(method: &str, max_body_bytes: usize, max_wire_bytes: usize) -> Self {
+    pub(crate) fn with_limits(method: &str, max_body_bytes: usize, max_wire_bytes: usize) -> Self {
         let mut s = Self::for_method(method);
         s.max_body_bytes = max_body_bytes;
         s.max_wire_bytes = max_wire_bytes;
@@ -4254,6 +4253,31 @@ impl HttpResponseStreamTracker {
             keep_alive: self.keep_alive,
         };
         Ok((metadata, decoded_body))
+    }
+
+    /// Take a complete, explicitly framed HTTP/1.1 entity without interpreting
+    /// binary data as model output. Callers check the content coding separately.
+    pub(crate) fn into_framed_body(mut self) -> Result<Zeroizing<Vec<u8>>> {
+        if self.framing_only
+            || !self.is_complete()
+            || !self
+                .status_line
+                .as_deref()
+                .is_some_and(|s| s.starts_with("HTTP/1.1 "))
+        {
+            bail!("expected a complete HTTP/1.1 response");
+        }
+        match &mut self.framing {
+            ResponseFraming::ContentLength(len) => {
+                let mut body = Zeroizing::new(std::mem::take(&mut self.raw));
+                body.copy_within(self.body_start..self.body_start + *len, 0);
+                body[*len..].zeroize();
+                body.truncate(*len);
+                Ok(body)
+            }
+            ResponseFraming::Chunked(st) => Ok(Zeroizing::new(std::mem::take(&mut st.decoded_body))),
+            _ => bail!("expected an explicitly framed response body"),
+        }
     }
 
     /// Validate framing and content decoding before handing off any bytes.

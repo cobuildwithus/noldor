@@ -5,6 +5,11 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.11] - 2026-12-14
+
+- Add `noldor fetch` and `verify-artifact` for signed public HTTPS downloads. Bind the URL, task, policy, byte lengths, SHA-384 digests and time to the pinned verifier. Existing inference receipts and daemon v6 framing are unchanged.
+- Add optional direct public YouTube stream resolution and isolated WebM-to-MP3 conversion. A missing link from the authenticated watch page stops the download.
+
 ## [0.4.10] - 2026-12-14
 
 - Stream canonical Base64 audio into SHA-384 in the relay, verifier and offline proof checker. The decoder uses a 12 KiB scratch buffer and clears it on drop. Single-turn and two-turn digests, receipt layout and daemon protocol version 6 are unchanged.

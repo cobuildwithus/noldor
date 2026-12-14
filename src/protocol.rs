@@ -242,7 +242,7 @@ pub const DEFAULT_PREWARM_QS2_COTS: usize = 100_000;
 const UPSTREAM_RECORD_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Timeout for the initial 1-RTT PQ transport handshake between Relay and Verifier.
-const PQ_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const PQ_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Timeout for reading an expected control message during an active handshake/turn.
 const CTRL_READ_TIMEOUT: Duration = Duration::from_secs(240);
@@ -399,14 +399,14 @@ impl Mux for MuxWrapper {
     }
 }
 
-struct MuxDriver {
+pub(crate) struct MuxDriver {
     should_close: Arc<AtomicBool>,
     waker: Arc<Mutex<Option<Waker>>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl MuxDriver {
-    async fn close(mut self) {
+    pub(crate) async fn close(mut self) {
         self.should_close.store(true, Ordering::Release);
         if let Ok(mut guard) = self.waker.lock() {
             if let Some(w) = guard.take() {
@@ -447,7 +447,7 @@ fn buffered_link(
     )
 }
 
-fn spawn_mux<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
+pub(crate) fn spawn_mux<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     stream: S,
 ) -> Result<(MuxHandleInner, MuxDriver)> {
     // Match one large mux payload to one authenticated transport chunk.
@@ -15823,6 +15823,8 @@ pub struct VerifierConfig {
     pub skip_per_conn_binding_check: bool,
     pq_handshake_sign_sem: Arc<Semaphore>,
     pq_session_sign_sem: Arc<Semaphore>,
+    /// Opt-in public artifact verification on its own authenticated mux streams.
+    artifact: Option<Arc<crate::artifact::Config>>,
     /// [R15-Pr-M7] Shared concurrency semaphore bounding synchronous hardware TEE attestation
     /// jobs across connections so timed-out `spawn_blocking` attest calls keep charging capacity
     /// until the blocking worker actually finishes.
@@ -15906,6 +15908,7 @@ impl VerifierConfig {
             skip_per_conn_binding_check: false,
             pq_handshake_sign_sem: Arc::new(Semaphore::new((cpus / 2).max(1))),
             pq_session_sign_sem: Arc::new(Semaphore::new(cpus)),
+            artifact: None,
             tee_attest_sem: Arc::new(Semaphore::new((cpus / 2).max(1))),
             require_commit_before_decrypt: false,
             model_policy: None,
@@ -15993,6 +15996,12 @@ impl VerifierConfig {
 
     pub fn with_pq_session_sign_concurrency(mut self, limit: usize) -> Self {
         self.pq_session_sign_sem = Arc::new(Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS)));
+        self
+    }
+
+    /// Enable the artifact service. Clones share the configured admission limit.
+    pub fn with_artifact(mut self, artifact: Arc<crate::artifact::Config>) -> Self {
+        self.artifact = Some(artifact);
         self
     }
 
@@ -18371,6 +18380,7 @@ async fn run_verifier_connection_with_timeouts(
     let mut turns_signed: u64 = 0;
     let mut connections_opened: u64 = 0;
     let mut consecutive_noop_msgs: usize = 0;
+    let mut artifact = config.artifact.as_deref();
 
     let loop_res: Result<()> = match timeout_at(link_deadline, Box::pin(async {
     loop {
@@ -18392,11 +18402,32 @@ async fn run_verifier_connection_with_timeouts(
             break;
         };
         let read_timeout = IDLE_CTRL_READ_TIMEOUT.min(remaining_link_time);
-        let Some(msg) =
-            recv_ctrl_opt_with_timeout::<_, ClientMsg>(&mut ctrl.stream, read_timeout).await?
-        else {
-            break;
+        // A link selects exactly one protocol after the pinned PQ handshake. Only
+        // the initial read can select the artifact service. Never mix artifact
+        // bytes with the inference transcript or change the v6 bincode framing.
+        let incoming = {
+            let command = recv_ctrl_opt_with_timeout::<_, ClientMsg>(&mut ctrl.stream, read_timeout);
+            if let Some(artifact) = artifact.take() {
+                let mut channel = mux_handle.new_stream(crate::artifact::link::CONTROL)?;
+                let mut version = [0u8];
+                tokio::select! {
+                    biased;
+                    result = command => result?,
+                    opened = channel.read_exact(&mut version) => {
+                        opened?;
+                        connections_opened = Box::pin(crate::artifact::link::serve(
+                            version[0], channel, &mux_handle, artifact,
+                            Arc::clone(&keypair), Arc::clone(&config.pq_session_sign_sem),
+                        )).await?;
+                        summaries_signed = u64::from(connections_opened != 0);
+                        break;
+                    }
+                }
+            } else {
+                command.await?
+            }
         };
+        let Some(msg) = incoming else { break };
         if link_started.elapsed() >= max_link_lifetime {
             let _ = send_ctrl_with_timeout(
                 &mut ctrl.stream,
@@ -28307,7 +28338,13 @@ impl SummaryPins {
 // IPv4) connection use the full upstream deadline. Only the winning socket
 // proceeds to the ordinary TLS handshake with the original hostname.
 async fn connect_upstream_tcp(host: &str, port: u16) -> io::Result<TcpStream> {
-    let mut addresses = tokio::net::lookup_host((host, port)).await?.peekable();
+    connect_resolved_tcp(tokio::net::lookup_host((host, port)).await?).await
+}
+
+pub(crate) async fn connect_resolved_tcp(
+    addresses: impl Iterator<Item = SocketAddr>,
+) -> io::Result<TcpStream> {
+    let mut addresses = addresses.peekable();
     let first = addresses.peek().ok_or_else(|| {
         io::Error::new(io::ErrorKind::AddrNotAvailable, "no upstream addresses")
     })?.is_ipv6();

@@ -6156,7 +6156,7 @@ fn is_allowed_passthrough_host(host: &str) -> bool {
     ALLOWED_PASSTHROUGH_HOSTS.contains(&lower.as_str())
 }
 
-fn is_globally_routable_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_globally_routable_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_globally_routable_v4(v4),
         IpAddr::V6(v6) => is_globally_routable_v6(v6),
