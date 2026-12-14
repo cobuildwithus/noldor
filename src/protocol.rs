@@ -6130,7 +6130,8 @@ impl AssistantTextStream {
     }
 }
 
-pub(crate) fn extract_assistant_text_from_response(response_body: &[u8]) -> String {
+/// Extract the primary assistant's text from a decoded provider response.
+pub fn extract_assistant_text_from_response(response_body: &[u8]) -> String {
     extract_assistant_text_from_response_with_framing(response_body, ResponseBodyFraming::Auto)
 }
 

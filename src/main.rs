@@ -13,6 +13,8 @@
 //! - `verify`     : Offline Dual-PQ receipt & multi-turn prefix-chain verifier.
 //! - `self-bench` : Built-in local end-to-end protocol benchmark.
 
+mod follow_up;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque, btree_map::Entry},
     net::{IpAddr, SocketAddr},
@@ -566,6 +568,14 @@ struct RunArgs {
     /// Read the UTF-8 prompt from a file.
     #[arg(long)]
     prompt_file: Option<PathBuf>,
+    /// Send another text prompt after the preceding answer in one Claude Code or AGY session.
+    /// Repeat in order. Requires tool-free turns and Noldor-managed CLI arguments.
+    #[arg(
+        long = "follow-up",
+        value_name = "TEXT",
+        conflicts_with_all = ["allow_tools", "extra_args", "unsafe_extra_args"]
+    )]
+    follow_ups: Vec<String>,
     /// Wall-clock limit for the provider CLI in seconds.
     #[arg(long)]
     timeout: Option<u64>,
@@ -10746,6 +10756,8 @@ struct RunSummaryOutput {
     anti_body_tamper_ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     cli_output: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    turn_outputs: Vec<String>,
     #[serde(skip_serializing_if = "is_false")]
     cli_output_redacted: bool,
     #[serde(skip_serializing_if = "is_false")]
@@ -11320,6 +11332,7 @@ fn verify_run_receipts_incremental(
     verifier_vk: &PqDualVerifyingKey,
     model_policy: Option<&ModelPolicy>,
     effective_summary_only: bool,
+    turn_outputs: Option<&[String]>,
     policy_errs: &mut BoundedErrorLog,
 ) -> Result<IncrementalRunReceiptVerification> {
     let mut receipt_files: Vec<String> = Vec::with_capacity(receipt_entries.len());
@@ -11386,6 +11399,14 @@ fn verify_run_receipts_incremental(
         // into the O(1)-receipt chain verifier (zero duplicate Dual-PQ signature verification or
         // zstd decoding!) and drop `rcpt` immediately before loading the next receipt.
         if is_primary {
+            if let Some(answers) = turn_outputs
+                && (!(200..300).contains(&auth.payload().response_status_code)
+                    || !answers
+                        .get(primary_chain_count)
+                        .is_some_and(|s| follow_up::matches_response(auth.response_body(), s)))
+            {
+                policy_errs.record("provider answer differs from signed response");
+            }
             primary_chain.push_authenticated(auth)?;
             primary_chain_count += 1;
         } else if !seen_any_primary
@@ -11414,6 +11435,9 @@ fn verify_run_receipts_incremental(
         fallback_policy.checked > 0
     };
 
+    if turn_outputs.is_some_and(|a| primary_chain_count != a.len()) {
+        policy_errs.record("missing or extra primary follow-up responses");
+    }
     let chain_report = if seen_any_primary {
         if primary_chain_count == 0 {
             None
@@ -12031,6 +12055,7 @@ fn verify_run_summaries_incremental(
     model_policy: Option<&ModelPolicy>,
     account_nullifiers: &mut Vec<String>,
     request_reasoning_efforts: &mut Vec<String>,
+    turn_outputs: Option<&[String]>,
     policy_errs: &mut BoundedErrorLog,
 ) -> Result<IncrementalRunSummaryVerification> {
     let mut summary_receipt_files: Vec<String> = Vec::with_capacity(summary_entries.len());
@@ -12041,7 +12066,7 @@ fn verify_run_summaries_incremental(
     let mut policy_checked_any = false;
     let mut audit_errors: Vec<String> = Vec::new();
 
-    for (_, sum_path, enc_path, _) in summary_entries {
+    for paths @ (_, sum_path, enc_path, _) in summary_entries {
         let (_resolved_sum_path, sum_rcpt) = load_signed_summary_receipt(sum_path)?;
         sum_rcpt
             .verify(Some(verifier_vk))
@@ -12073,6 +12098,11 @@ fn verify_run_summaries_incremental(
                     sum_path.display()
                 ));
             }
+        }
+        if let Some(answers) = turn_outputs
+            && follow_up::check_archive(&sum_rcpt, paths, answers).is_err()
+        {
+            policy_errs.record("follow-up answers differ from the verified session archive");
         }
         all_chain_verified &= sum_rcpt.payload.chain_verified;
         summaries_count = summaries_count.saturating_add(1);
@@ -12382,6 +12412,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         provider,
         prompt,
         prompt_file,
+        follow_ups,
         timeout: timeout_secs,
         out_dir,
         verifier,
@@ -12429,6 +12460,9 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         );
     }
     let prompt = read_run_prompt(provider, prompt, prompt_file)?;
+    follow_up::validate(provider, &prompt, &follow_ups)?;
+    let multi_turn = !follow_ups.is_empty();
+    let requested_turns = 1 + follow_ups.len();
     install_signal_handlers();
 
     if let Some(ref m) = model {
@@ -12876,12 +12910,13 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         reasoning_effort,
         allow_unsafe_extra_args: unsafe_extra_args,
     };
+    let initial_arg = (!multi_turn).then_some(prompt.as_str());
     let mut cmd = match provider {
         RunProvider::Claude => build_claude_command_with_run_options(
             &workspace,
             &relay_base_url,
             model.as_deref(),
-            Some(&prompt),
+            initial_arg,
             &extra_args,
             run_opts,
         )?,
@@ -12902,7 +12937,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
                 &proxy.proxy_url(),
                 proxy.ca_bundle_path(),
                 model.as_deref(),
-                Some(&prompt),
+                initial_arg,
                 &extra_args,
                 run_opts,
             )?
@@ -12911,7 +12946,10 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
     // [R9-SC-H1] Pipe BOTH child stdout AND child stderr (never inherit raw stderr directly!) so
     // provider human renderers (e.g. Codex) cannot leak prompt or response text to terminal/CI
     // logs before privacy auditing completes cleanly.
-    let pipe_prompt = provider_prompt_requires_stdin(provider, &prompt);
+    if multi_turn {
+        follow_up::configure(&mut cmd, provider);
+    }
+    let pipe_prompt = multi_turn || provider_prompt_requires_stdin(provider, &prompt);
     cmd.stdin(if pipe_prompt {
         Stdio::piped()
     } else {
@@ -12934,12 +12972,18 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         .and_then(|pid| libc::pid_t::try_from(pid).ok())
         .filter(|&pgid| pgid > 0);
 
-    let stdin_writer = child.stdin.take().map(|mut stdin| {
-        tokio::spawn(async move {
-            let prompt = Zeroizing::new(prompt);
-            stdin.write_all(prompt.as_bytes()).await
-        })
-    });
+    let (conversation, stdin_writer) = if multi_turn {
+        let stdin = child.stdin.take().context("missing provider stdin")?;
+        (Some((stdin, prompt, follow_ups)), None)
+    } else {
+        let writer = child.stdin.take().map(|mut stdin| {
+            tokio::spawn(async move {
+                let prompt = Zeroizing::new(prompt);
+                stdin.write_all(prompt.as_bytes()).await
+            })
+        });
+        (None, writer)
+    };
     let mut timed_out = false;
     let stop = async {
         let reason = tokio::select! {
@@ -12955,7 +12999,27 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
     let stdout_capture = Arc::new(StdMutex::new(SharedStdoutCapture::default()));
     let stdout_capture_task = stdout_capture.clone();
     let mut stdout_reader = tokio::spawn(async move {
-        if let Some(out) = stdout_pipe.take() {
+        let mut answers = Zeroizing::new(Vec::new());
+        let status = if let Some((stdin, first, rest)) = conversation {
+            let mut out = stdout_pipe.take().expect("provider stdout is piped");
+            match follow_up::drive(provider, &mut out, stdin, first, rest).await {
+                Ok(outputs) => {
+                    answers = outputs;
+                    // Audit the decoded answer bytes, never print CLI event metadata.
+                    let mut capture = stdout_capture_task.lock().expect("stdout capture");
+                    capture.captured = answers.join("\n").into_bytes();
+                    capture.eof_reached = true;
+                    capture.status()
+                }
+                Err(_) => {
+                    // stdin has closed. Drain any remaining diagnostics without publishing them.
+                    let _ = tokio::io::copy(&mut out, &mut tokio::io::sink()).await;
+                    let mut capture = stdout_capture_task.lock().expect("stdout capture");
+                    capture.read_error = Some("follow-up sequence failed".to_owned());
+                    capture.status()
+                }
+            }
+        } else if let Some(out) = stdout_pipe.take() {
             read_bounded_and_drain_into(out, MAX_CHILD_STDOUT_BYTES as usize, stdout_capture_task)
                 .await
         } else {
@@ -12963,7 +13027,8 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
                 g.eof_reached = true;
             }
             ChildStreamCaptureStatus::complete()
-        }
+        };
+        (status, answers)
     });
 
     let mut stderr_pipe = child.stderr.take();
@@ -13005,8 +13070,12 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
     };
     let mut cli_stdout_error: Option<String> = None;
     let mut cli_stdout_incomplete = false;
+    let mut answers = Zeroizing::new(Vec::new());
     let mut stdout_capture_status = match timeout(Duration::from_secs(5), &mut stdout_reader).await {
-        Ok(Ok(status)) => status,
+        Ok(Ok((status, outputs))) => {
+            answers = outputs;
+            status
+        }
         Ok(Err(join_err)) => {
             let msg = format!("child stdout reader task failed: {join_err}");
             warn!("[run] {msg}");
@@ -13310,6 +13379,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         &verifier_vk,
         model_policy.as_ref(),
         effective_summary_only,
+        (multi_turn && !effective_summary_only).then_some(answers.as_slice()),
         &mut policy_errs,
     )?;
     let receipt_files = inc_verify.receipt_files;
@@ -13330,6 +13400,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         model_policy.as_ref(),
         &mut account_nullifiers,
         &mut request_reasoning_efforts,
+        (multi_turn && effective_summary_only).then_some(answers.as_slice()),
         &mut policy_errs,
     )?;
     let summary_receipt_files = sum_verify.summary_receipt_files;
@@ -13424,7 +13495,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
             cli_stdout_error = audited_child.stream_capture_incomplete_reason;
         }
     }
-    let final_cli_output = audited_child.cli_output;
+    let mut final_cli_output = audited_child.cli_output;
     let cli_output_redacted = audited_child.cli_output_redacted;
 
     let login_failed = codex_login_failed(
@@ -13444,7 +13515,19 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
     }
 
     let duplicate_task = *duplicate_task_rx.borrow();
+    let follow_up_ok = !multi_turn
+        || (answers.len() == requested_turns
+            && exit_code == 0
+            && final_cli_output.is_some()
+            && if effective_summary_only {
+                sum_verify.summaries_count == 1 && sum_verify.total_turns_count == requested_turns
+            } else {
+                chain_report
+                    .as_ref()
+                    .is_some_and(|r| r.receipts_verified == requested_turns)
+            });
     let all_receipts_verified = produced_any
+        && follow_up_ok
         && !prompt_write_failed
         && !timed_out
         && !duplicate_task
@@ -13506,6 +13589,14 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
             }
         );
     }
+    let mut turn_outputs = Vec::new();
+    if multi_turn {
+        final_cli_output.zeroize();
+        if all_receipts_verified {
+            final_cli_output = answers.last().cloned();
+            turn_outputs = std::mem::take(&mut *answers);
+        }
+    }
     let summary = RunSummaryOutput {
         error_code: diagnostic.map(|d| d.0),
         error_reason: diagnostic.map(|d| d.1),
@@ -13535,7 +13626,8 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         audits,
         anti_body_tamper_ok,
         cli_output: final_cli_output,
-        cli_output_redacted,
+        turn_outputs,
+        cli_output_redacted: cli_output_redacted || (multi_turn && !all_receipts_verified),
         cli_output_incomplete: cli_stdout_incomplete,
         cli_output_error: cli_stdout_error,
     };
@@ -13621,6 +13713,9 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
     }
     if !produced_any {
         bail!("{provider:?} CLI exited without producing any attested receipts");
+    }
+    if !follow_up_ok {
+        bail!("follow-up answers did not match one complete verified conversation");
     }
     Ok(())
 }
@@ -18340,6 +18435,7 @@ mod tests {
                 &vk,
                 Some(&mp),
                 false,
+                None,
                 &mut policy_errs,
             )
             .expect("incremental offline receipt verification");
@@ -19154,11 +19250,13 @@ mod tests {
             let mp = ModelPolicy::from_parts(None, &["claude-opus-5-5".to_string()], None)
                 .unwrap()
                 .unwrap();
+            let entries = [(1, p0.clone()), (2, p1), (3, p2)];
             let res = verify_run_receipts_incremental(
-                &[(1, p0.clone()), (2, p1), (3, p2)],
+                &entries,
                 &vk,
                 Some(&mp),
                 false,
+                Some(&["world".into(), "done".into()]),
                 &mut policy_errs,
             )
             .expect("streaming multi-turn incremental receipt verification");
@@ -19169,6 +19267,15 @@ mod tests {
             assert!(chain.chain_verified, "2-turn primary chain must verify: {chain:?}");
             assert_eq!(chain.receipts_verified, 2);
 
+            for mismatched in [vec!["different".into(), "done".into()], vec!["world".into()]] {
+                let mut errors = BoundedErrorLog::default();
+                verify_run_receipts_incremental(
+                    &entries, &vk, Some(&mp), false, Some(&mismatched), &mut errors,
+                )
+                .unwrap();
+                assert!(!errors.is_empty(), "expected answer mismatch");
+            }
+
             // Fallback-only run (non-primary `count_tokens` only) streams through the fallback
             // chain verifier and fails closed (`chain_verified == false`) while counting 1 receipt.
             let mut fb_policy_errs = BoundedErrorLog::default();
@@ -19177,6 +19284,7 @@ mod tests {
                 &vk,
                 None,
                 false,
+                None,
                 &mut fb_policy_errs,
             )
             .expect("fallback-only streaming verification");
@@ -20805,6 +20913,7 @@ mod tests {
                 Some(&mp),
                 &mut nullifiers,
                 &mut efforts,
+                None,
                 &mut policy_errs,
             )
             .expect("streaming summary verification must pass");
@@ -21800,6 +21909,7 @@ mod tests {
                 &vk,
                 Some(&mp),
                 false,
+                None,
                 &mut policy_errs,
             )
             .expect("verify_run_receipts_incremental via push_authenticated must succeed");

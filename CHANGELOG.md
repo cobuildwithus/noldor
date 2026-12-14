@@ -5,6 +5,10 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.14] - 2026-12-14
+
+- Add repeatable `noldor run --follow-up` text prompts for Claude Code and Antigravity CLI. Keep one conversation open and wait for each result before sending the next prompt. Return ordered `turn_outputs` and the final `cli_output` only after checking the complete chain and each answer. Existing signed receipt formats and the verifier protocol are unchanged.
+
 ## [0.4.13] - 2026-12-14
 
 - Support two sequential text follow-ups after one audio upload with `audio-v4:`. The summary and selective proofs bind each answer and the next question. Existing audio proofs retain their original format.

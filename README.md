@@ -337,6 +337,21 @@ Summary receipts classify every session honestly into one of three `AssuranceTie
 
 ---
 
+### Text follow-ups with Claude Code and Antigravity CLI
+
+Use `noldor run` with `--provider claude` or `--provider agy`. Repeat `--follow-up` in the order you want the questions answered. For example, this local test asks for a choice and then asks about that choice twice.
+
+```sh
+noldor run --provider claude --out-dir ./proofs --summary-only \
+  --prompt 'Choose one of copper, tin or zinc. Give its name only.' \
+  --follow-up 'What is its chemical symbol?' \
+  --follow-up 'What is the atomic number of your choice?'
+```
+
+Noldor starts one CLI in streaming mode. Each successful result triggers the next message in the same conversation. The timeout covers the entire run. Tools and provider argument overrides are disabled for these runs. Use text only. Each provider controls how much prior context it sends upstream.
+
+On success, the JSON field `turn_outputs` contains the answers in order and `cli_output` contains the last one. Noldor checks each answer against the signed primary responses in the full receipts or the local archive of a signed summary. A failed turn, changed session, incomplete chain or mismatched answer withholds both fields. Treat the local output as private even with `--redact-summary-text`. The extra output array is omitted on single-prompt runs.
+
 ### Optional Codex audio evidence
 
 A task ID beginning with `audio-v1:` opts a Codex HTTP session into an optional signed `audio_request` field. This requires a single primary request, no continuation or steering warm-up, a developer-only prefix, then exactly one user message containing an inline MPEG audio block and one text block in that order. Unsupported shapes produce no audio evidence. A relying party that requires this property must reject a missing field and verify a pinned signing key.
@@ -354,7 +369,7 @@ For a dedicated two-turn session, use an `audio-v2:` task with keep-alive enable
 
 #### Asking a follow-up in the same session
 
-Send the next user message through the running CLI after its current answer finishes. A client driving Codex uses `turn/start` on the same app-server thread. Claude Code and Antigravity CLI expose streaming input in print mode through `--input-format stream-json --output-format stream-json`. Each CLI controls how much conversation history it sends upstream. Session continuity alone does not guarantee that media travels only once.
+For Codex, drive the app-server directly. The text-only `noldor run --follow-up` option for Claude Code and Antigravity CLI does not produce audio evidence.
 
 The `audio-v3:` proof is specific to Codex WebSockets. Start `noldor relay` with that task prefix and keep-alive enabled. Drive a fresh thread with three sequential `turn/start` calls. Wait for each `turn/completed` before asking the next question. The first exchange requests the recording. The second sends the MP3 and listening prompt. The third sends one text question. Keep the same thread and WebSocket open. The relay blocks HTTP fallback, reconnects and repeated audio for this task. The base64-encoded request must fit the 31 MiB fast-body limit.
 
@@ -407,7 +422,7 @@ For `--transform mp3-160k-v1`, run the [conversion worker](scripts/noldor-artifa
 
 | Axis | Current Value | Where | Compatibility Contract |
 |---|---|---|---|
-| **Crate & CLI SemVer** | `0.4.13` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
+| **Crate & CLI SemVer** | `0.4.14` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
 | **Receipt Schemas** | `noldor-cnsa2-v1`, `noldor-cnsa2-summary-v1` | `NoldorReceipt.protocol`, `NoldorSummaryReceipt.protocol` | Additive optional fields stay on `v1`; separate Dual-PQ signing domains prevent cross-schema replay. |
 | **Daemon Wire Protocol** | `6` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Checked during `DaemonHello`; incompatible Relay/Verifier wire versions fail fast with an explicit mismatch error. |
 
