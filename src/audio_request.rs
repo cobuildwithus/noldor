@@ -1,6 +1,6 @@
-//! Optional commitments for a single Codex audio request. The relying party
-//! must independently pin a reviewed context digest and verify the exact
-//! initial prompt, signer, audio digest, task and output.
+//! Optional commitments for an isolated Codex audio request or a two-turn
+//! recording handoff. The relying party pins the context and checks the
+//! expected prompts, intermediate answer, signer, audio digest, task and output.
 
 use crate::base64;
 use crate::policy::parse_json_value_no_duplicate_keys;
@@ -14,6 +14,25 @@ use zeroize::Zeroizing;
 pub struct AudioRequest {
     pub context_sha384: String,
     pub audio_sha384: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<AudioHandoff>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioHandoff {
+    pub first_output_sha384: String,
+    pub audio_prompt_sha384: String,
+}
+
+const ENDPOINT: &str = "POST /backend-api/codex/responses HTTP/1.1";
+
+fn digest(text: &str) -> String {
+    hex::encode(sha384_bytes(text.as_bytes()))
+}
+
+pub fn is_handoff(task: Option<&str>) -> bool {
+    task.is_some_and(|id| id.starts_with("audio-v2:"))
 }
 
 fn uuid(s: &str) -> bool {
@@ -91,22 +110,30 @@ pub(crate) fn commitment(
     line: &str,
     request: Option<&Value>,
 ) -> Option<AudioRequest> {
-    if !task?.starts_with("audio-v1:")
-        || host != "chatgpt.com"
-        || line != "POST /backend-api/codex/responses HTTP/1.1"
-    {
+    if !task?.starts_with("audio-v1:") || host != "chatgpt.com" || line != ENDPOINT {
         return None;
     }
     let body = request?;
     let (user, prefix, encoded) = isolated_input(body)?;
+    Some(AudioRequest {
+        context_sha384: context_digest(body, prefix, user)?,
+        audio_sha384: audio_digest(encoded)?,
+        handoff: None,
+    })
+}
+
+fn audio_digest(encoded: &str) -> Option<String> {
     let bytes = Zeroizing::new(base64::decode(encoded).ok()?);
     if bytes.is_empty() || Zeroizing::new(base64::encode(&bytes)).as_str() != encoded {
         return None;
     }
-    let audio_sha384 = hex::encode(sha384_bytes(&bytes));
-    drop(bytes);
+    Some(hex::encode(sha384_bytes(&bytes)))
+}
 
-    // Copy the small envelope only. Text is already bound by initial_prompt_sha384.
+// Both handoff requests must project to the same audio template. The user
+// blocks have strictly checked shapes and their text is committed separately.
+// Only copy the envelope, never the base64 input.
+fn context_digest(body: &Value, prefix: &[Value], user: &Value) -> Option<String> {
     let mut context = Value::Object(
         body.as_object()?
             .iter()
@@ -157,10 +184,186 @@ pub(crate) fn commitment(
     }
     context.sort_all_objects();
     let encoded = Zeroizing::new(serde_json::to_vec(&context).ok()?);
-    Some(AudioRequest {
-        context_sha384: hex::encode(sha384_bytes(&encoded)),
-        audio_sha384,
-    })
+    Some(hex::encode(sha384_bytes(&encoded)))
+}
+
+pub(crate) fn opening_text(user: &Value) -> Option<&str> {
+    let [block] = user.get("content")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let text = block.get("text")?.as_str()?;
+    (user["role"] == "user"
+        && user["type"] == "message"
+        && user
+            .as_object()?
+            .keys()
+            .all(|k| matches!(k.as_str(), "type" | "role" | "content" | "id"))
+        && block["type"] == "input_text"
+        && block.as_object()?.len() == 2
+        && !text.trim().is_empty())
+    .then_some(text)
+}
+
+fn opening(items: &[Value]) -> Option<(&[Value], &Value, &str)> {
+    let (user, prefix) = items.split_last()?;
+    let text = opening_text(user)?;
+    prefix
+        .iter()
+        .all(|item| item["role"] == "developer")
+        .then_some((prefix, user, text))
+}
+
+// Only a single visible, unannotated reply may intervene. No system updates,
+// additional user messages, tool items or opaque reasoning are accepted here.
+fn reply_text(reply: &Value) -> Option<&str> {
+    let [block] = reply.get("content")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let text = block.get("text")?.as_str()?;
+    let id = reply.get("id")?.as_str()?.strip_prefix("msg_")?;
+    (reply["type"] == "message"
+        && reply["role"] == "assistant"
+        && reply["status"] == "completed"
+        && reply["phase"] == "final_answer"
+        && reply.as_object()?.len() == 6
+        && (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        && block["type"] == "output_text"
+        && block.as_object()?.len() == 4
+        && block.get("annotations")?.as_array()?.is_empty()
+        && block.get("logprobs")?.as_array()?.is_empty()
+        && !text.trim().is_empty())
+    .then_some(text)
+}
+
+pub(crate) fn is_handoff_input(body: &Value) -> bool {
+    let Some(items) = body.get("input").and_then(Value::as_array) else {
+        return false;
+    };
+    opening(items).is_some()
+        || matches!(items.as_slice(), [start @ .., reply, audio]
+        if opening(start).is_some() && reply_text(reply).is_some() && encoded_audio(audio).is_some())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Opening {
+    context: String,
+    prompt: String,
+    answer: String,
+}
+
+impl Opening {
+    fn from_request(body: &Value, items: &[Value], answer: &str) -> Option<Self> {
+        let (prefix, user, text) = opening(items)?;
+        Some(Self {
+            context: context_digest(body, prefix, user)?,
+            prompt: digest(text),
+            answer: answer.to_owned(),
+        })
+    }
+
+    fn finish(&self, body: &Value) -> Option<AudioRequest> {
+        let [start @ .., reply, user] = body.get("input")?.as_array()?.as_slice() else {
+            return None;
+        };
+        let encoded = encoded_audio(user)?;
+        let replay = Self::from_request(body, start, &digest(reply_text(reply)?))?;
+        let (prefix, _, _) = opening(start)?;
+        if &replay != self || context_digest(body, prefix, user)? != self.context {
+            return None;
+        }
+        Some(AudioRequest {
+            context_sha384: self.context.clone(),
+            audio_sha384: audio_digest(encoded)?,
+            handoff: Some(AudioHandoff {
+                first_output_sha384: self.answer.clone(),
+                audio_prompt_sha384: digest(user["content"][1]["text"].as_str()?),
+            }),
+        })
+    }
+}
+
+// Keep only digests between turns. Both the verifier and the local relay
+// compute this state from their independently authenticated requests.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AudioSession {
+    opening: Option<Opening>,
+    evidence: Option<AudioRequest>,
+}
+
+impl AudioSession {
+    pub(crate) fn record(
+        &mut self,
+        index: usize,
+        task: Option<&str>,
+        host: &str,
+        line: &str,
+        body: Option<&Value>,
+        answer: &str,
+    ) {
+        self.evidence = None;
+        let prior = self.opening.take();
+        if !is_handoff(task) {
+            if index == 0 {
+                self.evidence = commitment(task, host, line, body);
+            }
+            return;
+        }
+        let Some(body) = body.filter(|_| host == "chatgpt.com" && line == ENDPOINT) else {
+            return;
+        };
+        match index {
+            0 => {
+                self.opening = body["input"]
+                    .as_array()
+                    .and_then(|items| Opening::from_request(body, items, answer))
+            }
+            1 => self.evidence = prior.and_then(|first| first.finish(body)),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn evidence(&self, fresh: bool) -> Option<&AudioRequest> {
+        self.evidence.as_ref().filter(|_| fresh)
+    }
+}
+
+impl AudioRequest {
+    // A selective reveal can contain either turn or both, in any order.
+    pub(crate) fn matches_handoff_turn(
+        &self,
+        index: usize,
+        line: &str,
+        body: &Value,
+        initial: &str,
+        answer: &str,
+        output: &str,
+    ) -> bool {
+        let Some(handoff) = &self.handoff else {
+            return false;
+        };
+        if line != ENDPOINT {
+            return false;
+        }
+        let first = Opening {
+            context: self.context_sha384.clone(),
+            prompt: initial.to_owned(),
+            answer: handoff.first_output_sha384.clone(),
+        };
+        match index {
+            0 => {
+                body["input"]
+                    .as_array()
+                    .and_then(|items| Opening::from_request(body, items, answer))
+                    .as_ref()
+                    == Some(&first)
+            }
+            1 => answer == output && first.finish(body).as_ref() == Some(self),
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -184,6 +387,101 @@ pub(crate) mod tests {
                 ]}
             ]
         })
+    }
+
+    pub(crate) fn pair() -> (Value, Value) {
+        let mut first = example();
+        first["input"][1]["content"] = json!([{"type":"input_text","text":"Choose a pattern."}]);
+        let mut second = first.clone();
+        second["input"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","type":"message","id":"msg_demo","phase":"final_answer",
+                "status":"completed","content":[{"type":"output_text","text":"Stripe",
+                "annotations":[],"logprobs":[]}]}),
+            example()["input"][1].clone(),
+        ]);
+        (first, second)
+    }
+
+    #[test]
+    fn handoff_commits_only_a_fresh_complete_pair_with_the_same_template() {
+        let (first, second) = pair();
+        let task = Some("audio-v2:demo");
+        let record = |s: &mut AudioSession, n, body: &Value| {
+            s.record(
+                n,
+                task,
+                "chatgpt.com",
+                ENDPOINT,
+                Some(body),
+                &digest("Stripe"),
+            );
+        };
+        let mut session = AudioSession::default();
+        record(&mut session, 0, &first);
+        assert!(session.evidence(true).is_none());
+        record(&mut session, 1, &second);
+        let signed = session.evidence(true).unwrap().clone();
+        assert_eq!(
+            signed.context_sha384,
+            proof(&example()).unwrap().context_sha384
+        );
+        assert_eq!(signed.audio_sha384, digest("fixture"));
+        let handoff = signed.handoff.as_ref().unwrap();
+        assert_eq!(handoff.first_output_sha384, digest("Stripe"));
+        assert_eq!(
+            handoff.audio_prompt_sha384,
+            digest(second["input"][3]["content"][1]["text"].as_str().unwrap())
+        );
+        assert!(session.evidence(false).is_none());
+        record(&mut session, 2, &second);
+        assert!(session.evidence(true).is_none());
+
+        let check = |a: &Value, b: &Value| {
+            let mut s = AudioSession::default();
+            record(&mut s, 0, a);
+            record(&mut s, 1, b);
+            s.evidence(true).cloned()
+        };
+        assert!(check(&second, &first).is_none());
+        for i in 0..=4 {
+            let mut changed = second.clone();
+            changed["input"]
+                .as_array_mut()
+                .unwrap()
+                .insert(i, first["input"][1].clone());
+            assert!(check(&first, &changed).is_none());
+        }
+        for (path, value) in [
+            ("/input/0/content/0/text", json!("Different instructions")),
+            ("/input/1/content/0/text", json!("Different opening")),
+            ("/input/2/content/0/text", json!("Stripe ")),
+            ("/input/2/content/0/annotations", json!([{}])),
+            ("/input/2/phase", json!("commentary")),
+            ("/input/3/content/0/audio_url", json!("invalid")),
+        ] {
+            let mut changed = second.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(check(&first, &changed).is_none(), "{path}");
+        }
+        let mut changed = second.clone();
+        changed["input"][3]["content"][1]["text"] = json!("Try again");
+        assert_ne!(check(&first, &changed).unwrap(), signed);
+        changed["input"][2]["tools"] = json!([]);
+        assert!(check(&first, &changed).is_none());
+        let mut changed = first.clone();
+        changed["instructions"] = json!("Another setting");
+        assert!(check(&changed, &second).is_none());
+        let mut partial = AudioSession::default();
+        partial.record(
+            0,
+            task,
+            "chatgpt.com",
+            "WS / HTTP/1.1",
+            Some(&first),
+            &digest("Stripe"),
+        );
+        record(&mut partial, 1, &second);
+        assert!(partial.evidence(true).is_none());
     }
 
     #[test]

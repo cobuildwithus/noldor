@@ -337,11 +337,22 @@ Summary receipts classify every session honestly into one of three `AssuranceTie
 
 ---
 
-### Optional single-turn audio evidence
+### Optional Codex audio evidence
 
 A task ID beginning with `audio-v1:` opts a Codex HTTP session into an optional signed `audio_request` field. This requires a single primary request, no continuation or steering warm-up, a developer-only prefix, then exactly one user message containing an inline MPEG audio block and one text block in that order. Unsupported shapes produce no audio evidence. A relying party that requires this property must reject a missing field and verify a pinned signing key.
 
 The verifier and relay independently compute `audio_sha384` over the decoded bytes. They hash the request as compact, recursively key-sorted JSON for `context_sha384`. Array order, developer content, tool declarations and settings are preserved. The final two content blocks retain only their types. The exact user text is covered separately by `initial_prompt_sha384`. Only narrowly typed per-session identifiers and timing metadata are normalized in `src/audio_request.rs`. The authenticated wire bytes remain covered by the original Merkle root.
+
+For a dedicated two-turn session, use an `audio-v2:` task with keep-alive enabled. Start the relay before creating a fresh Codex thread. The first request contains a developer-only prefix and one text-only user message. The next request must extend it with a single final assistant message and a user message containing an MP3 and text. Verify all four text digests in order.
+
+| Content | Signed field |
+| --- | --- |
+| Initial instruction | `initial_prompt_sha384` |
+| Recording request | `audio_request.handoff.first_output_sha384` |
+| Instructions attached to the audio | `audio_request.handoff.audio_prompt_sha384` |
+| Final answer | `final_output_sha384` |
+
+The two requests must project to the same reviewed audio template. Each user message is represented by the same two type markers used for the isolated request after checking its actual content structure. The replayed first message and reply must match their original text digests. The relay and verifier retain only the digests for this comparison. Require exactly two successful turns, verified continuity, the expected task, a matching audio digest and a valid signature. Treat a missing handoff, split session or additional turn as a failed proof.
 
 Check the context against an independently reviewed template digest, check the expected prompt and task, and require an explicit negative tool activity result if tool use is forbidden. This evidence does not confer the pure-inference tier. It does not authenticate the conversation that launched the client or establish the source of the recording.
 
@@ -360,7 +371,7 @@ Check the context against an independently reviewed template digest, check the e
 
 | Axis | Current Value | Where | Compatibility Contract |
 |---|---|---|---|
-| **Crate & CLI SemVer** | `0.4.8` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
+| **Crate & CLI SemVer** | `0.4.9` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
 | **Receipt Schemas** | `noldor-cnsa2-v1`, `noldor-cnsa2-summary-v1` | `NoldorReceipt.protocol`, `NoldorSummaryReceipt.protocol` | Additive optional fields stay on `v1`; separate Dual-PQ signing domains prevent cross-schema replay. |
 | **Daemon Wire Protocol** | `6` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Checked during `DaemonHello`; incompatible Relay/Verifier wire versions fail fast with an explicit mismatch error. |
 

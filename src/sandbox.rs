@@ -4876,6 +4876,7 @@ pub struct PiiGuard {
     ephemeral_turn_id: String,
     home_paths: Vec<(String, String)>,
     scrub_local_paths: bool,
+    audio_handoff: bool,
 }
 
 impl PiiGuard {
@@ -4896,7 +4897,14 @@ impl PiiGuard {
             ephemeral_turn_id: random_uuid_v4(),
             home_paths: home_path_patterns(detect_personal_home_prefixes()),
             scrub_local_paths: true,
+            audio_handoff: false,
         }
+    }
+
+    /// Recognize the initial Codex instruction wrapper on both audio-v2 turns.
+    pub fn with_audio_handoff(mut self, enabled: bool) -> Self {
+        self.audio_handoff = enabled;
+        self
     }
 
     /// Registers exact case-insensitive forbidden literals (e.g. real email address,
@@ -6788,13 +6796,23 @@ impl PiiGuard {
         }
     }
 
-    // Remember only a standalone Codex instruction injection immediately before
-    // a single audio turn. An already empty message is still a separate turn.
-    fn audio_instruction_index(items: &[Value]) -> Option<usize> {
-        let [prefix @ .., context, user] = items else {
+    // Only remove a standalone Codex wrapper when scrubbing empties it.
+    // On a handoff the opening and its replay must have identical prefixes.
+    fn audio_instruction_index(&self, items: &[Value]) -> Option<usize> {
+        let start = match items {
+            [start @ .., reply, audio] if self.audio_handoff
+                && reply["role"] == "assistant"
+                && crate::audio_request::encoded_audio(audio).is_some() => start,
+            _ => items,
+        };
+        let [prefix @ .., context, user] = start else {
             return None;
         };
-        crate::audio_request::encoded_audio(user)?;
+        if self.audio_handoff {
+            crate::audio_request::opening_text(user)?;
+        } else {
+            crate::audio_request::encoded_audio(user)?;
+        }
         let [text] = context.get("content")?.as_array()?.as_slice() else {
             return None;
         };
@@ -6847,7 +6865,7 @@ impl PiiGuard {
         let instructions = map
             .get("input")
             .and_then(Value::as_array)
-            .and_then(|items| Self::audio_instruction_index(items));
+            .and_then(|items| self.audio_instruction_index(items));
         changed |= self.scrub_json_object(map, true, false, true, 0, scrubbed)?;
         // Remove the wrapper only when the normal privacy scrubber removed all
         // its text. The verifier still commits to every message sent upstream.
@@ -14762,6 +14780,26 @@ mod tests {
             .sanitize_request_body(&leaked_prompt, None)
             .expect("Off mode passes untouched");
         assert_eq!(off_out, leaked_prompt);
+    }
+
+    #[test]
+    fn handoff_scrubs_the_same_instruction_wrapper_on_both_turns_only() {
+        let guard = PiiGuard::new(PiiMode::Scrub).with_audio_handoff(true);
+        let (first, second) = crate::audio_request::tests::pair();
+        for body in [first, second] {
+            for (raw, remove) in [
+                ("# AGENTS.md instructions\\n<INSTRUCTIONS>\\nSketch a circle.\\n</INSTRUCTIONS>", true),
+                ("# AGENTS.md instructions\\n<INSTRUCTIONS>\\nSketch a circle.\\n</INSTRUCTIONS> plus text", false),
+                ("", false),
+            ] {
+                let mut req = body.clone();
+                req["input"].as_array_mut().unwrap().insert(1, json!({
+                    "role":"user","type":"message","content":[{"type":"input_text","text":raw}]
+                }));
+                let (bytes, _, _) = guard.sanitize_request_body(&serde_json::to_vec(&req).unwrap(), None).unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap() == body, remove);
+            }
+        }
     }
 
     #[test]

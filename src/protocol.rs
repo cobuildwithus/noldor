@@ -6130,8 +6130,7 @@ impl AssistantTextStream {
     }
 }
 
-#[cfg(test)]
-fn extract_assistant_text_from_response(response_body: &[u8]) -> String {
+pub(crate) fn extract_assistant_text_from_response(response_body: &[u8]) -> String {
     extract_assistant_text_from_response_with_framing(response_body, ResponseBodyFraming::Auto)
 }
 
@@ -10406,7 +10405,18 @@ fn codex_prompt_metadata(event: &Value, response_id: &str) -> bool {
             .is_some_and(|flags| !flags.is_empty() && flags.values().all(Value::is_boolean))
 }
 
+#[cfg(test)]
 pub(crate) fn observed_tool_activity(
+    request: Option<&Value>,
+    body: &[u8],
+    framing: ResponseBodyFraming,
+    clean: bool,
+) -> Option<bool> {
+    observed_tool_activity_for_task(None, request, body, framing, clean)
+}
+
+pub(crate) fn observed_tool_activity_for_task(
+    task: Option<&str>,
     request: Option<&Value>,
     body: &[u8],
     framing: ResponseBodyFraming,
@@ -10484,9 +10494,11 @@ pub(crate) fn observed_tool_activity(
     let mut saw_chat_choices = false;
     let is_sse_body = is_sse_framing_for_body(body, framing);
     let audio_stream = is_sse_body
-        && request
-            .and_then(crate::audio_request::isolated_input)
-            .is_some();
+        && request.is_some_and(|req| {
+            crate::audio_request::isolated_input(req).is_some()
+                || (crate::audio_request::is_handoff(task)
+                    && crate::audio_request::is_handoff_input(req))
+        });
     let mut audio_response_id = None;
     let mut saw_gemini_nested_response = false;
     let mut skipped_gemini_metadata_trailer = false;
@@ -16599,7 +16611,7 @@ struct SessionSummaryAccumulator {
     policy_verified: bool,
     strict_anti_forcing_ok: bool,
     pure_single_user_turn: bool,
-    audio_request: Option<crate::audio_request::AudioRequest>,
+    audio: crate::audio_request::AudioSession,
     warmup_disqualifies_pure_inference: bool,
     all_turns_completed_2xx: bool,
     is_reconnect_continuation: bool,
@@ -16662,7 +16674,7 @@ impl SessionSummaryAccumulator {
             policy_verified: policy_active,
             strict_anti_forcing_ok: true,
             pure_single_user_turn: false,
-            audio_request: None,
+            audio: Default::default(),
             warmup_disqualifies_pure_inference: false,
             all_turns_completed_2xx: true,
             is_reconnect_continuation: false,
@@ -16736,13 +16748,14 @@ impl SessionSummaryAccumulator {
     /// continuity and receipt checks, but cannot change this aggregate.
     fn observe_tools(
         &mut self,
+        task: Option<&str>,
         request: Option<&Value>,
         response: &[u8],
         framing: ResponseBodyFraming,
         clean: bool,
     ) {
         if self.tool_calls_seen != Some(true) {
-            let activity = observed_tool_activity(request, response, framing, clean);
+            let activity = observed_tool_activity_for_task(task, request, response, framing, clean);
             self.tool_calls_seen = merge_activity(self.tool_calls_seen, activity);
             self.any_tools_seen |= activity == Some(true);
         }
@@ -16873,13 +16886,15 @@ impl SessionSummaryAccumulator {
             && !resp_has_error_or_incomplete
             && receipt_payload.raw_response_valid != Some(false);
 
+        self.audio.record(
+            self.turns_count,
+            receipt_payload.task_id.as_deref(),
+            &receipt_payload.host,
+            &receipt_payload.request_line,
+            req_val,
+            &output.answer_sha384,
+        );
         if self.turns_count == 0 {
-            self.audio_request = crate::audio_request::commitment(
-                receipt_payload.task_id.as_deref(),
-                &receipt_payload.host,
-                &receipt_payload.request_line,
-                req_val,
-            );
             self.pure_single_user_turn = !self.is_reconnect_continuation
                 && !self.warmup_disqualifies_pure_inference
                 && req_val.is_some_and(request_is_pure_single_user_turn);
@@ -16994,14 +17009,9 @@ impl SessionSummaryAccumulator {
             },
             policy_verified: self.policy_verified && self.turns_count > 0,
             strict_anti_forcing_ok: self.strict_anti_forcing_ok && self.turns_count > 0,
-            audio_request: if self.turns_count == 1
-                && !self.is_reconnect_continuation
-                && !self.warmup_disqualifies_pure_inference
-            {
-                self.audio_request.take()
-            } else {
-                None
-            },
+            audio_request: self.audio.evidence(
+                !self.is_reconnect_continuation && !self.warmup_disqualifies_pure_inference,
+            ).cloned(),
             pure_single_user_turn: self.pure_single_user_turn
                 && self.turns_count == 1
                 && !self.is_reconnect_continuation
@@ -22074,6 +22084,7 @@ async fn run_verifier_connection_with_timeouts(
                         session.summary.any_tools_seen |= entry.tool_calls_seen == Some(true);
                     }
                     session.summary.observe_tools(
+                        facts.task_id.as_deref(),
                         parsed_req_val.as_ref().ok(),
                         &parsed_resp_body,
                         http_resp_framing,
@@ -25164,6 +25175,7 @@ async fn run_verifier_connection_with_timeouts(
                 // `--enforce-unique-task-nullifier`!
                 if is_eligible_ws_generation {
                     session.summary.observe_tools(
+                        facts.task_id.as_deref(),
                         Some(ws_request),
                         resp_body,
                         ResponseBodyFraming::Auto,
@@ -28201,7 +28213,7 @@ struct SummaryPins {
     warmup_disqualifies_pure_inference: bool,
     is_reconnect_continuation: bool,
     pure_single_user_turn: bool,
-    audio_request: Option<crate::audio_request::AudioRequest>,
+    audio: crate::audio_request::AudioSession,
     models_used: Vec<String>,
     models_used_set: HashSet<String>,
     min_reasoning_effort: Option<ReasoningEffort>,
@@ -28242,7 +28254,9 @@ impl SummaryPins {
             && !self.is_reconnect_continuation
             && !self.warmup_disqualifies_pure_inference;
         let expected_pure_single_user_turn = isolated && self.pure_single_user_turn;
-        let expected_audio = if isolated { self.audio_request.as_ref() } else { None };
+        let expected_audio = self.audio.evidence(
+            !self.is_reconnect_continuation && !self.warmup_disqualifies_pure_inference,
+        );
         let expected_min_effort =
             if self.all_primary_requests_had_effort && !self.frontier.is_empty() {
                 self.min_reasoning_effort.map(|e| e.as_str().to_string())
@@ -28286,6 +28300,46 @@ impl SummaryPins {
             bail!("signed session summary disagrees with locally verified session facts");
         }
         Ok(())
+    }
+}
+
+// Keep the resolver's preferred family, but do not let a stalled IPv6 (or
+// IPv4) connection use the full upstream deadline. Only the winning socket
+// proceeds to the ordinary TLS handshake with the original hostname.
+async fn connect_upstream_tcp(host: &str, port: u16) -> io::Result<TcpStream> {
+    let mut addresses = tokio::net::lookup_host((host, port)).await?.peekable();
+    let first = addresses.peek().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::AddrNotAvailable, "no upstream addresses")
+    })?.is_ipv6();
+    let (primary, other): (Vec<_>, Vec<_>) = addresses.partition(|a| a.is_ipv6() == first);
+    let preferred = TcpStream::connect(primary.as_slice());
+    if other.is_empty() {
+        return preferred.await;
+    }
+    connect_either_family(preferred, TcpStream::connect(other.as_slice())).await
+}
+
+async fn connect_either_family<T>(
+    preferred: impl Future<Output = io::Result<T>>,
+    fallback: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    tokio::pin!(preferred, fallback);
+    tokio::select! {
+        result = &mut preferred => return match result {
+            Ok(socket) => Ok(socket),
+            Err(_) => fallback.await,
+        },
+        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+    }
+    tokio::select! {
+        result = &mut preferred => match result {
+            Ok(socket) => Ok(socket),
+            Err(_) => fallback.await,
+        },
+        result = &mut fallback => match result {
+            Ok(socket) => Ok(socket),
+            Err(_) => preferred.await,
+        },
     }
 }
 
@@ -28685,7 +28739,7 @@ impl RelayDaemonInner {
                 warmup_disqualifies_pure_inference: false,
                 is_reconnect_continuation: false,
                 pure_single_user_turn: false,
-                audio_request: None,
+                audio: Default::default(),
                 models_used: Vec::new(),
                 models_used_set: HashSet::new(),
                 min_reasoning_effort: None,
@@ -28714,7 +28768,8 @@ impl RelayDaemonInner {
         }
         let model_ok =
             summary_models_agree(p.request_model.as_deref(), p.response_model.as_deref());
-        let turn_activity = observed_tool_activity(
+        let turn_activity = observed_tool_activity_for_task(
+            p.task_id.as_deref(),
             request,
             raw_response,
             framing,
@@ -28798,12 +28853,6 @@ impl RelayDaemonInner {
                 pins.task = p.task_id.clone();
                 pins.nullifier = p.account_nullifier_sha384.clone();
                 pins.source = p.nullifier_source.clone();
-                pins.audio_request = crate::audio_request::commitment(
-                    p.task_id.as_deref(),
-                    &p.host,
-                    &p.request_line,
-                    request,
-                );
                 pins.pure_single_user_turn = !pins.is_reconnect_continuation
                     && !pins.warmup_disqualifies_pure_inference
                     && request.is_some_and(request_is_pure_single_user_turn);
@@ -28829,6 +28878,14 @@ impl RelayDaemonInner {
             pins.output = hex::encode(sha384_bytes(
                 extract_assistant_text_from_response_with_framing(response, framing).as_bytes(),
             ));
+            pins.audio.record(
+                pins.frontier.len(),
+                p.task_id.as_deref(),
+                &p.host,
+                &p.request_line,
+                request,
+                &pins.output,
+            );
             let (leaf, resp_tools) = build_turn_leaf_record(
                 p.turn_index,
                 &p.request_line,
@@ -29448,7 +29505,7 @@ impl RelayDaemonInner {
                 .and_then(|r| r.with_context(|| format!("connect to simulated upstream {addr}"))),
             None => timeout(
                 RELAY_WRITE_TIMEOUT,
-                TcpStream::connect((host.as_str(), self.config.upstream_port)),
+                connect_upstream_tcp(&host, self.config.upstream_port),
             )
             .await
             .map_err(|_| {
@@ -36568,6 +36625,22 @@ mod tests {
     };
     use crate::summary::compute_merkle_root_sha384;
 
+    #[tokio::test]
+    async fn upstream_family_fallback_handles_failure_and_stalls() -> io::Result<()> {
+        let failed = || async { Err::<u8, _>(io::ErrorKind::ConnectionRefused.into()) };
+        let unused = async { panic!("unexpected fallback") };
+        assert_eq!(connect_either_family(async { Ok(1) }, unused).await?, 1);
+        assert_eq!(connect_either_family(failed(), async { Ok(2) }).await?, 2);
+        assert!(connect_either_family(failed(), failed()).await.is_err());
+        let stalled = std::future::pending::<io::Result<u8>>();
+        let winner = timeout(
+            Duration::from_secs(3),
+            connect_either_family(stalled, async { Ok(3) }),
+        ).await?;
+        assert_eq!(winner?, 3);
+        Ok(())
+    }
+
     fn frontier_from_leaves(leaves: &[[u8; 48]]) -> StreamingMerkleFrontier {
         let mut frontier = StreamingMerkleFrontier::new();
         for &leaf in leaves {
@@ -38724,7 +38797,7 @@ data: {}
             warmup_disqualifies_pure_inference: false,
             is_reconnect_continuation: false,
             pure_single_user_turn: receipt.pure_single_user_turn,
-            audio_request: None,
+            audio: Default::default(),
             models_used: receipt.models_used.clone(),
             models_used_set: receipt.models_used.iter().cloned().collect(),
             min_reasoning_effort: expected_effort,
@@ -38885,6 +38958,17 @@ data: {}
         assert_eq!(activity(&request, &stream(&record), false), None);
         let ordinary = json!({"input":[{"role":"user","content":"Find the label."}]});
         assert_eq!(activity(&ordinary, &stream(&record), true), None);
+        let (first, second) = crate::audio_request::tests::pair();
+        for req in [first, second] {
+            let handoff_activity = |event: &Value| observed_tool_activity_for_task(
+                Some("audio-v2:demo"), Some(&req), stream(event).as_bytes(), ResponseBodyFraming::Sse, true,
+            );
+            assert_eq!(handoff_activity(&record), Some(false));
+            assert_eq!(activity(&req, &stream(&record), true), None);
+            let mut other = record.clone();
+            other["response_id"] = json!("resp_11");
+            assert_eq!(handoff_activity(&other), None);
+        }
         assert_eq!(
             activity(&request, &format!("data: {record}\n\n"), true),
             None
@@ -65656,7 +65740,7 @@ Content-Length: 2\r\n\r\n";
                 warmup_disqualifies_pure_inference: false,
                 is_reconnect_continuation: false,
                 pure_single_user_turn: receipt.pure_single_user_turn,
-                audio_request: None,
+                audio: Default::default(),
                 models_used: vec!["gpt-6.3-astra".to_string(), "gpt-6.2-sol".to_string()],
                 models_used_set: ["gpt-6.3-astra", "gpt-6.2-sol"]
                     .into_iter()
@@ -67701,7 +67785,7 @@ Content-Length: 2\r\n\r\n";
                             warmup_disqualifies_pure_inference: false,
                             is_reconnect_continuation: false,
                             pure_single_user_turn: false,
-                            audio_request: None,
+                            audio: Default::default(),
                             models_used: Vec::new(),
                             models_used_set: HashSet::new(),
                             min_reasoning_effort: None,
@@ -67750,7 +67834,7 @@ Content-Length: 2\r\n\r\n";
                                 warmup_disqualifies_pure_inference: false,
                                 is_reconnect_continuation: false,
                                 pure_single_user_turn: false,
-                                audio_request: None,
+                                audio: Default::default(),
                                 models_used: vec!["gpt-5.4-codex".to_string()],
                                 models_used_set: ["gpt-5.4-codex".to_string()].into_iter().collect(),
                                 min_reasoning_effort: None,
@@ -68004,7 +68088,7 @@ Content-Length: 2\r\n\r\n";
                 warmup_disqualifies_pure_inference: false,
                 is_reconnect_continuation: false,
                 pure_single_user_turn: true,
-                audio_request: None,
+                audio: Default::default(),
                 models_used: receipt.models_used.clone(),
                 models_used_set: receipt.models_used.iter().cloned().collect(),
                 min_reasoning_effort: expected_effort,
@@ -69661,7 +69745,7 @@ Content-Length: 2\r\n\r\n";
                         warmup_disqualifies_pure_inference: false,
                         is_reconnect_continuation: false,
                         pure_single_user_turn: sample.pure_single_user_turn,
-                        audio_request: None,
+                        audio: Default::default(),
                         models_used: sample.models_used.clone(),
                         models_used_set: sample.models_used.iter().cloned().collect(),
                         min_reasoning_effort: eff,

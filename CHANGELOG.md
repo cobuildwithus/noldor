@@ -5,6 +5,12 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.9] - 2026-12-14
+
+- Added opt-in two-turn Codex audio proofs. The verifier and relay check the opening instruction, first reply, audio and follow-up instruction, and final reply in one continuous session. Private audits can reveal either turn.
+- Preserved the single-turn proof format and daemon protocol version 6. The new evidence covers the dedicated model session. The recording's origin and earlier conversations remain outside its scope.
+- Added a second address family fallback when an upstream connection stalls.
+
 ## [0.4.8] - 2026-12-13
 
 - Preserve single-turn audio evidence when Codex includes an instruction wrapper that privacy scrubbing fully removes. Additional user content still disqualifies the turn.

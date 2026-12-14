@@ -461,6 +461,7 @@ struct RelayArgs {
     #[arg(long = "forbid-pii")]
     forbid_pii: Vec<String>,
     /// Optional anti-Sybil task identifier bound into attested receipts and per-task account nullifiers.
+    /// For Codex audio use audio-v1: for a single request or audio-v2: for a two-turn handoff.
     #[arg(long)]
     task_id: Option<String>,
     /// Hold decrypted response plaintext on Verifier until nullifier checks and Dual-PQ signing succeed.
@@ -10183,6 +10184,7 @@ async fn cmd_relay(args: RelayArgs) -> Result<()> {
     let pii_guard = Arc::new(
         PiiGuard::new(pii_mode)
             .with_scrub_local_paths(scrub_home_paths)
+            .with_audio_handoff(noldor::audio_request::is_handoff(task_id.as_deref()))
             .with_forbidden_literals(forbid_pii)
             .with_local_hints(None),
     );

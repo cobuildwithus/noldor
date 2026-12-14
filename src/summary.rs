@@ -2284,7 +2284,7 @@ pub struct NoldorSummaryReceipt {
     /// Observed invocations and results, independent of advertised tool definitions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls_seen: Option<bool>,
-    /// Only for opted-in, isolated single-turn audio requests.
+    /// Only for opted-in isolated audio requests and two-turn handoffs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_request: Option<crate::audio_request::AudioRequest>,
 }
@@ -2384,11 +2384,15 @@ impl SignedSummaryReceipt {
             .context("invalid transcript_merkle_root_sha384 in summary receipt")?;
 
         if let Some(audio) = &self.payload.audio_request {
-            if self.payload.turns_count != 1
-                || self.payload.host != "chatgpt.com"
-                || !self.payload.task_id.as_deref().is_some_and(|t| t.starts_with("audio-v1:"))
-                || self.payload.pure_single_user_turn
-            {
+            let task = self.payload.task_id.as_deref();
+            let shape_ok = if let Some(handoff) = &audio.handoff {
+                decode_sha384_hex(&handoff.first_output_sha384).context("invalid first answer digest")?;
+                decode_sha384_hex(&handoff.audio_prompt_sha384).context("invalid audio prompt digest")?;
+                self.payload.turns_count == 2 && crate::audio_request::is_handoff(task)
+            } else {
+                self.payload.turns_count == 1 && task.is_some_and(|t| t.starts_with("audio-v1:"))
+            };
+            if !shape_ok || self.payload.host != "chatgpt.com" || self.payload.pure_single_user_turn {
                 bail!("inconsistent audio request summary");
             }
             decode_sha384_hex(&audio.context_sha384).context("invalid audio context digest")?;
@@ -3903,7 +3907,21 @@ fn verify_turns_against_summary(
             }
             let request = crate::policy::parse_json_value_no_duplicate_keys(&decoded)
                 .with_context(|| format!("inspect revealed request for turn #{idx}"))?;
-            if let Some(expected) = &summary.payload.audio_request {
+            if let Some(expected) = &summary.payload.audio_request
+                && expected.handoff.is_some()
+            {
+                let answer = Zeroizing::new(crate::protocol::extract_assistant_text_from_response(&resp_bytes));
+                if !expected.matches_handoff_turn(
+                    turn.merkle_proof.leaf_index,
+                    &turn.leaf.request_line,
+                    &request,
+                    &summary.payload.initial_prompt_sha384,
+                    &hex::encode(sha384_bytes(answer.as_bytes())),
+                    &summary.payload.final_output_sha384,
+                ) {
+                    bail!("revealed turn #{idx} does not match the signed audio handoff");
+                }
+            } else if let Some(expected) = &summary.payload.audio_request {
                 let actual = crate::audio_request::commitment(
                     summary.payload.task_id.as_deref(),
                     &summary.payload.host,
@@ -3920,7 +3938,8 @@ fn verify_turns_against_summary(
                 }
             }
             if summary.payload.tool_calls_seen == Some(false)
-                && crate::protocol::observed_tool_activity(
+                && crate::protocol::observed_tool_activity_for_task(
+                    summary.payload.task_id.as_deref(),
                     Some(&request),
                     &resp_bytes,
                     crate::policy::ResponseBodyFraming::Auto,
@@ -14488,6 +14507,57 @@ pub(crate) mod tests {
             repo_commit_sha: None,
             tee_attestation: None,
         }
+    }
+
+    #[test]
+    fn two_turn_audio_proof_supports_private_selective_audits() -> Result<()> {
+        let keys = PqDualKeypair::generate()?;
+        let vk = keys.verifying_key();
+        let (a, b) = crate::audio_request::tests::pair();
+        let mut audio = crate::audio_request::AudioSession::default();
+        let mut turns = Vec::new();
+        let task = Some("audio-v2:illustration");
+        let line = "POST /backend-api/codex/responses HTTP/1.1";
+        for (index, (request, answer)) in [(&a, "Stripe"), (&b, "Diagonal")].into_iter().enumerate() {
+            let response = serde_json::json!({"choices":[{"message":{"role":"assistant","content":answer}}]});
+            let mut entry = make_turn_entry(
+                index as u64 + 1, &serde_json::to_vec(request)?, &serde_json::to_vec(&response)?,
+            );
+            entry.leaf.request_line = line.into();
+            turns.push(entry);
+            audio.record(index, task, "chatgpt.com", line, Some(request), &hex::encode(sha384_bytes(answer.as_bytes())));
+        }
+        let root = compute_merkle_root_sha384(&turns.iter().map(|t| compute_turn_leaf_sha384(&t.leaf)).collect::<Vec<_>>());
+        let mut payload = make_sample_summary(2, root, a["input"][1]["content"][0]["text"].as_str(), Some("Diagonal"));
+        payload.host = "chatgpt.com".into();
+        payload.task_id = task.map(str::to_owned);
+        payload.initial_prompt_text = None;
+        payload.final_output_text = None;
+        payload.tool_calls_seen = Some(false);
+        payload.audio_request = Some(audio.evidence(true).unwrap().clone());
+        let archive = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            conn_id: payload.conn_id,
+            host: payload.host.clone(),
+            turns,
+        };
+        let signed = SignedSummaryReceipt::sign(payload.clone(), &keys)?;
+        for indices in [&[1][..], &[2], &[1, 2]] {
+            let bundle = reveal_turns_from_archive(&signed, &archive, indices)?;
+            assert_eq!(verify_revealed_turns(&signed, &bundle, Some(&vk))?, indices.len());
+        }
+        let mut single = payload.clone();
+        single.turns_count = 1;
+        assert!(SignedSummaryReceipt::sign(single, &keys)?.verify(Some(&vk)).is_err());
+        let mut legacy = payload.clone();
+        legacy.task_id = Some("audio-v1:illustration".into());
+        assert!(SignedSummaryReceipt::sign(legacy, &keys)?.verify(Some(&vk)).is_err());
+        let bundle = reveal_turns_from_archive(&signed, &archive, &[2])?;
+        let handoff = payload.audio_request.as_mut().unwrap().handoff.as_mut().unwrap();
+        handoff.audio_prompt_sha384 = "f".repeat(96);
+        let changed = SignedSummaryReceipt::sign(payload, &keys)?;
+        assert!(verify_revealed_turns(&changed, &bundle, Some(&vk)).is_err());
+        Ok(())
     }
 
     #[test]
