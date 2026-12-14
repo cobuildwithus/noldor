@@ -352,6 +352,14 @@ For a dedicated two-turn session, use an `audio-v2:` task with keep-alive enable
 | Instructions attached to the audio | `audio_request.handoff.audio_prompt_sha384` |
 | Final answer | `final_output_sha384` |
 
+#### Asking a follow-up in the same session
+
+Send the next user message through the running CLI after its current answer finishes. A client driving Codex uses `turn/start` on the same app-server thread. Claude Code and Antigravity CLI expose streaming input in print mode through `--input-format stream-json --output-format stream-json`. Each CLI controls how much conversation history it sends upstream. Session continuity alone does not guarantee that media travels only once.
+
+The `audio-v3:` proof is specific to Codex WebSockets. Start `noldor relay` with that task prefix and keep-alive enabled. Drive a fresh thread with three sequential `turn/start` calls. Wait for each `turn/completed` before asking the next question. The first exchange requests the recording. The second sends the MP3 and listening prompt. The third sends one text question. Keep the same thread and WebSocket open. The relay blocks HTTP fallback, reconnects and repeated audio for this task. The base64-encoded request must fit the 31 MiB fast-body limit.
+
+The provider continues via `previous_response_id`. The verifier checks response continuity and both one-message deltas. Pin the initial `audio_request.context_sha384` and the continuation template in `audio_request.handoff.follow_up.context_sha384`. Require all three turns, a verified chain and the expected tool policy. Alongside the first three digests above, verify `follow_up.audio_output_sha384` against the listening answer and `follow_up.prompt_sha384` against the follow-up question. The final output digest covers the last answer. The application controls when the CLI receives each user message. The relay never edits a signed conversation.
+
 The two requests must project to the same reviewed audio template. Each user message is represented by the same two type markers used for the isolated request after checking its actual content structure. The replayed first message and reply must match their original text digests. The relay and verifier retain only the digests for this comparison. Require exactly two successful turns, verified continuity, the expected task, a matching audio digest and a valid signature. Treat a missing handoff, split session or additional turn as a failed proof.
 
 Check the context against an independently reviewed template digest, check the expected prompt and task, and require an explicit negative tool activity result if tool use is forbidden. This evidence does not confer the pure-inference tier. It does not authenticate the conversation that launched the client or establish the source of the recording.
@@ -397,7 +405,7 @@ For `--transform mp3-160k-v1`, run the [conversion worker](scripts/noldor-artifa
 
 | Axis | Current Value | Where | Compatibility Contract |
 |---|---|---|---|
-| **Crate & CLI SemVer** | `0.4.11` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
+| **Crate & CLI SemVer** | `0.4.12` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
 | **Receipt Schemas** | `noldor-cnsa2-v1`, `noldor-cnsa2-summary-v1` | `NoldorReceipt.protocol`, `NoldorSummaryReceipt.protocol` | Additive optional fields stay on `v1`; separate Dual-PQ signing domains prevent cross-schema replay. |
 | **Daemon Wire Protocol** | `6` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Checked during `DaemonHello`; incompatible Relay/Verifier wire versions fail fast with an explicit mismatch error. |
 

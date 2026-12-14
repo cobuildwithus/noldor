@@ -10405,6 +10405,20 @@ fn codex_prompt_metadata(event: &Value, response_id: &str) -> bool {
             .is_some_and(|flags| !flags.is_empty() && flags.values().all(Value::is_boolean))
 }
 
+// These WebSocket control envelopes carry no generation output. Unknown
+// fields, including any output or tool items, still make activity uncertain.
+fn audio_ws_metadata(event: &Value) -> bool {
+    let Some(fields) = event.as_object() else { return false };
+    match event["type"].as_str() {
+        Some("codex.response.metadata") => fields.len() == 2 && event["headers"].is_object(),
+        Some("responsesapi.websocket_timing") => fields.len() == 2 && event["timing_metrics"].is_object(),
+        Some("codex.rate_limits") => fields.contains_key("rate_limits")
+            && fields.keys().all(|k| matches!(k.as_str(), "type" | "rate_limits" | "plan_type"
+                | "additional_rate_limits" | "code_review_rate_limits" | "credits" | "promo")),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn observed_tool_activity(
     request: Option<&Value>,
@@ -10493,7 +10507,10 @@ pub(crate) fn observed_tool_activity_for_task(
     }
     let mut saw_chat_choices = false;
     let is_sse_body = is_sse_framing_for_body(body, framing);
-    let audio_stream = is_sse_body
+    let follow_up = !is_sse_body && crate::audio_request::is_follow_up(task)
+        && request.is_some_and(|r| r["type"] == "response.create");
+    let warmup = follow_up && request.is_some_and(crate::policy::is_codex_ws_warmup_request);
+    let audio_stream = follow_up || is_sse_body
         && request.is_some_and(|req| {
             crate::audio_request::isolated_input(req).is_some()
                 || (crate::audio_request::is_handoff(task)
@@ -10506,6 +10523,17 @@ pub(crate) fn observed_tool_activity_for_task(
     let mut events = 0;
     for_each_policy_event_json_with_meta(body, framing, |meta, event| {
         if seen == Some(true) {
+            return;
+        }
+        if follow_up && audio_ws_metadata(event) {
+            return;
+        }
+        if warmup && meta.resolved_event_type.as_deref() == Some("response.completed")
+            && crate::policy::classify_policy_event_for_extraction(event, None, true).is_recognized_output_event
+            && event["response"]["output"].as_array().is_some_and(Vec::is_empty)
+        {
+            events += 1;
+            seen = merge_activity(seen, event_activity(event, Some("response.completed")));
             return;
         }
         if audio_stream {
@@ -38993,6 +39021,20 @@ data: {}
         };
         assert_eq!(activity(&request, &stream(&record), true), Some(false));
         assert_eq!(activity(&request, &stream(&record), false), None);
+        let follow_up = |event: &Value| {
+            let req = crate::audio_request::tests::follow_up_turns();
+            let bytes = format!("{created}\n{event}\n{completed}\n");
+            observed_tool_activity_for_task(Some("audio-v3:sample"), Some(&req[2]),
+                bytes.as_bytes(), ResponseBodyFraming::Auto, true)
+        };
+        assert_eq!(follow_up(&record), Some(false));
+        let mut control = json!({"type":"codex.response.metadata","headers":{}});
+        assert_eq!(follow_up(&control), Some(false));
+        control["item"] = json!({"type":"function_call"});
+        assert_ne!(follow_up(&control), Some(false));
+        let mut changed = record.clone();
+        changed["response_id"] = json!("resp_other");
+        assert_ne!(follow_up(&changed), Some(false));
         let ordinary = json!({"input":[{"role":"user","content":"Find the label."}]});
         assert_eq!(activity(&ordinary, &stream(&record), true), None);
         let (first, second) = crate::audio_request::tests::pair();

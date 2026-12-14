@@ -526,6 +526,7 @@ struct RelayArgs {
     forbid_pii: Vec<String>,
     /// Optional anti-Sybil task identifier bound into attested receipts and per-task account nullifiers.
     /// For Codex audio use audio-v1: for a single request or audio-v2: for a two-turn handoff.
+    /// Use audio-v3: for a WebSocket handoff followed by a text turn in the same thread.
     #[arg(long)]
     task_id: Option<String>,
     /// Hold decrypted response plaintext on Verifier until nullifier checks and Dual-PQ signing succeed.
@@ -6360,6 +6361,7 @@ impl SummaryFinalizeState {
 
 #[derive(Clone)]
 struct RelayServerContext {
+    follow_up_socket: Option<Arc<AtomicBool>>,
     out_dir_lock: Arc<OutDirExclusiveLock>,
     daemon: RelayDaemon,
     upstream_host: String,
@@ -8389,6 +8391,7 @@ async fn handle_local_ws_socket(
         );
 
         let mut local_decoder = WsStreamDecoder::new(true);
+        let mut audio_turns = noldor::audio_request::FollowUpGuard::default();
         loop {
             enum WsLoopEvent {
                 Shutdown,
@@ -8437,6 +8440,10 @@ async fn handle_local_ws_socket(
                             break;
                         }
                     };
+                    if ctx.follow_up_socket.is_some() && !audio_turns.accept(&sanitized_bytes) {
+                        send_local_ws_close(&mut local_sock, 1008, "invalid_audio_sequence").await;
+                        break;
+                    }
                     let sanitized_str = match String::from_utf8(sanitized_bytes) {
                         Ok(s) => s,
                         Err(e) => {
@@ -9482,6 +9489,16 @@ async fn handle_local_relay_socket(
             break;
         }
 
+        // A CLI may retry a closed socket with its full history or switch to
+        // HTTP. A follow-up must stay on the original connection.
+        if let Some(opened) = &ctx.follow_up_socket
+            && (!is_websocket_upgrade_request(&raw_head) || opened.swap(true, Ordering::AcqRel))
+        {
+            raw_head.zeroize();
+            write_json_http_error(&mut local_sock, "409 Conflict", "audio_session_required",
+                "audio-v3 requires one continuous WebSocket session").await;
+            break;
+        }
         if is_websocket_upgrade_request(&raw_head) {
             if !body.is_empty() {
                 raw_head.zeroize();
@@ -10345,7 +10362,8 @@ async fn cmd_relay(args: RelayArgs) -> Result<()> {
     let pii_guard = Arc::new(
         PiiGuard::new(pii_mode)
             .with_scrub_local_paths(scrub_home_paths)
-            .with_audio_handoff(noldor::audio_request::is_handoff(task_id.as_deref()))
+            .with_audio_handoff(noldor::audio_request::is_handoff(task_id.as_deref())
+                || noldor::audio_request::is_follow_up(task_id.as_deref()))
             .with_forbidden_literals(forbid_pii)
             .with_local_hints(None),
     );
@@ -10401,6 +10419,7 @@ async fn cmd_relay(args: RelayArgs) -> Result<()> {
         Arc::new(verifier_pubkey_path.into_iter().collect());
 
     let ctx = RelayServerContext {
+        follow_up_socket: noldor::audio_request::is_follow_up(task_id.as_deref()).then(Arc::default),
         out_dir_lock: out_dir_lock.clone(),
         daemon: daemon.clone(),
         upstream_host,
@@ -12699,6 +12718,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
     }
 
     let relay_ctx = RelayServerContext {
+        follow_up_socket: None,
         out_dir_lock: out_dir_lock.clone(),
         daemon: daemon.clone(),
         upstream_host: upstream_host.clone(),
@@ -21063,6 +21083,7 @@ mod tests {
             create_private_output_dir(&out_dir).expect("create relay out_dir");
             let secret_leak_errors = Arc::new(StdMutex::new(BoundedErrorLog::default()));
             let ctx = RelayServerContext {
+                follow_up_socket: None,
                 out_dir_lock: Arc::new(acquire_out_dir_exclusive_lock(&out_dir).unwrap()),
                 daemon,
                 upstream_host: "api.anthropic.com".to_string(),
@@ -21858,6 +21879,7 @@ mod tests {
             let secret_leak_errors = Arc::new(StdMutex::new(BoundedErrorLog::default()));
             let pii_errors = Arc::new(StdMutex::new(BoundedErrorLog::default()));
             let ctx = RelayServerContext {
+                follow_up_socket: None,
                 out_dir_lock: Arc::new(acquire_out_dir_exclusive_lock(&out_dir).unwrap()),
                 daemon,
                 upstream_host: "api.openai.com".to_string(),

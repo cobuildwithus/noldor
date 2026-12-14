@@ -5,6 +5,10 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.12] - 2026-12-14
+
+- Add optional `audio-v3:` proofs for a text follow-up after a single MP3 upload. The relay and verifier check all three turns on one Codex WebSocket. The signed summary binds the listening response and the follow-up to the recording. Existing audio modes and daemon protocol v6 remain compatible.
+
 ## [0.4.11] - 2026-12-14
 
 - Add `noldor fetch` and `verify-artifact` for signed public HTTPS downloads. Bind the URL, task, policy, byte lengths, SHA-384 digests and time to the pinned verifier. Existing inference receipts and daemon v6 framing are unchanged.
