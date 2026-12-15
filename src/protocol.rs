@@ -10413,9 +10413,50 @@ fn audio_ws_metadata(event: &Value) -> bool {
     match event["type"].as_str() {
         Some("codex.response.metadata") => fields.len() == 2 && event["headers"].is_object(),
         Some("responsesapi.websocket_timing") => fields.len() == 2 && event["timing_metrics"].is_object(),
-        Some("codex.rate_limits") => fields.contains_key("rate_limits")
-            && fields.keys().all(|k| matches!(k.as_str(), "type" | "rate_limits" | "plan_type"
-                | "additional_rate_limits" | "code_review_rate_limits" | "credits" | "promo")),
+        Some("codex.rate_limits") => {
+            // A plan update can arrive without a usage window. Named windows
+            // use either field spelling depending on the Codex client.
+            if !fields.contains_key("rate_limits") {
+                return fields.len() == 2 && event["plan_type"].is_string();
+            }
+            fields.iter().all(|(k, v)| match k.as_str() {
+                "type" | "rate_limits" | "plan_type" | "additional_rate_limits"
+                | "code_review_rate_limits" | "credits" | "promo" => true,
+                "limit_name" | "metered_limit_name" => v.is_null() || v.is_string(),
+                _ => false,
+            })
+        }
+        _ => false,
+    }
+}
+
+// Only a recognized lifecycle or text event with its exact scalar fields
+// can be skipped. It cannot establish a generation on its own.
+fn audio_ws_progress(event: &Value) -> bool {
+    let Some(fields) = event.as_object() else { return false };
+    match event["type"].as_str() {
+        Some("response.queued") => {
+            let response = &event["response"];
+            response["id"].as_str().is_some_and(|id| !id.trim().is_empty())
+                && response["status"] == "queued"
+                && response.as_object().is_some_and(|r| r.len() == 2)
+                && fields.iter().all(|(k, v)| match k.as_str() {
+                    "type" | "response" => true,
+                    "sequence_number" => v.is_u64(),
+                    _ => false,
+                })
+        }
+        Some(kind @ ("response.reasoning_text.delta" | "response.reasoning_text.done")) => {
+            let text = if kind.ends_with(".delta") { "delta" } else { "text" };
+            event[text].is_string()
+                && event["content_index"].is_u64()
+                && fields.iter().all(|(k, v)| match k.as_str() {
+                    "type" | "content_index" => true,
+                    "sequence_number" | "output_index" => v.is_u64(),
+                    "item_id" => v.as_str().is_some_and(|s| !s.is_empty()),
+                    field => field == text,
+                })
+        }
         _ => false,
     }
 }
@@ -10437,6 +10478,10 @@ pub(crate) fn observed_tool_activity_for_task(
     framing: ResponseBodyFraming,
     clean: bool,
 ) -> Option<bool> {
+    let is_sse_body = is_sse_framing_for_body(body, framing);
+    let follow_up = !is_sse_body && crate::audio_request::is_follow_up(task)
+        && request.is_some_and(|r| r["type"] == "response.create");
+    let warmup = follow_up && request.is_some_and(is_codex_ws_warmup_request);
     let search_model = request.is_some_and(crate::policy::request_uses_chat_search_model);
     let is_single_gemini_request = request.is_some_and(crate::policy::single_gemini_transcript);
     let mut seen = None;
@@ -10460,6 +10505,12 @@ pub(crate) fn observed_tool_activity_for_task(
             SingleTranscript::None if req.get("prompt").is_some_and(Value::is_string) => {
                 Some(false)
             }
+            // The WebSocket warm-up contract admits input: [], null or
+            // omitted. Only the empty setup request gets this treatment.
+            SingleTranscript::None if warmup && !warmup_carries_steering_or_context(req)
+                && req.as_object().is_some_and(|m| m.keys().all(|key| matches!(
+                    key.as_str(), "type" | "generate" | "input" | "model" | "reasoning" | "stream"
+                ))) => Some(false),
             _ => None,
         };
         if search_model || crate::policy::request_enables_web_search(req) {
@@ -10507,10 +10558,6 @@ pub(crate) fn observed_tool_activity_for_task(
         }
     }
     let mut saw_chat_choices = false;
-    let is_sse_body = is_sse_framing_for_body(body, framing);
-    let follow_up = !is_sse_body && crate::audio_request::is_follow_up(task)
-        && request.is_some_and(|r| r["type"] == "response.create");
-    let warmup = follow_up && request.is_some_and(crate::policy::is_codex_ws_warmup_request);
     let audio_stream = follow_up || is_sse_body
         && request.is_some_and(|req| {
             crate::audio_request::isolated_input(req).is_some()
@@ -10521,20 +10568,25 @@ pub(crate) fn observed_tool_activity_for_task(
     let mut saw_gemini_nested_response = false;
     let mut skipped_gemini_metadata_trailer = false;
     let mut response_search_model = None;
+    // Keep only a static category. Never log request data, frame contents or IDs.
+    let mut unknown = seen.is_none().then_some("request");
     let mut events = 0;
     for_each_policy_event_json_with_meta(body, framing, |meta, event| {
         if seen == Some(true) {
             return;
         }
-        if follow_up && audio_ws_metadata(event) {
+        if follow_up && (audio_ws_metadata(event)
+            || (meta.is_recognized_output_event && audio_ws_progress(event)))
+        {
             return;
         }
-        if warmup && meta.resolved_event_type.as_deref() == Some("response.completed")
-            && crate::policy::classify_policy_event_for_extraction(event, None, true).is_recognized_output_event
+        if warmup
+            && matches!(meta.resolved_event_type.as_deref(), Some("response.completed" | "response.done"))
+            && classify_policy_event_for_extraction(event, None, true).is_recognized_output_event
             && event["response"]["output"].as_array().is_some_and(Vec::is_empty)
         {
             events += 1;
-            seen = merge_activity(seen, event_activity(event, Some("response.completed")));
+            seen = merge_activity(seen, event_activity(event, meta.resolved_event_type.as_deref()));
             return;
         }
         if audio_stream {
@@ -10594,26 +10646,38 @@ pub(crate) fn observed_tool_activity_for_task(
             }
         }
         events += 1;
-        seen = merge_activity(
-            seen,
-            if meta.is_recognized_output_event {
-                event_activity(event, meta.resolved_event_type.as_deref())
-            } else if is_single_gemini_request
-                && is_clean_gemini_usage_only_event(meta, event)
-                && gemini_usage_metadata_activity(
-                    event.get("response").filter(|v| v.is_object()).unwrap_or(event),
-                ) == Some(true)
-            {
-                Some(true)
-            } else {
-                None
-            },
-        );
+        let activity = if meta.is_recognized_output_event {
+            event_activity(event, meta.resolved_event_type.as_deref())
+        } else if is_single_gemini_request
+            && is_clean_gemini_usage_only_event(meta, event)
+            && gemini_usage_metadata_activity(
+                event.get("response").filter(|v| v.is_object()).unwrap_or(event),
+            ) == Some(true)
+        {
+            Some(true)
+        } else {
+            None
+        };
+        if follow_up && activity.is_none() && unknown.is_none() {
+            unknown = Some(match meta.resolved_event_type.as_deref() {
+                Some("response.metadata") => "prompt-metadata",
+                Some("codex.rate_limits") => "rate-limits",
+                Some("codex.response.metadata" | "responsesapi.websocket_timing") => "transport",
+                _ if meta.is_recognized_output_event => "output",
+                _ => "unknown-event",
+            });
+        }
+        seen = merge_activity(seen, activity);
     });
     if saw_chat_choices && response_search_model.unwrap_or(search_model) {
         return merge_activity(seen, clean.then_some(true));
     }
-    merge_activity(seen, (clean && events > 0).then_some(false))
+    let verdict = merge_activity(seen, (clean && events > 0).then_some(false));
+    if follow_up && verdict.is_none() {
+        let reason = unknown.unwrap_or(if clean { "empty" } else { "incomplete" });
+        tracing::warn!(reason, warmup, "Indeterminate audio tool activity");
+    }
+    verdict
 }
 
 struct InspectedAssistantTurn {
@@ -38989,6 +39053,143 @@ data: {}
             )?;
             assert_eq!(result.anti_body_tamper_ok, valid);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn audio_ws_activity_distinguishes_control_and_output() {
+        use serde_json::json;
+        let turns = crate::audio_request::tests::continuation_turns();
+        let input = &turns[3];
+        let task = Some("audio-v4:fixture");
+        let inspect = |req: &Value, stream: &str, clean| {
+            observed_tool_activity_for_task(
+                task, Some(req), stream.as_bytes(), ResponseBodyFraming::Auto, clean,
+            )
+        };
+        let created = json!({"type":"response.created","response":{"id":"resp_4","model":"sample"}});
+        let completed = json!({"type":"response.completed","response":{
+            "id":"resp_4","model":"sample","status":"completed","output":[
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Chime"}]}
+            ]
+        }});
+        let call = json!({"type":"response.output_item.done","output_index":1,"item":{
+            "type":"function_call","name":"sample","arguments":"{}","call_id":"local"
+        }});
+        let controls = [
+            json!({"type":"codex.rate_limits","plan_type":"sample"}),
+            json!({"type":"codex.rate_limits","rate_limits":{},"metered_limit_name":"sample"}),
+            json!({"type":"codex.rate_limits","rate_limits":{},"limit_name":"sample"}),
+            json!({"type":"response.queued","response":{"id":"resp_4","status":"queued"}}),
+            json!({"type":"response.reasoning_text.delta","content_index":0,"delta":"."}),
+            json!({"type":"response.reasoning_text.done","content_index":0,"text":"."}),
+        ];
+        for control in controls {
+            let stream = format!("{created}\n{control}\n{completed}\n");
+            assert_eq!(inspect(input, &stream, true), Some(false), "{}", control["type"]);
+            assert_eq!(inspect(input, &control.to_string(), true), None);
+            assert_eq!(inspect(input, &format!("{call}\n{stream}"), true), Some(true));
+            let mut malformed = control.clone();
+            malformed["unexpected"] = json!(true);
+            assert_eq!(inspect(input, &format!("{created}\n{malformed}\n{completed}\n"), true), None);
+            assert_eq!(inspect(input, &stream, false), None);
+            assert_eq!(inspect(input, &format!("{control}\n{call}\n{completed}\n"), true), Some(true));
+            let mut extra = control;
+            extra["item"] = call["item"].clone();
+            assert_ne!(inspect(input, &format!("{created}\n{extra}\n{completed}\n"), true), Some(false));
+        }
+    }
+
+    #[test]
+    fn audio_ws_activity_recognizes_only_empty_warmups() {
+        use serde_json::json;
+        let task = Some("audio-v4:fixture");
+        let inspect = |req: &Value, event: &Value| {
+            observed_tool_activity_for_task(
+                task, Some(req), event.to_string().as_bytes(), ResponseBodyFraming::Auto, true,
+            )
+        };
+        let empty = json!({"type":"response.completed","response":{
+            "id":"resp_init","model":"sample","status":"completed","output":[]
+        }});
+        let mut warmup = json!({"type":"response.create","generate":false,"input":[]});
+        for mode in ["array", "null", "absent"] {
+            match mode {
+                "null" => warmup["input"] = Value::Null,
+                "absent" => { warmup.as_object_mut().unwrap().remove("input"); }
+                _ => {}
+            }
+            assert!(is_codex_ws_warmup_request(&warmup));
+            for terminal in ["response.completed", "response.done"] {
+                let mut frame = empty.clone();
+                frame["type"] = json!(terminal);
+                assert_eq!(inspect(&warmup, &frame), Some(false), "{mode} {terminal}");
+            }
+        }
+        let mut other = warmup.clone();
+        other["generate"] = json!(true);
+        assert_eq!(inspect(&other, &empty), None);
+        other = warmup.clone();
+        other["input"] = json!([{"type":"function_call_output","call_id":"synthetic","output":"ok"}]);
+        assert_eq!(inspect(&other, &empty), Some(true));
+        let mut polluted = empty.clone();
+        polluted["item"] = json!({"type":"function_call","name":"sample","arguments":"{}"});
+        assert_ne!(inspect(&warmup, &polluted), Some(false));
+    }
+
+    #[test]
+    fn audio_ws_activity_survives_all_four_bound_turns() -> Result<()> {
+        use serde_json::json;
+        let task = Some("audio-v4:fixture");
+        let turns = crate::audio_request::tests::continuation_turns();
+        let key = PqDualKeypair::generate()?;
+        let mut session = SessionSummaryAccumulator::new(
+            "chatgpt.com", 9, CIPHER_TLS_AES_128_GCM_SHA256, GROUP_X25519, [3; 48], true,
+        );
+        let warmup = json!({"type":"response.create","generate":false});
+        let ready = json!({"type":"response.done","response":{
+            "id":"resp_init","status":"completed","model":"sample","output":[]
+        }});
+        session.observe_tools(
+            task, Some(&warmup), ready.to_string().as_bytes(), ResponseBodyFraming::Auto, true,
+        );
+        for (i, request) in turns.iter().enumerate() {
+            let n = i + 1;
+            let id = format!("resp_{n}");
+            let created = json!({"type":"response.created","response":{"id":id,"model":"sample"}});
+            let control = json!({"type":"codex.rate_limits","plan_type":"sample"});
+            let terminal = json!({"type":"response.completed","response":{
+                "id":id,"status":"completed","model":"sample","output":[{
+                    "type":"message","role":"assistant",
+                    "content":[{"type":"output_text","text":format!("Tone {n}")}]
+                }]
+            }});
+            let stream = format!("{created}\n{control}\n{terminal}\n");
+            let body = stream.as_bytes();
+            let sample = make_synthetic_signed_receipt(
+                &key, 9, n as _, "2026-01-01T00:00:00Z", request, "tone",
+            )?;
+            let mut facts = TurnSummaryInput::from(&sample.payload);
+            facts.host = "chatgpt.com".into();
+            facts.request_line = "WS /backend-api/codex/responses HTTP/1.1".into();
+            facts.request_model = Some("sample".into());
+            facts.response_model = facts.request_model.clone();
+            facts.task_id = task.map(str::to_owned);
+            facts.response_status = "200 WS (response.completed)".into();
+            facts.raw_response_valid = Some(true);
+            facts.response_body_sha384 = hex::encode(sha384_bytes(body));
+            session.observe_tools(task, Some(request), body, facts.framing(), true);
+            session.record_primary_turn(
+                &facts, Some(request), body, None, None, true, true, false, true,
+            )?;
+        }
+        let result = session.into_finalized(true, false);
+        assert_eq!(result.turns_count, 4);
+        assert!(result.all_turns_completed_2xx && result.chain_verified);
+        assert_eq!(result.tool_calls_seen, Some(false));
+        let audio = result.audio_request.as_ref().unwrap();
+        let follow_up = audio.handoff.as_ref().unwrap().follow_up.as_ref().unwrap();
+        assert!(follow_up.continuation.is_some());
         Ok(())
     }
 

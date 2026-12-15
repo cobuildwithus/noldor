@@ -5,6 +5,10 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.15] - 2026-12-14
+
+- Preserve tool activity verdicts across Codex audio follow-ups with empty setup requests, alternate completion frames, named usage windows and text progress events. Unknown frames still prevent a clean verdict. Diagnostics report only a fixed category and whether the request was a warm-up. Receipt formats and verifier protocol v6 are unchanged.
+
 ## [0.4.14] - 2026-12-14
 
 - Add repeatable `noldor run --follow-up` text prompts for Claude Code and Antigravity CLI. Keep one conversation open and wait for each result before sending the next prompt. Return ordered `turn_outputs` and the final `cli_output` only after checking the complete chain and each answer. Existing signed receipt formats and the verifier protocol are unchanged.
