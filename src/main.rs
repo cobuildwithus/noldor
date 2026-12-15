@@ -802,7 +802,30 @@ impl Drop for BlockingPersistGuard {
     }
 }
 
-fn main() -> Result<()> {
+// A WebSocket client can report any rejected follow-up as a lost connection.
+#[derive(Debug)]
+struct RelayPrivacyBlock;
+
+impl std::fmt::Display for RelayPrivacyBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PII_GUARD_BLOCKED: relay privacy check refused a request")
+    }
+}
+
+impl std::error::Error for RelayPrivacyBlock {}
+
+fn cli_exit_status(result: Result<()>) -> Result<std::process::ExitCode> {
+    match result {
+        Ok(()) => Ok(std::process::ExitCode::SUCCESS),
+        Err(error) if error.is::<RelayPrivacyBlock>() => {
+            eprintln!("{RelayPrivacyBlock}");
+            Ok(std::process::ExitCode::from(5))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn main() -> Result<std::process::ExitCode> {
     let runtime = tokio::runtime::Runtime::new()?;
     let result = runtime.block_on(run_cli());
     // Tokio normally waits indefinitely for blocking tasks on runtime drop.
@@ -814,7 +837,7 @@ fn main() -> Result<()> {
         );
         runtime.shutdown_background();
     }
-    result
+    cli_exit_status(result)
 }
 
 async fn run_cli() -> Result<()> {
@@ -10650,10 +10673,7 @@ async fn cmd_relay(args: RelayArgs) -> Result<()> {
                     );
                 }
                 if !pii_errs.is_empty() {
-                    bail!(
-                        "PII_GUARD_BLOCKED: PII guard refused turn(s): {}",
-                        pii_errs.format_joined()
-                    );
+                    bail!(RelayPrivacyBlock);
                 }
                 // [R10-SC-M4] Fail closed if any streamed response turn errored or was interrupted
                 // before completing its privacy/secret audit (matching `cmd_run`).
@@ -14854,6 +14874,16 @@ mod tests {
                 .diagnostic()
                 .contains("task_id_already_used")
         );
+    }
+
+    #[test]
+    fn only_a_typed_relay_privacy_block_returns_status_five() {
+        use std::process::ExitCode;
+        assert_eq!(cli_exit_status(Ok(())).unwrap(), ExitCode::SUCCESS);
+        let block = Err(anyhow::Error::new(RelayPrivacyBlock));
+        assert_eq!(cli_exit_status(block).unwrap(), ExitCode::from(5));
+        let unrelated = anyhow::anyhow!(RelayPrivacyBlock.to_string());
+        assert!(cli_exit_status(Err(unrelated)).is_err());
     }
 
     #[test]

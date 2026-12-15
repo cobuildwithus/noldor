@@ -367,6 +367,12 @@ For a dedicated two-turn session, use an `audio-v2:` task with keep-alive enable
 | Instructions attached to the audio | `audio_request.handoff.audio_prompt_sha384` |
 | Final answer | `final_output_sha384` |
 
+#### Parallel audio sessions
+
+Give each recording a distinct task ID, relay port and output directory. Keep the turns for one recording in order on its own connection. Bound the number of active recordings by the service and account limits. Drain running sessions before renewing shared access.
+
+On graceful shutdown, `noldor relay` exits with status `5` if the local privacy guard rejected a request. Discard that recording and leave it out of automatic retries. A client may otherwise see only a closed socket. Exit status alone never proves that a recording was verified.
+
 #### Asking a follow-up in the same session
 
 For Codex, drive the app-server directly. The text-only `noldor run --follow-up` option for Claude Code and Antigravity CLI does not produce audio evidence.
@@ -422,7 +428,7 @@ For `--transform mp3-160k-v1`, run the [conversion worker](scripts/noldor-artifa
 
 | Axis | Current Value | Where | Compatibility Contract |
 |---|---|---|---|
-| **Crate & CLI SemVer** | `0.4.15` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
+| **Crate & CLI SemVer** | `0.4.16` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
 | **Receipt Schemas** | `noldor-cnsa2-v1`, `noldor-cnsa2-summary-v1` | `NoldorReceipt.protocol`, `NoldorSummaryReceipt.protocol` | Additive optional fields stay on `v1`; separate Dual-PQ signing domains prevent cross-schema replay. |
 | **Daemon Wire Protocol** | `6` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Checked during `DaemonHello`; incompatible Relay/Verifier wire versions fail fast with an explicit mismatch error. |
 

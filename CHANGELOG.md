@@ -5,6 +5,10 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.16] - 2026-12-14
+
+- Return exit status 5 when a relay request is blocked by the local privacy guard. Parallel listeners can distinguish this from a dropped connection without collecting relay logs. The verifier protocol, checks and receipts are unchanged.
+
 ## [0.4.15] - 2026-12-14
 
 - Preserve tool activity verdicts across Codex audio follow-ups with empty setup requests, alternate completion frames, named usage windows and text progress events. Unknown frames still prevent a clean verdict. Diagnostics report only a fixed category and whether the request was a warm-up. Receipt formats and verifier protocol v6 are unchanged.
