@@ -10370,32 +10370,18 @@ fn codex_input_activity(item: &Value) -> Option<bool> {
     item_activity(item)
 }
 
-// Codex streams a prompt moderation record alongside Responses API output.
-// It is never generation evidence. Recognize only the passive, prompt-only
-// shape for this response, with both tool sections present and empty.
-fn codex_prompt_metadata(event: &Value, response_id: &str) -> bool {
+// A passive moderation section must be complete and unblocked. Unknown
+// fields at any level keep the tool verdict indeterminate.
+fn passive_audio_moderation(section: &Value) -> bool {
     let object = |v: &Value, n| v.as_object().is_some_and(|m| m.len() == n);
-    let metadata = &event["metadata"];
-    let moderation = &metadata["openai_chatgpt_moderation_metadata"];
-    let prompt = &moderation["prompt"];
-    let model = &prompt["omnimod"];
+    let model = &section["omnimod"];
     let Some([output]) = model["outputs"].as_array().map(Vec::as_slice) else {
         return false;
     };
     let Some([result]) = output["results"].as_array().map(Vec::as_slice) else {
         return false;
     };
-    object(event, 4)
-        && event["type"] == "response.metadata"
-        && event["sequence_number"].is_u64()
-        && !response_id.is_empty()
-        && event["response_id"] == response_id
-        && object(metadata, 1)
-        && object(moderation, 4)
-        && object(&moderation["generation"], 0)
-        && object(&moderation["tool_call"], 0)
-        && object(&moderation["tool_response"], 0)
-        && object(prompt, 1)
+    object(section, 1)
         && object(model, 2)
         && model["protection_type"].is_string()
         && object(output, 2)
@@ -10404,6 +10390,31 @@ fn codex_prompt_metadata(event: &Value, response_id: &str) -> bool {
         && result["category_flags"]
             .as_object()
             .is_some_and(|flags| !flags.is_empty() && flags.values().all(Value::is_boolean))
+}
+
+// Audio follow-ups can carry an empty envelope or paired prompt and
+// answer checks. Neither is output. All four sections must be present
+// and only a matching response can carry this metadata.
+fn codex_audio_metadata(event: &Value, response_id: &str, follow_up: bool) -> bool {
+    let object = |v: &Value, n| v.as_object().is_some_and(|m| m.len() == n);
+    let metadata = &event["metadata"];
+    let moderation = &metadata["openai_chatgpt_moderation_metadata"];
+    let prompt = &moderation["prompt"];
+    let generation = &moderation["generation"];
+    object(event, 4)
+        && event["type"] == "response.metadata"
+        && event["sequence_number"].is_u64()
+        && !response_id.is_empty()
+        && event["response_id"] == response_id
+        && object(metadata, 1)
+        && object(moderation, 4)
+        && object(&moderation["tool_call"], 0)
+        && object(&moderation["tool_response"], 0)
+        && if object(generation, 0) {
+            passive_audio_moderation(prompt) || (follow_up && object(prompt, 0))
+        } else {
+            follow_up && passive_audio_moderation(prompt) && passive_audio_moderation(generation)
+        }
 }
 
 // These WebSocket control envelopes carry no generation output. Unknown
@@ -10595,9 +10606,9 @@ pub(crate) fn observed_tool_activity_for_task(
                     audio_response_id = event["response"]["id"].as_str().map(str::to_owned);
                 }
                 Some("response.metadata")
-                    if audio_response_id
-                        .as_deref()
-                        .is_some_and(|id| codex_prompt_metadata(event, id)) =>
+                    if audio_response_id.as_deref().is_some_and(|id| {
+                        codex_audio_metadata(event, id, follow_up && !warmup)
+                    }) =>
                 {
                     return;
                 }
@@ -39137,6 +39148,101 @@ data: {}
         assert_ne!(inspect(&warmup, &polluted), Some(false));
     }
 
+    fn paired_moderation_metadata(id: &str) -> Value {
+        let section = serde_json::json!({"omnimod":{"protection_type":"sample","outputs":[{
+            "is_blocked":false,"results":[{"category_flags":{"fixture":false}}]
+        }]}});
+        serde_json::json!({
+            "type":"response.metadata","response_id":id,"sequence_number":7,
+            "metadata":{"openai_chatgpt_moderation_metadata":{
+                "prompt":section,"generation":section,"tool_call":{},"tool_response":{}
+            }}
+        })
+    }
+
+    #[test]
+    fn audio_ws_activity_recognizes_only_passive_generation_metadata() {
+        use serde_json::json;
+        let turns = crate::audio_request::tests::continuation_turns();
+        let task = Some("audio-v4:fixture");
+        let created =
+            json!({"type":"response.created","response":{"id":"fixture","model":"sample"}});
+        let terminal = json!({"type":"response.completed","response":{
+            "id":"fixture","model":"sample","status":"completed","output":[{
+                "type":"message","role":"assistant","content":[{"type":"output_text","text":"Copper"}]
+            }]
+        }});
+        let inspect = |record: &Value, middle: &str, clean| {
+            let stream = format!("{created}\n{record}\n{middle}{terminal}\n");
+            observed_tool_activity_for_task(
+                task,
+                Some(&turns[2]),
+                stream.as_bytes(),
+                ResponseBodyFraming::Auto,
+                clean,
+            )
+        };
+        let record = paired_moderation_metadata("fixture");
+        assert_eq!(inspect(&record, "", true), Some(false));
+        assert_eq!(inspect(&record, "", false), None);
+        assert_eq!(
+            inspect(&paired_moderation_metadata("other"), "", true),
+            None
+        );
+        let tool = json!({"type":"response.output_item.done","output_index":0,
+            "item":{"type":"function_call","name":"inspect","arguments":"{}","call_id":"fixture"}});
+        assert_eq!(inspect(&record, &format!("{tool}\n"), true), Some(true));
+
+        let mut empty = record.clone();
+        let group = &mut empty["metadata"]["openai_chatgpt_moderation_metadata"];
+        group["prompt"] = json!({});
+        group["generation"] = json!({});
+        assert_eq!(inspect(&empty, "", true), Some(false));
+        assert_eq!(inspect(&empty, "", false), None);
+        assert_eq!(inspect(&empty, &format!("{tool}\n"), true), Some(true));
+        for key in ["prompt", "generation", "tool_call", "tool_response"] {
+            let mut invalid = empty.clone();
+            let group = &mut invalid["metadata"]["openai_chatgpt_moderation_metadata"];
+            group.as_object_mut().unwrap().remove(key);
+            assert_eq!(inspect(&invalid, "", true), None);
+            invalid["metadata"]["openai_chatgpt_moderation_metadata"][key] = json!({"extra":1});
+            assert_ne!(inspect(&invalid, "", true), Some(false));
+        }
+
+        for (pointer, value) in [
+            ("/prompt", json!({})),
+            ("/tool_call", json!({"example":1})),
+            ("/tool_response", json!({"example":1})),
+            ("/generation/omnimod/outputs/0/is_blocked", json!(true)),
+            (
+                "/generation/omnimod/outputs/0/results/0/category_flags",
+                json!({}),
+            ),
+            (
+                "/generation/omnimod/outputs/0/results/0/category_flags",
+                json!({"key":2}),
+            ),
+            ("/generation/omnimod/outputs", json!([])),
+            ("/generation/omnimod/protection_type", json!(null)),
+        ] {
+            let mut invalid = record.clone();
+            let group = &mut invalid["metadata"]["openai_chatgpt_moderation_metadata"];
+            *group.pointer_mut(pointer).unwrap() = value;
+            assert_eq!(inspect(&invalid, "", true), None, "{pointer}");
+        }
+        for pointer in [
+            "/generation",
+            "/generation/omnimod",
+            "/generation/omnimod/outputs/0",
+            "/generation/omnimod/outputs/0/results/0",
+        ] {
+            let mut extra = record.clone();
+            let group = &mut extra["metadata"]["openai_chatgpt_moderation_metadata"];
+            group.pointer_mut(pointer).unwrap()["item"] = json!({"type":"function_call"});
+            assert_ne!(inspect(&extra, "", true), Some(false), "{pointer}");
+        }
+    }
+
     #[test]
     fn audio_ws_activity_survives_all_four_bound_turns() -> Result<()> {
         use serde_json::json;
@@ -39164,7 +39270,13 @@ data: {}
                     "content":[{"type":"output_text","text":format!("Tone {n}")}]
                 }]
             }});
-            let stream = format!("{created}\n{control}\n{terminal}\n");
+            let mut metadata = paired_moderation_metadata(&id);
+            if i == 0 {
+                let group = &mut metadata["metadata"]["openai_chatgpt_moderation_metadata"];
+                group["prompt"] = json!({});
+                group["generation"] = json!({});
+            }
+            let stream = format!("{created}\n{control}\n{metadata}\n{terminal}\n");
             let body = stream.as_bytes();
             let sample = make_synthetic_signed_receipt(
                 &key, 9, n as _, "2026-01-01T00:00:00Z", request, "tone",
@@ -39230,6 +39342,15 @@ data: {}
                 bytes.as_bytes(), ResponseBodyFraming::Auto, true)
         };
         assert_eq!(follow_up(&record), Some(false));
+        let paired = paired_moderation_metadata("resp_9");
+        assert_eq!(activity(&request, &stream(&paired), true), None);
+        assert_eq!(follow_up(&paired), Some(false));
+        let mut empty = paired.clone();
+        let group = &mut empty["metadata"]["openai_chatgpt_moderation_metadata"];
+        group["prompt"] = json!({});
+        group["generation"] = json!({});
+        assert_eq!(activity(&request, &stream(&empty), true), None);
+        assert_eq!(follow_up(&empty), Some(false));
         let mut control = json!({"type":"codex.response.metadata","headers":{}});
         assert_eq!(follow_up(&control), Some(false));
         control["item"] = json!({"type":"function_call"});

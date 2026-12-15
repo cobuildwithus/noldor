@@ -3488,9 +3488,22 @@ fn write_private_output_file(path: &Path, bytes: &[u8]) -> Result<()> {
 #[derive(Debug)]
 struct OutDirExclusiveLock {
     #[cfg(unix)]
-    _file: std::fs::File,
+    file: std::fs::File,
     #[cfg(not(unix))]
     path: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for OutDirExclusiveLock {
+    fn drop(&mut self) {
+        // A concurrent spawn can inherit the descriptor until exec. Release
+        // the flock when the final guard drops, even during that window.
+        while unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) } != 0 {
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -3598,7 +3611,7 @@ fn acquire_out_dir_exclusive_lock(out_dir: &Path) -> Result<OutDirExclusiveLock>
                 format!("fchmod 0600 on output lockfile {}", lock_path.display())
             });
         }
-        Ok(OutDirExclusiveLock { _file: file })
+        Ok(OutDirExclusiveLock { file })
     }
     #[cfg(not(unix))]
     {
@@ -17695,9 +17708,14 @@ mod tests {
                 err_second.to_string().contains("already locked"),
                 "unexpected lock error: {err_second}"
             );
+            // A concurrent spawn can briefly hold a copy before close-on-exec.
+            #[cfg(unix)]
+            let inherited = lock1.file.try_clone().expect("duplicate descriptor");
             drop(lock1);
             let _lock2 = acquire_out_dir_exclusive_lock(&lock_dir)
                 .expect("re-acquiring out_dir lock after drop must succeed");
+            #[cfg(unix)]
+            drop(inherited);
             assert!(is_generated_relay_output_filename(".noldor-run.lock", "wire"));
         }
 
