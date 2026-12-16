@@ -373,6 +373,10 @@ Give each recording a distinct task ID, relay port and output directory. Keep th
 
 On graceful shutdown, `noldor relay` exits with status `5` if the local privacy guard rejected a request. Discard that recording and leave it out of automatic retries. A client may otherwise see only a closed socket. Exit status alone never proves that a recording was verified.
 
+Starting with 0.4.21, status `6` means the verifier withheld a response. The refusal keeps its cause private. Do not infer a rate limit, replay the turn or publish a partial review. Check whether the service accepted the submission before releasing the reservation.
+
+For parallel audio reviews, space out client startup and follow-up turns across the account. A recording provider cooldown should pause new downloads while sessions with attached audio finish. An account usage limit should stop new model requests, including follow-ups.
+
 #### Asking a follow-up in the same session
 
 For Codex, drive the app-server directly. The text-only `noldor run --follow-up` option for Claude Code and Antigravity CLI does not produce audio evidence.
@@ -453,7 +457,7 @@ For `--transform mp3-160k-v1`, run the [conversion worker](scripts/noldor-artifa
 
 | Axis | Current Value | Where | Compatibility Contract |
 |---|---|---|---|
-| **Crate & CLI SemVer** | `0.4.20` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
+| **Crate & CLI SemVer** | `0.4.21` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
 | **Receipt Schemas** | `noldor-cnsa2-v1`, `noldor-cnsa2-summary-v1` | `NoldorReceipt.protocol`, `NoldorSummaryReceipt.protocol` | Additive optional fields stay on `v1`; separate Dual-PQ signing domains prevent cross-schema replay. |
 | **Daemon Wire Protocol** | `6` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Checked during `DaemonHello`; incompatible Relay/Verifier wire versions fail fast with an explicit mismatch error. |
 
