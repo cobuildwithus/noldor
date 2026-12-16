@@ -10493,7 +10493,14 @@ pub(crate) fn observed_tool_activity_for_task(
     // A single paper reading uses the same Codex transport as an audio follow-up.
     // Keep the exception scoped to supported tasks and exact metadata shapes.
     let paper = task.and_then(|t| t.strip_prefix("paper-reading-v2:")).is_some_and(|id| {
-        id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        // A continuation appends the SHA-256 link to its signed tool result.
+        let hex = |s: &str, len| {
+            s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        };
+        match id.split_once(':') {
+            Some((paper, link)) => hex(paper, 32) && hex(link, 64),
+            None => hex(id, 32),
+        }
     });
     let codex_ws = !is_sse_body
         && (paper || crate::audio_request::is_follow_up(task))
@@ -18525,11 +18532,12 @@ async fn run_verifier_connection_with_timeouts(
                     result = command => result?,
                     opened = channel.read_exact(&mut version) => {
                         opened?;
-                        connections_opened = Box::pin(crate::artifact::link::serve(
+                        let signed = Box::pin(crate::artifact::link::serve(
                             version[0], channel, &mux_handle, artifact,
                             Arc::clone(&keypair), Arc::clone(&config.pq_session_sign_sem),
                         )).await?;
-                        summaries_signed = u64::from(connections_opened != 0);
+                        connections_opened = signed.unwrap_or(0);
+                        summaries_signed = u64::from(signed.is_some());
                         break;
                     }
                 }
@@ -39180,7 +39188,7 @@ data: {}
                 {"type":"message","role":"assistant","content":[{"type":"output_text","text":"The segment is horizontal."}]}
             ]
         }});
-        let check = |id, req: &Value, body: &str, clean| {
+        let check = |id: Option<&str>, req: &Value, body: &str, clean| {
             observed_tool_activity_for_task(
                 id, Some(req), body.as_bytes(), ResponseBodyFraming::Auto, clean,
             )
@@ -39196,6 +39204,13 @@ data: {}
             Some("paper-reading-v2:abcde123abcde123abcde123abcde12z"), Some("paper-reading-v2:")] {
             assert_eq!(check(other, &request, &body, true), None);
         }
+        let continuation = format!("{}:{}", task.unwrap(), "d".repeat(64));
+        let linked = Some(continuation.as_str());
+        assert_eq!(check(linked, &request, &body, true), Some(false));
+        for suffix in ["".into(), "d".repeat(63), "d".repeat(65), "z".repeat(64)] {
+            let bad = format!("{}:{suffix}", task.unwrap());
+            assert_eq!(check(Some(&bad), &request, &body, true), None);
+        }
         let mut rest = request.clone();
         rest.as_object_mut().unwrap().remove("type");
         assert_eq!(check(task, &rest, &body, true), None);
@@ -39205,6 +39220,7 @@ data: {}
             "type":"function_call","name":"count","arguments":"{}","call_id":"item"
         }});
         assert_eq!(check(task, &request, &format!("{call}\n{body}"), true), Some(true));
+        assert_eq!(check(linked, &request, &format!("{call}\n{body}"), true), Some(true));
         let mut search = request.clone();
         search["web_search_options"] = json!({});
         assert_eq!(check(task, &search, &body, true), None);

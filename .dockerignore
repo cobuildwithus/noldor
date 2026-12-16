@@ -7,3 +7,4 @@
 !/crates/mpz-fields/src/lib.rs
 !/src
 !/src/**
+!/scripts/review_math.py

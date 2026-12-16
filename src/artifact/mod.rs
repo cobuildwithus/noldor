@@ -1,4 +1,4 @@
-//! Public HTTPS artifacts. The verifier owns TLS. The relay supplies a
+//! Public HTTPS artifacts and numerical review scripts. The verifier owns TLS. The relay supplies a
 //! connection to the agreed public origin and receives the verified output.
 //! Public artifacts have no API credentials and use no model-specific policy.
 
@@ -6,12 +6,13 @@ pub mod codec;
 mod https;
 pub(crate) mod link;
 mod receipt;
+pub mod review;
 mod youtube;
 
 use anyhow::{Result, ensure};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-use std::{fmt, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{fmt, net::SocketAddr, path::PathBuf};
 use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
@@ -28,17 +29,28 @@ pub const IDENTITY: &str = "identity-v1";
 pub const MP3: &str = "mp3-160k-v1";
 pub const MAX_OUTPUT: usize = 24 << 20;
 
-/// The worker is optional. Identity fetches only need a verifier.
+/// Each transform can be enabled independently. Identity needs no worker.
 pub struct Config {
     socket: Option<PathBuf>,
-    slots: Arc<Semaphore>,
+    review_worker: Option<PathBuf>,
+    slots: Semaphore,
+    review_slots: Semaphore,
 }
 
 impl Config {
+    pub fn with_review_worker(mut self, worker: Option<PathBuf>) -> Self {
+        self.review_worker = worker;
+        self
+    }
+
     pub fn new(socket: Option<PathBuf>) -> Self {
         Self {
             socket,
-            slots: Arc::new(Semaphore::new(1)),
+            review_worker: None,
+            slots: Semaphore::new(1),
+            // Numerical jobs fit in a few KiB and have their own worker queue.
+            // A slow download or transcode should never block that queue.
+            review_slots: Semaphore::new(4),
         }
     }
 }
@@ -99,7 +111,7 @@ fn public_url(source: &str) -> Result<(&str, &str)> {
 impl Request {
     fn validate(&self) -> Result<()> {
         validate_task_id(&self.task_id)?;
-        ensure!(self.source.len() <= 2048, "public URL too long");
+        ensure!(self.source.len() <= 2048, "artifact source too long");
         match self.policy.as_str() {
             GET => {
                 let (_, target) = public_url(&self.source)?;
@@ -107,6 +119,11 @@ impl Request {
             }
             youtube::POLICY => {
                 youtube::video(&self.source)?;
+            }
+            review::SOURCE => {
+                ensure!(self.transform == review::TRANSFORM, Unavailable);
+                review::decode(&self.source)?;
+                return Ok(());
             }
             _ => anyhow::bail!("unsupported source policy"),
         }
@@ -118,16 +135,22 @@ impl Request {
     }
 
     fn stages(&self) -> usize {
-        if self.policy == youtube::POLICY { 2 } else { 1 }
+        match self.policy.as_str() {
+            review::SOURCE => 0,
+            youtube::POLICY => 2,
+            _ => 1,
+        }
+    }
+
+    fn input_limit(&self) -> usize {
+        match self.transform.as_str() {
+            MP3 => codec::MAX_INPUT,
+            _ => MAX_OUTPUT,
+        }
     }
 
     // This check runs independently on both sides before each connection.
     fn stage(&self, index: usize, host: &str) -> Result<(&'static [u8], u64)> {
-        let max = if self.transform == IDENTITY {
-            MAX_OUTPUT
-        } else {
-            codec::MAX_INPUT
-        };
         match (self.policy.as_str(), index) {
             (GET, 0) if public_url(&self.source)?.0 == host => {}
             (youtube::POLICY, 0) if host == youtube::PLAYER => {
@@ -136,7 +159,10 @@ impl Request {
             (youtube::POLICY, 1) if youtube::media_host(host) => {}
             _ => return Err(Unavailable.into()),
         }
-        Ok((b"artifact-entity-v1", (max + (1 << 20)) as u64))
+        Ok((
+            b"artifact-entity-v1",
+            (self.input_limit() + (1 << 20)) as u64,
+        ))
     }
 
     /// Verify the output as well as the caller's task and intended operation.
@@ -155,6 +181,14 @@ impl Request {
                 && p.transform == self.transform,
             "different artifact request"
         );
+        if self.policy == review::SOURCE {
+            let script = review::decode(&self.source)?;
+            ensure!(
+                p.input_sha384 == hex::encode(sha384_bytes(&script))
+                    && p.input_bytes == script.len() as u64,
+                "different review script"
+            );
+        }
         receipt.verify(key, Some(output))
     }
 
@@ -177,16 +211,12 @@ async fn produce(
     signer: &link::Signer,
 ) -> Result<(SignedReceipt, Zeroizing<Vec<u8>>)> {
     request.validate()?;
-    let worker = if request.transform == MP3 {
-        Some(config.socket.as_deref().ok_or(Unavailable)?)
-    } else {
-        None
-    };
-    let limit = if worker.is_some() {
-        codec::MAX_INPUT
-    } else {
-        MAX_OUTPUT
-    };
+    // Fail before connecting to the origin if transcoding is unavailable.
+    ensure!(
+        request.transform != MP3 || config.socket.is_some(),
+        Unavailable
+    );
+    let limit = request.input_limit();
     let (input, duration) = match request.policy.as_str() {
         GET => {
             let (host, path) = public_url(&request.source)?;
@@ -197,12 +227,15 @@ async fn produce(
             let (body, millis) = youtube::fetch(streams, &request.source, limit).await?;
             (body, Some(millis))
         }
+        review::SOURCE => (review::decode(&request.source)?, None),
         _ => return Err(Unavailable.into()),
     };
     let input_bytes = input.len() as u64;
     let input_sha384 = hex::encode(sha384_bytes(&input));
-    let (output, output_sha384) = match worker {
-        Some(socket) => {
+    let output = match request.transform.as_str() {
+        IDENTITY => input,
+        MP3 => {
+            let socket = config.socket.as_deref().ok_or(Unavailable)?;
             let mp3 = codec::convert(socket, &input).await?;
             drop(input);
             if let Some(ms) = duration {
@@ -211,10 +244,18 @@ async fn produce(
                     Unavailable
                 );
             }
-            let digest = hex::encode(sha384_bytes(&mp3));
-            (mp3, digest)
+            mp3
         }
-        None => (input, input_sha384.clone()),
+        review::TRANSFORM => {
+            let socket = config.review_worker.as_deref().ok_or(Unavailable)?;
+            review::calculate(socket, &input).await?
+        }
+        _ => return Err(Unavailable.into()),
+    };
+    let output_sha384 = if request.transform == IDENTITY {
+        input_sha384.clone()
+    } else {
+        hex::encode(sha384_bytes(&output))
     };
     let payload = Payload {
         protocol: PROTOCOL.into(),
