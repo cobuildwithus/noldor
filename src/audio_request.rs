@@ -50,6 +50,79 @@ pub struct AudioContinuation {
     pub prompt_sha384: String,
 }
 
+/// Ordered file commitments for a single, task-scoped WebSocket generation.
+/// Field order is part of the signed canonical JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptInputs {
+    pub context_sha384: String,
+    pub attachments: Vec<PromptAttachment>,
+    pub single_use: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptAttachment {
+    pub media_type: String,
+    pub sha384: String,
+    pub bytes: u64,
+}
+
+pub fn is_prompt(task: Option<&str>) -> bool {
+    task.and_then(|s| s.strip_prefix("prompt-v1:")).is_some_and(|id| {
+        id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+pub(crate) fn prompt_parts(user: &Value) -> Option<(&[Value], &str)> {
+    if user["role"] != "user" || user["type"] != "message"
+        || !user.as_object()?.keys().all(|k| matches!(k.as_str(), "type" | "role" | "content" | "id"))
+    {
+        return None;
+    }
+    let (text, parts) = user.get("content")?.as_array()?.split_last()?;
+    if !(1..=2).contains(&parts.len()) || text["type"] != "input_text" || text.as_object()?.len() != 2 {
+        return None;
+    }
+    for part in parts {
+        if part["type"] != "input_audio" || part.as_object()?.len() != 2
+            || part["audio_url"].as_str()?.strip_prefix("data:audio/mpeg;base64,")?.is_empty()
+        {
+            return None;
+        }
+    }
+    let question = text["text"].as_str()?;
+    (!question.trim().is_empty()).then_some((parts, question))
+}
+
+pub(crate) fn prompt_commitment(body: &Value) -> Option<(PromptInputs, &str)> {
+    if body["type"] != "response.create" || body.get("generate").is_some()
+        || ["conversation", "request", "messages", "prompt", "contents"].iter().any(|k| body.get(k).is_some())
+    {
+        return None;
+    }
+    let (user, prefix) = body.get("input")?.as_array()?.split_last()?;
+    for item in prefix {
+        if item["role"] != "developer" || !matches!(item["type"].as_str(), Some("message" | "additional_tools")) {
+            return None;
+        }
+    }
+    let (parts, question) = prompt_parts(user)?;
+    let mut attachments = Vec::with_capacity(parts.len());
+    for part in parts {
+        let encoded = part["audio_url"].as_str()?.strip_prefix("data:audio/mpeg;base64,")?;
+        let (sha384, bytes) = audio_details(encoded)?;
+        attachments.push(PromptAttachment { media_type: "audio/mpeg".into(), sha384, bytes });
+    }
+    let context_sha384 = project_template(body, prefix, user, true, parts.len())?;
+    Some((PromptInputs { context_sha384, attachments, single_use: true }, question))
+}
+
+pub(crate) fn prompt_reveal(line: &str, request: &Value, inputs: &PromptInputs, question: &str) -> bool {
+    line == WS_ENDPOINT && prompt_commitment(request)
+        .is_some_and(|(actual, text)| &actual == inputs && digest(text) == question)
+}
+
 const ENDPOINT: &str = "POST /backend-api/codex/responses HTTP/1.1";
 const WS_ENDPOINT: &str = "WS /backend-api/codex/responses HTTP/1.1";
 
@@ -161,11 +234,16 @@ pub(crate) fn commitment(
 const AUDIO_BLOCK: usize = 16 * 1024;
 
 fn audio_digest(encoded: &str) -> Option<String> {
+    Some(audio_details(encoded)?.0)
+}
+
+fn audio_details(encoded: &str) -> Option<(String, u64)> {
     if encoded.is_empty() || !encoded.len().is_multiple_of(4) {
         return None;
     }
     let mut bytes = Zeroizing::new(vec![0_u8; AUDIO_BLOCK / 4 * 3]);
     let mut hash = Sha384::new();
+    let mut size = 0u64;
     let mut blocks = encoded.as_bytes().chunks(AUDIO_BLOCK).peekable();
     while let Some(block) = blocks.next() {
         let engine = if blocks.peek().is_some() {
@@ -175,8 +253,9 @@ fn audio_digest(encoded: &str) -> Option<String> {
         };
         let len = engine.decode_slice(block, &mut bytes).ok()?;
         hash.update(&bytes[..len]);
+        size += len as u64;
     }
-    Some(hex::encode(hash.finalize()))
+    Some((hex::encode(hash.finalize()), size))
 }
 
 // Both handoff requests must project to the same audio template. The user
@@ -187,6 +266,10 @@ fn context_digest(body: &Value, prefix: &[Value], user: &Value) -> Option<String
 }
 
 fn template_digest(body: &Value, prefix: &[Value], user: &Value, ws: bool) -> Option<String> {
+    project_template(body, prefix, user, ws, 1)
+}
+
+fn project_template(body: &Value, prefix: &[Value], user: &Value, ws: bool, files: usize) -> Option<String> {
     let mut context = Value::Object(
         body.as_object()?
             .iter()
@@ -201,13 +284,9 @@ fn template_digest(body: &Value, prefix: &[Value], user: &Value, ws: bool) -> Op
         .filter(|(k, _)| *k != "content")
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    last.insert(
-        "content".into(),
-        Value::Array(vec![
-            serde_json::json!({"type":"input_audio"}),
-            serde_json::json!({"type":"input_text"}),
-        ]),
-    );
+    let mut markers = vec![serde_json::json!({"type":"input_audio"}); files];
+    markers.push(serde_json::json!({"type":"input_text"}));
+    last.insert("content".into(), Value::Array(markers));
     items.push(Value::Object(last));
     for item in &mut items {
         if let Some(id) = item.get_mut("id") {
@@ -387,11 +466,12 @@ pub struct FollowUpGuard {
     next: usize,
     warmed: bool,
     continuation: bool,
+    prompt: bool,
 }
 
 impl FollowUpGuard {
     pub fn for_task(task: Option<&str>) -> Self {
-        Self { continuation: has_continuation(task), ..Self::default() }
+        Self { continuation: has_continuation(task), prompt: is_prompt(task), ..Self::default() }
     }
 
     pub fn accept(&mut self, bytes: &[u8]) -> bool {
@@ -400,6 +480,13 @@ impl FollowUpGuard {
         };
         if self.next == 0 && !self.warmed && crate::policy::is_codex_ws_warmup_request(&request) {
             self.warmed = true;
+            return true;
+        }
+        if self.prompt {
+            if self.next != 0 || prompt_commitment(&request).is_none() {
+                return false;
+            }
+            self.next += 1;
             return true;
         }
         if (self.next == 3 && !self.continuation) || ws_input(self.next, &request).is_none() {
@@ -423,6 +510,7 @@ pub(crate) struct AudioSession {
     opening: Option<Opening>,
     ws: Option<WsProgress>,
     evidence: Option<AudioRequest>,
+    prompt: Option<PromptInputs>,
 }
 
 impl AudioSession {
@@ -491,6 +579,13 @@ impl AudioSession {
         answer: &str,
     ) {
         self.evidence = None;
+        self.prompt = None;
+        if is_prompt(task) {
+            if index == 0 && host == "chatgpt.com" && line == WS_ENDPOINT {
+                self.prompt = body.and_then(prompt_commitment).map(|p| p.0);
+            }
+            return;
+        }
         let prior = self.opening.take();
         if is_follow_up(task) {
             if let Some(body) = body.filter(|_| host == "chatgpt.com" && line == WS_ENDPOINT) {
@@ -519,6 +614,10 @@ impl AudioSession {
             1 => self.evidence = prior.and_then(|first| first.finish(body)),
             _ => {}
         }
+    }
+
+    pub(crate) fn prompt_inputs(&self, fresh: bool) -> Option<&PromptInputs> {
+        self.prompt.as_ref().filter(|_| fresh)
     }
 
     pub(crate) fn evidence(&self, fresh: bool) -> Option<&AudioRequest> {
@@ -603,6 +702,63 @@ pub(crate) mod tests {
                 ]}
             ]
         })
+    }
+
+    pub(crate) fn ordered_prompt() -> Value {
+        let mut req = example();
+        req["type"] = json!("response.create");
+        let content = req["input"][1]["content"].as_array_mut().unwrap();
+        content.insert(1, json!({"type":"input_audio","audio_url":"data:audio/mpeg;base64,YmVsbA=="}));
+        req
+    }
+
+    #[test]
+    fn prompt_binds_only_one_ordered_turn() {
+        let task = format!("prompt-v1:{}", "a".repeat(64));
+        assert!(is_prompt(Some(&task)));
+        assert!(!is_prompt(Some(&task.to_uppercase())));
+        assert!(!is_prompt(Some(&task[1..])));
+        let mut req = ordered_prompt();
+        let (original, text) = prompt_commitment(&req).unwrap();
+        assert_eq!(text, "Classify this sample.");
+        assert_eq!(original.attachments[0].bytes, 7);
+        assert_eq!(original.attachments[1].bytes, 4);
+        assert_eq!(original.attachments[1].sha384, digest("bell"));
+        let mut session = AudioSession::default();
+        session.record(0, Some(&task), "chatgpt.com", WS_ENDPOINT, Some(&req), "");
+        assert_eq!(session.prompt_inputs(true), Some(&original));
+        assert!(session.evidence(true).is_none());
+        assert!(session.prompt_inputs(false).is_none());
+        session.record(1, Some(&task), "chatgpt.com", WS_ENDPOINT, Some(&req), "");
+        assert!(session.prompt_inputs(true).is_none());
+        let mut guard = FollowUpGuard::for_task(Some(&task));
+        let warmup = br#"{"type":"response.create","generate":false,"input":[]}"#;
+        assert!(guard.accept(warmup));
+        assert!(!guard.accept(warmup));
+        assert!(guard.accept(req.to_string().as_bytes()));
+        assert!(!guard.accept(req.to_string().as_bytes()));
+        req["input"][1]["content"].as_array_mut().unwrap().swap(0, 1);
+        let swapped = prompt_commitment(&req).unwrap().0;
+        assert_eq!(original.context_sha384, swapped.context_sha384);
+        assert_ne!(original.attachments, swapped.attachments);
+        req["input"][1]["content"].as_array_mut().unwrap().remove(0);
+        assert_ne!(original.context_sha384, prompt_commitment(&req).unwrap().0.context_sha384);
+        for bad in ["", "data:audio/mpeg;base64,QQ!=", "data:audio/wav;base64,QQ=="] {
+            req["input"][1]["content"][0]["audio_url"] = json!(bad);
+            assert!(prompt_commitment(&req).is_none());
+        }
+        for extra in ["conversation", "request", "generate", "messages"] {
+            let mut bad = ordered_prompt();
+            bad[extra] = json!({});
+            assert!(prompt_commitment(&bad).is_none());
+        }
+        let mut bad = ordered_prompt();
+        bad["input"][0]["role"] = json!("assistant");
+        assert!(prompt_commitment(&bad).is_none());
+        let mut bad = ordered_prompt();
+        let parts = bad["input"][1]["content"].as_array_mut().unwrap();
+        parts.insert(0, parts[0].clone());
+        assert!(prompt_commitment(&bad).is_none());
     }
 
     pub(crate) fn pair() -> (Value, Value) {

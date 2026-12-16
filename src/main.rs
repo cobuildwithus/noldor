@@ -533,6 +533,7 @@ struct RelayArgs {
     #[arg(long = "forbid-pii")]
     forbid_pii: Vec<String>,
     /// Optional anti-Sybil task identifier bound into attested receipts and per-task account nullifiers.
+    /// For one ordered audio prompt use prompt-v1: and a 64-character lowercase SHA-256 task ID.
     /// For Codex audio use audio-v1: for a single request or audio-v2: for a two-turn handoff.
     /// Use audio-v3: for one text follow-up or audio-v4: for two after a WebSocket audio handoff.
     #[arg(long)]
@@ -842,7 +843,8 @@ fn main() -> Result<std::process::ExitCode> {
         let task = args.task_id.as_deref();
         // A listener launches one relay per recording. Keep the network
         // available during a busy turn without reserving a worker per core.
-        if noldor::audio_request::is_handoff(task) || noldor::audio_request::is_follow_up(task) {
+        if noldor::audio_request::is_handoff(task) || noldor::audio_request::is_follow_up(task)
+            || noldor::audio_request::is_prompt(task) {
             builder.worker_threads(2);
         }
     }
@@ -10446,6 +10448,7 @@ async fn cmd_relay(args: RelayArgs) -> Result<()> {
     let pii_guard = Arc::new(
         PiiGuard::new(pii_mode)
             .with_scrub_local_paths(scrub_home_paths)
+            .with_prompt_inputs(noldor::audio_request::is_prompt(task_id.as_deref()))
             .with_audio_handoff(noldor::audio_request::is_handoff(task_id.as_deref())
                 || noldor::audio_request::is_follow_up(task_id.as_deref()))
             .with_forbidden_literals(forbid_pii)
@@ -10503,7 +10506,8 @@ async fn cmd_relay(args: RelayArgs) -> Result<()> {
         Arc::new(verifier_pubkey_path.into_iter().collect());
 
     let ctx = RelayServerContext {
-        follow_up_socket: noldor::audio_request::is_follow_up(task_id.as_deref()).then(Arc::default),
+        follow_up_socket: (noldor::audio_request::is_follow_up(task_id.as_deref())
+            || noldor::audio_request::is_prompt(task_id.as_deref())).then(Arc::default),
         out_dir_lock: out_dir_lock.clone(),
         daemon: daemon.clone(),
         upstream_host,
@@ -16273,6 +16277,7 @@ mod tests {
             strict_body_zk_all_turns: Some(true),
             tool_calls_seen: None,
             audio_request: None,
+            prompt_inputs: None,
             tools_seen: Some(false),
             commit_before_decrypt: true,
             verifier_require_commit_before_decrypt: true,
@@ -18030,6 +18035,7 @@ mod tests {
                 strict_body_zk_all_turns: Some(true),
                 tool_calls_seen: None,
                 audio_request: None,
+                prompt_inputs: None,
                 tools_seen: Some(false),
                 commit_before_decrypt: true,
                 verifier_require_commit_before_decrypt: true,
@@ -18785,6 +18791,7 @@ mod tests {
                         strict_body_zk_all_turns: Some(true),
                         tool_calls_seen: None,
                         audio_request: None,
+                        prompt_inputs: None,
                         tools_seen: Some(false),
                         commit_before_decrypt: true,
                         verifier_require_commit_before_decrypt: true,
@@ -19202,6 +19209,7 @@ mod tests {
                     strict_body_zk_all_turns: Some(true),
                     tool_calls_seen: None,
                     audio_request: None,
+                    prompt_inputs: None,
                     tools_seen: Some(false),
                     commit_before_decrypt: true,
                     verifier_require_commit_before_decrypt: true,
@@ -19543,6 +19551,7 @@ mod tests {
                         strict_body_zk_all_turns: Some(true),
                         tool_calls_seen: None,
                         audio_request: None,
+                        prompt_inputs: None,
                         tools_seen: Some(false),
                         commit_before_decrypt: true,
                         verifier_require_commit_before_decrypt: true,
@@ -19920,6 +19929,7 @@ mod tests {
                     strict_body_zk_all_turns: Some(true),
                     tool_calls_seen: None,
                     audio_request: None,
+                    prompt_inputs: None,
                     tools_seen: Some(false),
                     commit_before_decrypt: true,
                     verifier_require_commit_before_decrypt: true,
@@ -20322,6 +20332,7 @@ mod tests {
                     strict_body_zk_all_turns: strict_all,
                     tool_calls_seen: None,
                     audio_request: None,
+                    prompt_inputs: None,
                     tools_seen: Some(false),
                     commit_before_decrypt: true,
                     verifier_require_commit_before_decrypt: true,

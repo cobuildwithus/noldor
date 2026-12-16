@@ -10504,7 +10504,7 @@ pub(crate) fn observed_tool_activity_for_task(
         }
     });
     let codex_ws = !is_sse_body
-        && (paper || crate::audio_request::is_follow_up(task))
+        && (paper || crate::audio_request::is_follow_up(task) || crate::audio_request::is_prompt(task))
         && request.is_some_and(|r| r["type"] == "response.create");
     let warmup = codex_ws && request.is_some_and(is_codex_ws_warmup_request);
     let search_model = request.is_some_and(crate::policy::request_uses_chat_search_model);
@@ -10515,7 +10515,11 @@ pub(crate) fn observed_tool_activity_for_task(
             SingleTranscript::Found(field, items) => {
                 let mut activity = Some(false);
                 for item in items.iter() {
-                    let current = if field == "input" {
+                    let current = if field == "input" && crate::audio_request::is_prompt(task)
+                        && crate::audio_request::prompt_parts(item).is_some()
+                    {
+                        Some(false)
+                    } else if field == "input" {
                         codex_input_activity(item)
                     } else {
                         item_activity(item)
@@ -15897,6 +15901,24 @@ impl std::ops::Deref for VerifierStore {
 }
 
 impl VerifierStore {
+    fn shared_prompt_store(&self) -> bool {
+        #[cfg(feature = "postgres")]
+        { self.postgres.is_some() }
+        #[cfg(not(feature = "postgres"))]
+        { false }
+    }
+
+    // Normal account registration can happen on warm-up. The independent
+    // global spend can happen only on the one real, authenticated generation.
+    async fn consume_prompt(&self, task: &str) -> Result<bool> {
+        #[cfg(feature = "postgres")]
+        if let Some(store) = &self.postgres {
+            return store.consume_prompt(task).await;
+        }
+        let _ = task;
+        bail!("a shared Postgres store is required for single-use prompts")
+    }
+
     async fn check_ws_admission(
         &self,
         task: &str,
@@ -17136,6 +17158,9 @@ impl SessionSummaryAccumulator {
             },
             policy_verified: self.policy_verified && self.turns_count > 0,
             strict_anti_forcing_ok: self.strict_anti_forcing_ok && self.turns_count > 0,
+            prompt_inputs: self.audio.prompt_inputs(
+                !self.is_reconnect_continuation && !self.warmup_disqualifies_pure_inference,
+            ).cloned(),
             audio_request: self.audio.evidence(
                 !self.is_reconnect_continuation && !self.warmup_disqualifies_pure_inference,
             ).cloned(),
@@ -17187,6 +17212,7 @@ struct FinalizedSummaryState {
     strict_anti_forcing_ok: bool,
     pure_single_user_turn: bool,
     audio_request: Option<crate::audio_request::AudioRequest>,
+    prompt_inputs: Option<crate::audio_request::PromptInputs>,
     all_turns_completed_2xx: bool,
     had_session_abort_or_error: bool,
     chain_verified: bool,
@@ -19468,7 +19494,7 @@ async fn run_verifier_connection_with_timeouts(
                 max_turn_id = turn_id;
 
                 if let Some(ref tid) = task_id {
-                    if validate_task_id(tid).is_err() {
+                    if validate_task_id(tid).is_err() || tid.starts_with("prompt-v1:") {
                         consecutive_noop_msgs += 1;
                         if let Some(session) = sessions.get_mut(&conn_id) {
                             session.mark_mid_session_pre_send_error(&mut link_last_primary_anchor);
@@ -23641,6 +23667,28 @@ async fn run_verifier_connection_with_timeouts(
                 let is_ws_warmup = session.summary.turns_count == 0
                     && !ws_warmup_completed
                     && is_codex_ws_warmup_request(ws_request);
+                if ws_bound_task_id.as_deref().is_some_and(|t| t.starts_with("prompt-v1:")) {
+                    let valid = crate::audio_request::is_prompt(ws_bound_task_id.as_deref())
+                        && config.enforce_unique_task_nullifier
+                        && config.async_nullifier_store.shared_prompt_store()
+                        && session.ws_state.as_ref().is_some_and(|w| w.account_nullifier_sha384.is_some())
+                        && session.host == "chatgpt.com" && ws_target == "/backend-api/codex/responses"
+                        && session.summary.turns_count == 0
+                        && !session.summary.warmup_disqualifies_pure_inference
+                        && if is_ws_warmup {
+                            !warmup_carries_steering_or_context(ws_request)
+                        } else {
+                            crate::audio_request::prompt_commitment(ws_request).is_some()
+                        };
+                    if !valid {
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                        send_ctrl(&mut ctrl, &ServerMsg::Error {
+                            conn_id: Some(conn_id),
+                            message: "PRE_SEND_REJECTED POLICY_REJECTED: invalid single-use prompt or store".into(),
+                        }).await?;
+                        continue;
+                    }
+                }
                 // [R8-NS-M10] Enforce `MAX_SUMMARY_TURNS` BEFORE admitting WS turn
                 // `MAX_SUMMARY_TURNS + 1` on a summary-eligible connection (without tainting
                 // already-completed turns) so Verifier never signs an unverifiable summary.
@@ -24189,6 +24237,17 @@ async fn run_verifier_connection_with_timeouts(
                     .get_mut(&conn_id)
                     .expect("active WS session validated above");
 
+                if crate::audio_request::is_prompt(ws_bound_task_id.as_deref())
+                    && (matched_ws_reconnect_entry.is_some() || is_reconnect_continuation
+                        || (!is_ws_warmup && req_prev_resp_id.is_some() && !allow_same_conn_warmup_prev_id))
+                {
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                    send_ctrl(&mut ctrl, &ServerMsg::Error {
+                        conn_id: Some(conn_id),
+                        message: "PRE_SEND_REJECTED POLICY_REJECTED: single-use prompt requires a fresh connection".into(),
+                    }).await?;
+                    continue;
+                }
                 // Atomically burn the WS nullifier on Turn 1 AFTER all pre-send checks pass and
                 // BEFORE encrypting/sending WsClientRecords to upstream (so policy-rejected turns
                 // never burn the user's task nullifier, while concurrent WS Sybils race-safely fail
@@ -24233,6 +24292,18 @@ async fn run_verifier_connection_with_timeouts(
                     }
                 }
 
+                if let Some(task) = ws_bound_task_id.as_deref().filter(|t| crate::audio_request::is_prompt(Some(t)))
+                    && !is_ws_warmup
+                    && (session.registered_task_nullifier.is_none()
+                        || !matches!(config.async_nullifier_store.consume_prompt(task).await, Ok(true)))
+                {
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                    send_ctrl(&mut ctrl, &ServerMsg::Error {
+                        conn_id: Some(conn_id),
+                        message: "PRE_SEND_REJECTED SYBIL_DUPLICATE: single-use prompt unavailable".into(),
+                    }).await?;
+                    continue;
+                }
                 // [R2-C1 / R2-C2 / R3-H1 / A2-M9 / R10-Pr-M6] Pre-send checks passed: REQUIRE
                 // successful non-expired WS reconnect anchor consumption BEFORE encrypting client
                 // frames, inheriting warmup flags, or sealing `source_cid` (never fall back to the
@@ -26364,6 +26435,7 @@ async fn run_verifier_connection_with_timeouts(
                     zero_retention: config.zero_retention,
                     tool_calls_seen: fin.tool_calls_seen,
                     audio_request: fin.audio_request.take(),
+                    prompt_inputs: fin.prompt_inputs.take(),
                     tools_seen: Some(fin.any_tools_seen),
                     task_id: fin.task_id.take(),
                     account_nullifier_sha384: fin.account_nullifier_sha384.take(),
@@ -28464,6 +28536,7 @@ impl SummaryPins {
             || p.all_turns_completed_2xx != expected_all_2xx
             || p.pure_single_user_turn != expected_pure_single_user_turn
             || p.audio_request.as_ref() != expected_audio
+            || p.prompt_inputs.as_ref() != self.audio.prompt_inputs(isolated)
             || p.tools_seen != Some(self.tools_seen)
             || !tool_calls_ok
             || p.models_used != self.models_used
@@ -39111,6 +39184,14 @@ data: {}
             assert_eq!(result.anti_body_tamper_ok, valid);
         }
         Ok(())
+    }
+
+    #[test]
+    fn prompt_consumption_requires_durable_shared_store() {
+        let store = VerifierConfig::production(false).async_nullifier_store;
+        assert!(!store.shared_prompt_store());
+        let task = format!("prompt-v1:{}", "9".repeat(64));
+        assert!(futures::executor::block_on(store.consume_prompt(&task)).is_err());
     }
 
     #[test]
@@ -56709,6 +56790,7 @@ data: {}
                             strict_anti_forcing_ok: true,
                             pure_single_user_turn: true,
                             audio_request: None,
+                            prompt_inputs: None,
                             all_turns_completed_2xx: true,
                             had_session_abort_or_error: false,
                             chain_verified: true,
