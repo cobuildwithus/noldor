@@ -10372,7 +10372,7 @@ fn codex_input_activity(item: &Value) -> Option<bool> {
 
 // A passive moderation section must be complete and unblocked. Unknown
 // fields at any level keep the tool verdict indeterminate.
-fn passive_audio_moderation(section: &Value) -> bool {
+fn passive_codex_moderation(section: &Value) -> bool {
     let object = |v: &Value, n| v.as_object().is_some_and(|m| m.len() == n);
     let model = &section["omnimod"];
     let Some([output]) = model["outputs"].as_array().map(Vec::as_slice) else {
@@ -10392,10 +10392,10 @@ fn passive_audio_moderation(section: &Value) -> bool {
             .is_some_and(|flags| !flags.is_empty() && flags.values().all(Value::is_boolean))
 }
 
-// Audio follow-ups can carry an empty envelope or paired prompt and
+// Codex WebSocket turns can carry an empty envelope or paired prompt and
 // answer checks. Neither is output. All four sections must be present
 // and only a matching response can carry this metadata.
-fn codex_audio_metadata(event: &Value, response_id: &str, follow_up: bool) -> bool {
+fn codex_moderation_metadata(event: &Value, response_id: &str, allow_pair: bool) -> bool {
     let object = |v: &Value, n| v.as_object().is_some_and(|m| m.len() == n);
     let metadata = &event["metadata"];
     let moderation = &metadata["openai_chatgpt_moderation_metadata"];
@@ -10411,15 +10411,15 @@ fn codex_audio_metadata(event: &Value, response_id: &str, follow_up: bool) -> bo
         && object(&moderation["tool_call"], 0)
         && object(&moderation["tool_response"], 0)
         && if object(generation, 0) {
-            passive_audio_moderation(prompt) || (follow_up && object(prompt, 0))
+            passive_codex_moderation(prompt) || (allow_pair && object(prompt, 0))
         } else {
-            follow_up && passive_audio_moderation(prompt) && passive_audio_moderation(generation)
+            allow_pair && passive_codex_moderation(prompt) && passive_codex_moderation(generation)
         }
 }
 
 // These WebSocket control envelopes carry no generation output. Unknown
 // fields, including any output or tool items, still make activity uncertain.
-fn audio_ws_metadata(event: &Value) -> bool {
+fn codex_ws_metadata(event: &Value) -> bool {
     let Some(fields) = event.as_object() else { return false };
     match event["type"].as_str() {
         Some("codex.response.metadata") => fields.len() == 2 && event["headers"].is_object(),
@@ -10443,7 +10443,7 @@ fn audio_ws_metadata(event: &Value) -> bool {
 
 // Only a recognized lifecycle or text event with its exact scalar fields
 // can be skipped. It cannot establish a generation on its own.
-fn audio_ws_progress(event: &Value) -> bool {
+fn codex_ws_progress(event: &Value) -> bool {
     let Some(fields) = event.as_object() else { return false };
     match event["type"].as_str() {
         Some("response.queued") => {
@@ -10490,9 +10490,15 @@ pub(crate) fn observed_tool_activity_for_task(
     clean: bool,
 ) -> Option<bool> {
     let is_sse_body = is_sse_framing_for_body(body, framing);
-    let follow_up = !is_sse_body && crate::audio_request::is_follow_up(task)
+    // A single paper reading uses the same Codex transport as an audio follow-up.
+    // Keep the exception scoped to supported tasks and exact metadata shapes.
+    let paper = task.and_then(|t| t.strip_prefix("paper-reading-v2:")).is_some_and(|id| {
+        id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    let codex_ws = !is_sse_body
+        && (paper || crate::audio_request::is_follow_up(task))
         && request.is_some_and(|r| r["type"] == "response.create");
-    let warmup = follow_up && request.is_some_and(is_codex_ws_warmup_request);
+    let warmup = codex_ws && request.is_some_and(is_codex_ws_warmup_request);
     let search_model = request.is_some_and(crate::policy::request_uses_chat_search_model);
     let is_single_gemini_request = request.is_some_and(crate::policy::single_gemini_transcript);
     let mut seen = None;
@@ -10569,13 +10575,13 @@ pub(crate) fn observed_tool_activity_for_task(
         }
     }
     let mut saw_chat_choices = false;
-    let audio_stream = follow_up || is_sse_body
+    let track_response = codex_ws || is_sse_body
         && request.is_some_and(|req| {
             crate::audio_request::isolated_input(req).is_some()
                 || (crate::audio_request::is_handoff(task)
                     && crate::audio_request::is_handoff_input(req))
         });
-    let mut audio_response_id = None;
+    let mut response_id = None;
     let mut saw_gemini_nested_response = false;
     let mut skipped_gemini_metadata_trailer = false;
     let mut response_search_model = None;
@@ -10586,8 +10592,8 @@ pub(crate) fn observed_tool_activity_for_task(
         if seen == Some(true) {
             return;
         }
-        if follow_up && (audio_ws_metadata(event)
-            || (meta.is_recognized_output_event && audio_ws_progress(event)))
+        if codex_ws && (codex_ws_metadata(event)
+            || (meta.is_recognized_output_event && codex_ws_progress(event)))
         {
             return;
         }
@@ -10600,14 +10606,14 @@ pub(crate) fn observed_tool_activity_for_task(
             seen = merge_activity(seen, event_activity(event, meta.resolved_event_type.as_deref()));
             return;
         }
-        if audio_stream {
+        if track_response {
             match meta.resolved_event_type.as_deref() {
                 Some("response.created") if meta.is_recognized_output_event => {
-                    audio_response_id = event["response"]["id"].as_str().map(str::to_owned);
+                    response_id = event["response"]["id"].as_str().map(str::to_owned);
                 }
                 Some("response.metadata")
-                    if audio_response_id.as_deref().is_some_and(|id| {
-                        codex_audio_metadata(event, id, follow_up && !warmup)
+                    if response_id.as_deref().is_some_and(|id| {
+                        codex_moderation_metadata(event, id, codex_ws && !warmup)
                     }) =>
                 {
                     return;
@@ -10669,7 +10675,7 @@ pub(crate) fn observed_tool_activity_for_task(
         } else {
             None
         };
-        if follow_up && activity.is_none() && unknown.is_none() {
+        if codex_ws && activity.is_none() && unknown.is_none() {
             unknown = Some(match meta.resolved_event_type.as_deref() {
                 Some("response.metadata") => "prompt-metadata",
                 Some("codex.rate_limits") => "rate-limits",
@@ -10684,9 +10690,9 @@ pub(crate) fn observed_tool_activity_for_task(
         return merge_activity(seen, clean.then_some(true));
     }
     let verdict = merge_activity(seen, (clean && events > 0).then_some(false));
-    if follow_up && verdict.is_none() {
+    if codex_ws && verdict.is_none() {
         let reason = unknown.unwrap_or(if clean { "empty" } else { "incomplete" });
-        tracing::warn!(reason, warmup, "Indeterminate audio tool activity");
+        tracing::warn!(reason, warmup, "Indeterminate Codex tool activity");
     }
     verdict
 }
@@ -39158,6 +39164,66 @@ data: {}
                 "prompt":section,"generation":section,"tool_call":{},"tool_response":{}
             }}
         })
+    }
+
+    #[test]
+    fn paper_ws_declarations_and_moderation_are_not_tool_use() {
+        use serde_json::json;
+        let task = Some("paper-reading-v2:abcde123abcde123abcde123abcde123");
+        let request = json!({"type":"response.create","input":[
+            {"type":"additional_tools","role":"developer","tools":[{"name":"count"}]},
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"Study the graph."}]}
+        ]});
+        let created = json!({"type":"response.created","response":{"id":"wave","model":"sample"}});
+        let done = json!({"type":"response.completed","response":{
+            "id":"wave","model":"sample","status":"completed","output":[
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"The segment is horizontal."}]}
+            ]
+        }});
+        let check = |id, req: &Value, body: &str, clean| {
+            observed_tool_activity_for_task(
+                id, Some(req), body.as_bytes(), ResponseBodyFraming::Auto, clean,
+            )
+        };
+        let mut meta = paired_moderation_metadata("wave");
+        let field = "openai_chatgpt_moderation_metadata";
+        meta["metadata"][field]["generation"] = json!({});
+        let body = format!("{created}\n{meta}\n{done}\n");
+        assert!(request_has_tools(&request));
+        assert_eq!(check(task, &request, &body, true), Some(false));
+        assert_eq!(check(task, &request, &body, false), None);
+        for other in [None, Some("paper-reading-v1:abcde123abcde123abcde123abcde123"),
+            Some("paper-reading-v2:abcde123abcde123abcde123abcde12z"), Some("paper-reading-v2:")] {
+            assert_eq!(check(other, &request, &body, true), None);
+        }
+        let mut rest = request.clone();
+        rest.as_object_mut().unwrap().remove("type");
+        assert_eq!(check(task, &rest, &body, true), None);
+        let sse = format!("data: {created}\n\ndata: {meta}\n\ndata: {done}\n\n");
+        assert_eq!(check(task, &request, &sse, true), None);
+        let call = json!({"type":"response.output_item.done","output_index":0,"item":{
+            "type":"function_call","name":"count","arguments":"{}","call_id":"item"
+        }});
+        assert_eq!(check(task, &request, &format!("{call}\n{body}"), true), Some(true));
+        let mut search = request.clone();
+        search["web_search_options"] = json!({});
+        assert_eq!(check(task, &search, &body, true), None);
+        for (pointer, value) in [
+            ("/response_id", json!("another")),
+            ("/metadata/openai_chatgpt_moderation_metadata/tool_call", json!({"item":1})),
+            ("/metadata/openai_chatgpt_moderation_metadata/prompt/omnimod/outputs/0/is_blocked", json!(true)),
+        ] {
+            let mut altered = meta.clone();
+            *altered.pointer_mut(pointer).unwrap() = value;
+            let stream = format!("{created}\n{altered}\n{done}\n");
+            assert_ne!(check(task, &request, &stream, true), Some(false));
+        }
+        let setup = json!({"type":"response.create","generate":false,"input":[]});
+        let warm = json!({"type":"response.completed","response":{
+            "id":"begin","model":"sample","status":"completed","output":[]
+        }});
+        assert_eq!(check(task, &setup, &warm.to_string(), true), Some(false));
+        assert_eq!(check(task, &request, &warm.to_string(), true), None);
     }
 
     #[test]
