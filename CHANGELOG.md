@@ -5,6 +5,11 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.18] - 2026-12-15
+
+- Allow 64 concurrent direct loopback connections by default. Explicit limits and defaults for remote and proxied clients are unchanged.
+- Use two Tokio workers for each audio handoff relay. This keeps a batch of relays from starting a separate pool sized to every CPU for each recording. No changes to the signed format or protocol.
+
 ## [0.4.17] - 2026-12-14
 
 - Recognize empty moderation envelopes and paired prompt and answer checks on the active Codex audio response. Both variants are limited to WebSocket follow-ups. Populated checks must match the expected format and report no block. Unknown data and nonempty tool sections still prevent a clean verdict. Existing signatures and verifier protocol v6 are unchanged.

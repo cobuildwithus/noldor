@@ -136,6 +136,56 @@ async fn get_json(addr: &str, path: &str) -> Result<(u16, Value)> {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn verifier_accepts_64_pinned_loopback_clients_and_reclaims_slots() -> Result<()> {
+    timeout(Duration::from_secs(90), async {
+        let dir = Fixture::new()?;
+        let mut child = dir.command().stderr(Stdio::piped()).spawn()?;
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let addr = loop {
+            let line = lines.next_line().await?.context("startup failed")?;
+            if let Some((_, rest)) = line.split_once(" verifier listening on ") {
+                break rest.split_ascii_whitespace().next().unwrap().to_owned();
+            }
+        };
+        let key: PqDualVerifyingKey = serde_json::from_slice(&fs::read(dir.0.join("pin.json"))?)?;
+        let drain = tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            let socket = TcpStream::connect(&addr).await?;
+            held.push(client_connect_pq_authenticated(socket, Some(&key)).await?);
+        }
+        let excess = TcpStream::connect(&addr).await?;
+        assert!(
+            client_connect_pq_authenticated(excess, Some(&key))
+                .await
+                .is_err()
+        );
+        drop(held.pop());
+        timeout(Duration::from_secs(5), async {
+            loop {
+                sleep(Duration::from_millis(25)).await;
+                let socket = TcpStream::connect(&addr).await?;
+                if let Ok(new) = client_connect_pq_authenticated(socket, Some(&key)).await {
+                    held.push(new);
+                    break;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        drop(held);
+        let pid = child.id().context("verifier already exited")?;
+        // This unreaped child was spawned exclusively for this test.
+        ensure!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0);
+        ensure!(child.wait().await?.success(), "verifier drain failed");
+        drain.await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn fleet_daemon_serves_pinned_proxy_connections_and_drain_readiness() -> Result<()> {
     timeout(Duration::from_secs(30), async {
         let dir = Fixture::new()?;

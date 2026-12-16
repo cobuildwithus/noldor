@@ -128,7 +128,7 @@ const MAX_CONCURRENT_VERIFIER_CONNS: usize = 64;
 const MAX_VERIFIER_CONNS_PER_IP: usize = 8;
 
 /// Maximum concurrent Verifier daemon connections allowed from a single loopback peer IP.
-const MAX_VERIFIER_CONNS_PER_LOOPBACK_IP: usize = 32;
+const MAX_VERIFIER_CONNS_PER_LOOPBACK_IP: usize = MAX_CONCURRENT_VERIFIER_CONNS;
 
 /// Maximum concurrent local client connections accepted by `noldor relay` / `noldor run`.
 const MAX_CONCURRENT_LOCAL_RELAY_CONNS: usize = 128;
@@ -288,7 +288,7 @@ struct FleetOptions {
     #[arg(long, default_value_t = MAX_CONCURRENT_VERIFIER_CONNS, value_parser = parse_concurrency)]
     max_conns: usize,
     /// Maximum connections per client IPv4 address or IPv6 /64
-    /// (defaults to 8 for non-loopback / proxied peers and 32 for direct loopback peers).
+    /// (defaults to 8 for non-loopback / proxied peers and 64 for direct loopback peers).
     #[arg(long, value_parser = parse_concurrency)]
     max_conns_per_ip: Option<usize>,
     #[arg(long, value_parser = parse_concurrency)]
@@ -826,8 +826,18 @@ fn cli_exit_status(result: Result<()>) -> Result<std::process::ExitCode> {
 }
 
 fn main() -> Result<std::process::ExitCode> {
-    let runtime = tokio::runtime::Runtime::new()?;
-    let result = runtime.block_on(run_cli());
+    let cli = Cli::parse();
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if let Cmd::Relay(args) = &cli.cmd {
+        let task = args.task_id.as_deref();
+        // A listener launches one relay per recording. Keep the network
+        // available during a busy turn without reserving a worker per core.
+        if noldor::audio_request::is_handoff(task) || noldor::audio_request::is_follow_up(task) {
+            builder.worker_threads(2);
+        }
+    }
+    let runtime = builder.enable_all().build()?;
+    let result = runtime.block_on(run_cli(cli));
     // Tokio normally waits indefinitely for blocking tasks on runtime drop.
     if SUMMARY_WRITE_SLOT.available_permits() == 0
         || ACTIVE_BLOCKING_PERSIST_WRITES.load(Ordering::SeqCst) > 0
@@ -840,7 +850,7 @@ fn main() -> Result<std::process::ExitCode> {
     cli_exit_status(result)
 }
 
-async fn run_cli() -> Result<()> {
+async fn run_cli(cli: Cli) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -849,7 +859,6 @@ async fn run_cli() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let cli = Cli::parse();
     // Keep default signal handling until synchronous runner prompt reads finish.
     if command_uses_graceful_shutdown_handler(&cli.cmd) {
         install_signal_handlers();
@@ -1661,7 +1670,7 @@ impl PerIpConnGuard {
         max_per_ip: Option<usize>,
     ) -> Option<Self> {
         let ip = per_ip_bucket_key(ip);
-        // [R13-SC-M3] Apply the higher loopback default (32) ONLY when the operator omitted
+        // [R13-SC-M3] Apply the higher loopback default (64) ONLY when the operator omitted
         // `--max-conns-per-ip`; an explicit flag value is enforced on loopback as well.
         let limit = match max_per_ip {
             Some(explicit) => explicit,
@@ -21574,7 +21583,7 @@ mod tests {
         }
 
         // 4. [R13-SC-M3] Explicit `--max-conns-per-ip` is respected on direct loopback while
-        //    omitted flag retains default 32 on direct loopback and 8 on non-loopback/proxied!
+        //    omitted flag retains default 64 on direct loopback and 8 on non-loopback/proxied!
         {
             let cli_explicit = Cli::try_parse_from([
                 "noldor",
@@ -21598,12 +21607,12 @@ mod tests {
             );
             drop((g1, g2));
 
-            // Omitted (`None`) retains 32 on direct loopback and 8 on non-loopback.
+            // Omitted (`None`) retains 64 on direct loopback and 8 on non-loopback.
             let mut lo_guards = Vec::new();
             for _ in 0..MAX_VERIFIER_CONNS_PER_LOOPBACK_IP {
                 lo_guards.push(
                     PerIpConnGuard::acquire(&counts, lo4, false, None)
-                        .expect("default direct loopback allows up to 32"),
+                        .expect("default direct loopback allows up to 64"),
                 );
             }
             assert!(PerIpConnGuard::acquire(&counts, lo4, false, None).is_none());
