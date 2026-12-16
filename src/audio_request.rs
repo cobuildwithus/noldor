@@ -135,6 +135,11 @@ pub fn is_handoff(task: Option<&str>) -> bool {
     task.is_some_and(|id| id.starts_with("audio-v2:"))
 }
 
+/// Tasks that require a recording-specific proof in the signed summary.
+pub fn is_recording(task: Option<&str>) -> bool {
+    is_isolated(task) || is_handoff(task) || requires_audio_websocket(task)
+}
+
 /// These tasks must use one WebSocket for the entire model exchange.
 pub fn requires_audio_websocket(task: Option<&str>) -> bool {
     is_follow_up(task) || is_prompt(task)

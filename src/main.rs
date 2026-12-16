@@ -6449,11 +6449,12 @@ struct AudioRelay {
 
 impl AudioRelay {
     fn for_task(task: Option<&str>) -> Option<Arc<Self>> {
-        use noldor::audio_request::{is_handoff, is_isolated, requires_audio_websocket};
-
-        let single_socket = requires_audio_websocket(task);
-        (single_socket || is_isolated(task) || is_handoff(task))
-            .then(|| Arc::new(Self { single_socket, ..Self::default() }))
+        noldor::audio_request::is_recording(task).then(|| {
+            Arc::new(Self {
+                single_socket: noldor::audio_request::requires_audio_websocket(task),
+                ..Self::default()
+            })
+        })
     }
 
     fn admit(&self, websocket: bool) -> bool {
@@ -6731,6 +6732,30 @@ async fn drain_pending_summary_finalizations(ctx: &RelayServerContext) {
 }
 
 impl RelayServerContext {
+    fn ensure_run_active(&self) -> Result<()> {
+        if let Some(run) = &self.rejections
+            && run.stop.borrow().is_some()
+        {
+            bail!("managed run already stopped");
+        }
+        Ok(())
+    }
+
+    /// Notify the supervisor before replying to a provider that might reconnect.
+    fn record_turn_failure(&self, error: &anyhow::Error) -> String {
+        let message = format!("{error:#}");
+        if let Some(run) = &self.rejections {
+            run.record(&message);
+            if error.is::<noldor::protocol::UnverifiableTransient>() {
+                run.stop_with("audit_failed");
+            }
+            if let Some(reports) = self.daemon.try_drain_recorded_audits() {
+                persist_and_track_drained_audits(self, reports);
+            }
+        }
+        message
+    }
+
     /// Race-free shutdown wait combining `AtomicBool` with `Notify::notified().enable()` so
     /// signals sent before entering `tokio::select!` can never be missed.
     async fn wait_for_shutdown(&self) {
@@ -6773,13 +6798,25 @@ impl RunRejections {
             code,
             "task_id_already_used" | "cbd_response_policy_rejected" | "shared_google_project"
         ) {
-            self.stop.send_if_modified(|reason| {
-                if reason.is_some() {
-                    return false;
-                }
-                *reason = Some(code);
-                true
-            });
+            self.stop_with(code);
+        }
+    }
+
+    fn stop_with(&self, code: &'static str) {
+        self.stop.send_if_modified(|reason| {
+            if reason.is_some() {
+                return false;
+            }
+            *reason = Some(code);
+            true
+        });
+    }
+
+    fn check_audits(&self, reports: &[ConnectionAuditReport]) {
+        // A failed connection invalidates the run even if a retry on a new
+        // connection would produce its own valid summary.
+        if reports.iter().any(|report| !report.anti_body_tamper_ok) {
+            self.stop_with("audit_failed");
         }
     }
 }
@@ -7141,6 +7178,9 @@ fn persist_and_track_drained_audits(
         return 0;
     }
     let count = drained.len();
+    if let Some(run) = &ctx.rejections {
+        run.check_audits(&drained);
+    }
     persist_daemon_audit_reports(ctx, None, &drained, "audit");
     if let Some(ref tracker) = ctx.recorded_audits
         && let Ok(mut g) = tracker.lock()
@@ -8138,6 +8178,7 @@ fn revalidate_admitted_request_pre_send(
     decoded_body: &[u8],
     label: &str,
 ) -> Result<()> {
+    ctx.ensure_run_active()?;
     let snap = snapshot_run_credentials(ctx);
     let incomplete =
         snap.is_incomplete() || ctx.any_incomplete_response_audit.load(Ordering::Acquire);
@@ -8202,6 +8243,7 @@ fn revalidate_admitted_ws_turn_pre_send(
     turn_payload: &[u8],
     upgrade_response_secrets: &[TypedSecretSlice<'_>],
 ) -> Result<()> {
+    ctx.ensure_run_active()?;
     let snap = snapshot_run_credentials(ctx);
     let incomplete =
         snap.is_incomplete() || ctx.any_incomplete_response_audit.load(Ordering::Acquire);
@@ -8423,11 +8465,8 @@ async fn handle_local_ws_socket(
         Ok(u) => u,
         Err(e) => {
             split.secret_bytes.zeroize();
-            let err_msg = format!("{e:#}");
+            let err_msg = ctx.record_turn_failure(&e);
             eprintln!("[relay ws] upgrade FAILED: {err_msg}");
-            if let Some(errors) = &ctx.rejections {
-                errors.record(&err_msg);
-            }
             if err_msg.contains(ADMITTED_PRE_SEND_BLOCK_MARKER)
                 || err_msg.contains(RESPONSE_CREDENTIAL_BLOCK_MARKER)
             {
@@ -8981,11 +9020,11 @@ async fn handle_local_ws_socket(
                             } else {
                                 ws_response_audit_guard.mark_unstreamed();
                             }
+                            let err_msg = ctx.record_turn_failure(&e);
                             let should_drain = ws_active_turn_guard.release();
                             if should_drain {
                                 drain_pending_summary_finalizations(&ctx).await;
                             }
-                            let err_msg = format!("{e:#}");
                             eprintln!("[relay ws conn={ws_conn_id}] turn FAILED: {err_msg}");
                             if !wrote_any
                                 && e.is::<noldor::protocol::WithheldResponse>()
@@ -8995,9 +9034,6 @@ async fn handle_local_ws_socket(
                             }
                             let is_sybil = err_msg.contains("SYBIL_DUPLICATE");
                             let is_policy = err_msg.contains("POLICY_REJECTED");
-                            if let Some(errors) = &ctx.rejections {
-                                errors.record(&err_msg);
-                            }
                             if !wrote_any {
                                 if let Some(pong_reason) = active_pong_block_reason {
                                     send_local_ws_close(&mut local_sock, 1008, pong_reason).await;
@@ -9487,6 +9523,9 @@ async fn handle_local_ws_socket(
             eprintln!(
                 "[relay ws conn={ws_conn_id}] close-time anti-body-tamper audit FAILED: {err_msg}"
             );
+            if let Some(run) = &ctx.rejections {
+                run.stop_with("audit_failed");
+            }
             if let Some(ws_failures) = &ctx.local_ws_audit_failures
                 && let Ok(mut g) = ws_failures.lock()
             {
@@ -9590,6 +9629,12 @@ async fn handle_local_relay_socket(
             },
         };
         drop(partial_head);
+
+        // A provider can reconnect before its process observes the stop.
+        if ctx.ensure_run_active().is_err() {
+            raw_head.zeroize();
+            break;
+        }
 
         let local_wants_close = local_request_wants_close(&raw_head);
         let req_path = local_request_path(&raw_head);
@@ -10054,11 +10099,12 @@ async fn handle_local_relay_socket(
                 } else {
                     response_audit_guard.mark_unstreamed();
                 }
+                split.secret_bytes.zeroize();
+                let err_msg = ctx.record_turn_failure(&e);
                 let should_drain_summaries = active_turn_guard.release();
                 if should_drain_summaries {
                     drain_pending_summary_finalizations(&ctx).await;
                 }
-                split.secret_bytes.zeroize();
                 if e.is::<noldor::protocol::UpstreamRetryable>() {
                     ctx.saw_retryable.store(true, Ordering::Relaxed);
                     if !wrote_any {
@@ -10067,15 +10113,11 @@ async fn handle_local_relay_socket(
                     let _ = local_sock.shutdown().await;
                     break;
                 }
-                let err_msg = format!("{e:#}");
                 eprintln!("[relay] turn FAILED: {err_msg}");
                 let is_secret_block = err_msg.contains(ADMITTED_PRE_SEND_BLOCK_MARKER)
                     || err_msg.contains(RESPONSE_CREDENTIAL_BLOCK_MARKER);
                 let is_sybil = err_msg.contains("SYBIL_DUPLICATE");
                 let is_policy = err_msg.contains("POLICY_REJECTED");
-                if let Some(errors) = &ctx.rejections {
-                    errors.record(&err_msg);
-                }
                 // NEVER inject an error response mid-stream if bytes were already written!
                 if !wrote_any {
                     if is_secret_block {
@@ -13660,7 +13702,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
     let failed = !all_receipts_verified || exit_code != 0;
     let diagnostic = failed.then(|| {
         let (code, reason) = if let Some(code) = rejection {
-            (code, "verifier rejected the turn")
+            (code, "verifier could not accept the run")
         } else if timed_out {
             (
                 "child_timeout",
@@ -14968,12 +15010,29 @@ mod tests {
     }
 
     #[test]
+    fn failed_connection_stops_retries_even_before_a_turn_completes() {
+        let errors = RunRejections::default();
+        let rx = errors.stop.subscribe();
+        let clean = make_test_audit(1, true, None);
+        errors.check_audits(std::slice::from_ref(&clean));
+        assert_eq!(*rx.borrow(), None);
+        let mut failed = make_test_audit(2, false, Some("incomplete audit"));
+        failed.turns_completed = 0;
+        errors.check_audits(&[clean.clone(), failed]);
+        assert_eq!(*rx.borrow(), Some("audit_failed"));
+        errors.check_audits(&[clean]);
+        errors.record("PRE_SEND_REJECTED SYBIL_DUPLICATE: task_id_already_used.");
+        assert_eq!(*rx.borrow(), Some("audit_failed"));
+    }
+
+    #[test]
     fn terminal_rejection_survives_a_provider_retry() {
         let errors = RunRejections::default();
         let rx = errors.stop.subscribe();
         errors.record("upstream_retryable");
         assert_eq!(*rx.borrow(), None);
         errors.record("POLICY_REJECTED: cbd_response_policy_rejected");
+        errors.check_audits(&[make_test_audit(7, false, None)]);
         assert_eq!(*rx.borrow(), Some("cbd_response_policy_rejected"));
         errors.record("PRE_SEND_REJECTED SYBIL_DUPLICATE: task_id_already_used.");
         assert_eq!(*rx.borrow(), Some("cbd_response_policy_rejected"));
@@ -21456,6 +21515,21 @@ mod tests {
             );
             assert!(should_send_upstream_ws_close(&ctx));
 
+            // A queued turn must observe a failed audit that arrived after its local read.
+            let run = Arc::new(RunRejections::default());
+            let managed = RelayServerContext {
+                rejections: Some(run.clone()),
+                ..ctx.clone()
+            };
+            managed.record_turn_failure(&noldor::protocol::UpstreamRetryable.into());
+            revalidate_admitted_request_pre_send(&managed, &split, &body_with_cookie, "HTTP")
+                .expect("audited retry remains eligible");
+            run.check_audits(&[make_test_audit(3, false, Some("incomplete audit"))]);
+            revalidate_admitted_request_pre_send(&managed, &split, &body_with_cookie, "HTTP")
+                .expect_err("a queued retry must stop");
+            ctx.ensure_run_active()
+                .expect("standalone relay remains independent");
+
             // Sibling receives response head -> pre-forward callback records `Set-Cookie`.
             let resp_head = format!(
                 "HTTP/1.1 200 OK\r\nSet-Cookie: sess={cookie_val}; HttpOnly; Secure\r\nContent-Length: 2\r\n\r\n"
@@ -22244,6 +22318,22 @@ mod tests {
             );
             let queued_ping = format!("ping:{sibling_cookie}");
             let queued_close = format!("bye:{sibling_cookie}");
+
+            let managed = RelayServerContext {
+                rejections: Some(Arc::default()),
+                ..ctx.clone()
+            };
+            managed.record_turn_failure(&anyhow::anyhow!(
+                "POLICY_REJECTED: cbd_response_policy_rejected"
+            ));
+            revalidate_admitted_ws_turn_pre_send(
+                &managed,
+                &ws_split,
+                7,
+                queued_turn.as_bytes(),
+                &[],
+            )
+            .expect_err("a queued WebSocket turn must stop");
 
             // Before sibling turn records `sibling_cookie`, all pre-send checks pass.
             revalidate_admitted_ws_turn_pre_send(&ctx, &ws_split, 7, queued_turn.as_bytes(), &[])
