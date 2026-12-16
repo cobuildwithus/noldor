@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.29] - 2026-12-16
+
+- Check a local encrypted archive with `noldor verify --summary-receipt … --audit-log … --audit-key …`. Noldor verifies the signed root and every request and response in memory. It reports the count without writing a plaintext transcript. Selective reveals and local archive checks use the same checks for tools, audio and ordered inputs. Existing receipt formats and verifier services are unchanged.
+
 ## [0.4.28] - 2026-12-16
 
 - Report a failed local HTTP or WebSocket response write or flush as `response_delivery_failed`. Managed runs stop before another retry can mask the interruption. Standalone relays continue serving other clients and report the failure at shutdown. Upstream receipts, the verifier service and the wire format are unchanged.

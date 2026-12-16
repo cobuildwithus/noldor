@@ -3369,8 +3369,19 @@ pub fn resolve_generation_bundle_paths(
 /// On Unix, refuses symlinks, non-regular files, and files with group or world permissions
 /// (`mode & 0o077 != 0`).
 pub fn read_audit_key_file(key_path: &Path) -> Result<Zeroizing<[u8; 32]>> {
-    let raw = read_private_key_bytes(key_path)?;
-    let text = std::str::from_utf8(raw.as_slice())
+    parse_audit_key(&read_private_key_bytes(key_path)?, key_path)
+}
+
+impl LockedGenerationBundle {
+    /// Decrypt the matching archive and key read under the same lock as the receipt.
+    pub fn decrypt_archive(&self) -> Result<LocalAuditArchive> {
+        let key = parse_audit_key(&self.key_bytes, &self.key_path)?;
+        decrypt_audit_archive(&self.enc_bytes, &key)
+    }
+}
+
+fn parse_audit_key(raw: &[u8], key_path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    let text = std::str::from_utf8(raw)
         .with_context(|| format!("audit key file {} is not valid UTF-8", key_path.display()))?;
     let trimmed = text.trim();
     if trimmed.len() != 64 {
@@ -3522,14 +3533,37 @@ fn expected_archive_root(
         .context("invalid transcript_merkle_root_sha384 in summary receipt")
 }
 
-fn reveal_body(
+impl LocalAuditTurnEntry {
+    fn request_body(&self, pos: usize, total: &mut usize) -> Result<Zeroizing<Vec<u8>>> {
+        decode_archive_body(
+            "request",
+            &self.request_body_zstd_b64,
+            &self.leaf.request_body_sha384,
+            pos,
+            self.leaf.turn_index,
+            total,
+        )
+    }
+    fn response_body(&self, pos: usize, total: &mut usize) -> Result<Zeroizing<Vec<u8>>> {
+        decode_archive_body(
+            "response",
+            &self.response_body_zstd_b64,
+            &self.leaf.response_body_sha384,
+            pos,
+            self.leaf.turn_index,
+            total,
+        )
+    }
+}
+
+fn decode_archive_body(
     label: &str,
     encoded: &str,
     expected_sha: &str,
     pos: usize,
     turn_index: u64,
     total_body_bytes: &mut usize,
-) -> Result<(String, Option<String>)> {
+) -> Result<Zeroizing<Vec<u8>>> {
     let zstd_len = base64_decoded_len_no_alloc(encoded).with_context(|| {
         format!(
             "validate base64 length of {label}_body_zstd_b64 for turn_index {}",
@@ -3581,8 +3615,12 @@ fn reveal_body(
             expected_sha
         );
     }
+    Ok(bytes)
+}
+
+fn reveal_body(bytes: Zeroizing<Vec<u8>>) -> (String, Option<String>) {
     let utf8 = std::str::from_utf8(&bytes).ok().map(str::to_owned);
-    Ok((base64_encode(&bytes), utf8))
+    (base64_encode(&bytes), utf8)
 }
 
 /// Selectively reveals turns from a decrypted [`LocalAuditArchive`] with Merkle inclusion proofs
@@ -3635,22 +3673,10 @@ pub fn reveal_turns_with_json(
     for pos in selected_positions {
         let entry = &archive.turns[pos];
 
-        let (request_body_b64, request_body_utf8) = reveal_body(
-            "request",
-            &entry.request_body_zstd_b64,
-            &entry.leaf.request_body_sha384,
-            pos,
-            entry.leaf.turn_index,
-            &mut total_body_bytes,
-        )?;
-        let (response_body_b64, response_body_utf8) = reveal_body(
-            "response",
-            &entry.response_body_zstd_b64,
-            &entry.leaf.response_body_sha384,
-            pos,
-            entry.leaf.turn_index,
-            &mut total_body_bytes,
-        )?;
+        let (request_body_b64, request_body_utf8) =
+            reveal_body(entry.request_body(pos, &mut total_body_bytes)?);
+        let (response_body_b64, response_body_utf8) =
+            reveal_body(entry.response_body(pos, &mut total_body_bytes)?);
 
         revealed_turns.push(RevealedTurn {
             leaf: entry.leaf.clone(),
@@ -3717,6 +3743,26 @@ pub fn verify_summary_for_reveal<'a>(
 impl VerifiedRevealSummary<'_> {
     pub fn verified(&self) -> &VerifiedSummaryReceipt {
         &self.verified
+    }
+
+    /// Verify every request and response without constructing a plaintext export.
+    pub fn verify_archive(&self, archive: &LocalAuditArchive) -> Result<usize> {
+        verify_archive_merkle_root(self.summary, archive)?;
+        let mut total = 0;
+        for (pos, turn) in archive.turns.iter().enumerate() {
+            verify_tool_digest(self.summary, &turn.leaf, pos)?;
+            let request = turn.request_body(pos, &mut total)?;
+            let response = turn.response_body(pos, &mut total)?;
+            verify_turn_contents(
+                self.summary,
+                &turn.leaf,
+                pos,
+                request,
+                &response,
+                &mut total,
+            )?;
+        }
+        Ok(archive.turns.len())
     }
 
     pub fn verify_turns(&self, bundle: &RevealedTurnsBundle) -> Result<usize> {
@@ -3816,6 +3862,116 @@ fn verify_revealed_body(
     Ok(bytes)
 }
 
+fn verify_tool_digest(
+    summary: &SignedSummaryReceipt,
+    leaf: &TurnLeafRecord,
+    position: usize,
+) -> Result<()> {
+    let require_empty_tools = summary.payload.assurance_tier == AssuranceTier::PureInference
+        || summary.payload.tools_seen == Some(false)
+        || summary.payload.tool_calls_seen == Some(false);
+    if !require_empty_tools {
+        return Ok(());
+    }
+    let empty_tools_digest = empty_tool_calls_digest_sha384_hex();
+    if leaf.tool_calls_digest_sha384 != empty_tools_digest {
+        bail!(
+            "turn #{position} (turn_index {}) has non-empty tool_calls_digest_sha384 {:?}, \
+             contradicting summary receipt (assurance_tier={}, tools_seen={:?}; expected empty digest {empty_tools_digest:?})",
+            leaf.turn_index,
+            leaf.tool_calls_digest_sha384,
+            summary.payload.assurance_tier,
+            summary.payload.tools_seen,
+        );
+    }
+    Ok(())
+}
+
+// Apply exactly the same signed tool, audio and ordered-input claims to both
+// the private archive and a selective disclosure.
+fn verify_turn_contents(
+    summary: &SignedSummaryReceipt,
+    leaf: &TurnLeafRecord,
+    position: usize,
+    request_bytes: Zeroizing<Vec<u8>>,
+    response: &[u8],
+    total: &mut usize,
+) -> Result<()> {
+    let p = &summary.payload;
+    if p.tool_calls_seen != Some(false) && p.audio_request.is_none() && p.prompt_inputs.is_none() {
+        return Ok(());
+    }
+    // Leaves commit the wire bodies but carry no encoding or framing headers.
+    let mut decoded = request_bytes;
+    for _ in 0..crate::http::MAX_CONTENT_ENCODING_LAYERS {
+        let remaining = MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES - *total;
+        let limit = remaining.min(MAX_TURN_BODY_DECOMPRESSED_BYTES);
+        decoded = Zeroizing::new(if crate::sandbox::is_zstd_frame_magic(&decoded) {
+            zstd_decode_bounded(&decoded, limit)?
+        } else if decoded.starts_with(&[0x1f, 0x8b]) {
+            crate::sandbox::gunzip_bounded(&decoded, limit)?
+        } else {
+            break;
+        });
+        *total += decoded.len();
+    }
+    // JSON parser diagnostics may include a private field name.
+    let request = crate::policy::parse_json_value_no_duplicate_keys(&decoded)
+        .map_err(|_| anyhow!("invalid request JSON for turn #{position}"))?;
+    let answer_digest = || {
+        let text = Zeroizing::new(crate::protocol::extract_assistant_text_from_response(
+            response,
+        ));
+        hex::encode(sha384_bytes(text.as_bytes()))
+    };
+    if let Some(inputs) = &p.prompt_inputs {
+        if !crate::audio_request::prompt_reveal(
+            &leaf.request_line,
+            &request,
+            inputs,
+            &p.initial_prompt_sha384,
+        ) || answer_digest() != p.final_output_sha384
+        {
+            bail!("turn #{position} does not match the signed prompt");
+        }
+    } else if let Some(expected) = &p.audio_request
+        && expected.handoff.is_some()
+    {
+        if !expected.matches_handoff_turn(
+            position,
+            &leaf.request_line,
+            &request,
+            &p.initial_prompt_sha384,
+            &answer_digest(),
+            &p.final_output_sha384,
+        ) {
+            bail!("turn #{position} does not match the signed audio handoff");
+        }
+    } else if let Some(expected) = &p.audio_request {
+        if !expected.matches_isolated_turn(
+            p.task_id.as_deref(),
+            &p.host,
+            &leaf.request_line,
+            &request,
+            &p.initial_prompt_sha384,
+        ) {
+            bail!("turn #{position} does not match the signed audio request");
+        }
+    }
+    if p.tool_calls_seen == Some(false)
+        && crate::protocol::observed_tool_activity_for_stream(
+            crate::protocol::ToolTransport::for_request(&p.host, &leaf.request_line),
+            Some(&request),
+            response,
+            crate::policy::ResponseBodyFraming::Auto,
+            p.all_turns_completed_2xx,
+        ) != Some(false)
+    {
+        bail!("turn #{position} does not substantiate tool_calls_seen=false");
+    }
+    Ok(())
+}
+
 fn verify_turns_against_summary(
     summary: &SignedSummaryReceipt,
     bundle: &RevealedTurnsBundle,
@@ -3854,11 +4010,6 @@ fn verify_turns_against_summary(
         );
     }
 
-    let require_empty_tools = summary.payload.assurance_tier == AssuranceTier::PureInference
-        || summary.payload.tools_seen == Some(false)
-        || summary.payload.tool_calls_seen == Some(false);
-    let empty_tools_digest = empty_tool_calls_digest_sha384_hex();
-
     let mut total_decoded_body_bytes: usize = 0;
     let mut seen_leaf_indices = HashSet::with_capacity(bundle.revealed_turns.len());
     for (idx, turn) in bundle.revealed_turns.iter().enumerate() {
@@ -3893,20 +4044,7 @@ fn verify_turns_against_summary(
             );
         }
 
-        // [R6-N-M10] Reject any revealed turn whose tool-call digest contradicts PureInference
-        // (or an explicit `tools_seen == Some(false)` claim on the signed summary).
-        if require_empty_tools && turn.leaf.tool_calls_digest_sha384 != empty_tools_digest {
-            bail!(
-                "revealed turn #{idx} (leaf_index {}, turn_index {}) has non-empty tool_calls_digest_sha384 {:?}, \
-                 contradicting summary receipt (assurance_tier={}, tools_seen={:?}; expected empty digest {empty_tools_digest:?})",
-                turn.merkle_proof.leaf_index,
-                turn.leaf.turn_index,
-                turn.leaf.tool_calls_digest_sha384,
-                summary.payload.assurance_tier,
-                summary.payload.tools_seen,
-            );
-        }
-
+        verify_tool_digest(summary, &turn.leaf, turn.merkle_proof.leaf_index)?;
         // [R6-N-M9] Validate base64 decoded size against both per-body (64 MiB) and remaining
         // cumulative bundle (128 MiB) budgets BEFORE allocating/decoding each body.
         let req_bytes = verify_revealed_body(
@@ -3927,69 +4065,14 @@ fn verify_turns_against_summary(
             turn.merkle_proof.leaf_index,
             &mut total_decoded_body_bytes,
         )?;
-        if summary.payload.tool_calls_seen == Some(false) || summary.payload.audio_request.is_some()
-            || summary.payload.prompt_inputs.is_some()
-        {
-            // Leaves commit the wire bodies but carry no encoding or framing headers.
-            let mut decoded = req_bytes;
-            for _ in 0..crate::http::MAX_CONTENT_ENCODING_LAYERS {
-                let remaining = MAX_REVEAL_BUNDLE_TOTAL_BODY_BYTES - total_decoded_body_bytes;
-                let limit = remaining.min(MAX_TURN_BODY_DECOMPRESSED_BYTES);
-                decoded = if crate::sandbox::is_zstd_frame_magic(&decoded) {
-                    zstd_decode_bounded(&decoded, limit)?
-                } else if decoded.starts_with(&[0x1f, 0x8b]) {
-                    crate::sandbox::gunzip_bounded(&decoded, limit)?
-                } else {
-                    break;
-                };
-                total_decoded_body_bytes += decoded.len();
-            }
-            let request = crate::policy::parse_json_value_no_duplicate_keys(&decoded)
-                .with_context(|| format!("inspect revealed request for turn #{idx}"))?;
-            if let Some(inputs) = &summary.payload.prompt_inputs {
-                let answer = Zeroizing::new(crate::protocol::extract_assistant_text_from_response(&resp_bytes));
-                if !crate::audio_request::prompt_reveal(
-                    &turn.leaf.request_line, &request, inputs, &summary.payload.initial_prompt_sha384,
-                ) || hex::encode(sha384_bytes(answer.as_bytes())) != summary.payload.final_output_sha384 {
-                    bail!("revealed turn #{idx} does not match the signed prompt");
-                }
-            } else if let Some(expected) = &summary.payload.audio_request
-                && expected.handoff.is_some()
-            {
-                let answer = Zeroizing::new(crate::protocol::extract_assistant_text_from_response(&resp_bytes));
-                if !expected.matches_handoff_turn(
-                    turn.merkle_proof.leaf_index,
-                    &turn.leaf.request_line,
-                    &request,
-                    &summary.payload.initial_prompt_sha384,
-                    &hex::encode(sha384_bytes(answer.as_bytes())),
-                    &summary.payload.final_output_sha384,
-                ) {
-                    bail!("revealed turn #{idx} does not match the signed audio handoff");
-                }
-            } else if let Some(expected) = &summary.payload.audio_request {
-                if !expected.matches_isolated_turn(
-                    summary.payload.task_id.as_deref(),
-                    &summary.payload.host,
-                    &turn.leaf.request_line,
-                    &request,
-                    &summary.payload.initial_prompt_sha384,
-                ) {
-                    bail!("revealed turn #{idx} does not match the signed audio request");
-                }
-            }
-            if summary.payload.tool_calls_seen == Some(false)
-                && crate::protocol::observed_tool_activity_for_stream(
-                    crate::protocol::ToolTransport::for_request(&summary.payload.host, &turn.leaf.request_line),
-                    Some(&request),
-                    &resp_bytes,
-                    crate::policy::ResponseBodyFraming::Auto,
-                    summary.payload.all_turns_completed_2xx,
-                ) != Some(false)
-            {
-                bail!("revealed turn #{idx} does not substantiate tool_calls_seen=false");
-            }
-        }
+        verify_turn_contents(
+            summary,
+            &turn.leaf,
+            turn.merkle_proof.leaf_index,
+            Zeroizing::new(req_bytes),
+            &resp_bytes,
+            &mut total_decoded_body_bytes,
+        )?;
     }
 
     Ok(bundle.revealed_turns.len())
@@ -14700,6 +14783,8 @@ pub(crate) mod tests {
         let signed = SignedSummaryReceipt::sign(payload.clone(), &keys)?;
         let bundle = reveal_turns_from_archive(&signed, &archive, &[1])?;
         assert_eq!(verify_revealed_turns(&signed, &bundle, Some(&vk))?, 1);
+        let verified = verify_summary_for_reveal(&signed, Some(&vk))?;
+        assert_eq!(verified.verify_archive(&archive)?, 1);
         for change in 0..8 {
             let mut bad = payload.clone();
             let evidence = bad.prompt_inputs.as_mut().unwrap();
@@ -14715,6 +14800,9 @@ pub(crate) mod tests {
             }
             let altered = SignedSummaryReceipt::sign(bad, &keys)?;
             assert!(verify_revealed_turns(&altered, &bundle, Some(&vk)).is_err());
+            let result = verify_summary_for_reveal(&altered, Some(&vk))
+                .and_then(|v| v.verify_archive(&archive));
+            assert!(result.is_err());
         }
         Ok(())
     }
@@ -14752,12 +14840,16 @@ pub(crate) mod tests {
         let signed = SignedSummaryReceipt::sign(payload.clone(), &keys)?;
         let bundle = reveal_turns_from_archive(&signed, &archive, &[1])?;
         assert_eq!(verify_revealed_turns(&signed, &bundle, Some(&vk))?, 1);
+        let verified = verify_summary_for_reveal(&signed, Some(&vk))?;
+        assert_eq!(verified.verify_archive(&archive)?, 1);
         let mut stripped = signed.clone();
         stripped.payload.audio_request = None;
         assert!(stripped.verify(Some(&vk)).is_err());
         payload.audio_request.as_mut().unwrap().context_sha384 = "0".repeat(96);
         let inconsistent = SignedSummaryReceipt::sign(payload, &keys)?;
         assert!(verify_revealed_turns(&inconsistent, &bundle, Some(&vk)).is_err());
+        let verified = verify_summary_for_reveal(&inconsistent, Some(&vk))?;
+        assert!(verified.verify_archive(&archive).is_err());
         Ok(())
     }
 
@@ -14809,18 +14901,41 @@ pub(crate) mod tests {
             };
             let signed = SignedSummaryReceipt::sign(summary, &keys)?;
             let bundle = reveal_turns_from_archive(&signed, &archive, &[1])?;
-            let result = verify_revealed_turns(&signed, &bundle, Some(&vk));
-            if accepted {
-                assert_eq!(result?, 1);
-            } else {
-                assert!(
-                    result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("tool_calls_seen=false")
-                );
+            let private = verify_summary_for_reveal(&signed, Some(&vk))?.verify_archive(&archive);
+            for result in [private, verify_revealed_turns(&signed, &bundle, Some(&vk))] {
+                if accepted {
+                    assert_eq!(result?, 1);
+                } else {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("tool_calls_seen=false")
+                    );
+                }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn private_audit_errors_omit_request_fields() -> Result<()> {
+        let keys = PqDualKeypair::generate()?;
+        let bad_json = br#"{"sample_field":1,"sample_field":2}"#;
+        let entry = make_turn_entry(1, bad_json, b"{}");
+        let root = compute_merkle_root_sha384(&[compute_turn_leaf_sha384(&entry.leaf)]);
+        let mut payload = make_sample_summary(1, root, None, None);
+        payload.tool_calls_seen = Some(false);
+        let archive = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            conn_id: payload.conn_id,
+            host: payload.host.clone(),
+            turns: vec![entry],
+        };
+        let signed = SignedSummaryReceipt::sign(payload, &keys)?;
+        let verified = verify_summary_for_reveal(&signed, Some(&keys.verifying_key()))?;
+        let error = verified.verify_archive(&archive).unwrap_err();
+        assert_eq!(format!("{error:#}"), "invalid request JSON for turn #0");
         Ok(())
     }
 
@@ -16162,6 +16277,19 @@ pub(crate) mod tests {
             conn_id: summary.payload.conn_id,
             turns: vec![e1.clone(), e2.clone()],
         };
+        let verified = verify_summary_for_reveal(&summary, None).unwrap();
+        assert_eq!(verified.verify_archive(&leaf_only_archive).unwrap(), 2);
+        for request in [true, false] {
+            let mut altered = leaf_only_archive.clone();
+            if request {
+                altered.turns[1].request_body_zstd_b64 = e1.request_body_zstd_b64.clone();
+            } else {
+                altered.turns[1].response_body_zstd_b64 = e1.response_body_zstd_b64.clone();
+            }
+            verify_archive_merkle_root(&summary, &altered).unwrap();
+            let error = verified.verify_archive(&altered).unwrap_err();
+            assert!(error.to_string().contains("SHA-384 mismatch"));
+        }
         leaf_only_archive.turns[0].request_body_zstd_b64 = "!!!not-base64-or-zstd!!!".to_string();
         leaf_only_archive.turns[1].response_body_zstd_b64 = "!!!not-base64-or-zstd!!!".to_string();
 
@@ -16894,6 +17022,9 @@ pub(crate) mod tests {
         let err_reveal_tools = verify_revealed_turns(&signed_contradictory, &revealed_tool, Some(&vk))
             .expect_err("verify_revealed_turns MUST reject non-empty tool_calls_digest_sha384 under PureInference");
         assert!(format!("{err_reveal_tools:#}").contains("tool_calls_digest_sha384"));
+        let private = verify_summary_for_reveal(&signed_contradictory, Some(&vk)).unwrap();
+        let err = private.verify_archive(&tool_archive).unwrap_err();
+        assert!(err.to_string().contains("tool_calls_digest_sha384"));
 
         // 2. [R6-N-L6] Orphaned `nullifier_source` (without `account_nullifier_sha384`) MUST fail!
         let mut orphaned_src = base_pure.clone();
